@@ -4,6 +4,21 @@ ERPClaw keeps the books of a small business: customers and suppliers, invoices a
 
 **You stay in control.** The AI can read your books, but it cannot change them. Each change (an invoice, a payment, a bill) comes to you first as a card. The card shows what will go into the books. Nothing goes into the books until you click Yes on the card.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+    <img src="docs/images/how-it-works-light.svg" width="860" alt="How ERPClaw works, in four steps. 1. You write: Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour. 2. The AI prepares a card with the invoice and its total, 450.00. 3. You click Yes, go ahead. 4. The invoice goes into the books. Below the steps: the AI can read your books, but it cannot change them.">
+  </picture>
+</p>
+
+## See it work
+
+A real conversation on new books, with the default model:
+
+<p align="center">
+  <img src="docs/images/first-invoice.gif" width="860" alt="The ERPClaw chat page. The owner asks for an invoice to Acme Ltd for 3 hours of consulting at 150 dollars an hour. A card shows the invoice with its line and its total, 450.00, and the buttons Yes, go ahead, No and Change something. The owner clicks Yes, go ahead. Then the owner asks who owes money, and ERPClaw answers that Acme Ltd owes 450.00.">
+</p>
+
 ## Is this guide for you?
 
 This guide installs ERPClaw on your own computer. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose, and to no other place.
@@ -356,9 +371,15 @@ ERPCLAW_TEST_DB_PRIVATE=1 ERPCLAW_PG_TEST_URL=postgresql+psycopg://<a role that 
 
 Use a PostgreSQL server of its own for the tests: `ERPCLAW_TEST_DB_PRIVATE=1` says that the server belongs to this test run alone, and the tests refuse to start without it. The tests make and drop their own databases. The live chat tests need a built chat program and are skipped without one.
 
-## ERPClaw v2
+## Why ERPClaw has its own engine
 
-The v2 OpenClaw skill is on the branch [`v2`](https://github.com/avansaber/erpclaw/tree/v2).
+ERPClaw v2 was a skill for general AI agents such as OpenClaw and Hermes. ERPClaw v3 has its own books server and its own chat program. We made this change for three reasons:
+
+- **The general agents held us back.** ERPClaw had to fit each agent's own setup and way of working. Now ERPClaw controls the whole path from your words to your books.
+- **Lighter models can do the work.** The model sees only the books' own actions, so smaller and cheaper models can keep the books. The default is Claude Haiku 5.5, and we also test ERPClaw with Gemma 4 31B, an open model.
+- **Focused, with fewer errors.** The model can read your books, but it cannot change them. Each change is a card that you check and approve on the books' own page.
+
+ERPClaw v2, the OpenClaw skill, stays on the branch [`v2`](https://github.com/avansaber/erpclaw/tree/v2).
 
 ## About and acknowledgements
 
