@@ -1,0 +1,127 @@
+"""The reconcile card rows carry their amounts.
+
+One match and one unmatched line: every row's amounts equal
+this shape (Start, Books total, Statement total, Closing, Difference, one
+Match row with two amounts, one Unmatched row with one), row for row. A second
+run shows a Kept row carries its two amounts like a Match row. Fresh made-up
+books, through the door.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+
+from conftest import drop_everything, empty_books
+
+from erpclaw_core import db, door
+from erpclaw_core import models as m
+from erpclaw_core import setup
+
+CSV = ("date,amount,description,reference\n"
+       "2026-01-05,270.00,Bright Dental payment,PAY-1\n"
+       "2026-01-31,-12.00,Monthly fee,FEE-JAN\n")
+BOOKS_LINE = "No ledger lines post; matching only links lines and stores the checkpoint."
+
+
+@pytest.fixture
+def fresh():
+    eng = empty_books()
+    try:
+        setup.create_company(eng, "Fresh Co")
+        db.mark_demo(eng)
+        yield eng, door.person(eng)
+    finally:
+        drop_everything(eng)
+        eng.dispose()
+
+
+def _approve(engine, owner, card):
+    assert card["kind"] == "card", card
+    posted = door.approve(engine, card["card_id"], card["digest"], owner)
+    assert posted["kind"] == "posted", posted
+    return posted
+
+
+def _setup(engine, owner):
+    _approve(engine, owner, door.act(engine, "add_cash_account", {}, owner))
+    _approve(engine, owner, door.act(
+        engine, "add_bank_account",
+        {"name": "Savings ··4421", "account_no": "··4421"}, owner))
+    _approve(engine, owner, door.act(engine, "add_supplier", {"name": "City Power"}, owner))
+    _approve(engine, owner, door.act(engine, "add_customer", {"name": "Bright Dental"}, owner))
+    _approve(engine, owner, door.act(engine, "record_opening_position", {
+        "bank_lines": [{"account": "1120", "amount": "5000.00"}],
+        "supplier_lines": [{"supplier": "City Power", "amount": "262.00"}]}, owner))
+    _approve(engine, owner, door.act(engine, "record_payment", {
+        "customer": "Bright Dental", "amount": "270.00",
+        "date": "2026-01-05", "account": "1120"}, owner))
+    _approve(engine, owner, door.act(engine, "import_statement", {
+        "account": "1120", "file_name": "january.csv", "content": CSV}, owner))
+
+
+def _by_label(card, label):
+    return [row for row in card["rows"] if row["label"] == label]
+
+
+def _ref(engine, signed: str) -> str:
+    with engine.connect() as conn:
+        rows = list(conn.execute(select(
+            m.posting.c.seq, m.ledger_entry.c.line_no,
+            m.ledger_entry.c.functional_debit, m.ledger_entry.c.functional_credit).join(
+            m.ledger_entry, m.ledger_entry.c.posting_id == m.posting.c.id).join(
+            m.account, m.account.c.id == m.ledger_entry.c.account_id).where(
+            m.account.c.number == "1120").order_by(m.posting.c.seq)).all())
+    found = [f"{r.seq}.{r.line_no}" for r in rows
+             if r.functional_debit - r.functional_credit == Decimal(signed)]
+    assert len(found) == 1, (signed, found)
+    return found[0]
+
+
+def _reconcile(engine, owner):
+    card = door.act(engine, "reconcile_account", {
+        "account": "1120", "statement": "january.csv",
+        "statement_date": "2026-01-31", "closing_balance": "5008.00"}, owner)
+    assert card["kind"] == "card", card
+    return card
+
+
+def test_card_rows_carry_their_amounts_like_the_page(fresh):
+    engine, owner = fresh
+    _setup(engine, owner)
+    card = _reconcile(engine, owner)
+    assert card["title"] == "Reconcile 1120 Savings ··4421"
+    ref = _ref(engine, "270.00")
+    rows = [(row["label"], row["value"], row["amounts"]) for row in card["rows"]]
+    assert rows[0] == ("Company", "Fresh Co", [])
+    assert rows[1:] == [
+        ("Statement", "january.csv", []),
+        ("Period", "Jan 2026", []),
+        ("Start", "5,000.00", ["5000.00"]),
+        ("Books total", "+270.00, 1 line", ["270.00"]),
+        ("Statement total", "+258.00, 2 lines", ["258.00"]),
+        ("Closing", "5,008.00", ["5008.00"]),
+        ("Difference", "-262.00", ["-262.00"]),
+        ("Match", f"Line 1 +270.00 with books line {ref}, allocate 270.00",
+         ["270.00", "270.00"]),
+        ("Unmatched", "Line 2 -12.00 Monthly fee: no match — categorise under transactions",
+         ["-12.00"]),
+    ]
+    assert card["books"] == [{"text": BOOKS_LINE, "amount": None}]
+
+
+def test_kept_row_carries_both_amounts(fresh):
+    engine, owner = fresh
+    _setup(engine, owner)
+    _approve(engine, owner, _reconcile(engine, owner))
+    card = _reconcile(engine, owner)
+    ref = _ref(engine, "270.00")
+    kept = _by_label(card, "Kept")
+    assert [(row["value"], row["amounts"]) for row in kept] == [
+        (f"Line 1 +270.00 with books line {ref}, allocate 270.00", ["270.00", "270.00"])]
+    assert _by_label(card, "Match") == []
+    unmatched = _by_label(card, "Unmatched")
+    assert [(row["value"], row["amounts"]) for row in unmatched] == [
+        ("Line 2 -12.00 Monthly fee: no match — categorise under transactions", ["-12.00"])]
+    assert card["books"] == [{"text": BOOKS_LINE, "amount": None}]

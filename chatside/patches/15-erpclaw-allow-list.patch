@@ -1,0 +1,2761 @@
+diff --git a/packages/app/src/composer/editor/editor.tsx b/packages/app/src/composer/editor/editor.tsx
+index 9cef41e73f..6ae0e7fe06 100644
+--- a/packages/app/src/composer/editor/editor.tsx
++++ b/packages/app/src/composer/editor/editor.tsx
+@@ -64,6 +64,11 @@ import "../attachments/attachments.css"
+ import "./editor.css"
+ import "@/shell/palette-menu.css"
+ 
++// ERPClaw: the composer sends typed text as a message and nothing else (composer/suggestions/machine.ts): no
++// command, context or shell entry in the add menu, and no agent choice (the chat has one agent, erpclaw; another one
++// is refused by the chat server).
++const ERPCLAW_PLAIN_TEXT = true
++
+ const MobilePanelDrawer = lazy(async () => {
+   const { MobilePanelDrawer } = await import("@/shell/mobile-panel-drawer")
+ 
+@@ -482,7 +487,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
+             style={buttons()}
+           >
+             <div ref={controlsContent} class="flex h-full w-max min-w-full items-center gap-0.5">
+-              <Show when={view.agent} keyed>
++              <Show when={ERPCLAW_PLAIN_TEXT ? undefined : view.agent} keyed>
+                 {(control) => (
+                   <ComposerEditorConfiguredSelect
+                     fitMenuToOptions
+@@ -1018,16 +1023,18 @@ function ComposerEditorAddMenu(props: {
+             <Menu.Item onSelect={props.onAttach} shortcut={props.attachShortcut}>
+               {props.attachLabel}
+             </Menu.Item>
+-            <Menu.Separator />
+-            <Menu.Item onSelect={props.onCommands} shortcut="/">
+-              {props.commandsLabel}
+-            </Menu.Item>
+-            <Menu.Item onSelect={props.onContext} shortcut="@">
+-              {props.contextLabel}
+-            </Menu.Item>
+-            <Menu.Item onSelect={props.onShell} shortcut="!">
+-              {props.shellLabel}
+-            </Menu.Item>
++            <Show when={!ERPCLAW_PLAIN_TEXT}>
++              <Menu.Separator />
++              <Menu.Item onSelect={props.onCommands} shortcut="/">
++                {props.commandsLabel}
++              </Menu.Item>
++              <Menu.Item onSelect={props.onContext} shortcut="@">
++                {props.contextLabel}
++              </Menu.Item>
++              <Menu.Item onSelect={props.onShell} shortcut="!">
++                {props.shellLabel}
++              </Menu.Item>
++            </Show>
+           </Menu.Content>
+         </Menu.Portal>
+       </Menu>
+@@ -1646,11 +1653,13 @@ function ComposerEditorTouchBar(props: { controller: ComposerEditorModel; docked
+         />
+         <For
+           each={
+-            [
++            ERPCLAW_PLAIN_TEXT
++              ? []
++              : ([
+               { action: "composer-commands", glyph: "/", label: "ui.promptInput.commands", run: "openCommands" },
+               { action: "composer-context", glyph: "@", label: "ui.promptInput.context", run: "openContext" },
+               { action: "composer-shell", glyph: "!", label: "ui.promptInput.shell", run: "openShell" },
+-            ] as const
++            ] as const)
+           }
+         >
+           {(key) => (
+diff --git a/packages/app/src/composer/model.ts b/packages/app/src/composer/model.ts
+index c4c4a931c7..aff0c3c30c 100644
+--- a/packages/app/src/composer/model.ts
++++ b/packages/app/src/composer/model.ts
+@@ -46,6 +46,10 @@ const sendFailedTitle = {
+   prompt: "prompt.toast.promptSendFailed.title",
+ } as const
+ 
++
++// ERPClaw: see suggestions/machine.ts: the composer sends typed text as a message and nothing else.
++const ERPCLAW_PLAIN_TEXT = true
++
+ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?: ComposerQueue }): ComposerModel {
+   const sdk = useWorkspaceLocation()
+   const data = useData()
+@@ -81,7 +85,9 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
+     pathImages.forEach((url) => void url.then((value) => value && URL.revokeObjectURL(value)))
+   })
+ 
+-  const mode = () => prompt.mode.current()
++  // ERPClaw: the chat server refuses the shell routes, so the composer is never in shell mode, also when a
++  // draft saved before kept it.
++  const mode = () => (ERPCLAW_PLAIN_TEXT ? "normal" : prompt.mode.current())
+   const history = createComposerHistory()
+ 
+   const recent = createMemo(() => {
+@@ -113,6 +119,10 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
+   const placeholder = () => {
+     if (mode() === "shell") return language.t("prompt.placeholder.shell", { example: "git status" })
+ 
++    // ERPClaw: "/" and "@" open nothing, so the placeholder names neither.
++    if (ERPCLAW_PLAIN_TEXT)
++      return adapter.working() || (options?.queue?.count() ?? 0) > 0 ? "Add follow-up…" : "Ask anything…"
++
+     if (adapter.working() || (options?.queue?.count() ?? 0) > 0)
+       return language.t("ui.promptInput.placeholder.followUp", { slash: "/", at: "@" })
+ 
+@@ -296,7 +306,9 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
+   const submission = createComposerSubmit({
+     adapter,
+     mode,
+-    commands: () => data.location.command.list({ directory: sdk().directory }),
++    // ERPClaw: the chat server refuses Run command (a command template runs !`...` in its text as a shell
++    // command), so the composer knows no server command and sends "/name" as a plain message.
++    commands: () => (ERPCLAW_PLAIN_TEXT ? [] : data.location.command.list({ directory: sdk().directory })),
+     editor: () => editor,
+     queueScroll: () => requestAnimationFrame(() => editor?.scrollIntoView({ block: "nearest" })),
+     addToHistory: (value, mode) => controller.addHistory(value, mode),
+@@ -333,6 +345,8 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
+       restore: restoreHistoryComments,
+     },
+     clientCommand: (text) => {
++      // ERPClaw: no client slash command runs from the composer either; the text is a plain message.
++      if (ERPCLAW_PLAIN_TEXT) return
+       const selected = parseClientSlashCommand(slashCommands(), text)
+ 
+       if (!selected) return
+@@ -586,27 +600,8 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
+       disabled: mode() !== "normal",
+       onSelect: () => controller.attach(),
+     },
+-    {
+-      id: "prompt.mode.toggle",
+-      title: language.t("command.prompt.mode.toggle"),
+-      category: language.t("command.category.session"),
+-      keybind: "mod+shift+x",
+-      onSelect: () => void controller.dispatch({ type: mode() === "normal" ? "mode.shell" : "mode.normal" }),
+-    },
+-    {
+-      id: "prompt.mode.shell",
+-      title: language.t("command.prompt.mode.shell"),
+-      category: language.t("command.category.session"),
+-      disabled: mode() === "shell",
+-      onSelect: () => void controller.dispatch({ type: "mode.shell" }),
+-    },
+-    {
+-      id: "prompt.mode.normal",
+-      title: language.t("command.prompt.mode.normal"),
+-      category: language.t("command.category.session"),
+-      disabled: mode() === "normal",
+-      onSelect: () => void controller.dispatch({ type: "mode.normal" }),
+-    },
++    // ERPClaw: no shell mode commands (prompt.mode.toggle, .shell, .normal): the chat server refuses the
++    // shell routes.
+   ])
+ 
+   // SAFETY: the `model` getter defined on the controller above completes `ComposerModel`.
+diff --git a/packages/app/src/composer/selection.ts b/packages/app/src/composer/selection.ts
+index 623bb5f185..24cb32ccb2 100644
+--- a/packages/app/src/composer/selection.ts
++++ b/packages/app/src/composer/selection.ts
+@@ -16,6 +16,7 @@ import {
+   variantSelectionFrom,
+ } from "@/providers/models/variant"
+ import type { AgentChoices } from "@/providers/models/selection-machine"
++import { ownModel, ownVariant, ownVariantDefaults } from "@/providers/models/erpclaw-own-model"
+ import { useComposerState } from "./persistence"
+ import { useConfiguredModel } from "@/providers/models/configured"
+ import { useGlobal } from "@/runtime/server/runtime"
+@@ -169,11 +170,22 @@ export function createComposerModelSelection(input: {
+       return modelID ? [{ providerID: provider.id, modelID }] : []
+     })[0]
+ 
+-  const key = () => {
++  const key = (): ModelKey | undefined => {
+     if (!configuredModel.ready()) return
+ 
+-    return [prompt.model.current(), input.agent()?.model, configuredModel(), recent(), fallback()].find(
+-      (item): item is ModelKey => !!item && valid(item),
++    // ERPClaw: when the agent names a model, the person's own choice in the composer when the
++    // instance's list holds it, otherwise the agent's own model (providers/models/erpclaw-own-model.ts).
++    return ownModel(
++      input.agent(),
++      valid,
++      () => {
++        const chosen = prompt.model.current()
++        return chosen ? { providerID: chosen.providerID, modelID: chosen.modelID } : undefined
++      },
++      () =>
++        [prompt.model.current(), input.agent()?.model, configuredModel(), recent(), fallback()].find(
++          (item): item is ModelKey => !!item && valid(item),
++        ),
+     )
+   }
+ 
+@@ -265,12 +277,20 @@ export function createComposerModelSelection(input: {
+         const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
+         const prompted = prompt.model.current()
+ 
+-        return resolveModelVariant({
+-          variants: Object.keys(model?.variants ?? {}),
+-          selected: same && prompted && valid(prompted) ? variantSelectionFrom(prompted.variant) : INHERIT_VARIANT,
+-          configured: this.configured(model),
+-          preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
+-        })
++        // ERPClaw: a variant that the settings name for the model, or none; otherwise the model's own
++        // (erpclaw-own-model.ts).
++        return ownVariant(
++          input.agent(),
++          model,
++          resolveModelVariant({
++            variants: Object.keys(model?.variants ?? {}),
++            selected: same && prompted && valid(prompted) ? variantSelectionFrom(prompted.variant) : INHERIT_VARIANT,
++            ...ownVariantDefaults(input.agent(), model, {
++              configured: this.configured(model),
++              preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
++            }),
++          }),
++        )
+       },
+       list() {
+         return Object.keys(current()?.variants ?? {})
+diff --git a/packages/app/src/composer/suggestions/erpclaw-plain-text.test.ts b/packages/app/src/composer/suggestions/erpclaw-plain-text.test.ts
+new file mode 100644
+index 0000000000..c894ac0a46
+--- /dev/null
++++ b/packages/app/src/composer/suggestions/erpclaw-plain-text.test.ts
+@@ -0,0 +1,67 @@
++// ERPClaw: the composer sends typed text as a message and nothing else, and the web app keeps only the
++// commands and panels that call allowed routes of the chat server.
++import { expect, test } from "bun:test"
++import { ERPCLAW_COMMANDS, erpclawCommandAllowed } from "../../shell/commands/erpclaw-commands"
++import type { ComposerPersistedState } from "../types"
++import { createComposerInteractionState, transitionComposer, type ComposerInteractionEvent } from "./machine"
++
++function persisted(value = "", mode?: "normal" | "shell"): ComposerPersistedState {
++  return {
++    prompt: [{ type: "text", content: value, start: 0, end: value.length }],
++    cursor: value.length,
++    context: { items: [] },
++    ...(mode ? { mode } : {}),
++  }
++}
++
++const editing = { ...createComposerInteractionState(), focus: "editor" as const }
++
++test.each(["!", "/", "/owed", "@", "Who owes me @", "!`touch /tmp/x`"])("typing %p opens no list and no shell mode", (value) => {
++  const next = transitionComposer(editing, { type: "input.changed", value }, persisted(value))
++  expect(next.state.popover.type).toBe("closed")
++  expect(next.commands.filter((command) => command.type !== "draft.setText")).toEqual([])
++})
++
++test.each<ComposerInteractionEvent>([{ type: "commands.open" }, { type: "context.open" }, { type: "mode.shell" }])(
++  "%p changes nothing",
++  (event) => {
++    const next = transitionComposer(editing, event, persisted(""))
++    expect(next.state).toBe(editing)
++    expect(next.commands).toEqual([])
++  },
++)
++
++test("only the listed commands stay, and the commands of the context and sources panels", () => {
++  for (const id of [
++    "session.new",
++    "sessions.search",
++    "model.choose",
++    "file.attach",
++    "command.palette",
++  ])
++    expect(erpclawCommandAllowed({ id })).toBe(true)
++  for (const id of [
++    "terminal.toggle",
++    "bottom.toggle",
++    "file.open",
++    "review.toggle",
++    "provider.connect",
++    "mcp.toggle",
++    "config.reload",
++    "project.open",
++    "settings.open",
++    "agent.cycle",
++    "prompt.mode.shell",
++    "session.rename",
++    "session.delete",
++    "session.fork",
++    "session.compact",
++    "session.undo",
++    "session.location.select",
++    "usage.view",
++  ])
++    expect(erpclawCommandAllowed({ id })).toBe(false)
++  expect(erpclawCommandAllowed({ id: "context.toggle", plugin: "context" })).toBe(true)
++  expect(erpclawCommandAllowed({ id: "terminal.open", plugin: "terminal" })).toBe(false)
++  expect(new Set(ERPCLAW_COMMANDS.map((command) => command.id)).size).toBe(ERPCLAW_COMMANDS.length)
++})
+diff --git a/packages/app/src/composer/suggestions/machine.ts b/packages/app/src/composer/suggestions/machine.ts
+index 9d2028b8bb..5118ecf3fd 100644
+--- a/packages/app/src/composer/suggestions/machine.ts
++++ b/packages/app/src/composer/suggestions/machine.ts
+@@ -101,6 +101,11 @@ export type ComposerEditorTransition = {
+ 
+ const CLOSED: ComposerPopoverState = Object.freeze({ type: "closed" })
+ 
++// ERPClaw: typed text stays text. "!" opens no shell mode (the chat server refuses the shell routes), "@" no
++// mention list (files, agents, skills and resources go to refused routes or refused fields of a message) and "/" no
++// command list (the chat server refuses Run command). The pinned paths stay below, unused while this is true.
++const ERPCLAW_PLAIN_TEXT = true
++
+ const NO_COMMANDS: readonly ComposerInteractionCommand[] = Object.freeze([])
+ 
+ const SHELL: ComposerInteractionCommand = Object.freeze({ type: "draft.setMode", mode: "shell" })
+@@ -135,14 +140,17 @@ export function transitionComposer(
+   event: ComposerInteractionEvent,
+   persisted: ComposerPersistedState,
+ ): ComposerEditorTransition {
+-  if (event.type === "input.changed") return inputChanged(state, event.value, event.persist !== false, persisted)
++  if (event.type === "input.changed")
++    return ERPCLAW_PLAIN_TEXT
++      ? plainInput(state, event.value, event.persist !== false)
++      : inputChanged(state, event.value, event.persist !== false, persisted)
+ 
+   if (event.type === "draft.edited")
+     return state.popover.type === "browsing" ? changed({ ...state, popover: CLOSED }) : unchanged(state)
+ 
+-  if (event.type === "commands.open") return openCommands(state, persisted)
++  if (event.type === "commands.open") return ERPCLAW_PLAIN_TEXT ? unchanged(state) : openCommands(state, persisted)
+ 
+-  if (event.type === "context.open") return openContext(state)
++  if (event.type === "context.open") return ERPCLAW_PLAIN_TEXT ? unchanged(state) : openContext(state)
+ 
+   if (event.type === "history.open") return openHistory(state, event)
+ 
+@@ -172,7 +180,8 @@ export function transitionComposer(
+ 
+   if (event.type === "key.down") return keyDown(state, event, selectComposerMode(persisted))
+ 
+-  if (event.type === "mode.shell") return enterShell(state, selectComposerMode(persisted))
++  if (event.type === "mode.shell")
++    return ERPCLAW_PLAIN_TEXT ? unchanged(state) : enterShell(state, selectComposerMode(persisted))
+ 
+   if (event.type === "mode.normal") return leaveShell(state, selectComposerMode(persisted))
+ 
+@@ -201,6 +210,15 @@ export function transitionComposer(
+   return state.focus === "external" ? unchanged(state) : changed({ ...state, focus: "external" })
+ }
+ 
++// ERPClaw: the end of inputChanged, for text that opens nothing.
++function plainInput(state: ComposerInteractionState, value: string, persist: boolean): ComposerEditorTransition {
++  const commands = persist ? [{ type: "draft.setText" as const, value }] : NO_COMMANDS
++
++  if (state.popover.type === "closed" && state.focus === "editor") return unchanged(state, false, commands)
++
++  return changed({ ...state, popover: CLOSED, focus: "editor" }, commands)
++}
++
+ function inputChanged(
+   state: ComposerInteractionState,
+   value: string,
+diff --git a/packages/app/src/home/route.tsx b/packages/app/src/home/route.tsx
+index 653ae94ec1..24fcadf5d5 100644
+--- a/packages/app/src/home/route.tsx
++++ b/packages/app/src/home/route.tsx
+@@ -42,6 +42,8 @@ function HomeOverview() {
+   return <HomeView projects={projects} sessions={sessions} search={search} />
+ }
+ 
++const ERPCLAW_SESSIONS_ONLY = true
++
+ export function HomeView(props: {
+   projects: ReturnType<typeof createHomeProjectsController>
+   sessions: ReturnType<typeof createHomeSessionsController>
+@@ -59,7 +61,9 @@ export function HomeView(props: {
+         bg-v2-background-bg-base shadow-[var(--v2-elevation-raised)]
+       `}
+     >
+-      <Show when={mobile()}>
++      {/* ERPClaw: no projects column, Settings or Help: Add project, the project menus and the settings call
++          routes the chat server refuses. The sessions stay. */}
++      <Show when={!ERPCLAW_SESSIONS_ONLY && mobile()}>
+         <div class="relative z-40 -mb-3 shrink-0 px-3 pt-3">
+           <HomeProjects projects={props.projects} scroll={scroll} dropdown />
+         </div>
+@@ -78,12 +82,14 @@ export function HomeView(props: {
+           `}
+         >
+           <Show when={!mobile()}>
+-            <HomeProjects projects={props.projects} scroll={scroll} />
++            <Show when={!ERPCLAW_SESSIONS_ONLY} fallback={<div />}>
++              <HomeProjects projects={props.projects} scroll={scroll} />
++            </Show>
+           </Show>
+           <HomeSessions sessions={props.sessions} search={props.search} scroll={scroll} />
+         </div>
+       </ScrollView>
+-      <div class="hidden shrink-0 px-3 py-2 md:block lg:hidden">
++      <div class="hidden shrink-0 px-3 py-2 md:block lg:hidden" classList={{ "!hidden": ERPCLAW_SESSIONS_ONLY }}>
+         <HomeUtilityNav
+           class="flex"
+           onOpenSettings={props.projects.utility.settings}
+diff --git a/packages/app/src/home/sessions/view.tsx b/packages/app/src/home/sessions/view.tsx
+index af4e51f2d2..3328ed6d44 100644
+--- a/packages/app/src/home/sessions/view.tsx
++++ b/packages/app/src/home/sessions/view.tsx
+@@ -42,6 +42,9 @@ import {
+ 
+ const SHOW_HOME_SESSION_ARCHIVE = false
+ 
++// ERPClaw: sessions are not renamed or deleted from the browser chat.
++const ERPCLAW_NO_SESSION_EDIT = true
++
+ const HOME_SECTION_LABEL = "text-v2-text-text-muted [font-weight:440]"
+ 
+ const HOME_SESSION_SEARCH_RESULTS_ID = "home-session-search-results"
+@@ -857,11 +860,14 @@ function HomeSessionRow(
+             // closing the menu restores focus to the row instead.
+             onCloseAutoFocus={(event) => event.preventDefault()}
+           >
+-            <Menu.Item
+-              onSelect={() => props.onRowEvent({ type: "rename.start", sessionID: sessionID(), title: title() })}
+-            >
+-              {props.language.t("common.rename")}
+-            </Menu.Item>
++            {/* ERPClaw: no Rename or Delete (PATCH and DELETE /api/session/:sessionID are refused). */}
++            <Show when={!ERPCLAW_NO_SESSION_EDIT}>
++              <Menu.Item
++                onSelect={() => props.onRowEvent({ type: "rename.start", sessionID: sessionID(), title: title() })}
++              >
++                {props.language.t("common.rename")}
++              </Menu.Item>
++            </Show>
+             <Menu.Item
+               disabled={props.isExportingSession(props.server, props.record.session)}
+               onSelect={() => props.onExportSession(props.server, props.record.session)}
+@@ -869,10 +875,12 @@ function HomeSessionRow(
+               {props.language.t("common.export")}…
+             </Menu.Item>
+             <SessionReadMenuItem server={props.server} session={props.record.session} />
+-            <Menu.Separator />
+-            <Menu.Item onSelect={() => props.onDeleteSession(props.server, props.record.session)}>
+-              {props.language.t("common.delete")}…
+-            </Menu.Item>
++            <Show when={!ERPCLAW_NO_SESSION_EDIT}>
++              <Menu.Separator />
++              <Menu.Item onSelect={() => props.onDeleteSession(props.server, props.record.session)}>
++                {props.language.t("common.delete")}…
++              </Menu.Item>
++            </Show>
+           </Menu.Content>
+         </Menu.Portal>
+       </Menu>
+diff --git a/packages/app/src/new-session/view.tsx b/packages/app/src/new-session/view.tsx
+index 5ccff1e8ab..c2076b2d6d 100644
+--- a/packages/app/src/new-session/view.tsx
++++ b/packages/app/src/new-session/view.tsx
+@@ -51,6 +51,8 @@ import {
+   type WordmarkEvent,
+ } from "./wordmark-machine"
+ 
++const ERPCLAW_ONE_FOLDER = true
++
+ const providerTipDismissalDuration = 30 * 24 * 60 * 60 * 1000
+ 
+ export const WorkspaceOnboardingSchema = Persistence.struct({
+@@ -121,7 +123,9 @@ export function NewSessionView(props: {
+                 <div class="relative z-10">
+                   <Composer model={props.composer} />
+                 </div>
+-                <Show when={props.project.selected()}>
++                {/* ERPClaw: one folder: no project, workspace or worktree choice (the folder list, other
++                    folders and new worktrees are refused by the chat server). */}
++                <Show when={ERPCLAW_ONE_FOLDER ? undefined : props.project.selected()}>
+                   {(project) => (
+                     <NewSessionLocation
+                       project={project()}
+@@ -134,7 +138,7 @@ export function NewSessionView(props: {
+                   )}
+                 </Show>
+               </div>
+-              <Show when={props.project.empty()}>
++              <Show when={!ERPCLAW_ONE_FOLDER && props.project.empty()}>
+                 <PromptProjectAddButton controller={props.project} />
+               </Show>
+             </div>
+diff --git a/packages/app/src/providers/models/erpclaw-own-model.test.ts b/packages/app/src/providers/models/erpclaw-own-model.test.ts
+new file mode 100644
+index 0000000000..38dd670eaa
+--- /dev/null
++++ b/packages/app/src/providers/models/erpclaw-own-model.test.ts
+@@ -0,0 +1,96 @@
++// ERPClaw: the web app sends the person's own listed choice, or the chat's own default model
++// (erpclaw-own-model.ts).
++import { expect, test } from "bun:test"
++import { resolveModelVariant, INHERIT_VARIANT, variantSelectionFrom } from "./variant"
++import { ERPCLAW_OWN_MODEL, ownModel, ownVariant, ownVariantDefaults, sameModel } from "./erpclaw-own-model"
++
++// The erpclaw agent of a customer instance (chatside/customer-opencode.json: anthropic/claude-haiku-5-5#high), as
++// the web app lists it (normalizeAgentList), and the models of its narrowed model list (the chat server's answer of
++// GET /api/model: Claude Haiku 5.5 and Claude Sonnet 5.5, each with the one variant the settings name for it).
++const erpclaw = { model: { providerID: "anthropic", modelID: "claude-haiku-5-5" }, variant: "high" }
++const haiku = { id: "claude-haiku-5-5", provider: { id: "anthropic" }, variants: { high: {} } }
++const sonnet = { id: "claude-sonnet-5-5", provider: { id: "anthropic" }, variants: { high: {} } }
++type Listed = { id: string; provider: { id: string }; variants: object }
++const sonnetRef = { providerID: "anthropic", modelID: "claude-sonnet-5-5" }
++// Models that the list does not hold: the OpenRouter "Claude Sonnet 5.5" row (a 403), the first model of the
++// first connected provider, another Anthropic model, and the OpenRouter model the settings list without a key.
++const openrouterSonnet = { providerID: "openrouter", modelID: "anthropic/claude-sonnet-5.5" }
++const firstOfFirstProvider = { providerID: "openrouter", modelID: "openai/gpt-6.1-terra" }
++const opus = { providerID: "anthropic", modelID: "claude-opus-5-5" }
++const qwen = { providerID: "openrouter", modelID: "qwen/qwen3.5-9b" }
++const list = [erpclaw.model, sonnetRef]
++const valid = (model: { providerID: string; modelID: string }) => list.some((item) => sameModel(item, model))
++
++test("the composer sends the person's listed choice or the agent's own model, with a variant the settings name", () => {
++  expect(ERPCLAW_OWN_MODEL).toBe(true)
++  const never = () => {
++    throw new Error("the pin's choice is not read while the agent names a model")
++  }
++  // No choice: the agent's own model (Haiku). A choice the list holds: that choice (Sonnet, or Haiku again).
++  expect(ownModel(erpclaw, valid, () => undefined, never)).toEqual(erpclaw.model)
++  expect(ownModel(erpclaw, valid, () => sonnetRef, never)).toEqual(sonnetRef)
++  expect(ownModel(erpclaw, valid, () => erpclaw.model, never)).toEqual(erpclaw.model)
++  // A choice the list does not hold (a stored or stale one): the agent's own model, never that choice.
++  for (const chosen of [openrouterSonnet, firstOfFirstProvider, opus, qwen])
++    expect([chosen, ownModel(erpclaw, valid, () => chosen, never)]).toEqual([chosen, erpclaw.model])
++  // Until the list holds the agent's own model, no model: never another one.
++  expect(ownModel(erpclaw, () => false, () => sonnetRef, never)).toBeUndefined()
++  // An agent that names no model (a built-in agent, which the server refuses) keeps the pin's choice.
++  expect(ownModel({}, valid, () => sonnetRef, () => firstOfFirstProvider)).toEqual(firstOfFirstProvider)
++  expect(ownModel(undefined, valid, () => sonnetRef, () => openrouterSonnet)).toEqual(openrouterSonnet)
++
++  // The defaults when no variant was chosen: the model's own (the agent's with the agent's model, the first that the
++  // settings name for another), and a stored preference only when the settings name it for the model.
++  const defaults = (model: Listed | undefined, configured?: string, preferred?: string) =>
++    ownVariantDefaults(erpclaw, model, { configured, preferred })
++  expect(defaults(haiku, "high")).toEqual({ configured: "high", preferred: undefined })
++  expect(defaults(sonnet)).toEqual({ configured: "high", preferred: undefined })
++  expect(defaults(sonnet, undefined, "high")).toEqual({ configured: "high", preferred: "high" })
++  expect(defaults(sonnet, undefined, "default")).toEqual({ configured: "high", preferred: "default" })
++  expect(defaults(sonnet, undefined, "max")).toEqual({ configured: "high", preferred: undefined })
++  expect(defaults({ ...sonnet, variants: {} })).toEqual({ configured: undefined, preferred: undefined })
++  expect(defaults(undefined, undefined, "max")).toEqual({ configured: undefined, preferred: "max" })
++  expect(ownVariantDefaults({}, sonnet, { configured: undefined, preferred: "max" })).toEqual({
++    configured: undefined,
++    preferred: "max",
++  })
++
++  // The variant, as both composers resolve it: the person's when the settings name it for the model, the person's
++  // Default (none), or the model's own; a variant the settings do not name is never sent.
++  const resolve = (model: Listed, chosen: string | null | undefined, preferred?: string) =>
++    ownVariant(
++      erpclaw,
++      model,
++      resolveModelVariant({
++        variants: Object.keys(model.variants),
++        selected: chosen === undefined ? INHERIT_VARIANT : variantSelectionFrom(chosen),
++        // The pin's configured variant: the agent's own with the agent's model (getConfiguredAgentVariant).
++        ...defaults(model, model === haiku ? erpclaw.variant : undefined, preferred),
++      }),
++    )
++  for (const model of [haiku, sonnet]) {
++    expect([model.id, resolve(model, undefined)]).toEqual([model.id, "high"])
++    expect([model.id, resolve(model, "high")]).toEqual([model.id, "high"])
++    expect([model.id, resolve(model, null)]).toEqual([model.id, undefined])
++    expect([model.id, resolve(model, undefined, "default")]).toEqual([model.id, undefined])
++    for (const other of ["none", "low", "medium", "xhigh", "max"]) {
++      // A stored choice of a variant that the list does not name (the variant control offers none) resolves to none.
++      expect([model.id, other, resolve(model, other)]).toEqual([model.id, other, undefined])
++      // A variant stored as the person's preference for this model (models.variant) that the settings do not name is
++      // not sent either: the model's own is.
++      expect([model.id, other, resolve(model, undefined, other)]).toEqual([model.id, other, "high"])
++    }
++  }
++  // A variant that the settings do not name for the model: the agent's own with the agent's model, none with another.
++  expect(ownVariant(erpclaw, haiku, "max")).toBe("high")
++  expect(ownVariant(erpclaw, sonnet, "max")).toBeUndefined()
++  expect(ownVariant(erpclaw, sonnet, "high")).toBe("high")
++  expect(ownVariant(erpclaw, sonnet, undefined)).toBeUndefined()
++  // An agent that names no model, or no model yet: the pin's variant.
++  expect(ownVariant({}, haiku, "max")).toBe("max")
++  expect(ownVariant(erpclaw, undefined, "max")).toBe("max")
++
++  expect(sameModel(erpclaw.model, { providerID: "anthropic", modelID: "claude-haiku-5-5" })).toBe(true)
++  expect(sameModel(erpclaw.model, { providerID: "openrouter", modelID: "claude-haiku-5-5" })).toBe(false)
++  expect(sameModel(erpclaw.model, undefined)).toBe(false)
++})
+diff --git a/packages/app/src/providers/models/erpclaw-own-model.ts b/packages/app/src/providers/models/erpclaw-own-model.ts
+new file mode 100644
+index 0000000000..c1b6d443a9
+--- /dev/null
++++ b/packages/app/src/providers/models/erpclaw-own-model.ts
+@@ -0,0 +1,98 @@
++// ERPClaw: the web app sends the person's own choice
++// from the instance's list, or the chat's own default model.
++//
++// The chat server admits a body's model only when the server's own settings name it (patch 15's model check,
++// packages/server/src/erpclaw-allow-list.ts settingsModels), and the variant only when they name it for that model.
++// The chat has one agent, erpclaw (chatside/settings.py `default_agent`; the server refuses another one), and its
++// `model` is the instance's own default model with its variant (chatside/customer-opencode.json: Claude Haiku 5.5,
++// with Claude Sonnet 5.5 listed beside it). The pin's composer takes a model from many places: the model picker, which
++// listed every model of every connected provider (the OpenRouter row "Claude Sonnet 5.5" was refused),
++// a recent model, a stored session choice, the first model of the first connected provider, the
++// variant control and a stored variant preference.
++//
++// The instance's list: the server's answer of the model list (`GET /api/model`, a settings answer) holds only the
++// models that a person may choose, each with only the variants that the settings name for it
++// (erpclaw-allow-list.ts offeredModels and offeredAnswer). That answer is the web app's catalog, so the picker lists
++// those models only, and a model is on the list when the catalog holds it (`valid`, as the composer checks a model).
++//
++// So when the current agent names a model, the composer sends the person's own choice (the composer's draft, or the
++// session's stored choice) when the list holds it, and otherwise the agent's own model; never a model that the pin
++// would take from elsewhere. The variant is the person's when the settings name it for that model (the catalog's
++// variants of it), or none (the person's Default); otherwise the model's own: the agent's variant with the agent's
++// model, and with another model the first variant that the settings name for it. The composer's chips show what is
++// sent. An agent that names no model (a built-in agent, which the server refuses) keeps the pin's choice.
++export const ERPCLAW_OWN_MODEL = true
++
++type ModelRef = { readonly providerID: string; readonly modelID: string }
++
++/** An agent as the web app lists it (normalizeAgentList): its own model and variant, if it names them. */
++type OwnAgent = { readonly model?: ModelRef; readonly variant?: string }
++
++/** A model of the catalog (useModels): its provider, its id and its variants (by name). */
++type CatalogModel = { readonly id: string; readonly provider: { readonly id: string }; readonly variants?: object }
++
++/** Whether two model references name the same model of the same provider. */
++export function sameModel(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
++  return !!a && !!b && a.providerID === b.providerID && a.modelID === b.modelID
++}
++
++function refOf(model: CatalogModel): ModelRef {
++  return { providerID: model.provider.id, modelID: model.id }
++}
++
++/** The variants of a catalog model: with the narrowed model list, the ones that the settings name for it. */
++function variantsOf(model: CatalogModel): string[] {
++  return Object.keys(model.variants ?? {})
++}
++
++/**
++ * The model the composer sends. When the agent names a model: the person's own choice (`chosen`) when the instance's
++ * list holds it (`valid`), otherwise the agent's own model (none while the list does not hold it yet: never another
++ * one). When the agent names no model: the pin's choice (`pin`).
++ */
++export function ownModel<T extends ModelRef>(
++  agent: OwnAgent | undefined,
++  valid: (model: ModelRef) => boolean,
++  chosen: () => T | undefined,
++  pin: () => T | undefined,
++): ModelRef | T | undefined {
++  if (!ERPCLAW_OWN_MODEL || !agent?.model) return pin()
++  const choice = chosen()
++  if (choice && valid(choice)) return choice
++  return valid(agent.model) ? agent.model : undefined
++}
++
++/**
++ * The defaults of the variant resolution (resolveModelVariant) when the agent names a model: the person's stored
++ * preference for the model (models.variant) only when the settings name it for that model (or it is the Default),
++ * and the model's own variant as the configured one: the agent's variant with the agent's model, otherwise the first
++ * variant that the settings name for the model.
++ */
++export function ownVariantDefaults(
++  agent: OwnAgent | undefined,
++  model: CatalogModel | undefined,
++  input: { readonly configured: string | undefined; readonly preferred: string | undefined },
++): { configured: string | undefined; preferred: string | undefined } {
++  if (!ERPCLAW_OWN_MODEL || !agent?.model || !model) return { ...input }
++  const named = variantsOf(model)
++  const preferred =
++    input.preferred === undefined || input.preferred === "default" || named.includes(input.preferred)
++      ? input.preferred
++      : undefined
++  return { configured: input.configured ?? named[0], preferred }
++}
++
++/**
++ * The variant the composer sends with a model: the resolved variant when the settings name it for that model, or none
++ * (the person's Default); otherwise the agent's own variant with the agent's model, and none with another model. When
++ * the agent names no model: the resolved variant.
++ */
++export function ownVariant(
++  agent: OwnAgent | undefined,
++  model: CatalogModel | undefined,
++  resolved: string | undefined,
++): string | undefined {
++  if (!ERPCLAW_OWN_MODEL || !agent?.model || !model) return resolved
++  if (resolved === undefined || variantsOf(model).includes(resolved)) return resolved
++  return sameModel(agent.model, refOf(model)) ? agent.variant : undefined
++}
+diff --git a/packages/app/src/providers/models/select-dialog.tsx b/packages/app/src/providers/models/select-dialog.tsx
+index a07ba432a4..029944283d 100644
+--- a/packages/app/src/providers/models/select-dialog.tsx
++++ b/packages/app/src/providers/models/select-dialog.tsx
+@@ -68,6 +68,14 @@ import "@/settings/settings.css"
+ import "@/shell/commands/dialog.css"
+ import "./select-dialog.css"
+ 
++// ERPClaw: the model list only; managing models and connecting providers are refused by the chat server.
++const ERPCLAW_MODEL_LIST_ONLY = true
++
++// ERPClaw: the model list is the instance's own list (the chat server's narrowed answer of the model list,
++// erpclaw-own-model.ts), so the picker lists every model of it. The pin's visibility rule (the newest of each family
++// released in the last six months, or free) would hide a listed model by its release date.
++const ERPCLAW_EVERY_LISTED_MODEL = true
++
+ const MobilePanelDrawer = lazy(async () => {
+   const { MobilePanelDrawer } = await import("@/shell/mobile-panel-drawer")
+ 
+@@ -430,15 +438,19 @@ function ModelDrawer(props: {
+                 />
+               </div>
+               <div data-slot="model-selector-actions" class="flex flex-col gap-2">
+-                <Button
+-                  variant="ghost"
+-                  class="w-full !h-10 !justify-start"
+-                  icon="outline-sliders"
+-                  onClick={() => dispatch({ type: "action.selected", action: "manage" })}
+-                >
+-                  {language.t("dialog.model.manage")}
+-                </Button>
+-                <Show when={props.onConnect}>
++                {/* ERPClaw: no Manage models and no Connect an integration: the settings and the provider
++                    sign-in call routes the chat server refuses. */}
++                <Show when={!ERPCLAW_MODEL_LIST_ONLY}>
++                  <Button
++                    variant="ghost"
++                    class="w-full !h-10 !justify-start"
++                    icon="outline-sliders"
++                    onClick={() => dispatch({ type: "action.selected", action: "manage" })}
++                  >
++                    {language.t("dialog.model.manage")}
++                  </Button>
++                </Show>
++                <Show when={!ERPCLAW_MODEL_LIST_ONLY && props.onConnect}>
+                   <Button
+                     variant="ghost"
+                     class="w-full !h-10 !justify-start"
+@@ -480,7 +492,7 @@ function createModelSelectorController(input: {
+   const allModels = createMemo(() =>
+     model
+       .list()
+-      .filter((item) => model.visible({ modelID: item.id, providerID: item.provider.id }))
++      .filter((item) => ERPCLAW_EVERY_LISTED_MODEL || model.visible({ modelID: item.id, providerID: item.provider.id }))
+       .filter((item) => (input.provider() ? item.provider.id === input.provider() : true)),
+   )
+ 
+@@ -1008,7 +1020,8 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
+             onQuery={setSearch}
+             placeholder={language.t("dialog.model.search.placeholder")}
+             trailing={
+-              <>
++              // ERPClaw: no Connect an integration and no Manage models (see above).
++              <Show when={!ERPCLAW_MODEL_LIST_ONLY}>
+                 <Tooltip
+                   placement="top"
+                   gutter={4}
+@@ -1030,7 +1043,7 @@ export function DialogSelectModel(props: { provider?: string; model?: ModelState
+                     onClick={manage}
+                   />
+                 </Tooltip>
+-              </>
++              </Show>
+             }
+             items={rows()}
+             key={(row) => row.id}
+diff --git a/packages/app/src/providers/models/selection.tsx b/packages/app/src/providers/models/selection.tsx
+index 93591a5e8f..9e119de447 100644
+--- a/packages/app/src/providers/models/selection.tsx
++++ b/packages/app/src/providers/models/selection.tsx
+@@ -42,6 +42,7 @@ import { normalizeAgentList } from "@/runtime/server/global-sync/utils"
+ import { useServerSDK } from "@/runtime/server/client"
+ import { ScopedKey, type ServerScope } from "@/runtime/server/scope"
+ import { useConfiguredModel } from "./configured"
++import { ownModel, ownVariant, ownVariantDefaults } from "./erpclaw-own-model"
+ 
+ const ModelKeySchema = Schema.Struct({
+   providerID: Schema.String,
+@@ -464,10 +465,16 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+     const key = createMemo<ModelKey | undefined>(() => {
+       if (!configuredModel.ready()) return
+ 
++      // ERPClaw: when the agent names a model, the person's own choice (the draft's or the session's)
++      // when the instance's list holds it, otherwise the agent's own model (erpclaw-own-model.ts).
+       // Catalog availability must not replace a user's choice with a default on the next submission.
+-      return (
+-        selectChosenModel(scope(), durable(), agent.current()?.name) ??
+-        firstModel(() => agent.current()?.model, fallback)
++      return ownModel(
++        agent.current(),
++        validModel,
++        () => selectChosenModel(scope(), durable(), agent.current()?.name),
++        () =>
++          selectChosenModel(scope(), durable(), agent.current()?.name) ??
++          firstModel(() => agent.current()?.model, fallback),
+       )
+     })
+ 
+@@ -638,12 +645,20 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+           const model = item ? models.find(item) : current()
+           const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
+ 
+-          return resolveModelVariant({
+-            variants: Object.keys(model?.variants ?? {}),
+-            selected: same ? selectVariant(scope(), durable(), agent.current()?.name, validModel) : INHERIT_VARIANT,
+-            configured: configured(model),
+-            preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
+-          })
++          // ERPClaw: a variant that the settings name for the model, or none; otherwise the model's own
++          // (erpclaw-own-model.ts).
++          return ownVariant(
++            agent.current(),
++            model,
++            resolveModelVariant({
++              variants: Object.keys(model?.variants ?? {}),
++              selected: same ? selectVariant(scope(), durable(), agent.current()?.name, validModel) : INHERIT_VARIANT,
++              ...ownVariantDefaults(agent.current(), model, {
++                configured: configured(model),
++                preferred: model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined,
++              }),
++            }),
++          )
+         },
+         list() {
+           const item = current()
+diff --git a/packages/app/src/session/header/session-header-actions.tsx b/packages/app/src/session/header/session-header-actions.tsx
+index 5305229d77..16daa2ccc2 100644
+--- a/packages/app/src/session/header/session-header-actions.tsx
++++ b/packages/app/src/session/header/session-header-actions.tsx
+@@ -20,7 +20,8 @@ export function SessionReviewToggle(props: { onToggle: () => void; glyph?: (fill
+       state={{
+         reviewLabel: language.t("command.review.toggle"),
+         reviewKeybind: command.keybindParts("review.toggle"),
+-        reviewVisible: true,
++        // ERPClaw: no review toggle: the review and file panels are gone (gui-plugins/src/renderer.ts).
++        reviewVisible: false,
+         reviewOpened: view().side.opened(),
+         onReviewToggle: props.onToggle,
+         reviewGlyph: props.glyph,
+diff --git a/packages/app/src/session/session-identity-header.tsx b/packages/app/src/session/session-identity-header.tsx
+index 600cd3204c..1d0e30958e 100644
+--- a/packages/app/src/session/session-identity-header.tsx
++++ b/packages/app/src/session/session-identity-header.tsx
+@@ -433,11 +433,14 @@ export function SessionLocation(props: {
+                 </Menu.Sub>
+               )}
+             </Show>
+-            <Menu.Separator />
+-            <Menu.Item disabled={!props.project} onSelect={openProjectSettings}>
+-              <Icon name="settings-gear" class="text-v2-icon-icon-muted" />
+-              {language.t("project.settings.title")}
+-            </Menu.Item>
++            {/* ERPClaw: no Edit project: the project settings call routes the chat server refuses. */}
++            <Show when={false}>
++              <Menu.Separator />
++              <Menu.Item disabled={!props.project} onSelect={openProjectSettings}>
++                <Icon name="settings-gear" class="text-v2-icon-icon-muted" />
++                {language.t("project.settings.title")}
++              </Menu.Item>
++            </Show>
+           </Menu.Content>
+         </Menu.Portal>
+       </Menu>
+diff --git a/packages/app/src/session/timeline/message-timeline.tsx b/packages/app/src/session/timeline/message-timeline.tsx
+index 591a7b843b..23e0327472 100644
+--- a/packages/app/src/session/timeline/message-timeline.tsx
++++ b/packages/app/src/session/timeline/message-timeline.tsx
+@@ -41,6 +41,9 @@ import { SessionHeaderSpacer } from "@/session/header/session-header"
+ import { SessionHeaderGap } from "@/session/header/drag-area"
+ import { SessionWorkingIndicator } from "@/session/header/session-working-indicator"
+ 
++// ERPClaw: sessions are not renamed or deleted from the browser chat.
++const ERPCLAW_NO_SESSION_EDIT = true
++
+ type BlockingTask = { type: "shell"; partID: string; id?: string; label?: string; started: number }
+ 
+ type SessionBackground = {
+@@ -721,14 +724,20 @@ function MessageTimelineView(
+                           props.title.menuClosed()
+                         }}
+                       >
+-                        <Menu.Item onSelect={props.title.chooseRename}>{language.t("common.rename")}</Menu.Item>
++                        {/* ERPClaw: Export only (it reads the session and its messages); no Rename or
++                            Delete (PATCH and DELETE /api/session/:sessionID are refused by the chat server). */}
++                        <Show when={!ERPCLAW_NO_SESSION_EDIT}>
++                          <Menu.Item onSelect={props.title.chooseRename}>{language.t("common.rename")}</Menu.Item>
++                        </Show>
+                         <Menu.Item disabled={props.action.exporting(id)} onSelect={() => props.action.export(id)}>
+                           {language.t("common.export")}…
+                         </Menu.Item>
+-                        <Menu.Separator />
+-                        <Menu.Item onSelect={() => props.action.showDelete(id)}>
+-                          {language.t("common.delete")}…
+-                        </Menu.Item>
++                        <Show when={!ERPCLAW_NO_SESSION_EDIT}>
++                          <Menu.Separator />
++                          <Menu.Item onSelect={() => props.action.showDelete(id)}>
++                            {language.t("common.delete")}…
++                          </Menu.Item>
++                        </Show>
+                       </Menu.Content>
+                     </Menu.Portal>
+                   </Menu>
+diff --git a/packages/app/src/shell/commands/command.tsx b/packages/app/src/shell/commands/command.tsx
+index 7c916ee63a..e0e5db094b 100644
+--- a/packages/app/src/shell/commands/command.tsx
++++ b/packages/app/src/shell/commands/command.tsx
+@@ -11,6 +11,7 @@ import { keybindRenames } from "@/settings/keybinds/migration"
+ import en from "@/runtime/i18n/en"
+ import { Persist, persisted } from "@/runtime/persistence/storage"
+ import { INITIAL_KEYBIND_SUSPEND_STATE, selectKeybindsSuspended, transitionKeybindSuspend } from "./suspend-machine"
++import { erpclawCommandAllowed } from "./erpclaw-commands"
+ 
+ const IS_MAC = typeof navigator !== "undefined" && /(Mac|iPod|iPhone|iPad)/.test(navigator.platform)
+ 
+@@ -412,6 +413,9 @@ export const { use: useCommand, provider: CommandProvider } = createSimpleContex
+ 
+       for (const reg of activeCommandRegistrations(store.registrations)) {
+         for (const opt of reg.options()) {
++          // ERPClaw: only the commands of erpclaw-commands.ts.
++          if (!erpclawCommandAllowed(opt)) continue
++
+           if (seen.has(opt.id)) {
+             if (import.meta.env.DEV && !warnedDuplicates.has(opt.id)) {
+               warnedDuplicates.add(opt.id)
+diff --git a/packages/app/src/shell/commands/dialog.tsx b/packages/app/src/shell/commands/dialog.tsx
+index d947598048..9e649428c5 100644
+--- a/packages/app/src/shell/commands/dialog.tsx
++++ b/packages/app/src/shell/commands/dialog.tsx
+@@ -21,6 +21,9 @@ import { createCommandPaletteSearch, matchesCommandPaletteEntry } from "./search
+ import "./dialog.css"
+ import "../palette-menu.css"
+ 
++// ERPClaw: the palette lists the allowed commands and the sessions only.
++const ERPCLAW_COMMANDS_AND_SESSIONS = true
++
+ export { matchesCommandPaletteEntry }
+ 
+ function groupKey(entry: CommandPaletteEntry) {
+@@ -36,7 +39,8 @@ export function DialogCommandPalette(props: { onOpenFile?: (path: string) => voi
+     return [
+       ...palette.commandEntries().filter((entry) => matchesCommandPaletteEntry(entry, q)),
+       ...palette.sessions.items(q),
+-      ...palette.settings.items(q),
++      // ERPClaw: no settings entries (the settings page is gone).
++      ...(ERPCLAW_COMMANDS_AND_SESSIONS ? [] : palette.settings.items(q)),
+     ]
+   }
+ 
+@@ -44,16 +48,21 @@ export function DialogCommandPalette(props: { onOpenFile?: (path: string) => voi
+     <CommandPaletteView
+       placeholder={palette.language.t("palette.search.placeholder")}
+       items={items}
+-      sources={[
+-        palette.sessions.search,
+-        async (query, signal) => {
+-          if (!query) return palette.recentFileEntries()
+-          const files = await palette.file.searchFiles(query, { signal })
+-          const category = palette.language.t("palette.group.files")
++      // ERPClaw: no file search (GET /api/fs/find is refused by the chat server); sessions only.
++      sources={
++        ERPCLAW_COMMANDS_AND_SESSIONS
++          ? [palette.sessions.search]
++          : [
++              palette.sessions.search,
++              async (query, signal) => {
++                if (!query) return palette.recentFileEntries()
++                const files = await palette.file.searchFiles(query, { signal })
++                const category = palette.language.t("palette.group.files")
+ 
+-          return files.map((path) => createCommandPaletteFileEntry(path, category))
+-        },
+-      ]}
++                return files.map((path) => createCommandPaletteFileEntry(path, category))
++              },
++            ]
++      }
+       highlight={palette.highlight}
+       select={palette.select}
+       close={palette.close}
+diff --git a/packages/app/src/shell/commands/erpclaw-commands.ts b/packages/app/src/shell/commands/erpclaw-commands.ts
+new file mode 100644
+index 0000000000..0730b8435f
+--- /dev/null
++++ b/packages/app/src/shell/commands/erpclaw-commands.ts
+@@ -0,0 +1,33 @@
++// ERPClaw: the commands of the web app that reach only allowed routes of the chat server
++// (packages/server/src/erpclaw-allow-list.ts). Every other command leaves the palette, the keyboard shortcuts and the
++// slash list, so no command calls a refused route. One line each, with its reason. Commands of the built-in panels
++// that stay (gui-plugins/src/renderer.ts) stay too.
++
++export const ERPCLAW_COMMANDS: ReadonlyArray<{ readonly id: string; readonly why: string }> = [
++  { id: "command.palette", why: "the command list itself" },
++  { id: "session.new", why: "New session (POST /api/session)" },
++  { id: "sessions.search", why: "search the sessions (GET /api/session)" },
++  { id: "session.search", why: "find text in the messages shown" },
++  { id: "input.focus", why: "focus the composer" },
++  { id: "message.next", why: "go to the next message" },
++  { id: "message.previous", why: "go to the previous message" },
++  { id: "session.next.unseen", why: "go to the next session with news" },
++  { id: "session.previous.unseen", why: "go to the previous session with news" },
++  { id: "session.question.back", why: "the question dock's back step" },
++  { id: "model.choose", why: "the model list (GET /api/model, POST /api/session/:sessionID/model)" },
++  { id: "model.variant.cycle", why: "the model variant of the next message" },
++  { id: "file.attach", why: "attach a file from the browser, sent as a data: address" },
++  { id: "tab.close", why: "close the tab" },
++  { id: "home.toggle", why: "the home page with the session list" },
++]
++
++/** The built-in panels whose own commands stay (the panels of gui-plugins/src/renderer.ts). */
++export const ERPCLAW_COMMAND_PLUGINS: ReadonlyArray<string> = ["context", "sources"]
++
++const allowed = new Set(ERPCLAW_COMMANDS.map((command) => command.id))
++
++export function erpclawCommandAllowed(option: { readonly id: string; readonly plugin?: string }) {
++  if (option.plugin !== undefined) return ERPCLAW_COMMAND_PLUGINS.includes(option.plugin)
++
++  return allowed.has(option.id)
++}
+diff --git a/packages/app/src/shell/routes/routes.tsx b/packages/app/src/shell/routes/routes.tsx
+index 56a1512c15..dce8dde050 100644
+--- a/packages/app/src/shell/routes/routes.tsx
++++ b/packages/app/src/shell/routes/routes.tsx
+@@ -1,4 +1,4 @@
+-import { Route, useParams } from "@solidjs/router"
++import { Navigate, Route, useParams } from "@solidjs/router"
+ import { createMemo, lazy, Show, Suspense, type ParentProps } from "solid-js"
+ import { Home } from "@/home/route"
+ import { ServerProvider } from "@/runtime/server/current"
+@@ -20,6 +20,8 @@ const loadSessionRoute = () => Promise.all([import("@/session/route"), File.prel
+ 
+ const DraftRoute = lazy(() => import("@/new-session/route").then((module) => ({ default: module.DraftRoute })))
+ 
++const ERPCLAW_NO_SETTINGS = true
++
+ const SettingsScreen = lazy(() => import("@/settings/shell").then((module) => ({ default: module.SettingsScreen })))
+ 
+ const ConnectServerScreen = lazy(() =>
+@@ -54,7 +56,8 @@ export function AppRoutes() {
+   return (
+     <Route component={AppLayout}>
+       <Route path="/" component={Home} />
+-      <Route path="/settings" component={SettingsScreen} />
++      {/* ERPClaw: no settings page: its controls call routes the chat server refuses. */}
++      <Route path="/settings" component={ERPCLAW_NO_SETTINGS ? () => <Navigate href="/" /> : SettingsScreen} />
+       <Route
+         path="/server/:serverKey/session/:id"
+         component={() => (
+diff --git a/packages/app/src/shell/routes/session-ui-provider.tsx b/packages/app/src/shell/routes/session-ui-provider.tsx
+index 71fad9ef94..df55b4a18b 100644
+--- a/packages/app/src/shell/routes/session-ui-provider.tsx
++++ b/packages/app/src/shell/routes/session-ui-provider.tsx
+@@ -200,7 +200,8 @@ export function SessionUIProvider(
+   const config = useQuery(() => ({
+     queryKey: [serverSDK.scope, "session-ui-config", directory()],
+     enabled: serverSDK.connection.status() === "connected",
+-    queryFn: () => serverSDK.api.config.get({ location: { directory: directory() } }),
++    // ERPClaw: the chat server refuses GET /api/config, so the session view reads no configuration document.
++    queryFn: () => Promise.resolve([] as Awaited<ReturnType<typeof serverSDK.api.config.get>>),
+   }))
+ 
+   onCleanup(
+diff --git a/packages/app/src/shell/shell.tsx b/packages/app/src/shell/shell.tsx
+index bc223771e5..92be328da4 100644
+--- a/packages/app/src/shell/shell.tsx
++++ b/packages/app/src/shell/shell.tsx
+@@ -28,6 +28,8 @@ import { createPanelMotion, guardClosingFocus, panelOpacity, setPanelResizing }
+ import { createSidebarPeek } from "@/shell/sidebar-peek"
+ import { windowDragEnabled } from "@/session/header/drag-area"
+ 
++const ERPCLAW_HORIZONTAL_TABS = true
++
+ type SidebarPose = { closed: number; peek: number | undefined }
+ 
+ export const sidebarToggleCommand = { id: "sidebar.toggle", keybind: "mod+shift+b" }
+@@ -58,7 +60,9 @@ export default function Layout(props: ParentProps) {
+     tabsPanel: undefined,
+   })
+ 
+-  const verticalTabs = () => preferences.appearance.tabLayout() !== "horizontal" && !mobile()
++  // ERPClaw: horizontal tabs only. The vertical layouts bring the project sidebar and the inbox, whose
++  // menus call routes the chat server refuses; the layout setting is gone with the settings page.
++  const verticalTabs = () => !ERPCLAW_HORIZONTAL_TABS && preferences.appearance.tabLayout() !== "horizontal" && !mobile()
+ 
+   const organizedSidebar = () =>
+     preferences.appearance.tabLayout() === "vertical" && preferences.general.sidebarOrganize() !== "list"
+diff --git a/packages/app/src/shell/titlebar/tab-nav.tsx b/packages/app/src/shell/titlebar/tab-nav.tsx
+index d49800f67f..6454576b65 100644
+--- a/packages/app/src/shell/titlebar/tab-nav.tsx
++++ b/packages/app/src/shell/titlebar/tab-nav.tsx
+@@ -30,6 +30,9 @@ import {
+ } from "./tab-rename-machine"
+ import "./tab-nav.css"
+ 
++// ERPClaw: sessions are not renamed or deleted from the browser chat.
++const ERPCLAW_NO_SESSION_EDIT = true
++
+ // MouseEvent.button uses 1 for the middle/wheel button.
+ const MIDDLE_MOUSE_BUTTON = 1
+ 
+@@ -638,9 +641,12 @@ export function TabNavItem(
+             props.menu(() => startRename("menu"))
+           ) : (
+             <>
+-              <Menu.Item disabled={!props.session} onSelect={() => startRename("menu")}>
+-                {language.t("common.rename")}
+-              </Menu.Item>
++              {/* ERPClaw: no Rename or Delete (PATCH and DELETE /api/session/:sessionID are refused). */}
++              <Show when={!ERPCLAW_NO_SESSION_EDIT}>
++                <Menu.Item disabled={!props.session} onSelect={() => startRename("menu")}>
++                  {language.t("common.rename")}
++                </Menu.Item>
++              </Show>
+               <Menu.Item
+                 disabled={!props.session || exporter.exporting({ server: props.server, sessionID: props.session.id })}
+                 onSelect={() => {
+@@ -659,10 +665,12 @@ export function TabNavItem(
+                 onCloseOthers={props.onCloseOthers}
+                 onCloseAfter={props.onCloseAfter}
+               />
+-              <Menu.Separator />
+-              <Menu.Item disabled={!props.session} onSelect={props.onDelete}>
+-                {language.t("common.delete")}…
+-              </Menu.Item>
++              <Show when={!ERPCLAW_NO_SESSION_EDIT}>
++                <Menu.Separator />
++                <Menu.Item disabled={!props.session} onSelect={props.onDelete}>
++                  {language.t("common.delete")}…
++                </Menu.Item>
++              </Show>
+             </>
+           )}
+         </Menu.Context.Content>
+diff --git a/packages/app/src/usage/model.tsx b/packages/app/src/usage/model.tsx
+index 33c2a2825a..cad3c25d42 100644
+--- a/packages/app/src/usage/model.tsx
++++ b/packages/app/src/usage/model.tsx
+@@ -19,12 +19,16 @@ export type ModelUsageLabel = {
+  * Labels models with what the member's Console budgets leave for them, loading the budgets once. Spend moves with every
+  * request, so `refresh` reloads them on mount, showing the ones already loaded meanwhile.
+  */
++const ERPCLAW_NO_USAGE = true
++
+ export function createModelUsage(options: { refresh?: boolean } = {}) {
+   const data = useData()
+   const location = useWorkspaceLocation()
+   const language = useLanguage()
+   const format = useUsageFormat()
+   onMount(() => {
++    // ERPClaw: the chat server refuses GET /api/experimental/usage/limits, so no budget is loaded.
++    if (ERPCLAW_NO_USAGE) return
+     if (options.refresh) data.location.usage.invalidate(location().ref)
+     void data.location.usage.sync(location().ref).catch(() => undefined)
+   })
+diff --git a/packages/app/src/workspaces/inventory.ts b/packages/app/src/workspaces/inventory.ts
+index 7a62587430..be74690951 100644
+--- a/packages/app/src/workspaces/inventory.ts
++++ b/packages/app/src/workspaces/inventory.ts
+@@ -55,10 +55,7 @@ export function createWorktreeInventory(input: {
+       input.queryClient.getQueryData<WorktreeDirectory[]>(worktreeInventoryKey(input.scope, projectID)),
+     list: (projectID: string) =>
+       input.queryClient.fetchQuery({ ...options(projectID), staleTime: 0 }).catch(() => undefined),
+-    refresh: (projectID: string) =>
+-      input
+-        .api()
+-        .refresh({ projectID })
+-        .catch(() => undefined),
++    // ERPClaw: the chat server refuses POST /api/worktree/refresh (it runs git), so nothing is refreshed.
++    refresh: (_projectID: string) => Promise.resolve(undefined),
+   }
+ }
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 00f1b53f2b..bb3f66bce0 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -127,6 +127,11 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+           port,
+           cors: options.cors ?? config.cors,
+           password,
++          // ERPClaw: every server of this program answers only its allow list, in every mode: plain
++          // `serve` (the chat server), `--service` (the background service that a desktop app starts) and `--stdio`
++          // (the terminal program's own server; its standard input and output carry only the ready line and the
++          // lease, every request comes over the same HTTP routes). No mode keeps the full route list: deny by default.
++          allowList: true,
+           pty: { handoff },
+           simulation: truthy(process.env.OPENCODE_SIMULATE),
+           database: {
+diff --git a/packages/client/src/solid/data.ts b/packages/client/src/solid/data.ts
+index 8b6d247dc9..e99a4a1c64 100644
+--- a/packages/client/src/solid/data.ts
++++ b/packages/client/src/solid/data.ts
+@@ -828,17 +828,9 @@ export function createData(config: CreateDataInput) {
+           previous,
+           time: { created: event.created },
+         })
+-        refresh(() =>
+-          api()
+-            .session.message.get({ sessionID: event.data.sessionID, messageID: SessionMessage.ID.fromEvent(event.id) })
+-            .then((item) => {
+-              message.update(event.data.sessionID, (draft, index) => {
+-                const position = index.get(item.id)
+-                if (position === undefined) return message.append(draft, index, item)
+-                draft[position] = item
+-              })
+-            }),
+-        )
++        // ERPClaw: the chat server refuses GET /api/session/:sessionID/message/:messageID, so the web app
++        // keeps the entry that the event makes (as for session.agent.selected) and reads no single message: a
++        // person's choice of a listed model in a session calls no refused route.
+         return
+       }
+       case "session.renamed": {
+@@ -1527,14 +1519,11 @@ export function createData(config: CreateDataInput) {
+ 
+   const vcs = locationResource("vcs", (location) => api().vcs.get({ location }))
+   const usageLimits = locationResource("usageLimits", (location) => api().experimental.usage.limits({ location }))
+-  const shells = locationResource("shell", async (location) => {
+-    const response = await api().shell.list({ location })
+-    const ref = { directory: response.location.directory }
+-    return {
+-      location: response.location,
+-      data: Object.fromEntries(response.data.map((info) => [info.id, { ...info, location: ref }])),
+-    }
+-  })
++  // ERPClaw: the chat server refuses the shell routes, so the web app lists no running shell command.
++  const shells = locationResource("shell", async (location) => ({
++    location: { directory: location.directory },
++    data: {} as Record<string, ShellWithLocation>,
++  }))
+ 
+   const result = {
+     on: config.event.on,
+@@ -2177,9 +2166,11 @@ export function createData(config: CreateDataInput) {
+       usage: { limits: usageLimits.list, sync: usageLimits.sync, invalidate: usageLimits.invalidate },
+       agent: locationResource("agent", (location) => api().agent.list({ location })),
+       command: locationResource("command", (location) => api().command.list({ location })),
++      // ERPClaw: the chat server refuses GET /api/config (it holds the resolved settings, the books token
++      // too), so the web app reads no configuration document: the agent carries the model.
+       config: locationResource("config", async (location) => ({
+         location: { directory: location.directory },
+-        data: await api().config.get({ location }),
++        data: [] as ConfigEntry[],
+       })),
+       integration: locationResource("integration", (location) => api().integration.list({ location })),
+       mcp: {
+diff --git a/packages/gui-plugins/src/renderer.ts b/packages/gui-plugins/src/renderer.ts
+index 5c131e235d..1e1a09296d 100644
+--- a/packages/gui-plugins/src/renderer.ts
++++ b/packages/gui-plugins/src/renderer.ts
+@@ -1,34 +1,8 @@
+ import { compose, type Entry } from "@opencode/plugin/gui/host"
+ import context from "./context"
+ import contextRenderer from "./context/renderer"
+-import btw from "./btw"
+-import btwRenderer from "./btw/renderer"
+-import debug from "./debug"
+-import debugRenderer from "./debug/renderer"
+-import terminal from "./terminal"
+-import terminalRenderer from "./terminal/renderer"
+-import file from "./file"
+-import fileRenderer from "./file/renderer"
+-import review from "./review"
+-import reviewRenderer from "./review/renderer"
+-import details from "./details"
+-import detailsRenderer from "./details/renderer"
+-import browser from "./browser"
+-import browserRenderer from "./browser/renderer"
+-import pairing from "./pairing"
+-import pairingRenderer from "./pairing/renderer"
+-import updater from "./updater"
+-import updaterRenderer from "./updater/renderer"
+-import ssh from "./ssh"
+-import sshRenderer from "./ssh/renderer"
+-import wsl from "./wsl"
+-import wslRenderer from "./wsl/renderer"
+-import microsoftOffice from "./microsoft-office"
+-import microsoftOfficeRenderer from "./microsoft-office/renderer"
+ import sources from "./sources"
+ import sourcesRenderer from "./sources/renderer"
+-import goal from "./goal"
+-import goalRenderer from "./goal/renderer"
+ 
+ // The window renders once every built-in is active, so the small renderer entries load with the app, like the
+ // features they replaced. Heavy UI stays behind `lazy()` inside them.
+@@ -36,20 +10,12 @@ const eager = (setup: Awaited<ReturnType<NonNullable<Entry["windowEntry"]>>>["de
+   Promise.resolve({ default: setup })
+ 
+ /** Built-in plugins with their window entries, by id. The only place host builds name built-ins. */
++// ERPClaw: the browser chat keeps only the panels that call no refused route of the chat server
++// (packages/server/src/erpclaw-allow-list.ts): the session context and the sources. Gone: the terminal (pty), the
++// file viewer and the review (files and git), the details panel (settings, MCP servers, provider sign-in, worktrees),
++// the goal panel (plugin RPC and Run command), /btw, the debug bar, pairing, the browser pane, SSH, WSL, the updater
++// and Microsoft Office.
+ export const builtins = compose({
+   context: { ...context, windowEntry: eager(contextRenderer) },
+-  btw: { ...btw, windowEntry: eager(btwRenderer) },
+-  debug: { ...debug, windowEntry: eager(debugRenderer) },
+-  terminal: { ...terminal, windowEntry: eager(terminalRenderer) },
+-  file: { ...file, windowEntry: eager(fileRenderer) },
+-  review: { ...review, windowEntry: eager(reviewRenderer) },
+-  details: { ...details, windowEntry: eager(detailsRenderer) },
+-  browser: { ...browser, windowEntry: eager(browserRenderer) },
+-  pairing: { ...pairing, windowEntry: eager(pairingRenderer) },
+-  updater: { ...updater, windowEntry: eager(updaterRenderer) },
+-  ssh: { ...ssh, windowEntry: eager(sshRenderer) },
+-  wsl: { ...wsl, windowEntry: eager(wslRenderer) },
+-  "microsoft-office": { ...microsoftOffice, windowEntry: eager(microsoftOfficeRenderer) },
+   sources: { ...sources, windowEntry: eager(sourcesRenderer) },
+-  goal: { ...goal, windowEntry: eager(goalRenderer) },
+ })
+diff --git a/packages/server/src/erpclaw-allow-list.ts b/packages/server/src/erpclaw-allow-list.ts
+new file mode 100644
+index 0000000000..94ed004fcb
+--- /dev/null
++++ b/packages/server/src/erpclaw-allow-list.ts
+@@ -0,0 +1,598 @@
++// ERPClaw: the chat server answers only an allow list.
++//
++// `erpclaw serve` is the chat server of one person, guarded by one shared
++// password (packages/server/src/auth.ts). The model's tools are only the
++// books tools (chatside/settings.py), but that rule is for the model: the
++// server's own routes run a terminal, shell commands, read files, change the
++// settings and store keys for anyone who holds the password. So the server
++// answers only the routes below, by method and path, and refuses every other
++// one with 403 and the one fixed body of this file before its handler runs:
++// deny by default.
++//
++// The list holds in every mode of `erpclaw serve`: plain `serve`,
++// `--service` (a desktop app's background service) and `--stdio`
++// (cli/src/server-process.ts). No mode keeps the full route list.
++//
++// ALLOWED is the evidence: every API call of the built web app and of the test
++// driver (tests/support/chatdrive.py, chatside/smoke.py) recorded in the
++// browser and live tests of tests/chatside, one line each with its
++// reason. REFUSED names every other route of the pinned opencode, so a route
++// that a later pin adds is in neither list and fails the guard test
++// (erpclaw-allow-list.test.ts); it is refused all the same. A later change adds
++// its own lines here, each with its reason.
++//
++// More checks run on an allowed route :
++// - the working folder: a request may name its folder by the query
++//   `location[directory]`, the header `x-opencode-directory` (location.ts
++//   requestRef) or, for the session list, the query `directory`; any folder
++//   but the server's own is refused. Both folders are compared after the same
++//   normalising: the real path, and no trailing slash;
++// - every body (each allowed route that is not a GET): it must be a JSON
++//   object; a `permissions` field at any depth is refused (a session's own
++//   rules come last and win, core/src/permission.ts merge and findLast); a
++//   `location` field at any depth must name the server's own folder and
++//   nothing else; a top-level `agent` must be ERPCLAW_AGENT; a top-level
++//   `model` must be a model that the server's own settings name
++//   (settingsModels: the `model` of the settings, the erpclaw agent's `model`
++//   and the providers' `models`), with a variant that the settings name for it
++//   if it names one. The settings are read with the server's own folder, so the
++//   list is there at once; the model list of `GET /api/model` waits for the
++//   plugins and a fresh server under load refused its first session with it;
++// - Send message (`body: "prompt"`): every `files` address must be a `data:`
++//   address (any other address makes the server read a file or a folder,
++//   session/prompt.ts readFileAttachment), and `agents` and `skills` must be
++//   empty.
++// These read the parsed body's fields only, never the person's text.
++//
++// Each refusal writes one line to the server's output (refusalLine):
++// the check that refused, the method and the router's path. It holds no value
++// of the request: no body value, no query, no token, no password and no
++// header value.
++//
++// The answers of the routes marked `answer: "settings"` carry the settings of
++// our configuration (an agent's request, a provider's or a model's settings,
++// headers and body overlays, an integration's metadata). The server takes
++// every `headers` value and every key field (KEY_FIELDS) out of them before
++// they leave. `GET /api/config`, which answers the
++// whole configuration after `{env:}` substitution with the books token in the
++// books server's headers, is refused: the web app works without it.
++//
++// The answer of `GET /api/model` is the web app's model list: its picker and
++// its variant control read it. It keeps only the models that a person may
++// choose (offeredModels): the models of the settings' own list that the
++// instance can call, each with only the variants that the settings name for
++// it. So the web app offers no model and no variant that the model check
++// refuses, and reads that list from this answer; the check is unchanged.
++//
++// The web app's own page and files (cli/src/services/web-ui.ts) and the books
++// proxy `/books/...` (patch 12, its own allow list) are answered before the
++// API and are not routes of this list.
++
++import { realpathSync } from "node:fs"
++import path from "node:path"
++
++export interface Route {
++  readonly method: string
++  readonly path: string
++  readonly why: string
++}
++
++/** The check of a body beyond the checks of every body: "prompt" for the fields of PromptInput. */
++export type BodyCheck = "prompt"
++
++export interface AllowedRoute extends Route {
++  readonly body?: BodyCheck
++  /** "settings": the answer carries configured settings; its headers values and key fields are taken out. */
++  readonly answer?: "settings"
++}
++
++/** A model of the server's own list (settingsModels): the fields that a Model.Ref names. */
++export interface ListedModel {
++  readonly providerID: string
++  readonly id: string
++  readonly variants?: ReadonlyArray<{ readonly id: string }>
++}
++
++/**
++ * The secret fields of a stored credential: an OAuth credential's `access` and `refresh` tokens
++ * (Credential.OAuth, schema/src/credential.ts). The credential routes are refused; a settings answer drops them too.
++ */
++export const CREDENTIAL_FIELDS: ReadonlyArray<string> = ["access", "refresh"]
++
++/** The field names of a key in a settings answer (schema field names of the pin, never the person's text). */
++export const KEY_FIELDS: ReadonlyArray<string> = [
++  "apiKey",
++  "authToken",
++  "accessToken",
++  "bearerToken",
++  "refreshToken",
++  "token",
++  "key",
++  "passphrase",
++  "password",
++  "secret",
++  "clientSecret",
++  "tls",
++  ...CREDENTIAL_FIELDS,
++]
++
++/** The one refusal: the same status and body for every refused request. */
++export const REFUSAL_STATUS = 403
++export const REFUSAL_BODY = { error: "not_allowed" } as const
++
++/** The body fields that a check refuses by name (schema field names of the pin, never a name taken from the body). */
++export type BodyField = "permissions" | "files" | "agents" | "skills"
++
++/**
++ * The check that refused a request, the word of its log line: `route` (not on the list), `folder` (another folder by
++ * the query, the header or a body `location`), `body` (no JSON object), `body:<field>` (a refused body field),
++ * `agent`, `model`, or `answer` (a settings answer that is not JSON, refused rather than sent unchecked).
++ */
++export type Check = "route" | "folder" | "body" | `body:${BodyField}` | "agent" | "model" | "answer"
++
++/** The one log line of a refusal: the check, the method and the router's path (a pattern, never the query). */
++export function refusalLine(check: Check, method: string, routePath: string): string {
++  return `erpclaw allow list: refused ${check} ${method} ${routePath}`
++}
++
++/** The agent of chatside/settings.py (`default_agent`): a body may name no other. */
++export const ERPCLAW_AGENT = "erpclaw"
++
++export const ALLOWED: ReadonlyArray<AllowedRoute> = [
++  { method: "GET", path: "/api/info", why: "the web app's server check; smoke.py and the live tests read the version" },
++  { method: "GET", path: "/api/location", why: "the web app reads its own folder" },
++  { method: "GET", path: "/api/agent", why: "the composer reads the agent", answer: "settings" },
++  { method: "GET", path: "/api/session", why: "the session list and search" },
++  { method: "POST", path: "/api/session", why: "New session: the web app, the test driver and smoke.py" },
++  { method: "GET", path: "/api/session/active", why: "the web app's running sessions" },
++  { method: "GET", path: "/api/session/:sessionID", why: "the session: the web app and the test driver" },
++  { method: "POST", path: "/api/session/:sessionID/model", why: "the web app sets the chosen model before each send" },
++  { method: "POST", path: "/api/session/:sessionID/prompt", why: "Send message: the web app, the test driver and smoke.py", body: "prompt" },
++  { method: "POST", path: "/api/experimental/session/:sessionID/wait", why: "the test driver waits for the end of a turn" },
++  { method: "GET", path: "/api/session/:sessionID/inbox", why: "the web app's queued inputs" },
++  { method: "POST", path: "/api/session/:sessionID/interrupt", why: "Stop: the web app's stop control and the test driver" },
++  { method: "GET", path: "/api/session/:sessionID/form", why: "the web app's open forms of the session (the books card)" },
++  { method: "POST", path: "/api/session/:sessionID/form/:formID/reply", why: "the test driver accepts the books link form (chatdrive close_global_form); the answer goes to the books server" },
++  { method: "DELETE", path: "/api/session/:sessionID/form/:formID", why: "the dock's Dismiss of a books card (patch 09): the books server declines it" },
++  { method: "POST", path: "/api/session/:sessionID/view", why: "the web app marks the session as seen" },
++  { method: "GET", path: "/api/session/:sessionID/message", why: "the messages: the web app, the test driver and smoke.py" },
++  { method: "GET", path: "/api/model", why: "the model list", answer: "settings" },
++  { method: "GET", path: "/api/provider", why: "the providers of the model list", answer: "settings" },
++  { method: "GET", path: "/api/integration", why: "the model list reads which providers are connected, read only", answer: "settings" },
++  { method: "GET", path: "/api/mcp", why: "the web app reads the books server's status", answer: "settings" },
++  { method: "GET", path: "/api/mcp/resource", why: "the web app reads the books server's resources" },
++  { method: "GET", path: "/api/project", why: "the web app's project list (home and tabs), read only" },
++  { method: "GET", path: "/api/form", why: "the pending forms: the web app and the test driver find the books card" },
++  { method: "GET", path: "/api/session/:sessionID/permission", why: "the web app's permission questions (the erpclaw agent asks none)" },
++  { method: "GET", path: "/api/command", why: "the web app reads the command list, read only (Run command is refused)" },
++  { method: "GET", path: "/api/skill", why: "the web app reads the skill list, read only (a skill in a message is refused)" },
++  { method: "GET", path: "/api/event", why: "the event stream: the web app and the test driver follow each turn" },
++  { method: "GET", path: "/api/reference", why: "the web app reads the reference list, read only" },
++  { method: "GET", path: "/api/worktree", why: "the web app reads the worktree rows of its project (database only)" },
++  { method: "GET", path: "/api/vcs", why: "the web app reads the branch of its folder (kept in memory, no process)" },
++]
++
++export const REFUSED: ReadonlyArray<Route> = [
++  { method: "POST", path: "/api/pair", why: "Create pairing code" },
++  { method: "GET", path: "/auth/connect/:code", why: "Redeem pairing code" },
++  { method: "POST", path: "/api/location/reload", why: "Reload configuration" },
++  { method: "GET", path: "/api/agent/:agentID", why: "Get agent" },
++  { method: "GET", path: "/api/plugin", why: "List plugins" },
++  { method: "GET", path: "/api/plugin/gui", why: "Read plugin GUI bundle" },
++  { method: "POST", path: "/api/plugin/check", why: "Check plugin updates" },
++  { method: "POST", path: "/api/plugin/update", why: "Update plugins" },
++  { method: "GET", path: "/api/experimental/session/stats", why: "Get session statistics" },
++  { method: "POST", path: "/api/experimental/session/import", why: "Import session" },
++  { method: "GET", path: "/api/experimental/session/:sessionID/export", why: "Export session" },
++  { method: "DELETE", path: "/api/session/:sessionID", why: "Delete session" },
++  { method: "POST", path: "/api/session/:sessionID/fork", why: "Fork session" },
++  { method: "POST", path: "/api/session/:sessionID/agent", why: "Switch session agent" },
++  { method: "PATCH", path: "/api/session/:sessionID", why: "Update session" },
++  { method: "POST", path: "/api/session/:sessionID/move", why: "Move session" },
++  { method: "POST", path: "/api/session/:sessionID/command", why: "Run command: the slash menu calls it; the template runs !`...` in the text as a shell command" },
++  { method: "POST", path: "/api/experimental/session/:sessionID/skill", why: "Activate skill" },
++  { method: "POST", path: "/api/session/:sessionID/synthetic", why: "Add synthetic message" },
++  { method: "POST", path: "/api/session/:sessionID/shell", why: "Run shell command" },
++  { method: "POST", path: "/api/session/:sessionID/compact", why: "Compact session" },
++  { method: "POST", path: "/api/session/:sessionID/revert/stage", why: "Stage session revert" },
++  { method: "DELETE", path: "/api/session/:sessionID/revert", why: "Clear staged revert" },
++  { method: "POST", path: "/api/session/:sessionID/revert/commit", why: "Commit staged revert" },
++  { method: "GET", path: "/api/session/:sessionID/context", why: "Get session context" },
++  { method: "GET", path: "/api/session/:sessionID/diff", why: "Diff session turns" },
++  { method: "DELETE", path: "/api/session/:sessionID/inbox/:inboxID", why: "Cancel inbox input" },
++  { method: "PATCH", path: "/api/session/:sessionID/inbox/:inboxID", why: "Update inbox item" },
++  { method: "GET", path: "/api/experimental/session/:sessionID/instructions/entries", why: "List instruction entries" },
++  { method: "PUT", path: "/api/experimental/session/:sessionID/instructions/entries/:key", why: "Put instruction entry" },
++  { method: "DELETE", path: "/api/experimental/session/:sessionID/instructions/entries/:key", why: "Remove instruction entry" },
++  { method: "POST", path: "/api/session/:sessionID/generate", why: "Generate text from session context" },
++  { method: "GET", path: "/api/experimental/session/:sessionID/log", why: "Read the session log" },
++  { method: "POST", path: "/api/session/:sessionID/background", why: "Background blocking session tools" },
++  { method: "GET", path: "/api/session/:sessionID/message/:messageID", why: "Get session message" },
++  { method: "POST", path: "/api/session/:sessionID/form", why: "Create session form" },
++  { method: "GET", path: "/api/session/:sessionID/form/:formID", why: "Get session form" },
++  { method: "PUT", path: "/api/session/:sessionID/environment", why: "Set session environment" },
++  { method: "GET", path: "/api/model/default", why: "Get default model" },
++  { method: "POST", path: "/api/experimental/generate/text", why: "Generate text" },
++  { method: "POST", path: "/api/experimental/generate", why: "Generate text (deprecated path)" },
++  { method: "POST", path: "/api/experimental/generate/image", why: "Generate images" },
++  { method: "POST", path: "/api/experimental/generate/decisions", why: "Generate decisions" },
++  { method: "GET", path: "/api/experimental/voice/models", why: "List voice models" },
++  { method: "POST", path: "/api/experimental/voice/session", why: "Create voice session" },
++  { method: "GET", path: "/api/provider/:providerID", why: "Get provider" },
++  { method: "GET", path: "/api/integration/:integrationID", why: "Get integration" },
++  { method: "POST", path: "/api/experimental/integration/wellknown", why: "Add wellknown integration" },
++  { method: "POST", path: "/api/integration/:integrationID/connect/key", why: "Connect with key" },
++  { method: "POST", path: "/api/integration/:integrationID/connect/external", why: "Connect with external credentials" },
++  { method: "POST", path: "/api/integration/:integrationID/connect/oauth", why: "Begin OAuth connection" },
++  { method: "GET", path: "/api/integration/:integrationID/connect/oauth/:attemptID", why: "Get OAuth attempt status" },
++  { method: "POST", path: "/api/integration/:integrationID/connect/oauth/:attemptID/complete", why: "Complete OAuth connection" },
++  { method: "DELETE", path: "/api/integration/:integrationID/connect/oauth/:attemptID", why: "Cancel OAuth connection" },
++  { method: "POST", path: "/api/integration/:integrationID/connect/command", why: "Begin command connection" },
++  { method: "GET", path: "/api/integration/:integrationID/connect/command/:attemptID", why: "Get command attempt status" },
++  { method: "DELETE", path: "/api/integration/:integrationID/connect/command/:attemptID", why: "Cancel command connection" },
++  { method: "PUT", path: "/api/experimental/mcp/:server", why: "Add MCP server" },
++  { method: "DELETE", path: "/api/experimental/mcp/:server", why: "Remove MCP server" },
++  { method: "POST", path: "/api/experimental/mcp/:server/connect", why: "Connect MCP server" },
++  { method: "POST", path: "/api/experimental/mcp/:server/disconnect", why: "Disconnect MCP server" },
++  { method: "POST", path: "/api/experimental/client-mcp/token", why: "Create client MCP WebSocket token" },
++  { method: "GET", path: "/api/experimental/client-mcp", why: "Attach client MCP server" },
++  { method: "GET", path: "/api/credential", why: "List credentials" },
++  { method: "POST", path: "/api/credential", why: "Create credential" },
++  { method: "PATCH", path: "/api/credential/:credentialID", why: "Update credential" },
++  { method: "POST", path: "/api/credential/:credentialID/activate", why: "Activate credential" },
++  { method: "DELETE", path: "/api/credential/:credentialID", why: "Remove credential" },
++  { method: "PATCH", path: "/api/project/:projectID", why: "Update project" },
++  { method: "GET", path: "/api/permission/request", why: "List pending permission requests" },
++  { method: "GET", path: "/api/permission/saved", why: "List saved permissions" },
++  { method: "PATCH", path: "/api/permission/saved/:id", why: "Update saved permission" },
++  { method: "DELETE", path: "/api/permission/saved/:id", why: "Remove saved permission" },
++  { method: "POST", path: "/api/session/:sessionID/permission", why: "Create permission request" },
++  { method: "GET", path: "/api/session/:sessionID/permission/:requestID", why: "Get permission request" },
++  { method: "POST", path: "/api/session/:sessionID/permission/:requestID/reply", why: "Reply to pending permission request" },
++  { method: "GET", path: "/api/fs/read/*", why: "Read file" },
++  { method: "GET", path: "/api/fs/list", why: "List directory" },
++  { method: "GET", path: "/api/fs/find", why: "Find files" },
++  { method: "POST", path: "/api/experimental/fs/write", why: "Write file" },
++  { method: "POST", path: "/api/experimental/fs/watch", why: "Watch file" },
++  { method: "DELETE", path: "/api/experimental/fs/watch", why: "Unwatch file" },
++  { method: "POST", path: "/api/rpc/:rpcID/:method", why: "Call a plugin RPC: the goal panel calls it; any method of any server plugin" },
++  { method: "GET", path: "/api/pty", why: "List PTY sessions" },
++  { method: "POST", path: "/api/pty", why: "Create PTY session" },
++  { method: "GET", path: "/api/pty/:ptyID", why: "Get PTY session" },
++  { method: "PUT", path: "/api/pty/:ptyID", why: "Update PTY session" },
++  { method: "DELETE", path: "/api/pty/:ptyID", why: "Remove PTY session" },
++  { method: "POST", path: "/api/pty/:ptyID/connect-token", why: "Create PTY WebSocket token" },
++  { method: "GET", path: "/api/pty/:ptyID/connect", why: "Connect to PTY session" },
++  { method: "GET", path: "/api/experimental/session/:sessionID/terminal/read", why: "Read the session's most recently controlled terminal" },
++  { method: "GET", path: "/api/experimental/session/:sessionID/terminal", why: "experimental.persistentPty.list: the terminal panel reads it, which is gone" },
++  { method: "POST", path: "/api/experimental/session/:sessionID/terminal", why: "experimental.persistentPty.create" },
++  { method: "POST", path: "/api/experimental/persistent-pty/shutdown", why: "experimental.persistentPty.shutdown" },
++  { method: "POST", path: "/api/experimental/persistent-pty/handoff", why: "experimental.persistentPty.handoff" },
++  { method: "GET", path: "/api/experimental/persistent-pty/:ptyID", why: "experimental.persistentPty.get" },
++  { method: "PUT", path: "/api/experimental/persistent-pty/:ptyID", why: "experimental.persistentPty.update" },
++  { method: "GET", path: "/api/experimental/persistent-pty/:ptyID/snapshot", why: "experimental.persistentPty.snapshot" },
++  { method: "DELETE", path: "/api/experimental/persistent-pty/:ptyID", why: "experimental.persistentPty.remove" },
++  { method: "POST", path: "/api/experimental/persistent-pty/:ptyID/connect-token", why: "experimental.persistentPty.connectToken" },
++  { method: "GET", path: "/api/experimental/persistent-pty/:ptyID/connect", why: "Connect to a persistent PTY" },
++  { method: "GET", path: "/api/experimental/media/:hash", why: "Read media blob" },
++  { method: "POST", path: "/api/experimental/schedule", why: "Create schedule" },
++  { method: "GET", path: "/api/experimental/schedule", why: "List schedules" },
++  { method: "GET", path: "/api/experimental/schedule/:scheduleID", why: "Get schedule" },
++  { method: "POST", path: "/api/experimental/schedule/:scheduleID/pause", why: "Pause schedule" },
++  { method: "POST", path: "/api/experimental/schedule/:scheduleID/resume", why: "Resume schedule" },
++  { method: "DELETE", path: "/api/experimental/schedule/:scheduleID", why: "Delete schedule" },
++  { method: "GET", path: "/api/experimental/artifacts/providers", why: "List artifact providers" },
++  { method: "GET", path: "/api/experimental/artifacts", why: "List artifacts" },
++  { method: "POST", path: "/api/experimental/artifacts", why: "Create artifact" },
++  { method: "GET", path: "/api/experimental/artifacts/:artifactID", why: "Read artifact" },
++  { method: "PATCH", path: "/api/experimental/artifacts/:artifactID", why: "Update artifact" },
++  { method: "DELETE", path: "/api/experimental/artifacts/:artifactID", why: "Delete artifact" },
++  { method: "GET", path: "/api/experimental/artifacts/:artifactID/view/*", why: "View local artifact" },
++  { method: "GET", path: "/api/experimental/job", why: "List background jobs" },
++  { method: "GET", path: "/api/shell", why: "List running shell commands: the web app reads it for the shell mode, which is gone" },
++  { method: "POST", path: "/api/shell", why: "Run shell command" },
++  { method: "GET", path: "/api/shell/:id", why: "Get shell command" },
++  { method: "GET", path: "/api/shell/:id/output", why: "Read shell output" },
++  { method: "DELETE", path: "/api/shell/:id", why: "Remove shell command" },
++  { method: "POST", path: "/api/worktree", why: "Create worktree" },
++  { method: "DELETE", path: "/api/worktree", why: "Remove worktree" },
++  { method: "POST", path: "/api/worktree/refresh", why: "Refresh worktrees: the web app calls it, but it runs git" },
++  { method: "POST", path: "/api/vcs/init", why: "Initialize VCS repository" },
++  { method: "GET", path: "/api/vcs/base", why: "VCS review base" },
++  { method: "GET", path: "/api/vcs/status", why: "VCS status" },
++  { method: "GET", path: "/api/vcs/branch", why: "VCS branches" },
++  { method: "GET", path: "/api/vcs/diff", why: "VCS diff" },
++  { method: "POST", path: "/api/debug/heap-dump", why: "Write a heap snapshot" },
++  { method: "GET", path: "/api/debug/location", why: "List loaded locations" },
++  { method: "DELETE", path: "/api/debug/location", why: "Evict a loaded location" },
++  { method: "GET", path: "/api/experimental/migration/v1", why: "Get V1 migration status" },
++  { method: "GET", path: "/api/websearch/provider", why: "List web search providers" },
++  { method: "POST", path: "/api/websearch", why: "Search the web" },
++  { method: "GET", path: "/api/experimental/usage/limits", why: "Get usage limits" },
++  { method: "GET", path: "/api/config", why: "Get configuration: the web app reads it, but it holds the books token" },
++  { method: "GET", path: "/api/config/shell", why: "List available shells" },
++  { method: "PATCH", path: "/api/experimental/config", why: "Update global configuration" },
++  { method: "GET", path: "/openapi.json", why: "the API description (a route of the router, outside the HttpApi)" },
++]
++
++const allowedByKey = new Map(ALLOWED.map((route) => [`${route.method} ${route.path}`, route] as const))
++
++/** The allowed line of a route (the router's own endpoint method and path), or undefined: refused. */
++export function allowedRoute(method: string, path: string): AllowedRoute | undefined {
++  return allowedByKey.get(`${method} ${path}`)
++}
++
++// The same decoding as location.ts requestRef, so the check and the location agree.
++function decodeFolder(input: string) {
++  try {
++    return decodeURIComponent(input)
++  } catch {
++    return input
++  }
++}
++
++// A folder as the check compares it: its real path when it exists, and no trailing slash, the root kept.
++function normalFolder(folder: string) {
++  let real = folder
++  try {
++    real = realpathSync(folder)
++  } catch {}
++  const root = path.parse(real).root
++  while (real.length > root.length && (real.endsWith("/") || real.endsWith(path.sep))) real = real.slice(0, -1)
++  return real
++}
++
++/** Whether a folder named by a request is the server's own: an absolute path, the same after the same normalising. */
++export function isOwnFolder(folder: string, own: string): boolean {
++  if (folder === own) return true
++  if (!path.isAbsolute(folder)) return false
++  return normalFolder(folder) === normalFolder(own)
++}
++
++/** Whether a request names no folder but the server's own (an empty value names none, as in requestRef). */
++export function namesOwnFolder(url: string, headers: Readonly<Record<string, string | ReadonlyArray<string> | undefined>>, own: string): boolean {
++  const query = new URL(url, "http://localhost").searchParams
++  for (const key of ["location[directory]", "directory"]) {
++    for (const value of query.getAll(key)) if (value !== "" && !isOwnFolder(value, own)) return false
++  }
++  const header = headers["x-opencode-directory"]
++  if (header === undefined) return true
++  if (typeof header !== "string") return false
++  return header === "" || isOwnFolder(decodeFolder(header), own)
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value)
++}
++
++function emptyList(value: unknown) {
++  return value === undefined || (Array.isArray(value) && value.length === 0)
++}
++
++// Every field of the body, at any depth, with its name: `permissions` anywhere is refused, and every `location`
++// names only the server's own folder. The check that refuses, or undefined.
++function fieldsRefuse(value: unknown, own: string): Check | undefined {
++  if (Array.isArray(value)) {
++    for (const item of value) {
++      const refused = fieldsRefuse(item, own)
++      if (refused !== undefined) return refused
++    }
++    return undefined
++  }
++  if (!isRecord(value)) return undefined
++  for (const [name, field] of Object.entries(value)) {
++    if (name === "permissions") return "body:permissions"
++    if (name === "location") {
++      if (!isRecord(field)) return "folder"
++      if (Object.keys(field).some((key) => key !== "directory")) return "folder"
++      if (typeof field.directory !== "string" || !isOwnFolder(field.directory, own)) return "folder"
++    }
++    const refused = fieldsRefuse(field, own)
++    if (refused !== undefined) return refused
++  }
++  return undefined
++}
++
++/**
++ * The verdict on a body: refused, with the check that refused it, or admitted with the top-level `model` it names (to
++ * check against the list).
++ */
++export type BodyVerdict = { readonly admit: false; readonly check: Check } | { readonly admit: true; readonly model?: unknown }
++
++/**
++ * The check of every body of an allowed route, and of `check` on top. An empty body passes; a body that does not
++ * parse, or is not a JSON object, is refused.
++ */
++export function checkBody(check: BodyCheck | undefined, text: string, own: string): BodyVerdict {
++  if (text.trim() === "") return { admit: true }
++  let body: unknown
++  try {
++    body = JSON.parse(text)
++  } catch {
++    return { admit: false, check: "body" }
++  }
++  if (!isRecord(body)) return { admit: false, check: "body" }
++  const refused = fieldsRefuse(body, own)
++  if (refused !== undefined) return { admit: false, check: refused }
++  if (body.agent !== undefined && body.agent !== ERPCLAW_AGENT) return { admit: false, check: "agent" }
++  if (check === "prompt") {
++    if (body.files !== undefined) {
++      if (!Array.isArray(body.files)) return { admit: false, check: "body:files" }
++      for (const file of body.files) {
++        if (!isRecord(file) || typeof file.uri !== "string" || !file.uri.startsWith("data:"))
++          return { admit: false, check: "body:files" }
++      }
++    }
++    if (!emptyList(body.agents)) return { admit: false, check: "body:agents" }
++    if (!emptyList(body.skills)) return { admit: false, check: "body:skills" }
++  }
++  return body.model === undefined ? { admit: true } : { admit: true, model: body.model }
++}
++
++/** A model selection of the settings, as the settings schema decodes it (Config.ModelSelection). */
++export interface SettingsSelection {
++  readonly providerID: string
++  readonly model: string
++  readonly variant?: string
++}
++
++/**
++ * The fields of one settings document (Config.Info) that name models; every other field is not read. An agent and a
++ * provider are read field by field (`model`; `models` with each model's `variants` and `disabled`) and anything of
++ * another shape names no model.
++ */
++export interface SettingsDocument {
++  readonly model?: SettingsSelection
++  readonly agents?: Readonly<Record<string, unknown>>
++  readonly providers?: Readonly<Record<string, unknown>>
++}
++
++function latestOf<A>(documents: ReadonlyArray<SettingsDocument>, read: (document: SettingsDocument) => A | undefined) {
++  for (let index = documents.length - 1; index >= 0; index--) {
++    const value = read(documents[index])
++    if (value !== undefined) return value
++  }
++  return undefined
++}
++
++function isSelection(value: unknown): value is SettingsSelection {
++  return (
++    isRecord(value) &&
++    typeof value.providerID === "string" &&
++    typeof value.model === "string" &&
++    (value.variant === undefined || typeof value.variant === "string")
++  )
++}
++
++/**
++ * The models that the server's own settings name, from its settings documents, lowest priority first (as
++ * Config.entries gives them): the `model` of the settings and the erpclaw agent's `model` (the latest document that
++ * sets one, Config.latest), and every model of the providers' `models`. The variants of a model are the ones the
++ * settings name for it: the `#variant` of a selection and the `variants` of its provider entry. A model whose latest
++ * provider entry is `disabled` is not listed. The settings are the server's own files, read once the folder's
++ * location is built; nothing here waits for a plugin or for the providers' model list.
++ */
++export function settingsModels(documents: ReadonlyArray<SettingsDocument>): ReadonlyArray<ListedModel> {
++  const listed = new Map<string, { providerID: string; id: string; variants: Set<string> }>()
++  const disabled = new Map<string, boolean>()
++  const keyOf = (providerID: string, id: string) => JSON.stringify([providerID, id])
++  const add = (providerID: string, id: string, variants: ReadonlyArray<string>) => {
++    const key = keyOf(providerID, id)
++    const model = listed.get(key) ?? { providerID, id, variants: new Set<string>() }
++    for (const variant of variants) model.variants.add(variant)
++    listed.set(key, model)
++  }
++  const selections = [
++    latestOf(documents, (document) => document.model),
++    latestOf(documents, (document) => {
++      const agent = document.agents?.[ERPCLAW_AGENT]
++      return isRecord(agent) ? agent.model : undefined
++    }),
++  ]
++  for (const selection of selections)
++    if (isSelection(selection))
++      add(selection.providerID, selection.model, selection.variant === undefined ? [] : [selection.variant])
++  for (const document of documents) {
++    for (const [providerID, provider] of Object.entries(document.providers ?? {})) {
++      if (!isRecord(provider) || !isRecord(provider.models)) continue
++      for (const [id, model] of Object.entries(provider.models)) {
++        if (!isRecord(model)) continue
++        const variants = Array.isArray(model.variants) ? model.variants : []
++        add(
++          providerID,
++          id,
++          variants.flatMap((variant) => (isRecord(variant) && typeof variant.id === "string" ? [variant.id] : [])),
++        )
++        if (typeof model.disabled === "boolean") disabled.set(keyOf(providerID, id), model.disabled)
++      }
++    }
++  }
++  return Array.from(listed.entries())
++    .filter(([key]) => disabled.get(key) !== true)
++    .map(([, model]) => ({ providerID: model.providerID, id: model.id, variants: Array.from(model.variants, (id) => ({ id })) }))
++}
++
++/** Whether a body's `model` (a Model.Ref) names a model of the server's own list, and a variant of it if any. */
++export function modelListed(ref: unknown, models: ReadonlyArray<ListedModel>): boolean {
++  if (!isRecord(ref) || typeof ref.providerID !== "string" || typeof ref.id !== "string") return false
++  if (Object.keys(ref).some((key) => key !== "providerID" && key !== "id" && key !== "variant")) return false
++  const model = models.find((item) => item.providerID === ref.providerID && item.id === ref.id)
++  if (model === undefined) return false
++  if (ref.variant === undefined) return true
++  return typeof ref.variant === "string" && (model.variants ?? []).some((variant) => variant.id === ref.variant)
++}
++
++/** A settings answer without its secrets: every `headers` value and every key field (KEY_FIELDS) taken out. */
++export function withoutSecrets(value: unknown): unknown {
++  if (Array.isArray(value)) return value.map(withoutSecrets)
++  if (!isRecord(value)) return value
++  const out: Record<string, unknown> = {}
++  for (const [name, field] of Object.entries(value)) {
++    if (KEY_FIELDS.includes(name)) continue
++    if (name === "headers") {
++      // An empty record keeps the shape that the web app decodes (Provider.Request has required headers).
++      out[name] = {}
++      continue
++    }
++    out[name] = withoutSecrets(field)
++  }
++  return out
++}
++
++/** The model list route (`GET /api/model`): its settings answer is narrowed to the models offered. */
++export const MODEL_LIST_PATH = "/api/model"
++
++/**
++ * The models that a person may choose in the web app: the models of the server's own list (settingsModels,
++ * which the model check reads) that the instance can call. Those are its own default models (the `model` of the
++ * settings and the erpclaw agent's `model`: the instance runs them), and the listed models of a provider whose latest
++ * settings give it a key (`settings.apiKey`; on a customer instance the model proxy's dummy key).
++ * A listed model of a provider that the settings give no key (on a customer
++ * instance the OpenRouter entry, which no key reaches there) stays admitted by the model check but is not offered. Each
++ * model keeps the variants that the settings name for it, in their order. Only the settings documents are read.
++ */
++export function offeredModels(documents: ReadonlyArray<SettingsDocument>): ReadonlyArray<ListedModel> {
++  const defaults = [
++    latestOf(documents, (document) => document.model),
++    latestOf(documents, (document) => {
++      const agent = document.agents?.[ERPCLAW_AGENT]
++      return isRecord(agent) ? agent.model : undefined
++    }),
++  ].flatMap((selection) => (isSelection(selection) ? [selection] : []))
++  const keyed = (providerID: string) => {
++    const key = latestOf(documents, (document) => {
++      const provider = document.providers?.[providerID]
++      if (!isRecord(provider) || !isRecord(provider.settings)) return undefined
++      return provider.settings.apiKey
++    })
++    return typeof key === "string" && key !== ""
++  }
++  return settingsModels(documents).filter(
++    (model) =>
++      keyed(model.providerID) ||
++      defaults.some((selection) => selection.providerID === model.providerID && selection.model === model.id),
++  )
++}
++
++/**
++ * The model list answer (`{ location, data: Model.Info[] }`) with only the offered models (offeredModels), each with
++ * only the variants that the settings name for it, in their order. Undefined for an answer of another shape: it is
++ * refused rather than sent unchecked.
++ */
++export function offeredAnswer(value: unknown, offered: ReadonlyArray<ListedModel>): unknown {
++  if (!isRecord(value) || !Array.isArray(value.data)) return undefined
++  const data: Array<Record<string, unknown>> = []
++  for (const model of value.data) {
++    if (!isRecord(model) || typeof model.providerID !== "string" || typeof model.id !== "string") return undefined
++    if (!Array.isArray(model.variants)) return undefined
++    const listed = offered.find((item) => item.providerID === model.providerID && item.id === model.id)
++    if (listed === undefined) continue
++    const variants = (listed.variants ?? []).flatMap((named) =>
++      (model.variants as ReadonlyArray<unknown>).filter((variant) => isRecord(variant) && variant.id === named.id),
++    )
++    data.push({ ...model, variants })
++  }
++  return { ...value, data }
++}
++
++export * as ErpclawAllowList from "./erpclaw-allow-list"
+diff --git a/packages/server/src/middleware/authorization.ts b/packages/server/src/middleware/authorization.ts
+index 67dbd99478..dd37e33951 100644
+--- a/packages/server/src/middleware/authorization.ts
++++ b/packages/server/src/middleware/authorization.ts
+@@ -8,7 +8,13 @@ import { MCP_CLIENT_PATH } from "@opencode/protocol/groups/mcp"
+ import { PAIRING_CONNECT_PATH } from "@opencode/protocol/groups/server"
+ import { Effect, Layer, Redacted } from "effect"
+ import { Base64 } from "effect/encoding"
+-import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
++import { HttpBody, HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
++import { ErpclawAllowList } from "../erpclaw-allow-list"
++import { Config } from "@opencode/core/config"
++import { ConfigIntegration } from "@opencode/core/config/integration"
++import { Location } from "@opencode/core/location"
++import { LocationServiceMap } from "@opencode/core/location-services"
++import { AbsolutePath } from "@opencode/core/schema"
+ 
+ const AUTH_TOKEN_QUERY = "auth_token"
+ const WWW_AUTHENTICATE = 'Basic realm="Secure Area"'
+@@ -102,3 +108,123 @@ export const authorizationLayer = Layer.effect(
+     )
+   }),
+ )
++
++// ERPClaw: the Authorization middleware of `erpclaw serve`, the chat server. It runs on every route of the
++// HttpApi, before the location middlewares, the body decoding and the handler, and it sees the endpoint that the
++// router selected, so the allow list and the dispatch cannot disagree about a path. The password check stays first
++// and has no exception here: the paths that skip it in the pin (the ticketed pty, persistent pty and browser-hosted
++// MCP sockets, and the pairing link) answer 401 without the password like every other route. With it, a route that
++// is not on the allow list, a request that names another folder and a body that fails its check each answer 403
++// with the one fixed body; nothing of the route runs. A body that names a model is checked against the models that
++// the settings of the server's own folder name. The answers of the settings routes leave without headers values and
++// key fields; the model list's answer keeps only the models that a person may choose. Each refusal writes one
++// line to the server's output: the check, the method and the router's path.
++export const refusalResponse = () =>
++  HttpServerResponse.jsonUnsafe(ErpclawAllowList.REFUSAL_BODY, { status: ErpclawAllowList.REFUSAL_STATUS })
++
++/** The one refusal with its log line (erpclaw-allow-list.ts refusalLine): no value of the request is written. */
++export const refusedResponse = (check: ErpclawAllowList.Check, method: string, routePath: string) => {
++  console.log(ErpclawAllowList.refusalLine(check, method, routePath))
++  return refusalResponse()
++}
++
++const decoder = new TextDecoder()
++
++// A settings answer is a JSON body; any other kind of body is refused rather than sent unchecked. `narrow`
++// narrows a successful answer first; an answer it cannot read (undefined) is refused too.
++function settingsAnswer(
++  response: HttpServerResponse.HttpServerResponse,
++  method: string,
++  routePath: string,
++  narrow?: (value: unknown) => unknown,
++) {
++  const body = response.body
++  if (body._tag === "Empty") return response
++  if (body._tag !== "Uint8Array") return refusedResponse("answer", method, routePath)
++  let value: unknown
++  try {
++    value = JSON.parse(decoder.decode(body.body))
++  } catch {
++    return refusedResponse("answer", method, routePath)
++  }
++  if (narrow !== undefined && response.status >= 200 && response.status < 300) {
++    value = narrow(value)
++    if (value === undefined) return refusedResponse("answer", method, routePath)
++  }
++  return HttpServerResponse.setBody(response, HttpBody.jsonUnsafe(ErpclawAllowList.withoutSecrets(value)))
++}
++
++export const allowListAuthorizationLayer = Layer.effect(
++  Authorization,
++  Effect.gen(function* () {
++    const config = yield* ServerAuth.Config
++    const locations = yield* LocationServiceMap.Service
++    // The models that the settings of the server's own folder name (ErpclawAllowList.settingsModels): its
++    // settings documents, read when the folder's location is built, without the integration documents (the providers'
++    // own config plugin leaves them out too, config/plugin/provider.ts configuredProviders). The list that
++    // `GET /api/model` answers waits for every plugin to activate (awaitPlugins, at most 5 seconds), and on a fresh
++    // server under load the first session create came before that and was refused; the
++    // settings need no plugin, so this list is there at once.
++    const ownModels = (own: string) =>
++      Effect.gen(function* () {
++        const settings = yield* Config.Service
++        const documents = (yield* settings.entries()).flatMap((entry) =>
++          entry.type === "document" && !(entry instanceof ConfigIntegration.Document) ? [entry.info] : [],
++        )
++        return ErpclawAllowList.settingsModels(documents)
++      }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(own) }))))
++    // The models a person may choose (ErpclawAllowList.offeredModels), from the same settings documents. The
++    // answer of `GET /api/model` keeps only these, so the web app's model list, its picker and its variant control
++    // hold only models and variants that the model check admits. The check above does not read this list.
++    const ownOffered = (own: string) =>
++      Effect.gen(function* () {
++        const settings = yield* Config.Service
++        const documents = (yield* settings.entries()).flatMap((entry) =>
++          entry.type === "document" && !(entry instanceof ConfigIntegration.Document) ? [entry.info] : [],
++        )
++        return ErpclawAllowList.offeredModels(documents)
++      }).pipe(Effect.provide(locations.get(Location.Ref.make({ directory: AbsolutePath.make(own) }))))
++    return Authorization.of((effect, options) =>
++      Effect.gen(function* () {
++        const request = yield* HttpServerRequest.HttpServerRequest
++        if (ServerAuth.required(config) && !(yield* authorizedRequest(request, config))) {
++          if (challengeRequest(request))
++            yield* HttpEffect.appendPreResponseHandler((_request, response) =>
++              Effect.succeed(HttpServerResponse.setHeader(response, "www-authenticate", WWW_AUTHENTICATE)),
++            )
++          return yield* new UnauthorizedError({ message: UNAUTHORIZED_MESSAGE })
++        }
++        const method = options.endpoint.method
++        const routePath = options.endpoint.path
++        const route = ErpclawAllowList.allowedRoute(method, routePath)
++        if (route === undefined) return refusedResponse("route", method, routePath)
++        const own = process.cwd()
++        if (!ErpclawAllowList.namesOwnFolder(request.url, request.headers, own))
++          return refusedResponse("folder", method, routePath)
++        if (method !== "GET") {
++          const text = yield* request.text.pipe(Effect.option)
++          if (text._tag === "None") return refusedResponse("body", method, routePath)
++          const verdict = ErpclawAllowList.checkBody(route.body, text.value, own)
++          if (!verdict.admit) return refusedResponse(verdict.check, method, routePath)
++          if (verdict.model !== undefined) {
++            // A list that cannot be read (a failure or a defect) admits no model: deny by default.
++            const models = yield* ownModels(own).pipe(Effect.exit)
++            if (models._tag === "Failure" || !ErpclawAllowList.modelListed(verdict.model, models.value))
++              return refusedResponse("model", method, routePath)
++          }
++        }
++        const response = yield* effect
++        if (route.answer !== "settings") return response
++        if (method === "GET" && routePath === ErpclawAllowList.MODEL_LIST_PATH) {
++          // A list that cannot be read offers no model list: the answer is refused rather than sent whole.
++          const offered = yield* ownOffered(own).pipe(Effect.exit)
++          if (offered._tag === "Failure") return refusedResponse("answer", method, routePath)
++          return settingsAnswer(response, method, routePath, (value) =>
++            ErpclawAllowList.offeredAnswer(value, offered.value),
++          )
++        }
++        return settingsAnswer(response, method, routePath)
++      }),
++    )
++  }),
++)
+diff --git a/packages/server/src/options.ts b/packages/server/src/options.ts
+index 483406d8bf..a4aaaee429 100644
+--- a/packages/server/src/options.ts
++++ b/packages/server/src/options.ts
+@@ -15,6 +15,11 @@ export const ServerOptions = Schema.Struct({
+   hostname: Schema.optional(Schema.String),
+   port: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(65_535))),
+   password: Schema.optional(Schema.String),
++  /**
++   * ERPClaw: answer only the allow list of `erpclaw-allow-list.ts` and refuse every other route with 403.
++   * Set by `erpclaw serve` in every mode (plain, `--service` and `--stdio`).
++   */
++  allowList: Schema.optional(Schema.Boolean),
+   cors: Schema.optional(Schema.Array(Schema.String)),
+   simulation: Schema.optional(Schema.Boolean),
+   database: Schema.optional(Database.Options),
+diff --git a/packages/server/src/process.ts b/packages/server/src/process.ts
+index bf2b7bb33e..3e6009d42e 100644
+--- a/packages/server/src/process.ts
++++ b/packages/server/src/process.ts
+@@ -16,7 +16,7 @@ import { NetAddress } from "effect/net"
+ import { createServer } from "node:http"
+ import { ServerAuth } from "./auth"
+ import { isAllowedCorsOrigin } from "./cors"
+-import { authorizedRequest, unauthorizedResponse } from "./middleware/authorization"
++import { authorizedRequest, refusedResponse, unauthorizedResponse } from "./middleware/authorization"
+ import { withoutParentSpan } from "./request-tracing"
+ import { RequestSite } from "./request-site"
+ import { createRoutes } from "./routes"
+@@ -68,7 +68,15 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
+   }
+   const urls = () => [...localURLs(), ...(remoteURLs?.() ?? [])]
+   const application = yield* Ref.make(Option.none<App>())
+-  const app = dispatch(password, status, application, options.app?.version ?? "unknown", urls, Global.Path.tmp)
++  const app = dispatch(
++    password,
++    status,
++    application,
++    options.app?.version ?? "unknown",
++    urls,
++    Global.Path.tmp,
++    options.allowList === true,
++  )
+   // Request fibers may continue inbound trace context, but must not inherit the server startup parent.
+   yield* bound.http
+     .serve(
+@@ -186,6 +194,7 @@ function dispatch(
+   version: string,
+   urls: () => ReadonlyArray<string>,
+   tmp: string,
++  allowList: boolean,
+ ): App {
+   const auth = ServerAuth.Config.of({ password: Option.some(password), username: "opencode" })
+   return Effect.gen(function* () {
+@@ -205,6 +214,9 @@ function dispatch(
+       !(yield* authorizedRequest(request, auth))
+     )
+       return unauthorizedResponse(request)
++    // ERPClaw: the API description is a route of the router outside the HttpApi, so its middleware never
++    // sees it; with the allow list it is refused here, after the password check, like every other refused route.
++    if (allowList && url.pathname === "/openapi.json") return refusedResponse("route", request.method, "/openapi.json")
+     if (ready) return yield* app.value
+     return unavailable(state)
+   })
+diff --git a/packages/server/src/routes.ts b/packages/server/src/routes.ts
+index 1b9f033a64..8b154e01cb 100644
+--- a/packages/server/src/routes.ts
++++ b/packages/server/src/routes.ts
+@@ -45,7 +45,7 @@ import { Api } from "./api"
+ import { ServerAuth } from "./auth"
+ import { CorsConfig } from "./cors"
+ import { handlers } from "./handlers"
+-import { authorizationLayer } from "./middleware/authorization"
++import { allowListAuthorizationLayer, authorizationLayer } from "./middleware/authorization"
+ import { schemaErrorLayer } from "./middleware/schema-error"
+ import { defectResponseLayer } from "./middleware/defect-response"
+ import { ServerPairing } from "./pairing"
+@@ -197,7 +197,8 @@ function makeRoutes<AuthError, AuthServices>(
+         Layer.provide(formLocationLayer),
+         Layer.provide(sessionLocationLayer),
+         Layer.provide(layer),
+-        Layer.provide(authorizationLayer),
++        // ERPClaw: `erpclaw serve` answers only its allow list (erpclaw-allow-list.ts).
++        Layer.provide(options.allowList ? allowListAuthorizationLayer : authorizationLayer),
+         Layer.provide(schemaErrorLayer),
+         Layer.provide(auth),
+         HttpRouter.provideRequest(requestServices),
+diff --git a/packages/server/test/erpclaw-allow-list.test.ts b/packages/server/test/erpclaw-allow-list.test.ts
+new file mode 100644
+index 0000000000..6ff68772bf
+--- /dev/null
++++ b/packages/server/test/erpclaw-allow-list.test.ts
+@@ -0,0 +1,612 @@
++// ERPClaw: the chat server answers only its allow list (src/erpclaw-allow-list.ts).
++import { expect, test } from "bun:test"
++import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
++import os from "node:os"
++import path from "node:path"
++import { Model } from "@opencode/core/model"
++import { Global } from "@opencode/util/global"
++import { Effect, Layer } from "effect"
++import { HttpApi } from "effect/http-api"
++import { tmpdir } from "../../core/test/fixture/tmpdir"
++import { it } from "../../core/test/lib/effect"
++import { Api } from "../src/api"
++import { ErpclawAllowList } from "../src/erpclaw-allow-list"
++import { ServerFetch } from "../src/fetch"
++
++// The routes of the router that are not endpoints of the HttpApi (routes.ts: openapiPath).
++const OUTSIDE_THE_API = ["GET /openapi.json"]
++
++function pinRoutes() {
++  const routes: string[] = []
++  HttpApi.reflect(Api, {
++    onGroup: () => {},
++    onEndpoint: ({ endpoint }) => routes.push(`${endpoint.method} ${endpoint.path}`),
++  })
++  return routes
++}
++
++const key = (route: { method: string; path: string }) => `${route.method} ${route.path}`
++
++test("every route of the pin is named once, allowed or refused, and the list names no other route", () => {
++  const routes = [...pinRoutes(), ...OUTSIDE_THE_API]
++  const named = [...ErpclawAllowList.ALLOWED, ...ErpclawAllowList.REFUSED].map(key)
++  const unnamed = routes.filter((route) => !named.includes(route))
++  expect(unnamed).toEqual([])
++  expect(named.filter((route) => !routes.includes(route))).toEqual([])
++  expect(named.filter((route, index) => named.indexOf(route) !== index)).toEqual([])
++  for (const route of [...ErpclawAllowList.ALLOWED, ...ErpclawAllowList.REFUSED]) expect(route.why.length).toBeGreaterThan(0)
++})
++
++test("the routes that run a terminal, a command, read files, change settings or store keys are refused", () => {
++  for (const route of [
++    "POST /api/pty",
++    "GET /api/pty/:ptyID/connect",
++    "POST /api/experimental/persistent-pty/:ptyID/connect-token",
++    "GET /api/experimental/persistent-pty/:ptyID/connect",
++    "POST /api/shell",
++    "POST /api/session/:sessionID/shell",
++    "POST /api/session/:sessionID/command",
++    "GET /api/fs/read/*",
++    "GET /api/fs/list",
++    "GET /api/fs/find",
++    "POST /api/experimental/fs/write",
++    "GET /api/config",
++    "PATCH /api/experimental/config",
++    "PUT /api/experimental/mcp/:server",
++    "POST /api/credential",
++    "PATCH /api/credential/:credentialID",
++    "DELETE /api/credential/:credentialID",
++    "GET /api/experimental/client-mcp",
++    "GET /auth/connect/:code",
++    "POST /api/rpc/:rpcID/:method",
++    "POST /api/session/:sessionID/agent",
++    "PATCH /api/session/:sessionID",
++    "POST /api/session/:sessionID/fork",
++    "POST /api/session/:sessionID/move",
++    "POST /api/experimental/session/import",
++    "POST /api/experimental/schedule",
++    "POST /api/debug/heap-dump",
++    "GET /api/credential",
++    "POST /api/experimental/client-mcp/token",
++    "GET /api/model/default",
++  ]) {
++    const [method, routePath] = route.split(" ")
++    expect(ErpclawAllowList.allowedRoute(method, routePath)).toBeUndefined()
++    expect(ErpclawAllowList.REFUSED.map(key)).toContain(route)
++  }
++  expect(ErpclawAllowList.allowedRoute("POST", "/api/session/:sessionID/prompt")?.body).toBe("prompt")
++  expect(ErpclawAllowList.allowedRoute("POST", "/api/session")?.body).toBeUndefined()
++  expect(ErpclawAllowList.allowedRoute("GET", "/api/info")).toBeDefined()
++})
++
++test("the refusal is one fixed status and body, and one log line with the check, the method and the path", () => {
++  expect(ErpclawAllowList.REFUSAL_STATUS).toBe(403)
++  expect(JSON.stringify(ErpclawAllowList.REFUSAL_BODY)).toBe('{"error":"not_allowed"}')
++  // The line names the check and the router's path, never a value of the request.
++  expect(ErpclawAllowList.refusalLine("model", "POST", "/api/session")).toBe(
++    "erpclaw allow list: refused model POST /api/session",
++  )
++  expect(ErpclawAllowList.refusalLine("body:permissions", "POST", "/api/session/:sessionID/model")).toBe(
++    "erpclaw allow list: refused body:permissions POST /api/session/:sessionID/model",
++  )
++})
++
++test("a request names no folder but the server's own", () => {
++  const own = "/srv/chat/work"
++  const ok = (url: string, headers: Record<string, string> = {}) => ErpclawAllowList.namesOwnFolder(url, headers, own)
++  expect(ok("/api/session")).toBe(true)
++  expect(ok(`/api/location?location[directory]=${encodeURIComponent(own)}`)).toBe(true)
++  expect(ok("/api/location?location[directory]=")).toBe(true)
++  expect(ok("/api/location?location%5Bdirectory%5D=%2Ftmp")).toBe(false)
++  expect(ok("/api/location?location[directory]=/tmp")).toBe(false)
++  expect(ok(`/api/location?location[directory]=${own}&location[directory]=/`)).toBe(false)
++  expect(ok("/api/session?directory=/")).toBe(false)
++  expect(ok("/api/session", { "x-opencode-directory": own })).toBe(true)
++  expect(ok("/api/session", { "x-opencode-directory": encodeURIComponent(own) })).toBe(true)
++  expect(ok("/api/session", { "x-opencode-directory": "" })).toBe(true)
++  expect(ok("/api/session", { "x-opencode-directory": "/" })).toBe(false)
++  expect(ok("/api/session", { "x-opencode-directory": "%2F" })).toBe(false)
++  // Both folders compared after the same normalising: the real path, and no trailing slash.
++  expect(ok(`/api/location?location[directory]=${own}/`)).toBe(true)
++  expect(ok(`/api/session?directory=${encodeURIComponent(own + "//")}`)).toBe(true)
++  expect(ok("/api/session", { "x-opencode-directory": `${own}/` })).toBe(true)
++  expect(ok(`/api/location?location[directory]=${own}/..`)).toBe(false)
++  expect(ok(`/api/location?location[directory]=${own}-other`)).toBe(false)
++  expect(ok("/api/location?location[directory]=work")).toBe(false)
++  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "erpclaw-folder-")))
++  try {
++    const work = path.join(root, "work")
++    const other = path.join(root, "other")
++    mkdirSync(work)
++    mkdirSync(other)
++    symlinkSync(work, path.join(root, "link"))
++    symlinkSync(other, path.join(root, "elsewhere"))
++    for (const named of [`${root}/link`, `${root}/link/`, `${root}/./work`, `${root}/other/../work`])
++      expect([named, ErpclawAllowList.isOwnFolder(named, work)]).toEqual([named, true])
++    for (const named of [`${root}/elsewhere`, other, root, `${root}/missing`, "/"])
++      expect([named, ErpclawAllowList.isOwnFolder(named, work)]).toEqual([named, false])
++    expect(ErpclawAllowList.namesOwnFolder("/api/session", { "x-opencode-directory": `${root}/link` }, work)).toBe(true)
++    expect(ErpclawAllowList.namesOwnFolder("/api/session", { "x-opencode-directory": `${root}/elsewhere` }, work)).toBe(
++      false,
++    )
++  } finally {
++    rmSync(root, { recursive: true, force: true })
++  }
++})
++
++test("every body: a JSON object, the own folder, the erpclaw agent and no permissions at any depth", () => {
++  const own = "/srv/chat/work"
++  const ok = (body: unknown) => ErpclawAllowList.checkBody(undefined, JSON.stringify(body), own).admit
++  expect(ok({})).toBe(true)
++  expect(ok({ agent: "erpclaw", model: { id: "m", providerID: "p" }, location: { directory: own } })).toBe(true)
++  expect(ok({ id: "ses_x", title: "t", parentID: "ses_y", metadata: { a: 1 } })).toBe(true)
++  expect(ok({ answer: { type: "accept" } })).toBe(true)
++  expect(ok({ location: { directory: "/" } })).toBe(false)
++  expect(ok({ location: {} })).toBe(false)
++  expect(ok({ location: "/" })).toBe(false)
++  expect(ok({ location: { directory: own, workspaceID: "wrk_x" } })).toBe(false)
++  expect(ok({ info: { location: { directory: "/" } } })).toBe(false)
++  expect(ok({ directory: own, delivery: "steer" })).toBe(true)
++  expect(ok({ agent: "explore" })).toBe(false)
++  expect(ok({ agent: "build" })).toBe(false)
++  expect(ok({ agent: ["erpclaw"] })).toBe(false)
++  expect(ok({ permissions: [] })).toBe(false)
++  expect(ok({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })).toBe(false)
++  expect(ok({ info: { permissions: [{ action: "*", resource: "*", effect: "allow" }] } })).toBe(false)
++  expect(ok({ messages: [{ permissions: [] }] })).toBe(false)
++  expect(ErpclawAllowList.checkBody(undefined, "", own).admit).toBe(true)
++  expect(ErpclawAllowList.checkBody(undefined, "{not json", own).admit).toBe(false)
++  expect(ErpclawAllowList.checkBody(undefined, "[]", own).admit).toBe(false)
++  expect(ErpclawAllowList.checkBody(undefined, '"x"', own).admit).toBe(false)
++  // The same folder with a trailing slash; each refusal names its check, never a value of the body.
++  expect(ok({ location: { directory: `${own}/` } })).toBe(true)
++  const check = (body: unknown) => ErpclawAllowList.checkBody(undefined, JSON.stringify(body), own)
++  expect(check({ location: { directory: "/" } })).toEqual({ admit: false, check: "folder" })
++  expect(check({ info: { location: "/" } })).toEqual({ admit: false, check: "folder" })
++  expect(check({ permissions: [] })).toEqual({ admit: false, check: "body:permissions" })
++  expect(check({ agent: "build" })).toEqual({ admit: false, check: "agent" })
++  expect(ErpclawAllowList.checkBody(undefined, "[]", own)).toEqual({ admit: false, check: "body" })
++  const verdict = ErpclawAllowList.checkBody(undefined, JSON.stringify({ model: { id: "m", providerID: "p" } }), own)
++  expect(verdict).toEqual({ admit: true, model: { id: "m", providerID: "p" } })
++})
++
++test("a body's model must be a model that the server's settings name, and its variant one they name for it", () => {
++  // The list comes from the settings documents (lowest priority first), as chatside/settings.py writes them.
++  const settings = [
++    { model: { providerID: "openrouter", model: "qwen/qwen3.5-27b" } },
++    {
++      model: { providerID: "anthropic", model: "claude-sonnet-5-5", variant: "high" },
++      agents: { erpclaw: { model: { providerID: "anthropic", model: "claude-sonnet-5-5", variant: "high" } }, title: {} },
++      providers: {
++        openrouter: { models: { "qwen/qwen3.5-9b": { settings: { reasoning: { effort: "low" } } } } },
++        mock: { models: { "mock-small": {}, "mock-large": { variants: [{ id: "fast" }] }, "mock-off": { disabled: true } } },
++      },
++    },
++  ]
++  const named = ErpclawAllowList.settingsModels(settings)
++  const fromSettings = (ref: unknown) => ErpclawAllowList.modelListed(ref, named)
++  expect(fromSettings({ providerID: "anthropic", id: "claude-sonnet-5-5", variant: "high" })).toBe(true)
++  expect(fromSettings({ providerID: "anthropic", id: "claude-sonnet-5-5" })).toBe(true)
++  expect(fromSettings({ providerID: "anthropic", id: "claude-sonnet-5-5", variant: "max" })).toBe(false)
++  expect(fromSettings({ providerID: "openrouter", id: "qwen/qwen3.5-9b" })).toBe(true)
++  expect(fromSettings({ providerID: "openrouter", id: "qwen/qwen3.5-9b", variant: "low" })).toBe(false)
++  expect(fromSettings({ providerID: "mock", id: "mock-large", variant: "fast" })).toBe(true)
++  expect(fromSettings({ providerID: "mock", id: "mock-off" })).toBe(false)
++  // The `model` of a document that a later one overrides is not the server's own any more.
++  expect(fromSettings({ providerID: "openrouter", id: "qwen/qwen3.5-27b" })).toBe(false)
++  expect(fromSettings({ providerID: "anthropic", id: "claude-haiku-5-5" })).toBe(false)
++  expect(ErpclawAllowList.settingsModels([])).toEqual([])
++  // A customer instance's settings as Config decodes them: the default model with its variant and without
++  // one; no other model of a connected provider, no other variant.
++  const customer = ErpclawAllowList.settingsModels([
++    {
++      model: { providerID: "anthropic", model: "claude-sonnet-5-5", variant: "high" },
++      agents: { erpclaw: { model: { providerID: "anthropic", model: "claude-sonnet-5-5", variant: "high" } } },
++      providers: { openrouter: { models: { "qwen/qwen3.5-9b": {} } }, anthropic: { settings: {} } },
++    },
++  ])
++  const ofCustomer = (ref: unknown) => ErpclawAllowList.modelListed(ref, customer)
++  expect(ofCustomer({ providerID: "anthropic", id: "claude-sonnet-5-5", variant: "high" })).toBe(true)
++  expect(ofCustomer({ providerID: "anthropic", id: "claude-sonnet-5-5" })).toBe(true)
++  expect(ofCustomer({ providerID: "openrouter", id: "qwen/qwen3.5-9b" })).toBe(true)
++  expect(ofCustomer({ providerID: "openrouter", id: "anthropic/claude-sonnet-5.5" })).toBe(false)
++  expect(ofCustomer({ providerID: "openrouter", id: "openai/gpt-6.1-terra" })).toBe(false)
++  expect(ofCustomer({ providerID: "anthropic", id: "claude-sonnet-5-5", variant: "max" })).toBe(false)
++  expect(ofCustomer({ providerID: "anthropic", id: "claude-sonnet-5-5", variant: null })).toBe(false)
++  expect(ErpclawAllowList.settingsModels([{ model: "anthropic/claude-sonnet-5-5" as never, agents: { erpclaw: "x" } }])).toEqual([])
++  // The customer settings since 3.0.2 (Claude Haiku 5.5 the default; Claude Sonnet 5.5 listed beside it, each
++  // with its variant). The check admits both with the named variant or none, and the OpenRouter model; the models
++  // offered to the person (offeredModels) are the two of the provider that the settings give a key (the model proxy),
++  // in the settings' order; the OpenRouter model, whose provider has no key, is not offered.
++  const haikuDefault = { providerID: "anthropic", model: "claude-haiku-5-5", variant: "high" }
++  const listedDocuments = [
++    {
++      model: haikuDefault,
++      agents: { erpclaw: { model: haikuDefault } },
++      providers: {
++        anthropic: {
++          models: { "claude-haiku-5-5": { variants: [{ id: "high" }] }, "claude-sonnet-5-5": { variants: [{ id: "high" }] } },
++          settings: { baseURL: "http://127.0.0.1:9/v1", apiKey: "dummy" },
++        },
++        openrouter: { models: { "qwen/qwen3.5-9b": { settings: { reasoning: { effort: "low" } } } } },
++      },
++    },
++  ]
++  const listed = ErpclawAllowList.settingsModels(listedDocuments)
++  for (const id of ["claude-haiku-5-5", "claude-sonnet-5-5"]) {
++    expect(ErpclawAllowList.modelListed({ providerID: "anthropic", id, variant: "high" }, listed)).toBe(true)
++    expect(ErpclawAllowList.modelListed({ providerID: "anthropic", id }, listed)).toBe(true)
++    for (const variant of ["none", "low", "max"])
++      expect(ErpclawAllowList.modelListed({ providerID: "anthropic", id, variant }, listed)).toBe(false)
++  }
++  expect(ErpclawAllowList.modelListed({ providerID: "openrouter", id: "qwen/qwen3.5-9b" }, listed)).toBe(true)
++  expect(ErpclawAllowList.modelListed({ providerID: "anthropic", id: "claude-opus-5-5" }, listed)).toBe(false)
++  expect(ErpclawAllowList.offeredModels(listedDocuments)).toEqual([
++    { providerID: "anthropic", id: "claude-haiku-5-5", variants: [{ id: "high" }] },
++    { providerID: "anthropic", id: "claude-sonnet-5-5", variants: [{ id: "high" }] },
++  ])
++  // Every offered model is a model of the check's own list.
++  for (const model of ErpclawAllowList.offeredModels(listedDocuments))
++    expect(ErpclawAllowList.modelListed({ providerID: model.providerID, id: model.id }, listed)).toBe(true)
++  // The default models are offered whatever their provider; a later document that takes the key away, or an empty
++  // key, offers the provider's other models no more; a disabled model is not offered.
++  expect(ErpclawAllowList.offeredModels(settings)).toEqual([
++    { providerID: "anthropic", id: "claude-sonnet-5-5", variants: [{ id: "high" }] },
++  ])
++  expect(
++    ErpclawAllowList.offeredModels([...listedDocuments, { providers: { anthropic: { settings: { apiKey: "" } } } }]),
++  ).toEqual([{ providerID: "anthropic", id: "claude-haiku-5-5", variants: [{ id: "high" }] }])
++  expect(
++    ErpclawAllowList.offeredModels([
++      { model: { providerID: "mock", model: "mock-small" } },
++      { providers: { mock: { models: { "mock-small": {}, "mock-off": { disabled: true } }, settings: { apiKey: "k" } } } },
++    ]),
++  ).toEqual([{ providerID: "mock", id: "mock-small", variants: [] }])
++  expect(ErpclawAllowList.offeredModels([])).toEqual([])
++
++  const models = [
++    { providerID: "mock", id: "mock-small", variants: [] },
++    { providerID: "openrouter", id: "qwen/qwen3.5-9b", variants: [{ id: "low" }] },
++  ]
++  const ok = (ref: unknown) => ErpclawAllowList.modelListed(ref, models)
++  expect(ok({ providerID: "mock", id: "mock-small" })).toBe(true)
++  expect(ok({ providerID: "openrouter", id: "qwen/qwen3.5-9b", variant: "low" })).toBe(true)
++  expect(ok({ providerID: "openrouter", id: "qwen/qwen3.5-9b", variant: "high" })).toBe(false)
++  expect(ok({ providerID: "mock", id: "mock-small", variant: "low" })).toBe(false)
++  expect(ok({ providerID: "mock", id: "mock-large" })).toBe(false)
++  expect(ok({ providerID: "anthropic", id: "claude-haiku-5-5" })).toBe(false)
++  expect(ok({ providerID: "mock", id: "mock-small", settings: { baseURL: "http://x" } })).toBe(false)
++  expect(ok("mock/mock-small")).toBe(false)
++  expect(ok({ id: "mock-small" })).toBe(false)
++})
++
++test("Send message: data: files only, no agents and no skills", () => {
++  const ok = (body: unknown) => ErpclawAllowList.checkBody("prompt", JSON.stringify(body), "/srv/chat/work").admit
++  expect(ok({ text: "Who owes me money?" })).toBe(true)
++  expect(ok({ text: "x", files: [], agents: [], skills: [], metadata: { agent: "erpclaw" }, delivery: "steer" })).toBe(
++    true,
++  )
++  expect(ok({ text: "x", files: [{ uri: "data:text/csv;base64,YQ==", name: "a.csv", source: { type: "inline" } }] })).toBe(
++    true,
++  )
++  expect(ok({ text: "x", files: [{ uri: "file:///etc/hostname" }] })).toBe(false)
++  expect(ok({ text: "x", files: [{ uri: "file:///etc/" }] })).toBe(false)
++  expect(ok({ text: "x", files: [{ uri: "DATA:text/plain;base64,YQ==" }] })).toBe(false)
++  expect(ok({ text: "x", files: [{ uri: `media:${"a".repeat(64)}` }] })).toBe(false)
++  expect(ok({ text: "x", files: [{ name: "no uri" }] })).toBe(false)
++  expect(ok({ text: "x", files: [{ uri: "data:text/plain;base64,YQ==" }, { uri: "/etc/hostname" }] })).toBe(false)
++  expect(ok({ text: "x", files: "file:///etc/hostname" })).toBe(false)
++  expect(ok({ text: "x", agents: [{ name: "explore" }] })).toBe(false)
++  expect(ok({ text: "x", skills: [{ id: "opencode" }] })).toBe(false)
++  expect(ok({ text: "x", permissions: [] })).toBe(false)
++  // Each refusal names the field that refused it.
++  const check = (body: unknown) => ErpclawAllowList.checkBody("prompt", JSON.stringify(body), "/srv/chat/work")
++  expect(check({ text: "x", files: [{ uri: "file:///etc/hostname" }] })).toEqual({ admit: false, check: "body:files" })
++  expect(check({ text: "x", agents: [{ name: "explore" }] })).toEqual({ admit: false, check: "body:agents" })
++  expect(check({ text: "x", skills: [{ id: "opencode" }] })).toEqual({ admit: false, check: "body:skills" })
++})
++
++test("a settings answer leaves without headers values and key fields", () => {
++  const answer = {
++    location: { directory: "/srv/chat/work" },
++    data: [
++      {
++        id: "books",
++        name: "books",
++        headers: { Authorization: "Bearer made-up" },
++        settings: { baseURL: "http://127.0.0.1:1/v1", apiKey: "sk-made-up", tls: { cert: "c", key: "k" } },
++        request: { settings: { authToken: "t", accessToken: "a", bearerToken: "b" }, headers: { "x-key": "v" }, body: {} },
++        variants: [{ id: "low", headers: { "x-api-key": "made-up" }, settings: { passphrase: "p", refreshToken: "r" } }],
++        metadata: { token: "t", key: "k", password: "p", secret: "s", clientSecret: "c", label: "kept" },
++      },
++    ],
++  }
++  const text = JSON.stringify(ErpclawAllowList.withoutSecrets(answer))
++  for (const secret of ["made-up", "sk-", '"t"', '"a"', '"b"', '"k"', '"p"', '"r"', '"s"', '"c"', "x-key", "x-api-key"])
++    expect(text).not.toContain(secret)
++  expect(ErpclawAllowList.withoutSecrets(answer)).toEqual({
++    location: { directory: "/srv/chat/work" },
++    data: [
++      {
++        id: "books",
++        name: "books",
++        headers: {},
++        settings: { baseURL: "http://127.0.0.1:1/v1" },
++        request: { settings: {}, headers: {}, body: {} },
++        variants: [{ id: "low", headers: {}, settings: {} }],
++        metadata: { label: "kept" },
++      },
++    ],
++  })
++  for (const route of ["/api/agent", "/api/model", "/api/provider", "/api/integration", "/api/mcp"])
++    expect(ErpclawAllowList.allowedRoute("GET", route)?.answer).toBe("settings")
++
++  // A stored credential's fields `access` and `refresh` (Credential.OAuth) are key fields too, dropped at any
++  // depth: at the top, inside a record, inside a list and inside a list of a record of a list.
++  expect(ErpclawAllowList.KEY_FIELDS).toEqual(expect.arrayContaining(["access", "refresh"]))
++  const stored = {
++    access: "made-up-access-1",
++    refresh: "made-up-refresh-1",
++    data: [
++      {
++        id: "cred_made_up",
++        label: "kept",
++        value: { type: "oauth", methodID: "m", access: "made-up-access-2", refresh: "made-up-refresh-2", expires: 0 },
++        metadata: { list: [{ access: "made-up-access-3", refresh: "made-up-refresh-3", kept: 1 }] },
++      },
++    ],
++  }
++  expect(JSON.stringify(ErpclawAllowList.withoutSecrets(stored))).not.toContain("made-up-")
++  expect(ErpclawAllowList.withoutSecrets(stored)).toEqual({
++    data: [
++      {
++        id: "cred_made_up",
++        label: "kept",
++        value: { type: "oauth", methodID: "m", expires: 0 },
++        metadata: { list: [{ kept: 1 }] },
++      },
++    ],
++  })
++
++  // The model list's answer keeps only the offered models, each with only the variants named for it, in the
++  // settings' order; the rest of the answer and of each model stays. An answer of another shape is not read.
++  const variant = (id: string) => ({ id, settings: { effort: id } })
++  const modelList = {
++    location: { directory: "/srv/chat/work" },
++    data: [
++      { id: "openai/gpt-6.1-terra", providerID: "openrouter", name: "GPT-6.1 Terra", variants: [] },
++      { id: "anthropic/claude-sonnet-5.5", providerID: "openrouter", name: "Claude Sonnet 5.5", variants: [] },
++      { id: "claude-haiku-5-5", providerID: "anthropic", name: "Claude Haiku 5.5", variants: ["none", "low", "high", "max"].map(variant) },
++      { id: "claude-sonnet-5-5", providerID: "anthropic", name: "Claude Sonnet 5.5", variants: ["low", "high", "max"].map(variant) },
++      { id: "claude-opus-5-5", providerID: "anthropic", name: "Claude Opus 5.5", variants: ["high"].map(variant) },
++      { id: "qwen/qwen3.5-9b", providerID: "openrouter", name: "qwen/qwen3.5-9b", variants: ["low"].map(variant) },
++    ],
++  }
++  const offered = [
++    { providerID: "anthropic", id: "claude-haiku-5-5", variants: [{ id: "high" }] },
++    { providerID: "anthropic", id: "claude-sonnet-5-5", variants: [{ id: "max" }, { id: "low" }, { id: "x" }] },
++  ]
++  expect(ErpclawAllowList.offeredAnswer(modelList, offered)).toEqual({
++    location: { directory: "/srv/chat/work" },
++    data: [
++      { id: "claude-haiku-5-5", providerID: "anthropic", name: "Claude Haiku 5.5", variants: [variant("high")] },
++      { id: "claude-sonnet-5-5", providerID: "anthropic", name: "Claude Sonnet 5.5", variants: [variant("max"), variant("low")] },
++    ],
++  })
++  expect(ErpclawAllowList.offeredAnswer(modelList, [])).toEqual({ location: modelList.location, data: [] })
++  for (const other of [[], "x", { data: {} }, { data: [{ id: "m", providerID: "p" }] }, { data: [{ id: 1, providerID: "p", variants: [] }] }])
++    expect(ErpclawAllowList.offeredAnswer(other, offered)).toBeUndefined()
++  expect(ErpclawAllowList.MODEL_LIST_PATH).toBe("/api/model")
++})
++
++const authorization = `Basic ${btoa("opencode:secret")}`
++
++// A model service that never becomes ready (every call waits forever, so the plugins never finish activating):
++// the model check reads the settings, never this service.
++const neverReady = Model.node.replace(
++  Layer.succeed(
++    Model.Service,
++    Model.Service.of({
++      transform: () => Effect.never,
++      reload: () => Effect.never,
++      get: () => Effect.never,
++      all: () => Effect.never,
++      available: () => Effect.never,
++      default: () => Effect.never,
++      small: () => Effect.never,
++    }),
++  ),
++)
++
++// The settings of the live server: the models it names, as chatside/settings.py writes them.
++const SETTINGS = JSON.stringify({
++  model: "made-up-provider/made-up-model#high",
++  providers: { "made-up-provider": { models: { "made-up-small": {} } } },
++})
++
++// The settings of a customer instance, as they are made from
++// chatside/customer-opencode.json (a dummy proxy address and key): the default model Claude Haiku 5.5 through the
++// provider anthropic, which lists it and Claude Sonnet 5.5 with the variant each may have, and OpenRouter with one
++// model and no key.
++const CUSTOMER_SETTINGS = JSON.stringify({
++  model: "anthropic/claude-haiku-5-5#high",
++  default_agent: "erpclaw",
++  agents: { erpclaw: { mode: "primary", model: "anthropic/claude-haiku-5-5#high" }, title: { disabled: true } },
++  providers: {
++    anthropic: {
++      models: { "claude-haiku-5-5": { variants: [{ id: "high" }] }, "claude-sonnet-5-5": { variants: [{ id: "high" }] } },
++      settings: { baseURL: "http://127.0.0.1:9/v1", apiKey: "dummy" },
++    },
++    openrouter: { models: { "qwen/qwen3.5-9b": { settings: { reasoning: { effort: "low" } } } } },
++  },
++})
++
++const server = Effect.fnUntraced(function* (
++  root: string,
++  allowList: boolean,
++  modelNeverReady = false,
++  content = SETTINGS,
++) {
++  const handler = yield* ServerFetch.make(
++    {
++      app: { version: "test-version" },
++      password: "secret",
++      allowList,
++      database: { path: ":memory:" },
++      config: { project: false, directory: path.join(root, "config"), content },
++      models: { fetch: false },
++      fs: { filewatcher: false },
++    },
++    {
++      overrides: [
++        Global.node.replace(Global.layerWith({ config: path.join(root, "config"), log: path.join(root, "log") })),
++        ...(modelNeverReady ? [neverReady] : []),
++      ],
++    },
++  )
++  return (url: string, init: RequestInit = {}) =>
++    Effect.promise(() => handler(new Request(`http://opencode.local${url}`, init)))
++})
++
++it.live(
++  "with the allow list: 401 without the password, then 403 with the fixed body before the route runs",
++  () =>
++    Effect.gen(function* () {
++      const root = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("erpclaw-allow-list-")))
++      // The model service is never ready; the model check reads the settings.
++      const call = yield* server(root.path, true, true)
++      const json = { authorization, "content-type": "application/json" }
++
++      for (const [method, url] of [
++        ["GET", "/api/config"],
++        ["POST", "/api/shell"],
++        ["GET", "/api/info"],
++      ])
++        expect((yield* call(url, { method })).status).toBe(401)
++
++      for (const [method, url, body] of [
++        ["GET", "/api/config", undefined],
++        ["POST", "/api/shell", JSON.stringify({ command: "true" })],
++        ["GET", "/api/fs/read/etc/hostname", undefined],
++        ["PATCH", "/api/experimental/config", JSON.stringify({})],
++        ["GET", "/auth/connect/abc", undefined],
++      ] as const) {
++        const response = yield* call(url, { method, headers: json, body })
++        expect(response.status).toBe(403)
++        expect(yield* Effect.promise(() => response.text())).toBe('{"error":"not_allowed"}')
++      }
++
++      expect((yield* call("/api/info", { headers: { authorization } })).status).toBe(200)
++      expect((yield* call("/api/location", { headers: { authorization, "x-opencode-directory": "/" } })).status).toBe(403)
++      expect((yield* call("/api/location?location[directory]=/tmp", { headers: { authorization } })).status).toBe(403)
++      const own = encodeURIComponent(process.cwd())
++      expect((yield* call(`/api/location?location[directory]=${own}`, { headers: { authorization } })).status).toBe(200)
++      for (const body of [
++        { location: { directory: "/" } },
++        { permissions: [{ action: "*", resource: "*", effect: "allow" }] },
++        { agent: "build" },
++        { model: { providerID: "made-up", id: "made-up-model" } },
++        // A model that the settings do not name, and a variant they do not name for it.
++        { agent: "erpclaw", model: { providerID: "made-up-provider", id: "made-up-large" } },
++        { agent: "erpclaw", model: { providerID: "made-up-provider", id: "made-up-small", variant: "high" } },
++        { agent: "erpclaw", model: { providerID: "made-up-provider", id: "made-up-model", variant: "max" } },
++      ]) {
++        const response = yield* call("/api/session", { method: "POST", headers: json, body: JSON.stringify(body) })
++        expect(response.status).toBe(403)
++        expect(yield* Effect.promise(() => response.text())).toBe('{"error":"not_allowed"}')
++      }
++      // A model that the settings name is admitted at once, also while the model service is never ready.
++      for (const model of [
++        { providerID: "made-up-provider", id: "made-up-model", variant: "high" },
++        { providerID: "made-up-provider", id: "made-up-model" },
++        { providerID: "made-up-provider", id: "made-up-small" },
++      ]) {
++        const body = JSON.stringify({ agent: "erpclaw", model, location: { directory: `${process.cwd()}/` } })
++        const response = yield* call("/api/session", { method: "POST", headers: json, body })
++        expect([model, response.status]).toEqual([model, 200])
++        const created = JSON.parse(yield* Effect.promise(() => response.text()))
++        expect(typeof created.data.id).toBe("string")
++      }
++      // The ticketed socket paths and the pairing link no longer skip the password.
++      for (const url of [
++        "/api/pty/pty_x/connect?ticket=x",
++        "/api/experimental/persistent-pty/pty_x/connect?ticket=x",
++        "/api/experimental/client-mcp?ticket=x",
++        "/auth/connect/abc",
++      ]) {
++        expect((yield* call(url)).status).toBe(401)
++        expect((yield* call(url, { headers: { authorization } })).status).toBe(403)
++      }
++      // A settings answer leaves without headers values and key fields.
++      const agents = yield* call("/api/agent", { headers: { authorization } })
++      expect(agents.status).toBe(200)
++      const listed = JSON.parse(yield* Effect.promise(() => agents.text()))
++      for (const agent of listed.data) expect(agent.request.headers).toEqual({})
++
++      // A customer instance's settings. The default model (Claude Haiku 5.5) and the other listed model
++      // (Claude Sonnet 5.5) are admitted with their variant and without one, as the web app sends them; the OpenRouter
++      // "Claude Sonnet 5.5", the first model of the first connected provider, another Anthropic
++      // model and a variant the settings do not name are refused.
++      const customerRoot = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("erpclaw-allow-list-customer-")))
++      const customer = yield* server(customerRoot.path, true, true, CUSTOMER_SETTINGS)
++      const create = (model: unknown) =>
++        customer("/api/session", {
++          method: "POST",
++          headers: json,
++          body: JSON.stringify({ agent: "erpclaw", model, location: { directory: process.cwd() } }),
++        })
++      for (const model of [
++        { providerID: "anthropic", id: "claude-haiku-5-5", variant: "high" },
++        { providerID: "anthropic", id: "claude-haiku-5-5" },
++        { providerID: "anthropic", id: "claude-sonnet-5-5", variant: "high" },
++        { providerID: "anthropic", id: "claude-sonnet-5-5" },
++        { providerID: "openrouter", id: "qwen/qwen3.5-9b" },
++      ])
++        expect([model, (yield* create(model)).status]).toEqual([model, 200])
++      for (const model of [
++        { providerID: "openrouter", id: "anthropic/claude-sonnet-5.5" },
++        { providerID: "openrouter", id: "openai/gpt-6.1-terra" },
++        { providerID: "anthropic", id: "claude-opus-5-5" },
++        { providerID: "anthropic", id: "claude-sonnet-5-5", variant: "max" },
++        { providerID: "anthropic", id: "claude-sonnet-5-5", variant: "low" },
++        { providerID: "anthropic", id: "claude-haiku-5-5", variant: "none" },
++        { providerID: "anthropic", id: "claude-haiku-5-5", variant: "max" },
++      ]) {
++        const response = yield* create(model)
++        expect([model, response.status]).toEqual([model, 403])
++        expect(yield* Effect.promise(() => response.text())).toBe('{"error":"not_allowed"}')
++      }
++
++      // With the model service ready, the model list's answer (the web app's model list) holds the two listed
++      // models of the customer settings, each with the one variant they name, and no other model of the pinned list.
++      const readyRoot = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("erpclaw-allow-list-ready-")))
++      const ready = yield* server(readyRoot.path, true, false, CUSTOMER_SETTINGS)
++      const answer = yield* ready("/api/model", { headers: { authorization } })
++      expect(answer.status).toBe(200)
++      const modelList = JSON.parse(yield* Effect.promise(() => answer.text()))
++      expect(
++        modelList.data.map((model: { providerID: string; id: string; variants: Array<{ id: string }> }) => [
++          model.providerID,
++          model.id,
++          model.variants.map((variant) => variant.id),
++        ]),
++      ).toEqual([
++        ["anthropic", "claude-haiku-5-5", ["high"]],
++        ["anthropic", "claude-sonnet-5-5", ["high"]],
++      ])
++      expect(JSON.stringify(modelList)).not.toContain("dummy")
++    }),
++  60_000,
++)
++
++it.live(
++  "without the allow list (the server option off; no mode of erpclaw serve leaves it off) the routes answer as in the pin",
++  () =>
++    Effect.gen(function* () {
++      const root = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("erpclaw-allow-list-off-")))
++      const call = yield* server(root.path, false)
++      expect((yield* call("/api/config")).status).toBe(401)
++      expect((yield* call("/api/config", { headers: { authorization } })).status).toBe(200)
++    }),
++  60_000,
++)

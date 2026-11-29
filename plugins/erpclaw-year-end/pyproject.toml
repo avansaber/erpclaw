@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-year-end"
+version = "0.0.1"
+description = "ERPClaw year end plugin"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+year_end = "erpclaw_year_end:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

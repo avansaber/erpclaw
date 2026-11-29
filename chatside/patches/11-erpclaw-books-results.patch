@@ -1,0 +1,763 @@
+diff --git a/packages/app/src/session/composer/region.tsx b/packages/app/src/session/composer/region.tsx
+index 40292d873d..b84adf3aa3 100644
+--- a/packages/app/src/session/composer/region.tsx
++++ b/packages/app/src/session/composer/region.tsx
+@@ -72,6 +72,14 @@ export function createActiveSessionRegion(input: {
+   const navigate = useNavigate()
+   const platform = usePlatform()
+   const prompt = useComposerState()
++  // ERPClaw: a choice on a books refusal card fills the person's
++  // next message. It sends nothing; the person reviews and sends it.
++  makeEventListener(window, "erpclaw:books-choice", (event: Event) => {
++    const text = (event as CustomEvent<{ text?: unknown }>).detail?.text
++
++    if (typeof text !== "string" || text === "") return
++    prompt.set([{ type: "text", content: text, start: 0, end: text.length }], text.length)
++  })
+   const state = createSessionRequestModel()
+   const controls = createComposerControls()
+   let promptRef: HTMLDivElement | undefined
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+new file mode 100644
+index 0000000000..ab5113f2ed
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+@@ -0,0 +1,298 @@
++// ERPClaw: one renderer for the books tools, registered by tool
++// name in tool-renderer.tsx for every tool of the books server. It parses the
++// tool part's result text as JSON (the books server made it), never the
++// model's prose; when the JSON does not parse, the raw text shows.
++import { For, Match, Show, Switch, type JSX } from "solid-js"
++import type { ToolProps } from "./tool-renderer"
++import {
++  booksActionName,
++  booksActionTitle,
++  dispatchBooksChoice,
++  parseBooksResult,
++  type BooksResultView,
++} from "./erpclaw-books-results"
++
++// The card's look: a white surface with round corners, an
++// amber frame while it waits, dark green once it is done.
++function frame(border: string, glow: string): JSX.CSSProperties {
++  return {
++    background: "#ffffff",
++    border: `1px solid ${border}`,
++    "border-radius": "14px",
++    "box-shadow": `0 0 0 3px ${glow}`,
++    padding: "12px 14px",
++  }
++}
++
++function kindLine(color: string): JSX.CSSProperties {
++  return {
++    "font-size": "11px",
++    "letter-spacing": "0.08em",
++    "font-weight": 700,
++    color,
++    "text-transform": "uppercase",
++  }
++}
++
++const titleStyle: JSX.CSSProperties = {
++  "font-weight": 700,
++  "font-size": "15px",
++  color: "#1a1814",
++  "margin-top": "2px",
++}
++
++const sectionStyle: JSX.CSSProperties = {
++  "font-weight": 700,
++  "font-size": "13px",
++  color: "#1a1814",
++  margin: "10px 0 6px",
++}
++
++const textStyle: JSX.CSSProperties = {
++  "font-size": "13px",
++  color: "#1a1814",
++  "white-space": "pre-wrap",
++  margin: "6px 0 0",
++}
++
++const mutedStyle: JSX.CSSProperties = {
++  "font-size": "12px",
++  color: "#6b675c",
++}
++
++function pill(background: string, color: string): JSX.CSSProperties {
++  return {
++    background,
++    color,
++    "border-radius": "999px",
++    padding: "2px 10px",
++    "font-size": "12px",
++    "font-weight": 600,
++    "margin-left": "8px",
++  }
++}
++
++function RowsBox(props: { rows: { key: string; value: string }[] }) {
++  return (
++    <div
++      data-slot="books-rows"
++      style={{
++        background: "#f6f4ef",
++        border: "1px solid #e3ded2",
++        "border-radius": "8px",
++        padding: "8px 10px",
++      }}
++    >
++      <For each={props.rows}>
++        {(row) => (
++          <div style={{ display: "flex", gap: "12px", "padding-block": "2px", "font-size": "13px" }}>
++            <span style={{ color: "#6b675c", "min-width": "88px", "flex-shrink": 0 }}>{row.key}</span>
++            <span style={{ color: "#1a1814", "white-space": "pre-wrap" }}>{row.value}</span>
++          </div>
++        )}
++      </For>
++    </div>
++  )
++}
++
++function DetailsFold(props: { details: string }) {
++  return (
++    <details data-slot="books-details" style={{ margin: "10px 0 0", "font-size": "12px" }}>
++      <summary style={{ color: "#3a5a4e", cursor: "pointer" }}>Details</summary>
++      <pre
++        data-slot="books-details-body"
++        style={{
++          background: "#f6f4ef",
++          border: "1px solid #e3ded2",
++          "border-radius": "8px",
++          padding: "8px 10px",
++          overflow: "auto",
++          "white-space": "pre-wrap",
++        }}
++      >
++        {props.details}
++      </pre>
++    </details>
++  )
++}
++
++function ReadCard(props: { view: Extract<BooksResultView, { kind: "read" }> }) {
++  const view = () => props.view
++  const returned = () => [
++    ...view().rows.map((row) => ({ key: row.name, value: row.value })),
++    ...view().amounts.map((amount) => ({
++      key: amount.of === "" ? amount.what : `${amount.what} (${amount.of})`,
++      value: amount.currency === "" ? amount.value : `${amount.value} ${amount.currency}`,
++    })),
++  ]
++
++  return (
++    <div data-component="erpclaw-books-result" data-kind="read" style={frame("#d8c690", "rgba(216,198,144,0.25)")}>
++      <div data-slot="books-result-kind" style={kindLine("#8a6d3b")}>
++        Read
++      </div>
++      <div data-slot="books-result-title" style={titleStyle}>
++        {booksActionTitle(view().action)}
++      </div>
++      <Show when={view().fields.length > 0}>
++        <div data-slot="books-asked">
++          <div style={sectionStyle}>What was asked</div>
++          <RowsBox rows={view().fields} />
++        </div>
++      </Show>
++      <div data-slot="books-returned">
++        <div style={sectionStyle}>What ERPClaw returned</div>
++        <Show when={view().text !== ""}>
++          <p data-slot="books-text" style={textStyle}>
++            {view().text}
++          </p>
++        </Show>
++        <Show when={returned().length > 0}>
++          <div style={{ margin: "8px 0 0" }}>
++            <RowsBox rows={returned()} />
++          </div>
++        </Show>
++      </div>
++      <DetailsFold details={view().details} />
++    </div>
++  )
++}
++
++function PostedCard(props: { view: Extract<BooksResultView, { kind: "posted" }> }) {
++  const view = () => props.view
++
++  return (
++    <div data-component="erpclaw-books-result" data-kind="posted" style={frame("#3a5a4e", "rgba(58,90,78,0.18)")}>
++      <div style={{ display: "flex", "align-items": "center" }}>
++        <div data-slot="books-result-kind" style={kindLine("#3a5a4e")}>
++          Receipt
++        </div>
++        <span data-slot="books-pill" style={pill("#e3efe9", "#3a5a4e")}>
++          Done
++        </span>
++      </div>
++      <div data-slot="books-result-title" style={titleStyle}>
++        {booksActionTitle(view().action)}
++      </div>
++      <p data-slot="books-text" style={textStyle}>
++        {view().text}
++      </p>
++      <Show when={view().data.length > 0}>
++        <div style={{ margin: "8px 0 0" }}>
++          <RowsBox rows={view().data} />
++        </div>
++      </Show>
++    </div>
++  )
++}
++
++function RefusalCard(props: { view: Extract<BooksResultView, { kind: "refusal" }> }) {
++  const view = () => props.view
++
++  return (
++    <div data-component="erpclaw-books-result" data-kind="refusal" style={frame("#c9c4b8", "rgba(201,196,184,0.25)")}>
++      <div data-slot="books-result-kind" style={kindLine("#6b675c")}>
++        Refusal
++      </div>
++      <div data-slot="books-result-title" style={titleStyle}>
++        {booksActionTitle(view().action)}
++      </div>
++      <p data-slot="books-text" style={textStyle}>
++        {view().text}
++      </p>
++      <Show when={view().choices.length > 0}>
++        <div data-slot="books-choices">
++          <div style={sectionStyle}>Choices</div>
++          <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
++            <For each={view().choices}>
++              {(choice) => (
++                <button
++                  type="button"
++                  data-slot="books-choice"
++                  style={{
++                    background: "#ffffff",
++                    border: "1px solid #c9c4b8",
++                    "border-radius": "8px",
++                    padding: "6px 12px",
++                    cursor: "pointer",
++                    "font-size": "13px",
++                    color: "#1a1814",
++                  }}
++                  onClick={() => dispatchBooksChoice(window, choice.label)}
++                >
++                  {choice.label}
++                </button>
++              )}
++            </For>
++          </div>
++        </div>
++      </Show>
++    </div>
++  )
++}
++
++function WaitsCard(props: { view: Extract<BooksResultView, { kind: "card_waits" }> }) {
++  const view = () => props.view
++
++  return (
++    <div
++      data-component="erpclaw-books-result"
++      data-kind="card_waits"
++      style={frame("#d8a93c", "rgba(216,169,60,0.25)")}
++    >
++      <div style={{ display: "flex", "align-items": "center" }}>
++        <div data-slot="books-result-kind" style={kindLine("#8a6d3b")}>
++          Waiting
++        </div>
++        <span data-slot="books-pill" style={pill("#faf0d7", "#8a6d3b")}>
++          Waits
++        </span>
++      </div>
++      <div data-slot="books-result-title" style={titleStyle}>
++        {`Waits for ${view().waitsFor}`}
++      </div>
++      <p data-slot="books-text" style={textStyle}>
++        {view().text}
++      </p>
++    </div>
++  )
++}
++
++function onlyKind<View extends BooksResultView, Kind extends View["kind"]>(
++  view: View,
++  kind: Kind,
++): Extract<View, { kind: Kind }> | undefined {
++  return (view.kind === kind ? view : undefined) as Extract<View, { kind: Kind }> | undefined
++}
++
++export function BooksResultsTool(props: ToolProps) {
++  const view = () => parseBooksResult(props.output)
++  const pending = () => props.status === "running" || props.status === "streaming"
++
++  return (
++    <Switch>
++      <Match when={onlyKind(view(), "empty")}>
++        <Show when={pending()}>
++          <div data-component="erpclaw-books-result" data-kind="pending" style={mutedStyle}>
++            {`Books · ${booksActionTitle(booksActionName(props.tool))}…`}
++          </div>
++        </Show>
++      </Match>
++      <Match when={onlyKind(view(), "read")}>{(found) => <ReadCard view={found()} />}</Match>
++      <Match when={onlyKind(view(), "posted")}>{(found) => <PostedCard view={found()} />}</Match>
++      <Match when={onlyKind(view(), "refusal")}>{(found) => <RefusalCard view={found()} />}</Match>
++      <Match when={onlyKind(view(), "card_waits")}>{(found) => <WaitsCard view={found()} />}</Match>
++      <Match when={onlyKind(view(), "raw")}>
++        {(found) => (
++          <pre
++            data-component="erpclaw-books-result"
++            data-kind="raw"
++            style={{ ...textStyle, background: "#f6f4ef", padding: "8px 10px", "border-radius": "8px" }}
++          >
++            {found().text}
++          </pre>
++        )}
++      </Match>
++    </Switch>
++  )
++}
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results.test.ts b/packages/session-ui/src/tools/erpclaw-books-results.test.ts
+new file mode 100644
+index 0000000000..86c48768e2
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-results.test.ts
+@@ -0,0 +1,211 @@
++// ERPClaw: unit tests for the books results parser. The card is
++// drawn from the books server's JSON only, never from the model's text; when
++// the JSON does not parse, the raw text shows, never a made-up card.
++import { describe, expect, test } from "bun:test"
++import {
++  BOOKS_CHOICE_EVENT,
++  booksActionName,
++  booksActionTitle,
++  dispatchBooksChoice,
++  isBooksTool,
++  parseBooksResult,
++} from "./erpclaw-books-results"
++
++const READ = {
++  kind: "read",
++  action: "get_metric",
++  fields: { metric: "receivables" },
++  text: "Owed to us as of 15 Nov 2026: 585.00 USD",
++  data: {
++    metric: "receivables",
++    value: "585.00",
++    unit: "money",
++    from: "2026-11-15",
++    to: "2026-11-15",
++    rows: [
++      { name: "Wayne Enterprises", value: "330.00" },
++      { name: "Hooli", value: "135.00" },
++    ],
++  },
++  amounts: [
++    { what: "value", of: null, value: "585.00", currency: "USD" },
++    { what: "row", of: "Wayne Enterprises", value: "330.00", currency: "USD" },
++  ],
++  source: null,
++}
++
++const POSTED = {
++  kind: "posted",
++  action: "create_invoice",
++  text: "Saved and submitted invoice INV-2026-00007 for Acme Corporation: 56.00 USD, due 15 Dec 2026.",
++  data: { number: "INV-2026-00007", total: "56.00" },
++}
++
++const REFUSAL = {
++  kind: "refusal",
++  action: "create_invoice",
++  code: "warehouse_unknown",
++  field: "items.0.warehouse",
++  text: "I can't find a warehouse called 'East Wing'.",
++  choices: [{ label: "Main Warehouse", fields: { "items.0.warehouse": "Main Warehouse" } }],
++  next_action: null,
++}
++
++const WAITS_ANOTHER = {
++  kind: "card_waits",
++  action: "create_invoice",
++  waits_for: "another person",
++  text: "The card is ready. It waits for a person who may approve it.",
++}
++
++describe("isBooksTool", () => {
++  test("true for every tool of the books server", () => {
++    expect(isBooksTool("books_create_invoice")).toBe(true)
++    expect(isBooksTool("books_get_metric")).toBe(true)
++    expect(isBooksTool("books_get_approval_status")).toBe(true)
++  })
++
++  test("false for any other tool", () => {
++    expect(isBooksTool("read")).toBe(false)
++    expect(isBooksTool("execute")).toBe(false)
++    expect(isBooksTool("books_")).toBe(false)
++    expect(isBooksTool("notebooks_list")).toBe(false)
++  })
++
++  test("the action name and title", () => {
++    expect(booksActionName("books_create_invoice")).toBe("create_invoice")
++    expect(booksActionName("read")).toBe("read")
++    expect(booksActionTitle("create_invoice")).toBe("Create invoice")
++    expect(booksActionTitle("get_approval_status")).toBe("Get approval status")
++  })
++})
++
++describe("parseBooksResult", () => {
++  test("read: the fields asked, then the rows and amounts", () => {
++    const view = parseBooksResult(JSON.stringify(READ))
++
++    expect(view.kind).toBe("read")
++    if (view.kind !== "read") return
++    expect(view.action).toBe("get_metric")
++    expect(view.fields).toEqual([{ key: "metric", value: "receivables" }])
++    expect(view.text).toBe("Owed to us as of 15 Nov 2026: 585.00 USD")
++    expect(view.rows).toEqual([
++      { name: "Wayne Enterprises", value: "330.00" },
++      { name: "Hooli", value: "135.00" },
++    ])
++    expect(view.amounts).toEqual([
++      { what: "value", of: "", value: "585.00", currency: "USD" },
++      { what: "row", of: "Wayne Enterprises", value: "330.00", currency: "USD" },
++    ])
++    const details = JSON.parse(view.details)
++
++    expect(details.data.value).toBe("585.00")
++    expect(details.amounts).toHaveLength(2)
++    expect(details.source).toBeNull()
++  })
++
++  test("posted: the receipt with the document number first", () => {
++    const view = parseBooksResult(JSON.stringify(POSTED))
++
++    expect(view.kind).toBe("posted")
++    if (view.kind !== "posted") return
++    expect(view.action).toBe("create_invoice")
++    expect(view.text).toBe(POSTED.text)
++    expect(view.number).toBe("INV-2026-00007")
++    expect(view.data).toEqual([
++      { key: "number", value: "INV-2026-00007" },
++      { key: "total", value: "56.00" },
++    ])
++  })
++
++  test("refusal: the reason and the choices", () => {
++    const view = parseBooksResult(JSON.stringify(REFUSAL))
++
++    expect(view.kind).toBe("refusal")
++    if (view.kind !== "refusal") return
++    expect(view.action).toBe("create_invoice")
++    expect(view.text).toBe("I can't find a warehouse called 'East Wing'.")
++    expect(view.choices).toEqual([{ label: "Main Warehouse" }])
++  })
++
++  test("card_waits: the status line with its waits_for text", () => {
++    const view = parseBooksResult(JSON.stringify(WAITS_ANOTHER))
++
++    expect(view.kind).toBe("card_waits")
++    if (view.kind !== "card_waits") return
++    expect(view.action).toBe("create_invoice")
++    expect(view.waitsFor).toBe("another person")
++    expect(view.text).toBe("The card is ready. It waits for a person who may approve it.")
++  })
++
++  test("card_waits with a link draws no link and no token", () => {
++    const token = "t470-secret-page-token"
++    const output = JSON.stringify({
++      kind: "card_waits",
++      action: "create_invoice",
++      waits_for: "you",
++      link: `http://127.0.0.1:8001/a/${token}`,
++      text: "The card is ready. Open the link to answer. Then ask for the status.",
++    })
++    const view = parseBooksResult(output)
++
++    expect(view.kind).toBe("card_waits")
++    if (view.kind !== "card_waits") return
++    expect(view).not.toHaveProperty("link")
++    expect(JSON.stringify(view)).not.toContain("http")
++    expect(JSON.stringify(view)).not.toContain(token)
++    expect(JSON.stringify(view)).not.toContain("/a/")
++  })
++
++  test("bad JSON: the raw text shows", () => {
++    const output = "not json at all {"
++    const view = parseBooksResult(output)
++
++    expect(view).toEqual({ kind: "raw", text: output })
++  })
++
++  test("a JSON value that is no object shows as raw text", () => {
++    expect(parseBooksResult("[1, 2]")).toEqual({ kind: "raw", text: "[1, 2]" })
++    expect(parseBooksResult("42")).toEqual({ kind: "raw", text: "42" })
++  })
++
++  test("any other kind shows its text, never a made-up card", () => {
++    const view = parseBooksResult(
++      JSON.stringify({ kind: "declined", action: "create_invoice", text: "Not saved. Nothing changed in your books." }),
++    )
++
++    expect(view).toEqual({ kind: "raw", text: "Not saved. Nothing changed in your books." })
++  })
++
++  test("no output is empty", () => {
++    expect(parseBooksResult(undefined)).toEqual({ kind: "empty" })
++    expect(parseBooksResult("")).toEqual({ kind: "empty" })
++  })
++})
++
++describe("dispatchBooksChoice", () => {
++  test("a choice fills the next message and sends nothing", () => {
++    const target = new EventTarget()
++    const seen: CustomEvent[] = []
++
++    target.addEventListener(BOOKS_CHOICE_EVENT, (event) => seen.push(event as CustomEvent))
++    const sent: unknown[] = []
++    const realFetch = globalThis.fetch
++
++    // @ts-expect-error - the test fails if the choice sends anything
++    globalThis.fetch = (...args: unknown[]) => {
++      sent.push(args)
++
++      throw new Error("must not send")
++    }
++
++    try {
++      dispatchBooksChoice(target, "Main Warehouse")
++    } finally {
++      globalThis.fetch = realFetch
++    }
++    expect(seen).toHaveLength(1)
++    expect(seen[0].detail).toEqual({ text: "Main Warehouse" })
++    expect(sent).toHaveLength(0)
++  })
++})
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results.ts b/packages/session-ui/src/tools/erpclaw-books-results.ts
+new file mode 100644
+index 0000000000..570fa583ba
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-results.ts
+@@ -0,0 +1,192 @@
++// ERPClaw: reads, receipts and refusals drawn as cards from the
++// tool result's JSON.
++//
++// The books server makes that JSON: every tool result is one text block that
++// holds one JSON object (tools.py:441-444). This module parses the tool
++// part's result text, never the model's prose. When the text does not parse,
++// the caller shows the raw text, never a made-up card
++// (trust rule 2).
++//
++// The kinds (the door results):
++// - read: {kind, action, fields, text, data, amounts, source}
++// - posted: {kind, action, text, data} (data.number names the document)
++// - refusal: {kind, action, code, field, text, choices, next_action}
++// - card_waits: {kind, action, waits_for, text, link?} (the link only when
++//   the chat side cannot show a link request; it is never drawn here,
++//   trust rule 1)
++
++export const BOOKS_TOOL_PREFIX = "books_"
++
++// A refusal choice fills the person's next message through this window event
++// ({text: the choice label}); the app listens where the composer lives. It
++// sends nothing.
++export const BOOKS_CHOICE_EVENT = "erpclaw:books-choice"
++
++// Every tool of the books server: the chat program names an MCP tool
++// "<server>_<tool>", so each books action is "books_<action>".
++export function isBooksTool(name: string): boolean {
++  return name.startsWith(BOOKS_TOOL_PREFIX) && name.length > BOOKS_TOOL_PREFIX.length
++}
++
++export function booksActionName(tool: string): string {
++  return isBooksTool(tool) ? tool.slice(BOOKS_TOOL_PREFIX.length) : tool
++}
++
++// The action name with spaces and a first capital letter, as the books
++// server titles its tools (tools.py:51-54).
++export function booksActionTitle(action: string): string {
++  const words = action.replaceAll("_", " ")
++
++  return words.slice(0, 1).toUpperCase() + words.slice(1)
++}
++
++export type BooksField = { key: string; value: string }
++export type BooksRow = { name: string; value: string }
++export type BooksAmount = { what: string; of: string; value: string; currency: string }
++export type BooksChoice = { label: string }
++
++export type BooksResultView =
++  | { kind: "empty" }
++  | {
++      kind: "read"
++      action: string
++      fields: BooksField[]
++      text: string
++      rows: BooksRow[]
++      amounts: BooksAmount[]
++      details: string
++    }
++  | { kind: "posted"; action: string; text: string; number: string | null; data: BooksField[] }
++  | { kind: "refusal"; action: string; text: string; choices: BooksChoice[] }
++  | { kind: "card_waits"; action: string; waitsFor: string; text: string }
++  | { kind: "raw"; text: string }
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value)
++}
++
++function asString(value: unknown): string | null {
++  return typeof value === "string" ? value : null
++}
++
++// One value as the card shows it: money exactly as the engine gave it.
++function textOf(value: unknown): string {
++  if (typeof value === "string") return value
++  if (typeof value === "number" || typeof value === "boolean") return String(value)
++  if (value === null || value === undefined) return "—"
++
++  return JSON.stringify(value)
++}
++
++function fieldsOf(value: unknown): BooksField[] {
++  if (!isRecord(value)) return []
++
++  return Object.entries(value).map(([key, entry]) => ({ key, value: textOf(entry) }))
++}
++
++function rowsOf(data: unknown): BooksRow[] {
++  if (!isRecord(data) || !Array.isArray(data.rows)) return []
++  const rows: BooksRow[] = []
++
++  for (const row of data.rows) {
++    if (isRecord(row)) rows.push({ name: textOf(row.name), value: textOf(row.value) })
++  }
++
++  return rows
++}
++
++function amountsOf(value: unknown): BooksAmount[] {
++  if (!Array.isArray(value)) return []
++  const amounts: BooksAmount[] = []
++
++  for (const entry of value) {
++    if (!isRecord(entry)) continue
++    amounts.push({
++      what: textOf(entry.what),
++      of: entry.of === null || entry.of === undefined ? "" : textOf(entry.of),
++      value: textOf(entry.value),
++      currency: asString(entry.currency) ?? "",
++    })
++  }
++
++  return amounts
++}
++
++function readView(parsed: Record<string, unknown>): BooksResultView {
++  const data = isRecord(parsed.data) ? parsed.data : {}
++  const amounts = Array.isArray(parsed.amounts) ? parsed.amounts : []
++
++  return {
++    kind: "read",
++    action: asString(parsed.action) ?? "",
++    fields: fieldsOf(parsed.fields),
++    text: asString(parsed.text) ?? "",
++    rows: rowsOf(data),
++    amounts: amountsOf(amounts),
++    details: JSON.stringify({ data, amounts, source: parsed.source ?? null }, null, 2),
++  }
++}
++
++function postedView(parsed: Record<string, unknown>, output: string): BooksResultView {
++  const text = asString(parsed.text)
++
++  if (text === null) return { kind: "raw", text: output }
++  const data = isRecord(parsed.data) ? parsed.data : {}
++  const fields = fieldsOf(data)
++
++  fields.sort((a, b) => (a.key === "number" ? -1 : b.key === "number" ? 1 : 0))
++
++  return { kind: "posted", action: asString(parsed.action) ?? "", text, number: asString(data.number), data: fields }
++}
++
++function refusalView(parsed: Record<string, unknown>, output: string): BooksResultView {
++  const text = asString(parsed.text)
++
++  if (text === null) return { kind: "raw", text: output }
++  const raw = Array.isArray(parsed.choices) ? parsed.choices : []
++  const choices: BooksChoice[] = []
++
++  for (const entry of raw) {
++    if (isRecord(entry) && typeof entry.label === "string") choices.push({ label: entry.label })
++  }
++
++  return { kind: "refusal", action: asString(parsed.action) ?? "", text, choices }
++}
++
++function waitsView(parsed: Record<string, unknown>, output: string): BooksResultView {
++  const waitsFor = asString(parsed.waits_for)
++  const text = asString(parsed.text)
++
++  if (waitsFor === null || text === null) return { kind: "raw", text: output }
++
++  // The link is dropped on purpose: no link and no token are ever drawn
++  // (trust rule 1). `parsed.link` is never read here.
++  return { kind: "card_waits", action: asString(parsed.action) ?? "", waitsFor, text }
++}
++
++// The tool result's text as a card. Never throws: bad JSON, a JSON value
++// that is no object, and any other kind show as raw text.
++export function parseBooksResult(output: string | undefined): BooksResultView {
++  if (output === undefined || output === "") return { kind: "empty" }
++  let parsed: unknown
++
++  try {
++    parsed = JSON.parse(output)
++  } catch {
++    return { kind: "raw", text: output }
++  }
++  if (!isRecord(parsed)) return { kind: "raw", text: output }
++  if (parsed.kind === "read") return readView(parsed)
++  if (parsed.kind === "posted") return postedView(parsed, output)
++  if (parsed.kind === "refusal") return refusalView(parsed, output)
++  if (parsed.kind === "card_waits") return waitsView(parsed, output)
++  const text = asString(parsed.text)
++
++  return { kind: "raw", text: text ?? output }
++}
++
++// A refusal choice fills the person's next message with its label. It only
++// dispatches the event; it sends nothing.
++export function dispatchBooksChoice(target: { dispatchEvent(event: Event): boolean }, text: string): void {
++  target.dispatchEvent(new CustomEvent(BOOKS_CHOICE_EVENT, { detail: { text } }))
++}
+diff --git a/packages/session-ui/src/tools/tool-renderer.tsx b/packages/session-ui/src/tools/tool-renderer.tsx
+index 0028d8266c..5d32fde183 100644
+--- a/packages/session-ui/src/tools/tool-renderer.tsx
++++ b/packages/session-ui/src/tools/tool-renderer.tsx
+@@ -69,6 +69,8 @@ import {
+ import { AssistantReasoningContent } from "../message/message-content"
+ import { createCopyFeedback } from "../components/copy"
+ import { stripAnsi } from "./ansi"
++import { isBooksTool } from "./erpclaw-books-results"
++import { BooksResultsTool } from "./erpclaw-books-results-view"
+ import { createShellFollower } from "./shell-output"
+ import {
+   createShellRunState,
+@@ -1204,7 +1206,10 @@ function registerTool(input: { name: string; render?: ToolComponent }) {
+ }
+ 
+ function getTool(name: string) {
+-  return state[name]?.render
++  // ERPClaw: one renderer for every tool of the books server.
++  // Books tool names are dynamic (one per door action, "books_<action>"),
++  // so they resolve by name here instead of one registration each.
++  return state[name]?.render ?? (isBooksTool(name) ? BooksResultsTool : undefined)
+ }
+ 
+ export const ToolRegistry = {

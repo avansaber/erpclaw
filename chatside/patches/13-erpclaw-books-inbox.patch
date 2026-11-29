@@ -1,0 +1,1818 @@
+diff --git a/packages/app/src/session/requests/books-card-panel.tsx b/packages/app/src/session/requests/books-card-panel.tsx
+new file mode 100644
+index 0000000000..95b78e23b1
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card-panel.tsx
+@@ -0,0 +1,426 @@
++// ERPClaw: the books card draw, shared by the chat dock
++// and the inbox. Drawn from the books server's JSON only.
++// The store (books-card.ts) holds the fetch, the answer and the
++// poll; this file only draws it. The token never renders: it stays in
++// the store's closures and in fetch paths only.
++import { For, Show } from "solid-js"
++import {
++  BOOKS_CARD_FRESH_LINE,
++  BOOKS_CARD_QUESTION,
++  booksCountdownText,
++  booksPill,
++  booksRowsFirstCompany,
++  booksStateLine,
++  type BooksCardData,
++  type BooksCardStore,
++} from "./books-card"
++
++export function BooksCardView(props: { store: BooksCardStore }) {
++  const store = props.store
++  const pill = () => booksPill(store.card()?.state)
++  const rows = () => booksRowsFirstCompany(store.card()?.rows)
++  const foot = () => {
++    const left = store.secsLeft()
++    return left === undefined ? undefined : booksCountdownText(left)
++  }
++  const frame = () => {
++    const state = store.card()?.state
++    if (state === "waits" || state === undefined)
++      return { border: "#d8b875", glow: "#fef3c7" }
++    if (state === "posted") return { border: "#3a5a4e", glow: "#dcfce7" }
++    return { border: "#d6d3cb", glow: "#f5f4f0" }
++  }
++
++  return (
++    <div
++      data-component="erpclaw-books-card"
++      data-state={typeof store.card()?.state === "string" ? (store.card()?.state as string) : ""}
++      style={{
++        background: "#ffffff",
++        border: `1px solid ${frame().border}`,
++        "border-radius": "14px",
++        "box-shadow": `0 0 0 3px ${frame().glow}`,
++        padding: "12px 14px",
++        display: "flex",
++        "flex-direction": "column",
++        gap: "10px",
++        "min-inline-size": "0",
++      }}
++    >
++      <Show when={store.loading() && !store.card() && !store.error()}>
++        <p data-slot="books-card-loading" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++          Loading the card…
++        </p>
++      </Show>
++      <Show when={store.notice()}>
++        {(line) => (
++          <p
++            data-slot="books-card-notice"
++            style={{ "font-size": "13px", color: "#92400e", margin: "0" }}
++          >
++            {line()}
++          </p>
++        )}
++      </Show>
++      <Show when={store.card()}>
++        {(shown) => (
++          <>
++            <div
++              data-slot="books-card-head"
++              style={{ display: "flex", "align-items": "flex-start", gap: "8px" }}
++            >
++              <span aria-hidden="true" style={{ color: "#d97706", "font-size": "16px" }}>
++                ⚠
++              </span>
++              <div style={{ flex: "1", "min-inline-size": "0" }}>
++                <p
++                  style={{
++                    "font-size": "11px",
++                    "letter-spacing": "0.08em",
++                    "font-weight": "700",
++                    color: "#92400e",
++                    margin: "0",
++                  }}
++                >
++                  CONFIRM
++                </p>
++                <p data-slot="books-card-title" style={{ "font-weight": "700", "font-size": "15px", color: "#1a1814", margin: "2px 0 0" }}>
++                  {typeof shown().title === "string" ? (shown().title as string) : typeof shown().action === "string" ? (shown().action as string) : ""}
++                </p>
++              </div>
++              <span
++                data-slot="books-card-pill"
++                style={{
++                  background: pill().tone === "waits" ? "#fef3c7" : pill().tone === "done" ? "#dcfce7" : "#f3f4f6",
++                  color: pill().tone === "waits" ? "#92400e" : pill().tone === "done" ? "#166534" : "#57534e",
++                  "border-radius": "999px",
++                  padding: "2px 10px",
++                  "font-size": "12px",
++                  "font-weight": "600",
++                  "white-space": "nowrap",
++                }}
++              >
++                {pill().text}
++              </span>
++            </div>
++            <div
++              data-slot="books-card-rows"
++              style={{ background: "#f5f4f0", border: "1px solid #e7e5e0", "border-radius": "8px", padding: "8px 10px" }}
++            >
++              <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
++                <tbody>
++                  <For each={rows()}>
++                    {(row) => (
++                      <tr>
++                        <td style={{ color: "#6b675c", "padding-right": "12px", "vertical-align": "top", "white-space": "nowrap" }}>
++                          {typeof row.label === "string" ? row.label : ""}
++                        </td>
++                        <td style={{ color: "#1a1814", "white-space": "pre-wrap" }}>
++                          {typeof row.value === "string" ? row.value : ""}
++                        </td>
++                      </tr>
++                    )}
++                  </For>
++                </tbody>
++              </table>
++            </div>
++            <Show when={booksWarnings(shown()).length > 0}>
++              <ul data-slot="books-card-warnings" style={{ margin: "0", padding: "0", "list-style": "none", display: "flex", "flex-direction": "column", gap: "4px" }}>
++                <For each={booksWarnings(shown())}>
++                  {(warning) => (
++                    <li style={{ "font-size": "13px", color: "#1a1814" }}>
++                      <span aria-hidden="true" style={{ color: "#d97706", "margin-right": "6px" }}>
++                        !
++                      </span>
++                      {warning}
++                    </li>
++                  )}
++                </For>
++              </ul>
++            </Show>
++            <details data-slot="books-card-details">
++              <summary style={{ "font-size": "13px", color: "#166534", cursor: "pointer" }}>Show details</summary>
++              <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
++                <div>
++                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
++                    What the books get
++                  </p>
++                  <Show
++                    when={booksBookLines(shown()).length > 0}
++                    fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing is posted.</p>}
++                  >
++                    <ul style={{ margin: "0", "padding-left": "18px", "font-size": "13px", color: "#1a1814" }}>
++                      <For each={booksBookLines(shown())}>{(line) => <li>{line}</li>}</For>
++                    </ul>
++                  </Show>
++                </div>
++                <div>
++                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
++                    Filled in for you
++                  </p>
++                  <Show
++                    when={booksFilledLines(shown()).length > 0}
++                    fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing was filled in.</p>}
++                  >
++                    <ul style={{ margin: "0", "padding-left": "18px", "font-size": "13px", color: "#1a1814" }}>
++                      <For each={booksFilledLines(shown())}>{(line) => <li>{line}</li>}</For>
++                    </ul>
++                  </Show>
++                </div>
++                <div>
++                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
++                    Prepared by {typeof shown().prepared_by === "string" ? (shown().prepared_by as string) : ""}
++                  </p>
++                  <p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++                    {typeof shown().prepared_at === "string" ? (shown().prepared_at as string) : ""}
++                  </p>
++                </div>
++              </div>
++            </details>
++            <Show when={shown().state === "waits" && shown().replaces === true}>
++              <p data-slot="books-card-fresh" style={{ "font-size": "13px", color: "#92400e", margin: "0" }}>
++                {BOOKS_CARD_FRESH_LINE}
++              </p>
++            </Show>
++            <Show when={shown().state === "waits"}>
++              <p data-slot="books-card-question" style={{ "font-size": "14px", color: "#1a1814", margin: "0" }}>
++                {BOOKS_CARD_QUESTION}
++              </p>
++            </Show>
++            <Show when={booksStateLine(shown()) !== ""}>
++              <p data-slot="books-card-state" style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>
++                {booksStateLine(shown())}
++              </p>
++            </Show>
++            <Show when={shown().state === "change_asked" && typeof shown().note === "string"}>
++              <p data-slot="books-card-note-text" style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>
++                {shown().note as string}
++              </p>
++            </Show>
++            <Show when={shown().state === "posted"}>
++              <BooksResultBlock card={shown()} />
++            </Show>
++            <Show when={shown().state === "waits" && shown().approvable !== false}>
++              <div data-slot="books-card-buttons" style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
++                <button
++                  data-slot="books-card-no"
++                  type="button"
++                  disabled={store.busy()}
++                  onClick={store.answerNo}
++                  style={{
++                    background: "#ffffff",
++                    border: "1px solid #d6d3cb",
++                    "border-radius": "8px",
++                    padding: "6px 14px",
++                    "font-size": "13px",
++                    color: "#1a1814",
++                    cursor: "pointer",
++                  }}
++                >
++                  No
++                </button>
++                <button
++                  data-slot="books-card-change-open"
++                  type="button"
++                  disabled={store.busy()}
++                  onClick={store.openChange}
++                  style={{
++                    background: "#ffffff",
++                    border: "1px solid #d6d3cb",
++                    "border-radius": "8px",
++                    padding: "6px 14px",
++                    "font-size": "13px",
++                    color: "#1a1814",
++                    cursor: "pointer",
++                  }}
++                >
++                  Change something
++                </button>
++                <button
++                  data-slot="books-card-yes"
++                  type="button"
++                  disabled={store.busy()}
++                  onClick={store.answerYes}
++                  style={{
++                    background: "#3a5a4e",
++                    border: "1px solid #3a5a4e",
++                    "border-radius": "8px",
++                    padding: "6px 14px",
++                    "font-size": "13px",
++                    color: "#ffffff",
++                    cursor: "pointer",
++                  }}
++                >
++                  Yes, go ahead
++                </button>
++              </div>
++              <Show when={store.changeOpen()}>
++                <div data-slot="books-card-change-box" style={{ display: "flex", gap: "8px", "align-items": "center" }}>
++                  <input
++                    data-slot="books-card-note"
++                    type="text"
++                    maxlength="500"
++                    placeholder="What should change?"
++                    value={store.note()}
++                    disabled={store.busy()}
++                    aria-label="What should change?"
++                    onInput={(event) => store.setNote(event.currentTarget.value)}
++                    style={{
++                      flex: "1",
++                      "min-inline-size": "0",
++                      border: "1px solid #d6d3cb",
++                      "border-radius": "8px",
++                      padding: "6px 10px",
++                      "font-size": "13px",
++                    }}
++                  />
++                  <button
++                    data-slot="books-card-change-send"
++                    type="button"
++                    disabled={store.busy()}
++                    onClick={store.sendChange}
++                    style={{
++                      background: "#ffffff",
++                      border: "1px solid #d6d3cb",
++                      "border-radius": "8px",
++                      padding: "6px 14px",
++                      "font-size": "13px",
++                      color: "#1a1814",
++                      cursor: "pointer",
++                    }}
++                  >
++                    Send
++                  </button>
++                </div>
++              </Show>
++              <Show when={store.noteError()}>
++                {(line) => (
++                  <p data-slot="books-card-note-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
++                    {line()}
++                  </p>
++                )}
++              </Show>
++            </Show>
++            <Show when={shown().state === "waits" && foot() !== undefined}>
++              <p data-slot="books-card-foot" style={{ "font-size": "12px", color: "#6b675c", margin: "0" }}>
++                {foot()}
++              </p>
++            </Show>
++          </>
++        )}
++      </Show>
++      <Show when={store.error()}>
++        {(line) => (
++          <p data-slot="books-card-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
++            {line()}
++          </p>
++        )}
++      </Show>
++    </div>
++  )
++}
++
++// The receipt under a posted card: the door text, the document number when
++// present, then the ledger lines as Account, Debit, Credit.
++function BooksResultBlock(props: { card: BooksCardData }) {
++  const data = () => (typeof props.card.data === "object" && props.card.data !== null ? (props.card.data as Record<string, unknown>) : {}) as Record<string, unknown>
++  const postings = () => (Array.isArray(props.card.ledger) ? (props.card.ledger as unknown[]) : [])
++  const lines = () =>
++    postings().flatMap((posting) => {
++      const rows = typeof posting === "object" && posting !== null ? (posting as Record<string, unknown>)["lines"] : undefined
++      return Array.isArray(rows) ? (rows as unknown[]) : []
++    })
++
++  return (
++    <div data-slot="books-card-result" style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
++      <Show when={typeof props.card.text === "string"}>
++        <p style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>{props.card.text as string}</p>
++      </Show>
++      <Show when={typeof data()["number"] === "string"}>
++        <p data-slot="books-card-number" style={{ "font-size": "13px", "font-weight": "700", color: "#1a1814", margin: "0" }}>
++          {data()["number"] as string}
++        </p>
++      </Show>
++      <Show
++        when={lines().length > 0}
++        fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing was posted.</p>}
++      >
++        <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0" }}>New ledger rows</p>
++        <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
++          <thead>
++            <tr>
++              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Account</th>
++              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Debit</th>
++              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Credit</th>
++            </tr>
++          </thead>
++          <tbody>
++            <For each={lines()}>
++              {(line) => {
++                const entry = (typeof line === "object" && line !== null ? line : {}) as Record<string, unknown>
++                const account = typeof entry["account"] === "string" ? (entry["account"] as string) : ""
++                const name = typeof entry["name"] === "string" ? (entry["name"] as string) : ""
++                const party = typeof entry["party"] === "string" ? (entry["party"] as string) : ""
++                const label = party ? `${`${account} ${name}`.trim()} (${party})` : `${account} ${name}`.trim()
++                const amount = typeof entry["amount"] === "string" ? (entry["amount"] as string) : ""
++                const debit = entry["side"] === "debit" ? amount : ""
++                const credit = entry["side"] === "debit" ? "" : amount
++                return (
++                  <tr>
++                    <td style={{ color: "#1a1814" }}>{label}</td>
++                    <td style={{ color: "#1a1814" }}>{debit}</td>
++                    <td style={{ color: "#1a1814" }}>{credit}</td>
++                  </tr>
++                )
++              }}
++            </For>
++          </tbody>
++        </table>
++      </Show>
++    </div>
++  )
++}
++
++function booksWarnings(card: BooksCardData): string[] {
++  if (!Array.isArray(card.warnings)) return []
++  const out: string[] = []
++  for (const warning of card.warnings as unknown[]) {
++    if (typeof warning === "string") out.push(warning)
++    else if (typeof warning === "object" && warning !== null && typeof (warning as Record<string, unknown>)["text"] === "string")
++      out.push((warning as Record<string, unknown>)["text"] as string)
++  }
++  return out
++}
++
++function booksBookLines(card: BooksCardData): string[] {
++  if (!Array.isArray(card.books)) return []
++  const out: string[] = []
++  for (const entry of card.books as unknown[]) {
++    if (typeof entry === "string") out.push(entry)
++    else if (typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>)["text"] === "string")
++      out.push((entry as Record<string, unknown>)["text"] as string)
++  }
++  return out
++}
++
++function booksFilledLines(card: BooksCardData): string[] {
++  if (!Array.isArray(card.filled_in)) return []
++  const out: string[] = []
++  for (const entry of card.filled_in as unknown[]) {
++    if (typeof entry === "string") {
++      out.push(entry)
++      continue
++    }
++    if (typeof entry !== "object" || entry === null) continue
++    const record = entry as Record<string, unknown>
++    const field = typeof record["field"] === "string" ? (record["field"] as string) : ""
++    const value = typeof record["value"] === "string" ? (record["value"] as string) : ""
++    const why = typeof record["why"] === "string" ? (record["why"] as string) : ""
++    const text = typeof record["text"] === "string" ? (record["text"] as string) : ""
++    let line = field || value ? (field && value ? `${field}: ${value}` : `${field}${value}`) : ""
++    if (why) line = line ? `${line} (${why})` : `(${why})`
++    if (text) line = line ? `${line} — ${text}` : text
++    out.push(line)
++  }
++  return out
++}
+diff --git a/packages/app/src/session/requests/books-inbox-route.tsx b/packages/app/src/session/requests/books-inbox-route.tsx
+new file mode 100644
+index 0000000000..9ae3db3cca
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox-route.tsx
+@@ -0,0 +1,147 @@
++// ERPClaw: the inbox route and panel in the same window for a
++// different approver.
++//
++// The route shows the books server's waiting list: "Waiting for your OK"
++// first, then "Done today". Each waiting card is answered with the chat card's code
++// (books-card.ts: the draw in BooksCardView, the answer, the poll), so a
++// card looks and behaves the same in the chat and in the inbox. The list
++// updates by poll; a 401 shows the sign-in card (the card's
++// sign-in line). A card answered here stays drawn after it leaves the
++// waiting list: the card stays on the page
++// with its line ("You said yes.") and the result. The token never renders:
++// it is read from each waiting entry's link in memory only and lives in
++// closures and fetch paths only.
++import { createSignal, For, Show } from "solid-js"
++import { Key } from "@solid-primitives/keyed"
++import { BooksCardView } from "./books-card-panel"
++import { booksPill, createBooksCard, type BooksCardStore } from "./books-card"
++import type { BooksFetch, BooksSignIn } from "./books-sign-in"
++import {
++  BOOKS_INBOX_EMPTY_LINE,
++  booksInboxToken,
++  createBooksInbox,
++  type BooksInboxEntry,
++} from "./books-inbox"
++
++function textOf(value: unknown): string {
++  return typeof value === "string" ? value : ""
++}
++
++// One waiting card of the inbox: the card store and draw, keyed by the token,
++// so a new card on top never mixes the cards' stores. Each answer (Yes, No,
++// Change) first tells the inbox that this card was answered here, then
++// runs the card's own answer.
++function InboxCard(props: { token: string; fetchBooks?: BooksFetch; signIn?: BooksSignIn; onAnswer: () => void }) {
++  const store = createBooksCard({ token: props.token, fetchBooks: props.fetchBooks, signIn: props.signIn })
++  const answered: BooksCardStore = {
++    ...store,
++    answerYes: () => {
++      props.onAnswer()
++      store.answerYes()
++    },
++    answerNo: () => {
++      props.onAnswer()
++      store.answerNo()
++    },
++    sendChange: () => {
++      props.onAnswer()
++      store.sendChange()
++    },
++  }
++  return <BooksCardView store={answered} />
++}
++
++// One decided card: a line with its title, state and time, as the books
++// server's waiting page shows it. Settled cards need no store.
++function DoneLine(props: { entry: BooksInboxEntry }) {
++  const title = () => textOf(props.entry.title) || textOf(props.entry.action)
++  const pill = () => booksPill(props.entry.state).text
++  const when = () => textOf(props.entry.prepared_at)
++  return (
++    <li data-slot="books-inbox-done-line" style={{ "font-size": "13px", color: "#1a1814" }}>
++      {title()} — {pill()} ({when()})
++    </li>
++  )
++}
++
++export function BooksInboxRoute(props: { fetchBooks?: BooksFetch; signIn?: BooksSignIn; pollMs?: number } = {}) {
++  const inbox = createBooksInbox({ fetchBooks: props.fetchBooks, signIn: props.signIn, pollMs: props.pollMs })
++  const waitingTokens = () =>
++    inbox
++      .lists()
++      .waiting.map((entry) => booksInboxToken(entry.link))
++      .filter((token): token is string => token !== undefined)
++  // The cards answered in this inbox, in memory only, while it is open. The
++  // list's poll drops a card once the books server has settled it, and that
++  // can come before the card's own answer is back; such a card stays drawn
++  // (with the settled card draw), never dropped before its line shows. A card
++  // settled anywhere else leaves the waiting group on the poll.
++  const [answeredHere, setAnsweredHere] = createSignal<readonly string[]>([])
++  const keep = (token: string) => {
++    if (!answeredHere().includes(token)) setAnsweredHere([...answeredHere(), token])
++  }
++  const tokens = () => {
++    const waiting = waitingTokens()
++    return [...waiting, ...answeredHere().filter((token) => !waiting.includes(token))]
++  }
++
++  return (
++    <div
++      data-component="erpclaw-books-inbox"
++      style={{
++        flex: "1",
++        "min-height": "0",
++        "overflow-y": "auto",
++        padding: "20px 16px 32px",
++      }}
++    >
++      <div style={{ margin: "0 auto", "max-width": "46em", display: "flex", "flex-direction": "column", gap: "12px" }}>
++        <h1 data-slot="books-inbox-waiting-title" style={{ "font-size": "20px", color: "#1a1814", margin: "0" }}>
++          Waiting for your OK
++        </h1>
++        <Show when={inbox.loading()}>
++          <p data-slot="books-inbox-loading" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++            Loading the inbox…
++          </p>
++        </Show>
++        <Show when={inbox.error()}>
++          {(line) => (
++            <p data-slot="books-inbox-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
++              {line()}
++            </p>
++          )}
++        </Show>
++        <Show when={!inbox.loading() && !inbox.error() && waitingTokens().length === 0}>
++          <p data-slot="books-inbox-empty" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++            {BOOKS_INBOX_EMPTY_LINE}
++          </p>
++        </Show>
++        <Key each={tokens()} by={(token) => token}>
++          {(token) => (
++            <InboxCard
++              token={token()}
++              fetchBooks={props.fetchBooks}
++              signIn={props.signIn}
++              onAnswer={() => keep(token())}
++            />
++          )}
++        </Key>
++        <h2 data-slot="books-inbox-done-title" style={{ "font-size": "16px", color: "#1a1814", margin: "12px 0 0" }}>
++          Done today
++        </h2>
++        <Show
++          when={inbox.lists().done.length > 0}
++          fallback={
++            <p data-slot="books-inbox-done-empty" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++              Nothing decided yet.
++            </p>
++          }
++        >
++          <ul data-slot="books-inbox-done-list" style={{ margin: "0", "padding-left": "18px", display: "flex", "flex-direction": "column", gap: "4px" }}>
++            <For each={inbox.lists().done}>{(entry) => <DoneLine entry={entry} />}</For>
++          </ul>
++        </Show>
++      </div>
++    </div>
++  )
++}
+diff --git a/packages/app/src/session/requests/books-inbox-tsx-preload.ts b/packages/app/src/session/requests/books-inbox-tsx-preload.ts
+new file mode 100644
+index 0000000000..ed2636bc6f
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox-tsx-preload.ts
+@@ -0,0 +1,37 @@
++import { plugin } from "bun"
++import { createRequire } from "node:module"
++
++// ERPClaw: compile the inbox suite's TSX with Solid's own
++// compiler. The shared solid-jsx preload emits the automatic runtime's
++// helper without its import, so no suite can import a .tsx file through
++// it; this preload compiles with babel-preset-solid instead, the same
++// compiler the web build uses (through vite-plugin-solid). Only the inbox
++// suite uses this preload.
++const anchor = require.resolve("vite-plugin-solid/package.json")
++const req = createRequire(anchor)
++// eslint-disable-next-line @typescript-eslint/no-require-imports
++const babel = req("@babel/core") as typeof import("@babel/core")
++const presetTypescript = req("@babel/preset-typescript")
++const presetSolid = req("babel-preset-solid")
++
++plugin({
++  name: "inbox-tsx",
++  setup(build) {
++    build.onLoad({ filter: /\.tsx$/ }, async (args) => {
++      const source = await Bun.file(args.path).text()
++      const compiled = babel.transformSync(source, {
++        filename: args.path,
++        presets: [
++          [presetTypescript, { isTSX: true, allExtensions: true }],
++          [presetSolid, { generate: "dom", hydratable: false }],
++        ],
++        babelrc: false,
++        configFile: false,
++      })
++      if (!compiled || typeof compiled.code !== "string") {
++        throw new Error(`inbox-tsx: could not compile ${args.path}`)
++      }
++      return { contents: compiled.code, loader: "js" }
++    })
++  },
++})
+diff --git a/packages/app/src/session/requests/books-inbox.test.ts b/packages/app/src/session/requests/books-inbox.test.ts
+new file mode 100644
+index 0000000000..2cc6de4d83
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox.test.ts
+@@ -0,0 +1,480 @@
++// ERPClaw: the inbox in the same window. One behaviour each:
++// the token parse of a waiting link, the two groups, the poll's interval
++// and updates, the 401 sign-in, the load-failed line, the draw of both
++// groups (each waiting card with the card draw, answer buttons and poll), and
++// a card answered here that stays drawn after the list drops it.
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { createRoot } from "solid-js"
++import { render } from "solid-js/web"
++import {
++  BOOKS_INBOX_EMPTY_LINE,
++  BOOKS_INBOX_LOAD_FAILED_LINE,
++  BOOKS_INBOX_PATH,
++  BOOKS_INBOX_POLL_MS,
++  BOOKS_INBOX_SIGN_IN_LINE,
++  booksInboxGroups,
++  booksInboxToken,
++  createBooksInbox,
++  type BooksInboxEntry,
++} from "./books-inbox"
++import { BooksInboxRoute } from "./books-inbox-route"
++import type { BooksFetch, BooksSignIn } from "./books-sign-in"
++
++const TOKEN_ONE = "t472-made-up-inbox-token-one"
++const TOKEN_TWO = "t472-made-up-inbox-token-two"
++
++function mine(title: string, token: string = TOKEN_ONE): BooksInboxEntry {
++  return {
++    link: `/a/${token}`,
++    state: "waits",
++    action: "create_invoice",
++    title,
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++  }
++}
++
++function done(title: string, state = "posted"): BooksInboxEntry {
++  return { state, action: "create_invoice", title, prepared_by: "owner", prepared_at: "2026-11-15T10:42:07Z" }
++}
++
++function waitsCard(title: string): Record<string, unknown> {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title,
++    rows: [
++      { label: "Company", value: "Stark Manufacturing" },
++      { label: "Total", value: "56.00 USD" },
++    ],
++    books: [],
++    warnings: [],
++    filled_in: [{ field: "due", value: "15 Dec 2026", why: "", text: "" }],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++  }
++}
++
++type Call = { path: string; init: RequestInit | undefined }
++
++function mockBooks(handler: (path: string, init?: RequestInit) => Response | Promise<Response>) {
++  const calls: Call[] = []
++  const fetchBooks: BooksFetch = async (path, init) => {
++    calls.push({ path, init })
++    return handler(path, init)
++  }
++  return { calls, fetchBooks }
++}
++
++function mockSignIn(result: boolean) {
++  const calls: BooksFetch[] = []
++  const signIn: BooksSignIn = {
++    show: async (fetchBooks) => {
++      calls.push(fetchBooks)
++      return result
++    },
++    signOut: async () => {},
++  }
++  return { calls, signIn }
++}
++
++const settled = async (rounds = 30) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
++
++// The draw tests need Solid's client builds (`--conditions=browser` with
++// the tsx preload below); under the server builds `render` throws, so
++// they skip (the repo's own `test:unit` runs with `--conditions=solid`).
++const CAN_RENDER = (() => {
++  try {
++    const probe = document.createElement("div")
++    const dispose = render(() => null, probe)
++    dispose()
++    return true
++  } catch {
++    return false
++  }
++})()
++
++
++describe("booksInboxToken", () => {
++  test("reads the token from the server's link shape only", () => {
++    expect(booksInboxToken(`/a/${TOKEN_ONE}`)).toBe(TOKEN_ONE)
++  })
++
++  test("undefined for every other shape (fail closed)", () => {
++    for (const link of [
++      undefined,
++      null,
++      42,
++      {},
++      "",
++      "/a/",
++      "/a",
++      "/a/a/b",
++      `/a/${TOKEN_ONE}/`,
++      `/a/${TOKEN_ONE}?x=1`,
++      `/a/${TOKEN_ONE}#frag`,
++      "/waiting",
++      "/books/api/waiting",
++      `http://127.0.0.1:8001/a/${TOKEN_ONE}`,
++      "/A/abc",
++      "a/abc",
++    ]) {
++      expect(booksInboxToken(link)).toBeUndefined()
++    }
++  })
++})
++
++describe("booksInboxGroups", () => {
++  test("waiting is mine then others, then done", () => {
++    const first = mine("Invoice one")
++    const second = { ...mine("Invoice two", TOKEN_TWO), prepared_by: "Ana" }
++    const finished = done("Invoice zero")
++    const groups = booksInboxGroups({ mine: [first], others: [second], done: [finished] })
++    expect(groups.waiting).toEqual([first, second])
++    expect(groups.done).toEqual([finished])
++  })
++
++  test("a waiting entry without a usable link is never drawn", () => {
++    const good = mine("Invoice one")
++    const groups = booksInboxGroups({
++      mine: [good, { ...mine("No link"), link: undefined }, { ...mine("Bad link"), link: "/waiting" }],
++      others: "nope",
++      done: [{ ...done("Done one"), link: undefined }],
++    })
++    expect(groups.waiting).toEqual([good])
++    expect(groups.done).toHaveLength(1)
++  })
++
++  test("anything that is no payload gives two empty groups", () => {
++    for (const payload of [undefined, null, 42, "nope", [], { mine: "nope" }]) {
++      expect(booksInboxGroups(payload)).toEqual({ waiting: [], done: [] })
++    }
++  })
++})
++
++describe("createBooksInbox", () => {
++  beforeEach(() => {
++    jest.useFakeTimers()
++  })
++
++  afterEach(() => {
++    jest.clearAllTimers()
++    jest.useRealTimers()
++  })
++
++  test("the first load fills both groups", async () => {
++    const waiting = mine("Invoice one")
++    const finished = done("Invoice zero")
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ mine: [waiting], others: [], done: [finished] }))
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksInbox({ fetchBooks }), dispose }))
++    try {
++      expect(store.loading()).toBe(true)
++      await settled()
++      expect(store.loading()).toBe(false)
++      expect(store.error()).toBeUndefined()
++      expect(store.lists()).toEqual({ waiting: [waiting], done: [finished] })
++      expect(calls).toHaveLength(1)
++      expect(calls[0]?.path).toBe(BOOKS_INBOX_PATH)
++      expect(calls[0]?.init?.method).toBe("GET")
++      expect((calls[0]?.init?.headers as Record<string, string>)["Accept"]).toBe("application/json")
++    } finally {
++      dispose()
++    }
++  })
++
++  test("the list updates by poll on the waiting page's pace", async () => {
++    expect(BOOKS_INBOX_POLL_MS).toBe(3000)
++    let payload: unknown = { mine: [mine("Invoice one")], others: [], done: [] }
++    const { calls, fetchBooks } = mockBooks(() => Response.json(payload))
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksInbox({ fetchBooks }), dispose }))
++    try {
++      await settled()
++      expect(calls).toHaveLength(1)
++      expect(store.lists().waiting).toHaveLength(1)
++      payload = { mine: [], others: [mine("Invoice two", TOKEN_TWO)], done: [done("Invoice one")] }
++      jest.advanceTimersByTime(BOOKS_INBOX_POLL_MS - 1)
++      await settled()
++      expect(calls).toHaveLength(1)
++      jest.advanceTimersByTime(1)
++      await settled()
++      expect(calls).toHaveLength(2)
++      expect(store.lists().waiting.map((entry) => entry.title)).toEqual(["Invoice two"])
++      expect(store.lists().done.map((entry) => entry.title)).toEqual(["Invoice one"])
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a 401 signs in and runs the load once more", async () => {
++    const waiting = mine("Invoice one")
++    let signedIn = false
++    const { calls, fetchBooks } = mockBooks(() =>
++      signedIn ? Response.json({ mine: [waiting], others: [], done: [] }) : new Response("{}", { status: 401 }),
++    )
++    const { calls: signIns, signIn } = mockSignIn(true)
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInbox({ fetchBooks, signIn }),
++      dispose,
++    }))
++    try {
++      const original = signIn.show
++      signIn.show = async (fetchBooks) => {
++        signedIn = true
++        return original(fetchBooks)
++      }
++      await settled()
++      expect(signIns).toHaveLength(1)
++      expect(signIns[0]).toBe(fetchBooks)
++      expect(calls).toHaveLength(2)
++      expect(store.error()).toBeUndefined()
++      expect(store.lists().waiting).toEqual([waiting])
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a declined sign-in shows the sign-in line and ends the poll", async () => {
++    const { calls, fetchBooks } = mockBooks(() => new Response("{}", { status: 401 }))
++    const { calls: signIns, signIn } = mockSignIn(false)
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInbox({ fetchBooks, signIn }),
++      dispose,
++    }))
++    try {
++      await settled()
++      expect(signIns).toHaveLength(1)
++      expect(store.error()).toBe(BOOKS_INBOX_SIGN_IN_LINE)
++      expect(store.loading()).toBe(false)
++      expect(calls).toHaveLength(1)
++      jest.advanceTimersByTime(BOOKS_INBOX_POLL_MS * 3)
++      await settled()
++      expect(calls).toHaveLength(1)
++      expect(signIns).toHaveLength(1)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a 401 after the sign-in shows the sign-in line and ends the poll", async () => {
++    const { calls, fetchBooks } = mockBooks(() => new Response("{}", { status: 401 }))
++    const { signIn } = mockSignIn(true)
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInbox({ fetchBooks, signIn }),
++      dispose,
++    }))
++    try {
++      await settled()
++      expect(calls).toHaveLength(2)
++      expect(store.error()).toBe(BOOKS_INBOX_SIGN_IN_LINE)
++      jest.advanceTimersByTime(BOOKS_INBOX_POLL_MS * 2)
++      await settled()
++      expect(calls).toHaveLength(2)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a failed load shows its line and keeps polling", async () => {
++    let payload: unknown = { mine: [mine("Invoice one")], others: [], done: [] }
++    let mode: "ok" | "error" | "badjson" = "error"
++    const { calls, fetchBooks } = mockBooks(() => {
++      if (mode === "error") return new Response("{}", { status: 500 })
++      if (mode === "badjson") return new Response("not json", { status: 200 })
++      return Response.json(payload)
++    })
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksInbox({ fetchBooks }), dispose }))
++    try {
++      await settled()
++      expect(store.error()).toBe(BOOKS_INBOX_LOAD_FAILED_LINE)
++      expect(store.lists()).toEqual({ waiting: [], done: [] })
++      mode = "badjson"
++      jest.advanceTimersByTime(BOOKS_INBOX_POLL_MS)
++      await settled()
++      expect(calls).toHaveLength(2)
++      expect(store.error()).toBe(BOOKS_INBOX_LOAD_FAILED_LINE)
++      mode = "ok"
++      jest.advanceTimersByTime(BOOKS_INBOX_POLL_MS)
++      await settled()
++      expect(calls).toHaveLength(3)
++      expect(store.error()).toBeUndefined()
++      expect(store.lists()).toEqual({ waiting: [mine("Invoice one")], done: [] })
++      expect(store.loading()).toBe(false)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("dispose ends the poll", async () => {
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ mine: [], others: [], done: [] }))
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksInbox({ fetchBooks }), dispose }))
++    await settled()
++    expect(calls).toHaveLength(1)
++    expect(store.loading()).toBe(false)
++    dispose()
++    jest.advanceTimersByTime(BOOKS_INBOX_POLL_MS * 2)
++    await settled()
++    expect(calls).toHaveLength(1)
++  })
++})
++
++describe.skipIf(!CAN_RENDER)("BooksInboxRoute", () => {
++  test("the list draws both groups with the chat card, and no token renders", async () => {
++    const waiting = mine("Create a sales invoice")
++    const finished = done("Create an expense claim", "declined")
++    const { fetchBooks } = mockBooks((path) => {
++      if (path === BOOKS_INBOX_PATH) return Response.json({ mine: [waiting], others: [], done: [finished] })
++      if (path === `/books/api/cards/${TOKEN_ONE}`) return Response.json(waitsCard("Create a sales invoice"))
++      return new Response("{}", { status: 404 })
++    })
++    const { signIn } = mockSignIn(false)
++    const container = document.createElement("div")
++    document.body.append(container)
++    const dispose = render(() => BooksInboxRoute({ fetchBooks, signIn, pollMs: 60000 }), container)
++    try {
++      await sleep(100)
++      const text = container.textContent ?? ""
++      expect(text).toContain("Waiting for your OK")
++      expect(text).toContain("Create a sales invoice")
++      expect(text).toContain("Done today")
++      expect(text).toContain("Create an expense claim")
++      expect(text).toContain("Not done")
++      // The card draw, in the inbox: the card frame, the question and Yes.
++      expect(container.querySelector('[data-component="erpclaw-books-card"]')).not.toBeNull()
++      expect(container.querySelector('[data-slot="books-card-yes"]')?.textContent).toBe("Yes, go ahead")
++      expect(container.querySelector('[data-slot="books-card-question"]')).not.toBeNull()
++      expect(container.querySelector('[data-slot="books-inbox-done-line"]')).not.toBeNull()
++      // The token never renders: neither the link nor the bare token.
++      const html = container.innerHTML
++      expect(html).not.toContain(TOKEN_ONE)
++      expect(html).not.toContain("/a/")
++    } finally {
++      dispose()
++      container.remove()
++    }
++  })
++
++  test("the drawn list updates by poll", async () => {
++    let payload: unknown = { mine: [mine("Invoice one")], others: [], done: [] }
++    const { fetchBooks } = mockBooks((path) => {
++      if (path === BOOKS_INBOX_PATH) return Response.json(payload)
++      if (path === `/books/api/cards/${TOKEN_ONE}`) return Response.json(waitsCard("Invoice one"))
++      if (path === `/books/api/cards/${TOKEN_TWO}`) return Response.json(waitsCard("Invoice two"))
++      return new Response("{}", { status: 404 })
++    })
++    const { signIn } = mockSignIn(false)
++    const container = document.createElement("div")
++    document.body.append(container)
++    const dispose = render(() => BooksInboxRoute({ fetchBooks, signIn, pollMs: 20 }), container)
++    try {
++      await sleep(100)
++      expect(container.textContent ?? "").toContain("Invoice one")
++      payload = { mine: [mine("Invoice two", TOKEN_TWO)], others: [], done: [done("Invoice one")] }
++      await sleep(150)
++      const text = container.textContent ?? ""
++      expect(text).toContain("Invoice two")
++      expect(text).toContain("Invoice one")
++      expect(container.querySelectorAll('[data-component="erpclaw-books-card"]')).toHaveLength(1)
++      expect(container.querySelectorAll('[data-slot="books-inbox-done-line"]')).toHaveLength(1)
++    } finally {
++      dispose()
++      container.remove()
++    }
++  })
++
++  test("a card answered here stays drawn with its line after the list drops it; one settled elsewhere leaves", async () => {
++    // The books server settles the card at once, so the list's poll drops
++    // it before the card's own answer is back (a loaded machine): the
++    // answered card must stay, with the settled card draw.
++    // The other card was settled elsewhere and leaves.
++    let payload: unknown = { mine: [mine("Invoice one"), mine("Invoice two", TOKEN_TWO)], others: [], done: [] }
++    let release: () => void = () => {}
++    const held = new Promise<void>((resolve) => {
++      release = resolve
++    })
++    const posts: string[] = []
++    const { fetchBooks } = mockBooks(async (path, init) => {
++      if (path === BOOKS_INBOX_PATH) return Response.json(payload)
++      if (path === `/books/api/cards/${TOKEN_ONE}` && init?.method === "GET") return Response.json(waitsCard("Invoice one"))
++      if (path === `/books/api/cards/${TOKEN_TWO}` && init?.method === "GET") return Response.json(waitsCard("Invoice two"))
++      if (path === `/books/api/cards/${TOKEN_ONE}/yes` && init?.method === "POST") {
++        posts.push(path)
++        payload = { mine: [], others: [], done: [done("Invoice one"), done("Invoice two")] }
++        await held
++        return Response.json({ ...waitsCard("Invoice one"), state: "posted", data: { number: "INV-1" }, ledger: [] })
++      }
++      return new Response("{}", { status: 404 })
++    })
++    const { signIn } = mockSignIn(false)
++    const container = document.createElement("div")
++    document.body.append(container)
++    const dispose = render(() => BooksInboxRoute({ fetchBooks, signIn, pollMs: 20 }), container)
++    const cards = () => Array.from(container.querySelectorAll('[data-component="erpclaw-books-card"]'))
++    try {
++      await sleep(100)
++      expect(cards()).toHaveLength(2)
++      const yes = cards()[0]?.querySelector('[data-slot="books-card-yes"]') as HTMLButtonElement | null
++      expect(yes?.textContent).toBe("Yes, go ahead")
++      yes?.click()
++      // Several poll ticks while the answer is held: the list has dropped
++      // both cards, the one answered here is still drawn.
++      await sleep(150)
++      expect(posts).toHaveLength(1)
++      expect(container.querySelectorAll('[data-slot="books-inbox-done-line"]')).toHaveLength(2)
++      expect(cards()).toHaveLength(1)
++      expect(cards()[0]?.textContent ?? "").toContain("Invoice one")
++      release()
++      await sleep(100)
++      expect(cards()).toHaveLength(1)
++      expect(cards()[0]?.getAttribute("data-state")).toBe("posted")
++      expect(cards()[0]?.textContent ?? "").toContain("You said yes.")
++      expect(cards()[0]?.querySelector('[data-slot="books-card-yes"]')).toBeNull()
++      expect(container.querySelector('[data-slot="books-inbox-empty"]')).not.toBeNull()
++      expect(container.innerHTML).not.toContain(TOKEN_ONE)
++    } finally {
++      release()
++      dispose()
++      container.remove()
++    }
++  })
++
++  test("an empty inbox says nothing waits, and a 401 shows the sign-in line", async () => {
++    let mode: "empty" | "denied" = "empty"
++    const { fetchBooks } = mockBooks(() => {
++      if (mode === "denied") return new Response("{}", { status: 401 })
++      return Response.json({ mine: [], others: [], done: [] })
++    })
++    const { signIn } = mockSignIn(false)
++    const container = document.createElement("div")
++    document.body.append(container)
++    const dispose = render(() => BooksInboxRoute({ fetchBooks, signIn, pollMs: 60000 }), container)
++    try {
++      await sleep(100)
++      expect(container.textContent ?? "").toContain(BOOKS_INBOX_EMPTY_LINE)
++      expect(container.querySelector('[data-slot="books-inbox-empty"]')).not.toBeNull()
++      expect(container.querySelector('[data-component="erpclaw-books-card"]')).toBeNull()
++    } finally {
++      dispose()
++      container.remove()
++    }
++    mode = "denied"
++    const denied = document.createElement("div")
++    document.body.append(denied)
++    const disposeDenied = render(() => BooksInboxRoute({ fetchBooks, signIn, pollMs: 60000 }), denied)
++    try {
++      await sleep(100)
++      expect(denied.textContent ?? "").toContain(BOOKS_INBOX_SIGN_IN_LINE)
++      expect(denied.querySelector('[data-slot="books-inbox-error"]')).not.toBeNull()
++    } finally {
++      disposeDenied()
++      denied.remove()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-inbox.ts b/packages/app/src/session/requests/books-inbox.ts
+new file mode 100644
+index 0000000000..db05ef5ae6
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox.ts
+@@ -0,0 +1,193 @@
++// ERPClaw: the inbox in the same window for a different approver.
++//
++// The panel shows the books server's waiting list (GET /books/api/waiting,
++// through the one-origin proxy): "Waiting for your OK" first, then "Done
++// today". Each waiting card is answered with the chat card's code: its token is read
++// from the waiting entry's link in memory only, and a createBooksCard store
++// (books-card.ts) holds its fetch, draw, answer and poll, so a card looks
++// and behaves the same in the chat and in the inbox. The list itself polls;
++// a 401 shows the sign-in card (the card's sign-in line).
++// The token never renders and never reaches a log or an error text: it
++// lives in closures and in fetch paths only.
++import { createSignal, onCleanup } from "solid-js"
++import { booksFetch } from "./books-card"
++import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++
++// While the inbox is open, fetch the waiting list again this often, as
++// the books server's own waiting page does.
++export const BOOKS_INBOX_POLL_MS = 3000
++
++export const BOOKS_INBOX_PATH = "/books/api/waiting"
++
++// A 401 sign_in_needed whose sign-in card resolves false.
++export const BOOKS_INBOX_SIGN_IN_LINE = "Sign in to the books to see the inbox."
++
++// A fetch that fails without a usable answer from the server.
++export const BOOKS_INBOX_LOAD_FAILED_LINE = "The inbox could not be loaded. Try again."
++
++// No waiting card for this person.
++export const BOOKS_INBOX_EMPTY_LINE = "Nothing waits for you."
++
++export type BooksInboxEntry = {
++  link?: unknown
++  state?: unknown
++  action?: unknown
++  title?: unknown
++  prepared_by?: unknown
++  prepared_at?: unknown
++}
++
++export type BooksInboxLists = {
++  waiting: BooksInboxEntry[]
++  done: BooksInboxEntry[]
++}
++
++// The token of one waiting entry, in memory only. Only the server's exact
++// link shape gives a token: the path "/a/<token>" (one part after "/a/",
++// nothing after it). Anything else gives undefined (fail closed, like the
++// dock's token parse). Never rendered, never logged.
++export function booksInboxToken(link: unknown): string | undefined {
++  if (typeof link !== "string") return undefined
++  if (!link.startsWith("/a/")) return undefined
++  const token = link.slice("/a/".length)
++  if (token.length === 0) return undefined
++  if (token.includes("/") || token.includes("?") || token.includes("#")) return undefined
++  return token
++}
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
++}
++
++function asEntries(value: unknown): BooksInboxEntry[] {
++  if (!Array.isArray(value)) return []
++  return (value as unknown[]).filter(
++    (entry): entry is BooksInboxEntry => typeof entry === "object" && entry !== null,
++  )
++}
++
++// The waiting list's two groups from the server's JSON. Waiting entries
++// without a usable link are dropped: a card the panel cannot fetch is
++// never drawn. Never throws: anything that is no object gives two empty
++// groups.
++export function booksInboxGroups(payload: unknown): BooksInboxLists {
++  const record = asRecord(payload)
++  if (!record) return { waiting: [], done: [] }
++  const waiting = [...asEntries(record["mine"]), ...asEntries(record["others"])].filter(
++    (entry) => booksInboxToken(entry.link) !== undefined,
++  )
++  return { waiting, done: asEntries(record["done"]) }
++}
++
++export type BooksInboxStore = {
++  lists: () => BooksInboxLists
++  loading: () => boolean
++  error: () => string | undefined
++  refresh: () => void
++  dispose: () => void
++}
++
++export function createBooksInbox(input: {
++  fetchBooks?: BooksFetch
++  signIn?: BooksSignIn
++  pollMs?: number
++} = {}): BooksInboxStore {
++  const fetchBooks = input.fetchBooks ?? booksFetch
++  const signIn = input.signIn ?? booksSignIn
++  const pollMs = input.pollMs ?? BOOKS_INBOX_POLL_MS
++
++  const [lists, setLists] = createSignal<BooksInboxLists>({ waiting: [], done: [] })
++  const [loading, setLoading] = createSignal(true)
++  const [error, setError] = createSignal<string | undefined>(undefined)
++
++  let stopped = false
++  let disposed = false
++  let seq = 0
++  let pollTimer: ReturnType<typeof setInterval> | undefined
++
++  const stop = () => {
++    stopped = true
++    if (pollTimer !== undefined) clearInterval(pollTimer)
++    pollTimer = undefined
++  }
++
++  const dispose = () => {
++    if (disposed) return
++    disposed = true
++    stop()
++  }
++  onCleanup(dispose)
++
++  // One GET, with the sign-in retry. A declined sign-in ends the poll (the
++  // card must not open again on the next tick); anything else keeps
++  // polling while the inbox is open.
++  const load = async (): Promise<void> => {
++    if (disposed || stopped) return
++    const attempt = ++seq
++    const fresh = () => !disposed && attempt === seq
++    let response: Response
++    try {
++      response = await fetchBooks(BOOKS_INBOX_PATH, { method: "GET", headers: { Accept: "application/json" } })
++    } catch {
++      if (!fresh()) return
++      setError(BOOKS_INBOX_LOAD_FAILED_LINE)
++      setLoading(false)
++      return
++    }
++    if (!fresh() || disposed || stopped) return
++    if (response.status === 401) {
++      let again: Response | undefined
++      try {
++        const ok = await signIn.show(fetchBooks)
++        if (!fresh() || disposed || stopped) return
++        if (ok) {
++          again = await fetchBooks(BOOKS_INBOX_PATH, { method: "GET", headers: { Accept: "application/json" } })
++        } else {
++          setError(BOOKS_INBOX_SIGN_IN_LINE)
++          setLoading(false)
++          stop()
++          return
++        }
++      } catch {
++        if (!fresh()) return
++        setError(BOOKS_INBOX_LOAD_FAILED_LINE)
++        setLoading(false)
++        return
++      }
++      if (!fresh() || disposed || stopped || !again) return
++      response = again
++      if (response.status === 401) {
++        setError(BOOKS_INBOX_SIGN_IN_LINE)
++        setLoading(false)
++        stop()
++        return
++      }
++    }
++    let payload: unknown
++    try {
++      payload = (await response.json()) as unknown
++    } catch {
++      payload = undefined
++    }
++    if (!fresh() || disposed || stopped) return
++    if (!response.ok || payload === undefined) {
++      setError(BOOKS_INBOX_LOAD_FAILED_LINE)
++      setLoading(false)
++      return
++    }
++    setLists(booksInboxGroups(payload))
++    setError(undefined)
++    setLoading(false)
++  }
++
++  pollTimer = setInterval(() => void load(), pollMs)
++  void load()
++
++  return {
++    lists,
++    loading,
++    error,
++    refresh: () => void load(),
++    dispose,
++  }
++}
+diff --git a/packages/app/src/session/requests/session-elicitation-dock.tsx b/packages/app/src/session/requests/session-elicitation-dock.tsx
+index d63df3dbfb..d650398c82 100644
+--- a/packages/app/src/session/requests/session-elicitation-dock.tsx
++++ b/packages/app/src/session/requests/session-elicitation-dock.tsx
+@@ -13,18 +13,8 @@ import { usePlatform } from "@/runtime/platform/platform"
+ import { useServerSDK } from "@/runtime/server/client"
+ import { useData } from "@/runtime/server/current"
+ import { booksApprovalLine, displayExternalUrl, isBooksApproval } from "./books-approval"
+-import {
+-  BOOKS_CARD_FRESH_LINE,
+-  BOOKS_CARD_QUESTION,
+-  BOOKS_CARD_UNKNOWN_LINE,
+-  booksCardToken,
+-  booksCountdownText,
+-  booksPill,
+-  booksRowsFirstCompany,
+-  booksStateLine,
+-  createBooksCard,
+-  type BooksCardData,
+-} from "./books-card"
++import { BOOKS_CARD_UNKNOWN_LINE, booksCardToken, createBooksCard } from "./books-card"
++import { BooksCardView } from "./books-card-panel"
+ import { createElicitationDock } from "./elicitation-controller"
+ import "./session-elicitation-dock.css"
+ 
+@@ -263,6 +253,9 @@ function inputType(format: FormStringField["format"]) {
+ // server's JSON only. Yes, No and Change go by direct
+ // request to the books server, never through a tool call. The token never
+ // renders: it stays in the store's closures and in fetch paths only.
++// ERPClaw: the draw moved to BooksCardView, shared with the
++// inbox; this wrapper keeps the dock's token parse, store, form hooks
++// and settle effect.
+ function BooksCardPanel(props: { request: FormInfo; onSettled: () => void }) {
+   const token = booksCardToken(props.request)
+   if (!token) return null
+@@ -288,410 +281,5 @@ function BooksCardPanel(props: { request: FormInfo; onSettled: () => void }) {
+     else if (!shown && store.error() === BOOKS_CARD_UNKNOWN_LINE) props.onSettled()
+   })
+ 
+-  const pill = () => booksPill(store.card()?.state)
+-  const rows = () => booksRowsFirstCompany(store.card()?.rows)
+-  const foot = () => {
+-    const left = store.secsLeft()
+-    return left === undefined ? undefined : booksCountdownText(left)
+-  }
+-  const frame = () => {
+-    const state = store.card()?.state
+-    if (state === "waits" || state === undefined)
+-      return { border: "#d8b875", glow: "#fef3c7" }
+-    if (state === "posted") return { border: "#3a5a4e", glow: "#dcfce7" }
+-    return { border: "#d6d3cb", glow: "#f5f4f0" }
+-  }
+-
+-  return (
+-    <div
+-      data-component="erpclaw-books-card"
+-      data-state={typeof store.card()?.state === "string" ? (store.card()?.state as string) : ""}
+-      style={{
+-        background: "#ffffff",
+-        border: `1px solid ${frame().border}`,
+-        "border-radius": "14px",
+-        "box-shadow": `0 0 0 3px ${frame().glow}`,
+-        padding: "12px 14px",
+-        display: "flex",
+-        "flex-direction": "column",
+-        gap: "10px",
+-        "min-inline-size": "0",
+-      }}
+-    >
+-      <Show when={store.loading() && !store.card() && !store.error()}>
+-        <p data-slot="books-card-loading" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
+-          Loading the card…
+-        </p>
+-      </Show>
+-      <Show when={store.notice()}>
+-        {(line) => (
+-          <p
+-            data-slot="books-card-notice"
+-            style={{ "font-size": "13px", color: "#92400e", margin: "0" }}
+-          >
+-            {line()}
+-          </p>
+-        )}
+-      </Show>
+-      <Show when={store.card()}>
+-        {(shown) => (
+-          <>
+-            <div
+-              data-slot="books-card-head"
+-              style={{ display: "flex", "align-items": "flex-start", gap: "8px" }}
+-            >
+-              <span aria-hidden="true" style={{ color: "#d97706", "font-size": "16px" }}>
+-                ⚠
+-              </span>
+-              <div style={{ flex: "1", "min-inline-size": "0" }}>
+-                <p
+-                  style={{
+-                    "font-size": "11px",
+-                    "letter-spacing": "0.08em",
+-                    "font-weight": "700",
+-                    color: "#92400e",
+-                    margin: "0",
+-                  }}
+-                >
+-                  CONFIRM
+-                </p>
+-                <p data-slot="books-card-title" style={{ "font-weight": "700", "font-size": "15px", color: "#1a1814", margin: "2px 0 0" }}>
+-                  {typeof shown().title === "string" ? (shown().title as string) : typeof shown().action === "string" ? (shown().action as string) : ""}
+-                </p>
+-              </div>
+-              <span
+-                data-slot="books-card-pill"
+-                style={{
+-                  background: pill().tone === "waits" ? "#fef3c7" : pill().tone === "done" ? "#dcfce7" : "#f3f4f6",
+-                  color: pill().tone === "waits" ? "#92400e" : pill().tone === "done" ? "#166534" : "#57534e",
+-                  "border-radius": "999px",
+-                  padding: "2px 10px",
+-                  "font-size": "12px",
+-                  "font-weight": "600",
+-                  "white-space": "nowrap",
+-                }}
+-              >
+-                {pill().text}
+-              </span>
+-            </div>
+-            <div
+-              data-slot="books-card-rows"
+-              style={{ background: "#f5f4f0", border: "1px solid #e7e5e0", "border-radius": "8px", padding: "8px 10px" }}
+-            >
+-              <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
+-                <tbody>
+-                  <For each={rows()}>
+-                    {(row) => (
+-                      <tr>
+-                        <td style={{ color: "#6b675c", "padding-right": "12px", "vertical-align": "top", "white-space": "nowrap" }}>
+-                          {typeof row.label === "string" ? row.label : ""}
+-                        </td>
+-                        <td style={{ color: "#1a1814", "white-space": "pre-wrap" }}>
+-                          {typeof row.value === "string" ? row.value : ""}
+-                        </td>
+-                      </tr>
+-                    )}
+-                  </For>
+-                </tbody>
+-              </table>
+-            </div>
+-            <Show when={booksWarnings(shown()).length > 0}>
+-              <ul data-slot="books-card-warnings" style={{ margin: "0", padding: "0", "list-style": "none", display: "flex", "flex-direction": "column", gap: "4px" }}>
+-                <For each={booksWarnings(shown())}>
+-                  {(warning) => (
+-                    <li style={{ "font-size": "13px", color: "#1a1814" }}>
+-                      <span aria-hidden="true" style={{ color: "#d97706", "margin-right": "6px" }}>
+-                        !
+-                      </span>
+-                      {warning}
+-                    </li>
+-                  )}
+-                </For>
+-              </ul>
+-            </Show>
+-            <details data-slot="books-card-details">
+-              <summary style={{ "font-size": "13px", color: "#166534", cursor: "pointer" }}>Show details</summary>
+-              <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+-                <div>
+-                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
+-                    What the books get
+-                  </p>
+-                  <Show
+-                    when={booksBookLines(shown()).length > 0}
+-                    fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing is posted.</p>}
+-                  >
+-                    <ul style={{ margin: "0", "padding-left": "18px", "font-size": "13px", color: "#1a1814" }}>
+-                      <For each={booksBookLines(shown())}>{(line) => <li>{line}</li>}</For>
+-                    </ul>
+-                  </Show>
+-                </div>
+-                <div>
+-                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
+-                    Filled in for you
+-                  </p>
+-                  <Show
+-                    when={booksFilledLines(shown()).length > 0}
+-                    fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing was filled in.</p>}
+-                  >
+-                    <ul style={{ margin: "0", "padding-left": "18px", "font-size": "13px", color: "#1a1814" }}>
+-                      <For each={booksFilledLines(shown())}>{(line) => <li>{line}</li>}</For>
+-                    </ul>
+-                  </Show>
+-                </div>
+-                <div>
+-                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
+-                    Prepared by {typeof shown().prepared_by === "string" ? (shown().prepared_by as string) : ""}
+-                  </p>
+-                  <p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
+-                    {typeof shown().prepared_at === "string" ? (shown().prepared_at as string) : ""}
+-                  </p>
+-                </div>
+-              </div>
+-            </details>
+-            <Show when={shown().state === "waits" && shown().replaces === true}>
+-              <p data-slot="books-card-fresh" style={{ "font-size": "13px", color: "#92400e", margin: "0" }}>
+-                {BOOKS_CARD_FRESH_LINE}
+-              </p>
+-            </Show>
+-            <Show when={shown().state === "waits"}>
+-              <p data-slot="books-card-question" style={{ "font-size": "14px", color: "#1a1814", margin: "0" }}>
+-                {BOOKS_CARD_QUESTION}
+-              </p>
+-            </Show>
+-            <Show when={booksStateLine(shown()) !== ""}>
+-              <p data-slot="books-card-state" style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>
+-                {booksStateLine(shown())}
+-              </p>
+-            </Show>
+-            <Show when={shown().state === "change_asked" && typeof shown().note === "string"}>
+-              <p data-slot="books-card-note-text" style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>
+-                {shown().note as string}
+-              </p>
+-            </Show>
+-            <Show when={shown().state === "posted"}>
+-              <BooksResultBlock card={shown()} />
+-            </Show>
+-            <Show when={shown().state === "waits" && shown().approvable !== false}>
+-              <div data-slot="books-card-buttons" style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
+-                <button
+-                  data-slot="books-card-no"
+-                  type="button"
+-                  disabled={store.busy()}
+-                  onClick={store.answerNo}
+-                  style={{
+-                    background: "#ffffff",
+-                    border: "1px solid #d6d3cb",
+-                    "border-radius": "8px",
+-                    padding: "6px 14px",
+-                    "font-size": "13px",
+-                    color: "#1a1814",
+-                    cursor: "pointer",
+-                  }}
+-                >
+-                  No
+-                </button>
+-                <button
+-                  data-slot="books-card-change-open"
+-                  type="button"
+-                  disabled={store.busy()}
+-                  onClick={store.openChange}
+-                  style={{
+-                    background: "#ffffff",
+-                    border: "1px solid #d6d3cb",
+-                    "border-radius": "8px",
+-                    padding: "6px 14px",
+-                    "font-size": "13px",
+-                    color: "#1a1814",
+-                    cursor: "pointer",
+-                  }}
+-                >
+-                  Change something
+-                </button>
+-                <button
+-                  data-slot="books-card-yes"
+-                  type="button"
+-                  disabled={store.busy()}
+-                  onClick={store.answerYes}
+-                  style={{
+-                    background: "#3a5a4e",
+-                    border: "1px solid #3a5a4e",
+-                    "border-radius": "8px",
+-                    padding: "6px 14px",
+-                    "font-size": "13px",
+-                    color: "#ffffff",
+-                    cursor: "pointer",
+-                  }}
+-                >
+-                  Yes, go ahead
+-                </button>
+-              </div>
+-              <Show when={store.changeOpen()}>
+-                <div data-slot="books-card-change-box" style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+-                  <input
+-                    data-slot="books-card-note"
+-                    type="text"
+-                    maxlength="500"
+-                    placeholder="What should change?"
+-                    value={store.note()}
+-                    disabled={store.busy()}
+-                    aria-label="What should change?"
+-                    onInput={(event) => store.setNote(event.currentTarget.value)}
+-                    style={{
+-                      flex: "1",
+-                      "min-inline-size": "0",
+-                      border: "1px solid #d6d3cb",
+-                      "border-radius": "8px",
+-                      padding: "6px 10px",
+-                      "font-size": "13px",
+-                    }}
+-                  />
+-                  <button
+-                    data-slot="books-card-change-send"
+-                    type="button"
+-                    disabled={store.busy()}
+-                    onClick={store.sendChange}
+-                    style={{
+-                      background: "#ffffff",
+-                      border: "1px solid #d6d3cb",
+-                      "border-radius": "8px",
+-                      padding: "6px 14px",
+-                      "font-size": "13px",
+-                      color: "#1a1814",
+-                      cursor: "pointer",
+-                    }}
+-                  >
+-                    Send
+-                  </button>
+-                </div>
+-              </Show>
+-              <Show when={store.noteError()}>
+-                {(line) => (
+-                  <p data-slot="books-card-note-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
+-                    {line()}
+-                  </p>
+-                )}
+-              </Show>
+-            </Show>
+-            <Show when={shown().state === "waits" && foot() !== undefined}>
+-              <p data-slot="books-card-foot" style={{ "font-size": "12px", color: "#6b675c", margin: "0" }}>
+-                {foot()}
+-              </p>
+-            </Show>
+-          </>
+-        )}
+-      </Show>
+-      <Show when={store.error()}>
+-        {(line) => (
+-          <p data-slot="books-card-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
+-            {line()}
+-          </p>
+-        )}
+-      </Show>
+-    </div>
+-  )
+-}
+-
+-// The receipt under a posted card: the door text, the document number when
+-// present, then the ledger lines as Account, Debit, Credit.
+-function BooksResultBlock(props: { card: BooksCardData }) {
+-  const data = () => (typeof props.card.data === "object" && props.card.data !== null ? (props.card.data as Record<string, unknown>) : {}) as Record<string, unknown>
+-  const postings = () => (Array.isArray(props.card.ledger) ? (props.card.ledger as unknown[]) : [])
+-  const lines = () =>
+-    postings().flatMap((posting) => {
+-      const rows = typeof posting === "object" && posting !== null ? (posting as Record<string, unknown>)["lines"] : undefined
+-      return Array.isArray(rows) ? (rows as unknown[]) : []
+-    })
+-
+-  return (
+-    <div data-slot="books-card-result" style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
+-      <Show when={typeof props.card.text === "string"}>
+-        <p style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>{props.card.text as string}</p>
+-      </Show>
+-      <Show when={typeof data()["number"] === "string"}>
+-        <p data-slot="books-card-number" style={{ "font-size": "13px", "font-weight": "700", color: "#1a1814", margin: "0" }}>
+-          {data()["number"] as string}
+-        </p>
+-      </Show>
+-      <Show
+-        when={lines().length > 0}
+-        fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing was posted.</p>}
+-      >
+-        <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0" }}>New ledger rows</p>
+-        <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
+-          <thead>
+-            <tr>
+-              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Account</th>
+-              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Debit</th>
+-              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Credit</th>
+-            </tr>
+-          </thead>
+-          <tbody>
+-            <For each={lines()}>
+-              {(line) => {
+-                const entry = (typeof line === "object" && line !== null ? line : {}) as Record<string, unknown>
+-                const account = typeof entry["account"] === "string" ? (entry["account"] as string) : ""
+-                const name = typeof entry["name"] === "string" ? (entry["name"] as string) : ""
+-                const party = typeof entry["party"] === "string" ? (entry["party"] as string) : ""
+-                const label = party ? `${`${account} ${name}`.trim()} (${party})` : `${account} ${name}`.trim()
+-                const amount = typeof entry["amount"] === "string" ? (entry["amount"] as string) : ""
+-                const debit = entry["side"] === "debit" ? amount : ""
+-                const credit = entry["side"] === "debit" ? "" : amount
+-                return (
+-                  <tr>
+-                    <td style={{ color: "#1a1814" }}>{label}</td>
+-                    <td style={{ color: "#1a1814" }}>{debit}</td>
+-                    <td style={{ color: "#1a1814" }}>{credit}</td>
+-                  </tr>
+-                )
+-              }}
+-            </For>
+-          </tbody>
+-        </table>
+-      </Show>
+-    </div>
+-  )
+-}
+-
+-function booksWarnings(card: BooksCardData): string[] {
+-  if (!Array.isArray(card.warnings)) return []
+-  const out: string[] = []
+-  for (const warning of card.warnings as unknown[]) {
+-    if (typeof warning === "string") out.push(warning)
+-    else if (typeof warning === "object" && warning !== null && typeof (warning as Record<string, unknown>)["text"] === "string")
+-      out.push((warning as Record<string, unknown>)["text"] as string)
+-  }
+-  return out
+-}
+-
+-function booksBookLines(card: BooksCardData): string[] {
+-  if (!Array.isArray(card.books)) return []
+-  const out: string[] = []
+-  for (const entry of card.books as unknown[]) {
+-    if (typeof entry === "string") out.push(entry)
+-    else if (typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>)["text"] === "string")
+-      out.push((entry as Record<string, unknown>)["text"] as string)
+-  }
+-  return out
+-}
+-
+-function booksFilledLines(card: BooksCardData): string[] {
+-  if (!Array.isArray(card.filled_in)) return []
+-  const out: string[] = []
+-  for (const entry of card.filled_in as unknown[]) {
+-    if (typeof entry === "string") {
+-      out.push(entry)
+-      continue
+-    }
+-    if (typeof entry !== "object" || entry === null) continue
+-    const record = entry as Record<string, unknown>
+-    const field = typeof record["field"] === "string" ? (record["field"] as string) : ""
+-    const value = typeof record["value"] === "string" ? (record["value"] as string) : ""
+-    const why = typeof record["why"] === "string" ? (record["why"] as string) : ""
+-    const text = typeof record["text"] === "string" ? (record["text"] as string) : ""
+-    let line = field || value ? (field && value ? `${field}: ${value}` : `${field}${value}`) : ""
+-    if (why) line = line ? `${line} (${why})` : `(${why})`
+-    if (text) line = line ? `${line} — ${text}` : text
+-    out.push(line)
+-  }
+-  return out
++  return <BooksCardView store={store} />
+ }
+diff --git a/packages/app/src/shell/routes/routes.tsx b/packages/app/src/shell/routes/routes.tsx
+index 7303f5d26e..56a1512c15 100644
+--- a/packages/app/src/shell/routes/routes.tsx
++++ b/packages/app/src/shell/routes/routes.tsx
+@@ -8,6 +8,7 @@ import { isServerUnauthorized } from "@/runtime/server/health-machine"
+ import { SessionPanelFrame, SessionRouteFrame } from "@/session/session-frame"
+ import { ServerSignedOutPanel } from "@/session/server-unavailable-panel"
+ import { LayoutProvider } from "@/shell/state/layout"
++import { BooksInboxRoute } from "@/session/requests/books-inbox-route"
+ import { SettingsSurfaceProvider } from "@/settings/surface"
+ import Shell from "@/shell/shell"
+ import { requireServerKey } from "./session"
+@@ -73,6 +74,8 @@ export function AppRoutes() {
+         )}
+       />
+       <Route path="/new-session" component={DraftRoute} />
++      {/* ERPClaw: the books inbox in the same window. */}
++      <Route path="/inbox" component={BooksInboxRoute} />
+       {ComponentsLab && <Route path="/components" component={ComponentsLab} />}
+     </Route>
+   )
+diff --git a/packages/app/src/shell/state/layout.tsx b/packages/app/src/shell/state/layout.tsx
+index 85d5814ee4..be1b69ab2a 100644
+--- a/packages/app/src/shell/state/layout.tsx
++++ b/packages/app/src/shell/state/layout.tsx
+@@ -74,6 +74,8 @@ export type LayoutRoute =
+   | { type: "settings" }
+   | { type: "connect" }
+   | { type: "components" }
++  // ERPClaw: the books inbox route.
++  | { type: "inbox" }
+   | { type: "draft"; draftID: string }
+   | { type: "session"; sessionId: string; server: ServerConnection.Key }
+ 
+@@ -88,6 +90,9 @@ export const currentRoute = (pathname: string, search: string): LayoutRoute => {
+ 
+   if (parts[0] === "components") return { type: "components" }
+ 
++  // ERPClaw: the books inbox route.
++  if (parts[0] === "inbox") return { type: "inbox" }
++
+   if (parts[0] === "new-session") {
+     const draftID = new URLSearchParams(search).get("draftId")
+ 
+diff --git a/packages/app/src/shell/titlebar/titlebar.tsx b/packages/app/src/shell/titlebar/titlebar.tsx
+index 097236c869..01029d192e 100644
+--- a/packages/app/src/shell/titlebar/titlebar.tsx
++++ b/packages/app/src/shell/titlebar/titlebar.tsx
+@@ -321,6 +321,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+                 case "settings":
+                 case "connect":
+                 case "components":
++                // ERPClaw: a new draft from the inbox starts like
++                // from home (from the selected project).
++                case "inbox":
+                 case "home": {
+                   const selection = layout.home.selection()
+ 

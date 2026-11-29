@@ -1,0 +1,2175 @@
+diff --git a/packages/app/src/new-session/view.tsx b/packages/app/src/new-session/view.tsx
+index c2076b2d6d..d82991ab6a 100644
+--- a/packages/app/src/new-session/view.tsx
++++ b/packages/app/src/new-session/view.tsx
+@@ -1,4 +1,3 @@
+-import { useDialog } from "@opencode/ui/context/dialog"
+ import { Tooltip } from "@opencode/ui/tooltip"
+ import { Icon } from "@opencode/ui/icon"
+ import { Keybind } from "@opencode/ui/keybind"
+@@ -14,7 +13,6 @@ import {
+   ProjectAvatar,
+ } from "@opencode/ui/project-avatar"
+ import { Schema } from "effect"
+-import { createPresence } from "@/runtime/presence"
+ import { Composer } from "@/composer/composer"
+ import { ComposerDropzone } from "@/composer/dropzone"
+ import type { ComposerModel } from "@/composer/model"
+@@ -25,8 +23,6 @@ import {
+ } from "@/new-session/project/selector"
+ import type { useNewSessionLocationDialog } from "@/new-session/location/dialog"
+ import { useLanguage } from "@/runtime/i18n/language"
+-import { useWorkspaceLocation } from "@/workspaces/location"
+-import { useProviders } from "@/providers/catalog/providers"
+ import { NEW_SESSION_CONTENT_WIDTH } from "@/new-session/layout"
+ import { Persist, persisted } from "@/runtime/persistence/storage"
+ import { Persistence } from "@/runtime/persistence/schema"
+@@ -53,12 +49,12 @@ import {
+ 
+ const ERPCLAW_ONE_FOLDER = true
+ 
+-const providerTipDismissalDuration = 30 * 24 * 60 * 60 * 1000
+-
+ export const WorkspaceOnboardingSchema = Persistence.struct({
+   used: Schema.Boolean,
+ })
+ 
++// ERPClaw: the provider tip is not drawn (the customer has a
++// fixed model route). The schema stays: the persistence test reads it.
+ export const ProviderTipSchema = Persistence.struct({
+   dismissedAt: Schema.Finite,
+ })
+@@ -166,96 +162,11 @@ export function NewSessionView(props: {
+             />
+           )}
+         </Show>
+-        <NewSessionTips selection={props.composer.model.selection} onDone={props.composer.restoreFocus} />
+       </div>
+     </div>
+   )
+ }
+ 
+-function NewSessionTips(props: { selection: ComposerModel["model"]["selection"]; onDone: () => void }) {
+-  const language = useLanguage()
+-  const dialog = useDialog()
+-  const sdk = useWorkspaceLocation()
+-  const providers = useProviders(() => sdk().directory)
+-
+-  const [providerState, setProviderState, , providerReady] = persisted(
+-    Persist.global("new-session.provider-tip"),
+-    ProviderTipSchema,
+-    { dismissedAt: 0 },
+-  )
+-
+-  const providerVisible = createMemo(
+-    () =>
+-      providerReady() &&
+-      providers.anyConnection() === false &&
+-      Date.now() - providerState.dismissedAt >= providerTipDismissalDuration,
+-  )
+-
+-  const tip = providerVisible
+-  const [ref, setRef] = createSignal<HTMLDivElement>()
+-
+-  const presence = createPresence({
+-    show: tip,
+-    element: () => ref() ?? null,
+-  })
+-
+-  const open = () => {
+-    if (!tip()) return
+-
+-    void import("@/providers/connect/dialog").then(({ DialogConnectProvider }) => {
+-      void dialog.show(() => (
+-        <DialogConnectProvider directory={sdk().directory} selection={props.selection} onDone={props.onDone} />
+-      ))
+-    })
+-  }
+-
+-  const dismiss = () => {
+-    if (!tip()) return
+-
+-    setProviderState("dismissedAt", Date.now())
+-  }
+-
+-  return (
+-    <Show when={presence.present()}>
+-      <div class="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center px-10">
+-        <div
+-          ref={setRef}
+-          data-component="new-session-tip"
+-          data-visible={tip()}
+-          class="group/new-session-tip pointer-events-auto relative flex h-6 max-w-full items-center transition-[opacity,transform] duration-[250ms] ease-[cubic-bezier(0.215,0.61,0.355,1)] motion-reduce:transition-none"
+-          classList={{ "data-[visible=false]:animate-out fade-out slide-out-to-bottom-4": true }}
+-        >
+-          <button
+-            type="button"
+-            class="flex h-6 min-w-0 items-center rounded-[4px] pl-1.5 text-[13px] leading-text-compact tracking-[-0.04px] text-v2-text-text-faint transition-[background-color,color] duration-150 ease-in-out hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-text-text-muted focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:text-v2-text-text-muted focus-visible:outline-none"
+-            onClick={open}
+-          >
+-            <span class="truncate">{language.t("home.providerTip")}</span>
+-            <span class="flex size-6 shrink-0 items-center justify-center" aria-hidden="true">
+-              <Icon name="chevron-down" size="small" class="-rotate-90" />
+-            </span>
+-          </button>
+-          <Tooltip
+-            class="hover-reveal absolute left-full top-0 flex h-6 w-7 items-center justify-end delay-0 duration-0 group-hover/new-session-tip:delay-[250ms] group-hover/new-session-tip:duration-150 group-hover/new-session-tip:opacity-100 focus-within:delay-0 focus-within:duration-0 focus-within:opacity-100"
+-            placement="top"
+-            openDelay={800}
+-            value={language.t("common.dismiss")}
+-          >
+-            <button
+-              type="button"
+-              class="flex size-6 items-center justify-center rounded-[4px] text-v2-icon-icon-muted transition-[background-color,color] duration-150 ease-in-out hover:bg-v2-overlay-simple-overlay-hover hover:text-v2-icon-icon-base focus-visible:bg-v2-overlay-simple-overlay-hover focus-visible:text-v2-icon-icon-base focus-visible:outline-none"
+-              aria-label={language.t("common.dismiss")}
+-              onClick={dismiss}
+-            >
+-              <Icon name="xmark-small" />
+-            </button>
+-          </Tooltip>
+-        </div>
+-      </div>
+-    </Show>
+-  )
+-}
+-
+ // Keeps as many leading segments as fit, then "…/", then the last two segments. The cut always lands on a slash.
+ function fitPath(value: string, width: number, font: string) {
+   const separator = value.includes("/") ? "/" : "\\"
+diff --git a/packages/app/src/runtime/i18n/am.ts b/packages/app/src/runtime/i18n/am.ts
+index 07c04e0f3b..660e4c659a 100644
+--- a/packages/app/src/runtime/i18n/am.ts
++++ b/packages/app/src/runtime/i18n/am.ts
+@@ -314,7 +314,6 @@ export const dict = {
+   "home.sessions.group.today": "ዛሬ",
+   "home.sessions.group.yesterday": "ትላንት",
+   "home.sessions.group.older": "የቆየ",
+-  "home.providerTip": "Claude፣ GPT፣ Gemini፣ ወዘተ] ጨምሮ ሌሎች ሞዴሎችን ለመጠቀም ከ75+ አቅራቢዎች ጋር ይገናኙ",
+   "session.tab.session": "ክፍለ ጊዜ",
+   "session.tab.unknown": "ያልታወቀ ክፍለ ጊዜ",
+   "session.panel.reviewAndFiles": "ግምገማ እና ፋይሎች",
+@@ -1043,12 +1042,6 @@ export const dict = {
+   "session.tabs.closed.empty": "በቅርቡ የተዘጉ ክፍለ ጊዜዎች የሉም",
+   "home.sessions.load.failed": "ክፍለ ጊዜዎችን መጫን አልተቻለም",
+   "home.sessions.load.timeout": "አገልጋዩ ምላሽ ለመስጠት በጣም ዘገየ",
+-  "tips.browse.title": "አሳሽዎን ይቆጣጠሩ",
+-  "tips.browse.description": "OpenCode በትሮችዎ፣ መግቢያዎችዎ እና ቅጥያዎችዎ በአሳሽዎ ውስጥ እንዲሰራ ይፍቀዱ።",
+-  "tips.browse.install": "ጫን",
+-  "tips.hex.title": "ድምጽዎን ይጠቀሙ",
+-  "tips.hex.description": "Hex አንድ ቁልፍ ይዘው ፕሮምፕቶችዎን እንዲናገሩ ያስችልዎታል። በኮምፒውተርዎ ላይ የሚሰራ ሲሆን በማንኛውም መተግበሪያ ውስጥ ይሠራል።",
+-  "tips.hex.install": "Hexን ጫን",
+   "session.tab.more": "ተጨማሪ...",
+   "session.tab.recentHint": "በቅርቡ የተዘጉትን ለማየት {{key}}ን ይያዙ",
+   "session.tab.showMore": "ተጨማሪ አሳይ",
+diff --git a/packages/app/src/runtime/i18n/ar.ts b/packages/app/src/runtime/i18n/ar.ts
+index 796fc350c8..954f0907bb 100644
+--- a/packages/app/src/runtime/i18n/ar.ts
++++ b/packages/app/src/runtime/i18n/ar.ts
+@@ -322,7 +322,6 @@ export const dict = {
+   "home.sessions.group.today": "اليوم",
+   "home.sessions.group.yesterday": "أمس",
+   "home.sessions.group.older": "الأقدم",
+-  "home.providerTip": "اتصل بأكثر من 75 موفرًا لاستخدام نماذج أخرى، بما فيها Claude وGPT وGemini وغيرها",
+   "session.tab.session": "جلسة",
+   "session.tab.unknown": "جلسة غير معروفة",
+   "session.panel.reviewAndFiles": "المراجعة والملفات",
+@@ -1139,12 +1138,6 @@ export const dict = {
+   "session.tabs.closed.empty": "لا توجد جلسات مغلقة مؤخرًا",
+   "home.sessions.load.failed": "تعذر تحميل الجلسات",
+   "home.sessions.load.timeout": "استغرق الخادم وقتًا طويلًا للرد",
+-  "tips.browse.title": "تحكّم في متصفحك",
+-  "tips.browse.description": "دع OpenCode يعمل في متصفحك مع علامات التبويب وعمليات تسجيل الدخول والإضافات الخاصة بك.",
+-  "tips.browse.install": "تثبيت",
+-  "tips.hex.title": "استخدم صوتك",
+-  "tips.hex.description": "يتيح لك Hex الضغط مع الاستمرار على مفتاح ونطق موجّهاتك. يعمل على جهازك وفي أي تطبيق.",
+-  "tips.hex.install": "تثبيت Hex",
+   "session.tab.more": "المزيد...",
+   "session.tab.recentHint": "اضغط مع الاستمرار على {{key}} لعرض المغلقة مؤخرًا",
+   "session.tab.showMore": "عرض المزيد",
+diff --git a/packages/app/src/runtime/i18n/az.ts b/packages/app/src/runtime/i18n/az.ts
+index 6ea61669e2..d9de8a5d62 100644
+--- a/packages/app/src/runtime/i18n/az.ts
++++ b/packages/app/src/runtime/i18n/az.ts
+@@ -323,8 +323,6 @@ export const dict = {
+   "home.sessions.group.today": "Bu gün",
+   "home.sessions.group.yesterday": "Dünən",
+   "home.sessions.group.older": "Daha əvvəl",
+-  "home.providerTip":
+-    "Claude, GPT, Gemini və s. daxil olmaqla, digər modellərdən istifadə etmək üçün 75+ provayderə qoşulun",
+   "session.tab.session": "Sessiya",
+   "session.tab.unknown": "Naməlum sessiya",
+   "session.panel.reviewAndFiles": "İcmal və fayllar",
+@@ -1097,14 +1095,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Son bağlanmış sessiya yoxdur",
+   "home.sessions.load.failed": "Sessiyaları yükləmək mümkün olmadı",
+   "home.sessions.load.timeout": "Server çox gec cavab verdi",
+-  "tips.browse.title": "Brauzerinizi idarə edin",
+-  "tips.browse.description":
+-    "OpenCode-un tablarınız, girişləriniz və genişləndirmələrinizlə brauzerinizdə işləməsinə icazə verin.",
+-  "tips.browse.install": "Quraşdır",
+-  "tips.hex.title": "Səsinizdən istifadə edin",
+-  "tips.hex.description":
+-    "Hex düyməni basıb saxlayaraq promptlarınızı səslə deməyə imkan verir. Kompüterinizdə işləyir və istənilən tətbiqdə işləyir.",
+-  "tips.hex.install": "Hex-i quraşdır",
+   "session.tab.more": "Daha çox...",
+   "session.tab.recentHint": "Son bağlananlar üçün {{key}} basıb saxlayın",
+   "session.tab.showMore": "Daha çox göstər",
+diff --git a/packages/app/src/runtime/i18n/bg.ts b/packages/app/src/runtime/i18n/bg.ts
+index b306442bb4..7ed6d842f7 100644
+--- a/packages/app/src/runtime/i18n/bg.ts
++++ b/packages/app/src/runtime/i18n/bg.ts
+@@ -318,8 +318,6 @@ export const dict = {
+   "home.sessions.group.today": "Днес",
+   "home.sessions.group.yesterday": "Вчера",
+   "home.sessions.group.older": "По-стари",
+-  "home.providerTip":
+-    "Свържете се с над 75 доставчици, за да използвате други модели, включително Claude, GPT, Gemini и т.н.",
+   "session.tab.session": "Сесия",
+   "session.tab.unknown": "Неизвестна сесия",
+   "session.panel.reviewAndFiles": "Преглед и файлове",
+@@ -1105,14 +1103,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Няма наскоро затворени сесии",
+   "home.sessions.load.failed": "Сесиите не можаха да бъдат заредени",
+   "home.sessions.load.timeout": "Сървърът отговаря твърде бавно",
+-  "tips.browse.title": "Управлявайте браузъра си",
+-  "tips.browse.description":
+-    "Позволете на OpenCode да работи в браузъра ви с вашите раздели, данни за вход и разширения.",
+-  "tips.browse.install": "Инсталиране",
+-  "tips.hex.title": "Използвайте гласа си",
+-  "tips.hex.description":
+-    "Hex ви позволява да задържите клавиш и да изговаряте подканите си. Работи на компютъра ви и във всяко приложение.",
+-  "tips.hex.install": "Инсталиране на Hex",
+   "session.tab.more": "Още...",
+   "session.tab.recentHint": "Задръжте {{key}} за наскоро затворените",
+   "session.tab.showMore": "Показване на още",
+diff --git a/packages/app/src/runtime/i18n/bn.ts b/packages/app/src/runtime/i18n/bn.ts
+index dfbb35c024..89df631d5f 100644
+--- a/packages/app/src/runtime/i18n/bn.ts
++++ b/packages/app/src/runtime/i18n/bn.ts
+@@ -322,7 +322,6 @@ export const dict = {
+   "home.sessions.group.today": "আজ",
+   "home.sessions.group.yesterday": "গতকাল",
+   "home.sessions.group.older": "বয়স্ক",
+-  "home.providerTip": "Claude, GPT, Gemini, ইত্যাদি সহ অন্যান্য মডেল ব্যবহার করতে 75+ প্রদানকারীর সাথে সংযোগ করুন",
+   "session.tab.session": "সেশন",
+   "session.tab.unknown": "অজানা সেশন",
+   "session.panel.reviewAndFiles": "পর্যালোচনা এবং ফাইল",
+@@ -1096,13 +1095,6 @@ export const dict = {
+   "session.tabs.closed.empty": "সম্প্রতি বন্ধ করা কোনো সেশন নেই",
+   "home.sessions.load.failed": "সেশন লোড করা যায়নি",
+   "home.sessions.load.timeout": "সার্ভার উত্তর দিতে অনেক বেশি সময় নিয়েছে",
+-  "tips.browse.title": "আপনার ব্রাউজার নিয়ন্ত্রণ করুন",
+-  "tips.browse.description": "আপনার ট্যাব, লগইন ও এক্সটেনশন সহ OpenCode-কে আপনার ব্রাউজারে কাজ করতে দিন।",
+-  "tips.browse.install": "ইনস্টল করুন",
+-  "tips.hex.title": "আপনার কণ্ঠস্বর ব্যবহার করুন",
+-  "tips.hex.description":
+-    "Hex দিয়ে একটি কী চেপে ধরে আপনার প্রম্পট বলতে পারবেন। এটি আপনার কম্পিউটারে চলে এবং যেকোনো অ্যাপে কাজ করে।",
+-  "tips.hex.install": "Hex ইনস্টল করুন",
+   "session.tab.more": "আরও...",
+   "session.tab.recentHint": "সম্প্রতি বন্ধ করা ট্যাবের জন্য {{key}} চেপে ধরুন",
+   "session.tab.showMore": "আরও দেখান",
+diff --git a/packages/app/src/runtime/i18n/br.ts b/packages/app/src/runtime/i18n/br.ts
+index 4c7044d5e1..d4c4447aba 100644
+--- a/packages/app/src/runtime/i18n/br.ts
++++ b/packages/app/src/runtime/i18n/br.ts
+@@ -529,8 +529,6 @@ export const dict = {
+   "home.sessions.group.today": "Hoje",
+   "home.sessions.group.yesterday": "Ontem",
+   "home.sessions.group.older": "Mais antigas",
+-  "home.providerTip":
+-    "Conecte-se a mais de 75 provedores para usar outros modelos, incluindo Claude, GPT, Gemini e muito mais",
+   "session.tab.session": "Sessão",
+   "session.tab.unknown": "Sessão desconhecida",
+   "session.panel.reviewAndFiles": "Revisão e arquivos",
+@@ -1131,13 +1129,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nenhuma sessão fechada recentemente",
+   "home.sessions.load.failed": "Não foi possível carregar as sessões",
+   "home.sessions.load.timeout": "O servidor demorou demais para responder",
+-  "tips.browse.title": "Controle seu navegador",
+-  "tips.browse.description": "Deixe o OpenCode trabalhar no seu navegador com suas abas, logins e extensões.",
+-  "tips.browse.install": "Instalar",
+-  "tips.hex.title": "Use sua voz",
+-  "tips.hex.description":
+-    "Com o Hex, você mantém uma tecla pressionada e dita seus prompts. Ele roda no seu computador e funciona em qualquer aplicativo.",
+-  "tips.hex.install": "Instalar o Hex",
+   "session.tab.more": "Mais...",
+   "session.tab.recentHint": "Segure {{key}} para ver as fechadas recentemente",
+   "session.tab.showMore": "Mostrar mais",
+diff --git a/packages/app/src/runtime/i18n/bs.ts b/packages/app/src/runtime/i18n/bs.ts
+index c0863cfb13..75f4abcc39 100644
+--- a/packages/app/src/runtime/i18n/bs.ts
++++ b/packages/app/src/runtime/i18n/bs.ts
+@@ -346,8 +346,6 @@ export const dict = {
+   "home.sessions.group.today": "Danas",
+   "home.sessions.group.yesterday": "Jučer",
+   "home.sessions.group.older": "Starije",
+-  "home.providerTip":
+-    "Poveži se s više od 75 provajdera da koristiš druge modele, uključujući Claude, GPT, Gemini i druge",
+ 
+   "session.tab.session": "Sesija",
+   "session.tab.unknown": "Nepoznata sesija",
+@@ -1169,13 +1167,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nema nedavno zatvorenih sesija",
+   "home.sessions.load.failed": "Učitavanje sesija nije uspjelo",
+   "home.sessions.load.timeout": "Server je predugo odgovarao",
+-  "tips.browse.title": "Upravljajte preglednikom",
+-  "tips.browse.description": "Neka OpenCode radi u vašem pregledniku s vašim karticama, prijavama i ekstenzijama.",
+-  "tips.browse.install": "Instaliraj",
+-  "tips.hex.title": "Koristite glas",
+-  "tips.hex.description":
+-    "Hex vam omogućava da držite taster i izgovorite upite. Radi na vašem računaru i u bilo kojoj aplikaciji.",
+-  "tips.hex.install": "Instaliraj Hex",
+   "session.tab.more": "Više...",
+   "session.tab.recentHint": "Držite {{key}} za nedavno zatvorene",
+   "session.tab.showMore": "Prikaži više",
+diff --git a/packages/app/src/runtime/i18n/ca.ts b/packages/app/src/runtime/i18n/ca.ts
+index 4745473424..71f70882c3 100644
+--- a/packages/app/src/runtime/i18n/ca.ts
++++ b/packages/app/src/runtime/i18n/ca.ts
+@@ -318,8 +318,6 @@ export const dict = {
+   "home.sessions.group.today": "Avui",
+   "home.sessions.group.yesterday": "Ahir",
+   "home.sessions.group.older": "Més vell",
+-  "home.providerTip":
+-    "Connecteu-vos a més de 75 proveïdors per utilitzar altres models, inclosos Claude, GPT, Gemini, etc.",
+   "session.tab.session": "Sessió",
+   "session.tab.unknown": "Sessió desconeguda",
+   "session.panel.reviewAndFiles": "Revisió i arxius",
+@@ -1126,14 +1124,6 @@ export const dict = {
+   "session.tabs.closed.empty": "No hi ha sessions tancades recentment",
+   "home.sessions.load.failed": "No s'han pogut carregar les sessions",
+   "home.sessions.load.timeout": "El servidor ha trigat massa a respondre",
+-  "tips.browse.title": "Controleu el navegador",
+-  "tips.browse.description":
+-    "Deixeu que OpenCode treballi al navegador amb les vostres pestanyes, sessions iniciades i extensions.",
+-  "tips.browse.install": "Instal·la",
+-  "tips.hex.title": "Feu servir la veu",
+-  "tips.hex.description":
+-    "Hex us permet mantenir premuda una tecla i dictar les indicacions. S'executa al vostre ordinador i funciona en qualsevol aplicació.",
+-  "tips.hex.install": "Instal·la Hex",
+   "session.tab.more": "Més...",
+   "session.tab.recentHint": "Manteniu premut {{key}} per veure les tancades recentment",
+   "session.tab.showMore": "Mostra'n més",
+diff --git a/packages/app/src/runtime/i18n/cs.ts b/packages/app/src/runtime/i18n/cs.ts
+index 14c86c1b19..18151aa012 100644
+--- a/packages/app/src/runtime/i18n/cs.ts
++++ b/packages/app/src/runtime/i18n/cs.ts
+@@ -316,8 +316,6 @@ export const dict = {
+   "home.sessions.group.today": "dnes",
+   "home.sessions.group.yesterday": "včera",
+   "home.sessions.group.older": "Starší",
+-  "home.providerTip":
+-    "Připojte se k více než 75 poskytovatelům a použijte další modely, včetně Claude, GPT, Gemini atd",
+   "session.tab.session": "Relace",
+   "session.tab.unknown": "Neznámá relace",
+   "session.panel.reviewAndFiles": "Recenze a soubory",
+@@ -1117,14 +1115,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Žádné nedávno zavřené relace",
+   "home.sessions.load.failed": "Relace se nepodařilo načíst",
+   "home.sessions.load.timeout": "Server neodpověděl včas",
+-  "tips.browse.title": "Ovládejte svůj prohlížeč",
+-  "tips.browse.description":
+-    "Nechte OpenCode pracovat ve vašem prohlížeči s vašimi kartami, přihlášeními a rozšířeními.",
+-  "tips.browse.install": "Nainstalovat",
+-  "tips.hex.title": "Používejte svůj hlas",
+-  "tips.hex.description":
+-    "Hex vám umožní podržet klávesu a nadiktovat výzvy. Běží na vašem počítači a funguje v libovolné aplikaci.",
+-  "tips.hex.install": "Nainstalovat Hex",
+   "session.tab.more": "Více...",
+   "session.tab.recentHint": "Podržením {{key}} zobrazíte nedávno zavřené",
+   "session.tab.showMore": "Zobrazit více",
+diff --git a/packages/app/src/runtime/i18n/da.ts b/packages/app/src/runtime/i18n/da.ts
+index cf98893a0f..d57f21bf80 100644
+--- a/packages/app/src/runtime/i18n/da.ts
++++ b/packages/app/src/runtime/i18n/da.ts
+@@ -476,8 +476,6 @@ export const dict = {
+   "home.sessions.group.today": "I dag",
+   "home.sessions.group.yesterday": "I går",
+   "home.sessions.group.older": "Ældre",
+-  "home.providerTip":
+-    "Opret forbindelse til mere end 75 udbydere for at bruge andre modeller, herunder Claude, GPT, Gemini og flere",
+ 
+   "session.tab.session": "Session",
+   "session.tab.unknown": "Ukendt session",
+@@ -1148,13 +1146,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Ingen nyligt lukkede sessioner",
+   "home.sessions.load.failed": "Kunne ikke indlæse sessioner",
+   "home.sessions.load.timeout": "Serveren var for længe om at svare",
+-  "tips.browse.title": "Styr din browser",
+-  "tips.browse.description": "Lad OpenCode arbejde i din browser med dine faner, logins og udvidelser.",
+-  "tips.browse.install": "Installer",
+-  "tips.hex.title": "Brug din stemme",
+-  "tips.hex.description":
+-    "Med Hex kan du holde en tast nede og indtale dine prompts. Det kører på din computer og virker i alle apps.",
+-  "tips.hex.install": "Installer Hex",
+   "session.tab.more": "Mere...",
+   "session.tab.recentHint": "Hold {{key}} nede for at se nyligt lukkede",
+   "session.tab.showMore": "Vis mere",
+diff --git a/packages/app/src/runtime/i18n/de.ts b/packages/app/src/runtime/i18n/de.ts
+index db1bd78eff..5740cf277b 100644
+--- a/packages/app/src/runtime/i18n/de.ts
++++ b/packages/app/src/runtime/i18n/de.ts
+@@ -463,8 +463,6 @@ export const dict = {
+   "home.sessions.group.today": "Heute",
+   "home.sessions.group.yesterday": "Gestern",
+   "home.sessions.group.older": "Älter",
+-  "home.providerTip":
+-    "OpenCode mit über 75 Anbietern verbinden, um weitere Modelle wie Claude, GPT, Gemini und andere zu nutzen",
+   "session.tab.session": "Sitzung",
+   "session.tab.unknown": "Unbekannte Sitzung",
+   "session.panel.reviewAndFiles": "Überprüfung und Dateien",
+@@ -1127,14 +1125,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Keine kürzlich geschlossenen Sitzungen",
+   "home.sessions.load.failed": "Sitzungen konnten nicht geladen werden",
+   "home.sessions.load.timeout": "Der Server hat zu lange für eine Antwort gebraucht",
+-  "tips.browse.title": "Browser steuern",
+-  "tips.browse.description":
+-    "Lassen Sie OpenCode in Ihrem Browser arbeiten – mit Ihren Tabs, Anmeldungen und Erweiterungen.",
+-  "tips.browse.install": "Installieren",
+-  "tips.hex.title": "Ihre Stimme nutzen",
+-  "tips.hex.description":
+-    "Mit Hex halten Sie eine Taste gedrückt und sprechen Ihre Prompts. Es läuft auf Ihrem Computer und funktioniert in jeder App.",
+-  "tips.hex.install": "Hex installieren",
+   "session.tab.more": "Mehr...",
+   "session.tab.recentHint": "{{key}} gedrückt halten für kürzlich geschlossene",
+   "session.tab.showMore": "Mehr anzeigen",
+diff --git a/packages/app/src/runtime/i18n/dv.ts b/packages/app/src/runtime/i18n/dv.ts
+index 3656d4ff09..bb601502d8 100644
+--- a/packages/app/src/runtime/i18n/dv.ts
++++ b/packages/app/src/runtime/i18n/dv.ts
+@@ -327,8 +327,6 @@ export const dict = {
+   "home.sessions.group.today": "މިއަދު",
+   "home.sessions.group.yesterday": "އިއްޔެ",
+   "home.sessions.group.older": "އުމުރުން ދުވަސްވީއެވެ",
+-  "home.providerTip":
+-    "75+ ޕްރޮވައިޑަރުންނާ ގުޅިގެން އެހެން މޮޑެލްތައް ބޭނުންކުރުން، އޭގެ ތެރޭގައި Claude، GPT، Gemini ފަދަ މޮޑެލްތައް ހިމެނެއެވެ",
+   "session.tab.session": "ސެޝަން",
+   "session.tab.unknown": "ނޭނގޭ ސެޝަނެއް",
+   "session.panel.reviewAndFiles": "ރިވިއުކޮށް ފައިލްކުރުން",
+@@ -1132,14 +1130,6 @@ export const dict = {
+   "session.tabs.closed.empty": "ދާދިފަހުން ބަންދުކުރި ސެޝަނެއް ނެތެވެ",
+   "home.sessions.load.failed": "ސެޝަންތައް ލޯޑް ނުކުރެވުނެވެ",
+   "home.sessions.load.timeout": "ސަރވަރުން ޖަވާބުދިނުމަށް ވަރަށް ގިނަ ވަގުތު ނެގިއްޖެ",
+-  "tips.browse.title": "ތިބާގެ ބްރައުޒަރ ކޮންޓްރޯލް ކުރާ",
+-  "tips.browse.description":
+-    "ތިބާގެ ޓެބްތަކާއި، ލޮގިންތަކާއި، އެކްސްޓެންޝަންތަކާއެކު ބްރައުޒަރުގައި OpenCode އަށް މަސައްކަތްކުރެވޭނެ ގޮތް ހައްދަވާ.",
+-  "tips.browse.install": "އިންސްޓޯލް ކުރާ",
+-  "tips.hex.title": "ތިބާގެ އަޑު ބޭނުންކުރާ",
+-  "tips.hex.description":
+-    "Hex އިން ކީއެއް ފިއްތައިގެން ޕްރޮމްޕްޓްތައް ވާހަކަދައްކައިގެން ލިޔެވޭނެއެވެ. އެ ހިނގަނީ ތިބާގެ ކޮމްޕިއުޓަރުގައެވެ. އަދި ކޮންމެ އެޕެއްގައިވެސް މަސައްކަތްކުރެއެވެ.",
+-  "tips.hex.install": "Hex އިންސްޓޯލް ކުރާ",
+   "session.tab.more": "އިތުރު...",
+   "session.tab.recentHint": "ދާދިފަހުން ބަންދުކުރި ޓެބްތަކަށް ⁨{{key}}⁩ ފިއްތައިގެން ހިފަހައްޓާ",
+   "session.tab.showMore": "އިތުރަށް ދައްކާ",
+diff --git a/packages/app/src/runtime/i18n/dz.ts b/packages/app/src/runtime/i18n/dz.ts
+index 0f28e80488..a8027f2e11 100644
+--- a/packages/app/src/runtime/i18n/dz.ts
++++ b/packages/app/src/runtime/i18n/dz.ts
+@@ -331,7 +331,6 @@ export const dict = {
+   "home.sessions.group.today": "ད་རེས",
+   "home.sessions.group.yesterday": "ཁ༌ཙ",
+   "home.sessions.group.older": "རྒས་ཤོས།",
+-  "home.providerTip": "Claude, GPT, Gemini, ལ་སོགས་པ་ཚུ་རྩིས་ཏེ་ དཔེ་ཚད་གཞན་ལག་ལེན་འཐབ་ནི་ལུ་ ༧༥+ བྱིན་མི་ལུ་མཐུད།",
+   "session.tab.session": "ལཱ་ཡུན།",
+   "session.tab.unknown": "མ་ཤེས་པའི་ལཱ་ཡུན།",
+   "session.panel.reviewAndFiles": "བསྐྱར་ཞིབ་དང་ཡིག་སྣོད།",
+@@ -1117,14 +1116,6 @@ export const dict = {
+   "session.tabs.closed.empty": "འཕྲལ་ཁམས་ཁ་བསྡམས་ཡོད་པའི་ལཱ་ཡུན་མེད།",
+   "home.sessions.load.failed": "ལཱ་ཡུན་ཚུ་མངོན་གསལ་འབད་མ་ཚུགས།",
+   "home.sessions.load.timeout": "སར་བར་གྱིས་ལན་སྤྲོད་ནི་ལུ་ དུས་ཚོད་ཧ་ཅང་གིས་ཕུགས་སོང་།",
+-  "tips.browse.title": "ཁྱོད་ཀྱི་བརའུ་ཟར་ཚད་འཛིན་འབད།",
+-  "tips.browse.description":
+-    "OpenCode གིས་ ཁྱོད་ཀྱི་མཆོང་ལྡེ་དང་ ནང་བསྐྱོད་ རྒྱ་བསྐྱེད་ཚུ་དང་གཅིག་ཁར་ ཁྱོད་ཀྱི་བརའུ་ཟར་ནང་ལཱ་འབད་བཅུག",
+-  "tips.browse.install": "གཞི་བཙུགས།",
+-  "tips.hex.title": "ཁྱོད་ཀྱི་སྐད་ལག་ལེན་འཐབ།",
+-  "tips.hex.description":
+-    "Hex གིས་ ལྡེ་མིག་ཅིག་ཨེབ་སྟེ་བཞག་ཞིནམ་ལས་ ཁྱོད་ཀྱི་བརྡ་སྟོན་ཚུ་ སླབ་བཅུགཔ་ཨིན། དེ་ ཁྱོད་ཀྱི་གློག་རིག་གུ་གཡོག་བཀོལཝ་ཨིནམ་དང་ གློག་རིམ་ག་ཅི་ནང་ཡང་ལཱ་འབདཝ་ཨིན།",
+-  "tips.hex.install": "Hex གཞི་བཙུགས།",
+   "session.tab.more": "ཧེང་བཀལ...",
+   "session.tab.recentHint": "འཕྲལ་ཁམས་ཁ་བསྡམས་ཡོད་མི་ཚུ་གི་དོན་ལུ་ {{key}} ཨེབ་སྟེ་བཞག",
+   "session.tab.showMore": "མང་སུ་སྟོན།",
+diff --git a/packages/app/src/runtime/i18n/el.ts b/packages/app/src/runtime/i18n/el.ts
+index cda69a3b7e..1ff07af1f8 100644
+--- a/packages/app/src/runtime/i18n/el.ts
++++ b/packages/app/src/runtime/i18n/el.ts
+@@ -321,8 +321,6 @@ export const dict = {
+   "home.sessions.group.today": "Σήμερα",
+   "home.sessions.group.yesterday": "Χθες",
+   "home.sessions.group.older": "Παλαιότερο",
+-  "home.providerTip":
+-    "Συνδεθείτε σε 75+ παρόχους για να χρησιμοποιήσετε άλλα μοντέλα, συμπεριλαμβανομένων των Claude, GPT, Gemini, κ.λπ.",
+   "session.tab.session": "Συνεδρία",
+   "session.tab.unknown": "Άγνωστη συνεδρία",
+   "session.panel.reviewAndFiles": "Επισκόπηση και αρχεία",
+@@ -1122,14 +1120,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Δεν υπάρχουν πρόσφατα κλεισμένες συνεδρίες",
+   "home.sessions.load.failed": "Δεν ήταν δυνατή η φόρτωση των συνεδριών",
+   "home.sessions.load.timeout": "Ο διακομιστής άργησε πολύ να απαντήσει",
+-  "tips.browse.title": "Ελέγξτε το πρόγραμμα περιήγησής σας",
+-  "tips.browse.description":
+-    "Αφήστε το OpenCode να εργάζεται στο πρόγραμμα περιήγησής σας με τις καρτέλες, τις συνδέσεις και τις επεκτάσεις σας.",
+-  "tips.browse.install": "Εγκατάσταση",
+-  "tips.hex.title": "Χρησιμοποιήστε τη φωνή σας",
+-  "tips.hex.description":
+-    "Το Hex σάς επιτρέπει να κρατάτε πατημένο ένα πλήκτρο και να λέτε τις προτροπές σας. Εκτελείται στον υπολογιστή σας και λειτουργεί σε κάθε εφαρμογή.",
+-  "tips.hex.install": "Εγκατάσταση Hex",
+   "session.tab.more": "Περισσότερα...",
+   "session.tab.recentHint": "Κρατήστε πατημένο το {{key}} για τα πρόσφατα κλεισμένα",
+   "session.tab.showMore": "Εμφάνιση περισσότερων",
+diff --git a/packages/app/src/runtime/i18n/en.ts b/packages/app/src/runtime/i18n/en.ts
+index d81f869251..a4095e65be 100644
+--- a/packages/app/src/runtime/i18n/en.ts
++++ b/packages/app/src/runtime/i18n/en.ts
+@@ -610,13 +610,6 @@ export const dict = {
+   "home.sessions.group.today": "Today",
+   "home.sessions.group.yesterday": "Yesterday",
+   "home.sessions.group.older": "Older",
+-  "home.providerTip": "Connect to 75+ providers to use other models, including Claude, GPT, Gemini, etc",
+-  "tips.browse.title": "Control your browser",
+-  "tips.browse.description": "Let OpenCode work in your browser with your tabs, logins, and extensions.",
+-  "tips.browse.install": "Install",
+-  "tips.hex.title": "Use your voice",
+-  "tips.hex.description": "Hex lets you hold a key and speak your prompts. It runs on your computer and works in any app.",
+-  "tips.hex.install": "Install Hex",
+   "home.workspaceTip": "Start next session in a new workspace to keep changes isolated",
+ 
+   "session.tab.session": "Session",
+diff --git a/packages/app/src/runtime/i18n/es.ts b/packages/app/src/runtime/i18n/es.ts
+index 958969d682..f44ed8ae69 100644
+--- a/packages/app/src/runtime/i18n/es.ts
++++ b/packages/app/src/runtime/i18n/es.ts
+@@ -563,8 +563,6 @@ export const dict = {
+   "home.sessions.group.today": "Hoy",
+   "home.sessions.group.yesterday": "Ayer",
+   "home.sessions.group.older": "Anteriores",
+-  "home.providerTip":
+-    "Conéctate a más de 75 proveedores para usar otros modelos, como Claude, GPT, Gemini y muchos más",
+ 
+   "session.tab.session": "Sesión",
+   "session.tab.unknown": "Sesión desconocida",
+@@ -1185,14 +1183,6 @@ export const dict = {
+   "session.tabs.closed.empty": "No hay sesiones cerradas recientemente",
+   "home.sessions.load.failed": "No se pudieron cargar las sesiones",
+   "home.sessions.load.timeout": "El servidor tardó demasiado en responder",
+-  "tips.browse.title": "Controla tu navegador",
+-  "tips.browse.description":
+-    "Deja que OpenCode trabaje en tu navegador con tus pestañas, inicios de sesión y extensiones.",
+-  "tips.browse.install": "Instalar",
+-  "tips.hex.title": "Usa tu voz",
+-  "tips.hex.description":
+-    "Hex te permite mantener pulsada una tecla y dictar tus prompts. Se ejecuta en tu equipo y funciona en cualquier aplicación.",
+-  "tips.hex.install": "Instalar Hex",
+   "session.tab.more": "Más...",
+   "session.tab.recentHint": "Mantén pulsado {{key}} para ver las cerradas recientemente",
+   "session.tab.showMore": "Mostrar más",
+diff --git a/packages/app/src/runtime/i18n/et.ts b/packages/app/src/runtime/i18n/et.ts
+index b53741b266..48d68bb0d8 100644
+--- a/packages/app/src/runtime/i18n/et.ts
++++ b/packages/app/src/runtime/i18n/et.ts
+@@ -316,7 +316,6 @@ export const dict = {
+   "home.sessions.group.today": "Täna",
+   "home.sessions.group.yesterday": "eile",
+   "home.sessions.group.older": "Vanemad",
+-  "home.providerTip": "Ühendage 75+ teenusepakkujaga, et kasutada muid mudeleid, sealhulgas Claude, GPT, Gemini jne",
+   "session.tab.session": "Seanss",
+   "session.tab.unknown": "Tundmatu seanss",
+   "session.panel.reviewAndFiles": "Ülevaatus ja failid",
+@@ -1081,14 +1080,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Hiljuti suletud seansse pole",
+   "home.sessions.load.failed": "Seansse ei õnnestunud laadida",
+   "home.sessions.load.timeout": "Server ei vastanud piisavalt kiiresti",
+-  "tips.browse.title": "Juhi oma brauserit",
+-  "tips.browse.description":
+-    "Lase OpenCode'il töötada sinu brauseris sinu vahekaartide, sisselogimiste ja laiendustega.",
+-  "tips.browse.install": "Paigalda",
+-  "tips.hex.title": "Kasuta oma häält",
+-  "tips.hex.description":
+-    "Hexiga saad klahvi all hoides oma viipasid dikteerida. See töötab sinu arvutis ja igas rakenduses.",
+-  "tips.hex.install": "Paigalda Hex",
+   "session.tab.more": "Veel...",
+   "session.tab.recentHint": "Hiljuti suletute nägemiseks hoia all {{key}}",
+   "session.tab.showMore": "Näita rohkem",
+diff --git a/packages/app/src/runtime/i18n/fa.ts b/packages/app/src/runtime/i18n/fa.ts
+index 81887116a1..f2826c5066 100644
+--- a/packages/app/src/runtime/i18n/fa.ts
++++ b/packages/app/src/runtime/i18n/fa.ts
+@@ -326,8 +326,6 @@ export const dict = {
+   "home.sessions.group.today": "امروز",
+   "home.sessions.group.yesterday": "دیروز",
+   "home.sessions.group.older": "قدیمی تر",
+-  "home.providerTip":
+-    "برای استفاده از مدل‌های دیگر، از جمله Claude، GPT، Gemini و غیره به بیش از 75 ارائه‌دهنده متصل شوید.",
+   "session.tab.session": "جلسه",
+   "session.tab.unknown": "جلسه ناشناخته",
+   "session.panel.reviewAndFiles": "بررسی و فایل ها",
+@@ -1089,13 +1087,6 @@ export const dict = {
+   "session.tabs.closed.empty": "جلسه‌ای اخیراً بسته نشده است",
+   "home.sessions.load.failed": "بارگیری جلسه‌ها ممکن نشد",
+   "home.sessions.load.timeout": "پاسخ سرور بیش از حد طول کشید",
+-  "tips.browse.title": "مرورگر خود را کنترل کنید",
+-  "tips.browse.description": "اجازه دهید OpenCode با برگه‌ها، ورودها و افزونه‌های شما در مرورگرتان کار کند.",
+-  "tips.browse.install": "نصب",
+-  "tips.hex.title": "از صدای خود استفاده کنید",
+-  "tips.hex.description":
+-    "Hex به شما امکان می‌دهد کلیدی را نگه دارید و پرامپت‌هایتان را بگویید. روی رایانه شما اجرا می‌شود و در هر برنامه‌ای کار می‌کند.",
+-  "tips.hex.install": "نصب Hex",
+   "session.tab.more": "بیشتر...",
+   "session.tab.recentHint": "برای موارد اخیراً بسته‌شده ⁨{{key}}⁩ را نگه دارید",
+   "session.tab.showMore": "نمایش بیشتر",
+diff --git a/packages/app/src/runtime/i18n/fi.ts b/packages/app/src/runtime/i18n/fi.ts
+index 7281706a3c..76d171dab3 100644
+--- a/packages/app/src/runtime/i18n/fi.ts
++++ b/packages/app/src/runtime/i18n/fi.ts
+@@ -455,7 +455,6 @@ export const dict = {
+   "home.sessions.group.today": "Tänään",
+   "home.sessions.group.yesterday": "Eilen",
+   "home.sessions.group.older": "Vanhemmat",
+-  "home.providerTip": "Yhdistä yli 75 palveluntarjoajaan käyttääksesi muita malleja, kuten Claude, GPT, Gemini jne",
+   "session.tab.session": "Istunto",
+   "session.tab.unknown": "Tuntematon istunto",
+   "session.panel.reviewAndFiles": "Tarkistus ja tiedostot",
+@@ -1092,14 +1091,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Ei äskettäin suljettuja istuntoja",
+   "home.sessions.load.failed": "Istuntoja ei voitu ladata",
+   "home.sessions.load.timeout": "Palvelin ei vastannut ajoissa",
+-  "tips.browse.title": "Ohjaa selaintasi",
+-  "tips.browse.description":
+-    "Anna OpenCoden työskennellä selaimessasi välilehtiesi, kirjautumistesi ja laajennustesi kanssa.",
+-  "tips.browse.install": "Asenna",
+-  "tips.hex.title": "Käytä ääntäsi",
+-  "tips.hex.description":
+-    "Hexin avulla voit pitää näppäintä pohjassa ja sanella kehotteesi. Se toimii omalla tietokoneellasi ja missä tahansa sovelluksessa.",
+-  "tips.hex.install": "Asenna Hex",
+   "session.tab.more": "Lisää...",
+   "session.tab.recentHint": "Pidä {{key}} pohjassa nähdäksesi äskettäin suljetut",
+   "session.tab.showMore": "Näytä lisää",
+diff --git a/packages/app/src/runtime/i18n/fo.ts b/packages/app/src/runtime/i18n/fo.ts
+index 00b39ee1c9..692c04c4fe 100644
+--- a/packages/app/src/runtime/i18n/fo.ts
++++ b/packages/app/src/runtime/i18n/fo.ts
+@@ -317,8 +317,6 @@ export const dict = {
+   "home.sessions.group.today": "Í dag",
+   "home.sessions.group.yesterday": "Í gjár",
+   "home.sessions.group.older": "Eldri",
+-  "home.providerTip":
+-    "Set teg í samband við 75+ veitarar fyri at brúka onnur modell, eitt nú Claude, GPT, Gemini, osfr.",
+   "session.tab.session": "Seta",
+   "session.tab.unknown": "Ókend seta",
+   "session.panel.reviewAndFiles": "Ummæli og skráir",
+@@ -1088,13 +1086,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Eingar nýliga stongdar setur",
+   "home.sessions.load.failed": "Kundi ikki heinta setur",
+   "home.sessions.load.timeout": "Ambætarin var ov leingi um at svara",
+-  "tips.browse.title": "Stýr kaganum",
+-  "tips.browse.description": "Lat OpenCode arbeiða í kaganum við tínum flipum, innritanum og víðkanum.",
+-  "tips.browse.install": "Set upp",
+-  "tips.hex.title": "Brúka røddina",
+-  "tips.hex.description":
+-    "Við Hex kanst tú halda ein knøtt niðri og tala promptirnar. Tað koyrir á tíni teldu og virkar í øllum forritum.",
+-  "tips.hex.install": "Set Hex upp",
+   "session.tab.more": "Meira...",
+   "session.tab.recentHint": "Halt {{key}} niðri fyri nýliga stongd",
+   "session.tab.showMore": "Vís meira",
+diff --git a/packages/app/src/runtime/i18n/fr.ts b/packages/app/src/runtime/i18n/fr.ts
+index 4a596bf4bd..588cf25680 100644
+--- a/packages/app/src/runtime/i18n/fr.ts
++++ b/packages/app/src/runtime/i18n/fr.ts
+@@ -535,8 +535,6 @@ export const dict = {
+   "home.sessions.group.today": "Aujourd'hui",
+   "home.sessions.group.yesterday": "Hier",
+   "home.sessions.group.older": "Plus anciennes",
+-  "home.providerTip":
+-    "Connectez-vous à plus de 75 fournisseurs pour utiliser d’autres modèles, notamment Claude, GPT, Gemini, etc.",
+   "session.tab.session": "Session",
+   "session.tab.unknown": "Session inconnue",
+   "session.panel.reviewAndFiles": "Revue et fichiers",
+@@ -1143,14 +1141,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Aucune session récemment fermée",
+   "home.sessions.load.failed": "Impossible de charger les sessions",
+   "home.sessions.load.timeout": "Le serveur a mis trop de temps à répondre",
+-  "tips.browse.title": "Contrôlez votre navigateur",
+-  "tips.browse.description":
+-    "Laissez OpenCode travailler dans votre navigateur, avec vos onglets, vos connexions et vos extensions.",
+-  "tips.browse.install": "Installer",
+-  "tips.hex.title": "Utilisez votre voix",
+-  "tips.hex.description":
+-    "Hex vous permet de maintenir une touche enfoncée pour dicter vos invites. Il s’exécute sur votre ordinateur et fonctionne dans toutes les applications.",
+-  "tips.hex.install": "Installer Hex",
+   "session.tab.more": "Plus...",
+   "session.tab.recentHint": "Maintenez {{key}} pour les éléments récemment fermés",
+   "session.tab.showMore": "Afficher plus",
+diff --git a/packages/app/src/runtime/i18n/he.ts b/packages/app/src/runtime/i18n/he.ts
+index 0faa9188e9..4ca26824ae 100644
+--- a/packages/app/src/runtime/i18n/he.ts
++++ b/packages/app/src/runtime/i18n/he.ts
+@@ -325,7 +325,6 @@ export const dict = {
+   "home.sessions.group.today": "היום",
+   "home.sessions.group.yesterday": "אתמול",
+   "home.sessions.group.older": "ישנות יותר",
+-  "home.providerTip": "התחבר ל-75+ ספקים כדי להשתמש במודלים אחרים, כולל Claude, GPT, Gemini וכו'",
+   "session.tab.session": "הפעלה",
+   "session.tab.unknown": "הפעלה לא ידועה",
+   "session.panel.reviewAndFiles": "סקירה וקבצים",
+@@ -1073,13 +1072,6 @@ export const dict = {
+   "session.tabs.closed.empty": "אין הפעלות שנסגרו לאחרונה",
+   "home.sessions.load.failed": "לא ניתן לטעון הפעלות",
+   "home.sessions.load.timeout": "השרת לא הגיב בזמן",
+-  "tips.browse.title": "שליטה בדפדפן",
+-  "tips.browse.description": "אפשר ל-OpenCode לעבוד בדפדפן שלך עם הכרטיסיות, ההתחברויות וההרחבות שלך.",
+-  "tips.browse.install": "התקן",
+-  "tips.hex.title": "השתמש בקול שלך",
+-  "tips.hex.description":
+-    "Hex מאפשר לך להחזיק מקש לחוץ ולהכתיב את הפרומפטים שלך. הוא פועל במחשב שלך ועובד בכל אפליקציה.",
+-  "tips.hex.install": "התקן את Hex",
+   "session.tab.more": "עוד...",
+   "session.tab.recentHint": "החזק את {{key}} לכרטיסיות שנסגרו לאחרונה",
+   "session.tab.showMore": "הצג עוד",
+diff --git a/packages/app/src/runtime/i18n/hi.ts b/packages/app/src/runtime/i18n/hi.ts
+index 08d23db5ee..161e48fbb3 100644
+--- a/packages/app/src/runtime/i18n/hi.ts
++++ b/packages/app/src/runtime/i18n/hi.ts
+@@ -326,7 +326,6 @@ export const dict = {
+   "home.sessions.group.today": "आज",
+   "home.sessions.group.yesterday": "कल",
+   "home.sessions.group.older": "पुराने",
+-  "home.providerTip": "Claude, GPT, Gemini आदि सहित अन्य मॉडल का उपयोग करने के लिए 75+ प्रोवाइडर से कनेक्ट करें",
+   "session.tab.session": "सेशन",
+   "session.tab.unknown": "अज्ञात सेशन",
+   "session.panel.reviewAndFiles": "समीक्षा और फ़ाइलें",
+@@ -1097,13 +1096,6 @@ export const dict = {
+   "session.tabs.closed.empty": "हाल ही में बंद कोई सेशन नहीं",
+   "home.sessions.load.failed": "सेशन लोड नहीं हो सके",
+   "home.sessions.load.timeout": "सर्वर ने उत्तर देने में बहुत समय लिया",
+-  "tips.browse.title": "अपना ब्राउज़र नियंत्रित करें",
+-  "tips.browse.description": "OpenCode को अपने टैब, लॉगिन और एक्सटेंशन के साथ आपके ब्राउज़र में काम करने दें।",
+-  "tips.browse.install": "इंस्टॉल करें",
+-  "tips.hex.title": "अपनी आवाज़ का उपयोग करें",
+-  "tips.hex.description":
+-    "Hex के साथ एक कुंजी दबाए रखें और अपने प्रॉम्प्ट बोलें। यह आपके कंप्यूटर पर चलता है और किसी भी ऐप में काम करता है।",
+-  "tips.hex.install": "Hex इंस्टॉल करें",
+   "session.tab.more": "और...",
+   "session.tab.recentHint": "हाल ही में बंद किए गए के लिए {{key}} दबाए रखें",
+   "session.tab.showMore": "और दिखाएँ",
+diff --git a/packages/app/src/runtime/i18n/hr.ts b/packages/app/src/runtime/i18n/hr.ts
+index d35b431565..861b3e38dc 100644
+--- a/packages/app/src/runtime/i18n/hr.ts
++++ b/packages/app/src/runtime/i18n/hr.ts
+@@ -331,8 +331,6 @@ export const dict = {
+   "home.sessions.group.today": "Danas",
+   "home.sessions.group.yesterday": "Jučer",
+   "home.sessions.group.older": "Starije",
+-  "home.providerTip":
+-    "Povežite se s više od 75 pružatelja usluga za korištenje drugih modela, uključujući Claude, GPT, Gemini itd.",
+   "session.tab.session": "Sesija",
+   "session.tab.unknown": "Nepoznata sesija",
+   "session.panel.reviewAndFiles": "Pregled i datoteke",
+@@ -1113,13 +1111,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nema nedavno zatvorenih sesija",
+   "home.sessions.load.failed": "Učitavanje sesija nije uspjelo",
+   "home.sessions.load.timeout": "Poslužitelj predugo nije odgovarao",
+-  "tips.browse.title": "Upravljajte svojim preglednikom",
+-  "tips.browse.description": "Neka OpenCode radi u vašem pregledniku s vašim karticama, prijavama i proširenjima.",
+-  "tips.browse.install": "Instaliraj",
+-  "tips.hex.title": "Koristite svoj glas",
+-  "tips.hex.description":
+-    "Hex vam omogućuje da držite tipku i izgovorite upite. Radi na vašem računalu i u bilo kojoj aplikaciji.",
+-  "tips.hex.install": "Instaliraj Hex",
+   "session.tab.more": "Više...",
+   "session.tab.recentHint": "Držite {{key}} za nedavno zatvorene",
+   "session.tab.showMore": "Prikaži više",
+diff --git a/packages/app/src/runtime/i18n/hu.ts b/packages/app/src/runtime/i18n/hu.ts
+index 516c7fba04..39f0b72bbc 100644
+--- a/packages/app/src/runtime/i18n/hu.ts
++++ b/packages/app/src/runtime/i18n/hu.ts
+@@ -330,8 +330,6 @@ export const dict = {
+   "home.sessions.group.today": "Ma",
+   "home.sessions.group.yesterday": "Tegnap",
+   "home.sessions.group.older": "Régebbi",
+-  "home.providerTip":
+-    "Csatlakozzon 75+ szolgáltatóhoz más modellek használatához, beleértve a Claude, GPT, Gemini stb.",
+   "session.tab.session": "Munkamenet",
+   "session.tab.unknown": "Ismeretlen munkamenet",
+   "session.panel.reviewAndFiles": "Áttekintés és fájlok",
+@@ -1105,14 +1103,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nincs nemrég bezárt munkamenet",
+   "home.sessions.load.failed": "Nem sikerült betölteni a munkameneteket",
+   "home.sessions.load.timeout": "A szerver túl sokáig nem válaszolt",
+-  "tips.browse.title": "Irányítsa a böngészőjét",
+-  "tips.browse.description":
+-    "Hagyja, hogy az OpenCode a böngészőjében dolgozzon a lapjaival, bejelentkezéseivel és bővítményeivel.",
+-  "tips.browse.install": "Telepítés",
+-  "tips.hex.title": "Használja a hangját",
+-  "tips.hex.description":
+-    "A Hex segítségével egy billentyűt nyomva tartva kimondhatja a promptjait. A számítógépén fut, és bármely alkalmazásban működik.",
+-  "tips.hex.install": "Hex telepítése",
+   "session.tab.more": "Továbbiak...",
+   "session.tab.recentHint": "A nemrég bezártakhoz tartsa lenyomva a(z) {{key}} billentyűt",
+   "session.tab.showMore": "Több megjelenítése",
+diff --git a/packages/app/src/runtime/i18n/hy.ts b/packages/app/src/runtime/i18n/hy.ts
+index ea7146c5f6..bea127799f 100644
+--- a/packages/app/src/runtime/i18n/hy.ts
++++ b/packages/app/src/runtime/i18n/hy.ts
+@@ -318,8 +318,6 @@ export const dict = {
+   "home.sessions.group.today": "Այսօր",
+   "home.sessions.group.yesterday": "Երեկ",
+   "home.sessions.group.older": "Հին",
+-  "home.providerTip":
+-    "Միացեք 75+ մատակարարների՝ այլ մոդելներ օգտագործելու համար, այդ թվում՝ Claude, GPT, Gemini և այլն",
+   "session.tab.session": "Նիստ",
+   "session.tab.unknown": "Անհայտ նիստ",
+   "session.panel.reviewAndFiles": "Վերանայել և ֆայլեր",
+@@ -1091,14 +1089,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Վերջերս փակված նիստեր չկան",
+   "home.sessions.load.failed": "Չհաջողվեց բեռնել նիստերը",
+   "home.sessions.load.timeout": "Սերվերը չափազանց երկար էր պատասխանում",
+-  "tips.browse.title": "Կառավարեք ձեր դիտարկիչը",
+-  "tips.browse.description":
+-    "Թույլ տվեք OpenCode-ին աշխատել ձեր դիտարկչում՝ ձեր ներդիրներով, մուտքերով և ընդլայնումներով։",
+-  "tips.browse.install": "Տեղադրել",
+-  "tips.hex.title": "Օգտագործեք ձեր ձայնը",
+-  "tips.hex.description":
+-    "Hex-ը թույլ է տալիս սեղմած պահել ստեղնը և բարձրաձայն ասել ձեր հուշումները։ Այն աշխատում է ձեր համակարգչում և ցանկացած հավելվածում։",
+-  "tips.hex.install": "Տեղադրել Hex",
+   "session.tab.more": "Ավելին...",
+   "session.tab.recentHint": "Պահեք {{key}}՝ վերջերս փակվածների համար",
+   "session.tab.showMore": "Ցույց տալ ավելին",
+diff --git a/packages/app/src/runtime/i18n/id.ts b/packages/app/src/runtime/i18n/id.ts
+index fd56d5274b..553cc14ded 100644
+--- a/packages/app/src/runtime/i18n/id.ts
++++ b/packages/app/src/runtime/i18n/id.ts
+@@ -366,8 +366,6 @@ export const dict = {
+   "home.sessions.group.today": "Hari ini",
+   "home.sessions.group.yesterday": "Kemarin",
+   "home.sessions.group.older": "Lebih lama",
+-  "home.providerTip":
+-    "Hubungkan ke 75+ penyedia untuk menggunakan model lain, termasuk Claude, GPT, Gemini, dan lainnya",
+ 
+   "session.tab.session": "Sesi",
+   "session.tab.unknown": "Sesi Tidak Dikenal",
+@@ -1159,13 +1157,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Tidak ada sesi yang baru saja ditutup",
+   "home.sessions.load.failed": "Tidak dapat memuat sesi",
+   "home.sessions.load.timeout": "Server terlalu lama menjawab",
+-  "tips.browse.title": "Kendalikan peramban Anda",
+-  "tips.browse.description": "Biarkan OpenCode bekerja di peramban Anda dengan tab, login, dan ekstensi Anda.",
+-  "tips.browse.install": "Instal",
+-  "tips.hex.title": "Gunakan suara Anda",
+-  "tips.hex.description":
+-    "Hex memungkinkan Anda menahan tombol dan mengucapkan prompt. Hex berjalan di komputer Anda dan berfungsi di aplikasi apa pun.",
+-  "tips.hex.install": "Instal Hex",
+   "session.tab.more": "Lainnya...",
+   "session.tab.recentHint": "Tahan {{key}} untuk yang baru saja ditutup",
+   "session.tab.showMore": "Tampilkan lebih banyak",
+diff --git a/packages/app/src/runtime/i18n/is.ts b/packages/app/src/runtime/i18n/is.ts
+index fb4aec74b8..647f8dec71 100644
+--- a/packages/app/src/runtime/i18n/is.ts
++++ b/packages/app/src/runtime/i18n/is.ts
+@@ -329,7 +329,6 @@ export const dict = {
+   "home.sessions.group.today": "Í dag",
+   "home.sessions.group.yesterday": "Í gær",
+   "home.sessions.group.older": "Eldri",
+-  "home.providerTip": "Tengstu við 75+ veitendur til að nota aðrar gerðir, þar á meðal Claude, GPT, Gemini, osfrv",
+   "session.tab.session": "Lota",
+   "session.tab.unknown": "Óþekkt lota",
+   "session.panel.reviewAndFiles": "Yfirferð og skrár",
+@@ -1087,14 +1086,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Engar nýlega lokaðar setur",
+   "home.sessions.load.failed": "Ekki tókst að hlaða setum",
+   "home.sessions.load.timeout": "Netþjónninn var of lengi að svara",
+-  "tips.browse.title": "Stjórnaðu vafranum þínum",
+-  "tips.browse.description":
+-    "Leyfðu OpenCode að vinna í vafranum þínum með flipunum, innskráningunum og viðbótunum þínum.",
+-  "tips.browse.install": "Setja upp",
+-  "tips.hex.title": "Notaðu röddina",
+-  "tips.hex.description":
+-    "Með Hex heldurðu inni takka og talar kvaðningarnar þínar. Það keyrir á tölvunni þinni og virkar í hvaða forriti sem er.",
+-  "tips.hex.install": "Setja upp Hex",
+   "session.tab.more": "Meira...",
+   "session.tab.recentHint": "Haltu inni {{key}} fyrir nýlega lokaða",
+   "session.tab.showMore": "Sýna meira",
+diff --git a/packages/app/src/runtime/i18n/it.ts b/packages/app/src/runtime/i18n/it.ts
+index d4f09e8677..2fc5e6bae8 100644
+--- a/packages/app/src/runtime/i18n/it.ts
++++ b/packages/app/src/runtime/i18n/it.ts
+@@ -475,7 +475,6 @@ export const dict = {
+   "home.sessions.group.today": "Oggi",
+   "home.sessions.group.yesterday": "Ieri",
+   "home.sessions.group.older": "Meno recenti",
+-  "home.providerTip": "Connettiti a oltre 75 provider per utilizzare altri modelli, inclusi Claude, GPT, Gemini, ecc.",
+   "session.tab.session": "Sessione",
+   "session.tab.unknown": "Sessione sconosciuta",
+   "session.panel.reviewAndFiles": "Revisione e file",
+@@ -1120,14 +1119,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nessuna sessione chiusa di recente",
+   "home.sessions.load.failed": "Impossibile caricare le sessioni",
+   "home.sessions.load.timeout": "Il server ha impiegato troppo tempo a rispondere",
+-  "tips.browse.title": "Pilota il tuo browser",
+-  "tips.browse.description":
+-    "Lascia che OpenCode lavori nel tuo browser con le tue schede, i tuoi accessi e le tue estensioni.",
+-  "tips.browse.install": "Installa",
+-  "tips.hex.title": "Usa la voce",
+-  "tips.hex.description":
+-    "Con Hex tieni premuto un tasto e detti i tuoi prompt. Funziona sul tuo computer e in qualsiasi app.",
+-  "tips.hex.install": "Installa Hex",
+   "session.tab.more": "Altro...",
+   "session.tab.recentHint": "Tieni premuto {{key}} per le schede chiuse di recente",
+   "session.tab.showMore": "Mostra altro",
+diff --git a/packages/app/src/runtime/i18n/ja.ts b/packages/app/src/runtime/i18n/ja.ts
+index bdec297246..4314e51163 100644
+--- a/packages/app/src/runtime/i18n/ja.ts
++++ b/packages/app/src/runtime/i18n/ja.ts
+@@ -323,7 +323,6 @@ export const dict = {
+   "home.sessions.group.today": "今日",
+   "home.sessions.group.yesterday": "昨日",
+   "home.sessions.group.older": "それ以前",
+-  "home.providerTip": "75以上のプロバイダーに接続して、Claude、GPT、Geminiなどの他のモデルを利用できます",
+   "session.tab.session": "セッション",
+   "session.tab.unknown": "不明なセッション",
+   "session.panel.reviewAndFiles": "レビューとファイル",
+@@ -1105,13 +1104,6 @@ export const dict = {
+   "session.tabs.closed.empty": "最近閉じたセッションはありません",
+   "home.sessions.load.failed": "セッションを読み込めませんでした",
+   "home.sessions.load.timeout": "サーバーの応答に時間がかかりすぎました",
+-  "tips.browse.title": "ブラウザーを操作",
+-  "tips.browse.description": "タブ、ログイン、拡張機能をそのまま使って、OpenCodeにブラウザーで作業させましょう。",
+-  "tips.browse.install": "インストール",
+-  "tips.hex.title": "声で入力",
+-  "tips.hex.description":
+-    "Hexを使うと、キーを押したまま話すだけでプロンプトを入力できます。コンピューター上で動作し、どのアプリでも使えます。",
+-  "tips.hex.install": "Hexをインストール",
+   "session.tab.more": "その他…",
+   "session.tab.recentHint": "{{key}}を長押しで最近閉じたタブを表示",
+   "session.tab.showMore": "さらに表示",
+diff --git a/packages/app/src/runtime/i18n/ka.ts b/packages/app/src/runtime/i18n/ka.ts
+index 4288ac9742..12b30d4daf 100644
+--- a/packages/app/src/runtime/i18n/ka.ts
++++ b/packages/app/src/runtime/i18n/ka.ts
+@@ -317,8 +317,6 @@ export const dict = {
+   "home.sessions.group.today": "დღეს",
+   "home.sessions.group.yesterday": "გუშინ",
+   "home.sessions.group.older": "ძველი",
+-  "home.providerTip":
+-    "დაკავშირება 75+ პროვაიდერთან სხვა მოდელების გამოსაყენებლად, მათ შორის, Claude, GPT, Gemini და ა.შ.",
+   "session.tab.session": "სესია",
+   "session.tab.unknown": "უცნობი სესია",
+   "session.panel.reviewAndFiles": "მიმოხილვა და ფაილები",
+@@ -1095,14 +1093,6 @@ export const dict = {
+   "session.tabs.closed.empty": "ბოლოს დახურული სესიები არ არის",
+   "home.sessions.load.failed": "სესიების ჩატვირთვა ვერ მოხერხდა",
+   "home.sessions.load.timeout": "სერვერმა პასუხს ძალიან დიდხანს მოანდომა",
+-  "tips.browse.title": "მართეთ თქვენი ბრაუზერი",
+-  "tips.browse.description":
+-    "მიეცით OpenCode-ს საშუალება, იმუშაოს თქვენს ბრაუზერში თქვენი ჩანართებით, ანგარიშებითა და გაფართოებებით.",
+-  "tips.browse.install": "დაყენება",
+-  "tips.hex.title": "გამოიყენეთ ხმა",
+-  "tips.hex.description":
+-    "Hex საშუალებას გაძლევთ, დააჭიროთ კლავიშს და მოთხოვნები ხმით თქვათ. ის თქვენს კომპიუტერზე მუშაობს და ნებისმიერ აპში მოქმედებს.",
+-  "tips.hex.install": "Hex-ის დაყენება",
+   "session.tab.more": "მეტი...",
+   "session.tab.recentHint": "ბოლოს დახურულებისთვის დააჭირეთ და გეჭიროთ {{key}}",
+   "session.tab.showMore": "მეტის ჩვენება",
+diff --git a/packages/app/src/runtime/i18n/km.ts b/packages/app/src/runtime/i18n/km.ts
+index 50f9f07393..1acc4dcaed 100644
+--- a/packages/app/src/runtime/i18n/km.ts
++++ b/packages/app/src/runtime/i18n/km.ts
+@@ -324,7 +324,6 @@ export const dict = {
+   "home.sessions.group.today": "ថ្ងៃនេះ",
+   "home.sessions.group.yesterday": "ម្សិលមិញ",
+   "home.sessions.group.older": "ចាស់ជាង",
+-  "home.providerTip": "ភ្ជាប់ជាមួយអ្នកផ្តល់សេវា 75+ ដើម្បីប្រើម៉ូដែលផ្សេងទៀត រួមទាំង Claude, GPT, Gemini ជាដើម។",
+   "session.tab.session": "សម័យ",
+   "session.tab.unknown": "សម័យមិនស្គាល់",
+   "session.panel.reviewAndFiles": "ពិនិត្យ និងឯកសារ",
+@@ -1083,14 +1082,6 @@ export const dict = {
+   "session.tabs.closed.empty": "គ្មានសម័យដែលបានបិទថ្មីៗទេ",
+   "home.sessions.load.failed": "មិនអាចផ្ទុកសម័យបានទេ",
+   "home.sessions.load.timeout": "ម៉ាស៊ីនមេចំណាយពេលយូរពេកក្នុងការឆ្លើយតប",
+-  "tips.browse.title": "គ្រប់គ្រងកម្មវិធីរុករករបស់អ្នក",
+-  "tips.browse.description":
+-    "អនុញ្ញាតឱ្យ OpenCode ធ្វើការក្នុងកម្មវិធីរុករករបស់អ្នក ជាមួយផ្ទាំង ការចូលគណនី និងផ្នែកបន្ថែមរបស់អ្នក។",
+-  "tips.browse.install": "ដំឡើង",
+-  "tips.hex.title": "ប្រើសំឡេងរបស់អ្នក",
+-  "tips.hex.description":
+-    "Hex អនុញ្ញាតឱ្យអ្នកចុចសង្កត់គ្រាប់ចុច ហើយនិយាយប្រអប់បញ្ចូលរបស់អ្នក។ វាដំណើរការនៅលើកុំព្យូទ័ររបស់អ្នក និងប្រើបានក្នុងកម្មវិធីណាមួយ។",
+-  "tips.hex.install": "ដំឡើង Hex",
+   "session.tab.more": "ច្រើនទៀត...",
+   "session.tab.recentHint": "សង្កត់ {{key}} សម្រាប់ផ្ទាំងដែលបានបិទថ្មីៗ",
+   "session.tab.showMore": "បង្ហាញច្រើនទៀត",
+diff --git a/packages/app/src/runtime/i18n/ko.ts b/packages/app/src/runtime/i18n/ko.ts
+index 4e7b60a8a7..91241f24a0 100644
+--- a/packages/app/src/runtime/i18n/ko.ts
++++ b/packages/app/src/runtime/i18n/ko.ts
+@@ -459,7 +459,6 @@ export const dict = {
+   "home.sessions.group.today": "오늘",
+   "home.sessions.group.yesterday": "어제",
+   "home.sessions.group.older": "이전",
+-  "home.providerTip": "75개 이상의 공급자에 연결하여 Claude, GPT, Gemini 등의 다른 모델을 사용하세요",
+ 
+   "session.tab.unknown": "알 수 없는 세션",
+   "session.error.notFound": "이 세션을 찾을 수 없습니다",
+@@ -1092,14 +1091,6 @@ export const dict = {
+   "session.tabs.closed.empty": "최근에 닫은 세션 없음",
+   "home.sessions.load.failed": "세션을 불러올 수 없습니다",
+   "home.sessions.load.timeout": "서버 응답 시간이 너무 오래 걸렸습니다",
+-  "tips.browse.title": "브라우저 제어",
+-  "tips.browse.description":
+-    "OpenCode가 사용자의 탭, 로그인, 확장 프로그램을 그대로 사용해 브라우저에서 작업하게 하세요.",
+-  "tips.browse.install": "설치",
+-  "tips.hex.title": "음성으로 입력하기",
+-  "tips.hex.description":
+-    "Hex를 사용하면 키를 누른 채 말해서 프롬프트를 입력할 수 있습니다. 컴퓨터에서 실행되며 모든 앱에서 작동합니다.",
+-  "tips.hex.install": "Hex 설치",
+   "session.tab.more": "더 보기...",
+   "session.tab.recentHint": "{{key}}을(를) 길게 눌러 최근에 닫은 항목 보기",
+   "session.tab.showMore": "더 보기",
+diff --git a/packages/app/src/runtime/i18n/lo.ts b/packages/app/src/runtime/i18n/lo.ts
+index 6db233f087..a438086360 100644
+--- a/packages/app/src/runtime/i18n/lo.ts
++++ b/packages/app/src/runtime/i18n/lo.ts
+@@ -324,7 +324,6 @@ export const dict = {
+   "home.sessions.group.today": "ມື້ນີ້",
+   "home.sessions.group.yesterday": "ມື້ວານນີ້",
+   "home.sessions.group.older": "ເກົ່າ",
+-  "home.providerTip": "ເຊື່ອມຕໍ່ກັບຜູ້ໃຫ້ບໍລິການ 75+ ເພື່ອໃຊ້ຮູບແບບອື່ນໆ, ລວມທັງ Claude, GPT, Gemini, ແລະອື່ນໆ.",
+   "session.tab.session": "ເຊດຊັນ",
+   "session.tab.unknown": "ເຊດຊັນທີ່ບໍ່ຮູ້ຈັກ",
+   "session.panel.reviewAndFiles": "ການທົບທວນຄືນແລະໄຟລ໌",
+@@ -1077,13 +1076,6 @@ export const dict = {
+   "session.tabs.closed.empty": "ບໍ່ມີເຊດຊັນທີ່ປິດບໍ່ດົນມານີ້",
+   "home.sessions.load.failed": "ບໍ່ສາມາດໂຫຼດເຊດຊັນໄດ້",
+   "home.sessions.load.timeout": "ເຊີບເວີໃຊ້ເວລາຕອບດົນເກີນໄປ",
+-  "tips.browse.title": "ຄວບຄຸມເບຣາວເຊີຂອງທ່ານ",
+-  "tips.browse.description": "ໃຫ້ OpenCode ເຮັດວຽກໃນເບຣາວເຊີຂອງທ່ານດ້ວຍແຖບ, ການເຂົ້າສູ່ລະບົບ ແລະສ່ວນຂະຫຍາຍຂອງທ່ານ.",
+-  "tips.browse.install": "ຕິດຕັ້ງ",
+-  "tips.hex.title": "ໃຊ້ສຽງຂອງທ່ານ",
+-  "tips.hex.description":
+-    "Hex ໃຫ້ທ່ານກົດປຸ່ມຄ້າງໄວ້ ແລະເວົ້າ prompt ຂອງທ່ານ. ມັນແລ່ນໃນຄອມພິວເຕີຂອງທ່ານ ແລະໃຊ້ໄດ້ໃນທຸກແອັບ.",
+-  "tips.hex.install": "ຕິດຕັ້ງ Hex",
+   "session.tab.more": "ເພີ່ມເຕີມ...",
+   "session.tab.recentHint": "ກົດ {{key}} ຄ້າງໄວ້ເພື່ອເບິ່ງລາຍການທີ່ປິດບໍ່ດົນມານີ້",
+   "session.tab.showMore": "ສະແດງເພີ່ມເຕີມ",
+diff --git a/packages/app/src/runtime/i18n/lt.ts b/packages/app/src/runtime/i18n/lt.ts
+index 70d67f8b6b..645371a758 100644
+--- a/packages/app/src/runtime/i18n/lt.ts
++++ b/packages/app/src/runtime/i18n/lt.ts
+@@ -330,8 +330,6 @@ export const dict = {
+   "home.sessions.group.today": "Šiandien",
+   "home.sessions.group.yesterday": "vakar",
+   "home.sessions.group.older": "Vyresni",
+-  "home.providerTip":
+-    "Prisijunkite prie 75 ir daugiau tiekėjų, kad galėtumėte naudoti kitus modelius, įskaitant Claude, GPT, Gemini ir kt.",
+   "session.tab.session": "Seansas",
+   "session.tab.unknown": "Nežinomas seansas",
+   "session.panel.reviewAndFiles": "Apžvalga ir failai",
+@@ -1125,14 +1123,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Neseniai uždarytų seansų nėra",
+   "home.sessions.load.failed": "Nepavyko įkelti seansų",
+   "home.sessions.load.timeout": "Serveris per ilgai neatsakė",
+-  "tips.browse.title": "Valdykite naršyklę",
+-  "tips.browse.description":
+-    "Leiskite OpenCode dirbti jūsų naršyklėje su jūsų skirtukais, prisijungimais ir plėtiniais.",
+-  "tips.browse.install": "Įdiegti",
+-  "tips.hex.title": "Naudokite balsą",
+-  "tips.hex.description":
+-    "Su Hex galite laikyti nuspaudę klavišą ir diktuoti raginimus. Jis veikia jūsų kompiuteryje ir bet kurioje programoje.",
+-  "tips.hex.install": "Įdiegti Hex",
+   "session.tab.more": "Daugiau...",
+   "session.tab.recentHint": "Laikykite {{key}}, kad matytumėte neseniai uždarytus",
+   "session.tab.showMore": "Rodyti daugiau",
+diff --git a/packages/app/src/runtime/i18n/lv.ts b/packages/app/src/runtime/i18n/lv.ts
+index 57ffad3b7e..93381b0ede 100644
+--- a/packages/app/src/runtime/i18n/lv.ts
++++ b/packages/app/src/runtime/i18n/lv.ts
+@@ -318,8 +318,6 @@ export const dict = {
+   "home.sessions.group.today": "Šodien",
+   "home.sessions.group.yesterday": "Vakar",
+   "home.sessions.group.older": "Vecākas",
+-  "home.providerTip":
+-    "Pievienojiet vairāk nekā 75 pakalpojumu sniedzējus, lai izmantotu citus modeļus, tostarp Claude, GPT, Gemini u.c.",
+   "session.tab.session": "Sesija",
+   "session.tab.unknown": "Nezināma sesija",
+   "session.panel.reviewAndFiles": "Pārskats un faili",
+@@ -1116,14 +1114,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nav nesen aizvērtu sesiju",
+   "home.sessions.load.failed": "Neizdevās ielādēt sesijas",
+   "home.sessions.load.timeout": "Serveris pārāk ilgi neatbildēja",
+-  "tips.browse.title": "Vadiet savu pārlūkprogrammu",
+-  "tips.browse.description":
+-    "Ļaujiet OpenCode strādāt jūsu pārlūkprogrammā ar jūsu cilnēm, pierakstīšanās datiem un paplašinājumiem.",
+-  "tips.browse.install": "Instalēt",
+-  "tips.hex.title": "Izmantojiet savu balsi",
+-  "tips.hex.description":
+-    "Ar Hex varat turēt taustiņu un izrunāt savas uzvednes. Tas darbojas jūsu datorā un jebkurā lietotnē.",
+-  "tips.hex.install": "Instalēt Hex",
+   "session.tab.more": "Vairāk...",
+   "session.tab.recentHint": "Turiet {{key}}, lai redzētu nesen aizvērtās",
+   "session.tab.showMore": "Rādīt vairāk",
+diff --git a/packages/app/src/runtime/i18n/mk.ts b/packages/app/src/runtime/i18n/mk.ts
+index 4c33d8349d..6e3535adda 100644
+--- a/packages/app/src/runtime/i18n/mk.ts
++++ b/packages/app/src/runtime/i18n/mk.ts
+@@ -318,8 +318,6 @@ export const dict = {
+   "home.sessions.group.today": "Денес",
+   "home.sessions.group.yesterday": "Вчера",
+   "home.sessions.group.older": "Постари",
+-  "home.providerTip":
+-    "Поврзете се со над 75 провајдери за да користите други модели, вклучувајќи ги Claude, GPT, Gemini, итн.",
+   "session.tab.session": "Сесија",
+   "session.tab.unknown": "Непозната сесија",
+   "session.panel.reviewAndFiles": "Преглед и датотеки",
+@@ -1102,14 +1100,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Нема неодамна затворени сесии",
+   "home.sessions.load.failed": "Сесиите не можеа да се вчитаат",
+   "home.sessions.load.timeout": "Серверот одговара предолго",
+-  "tips.browse.title": "Управувајте со прелистувачот",
+-  "tips.browse.description":
+-    "Дозволете OpenCode да работи во вашиот прелистувач со вашите картички, најави и екстензии.",
+-  "tips.browse.install": "Инсталирај",
+-  "tips.hex.title": "Користете го гласот",
+-  "tips.hex.description":
+-    "Hex ви овозможува да држите копче и да ги изговарате барањата. Работи на вашиот компјутер и во која било апликација.",
+-  "tips.hex.install": "Инсталирај Hex",
+   "session.tab.more": "Повеќе...",
+   "session.tab.recentHint": "Држете {{key}} за неодамна затворени",
+   "session.tab.showMore": "Прикажи повеќе",
+diff --git a/packages/app/src/runtime/i18n/mn.ts b/packages/app/src/runtime/i18n/mn.ts
+index af1bb47758..a2f64384eb 100644
+--- a/packages/app/src/runtime/i18n/mn.ts
++++ b/packages/app/src/runtime/i18n/mn.ts
+@@ -319,8 +319,6 @@ export const dict = {
+   "home.sessions.group.today": "Өнөөдөр",
+   "home.sessions.group.yesterday": "Өчигдөр",
+   "home.sessions.group.older": "Хуучин",
+-  "home.providerTip":
+-    "Claude, GPT, Gemini гэх мэт бусад загваруудыг ашиглахын тулд 75+ үйлчилгээ үзүүлэгчтэй холбогдоно уу.",
+   "session.tab.session": "Сесс",
+   "session.tab.unknown": "Үл мэдэгдэх сесс",
+   "session.panel.reviewAndFiles": "Хяналт ба файлууд",
+@@ -1102,14 +1100,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Саяхан хаагдсан сесс алга",
+   "home.sessions.load.failed": "Сессүүдийг ачаалж чадсангүй",
+   "home.sessions.load.timeout": "Сервер хариулахад хэт удлаа",
+-  "tips.browse.title": "Хөтчөө удирдах",
+-  "tips.browse.description":
+-    "OpenCode-д таны таб, нэвтрэлт, өргөтгөлүүдтэйгээр хөтөч дээр тань ажиллах боломж олгоно уу.",
+-  "tips.browse.install": "Суулгах",
+-  "tips.hex.title": "Дуу хоолойгоо ашиглах",
+-  "tips.hex.description":
+-    "Hex нь товч дарж байгаад промптоо ярьж оруулах боломж олгоно. Таны компьютер дээр ажиллах ба аль ч апп дээр ажилладаг.",
+-  "tips.hex.install": "Hex суулгах",
+   "session.tab.more": "Бусад...",
+   "session.tab.recentHint": "Саяхан хаагдсаныг харахын тулд {{key}}-г дарж барина уу",
+   "session.tab.showMore": "Илүүг харуулах",
+diff --git a/packages/app/src/runtime/i18n/ms.ts b/packages/app/src/runtime/i18n/ms.ts
+index bf6295a746..3044d38c59 100644
+--- a/packages/app/src/runtime/i18n/ms.ts
++++ b/packages/app/src/runtime/i18n/ms.ts
+@@ -324,8 +324,6 @@ export const dict = {
+   "home.sessions.group.today": "Hari ini",
+   "home.sessions.group.yesterday": "Semalam",
+   "home.sessions.group.older": "Lama",
+-  "home.providerTip":
+-    "Sambung ke lebih 75 penyedia untuk menggunakan model lain, termasuk Claude, GPT, Gemini dan lain-lain",
+   "session.tab.session": "Sesi",
+   "session.tab.unknown": "Sesi Tidak Diketahui",
+   "session.panel.reviewAndFiles": "Semak dan fail",
+@@ -1095,13 +1093,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Tiada sesi yang baru ditutup",
+   "home.sessions.load.failed": "Tidak dapat memuatkan sesi",
+   "home.sessions.load.timeout": "Pelayan mengambil masa terlalu lama untuk menjawab",
+-  "tips.browse.title": "Kawal pelayar anda",
+-  "tips.browse.description": "Benarkan OpenCode bekerja dalam pelayar anda dengan tab, log masuk dan sambungan anda.",
+-  "tips.browse.install": "Pasang",
+-  "tips.hex.title": "Gunakan suara anda",
+-  "tips.hex.description":
+-    "Hex membolehkan anda menahan kekunci dan menuturkan prompt anda. Ia berjalan pada komputer anda dan berfungsi dalam mana-mana aplikasi.",
+-  "tips.hex.install": "Pasang Hex",
+   "session.tab.more": "Lagi...",
+   "session.tab.recentHint": "Tahan {{key}} untuk yang baru ditutup",
+   "session.tab.showMore": "Tunjukkan lagi",
+diff --git a/packages/app/src/runtime/i18n/my.ts b/packages/app/src/runtime/i18n/my.ts
+index b8ba2af2d4..6fd4e6856b 100644
+--- a/packages/app/src/runtime/i18n/my.ts
++++ b/packages/app/src/runtime/i18n/my.ts
+@@ -327,8 +327,6 @@ export const dict = {
+   "home.sessions.group.today": "ယနေ့",
+   "home.sessions.group.yesterday": "မနေ့က",
+   "home.sessions.group.older": "အသက်ကြီးသည်။",
+-  "home.providerTip":
+-    "Claude၊ GPT၊ Gemini စသည်တို့အပါအဝင် အခြားမော်ဒယ်များကို အသုံးပြုရန် 75+ ဝန်ဆောင်မှုပေးသူများထံ ချိတ်ဆက်ပါ။",
+   "session.tab.session": "အပိုင်း",
+   "session.tab.unknown": "အမည်မသိ ဆက်ရှင်",
+   "session.panel.reviewAndFiles": "ပြန်လည်သုံးသပ်ခြင်းနှင့် ဖိုင်များ",
+@@ -1103,14 +1101,6 @@ export const dict = {
+   "session.tabs.closed.empty": "မကြာသေးမီက ပိတ်ထားသော စက်ရှင် မရှိပါ",
+   "home.sessions.load.failed": "စက်ရှင်များကို ဖွင့်၍ မရပါ",
+   "home.sessions.load.timeout": "ဆာဗာ တုံ့ပြန်ရန် အချိန်ကြာလွန်းသည်",
+-  "tips.browse.title": "သင့်ဘရောက်ဇာကို ထိန်းချုပ်ပါ",
+-  "tips.browse.description":
+-    "သင့်တက်ဘ်များ၊ အကောင့်ဝင်မှုများနှင့် တိုးချဲ့မှုများဖြင့် OpenCode ကို သင့်ဘရောက်ဇာတွင် အလုပ်လုပ်ခွင့်ပေးပါ။",
+-  "tips.browse.install": "ထည့်သွင်းရန်",
+-  "tips.hex.title": "သင့်အသံကို အသုံးပြုပါ",
+-  "tips.hex.description":
+-    "Hex ဖြင့် ကီးတစ်ခုကို ဖိထားပြီး prompt များကို ပြောနိုင်သည်။ ၎င်းသည် သင့်ကွန်ပျူတာပေါ်တွင် လုပ်ဆောင်ပြီး မည်သည့်အက်ပ်တွင်မဆို အလုပ်လုပ်သည်။",
+-  "tips.hex.install": "Hex ထည့်သွင်းရန်",
+   "session.tab.more": "နောက်ထပ်...",
+   "session.tab.recentHint": "မကြာသေးမီက ပိတ်ထားသည်များအတွက် {{key}} ကို ဖိထားပါ",
+   "session.tab.showMore": "နောက်ထပ်ပြရန်",
+diff --git a/packages/app/src/runtime/i18n/ne.ts b/packages/app/src/runtime/i18n/ne.ts
+index 84357b14b8..a18f2d9750 100644
+--- a/packages/app/src/runtime/i18n/ne.ts
++++ b/packages/app/src/runtime/i18n/ne.ts
+@@ -322,7 +322,6 @@ export const dict = {
+   "home.sessions.group.today": "आज",
+   "home.sessions.group.yesterday": "हिजो",
+   "home.sessions.group.older": "पुरानो",
+-  "home.providerTip": "Claude, GPT, Gemini, आदि सहित अन्य मोडेलहरू प्रयोग गर्न ७५+ प्रदायकहरूसँग जडान गर्नुहोस्",
+   "session.tab.session": "सत्र",
+   "session.tab.unknown": "अज्ञात सत्र",
+   "session.panel.reviewAndFiles": "समीक्षा र फाइलहरू",
+@@ -1095,13 +1094,6 @@ export const dict = {
+   "session.tabs.closed.empty": "हालै बन्द गरिएका सत्रहरू छैनन्",
+   "home.sessions.load.failed": "सत्रहरू लोड गर्न सकिएन",
+   "home.sessions.load.timeout": "सर्भरले जवाफ दिन धेरै समय लियो",
+-  "tips.browse.title": "आफ्नो ब्राउजर नियन्त्रण गर्नुहोस्",
+-  "tips.browse.description": "OpenCode लाई तपाईंका ट्याब, लगइन र विस्तारहरूसहित तपाईंको ब्राउजरमा काम गर्न दिनुहोस्।",
+-  "tips.browse.install": "स्थापना गर्नुहोस्",
+-  "tips.hex.title": "आफ्नो आवाज प्रयोग गर्नुहोस्",
+-  "tips.hex.description":
+-    "Hex ले तपाईंलाई एउटा कुञ्जी थिचेर प्रम्प्टहरू बोल्न दिन्छ। यो तपाईंको कम्प्युटरमा चल्छ र जुनसुकै एपमा काम गर्छ।",
+-  "tips.hex.install": "Hex स्थापना गर्नुहोस्",
+   "session.tab.more": "थप...",
+   "session.tab.recentHint": "हालै बन्द गरिएकाका लागि {{key}} थिचिराख्नुहोस्",
+   "session.tab.showMore": "थप देखाउनुहोस्",
+diff --git a/packages/app/src/runtime/i18n/nl.ts b/packages/app/src/runtime/i18n/nl.ts
+index d6a87f80e2..38748ad9f6 100644
+--- a/packages/app/src/runtime/i18n/nl.ts
++++ b/packages/app/src/runtime/i18n/nl.ts
+@@ -525,8 +525,6 @@ export const dict = {
+   "home.sessions.group.today": "Vandaag",
+   "home.sessions.group.yesterday": "Gisteren",
+   "home.sessions.group.older": "Ouder",
+-  "home.providerTip":
+-    "Maak verbinding met meer dan 75 providers om andere modellen te gebruiken, waaronder Claude, GPT, Gemini, enz.",
+   "session.tab.session": "Sessie",
+   "session.tab.unknown": "Onbekende sessie",
+   "session.panel.reviewAndFiles": "Beoordeling en bestanden",
+@@ -1109,13 +1107,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Geen onlangs gesloten sessies",
+   "home.sessions.load.failed": "Kan sessies niet laden",
+   "home.sessions.load.timeout": "De server deed er te lang over om te antwoorden",
+-  "tips.browse.title": "Bedien je browser",
+-  "tips.browse.description": "Laat OpenCode in je browser werken met je tabbladen, aanmeldingen en extensies.",
+-  "tips.browse.install": "Installeren",
+-  "tips.hex.title": "Gebruik je stem",
+-  "tips.hex.description":
+-    "Met Hex houd je een toets ingedrukt en spreek je je prompts in. Het draait op je computer en werkt in elke app.",
+-  "tips.hex.install": "Hex installeren",
+   "session.tab.more": "Meer...",
+   "session.tab.recentHint": "Houd {{key}} ingedrukt voor onlangs gesloten",
+   "session.tab.showMore": "Meer tonen",
+diff --git a/packages/app/src/runtime/i18n/no.ts b/packages/app/src/runtime/i18n/no.ts
+index 995cc7523a..a4bea76f4f 100644
+--- a/packages/app/src/runtime/i18n/no.ts
++++ b/packages/app/src/runtime/i18n/no.ts
+@@ -776,8 +776,6 @@ export const dict = {
+   "home.sessions.group.today": "I dag",
+   "home.sessions.group.yesterday": "I går",
+   "home.sessions.group.older": "Eldre",
+-  "home.providerTip":
+-    "Koble til over 75 leverandører for å bruke andre modeller, inkludert Claude, GPT, Gemini og flere",
+ 
+   "session.tab.unknown": "Ukjent sesjon",
+   "session.error.notFound": "Denne sesjonen finnes ikke",
+@@ -1157,13 +1155,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Ingen nylig lukkede økter",
+   "home.sessions.load.failed": "Kunne ikke laste inn økter",
+   "home.sessions.load.timeout": "Serveren brukte for lang tid på å svare",
+-  "tips.browse.title": "Styr nettleseren din",
+-  "tips.browse.description": "La OpenCode jobbe i nettleseren din med fanene, påloggingene og utvidelsene dine.",
+-  "tips.browse.install": "Installer",
+-  "tips.hex.title": "Bruk stemmen din",
+-  "tips.hex.description":
+-    "Med Hex holder du inne en tast og snakker inn promptene dine. Det kjører på datamaskinen din og fungerer i alle apper.",
+-  "tips.hex.install": "Installer Hex",
+   "session.tab.more": "Mer …",
+   "session.tab.recentHint": "Hold inne {{key}} for nylig lukkede",
+   "session.tab.showMore": "Vis mer",
+diff --git a/packages/app/src/runtime/i18n/pa.ts b/packages/app/src/runtime/i18n/pa.ts
+index b4c74af8a6..1da172b633 100644
+--- a/packages/app/src/runtime/i18n/pa.ts
++++ b/packages/app/src/runtime/i18n/pa.ts
+@@ -329,8 +329,6 @@ export const dict = {
+   "home.sessions.group.today": "آج",
+   "home.sessions.group.yesterday": "کل",
+   "home.sessions.group.older": "پرانا",
+-  "home.providerTip":
+-    "دوجے ماڈل استعمال کرن لئی 75+ فراہم کرن آلیاں نال جڑو، جنہاں چ Claude، GPT، Gemini، وغیرہ شامل نیں",
+   "session.tab.session": "سیشن",
+   "session.tab.unknown": "نامعلوم سیشن",
+   "session.panel.reviewAndFiles": "جائزہ تے فائلاں",
+@@ -1101,13 +1099,6 @@ export const dict = {
+   "session.tabs.closed.empty": "حال ای وچ بند کیتا کوئی سیشن نئیں",
+   "home.sessions.load.failed": "سیشن لوڈ نئیں ہو سکے",
+   "home.sessions.load.timeout": "سرور نے جواب دین وچ بہت ویلا لا دتا",
+-  "tips.browse.title": "اپنا براؤزر کنٹرول کرو",
+-  "tips.browse.description": "OpenCode نوں اپنے براؤزر وچ تہاڈیاں ٹیباں، لاگ اناں تے ایکسٹینشناں نال کم کرن دیو۔",
+-  "tips.browse.install": "انسٹال کرو",
+-  "tips.hex.title": "اپنی آواز ورتو",
+-  "tips.hex.description":
+-    "Hex نال تسیں اک کلید دبا کے اپنے پرامپٹ بول سکدے او۔ ایہہ تہاڈے کمپیوٹر تے چلدا اے تے ہر ایپ وچ کم کردا اے۔",
+-  "tips.hex.install": "Hex انسٹال کرو",
+   "session.tab.more": "ہور...",
+   "session.tab.recentHint": "حال ای وچ بند کیتیاں لئی ⁨{{key}}⁩ دبا کے رکھو",
+   "session.tab.showMore": "ہور وکھاؤ",
+diff --git a/packages/app/src/runtime/i18n/pl.ts b/packages/app/src/runtime/i18n/pl.ts
+index ef401b3b79..a20fab1758 100644
+--- a/packages/app/src/runtime/i18n/pl.ts
++++ b/packages/app/src/runtime/i18n/pl.ts
+@@ -315,8 +315,6 @@ export const dict = {
+   "home.sessions.group.today": "Dzisiaj",
+   "home.sessions.group.yesterday": "Wczoraj",
+   "home.sessions.group.older": "Starsze",
+-  "home.providerTip":
+-    "Połącz się z ponad 75 dostawcami, aby korzystać z innych modeli, w tym Claude, GPT, Gemini i innych",
+   "session.tab.session": "Sesja",
+   "session.tab.unknown": "Nieznana sesja",
+   "session.panel.reviewAndFiles": "Przegląd i pliki",
+@@ -1135,14 +1133,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Brak ostatnio zamkniętych sesji",
+   "home.sessions.load.failed": "Nie udało się wczytać sesji",
+   "home.sessions.load.timeout": "Serwer zbyt długo nie odpowiadał",
+-  "tips.browse.title": "Steruj przeglądarką",
+-  "tips.browse.description":
+-    "Pozwól OpenCode pracować w Twojej przeglądarce z Twoimi kartami, logowaniami i rozszerzeniami.",
+-  "tips.browse.install": "Zainstaluj",
+-  "tips.hex.title": "Używaj głosu",
+-  "tips.hex.description":
+-    "Hex pozwala przytrzymać klawisz i wypowiadać prompty. Działa na Twoim komputerze i w każdej aplikacji.",
+-  "tips.hex.install": "Zainstaluj Hex",
+   "session.tab.more": "Więcej...",
+   "session.tab.recentHint": "Przytrzymaj {{key}}, aby zobaczyć ostatnio zamknięte",
+   "session.tab.showMore": "Pokaż więcej",
+diff --git a/packages/app/src/runtime/i18n/ro.ts b/packages/app/src/runtime/i18n/ro.ts
+index 2c431996c3..cb2833702c 100644
+--- a/packages/app/src/runtime/i18n/ro.ts
++++ b/packages/app/src/runtime/i18n/ro.ts
+@@ -317,8 +317,6 @@ export const dict = {
+   "home.sessions.group.today": "Astăzi",
+   "home.sessions.group.yesterday": "Ieri",
+   "home.sessions.group.older": "Mai vechi",
+-  "home.providerTip":
+-    "Conectează-te la peste 75 de furnizori pentru a folosi alte modele, inclusiv Claude, GPT, Gemini etc.",
+   "session.tab.session": "Sesiune",
+   "session.tab.unknown": "Sesiune necunoscută",
+   "session.panel.reviewAndFiles": "Revizuire și fișiere",
+@@ -1115,14 +1113,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nicio sesiune închisă recent",
+   "home.sessions.load.failed": "Nu s-au putut încărca sesiunile",
+   "home.sessions.load.timeout": "Serverul nu a răspuns suficient de rapid",
+-  "tips.browse.title": "Controlează browserul",
+-  "tips.browse.description":
+-    "Lasă OpenCode să lucreze în browserul tău, cu filele, autentificările și extensiile tale.",
+-  "tips.browse.install": "Instalează",
+-  "tips.hex.title": "Folosește-ți vocea",
+-  "tips.hex.description":
+-    "Hex te lasă să ții apăsată o tastă și să-ți dictezi prompturile. Rulează pe computerul tău și funcționează în orice aplicație.",
+-  "tips.hex.install": "Instalează Hex",
+   "session.tab.more": "Mai multe...",
+   "session.tab.recentHint": "Ține apăsat {{key}} pentru cele închise recent",
+   "session.tab.showMore": "Afișează mai multe",
+diff --git a/packages/app/src/runtime/i18n/ru.ts b/packages/app/src/runtime/i18n/ru.ts
+index dfe855887e..03a7a4a03d 100644
+--- a/packages/app/src/runtime/i18n/ru.ts
++++ b/packages/app/src/runtime/i18n/ru.ts
+@@ -347,8 +347,6 @@ export const dict = {
+   "home.sessions.group.today": "Сегодня",
+   "home.sessions.group.yesterday": "Вчера",
+   "home.sessions.group.older": "Ранее",
+-  "home.providerTip":
+-    "Подключитесь к более чем 75 провайдерам, чтобы использовать другие модели, включая Claude, GPT, Gemini и другие",
+ 
+   "session.tab.session": "Сессия",
+   "session.tab.unknown": "Неизвестная сессия",
+@@ -1188,14 +1186,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Нет недавно закрытых сессий",
+   "home.sessions.load.failed": "Не удалось загрузить сессии",
+   "home.sessions.load.timeout": "Сервер слишком долго не отвечал",
+-  "tips.browse.title": "Управляйте браузером",
+-  "tips.browse.description":
+-    "Позвольте OpenCode работать в вашем браузере с вашими вкладками, входами в аккаунты и расширениями.",
+-  "tips.browse.install": "Установить",
+-  "tips.hex.title": "Используйте голос",
+-  "tips.hex.description":
+-    "Hex позволяет удерживать клавишу и надиктовывать запросы. Он работает на вашем компьютере и в любом приложении.",
+-  "tips.hex.install": "Установить Hex",
+   "session.tab.more": "Ещё...",
+   "session.tab.recentHint": "Удерживайте {{key}}, чтобы увидеть недавно закрытые",
+   "session.tab.showMore": "Показать больше",
+diff --git a/packages/app/src/runtime/i18n/si.ts b/packages/app/src/runtime/i18n/si.ts
+index ba801af6af..a2da1f7169 100644
+--- a/packages/app/src/runtime/i18n/si.ts
++++ b/packages/app/src/runtime/i18n/si.ts
+@@ -320,7 +320,6 @@ export const dict = {
+   "home.sessions.group.today": "අද",
+   "home.sessions.group.yesterday": "ඊයේ",
+   "home.sessions.group.older": "වැඩිහිටි",
+-  "home.providerTip": "Claude, GPT, Gemini, ආදිය ඇතුළුව අනෙකුත් මාදිලි භාවිතා කිරීමට 75+ සපයන්නන් වෙත සම්බන්ධ වන්න",
+   "session.tab.session": "සැසිය",
+   "session.tab.unknown": "නොදන්නා සැසිය",
+   "session.panel.reviewAndFiles": "සමාලෝචනය සහ ගොනු",
+@@ -1096,13 +1095,6 @@ export const dict = {
+   "session.tabs.closed.empty": "මෑතකදී වසා දැමූ සැසි නැත",
+   "home.sessions.load.failed": "සැසි පූරණය කළ නොහැකි විය",
+   "home.sessions.load.timeout": "සේවාදායකය පිළිතුරු දීමට වැඩි කාලයක් ගත්තේය",
+-  "tips.browse.title": "ඔබගේ බ්‍රවුසරය පාලනය කරන්න",
+-  "tips.browse.description": "ඔබගේ ටැබ්, පිවිසුම් සහ දිගු සමඟ ඔබගේ බ්‍රවුසරයේ OpenCode හට වැඩ කිරීමට ඉඩ දෙන්න.",
+-  "tips.browse.install": "ස්ථාපනය කරන්න",
+-  "tips.hex.title": "ඔබගේ හඬ භාවිතා කරන්න",
+-  "tips.hex.description":
+-    "Hex මඟින් ඔබට යතුරක් අල්ලාගෙන ඔබගේ ප්‍රොම්ප්ට් කථා කළ හැක. එය ඔබගේ පරිගණකයේ ධාවනය වන අතර ඕනෑම යෙදුමක ක්‍රියා කරයි.",
+-  "tips.hex.install": "Hex ස්ථාපනය කරන්න",
+   "session.tab.more": "තව...",
+   "session.tab.recentHint": "මෑතකදී වසා දැමූ දේ සඳහා {{key}} අල්ලාගෙන සිටින්න",
+   "session.tab.showMore": "තව පෙන්වන්න",
+diff --git a/packages/app/src/runtime/i18n/sk.ts b/packages/app/src/runtime/i18n/sk.ts
+index 4d3f97c07e..2e517c6a96 100644
+--- a/packages/app/src/runtime/i18n/sk.ts
++++ b/packages/app/src/runtime/i18n/sk.ts
+@@ -342,8 +342,6 @@ export const dict = {
+   "home.sessions.group.today": "Dnes",
+   "home.sessions.group.yesterday": "Včera",
+   "home.sessions.group.older": "Staršie",
+-  "home.providerTip":
+-    "Pripojte sa k viac ako 75 poskytovateľom a používajte ďalšie modely, vrátane Claude, GPT, Gemini a ďalších",
+   "session.tab.session": "Relácia",
+   "session.tab.unknown": "Neznáma relácia",
+   "session.panel.reviewAndFiles": "Revízia a súbory",
+@@ -1123,14 +1121,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Žiadne nedávno zatvorené relácie",
+   "home.sessions.load.failed": "Relácie sa nepodarilo načítať",
+   "home.sessions.load.timeout": "Server neodpovedal včas",
+-  "tips.browse.title": "Ovládajte svoj prehliadač",
+-  "tips.browse.description":
+-    "Nechajte OpenCode pracovať vo vašom prehliadači s vašimi kartami, prihláseniami a rozšíreniami.",
+-  "tips.browse.install": "Nainštalovať",
+-  "tips.hex.title": "Používajte svoj hlas",
+-  "tips.hex.description":
+-    "S Hex podržíte kláves a výzvy jednoducho vyslovíte. Beží na vašom počítači a funguje v každej aplikácii.",
+-  "tips.hex.install": "Nainštalovať Hex",
+   "session.tab.more": "Viac...",
+   "session.tab.recentHint": "Podržte {{key}} pre nedávno zatvorené",
+   "session.tab.showMore": "Zobraziť viac",
+diff --git a/packages/app/src/runtime/i18n/sl.ts b/packages/app/src/runtime/i18n/sl.ts
+index a575c07019..679271ba57 100644
+--- a/packages/app/src/runtime/i18n/sl.ts
++++ b/packages/app/src/runtime/i18n/sl.ts
+@@ -343,7 +343,6 @@ export const dict = {
+   "home.sessions.group.today": "Danes",
+   "home.sessions.group.yesterday": "včeraj",
+   "home.sessions.group.older": "Starejši",
+-  "home.providerTip": "Povežite se s 75+ ponudniki za uporabo drugih modelov, vključno z Claude, GPT, Gemini itd.",
+   "session.tab.session": "Seja",
+   "session.tab.unknown": "Neznana seja",
+   "session.panel.reviewAndFiles": "Pregled in datoteke",
+@@ -1123,13 +1122,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Ni nedavno zaprtih sej",
+   "home.sessions.load.failed": "Sej ni bilo mogoče naložiti",
+   "home.sessions.load.timeout": "Strežnik se je predolgo odzival",
+-  "tips.browse.title": "Upravljajte svoj brskalnik",
+-  "tips.browse.description": "Naj OpenCode dela v vašem brskalniku z vašimi zavihki, prijavami in razširitvami.",
+-  "tips.browse.install": "Namesti",
+-  "tips.hex.title": "Uporabite svoj glas",
+-  "tips.hex.description":
+-    "Hex vam omogoča, da držite tipko in izgovorite pozive. Teče na vašem računalniku in deluje v vseh aplikacijah.",
+-  "tips.hex.install": "Namesti Hex",
+   "session.tab.more": "Več …",
+   "session.tab.recentHint": "Za nedavno zaprte držite {{key}}",
+   "session.tab.showMore": "Pokaži več",
+diff --git a/packages/app/src/runtime/i18n/sq.ts b/packages/app/src/runtime/i18n/sq.ts
+index 91cd7f0e73..208bd4a80b 100644
+--- a/packages/app/src/runtime/i18n/sq.ts
++++ b/packages/app/src/runtime/i18n/sq.ts
+@@ -319,7 +319,6 @@ export const dict = {
+   "home.sessions.group.today": "Sot",
+   "home.sessions.group.yesterday": "Dje",
+   "home.sessions.group.older": "Më të vjetër",
+-  "home.providerTip": "Lidhu me 75+ ofrues për të përdorur modele të tjera, duke përfshirë Claude, GPT, Gemini, etj.",
+   "session.tab.session": "Sesioni",
+   "session.tab.unknown": "Sesion i panjohur",
+   "session.panel.reviewAndFiles": "Rishikimi dhe dosjet",
+@@ -1098,13 +1097,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Nuk ka sesione të mbyllura së fundmi",
+   "home.sessions.load.failed": "Sesionet nuk mund të ngarkoheshin",
+   "home.sessions.load.timeout": "Serveri vonoi shumë të përgjigjej",
+-  "tips.browse.title": "Kontrolloni shfletuesin tuaj",
+-  "tips.browse.description": "Lejoni OpenCode të punojë në shfletuesin tuaj me skedat, hyrjet dhe zgjerimet tuaja.",
+-  "tips.browse.install": "Instalo",
+-  "tips.hex.title": "Përdorni zërin tuaj",
+-  "tips.hex.description":
+-    "Hex ju lejon të mbani shtypur një tast dhe të thoni kërkesat me zë. Funksionon në kompjuterin tuaj dhe në çdo aplikacion.",
+-  "tips.hex.install": "Instalo Hex",
+   "session.tab.more": "Më shumë...",
+   "session.tab.recentHint": "Mbani {{key}} për të mbyllurat së fundmi",
+   "session.tab.showMore": "Shfaq më shumë",
+diff --git a/packages/app/src/runtime/i18n/sr.ts b/packages/app/src/runtime/i18n/sr.ts
+index 197799d2d9..4a3a25329b 100644
+--- a/packages/app/src/runtime/i18n/sr.ts
++++ b/packages/app/src/runtime/i18n/sr.ts
+@@ -331,8 +331,6 @@ export const dict = {
+   "home.sessions.group.today": "Данас",
+   "home.sessions.group.yesterday": "јуче",
+   "home.sessions.group.older": "старији",
+-  "home.providerTip":
+-    "Повежите се са 75+ провајдера да бисте користили друге моделе, укључујући Claude, GPT, Gemini итд",
+   "session.tab.session": "Сесија",
+   "session.tab.unknown": "Непозната сесија",
+   "session.panel.reviewAndFiles": "Преглед и датотеке",
+@@ -1108,14 +1106,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Нема недавно затворених сесија",
+   "home.sessions.load.failed": "Учитавање сесија није успело",
+   "home.sessions.load.timeout": "Сервер је предуго одговарао",
+-  "tips.browse.title": "Управљајте прегледачем",
+-  "tips.browse.description":
+-    "Дозволите да OpenCode ради у вашем прегледачу, са вашим картицама, пријавама и проширењима.",
+-  "tips.browse.install": "Инсталирај",
+-  "tips.hex.title": "Користите глас",
+-  "tips.hex.description":
+-    "Hex вам омогућава да држите тастер и изговорите упит. Ради на вашем рачунару и у свакој апликацији.",
+-  "tips.hex.install": "Инсталирај Hex",
+   "session.tab.more": "Још...",
+   "session.tab.recentHint": "Држите {{key}} за недавно затворене",
+   "session.tab.showMore": "Прикажи још",
+diff --git a/packages/app/src/runtime/i18n/sv.ts b/packages/app/src/runtime/i18n/sv.ts
+index 5b11ece8c2..5aa74b80ad 100644
+--- a/packages/app/src/runtime/i18n/sv.ts
++++ b/packages/app/src/runtime/i18n/sv.ts
+@@ -519,7 +519,6 @@ export const dict = {
+   "home.sessions.group.today": "I dag",
+   "home.sessions.group.yesterday": "I går",
+   "home.sessions.group.older": "Äldre",
+-  "home.providerTip": "Anslut till 75+ leverantörer för att använda andra modeller, inklusive Claude, GPT, Gemini, etc",
+   "session.tab.session": "Session",
+   "session.tab.unknown": "Okänd session",
+   "session.panel.reviewAndFiles": "Granskning och filer",
+@@ -1097,13 +1096,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Inga nyligen stängda sessioner",
+   "home.sessions.load.failed": "Det gick inte att läsa in sessioner",
+   "home.sessions.load.timeout": "Servern tog för lång tid att svara",
+-  "tips.browse.title": "Styr din webbläsare",
+-  "tips.browse.description": "Låt OpenCode arbeta i din webbläsare med dina flikar, inloggningar och tillägg.",
+-  "tips.browse.install": "Installera",
+-  "tips.hex.title": "Använd rösten",
+-  "tips.hex.description":
+-    "Med Hex håller du ned en tangent och talar in dina promptar. Det körs på din dator och fungerar i alla appar.",
+-  "tips.hex.install": "Installera Hex",
+   "session.tab.more": "Mer...",
+   "session.tab.recentHint": "Håll ned {{key}} för nyligen stängda",
+   "session.tab.showMore": "Visa mer",
+diff --git a/packages/app/src/runtime/i18n/tg.ts b/packages/app/src/runtime/i18n/tg.ts
+index 64f2fd27f4..3ad1308c6e 100644
+--- a/packages/app/src/runtime/i18n/tg.ts
++++ b/packages/app/src/runtime/i18n/tg.ts
+@@ -317,8 +317,6 @@ export const dict = {
+   "home.sessions.group.today": "Имруз",
+   "home.sessions.group.yesterday": "Дируз",
+   "home.sessions.group.older": "калонсолтар",
+-  "home.providerTip":
+-    "Барои истифодаи моделҳои дигар, аз ҷумла Claude, GPT, Gemini ва ғайра ба 75+ провайдерҳо пайваст шавед",
+   "session.tab.session": "Сессия",
+   "session.tab.unknown": "Сеанси номаълум",
+   "session.panel.reviewAndFiles": "Барраси ва файлҳо",
+@@ -1109,14 +1107,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Сессияҳои ба наздикӣ пӯшидашуда нест",
+   "home.sessions.load.failed": "Сессияҳоро бор карда натавонист",
+   "home.sessions.load.timeout": "Сервер хеле дер ҷавоб дод",
+-  "tips.browse.title": "Браузери худро идора кунед",
+-  "tips.browse.description":
+-    "Ба OpenCode иҷозат диҳед, ки дар браузери шумо бо варақаҳо, воридшавиҳо ва васеъкуниҳоятон кор кунад.",
+-  "tips.browse.install": "Насб кардан",
+-  "tips.hex.title": "Овози худро истифода баред",
+-  "tips.hex.description":
+-    "Hex имкон медиҳад, ки тугмаеро нигоҳ дошта, промптҳоятонро гӯед. Он дар компютери шумо кор мекунад ва дар ҳама барномаҳо амал мекунад.",
+-  "tips.hex.install": "Насб кардани Hex",
+   "session.tab.more": "Боз...",
+   "session.tab.recentHint": "Барои ба наздикӣ пӯшидашудаҳо {{key}}-ро нигоҳ доред",
+   "session.tab.showMore": "Бештар нишон диҳед",
+diff --git a/packages/app/src/runtime/i18n/th.ts b/packages/app/src/runtime/i18n/th.ts
+index 1fac594f5a..4f719dcce4 100644
+--- a/packages/app/src/runtime/i18n/th.ts
++++ b/packages/app/src/runtime/i18n/th.ts
+@@ -353,7 +353,6 @@ export const dict = {
+   "home.sessions.group.today": "วันนี้",
+   "home.sessions.group.yesterday": "เมื่อวาน",
+   "home.sessions.group.older": "ก่อนหน้านี้",
+-  "home.providerTip": "เชื่อมต่อกับผู้ให้บริการกว่า 75 รายเพื่อใช้โมเดลอื่น ๆ รวมถึง Claude, GPT, Gemini และอีกมากมาย",
+ 
+   "session.tab.session": "เซสชัน",
+   "session.tab.unknown": "เซสชันที่ไม่รู้จัก",
+@@ -1130,12 +1129,6 @@ export const dict = {
+   "session.tabs.closed.empty": "ไม่มีเซสชันที่ปิดไปล่าสุด",
+   "home.sessions.load.failed": "โหลดเซสชันไม่ได้",
+   "home.sessions.load.timeout": "เซิร์ฟเวอร์ใช้เวลาตอบนานเกินไป",
+-  "tips.browse.title": "ควบคุมเบราว์เซอร์ของคุณ",
+-  "tips.browse.description": "ให้ OpenCode ทำงานในเบราว์เซอร์ของคุณด้วยแท็บ การเข้าสู่ระบบ และส่วนขยายของคุณ",
+-  "tips.browse.install": "ติดตั้ง",
+-  "tips.hex.title": "ใช้เสียงของคุณ",
+-  "tips.hex.description": "Hex ให้คุณกดปุ่มค้างไว้แล้วพูดพรอมต์ได้ ทำงานบนคอมพิวเตอร์ของคุณและใช้ได้ในทุกแอป",
+-  "tips.hex.install": "ติดตั้ง Hex",
+   "session.tab.more": "เพิ่มเติม...",
+   "session.tab.recentHint": "กด {{key}} ค้างไว้เพื่อดูที่ปิดไปล่าสุด",
+   "session.tab.showMore": "แสดงเพิ่มเติม",
+diff --git a/packages/app/src/runtime/i18n/tk.ts b/packages/app/src/runtime/i18n/tk.ts
+index 318059022b..9b2d9225c7 100644
+--- a/packages/app/src/runtime/i18n/tk.ts
++++ b/packages/app/src/runtime/i18n/tk.ts
+@@ -317,7 +317,6 @@ export const dict = {
+   "home.sessions.group.today": "Bu gün",
+   "home.sessions.group.yesterday": "Düýn",
+   "home.sessions.group.older": "Köne",
+-  "home.providerTip": "Claude, GPT, Gemini we ş.m. ýaly beýleki modelleri ulanmak üçin 75+ üpjün edijä birikdiriň.",
+   "session.tab.session": "Sessiýa",
+   "session.tab.unknown": "Näbelli sessiýa",
+   "session.panel.reviewAndFiles": "Gözden geçiriň we faýllary",
+@@ -1087,14 +1086,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Ýakynda ýapylan sessiýa ýok",
+   "home.sessions.load.failed": "Sessiýalary ýükläp bolmady",
+   "home.sessions.load.timeout": "Serwer jogap bermek üçin gaty köp wagt aldy",
+-  "tips.browse.title": "Brauzeriňizi dolandyryň",
+-  "tips.browse.description":
+-    "OpenCode-a brauzeriňizde goýmalaryňyz, girişleriňiz we giňeltmeleriňiz bilen işlemäge rugsat beriň.",
+-  "tips.browse.install": "Gurna",
+-  "tips.hex.title": "Sesiňizi ulanyň",
+-  "tips.hex.description":
+-    "Hex bilen düwmäni basyp saklap, promptlaryňyzy aýdyp bilersiňiz. Ol kompýuteriňizde işleýär we islendik programmada işleýär.",
+-  "tips.hex.install": "Hex-i gurnaň",
+   "session.tab.more": "Ýene...",
+   "session.tab.recentHint": "Ýakynda ýapylanlar üçin {{key}} düwmesini basyp saklaň",
+   "session.tab.showMore": "Köpräk görkez",
+diff --git a/packages/app/src/runtime/i18n/tr.ts b/packages/app/src/runtime/i18n/tr.ts
+index a2f5e7686a..cd5728005d 100644
+--- a/packages/app/src/runtime/i18n/tr.ts
++++ b/packages/app/src/runtime/i18n/tr.ts
+@@ -360,7 +360,6 @@ export const dict = {
+   "home.sessions.group.today": "Bugün",
+   "home.sessions.group.yesterday": "Dün",
+   "home.sessions.group.older": "Daha eski",
+-  "home.providerTip": "Claude, GPT, Gemini ve diğer modelleri kullanmak için 75'ten fazla sağlayıcıya bağlanın",
+ 
+   "session.tab.session": "Oturum",
+   "session.tab.unknown": "Bilinmeyen Oturum",
+@@ -1168,14 +1167,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Yakın zamanda kapatılan oturum yok",
+   "home.sessions.load.failed": "Oturumlar yüklenemedi",
+   "home.sessions.load.timeout": "Sunucunun yanıt vermesi çok uzun sürdü",
+-  "tips.browse.title": "Tarayıcınızı kontrol edin",
+-  "tips.browse.description":
+-    "OpenCode'un sekmeleriniz, oturum açtığınız hesaplar ve uzantılarınızla tarayıcınızda çalışmasına izin verin.",
+-  "tips.browse.install": "Yükle",
+-  "tips.hex.title": "Sesinizi kullanın",
+-  "tips.hex.description":
+-    "Hex, bir tuşa basılı tutup istemlerinizi sesli söylemenizi sağlar. Bilgisayarınızda çalışır ve her uygulamada kullanılabilir.",
+-  "tips.hex.install": "Hex'i yükle",
+   "session.tab.more": "Daha fazla...",
+   "session.tab.recentHint": "Son kapatılanlar için {{key}} tuşunu basılı tutun",
+   "session.tab.showMore": "Daha fazla göster",
+diff --git a/packages/app/src/runtime/i18n/uk.ts b/packages/app/src/runtime/i18n/uk.ts
+index 662d12d6c7..207ae014b7 100644
+--- a/packages/app/src/runtime/i18n/uk.ts
++++ b/packages/app/src/runtime/i18n/uk.ts
+@@ -385,8 +385,6 @@ export const dict = {
+   "home.sessions.group.today": "Сьогодні",
+   "home.sessions.group.yesterday": "Учора",
+   "home.sessions.group.older": "Раніше",
+-  "home.providerTip":
+-    "Підключіться до понад 75 провайдерів, щоб використовувати інші моделі, зокрема Claude, GPT, Gemini та інші",
+ 
+   "session.tab.session": "Сесія",
+   "session.tab.unknown": "Невідома сесія",
+@@ -1189,14 +1187,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Немає нещодавно закритих сесій",
+   "home.sessions.load.failed": "Не вдалося завантажити сесії",
+   "home.sessions.load.timeout": "Сервер не відповідав занадто довго",
+-  "tips.browse.title": "Керуйте своїм браузером",
+-  "tips.browse.description":
+-    "Дозвольте OpenCode працювати у вашому браузері з вашими вкладками, входами та розширеннями.",
+-  "tips.browse.install": "Встановити",
+-  "tips.hex.title": "Використовуйте голос",
+-  "tips.hex.description":
+-    "Hex дає змогу затиснути клавішу й диктувати запити. Він працює на вашому комп’ютері в будь-якій програмі.",
+-  "tips.hex.install": "Встановити Hex",
+   "session.tab.more": "Більше...",
+   "session.tab.recentHint": "Утримуйте {{key}} для нещодавно закритих",
+   "session.tab.showMore": "Показати більше",
+diff --git a/packages/app/src/runtime/i18n/ur.ts b/packages/app/src/runtime/i18n/ur.ts
+index 805183d6df..b65be44439 100644
+--- a/packages/app/src/runtime/i18n/ur.ts
++++ b/packages/app/src/runtime/i18n/ur.ts
+@@ -331,7 +331,6 @@ export const dict = {
+   "home.sessions.group.today": "آج",
+   "home.sessions.group.yesterday": "کل",
+   "home.sessions.group.older": "پرانا",
+-  "home.providerTip": "Claude، GPT، Gemini، وغیرہ سمیت دیگر ماڈلز استعمال کرنے کے لیے 75+ فراہم کنندگان سے جڑیں",
+   "session.tab.session": "سیشن",
+   "session.tab.unknown": "نامعلوم سیشن",
+   "session.panel.reviewAndFiles": "جائزہ اور فائلیں۔",
+@@ -1107,13 +1106,6 @@ export const dict = {
+   "session.tabs.closed.empty": "حال ہی میں کوئی سیشن بند نہیں کیا گیا",
+   "home.sessions.load.failed": "سیشنز لوڈ نہیں ہو سکے",
+   "home.sessions.load.timeout": "سرور نے جواب دینے میں بہت زیادہ وقت لیا",
+-  "tips.browse.title": "اپنے براؤزر کو کنٹرول کریں",
+-  "tips.browse.description": "OpenCode کو اپنے ٹیبز، لاگ انز اور ایکسٹینشنز کے ساتھ اپنے براؤزر میں کام کرنے دیں۔",
+-  "tips.browse.install": "انسٹال کریں",
+-  "tips.hex.title": "اپنی آواز استعمال کریں",
+-  "tips.hex.description":
+-    "Hex کے ذریعے آپ ایک کلید دبائے رکھ کر اپنے پرامپٹس بول سکتے ہیں۔ یہ آپ کے کمپیوٹر پر چلتا ہے اور ہر ایپ میں کام کرتا ہے۔",
+-  "tips.hex.install": "Hex انسٹال کریں",
+   "session.tab.more": "مزید...",
+   "session.tab.recentHint": "حال ہی میں بند کیے گئے کے لیے ⁨{{key}}⁩ دبائے رکھیں",
+   "session.tab.showMore": "مزید دکھائیں",
+diff --git a/packages/app/src/runtime/i18n/uz.ts b/packages/app/src/runtime/i18n/uz.ts
+index 89d222adcc..7d8cefe90d 100644
+--- a/packages/app/src/runtime/i18n/uz.ts
++++ b/packages/app/src/runtime/i18n/uz.ts
+@@ -318,8 +318,6 @@ export const dict = {
+   "home.sessions.group.today": "Bugun",
+   "home.sessions.group.yesterday": "Kecha",
+   "home.sessions.group.older": "Kattaroq",
+-  "home.providerTip":
+-    "Claude, GPT, Gemini va boshqalar kabi boshqa modellardan foydalanish uchun 75 dan ortiq provayderlarga ulaning.",
+   "session.tab.session": "Sessiya",
+   "session.tab.unknown": "Noma'lum sessiya",
+   "session.panel.reviewAndFiles": "Ko'rib chiqish va fayllar",
+@@ -1105,14 +1103,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Yaqinda yopilgan sessiyalar yo‘q",
+   "home.sessions.load.failed": "Sessiyalarni yuklab bo‘lmadi",
+   "home.sessions.load.timeout": "Server juda uzoq javob bermadi",
+-  "tips.browse.title": "Brauzeringizni boshqaring",
+-  "tips.browse.description":
+-    "OpenCode brauzeringizda varaqlaringiz, hisoblaringiz va kengaytmalaringiz bilan ishlashiga ruxsat bering.",
+-  "tips.browse.install": "O‘rnatish",
+-  "tips.hex.title": "Ovozingizdan foydalaning",
+-  "tips.hex.description":
+-    "Hex yordamida tugmani bosib turib promptlarni aytishingiz mumkin. U kompyuteringizda ishlaydi va istalgan ilovada qo‘llanadi.",
+-  "tips.hex.install": "Hex’ni o‘rnatish",
+   "session.tab.more": "Yana...",
+   "session.tab.recentHint": "Yaqinda yopilganlar uchun {{key}} ni bosib turing",
+   "session.tab.showMore": "Ko‘proq ko‘rsatish",
+diff --git a/packages/app/src/runtime/i18n/vi.ts b/packages/app/src/runtime/i18n/vi.ts
+index 81cfc97c9f..d26436f3ee 100644
+--- a/packages/app/src/runtime/i18n/vi.ts
++++ b/packages/app/src/runtime/i18n/vi.ts
+@@ -333,7 +333,6 @@ export const dict = {
+   "home.sessions.group.today": "Hôm nay",
+   "home.sessions.group.yesterday": "Hôm qua",
+   "home.sessions.group.older": "Cũ hơn",
+-  "home.providerTip": "Kết nối với hơn 75 nhà cung cấp để sử dụng các mô hình khác, bao gồm Claude, GPT, Gemini, v.v.",
+   "session.tab.session": "Phiên",
+   "session.tab.unknown": "Phiên không xác định",
+   "session.panel.reviewAndFiles": "Xem lại và tệp",
+@@ -1092,14 +1091,6 @@ export const dict = {
+   "session.tabs.closed.empty": "Không có phiên nào đóng gần đây",
+   "home.sessions.load.failed": "Không thể tải phiên",
+   "home.sessions.load.timeout": "Máy chủ phản hồi quá lâu",
+-  "tips.browse.title": "Điều khiển trình duyệt của bạn",
+-  "tips.browse.description":
+-    "Cho phép OpenCode làm việc trong trình duyệt của bạn với các tab, thông tin đăng nhập và tiện ích mở rộng.",
+-  "tips.browse.install": "Cài đặt",
+-  "tips.hex.title": "Dùng giọng nói của bạn",
+-  "tips.hex.description":
+-    "Hex cho phép bạn giữ một phím và nói lời nhắc. Ứng dụng chạy trên máy tính của bạn và hoạt động trong mọi ứng dụng.",
+-  "tips.hex.install": "Cài đặt Hex",
+   "session.tab.more": "Thêm...",
+   "session.tab.recentHint": "Giữ {{key}} để xem mục đã đóng gần đây",
+   "session.tab.showMore": "Hiển thị thêm",
+diff --git a/packages/app/src/runtime/i18n/zh.ts b/packages/app/src/runtime/i18n/zh.ts
+index 11b5c4250b..be2ae599a5 100644
+--- a/packages/app/src/runtime/i18n/zh.ts
++++ b/packages/app/src/runtime/i18n/zh.ts
+@@ -361,7 +361,6 @@ export const dict = {
+   "home.sessions.group.today": "今天",
+   "home.sessions.group.yesterday": "昨天",
+   "home.sessions.group.older": "更早",
+-  "home.providerTip": "连接 75 个以上的提供商，使用包括 Claude、GPT、Gemini 在内的更多模型",
+ 
+   "session.tab.session": "会话",
+   "session.tab.unknown": "未知会话",
+@@ -1108,12 +1107,6 @@ export const dict = {
+   "session.tabs.closed.empty": "没有最近关闭的会话",
+   "home.sessions.load.failed": "无法加载会话",
+   "home.sessions.load.timeout": "服务器响应超时",
+-  "tips.browse.title": "控制你的浏览器",
+-  "tips.browse.description": "让 OpenCode 在你的浏览器中工作，使用你的标签页、登录状态和扩展。",
+-  "tips.browse.install": "安装",
+-  "tips.hex.title": "使用语音",
+-  "tips.hex.description": "Hex 让你按住一个键即可说出提示。它在你的电脑上运行，适用于任何应用。",
+-  "tips.hex.install": "安装 Hex",
+   "session.tab.more": "更多…",
+   "session.tab.recentHint": "按住 {{key}} 查看最近关闭",
+   "session.tab.showMore": "显示更多",
+diff --git a/packages/app/src/runtime/i18n/zht.ts b/packages/app/src/runtime/i18n/zht.ts
+index a2db0a3230..09ccee3762 100644
+--- a/packages/app/src/runtime/i18n/zht.ts
++++ b/packages/app/src/runtime/i18n/zht.ts
+@@ -352,7 +352,6 @@ export const dict = {
+   "home.sessions.group.today": "今天",
+   "home.sessions.group.yesterday": "昨天",
+   "home.sessions.group.older": "更早",
+-  "home.providerTip": "連線 75 個以上的提供者，使用 Claude、GPT、Gemini 等其他模型",
+ 
+   "session.tab.session": "工作階段",
+   "session.tab.unknown": "未知的工作階段",
+@@ -1104,12 +1103,6 @@ export const dict = {
+   "session.tabs.closed.empty": "沒有最近關閉的工作階段",
+   "home.sessions.load.failed": "無法載入工作階段",
+   "home.sessions.load.timeout": "伺服器回應時間過長",
+-  "tips.browse.title": "控制你的瀏覽器",
+-  "tips.browse.description": "讓 OpenCode 使用你的分頁、登入狀態和擴充功能在瀏覽器中工作。",
+-  "tips.browse.install": "安裝",
+-  "tips.hex.title": "使用語音",
+-  "tips.hex.description": "Hex 讓你按住按鍵說出提示詞。它在你的電腦上執行，可用於任何應用程式。",
+-  "tips.hex.install": "安裝 Hex",
+   "session.tab.more": "更多...",
+   "session.tab.recentHint": "按住 {{key}} 檢視最近關閉的項目",
+   "session.tab.showMore": "顯示更多",
+diff --git a/packages/app/src/session/requests/session-elicitation-dock.tsx b/packages/app/src/session/requests/session-elicitation-dock.tsx
+index d650398c82..316653ac2c 100644
+--- a/packages/app/src/session/requests/session-elicitation-dock.tsx
++++ b/packages/app/src/session/requests/session-elicitation-dock.tsx
+@@ -13,7 +13,7 @@ import { usePlatform } from "@/runtime/platform/platform"
+ import { useServerSDK } from "@/runtime/server/client"
+ import { useData } from "@/runtime/server/current"
+ import { booksApprovalLine, displayExternalUrl, isBooksApproval } from "./books-approval"
+-import { BOOKS_CARD_UNKNOWN_LINE, booksCardToken, createBooksCard } from "./books-card"
++import { BOOKS_CARD_LOAD_FAILED_LINE, BOOKS_CARD_UNKNOWN_LINE, booksCardToken, createBooksCard } from "./books-card"
+ import { BooksCardView } from "./books-card-panel"
+ import { createElicitationDock } from "./elicitation-controller"
+ import "./session-elicitation-dock.css"
+@@ -51,13 +51,27 @@ export function SessionElicitationDock(props: {
+   const submit = () => {
+     if (!isBooksCard()) dock.reply()
+   }
+-  // ERPClaw: the origin line stays while the card loads or
+-  // waits; once the card settles or is gone, only
+-  // the card shows.
++  // ERPClaw: set once the card settles or is gone.
++  // The settle effect below sets it.
+   const [booksSettled, setBooksSettled] = createSignal(false)
++  // ERPClaw: the origin line shows only
++  // as the fallback, when the card neither settled nor loaded; while the
++  // card loads, waits or settled, the dock shows no origin line.
++  const [booksLoadFailed, setBooksLoadFailed] = createSignal(false)
+ 
++  // ERPClaw confirm path: a books card shows the card only. The form's title
++  // (the core names it "<server> is requesting input") and the Dismiss and
++  // Submit bar are not drawn, and the prompt's header and footer slots stay
++  // hidden; the card's own Yes, No and Change something are its only
++  // controls. Escape still cancels the form, as for every form.
+   return (
+-    <div data-component="session-elicitation-dock">
++    <div
++      data-component="session-elicitation-dock"
++      classList={{
++        "[&_[data-slot=question-header]]:!hidden": isBooksCard(),
++        "[&_[data-slot=question-footer]]:!hidden": isBooksCard(),
++      }}
++    >
+       <DockPrompt
+         kind="question"
+         onKeyDown={(event) => {
+@@ -77,12 +91,16 @@ export function SessionElicitationDock(props: {
+         }}
+         header={
+           <>
+-            <div data-slot="question-header-top">
+-              <div data-slot="question-header-title">
+-                <bdi>{props.request.title}</bdi>
++            <Show when={!isBooksCard()}>
++              <div data-slot="question-header-top">
++                <div data-slot="question-header-title">
++                  <bdi>{props.request.title}</bdi>
++                </div>
+               </div>
+-            </div>
+-            <Show when={message()}>
++            </Show>
++            {/* ERPClaw: the message block stays for other forms;
++                a books card draws the card, never this line. */}
++            <Show when={!isBooksCard() && message()}>
+               {(text) => (
+                 <div data-slot="question-details">
+                   <div data-slot="question-text">
+@@ -96,7 +114,7 @@ export function SessionElicitationDock(props: {
+           </>
+         }
+         footer={
+-          <>
++          <Show when={!isBooksCard()}>
+             <Button variant="ghost" size="large" disabled={dock.busy()} onClick={dock.dismiss}>
+               {language.t("ui.common.dismiss")}
+             </Button>
+@@ -105,7 +123,7 @@ export function SessionElicitationDock(props: {
+                 {language.t("ui.common.submit")}
+               </Button>
+             </div>
+-          </>
++          </Show>
+         }
+       >
+         <div data-slot="elicitation-fields">
+@@ -206,12 +224,16 @@ export function SessionElicitationDock(props: {
+                             </div>
+                           }
+                         >
+-                          <Show when={!booksSettled()}>
++                          <Show when={!booksSettled() && booksLoadFailed()}>
+                             <div data-slot="elicitation-external">
+                               <span data-slot="elicitation-url">{booksApprovalLine(external().url)}</span>
+                             </div>
+                           </Show>
+-                          <BooksCardPanel request={props.request} onSettled={() => setBooksSettled(true)} />
++                          <BooksCardPanel
++                            request={props.request}
++                            onSettled={() => setBooksSettled(true)}
++                            onLoadFailed={(failed) => setBooksLoadFailed(failed)}
++                          />
+                         </Show>
+                       </>
+                     )}
+@@ -256,7 +278,9 @@ function inputType(format: FormStringField["format"]) {
+ // ERPClaw: the draw moved to BooksCardView, shared with the
+ // inbox; this wrapper keeps the dock's token parse, store, form hooks
+ // and settle effect.
+-function BooksCardPanel(props: { request: FormInfo; onSettled: () => void }) {
++// ERPClaw: the panel reports whether the card failed to load,
++// so the dock shows the books approval line only as the fallback.
++function BooksCardPanel(props: { request: FormInfo; onSettled: () => void; onLoadFailed: (failed: boolean) => void }) {
+   const token = booksCardToken(props.request)
+   if (!token) return null
+   const store = createBooksCard({ token })
+@@ -279,6 +303,7 @@ function BooksCardPanel(props: { request: FormInfo; onSettled: () => void }) {
+     const shown = store.card()
+     if (shown && shown.state !== "waits") props.onSettled()
+     else if (!shown && store.error() === BOOKS_CARD_UNKNOWN_LINE) props.onSettled()
++    props.onLoadFailed(!shown && store.error() === BOOKS_CARD_LOAD_FAILED_LINE)
+   })
+ 
+   return <BooksCardView store={store} />
+diff --git a/packages/app/src/shell/shell.tsx b/packages/app/src/shell/shell.tsx
+index 92be328da4..1fae4a2365 100644
+--- a/packages/app/src/shell/shell.tsx
++++ b/packages/app/src/shell/shell.tsx
+@@ -7,7 +7,6 @@ import { prefersReducedMotion } from "@opencode/ui/motion"
+ import { Titlebar } from "@/shell/titlebar/titlebar"
+ import { usePlatform } from "@/runtime/platform/platform"
+ import { ToastRegion } from "@/shell/notifications/toast"
+-import { createTipToasts } from "@/tips/model"
+ import { UploadToastHost } from "@/composer/attachments/uploads"
+ import { useSettingsSurface } from "@/settings/surface"
+ import { useSettings } from "@/settings/model"
+@@ -46,7 +45,7 @@ export default function Layout(props: ParentProps) {
+   const tabs = useTabs()
+   const mobile = createMediaQuery("(max-width: 767px)")
+ 
+-  createTipToasts()
++  // ERPClaw: opencode's developer tip toasts are not shown.
+ 
+   const [state, setState] = createStore<{
+     tabsWidth: number
+diff --git a/packages/app/src/tips/model.ts b/packages/app/src/tips/model.ts
+index caf2c6e8c5..9f9fb00f0f 100644
+--- a/packages/app/src/tips/model.ts
++++ b/packages/app/src/tips/model.ts
+@@ -4,7 +4,6 @@ import { createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+ import { useLanguage } from "@/runtime/i18n/language"
+ import { Persistence } from "@/runtime/persistence/schema"
+ import { Persist, persisted } from "@/runtime/persistence/storage"
+-import { usePlatform } from "@/runtime/platform/platform"
+ import { ServerConnection, useServers } from "@/runtime/server/registry"
+ import { useGlobal } from "@/runtime/server/runtime"
+ import { FIRST_TIP_DELAY_MS, selectTip, TIP_INTERVAL_MS, type Tip } from "./queue"
+@@ -23,7 +22,6 @@ export function createTipToasts() {
+   const global = useGlobal()
+   const servers = useServers()
+   const language = useLanguage()
+-  const platform = usePlatform()
+ 
+   const server = createMemo(() => {
+     const conn = servers.visible.find(servers.current) ?? servers.visible[0]
+@@ -33,13 +31,9 @@ export function createTipToasts() {
+ 
+   const location = () => server()?.data.location
+   const [awake, setAwake] = createSignal(false)
+-  const [hexInstalled, setHexInstalled] = createSignal<boolean>()
+ 
+   const startup = setTimeout(() => {
+     setAwake(true)
+-
+-    if (!platform.checkAppExists) return setHexInstalled(false)
+-    void platform.checkAppExists("hex").then(setHexInstalled, () => setHexInstalled(false))
+   }, STARTUP_DELAY)
+ 
+   onCleanup(() => clearTimeout(startup))
+@@ -54,35 +48,8 @@ export function createTipToasts() {
+       .catch(() => undefined)
+   })
+ 
+-  const tips: Tip[] = [
+-    {
+-      id: "browse",
+-      title: "tips.browse.title",
+-      description: "tips.browse.description",
+-      when: () =>
+-        !location()
+-          ?.mcp.server.list()
+-          ?.some((item) => item.name === "browse"),
+-      action: {
+-        label: "tips.browse.install",
+-        run: () => platform.openExternal(
+-            "https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg?utm_source=opencode-desktop&utm_campaign=tip-browse",
+-          ),
+-      },
+-    },
+-    {
+-      id: "hex",
+-      title: "tips.hex.title",
+-      description: "tips.hex.description",
+-      when: () => hexInstalled() === false,
+-      action: {
+-        label: "tips.hex.install",
+-        // anoma.ly/hex 404s with a query string; the trailing slash is required.
+-        run: () =>
+-          platform.openExternal("https://anoma.ly/hex/?utm_source=opencode-desktop&utm_campaign=tip-hex"),
+-      },
+-    },
+-  ]
++  // ERPClaw: no developer tips; the group stays empty.
++  const tips: Tip[] = []
+ 
+   const [history, setHistory, , loaded] = persisted({ ...Persist.global("tips.queue"), sync: true }, History, {
+     current: "",
+diff --git a/packages/session-ui/src/timeline-next/rules.ts b/packages/session-ui/src/timeline-next/rules.ts
+index 5613c7d9d7..002861960c 100644
+--- a/packages/session-ui/src/timeline-next/rules.ts
++++ b/packages/session-ui/src/timeline-next/rules.ts
+@@ -1,5 +1,6 @@
+ import type { SessionMessageAssistant, SessionMessageAssistantTool, SessionMessageInfo } from "@opencode/client/promise"
+ import { currentToolFailed, currentToolGroupedRead, currentToolInput } from "../message/current-tool-state"
++import { isBooksTool } from "../tools/erpclaw-books-results"
+ import { timelineNoticeRequired, type TimelineDetail, type TimelinePlacement } from "../timeline/detail"
+ import { isInterruptedError } from "../timeline/turn-phase-machine"
+ import { Predicate } from "effect"
+@@ -133,6 +134,10 @@ export function contentGroup(detail: TimelineDetail, content: Content, commentar
+   if (content.type === "reasoning") return detail.thinking.placement === "grouped" ? ("context" as const) : undefined
+   const rule = toolRule(content)
+ 
++  // ERPClaw: a books tool never joins the activity group; it
++  // stands on its own row, where the tool display draws its card.
++  if (isBooksTool(content.name)) return undefined
++
+   if (rule.category === "subagents") return "subagent" as const
+ 
+   // Starting work that runs on is an action like any other, so it joins the activity group where its setting groups
+diff --git a/packages/session-ui/src/timeline/erpclaw-books-display.test.ts b/packages/session-ui/src/timeline/erpclaw-books-display.test.ts
+new file mode 100644
+index 0000000000..3b1c4cbbf4
+--- /dev/null
++++ b/packages/session-ui/src/timeline/erpclaw-books-display.test.ts
+@@ -0,0 +1,64 @@
++// ERPClaw: a books tool never joins the activity group, in both
++// timelines; it stands on its own row, where the tool display draws its
++// card. Other tools keep their grouping; the presets do not change.
++import { describe, expect, test } from "bun:test"
++import type { SessionMessageAssistantTool, SessionMessageInfo } from "@opencode/client/promise"
++import { timelinePresets } from "./detail"
++import { createTimelineProjection } from "./projection"
++import { contentGroup } from "../timeline-next/rules"
++
++const compact = timelinePresets.find((item) => item.id === "compact")!.value
++
++const tool = (name: string): SessionMessageAssistantTool => ({
++  id: name,
++  type: "tool",
++  name,
++  state: { status: "completed", input: {}, content: [{ type: "text", text: "{}" }], metadata: {} },
++  time: { created: 0 },
++})
++
++const messagesWith = (part: SessionMessageAssistantTool): SessionMessageInfo[] => [
++  { id: "user-1", type: "user", text: "go", time: { created: 1 } },
++  {
++    id: "assistant-1",
++    type: "assistant",
++    agent: "build",
++    model: { id: "model", providerID: "provider" },
++    content: [part],
++    time: { created: 2, completed: 3 },
++  },
++]
++
++const groupTypes = (part: SessionMessageAssistantTool, detail?: typeof compact) =>
++  createTimelineProjection({
++    sessionMessages: messagesWith(part),
++    status: { type: "idle" },
++    reasoningMode: "full",
++    timelineDetail: detail,
++  }).rows.flatMap((row) => (row._tag === "AssistantPart" ? [row.group.type] : []))
++
++describe("timeline-next: contentGroup", () => {
++  test("a books tool call is not put in the activity group with the compact setting", () => {
++    expect(contentGroup(compact, tool("books_get_metric"), new Set())).toBeUndefined()
++    expect(contentGroup(compact, tool("books_create_invoice"), new Set())).toBeUndefined()
++  })
++
++  test("a non-books tool call still joins the activity group with the compact setting", () => {
++    expect(contentGroup(compact, tool("webfetch"), new Set())).toBe("context")
++  })
++})
++
++describe("timeline: createTimelineProjection", () => {
++  test("a books tool call stands on its own row with the compact setting", () => {
++    expect(groupTypes(tool("books_get_metric"), compact)).toEqual(["part"])
++  })
++
++  test("a non-books tool call still joins the activity group with the compact setting", () => {
++    expect(groupTypes(tool("webfetch"), compact)).toEqual(["context"])
++  })
++
++  test("without the detail setting a books tool call still stands on its own row", () => {
++    expect(groupTypes(tool("books_get_metric"))).toEqual(["part"])
++    expect(groupTypes(tool("webfetch"))).toEqual(["context"])
++  })
++})
+diff --git a/packages/session-ui/src/timeline/projection.ts b/packages/session-ui/src/timeline/projection.ts
+index 396ec3bf30..9b2be485da 100644
+--- a/packages/session-ui/src/timeline/projection.ts
++++ b/packages/session-ui/src/timeline/projection.ts
+@@ -15,6 +15,7 @@ import {
+   currentToolGroupedRead,
+   currentToolHasLoadedFiles,
+ } from "../message/current-tool-state"
++import { isBooksTool } from "../tools/erpclaw-books-results"
+ import { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap } from "./timeline-row"
+ import { timelineCategory, timelineNoticePlacement, timelineNoticeRequired, type TimelineDetail } from "./detail"
+ import {
+@@ -1080,6 +1081,9 @@ function toolGroupType(
+ ) {
+   if (detail) {
+     if (content.name === "question" && !currentToolFailed(content)) return undefined
++    // ERPClaw: a books tool never joins the activity group; it
++    // stands on its own row, where the tool display draws its card.
++    if (isBooksTool(content.name)) return undefined
+     const category = timelineCategory(content)!
+ 
+     if (detail[category].placement === "grouped") return "context"
+@@ -1093,7 +1097,9 @@ function toolGroupType(
+     return undefined
+   }
+ 
+-  if (content.name === "question" || currentToolHasLoadedFiles(content)) return undefined
++  // ERPClaw: a books tool never joins the activity group here either.
++  if (content.name === "question" || currentToolHasLoadedFiles(content) || isBooksTool(content.name))
++    return undefined
+ 
+   if (content.state.status === "error") {
+     if ((content.name === "shell" || content.name === "execute") && shellExpanded) return undefined

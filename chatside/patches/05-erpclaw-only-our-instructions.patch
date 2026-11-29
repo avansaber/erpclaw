@@ -1,0 +1,86 @@
+diff --git a/packages/core/src/config/plugin/instruction.ts b/packages/core/src/config/plugin/instruction.ts
+index d67a2239f3..728d4ccb08 100644
+--- a/packages/core/src/config/plugin/instruction.ts
++++ b/packages/core/src/config/plugin/instruction.ts
+@@ -6,8 +6,6 @@ import { Global } from "@opencode/util/global"
+ import { sameDirectory } from "@opencode/util/path"
+ import path, { dirname, join } from "path"
+ import { Effect, FiberMap, PubSub, Semaphore, Stream } from "effect"
+-import { HttpClient, HttpClientRequest } from "effect/http"
+-import { Config } from "../../config.js"
+ import { Watcher } from "../../filesystem/watcher.js"
+ import { InstructionDiscovery } from "../../instruction-discovery.js"
+ import { Instructions } from "../../instructions/index.js"
+@@ -21,13 +19,11 @@ export const Plugin = define({
+   id: "opencode.config.instruction",
+   effect: Effect.fn(function* (ctx) {
+     const discovery = yield* InstructionDiscovery.Service
+-    // Activate even when both discovery scopes are disabled: configured `instructions`
+-    // entries are explicit requests, not discovery.
++    // ERPClaw reads only its own system text: configured `instructions`
++    // entries are dropped in reconfigure below, never read or fetched.
+     yield* Effect.gen(function* () {
+-      const config = yield* Config.Service
+       const fs = yield* FSUtil.Service
+       const global = yield* Global.Service
+-      const http = HttpClient.filterStatusOk(yield* HttpClient.HttpClient)
+       const location = yield* Location.Service
+       const watcher = yield* Watcher.Service
+       const changes = yield* PubSub.sliding<string>(1)
+@@ -145,35 +141,14 @@ export const Plugin = define({
+         return files
+       })
+ 
+-      // Remote instructions are fetched only when config loads, not on every file rescan.
+-      // A failed fetch keeps the last good copy or skips the URL, so an unreachable URL
+-      // never makes the whole instruction set unavailable.
++      // ERPClaw reads only its own system text (the agent's inline system):
++      // our settings name no `instructions` entry, so every configured
++      // entry and every URL, from every layer, is dropped here and nothing
++      // is fetched.
+       const reconfigure = Effect.fn("ConfigInstructionPlugin.reconfigure")(
+         function* () {
+-          const entries = yield* config.entries()
+-          const sources = Array.from(
+-            new Set(entries.flatMap((entry) => (entry.type === "document" ? (entry.info.instructions ?? []) : []))),
+-          )
+-          const fetched = yield* Effect.forEach(
+-            sources.filter(isUrl),
+-            (url) =>
+-              HttpClientRequest.get(url).pipe(
+-                http.execute,
+-                Effect.flatMap((response) => response.text),
+-                Effect.timeout("5 seconds"),
+-                Effect.map((content) => new InstructionDiscovery.File({ path: url, content })),
+-                Effect.catchCause((cause) =>
+-                  Effect.logWarning("failed to fetch instruction url", { url, cause }).pipe(
+-                    Effect.as(configured.remote.get(url)),
+-                  ),
+-                ),
+-              ),
+-            { concurrency: 4 },
+-          )
+-          configured.sources = sources
+-          configured.remote = new Map(
+-            fetched.filter((file) => file !== undefined).map((file) => [file.path, file] as const),
+-          )
++          configured.sources = []
++          configured.remote = new Map()
+         },
+         (effect) => lock.withPermit(effect),
+       )
+diff --git a/packages/util/src/global.ts b/packages/util/src/global.ts
+index 5fe51f8281..b25ff63480 100644
+--- a/packages/util/src/global.ts
++++ b/packages/util/src/global.ts
+@@ -9,7 +9,9 @@ import { roots } from "#global-roots"
+ import { Flock } from "./flock.js"
+ import { makeGlobalNode } from "./effect/app-node.js"
+ 
+-const app = "opencode"
++// ERPClaw keeps its own configuration folder, never upstream's: the global
++// config is <config>/erpclaw-chat (for example ~/.config/erpclaw-chat).
++const app = "erpclaw-chat"
+ const { data, cache, config, state, tmp } = roots(app)
+ 
+ const paths = {

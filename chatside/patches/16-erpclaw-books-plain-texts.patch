@@ -1,0 +1,644 @@
+diff --git a/packages/app/src/session/requests/books-card.test.ts b/packages/app/src/session/requests/books-card.test.ts
+index 3ab9e9c1d7..1c9edc40ac 100644
+--- a/packages/app/src/session/requests/books-card.test.ts
++++ b/packages/app/src/session/requests/books-card.test.ts
+@@ -216,7 +216,7 @@ describe("booksCountdownText, booksPill, booksStateLine", () => {
+     expect(booksCountdownText(-3)).toBe("Valid 0:00. Rechecked before saving.")
+     expect(booksPill("waits")).toEqual({ text: "Needs your OK", tone: "waits" })
+     expect(booksPill("posted")).toEqual({ text: "Done", tone: "done" })
+-    expect(booksPill("too_old").text).toBe("Too old")
++    expect(booksPill("too_old").text).toBe("Expired")
+     expect(booksPill("replaced").text).toBe("Replaced")
+     expect(booksPill("declined").text).toBe("Not done")
+     expect(booksPill("change_asked").text).toBe("Not done")
+@@ -226,7 +226,7 @@ describe("booksCountdownText, booksPill, booksStateLine", () => {
+     expect(booksStateLine({ state: "posted" })).toBe("You said yes.")
+     expect(booksStateLine({ state: "declined" })).toContain("You said no")
+     expect(booksStateLine({ state: "change_asked" })).toContain("asked for a change")
+-    expect(booksStateLine({ state: "too_old" })).toContain("too old")
++    expect(booksStateLine({ state: "too_old" })).toContain("This card expired.")
+     expect(booksStateLine({ state: "replaced" })).toContain("replaced this one")
+     expect(booksStateLine({ state: "refused", text: "No stock." })).toBe("No stock.")
+     expect(booksIsWholeVersion(3)).toBe(true)
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index fa03e28fce..557aebc5cb 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -95,8 +95,9 @@ export const BOOKS_CARD_UNKNOWN_LINE = "This card is no longer known to the book
+ // A 403 forged_request: the answer reached no door and nothing changed.
+ export const BOOKS_CARD_REFUSED_LINE = "That answer was refused. Nothing was changed."
+ 
+-// A 401 sign_in_needed whose sign-in card resolves false.
+-export const BOOKS_CARD_SIGN_IN_LINE = "Sign in to the books to answer this card."
++// A 401 sign_in_needed whose sign-in card resolves false. The sign-in
++// card itself leads with this same line (books-sign-in.ts).
++export const BOOKS_CARD_SIGN_IN_LINE = "Sign in to answer this card. Your task is still here."
+ 
+ // A fetch that fails without an answer from the server.
+ export const BOOKS_CARD_LOAD_FAILED_LINE = "The card could not be loaded. Try again."
+@@ -104,6 +105,14 @@ export const BOOKS_CARD_LOAD_FAILED_LINE = "The card could not be loaded. Try ag
+ // An answer that fails without an answer from the server.
+ export const BOOKS_CARD_NOT_SAVED_LINE = "Not saved. Try again."
+ 
++// A Yes that got no answer from the server: the card keeps its buttons
++// disabled with this line while it fetches the card again.
++export const BOOKS_CARD_CHECKING_LINE = "Checking the result. Do not answer again."
++
++// The pace of that refetch: the Yes may or may not have arrived, so the
++// card asks for the state again this often instead of resending the Yes.
++export const BOOKS_CARD_VERIFY_MS = 1000
++
+ // The books server's note rule (page.py), shown for a 400 and for a note
+ // the page refuses before sending.
+ export const BOOKS_CARD_NOTE_RULE = "The note holds 1 to 500 characters."
+@@ -114,7 +123,7 @@ export const BOOKS_CARD_NO_APPROVE_LINE = "You can prepare this, but another per
+ export const BOOKS_CARD_SAID_YES_LINE = "You said yes."
+ export const BOOKS_CARD_SAID_NO_LINE = "You said no. Nothing was saved."
+ export const BOOKS_CARD_CHANGE_LINE = "You asked for a change. Nothing was saved."
+-export const BOOKS_CARD_TOO_OLD_LINE = "This card is too old. Ask again in the chat."
++export const BOOKS_CARD_TOO_OLD_LINE = "This card expired. Nothing was posted. Ask again in the chat for a fresh card."
+ export const BOOKS_CARD_REPLACED_LINE = "A newer card replaced this one."
+ export const BOOKS_CARD_STOPPED_LINE = "The chat stopped this card. Nothing was saved."
+ 
+@@ -211,7 +220,7 @@ export function booksCountdownText(secs: number): string {
+ export function booksPill(state: unknown): { text: string; tone: "waits" | "done" | "grey" } {
+   if (state === "waits") return { text: "Needs your OK", tone: "waits" }
+   if (state === "posted") return { text: "Done", tone: "done" }
+-  if (state === "too_old") return { text: "Too old", tone: "grey" }
++  if (state === "too_old") return { text: "Expired", tone: "grey" }
+   if (state === "replaced") return { text: "Replaced", tone: "grey" }
+   return { text: "Not done", tone: "grey" }
+ }
+@@ -259,6 +268,10 @@ function expiresSecOf(body: unknown): number {
+   return typeof secs === "number" && Number.isFinite(secs) ? Math.floor(secs) : 600
+ }
+ 
++function sleep(ms: number): Promise<void> {
++  return new Promise((resolve) => setTimeout(resolve, ms))
++}
++
+ // ---------------------------------------------------------------------------
+ // The card in the dock: fetch, poll, answer. No JSX here (this is a .ts
+ // file); the dock renders from these signals. Every network call goes
+@@ -500,11 +513,78 @@ export function createBooksCard(input: {
+       })
+     }
+ 
++    // A Yes that got no answer: the request may or may not have arrived,
++    // so it is never sent again. The card keeps its buttons disabled with
++    // the checking line and fetches the card until the server gives a
++    // state: any state but waits is drawn as today, while waits means the
++    // Yes never arrived and the buttons come back with the not-saved line.
++    const verifyYes = async (): Promise<void> => {
++      setError(BOOKS_CARD_CHECKING_LINE)
++      for (;;) {
++        if (!fresh() || disposed || stopped) return
++        let response: Response
++        try {
++          response = await fetchBooks(base, { method: "GET", headers: { Accept: "application/json" } })
++        } catch {
++          if (!fresh()) return
++          await sleep(BOOKS_CARD_VERIFY_MS)
++          continue
++        }
++        if (!fresh() || disposed || stopped) return
++        if (response.status === 401) {
++          let signed = false
++          try {
++            signed = await signIn.show(fetchBooks)
++          } catch {
++            if (!fresh()) return
++            await sleep(BOOKS_CARD_VERIFY_MS)
++            continue
++          }
++          if (!fresh() || disposed || stopped) return
++          if (!signed) {
++            setError(BOOKS_CARD_SIGN_IN_LINE)
++            setBusy(false)
++            stop()
++            return
++          }
++          continue
++        }
++        if (response.status === 404) {
++          setCard(undefined)
++          hasCard = false
++          setError(BOOKS_CARD_UNKNOWN_LINE)
++          setBusy(false)
++          stop()
++          return
++        }
++        const seen = await readJson(response)
++        if (!fresh() || disposed || stopped) return
++        const state = cardStateOf(seen)
++        if (!response.ok || state === undefined) {
++          await sleep(BOOKS_CARD_VERIFY_MS)
++          continue
++        }
++        if (state === "waits") {
++          setError(BOOKS_CARD_NOT_SAVED_LINE)
++          setBusy(false)
++          return
++        }
++        setChangeOpen(false)
++        setBusy(false)
++        applyCard(seen)
++        return
++      }
++    }
++
+     let response: Response
+     try {
+       response = await post()
+     } catch {
+       if (!fresh()) return
++      if (kind === "yes") {
++        await verifyYes()
++        return
++      }
+       setError(BOOKS_CARD_NOT_SAVED_LINE)
+       setBusy(false)
+       return
+@@ -527,6 +607,10 @@ export function createBooksCard(input: {
+         response = await post()
+       } catch {
+         if (!fresh()) return
++        if (kind === "yes") {
++          await verifyYes()
++          return
++        }
+         setError(BOOKS_CARD_NOT_SAVED_LINE)
+         setBusy(false)
+         return
+diff --git a/packages/app/src/session/requests/books-plain-texts.test.ts b/packages/app/src/session/requests/books-plain-texts.test.ts
+new file mode 100644
+index 0000000000..d35067cfc5
+--- /dev/null
++++ b/packages/app/src/session/requests/books-plain-texts.test.ts
+@@ -0,0 +1,374 @@
++// ERPClaw: plain texts on the books sign-in card and the
++// card's recovery states. One behaviour each: each sign-in answer maps to
++// one plain sentence and no alert ever holds a raw key or the typed code;
++// the sign-in card leads with the card's 401 line, and a declined sign-in
++// leaves the same line on the card; sign-out leaves its line on the page;
++// a too_old card shows the expired text with the Expired pill; Yes stays
++// disabled from the first click, and a lost connection after Yes checks
++// the result instead of resending it. No and Change keep today's behaviour.
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { Window } from "happy-dom"
++import { createRoot } from "solid-js"
++import {
++  BOOKS_CARD_CHECKING_LINE,
++  BOOKS_CARD_NOT_SAVED_LINE,
++  BOOKS_CARD_SIGN_IN_LINE,
++  BOOKS_CARD_VERIFY_MS,
++  booksPill,
++  booksStateLine,
++  createBooksCard,
++  type BooksCardData,
++} from "./books-card"
++import {
++  BOOKS_SIGN_IN_FAILED_LINE,
++  BOOKS_SIGN_IN_INVALID_LINE,
++  BOOKS_SIGN_IN_LEAD_LINE,
++  BOOKS_SIGN_OUT_LINE,
++  booksSignIn,
++  type BooksFetch,
++} from "./books-sign-in"
++
++const INVALID_LINE =
++  "That name or code does not work. Check it, or ask for a new code. This is your books sign-in code, not your chat password."
++const LEAD_LINE = "Sign in to answer this card. Your task is still here."
++const SIGNED_OUT_LINE = "You signed out of the books. The chat stays open."
++const EXPIRED_LINE = "This card expired. Nothing was posted. Ask again in the chat for a fresh card."
++const CHECKING_LINE = "Checking the result. Do not answer again."
++const FAILED_LINE = "Unable to sign in. Please try again."
++const RAW_KEYS = ["invalid_sign_in", "sign_in_needed", "forged_request"]
++
++const window = new Window({ url: "http://localhost/" })
++Object.assign(globalThis, { document: window.document })
++const doc = window.document
++const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
++afterEach(() => { doc.body.innerHTML = "" })
++
++function submitSignIn(name: string, code: string) {
++  ;(doc.querySelector('[name="name"]') as HTMLInputElement).value = name
++  ;(doc.querySelector('[name="code"]') as HTMLInputElement).value = code
++  ;(doc.querySelector("form") as HTMLFormElement).dispatchEvent(new window.Event("submit", { cancelable: true }) as unknown as Event)
++}
++
++function closeSignIn() {
++  ;(doc.querySelector('button[type="button"]') as HTMLButtonElement).click()
++}
++
++function alertText(): string {
++  return doc.querySelector('[role="alert"]')?.textContent ?? ""
++}
++
++describe("the plain texts are exact", () => {
++  test("each sentence matches word for word", () => {
++    expect(BOOKS_SIGN_IN_INVALID_LINE).toBe(INVALID_LINE)
++    expect(BOOKS_SIGN_IN_FAILED_LINE).toBe(FAILED_LINE)
++    expect(BOOKS_SIGN_IN_LEAD_LINE).toBe(LEAD_LINE)
++    expect(BOOKS_SIGN_OUT_LINE).toBe(SIGNED_OUT_LINE)
++    expect(BOOKS_CARD_SIGN_IN_LINE).toBe(LEAD_LINE)
++    expect(BOOKS_CARD_CHECKING_LINE).toBe(CHECKING_LINE)
++    expect(booksStateLine({ state: "too_old" })).toBe(EXPIRED_LINE)
++    expect(booksPill("too_old")).toEqual({ text: "Expired", tone: "grey" })
++  })
++})
++
++describe("the sign-in card maps each answer to one plain sentence", () => {
++  test("a wrong code shows the invalid sentence, never the key or the code", async () => {
++    const fetchBooks: BooksFetch = async () => Response.json({ error: "invalid_sign_in" }, { status: 401 })
++    let settled = false
++    const result = booksSignIn.show(fetchBooks).then((value) => { settled = true; return value })
++    submitSignIn("Alex", "wrong-code")
++    await tick()
++    expect(alertText()).toBe(INVALID_LINE)
++    for (const key of RAW_KEYS) expect(alertText()).not.toContain(key)
++    expect(alertText()).not.toContain("wrong-code")
++    expect(settled).toBe(false)
++    closeSignIn()
++    expect(await result).toBe(false)
++  })
++
++  test("any other key shows the failed sentence", async () => {
++    const fetchBooks: BooksFetch = async () => Response.json({ error: "forged_request" }, { status: 403 })
++    const result = booksSignIn.show(fetchBooks)
++    submitSignIn("Alex", "t499-other-key-code")
++    await tick()
++    expect(alertText()).toBe(FAILED_LINE)
++    for (const key of RAW_KEYS) expect(alertText()).not.toContain(key)
++    expect(alertText()).not.toContain("t499-other-key-code")
++    closeSignIn()
++    expect(await result).toBe(false)
++  })
++
++  test("a 500 shows the failed sentence, never the server's text", async () => {
++    const fetchBooks: BooksFetch = async () => Response.json({ error: "The server failed." }, { status: 500 })
++    const result = booksSignIn.show(fetchBooks)
++    submitSignIn("Alex", "server-error-code")
++    await tick()
++    expect(alertText()).toBe(FAILED_LINE)
++    expect(alertText()).not.toContain("The server failed.")
++    closeSignIn()
++    expect(await result).toBe(false)
++  })
++
++  test("a failed request shows the failed sentence", async () => {
++    const fetchBooks: BooksFetch = async () => { throw new Error("connection lost") }
++    const result = booksSignIn.show(fetchBooks)
++    submitSignIn("Alex", "failed-request-code")
++    await tick()
++    expect(alertText()).toBe(FAILED_LINE)
++    closeSignIn()
++    expect(await result).toBe(false)
++  })
++})
++
++describe("the sign-in card's lead line and the sign-out line", () => {
++  test("the card opened by a card's 401 leads with the 401 line", async () => {
++    const result = booksSignIn.show(async () => new Response())
++    const dialog = doc.querySelector('[role="dialog"]')
++    expect(dialog?.textContent).toContain(LEAD_LINE)
++    expect(dialog?.querySelector("p")?.textContent).toBe(LEAD_LINE)
++    closeSignIn()
++    expect(await result).toBe(false)
++  })
++
++  test("after sign-out the page shows the signed-out line", async () => {
++    const fetchBooks: BooksFetch = async (path) =>
++      path === "/books/api/sign-out" ? Response.json({ ok: true }) : Response.json({ name: "Alex" })
++    const result = booksSignIn.show(fetchBooks)
++    submitSignIn("Alex", "right-code")
++    await tick()
++    expect(await result).toBe(true)
++    expect(doc.body.textContent).toContain("Signed in to books as Alex")
++    await booksSignIn.signOut(fetchBooks)
++    expect(doc.body.textContent).toContain(SIGNED_OUT_LINE)
++    expect(doc.body.textContent).not.toContain("Signed in to books as Alex")
++  })
++})
++
++const TOKEN = "t499-made-up-card-token-for-unit-tests-only"
++const CSRF = "t499-made-up-csrf-value"
++
++function waitsCard(overrides: Record<string, unknown> = {}): BooksCardData {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title: "Create a sales invoice",
++    rows: [{ label: "Company", value: "Stark Manufacturing" }],
++    books: [],
++    warnings: [],
++    filled_in: [],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++    ...overrides,
++  }
++}
++
++const settled = async (rounds = 30) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++function setup(fetchBooks: BooksFetch, opts: { signIn?: (fetchBooks: BooksFetch) => Promise<boolean> } = {}) {
++  return createRoot((dispose) => ({
++    store: createBooksCard({
++      token: TOKEN,
++      fetchBooks,
++      signIn: opts.signIn ? { show: opts.signIn, signOut: async () => {} } : undefined,
++    }),
++    dispose,
++  }))
++}
++
++function useCardTimers() {
++  beforeEach(() => {
++    jest.useFakeTimers()
++    document.cookie = `erpclaw_csrf=${CSRF}`
++  })
++  afterEach(() => {
++    document.cookie = "erpclaw_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT"
++    jest.clearAllTimers()
++    jest.useRealTimers()
++  })
++}
++
++describe("a declined sign-in leaves the 401 line on the card", () => {
++  useCardTimers()
++
++  test("the same sentence the sign-in card leads with", async () => {
++    const fetchBooks: BooksFetch = async () => Response.json({ error: "sign_in_needed" }, { status: 401 })
++    const owner = setup(fetchBooks, { signIn: async () => false })
++    try {
++      await settled()
++      expect(owner.store.error()).toBe(LEAD_LINE)
++      expect(owner.store.error()).toBe(BOOKS_CARD_SIGN_IN_LINE)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("Yes stays disabled until the result is known", () => {
++  useCardTimers()
++
++  test("Yes is disabled from the first click", async () => {
++    const card = waitsCard({ version: 1 })
++    const posts: string[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      if (init?.method === "GET") return Response.json(card)
++      posts.push(path)
++      return Response.json({ ...card, state: "posted", data: { number: "INV-1" }, ledger: [] })
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.busy()).toBe(false)
++      owner.store.answerYes()
++      expect(owner.store.busy()).toBe(true)
++      await settled()
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toHaveLength(1)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a lost connection after Yes checks the result and sends no second Yes", async () => {
++    expect(BOOKS_CARD_VERIFY_MS).toBe(1000)
++    const card = waitsCard({ version: 1 })
++    const posted = { ...card, state: "posted", data: { number: "INV-1" }, ledger: [] }
++    let posts = 0
++    let gets = 0
++    let failGets = 1
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        if (gets === 1) return Response.json(card)
++        if (failGets > 0) {
++          failGets -= 1
++          throw new Error("connection lost")
++        }
++        return Response.json(posted)
++      }
++      posts += 1
++      throw new Error("connection lost")
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      owner.store.answerYes()
++      await settled()
++      // The Yes got no answer: the buttons stay disabled with the
++      // checking line, and no second Yes goes out.
++      expect(owner.store.busy()).toBe(true)
++      expect(owner.store.error()).toBe(CHECKING_LINE)
++      expect(posts).toBe(1)
++      owner.store.answerYes()
++      await settled()
++      expect(posts).toBe(1)
++      // The next fetch answers posted: the receipt is drawn as today.
++      jest.advanceTimersByTime(BOOKS_CARD_VERIFY_MS)
++      await settled()
++      await settled()
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(owner.store.error()).toBeUndefined()
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      expect(gets).toBeGreaterThanOrEqual(3)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a card that still waits brings the buttons back with the not-saved line", async () => {
++    const card = waitsCard({ version: 1 })
++    let posts = 0
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") return Response.json(card)
++      posts += 1
++      if (posts === 1) throw new Error("connection lost")
++      return Response.json({ ...card, state: "posted", data: { number: "INV-1" }, ledger: [] })
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.answerYes()
++      await settled()
++      // The Yes never arrived: the buttons come back with today's line.
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBe(BOOKS_CARD_NOT_SAVED_LINE)
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      // And the person can answer again.
++      owner.store.answerYes()
++      await settled()
++      expect(posts).toBe(2)
++      expect(owner.store.card()?.state).toBe("posted")
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("No and Change keep today's behaviour after a lost connection", () => {
++  useCardTimers()
++
++  test("No shows the not-saved line at once and fetches nothing more", async () => {
++    const card = waitsCard({ version: 1 })
++    let posts = 0
++    let gets = 0
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        return Response.json(card)
++      }
++      posts += 1
++      throw new Error("connection lost")
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.answerNo()
++      await settled()
++      expect(owner.store.error()).toBe(BOOKS_CARD_NOT_SAVED_LINE)
++      expect(owner.store.error()).not.toBe(BOOKS_CARD_CHECKING_LINE)
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      expect(gets).toBe(1)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("Change shows the not-saved line at once and fetches nothing more", async () => {
++    const card = waitsCard({ version: 1 })
++    let posts = 0
++    let gets = 0
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        return Response.json(card)
++      }
++      posts += 1
++      throw new Error("connection lost")
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.openChange()
++      owner.store.setNote("make it 3")
++      owner.store.sendChange()
++      await settled()
++      expect(owner.store.error()).toBe(BOOKS_CARD_NOT_SAVED_LINE)
++      expect(owner.store.error()).not.toBe(BOOKS_CARD_CHECKING_LINE)
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      expect(gets).toBe(1)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-sign-in.test.ts b/packages/app/src/session/requests/books-sign-in.test.ts
+index 17226eee5e..001f29208e 100644
+--- a/packages/app/src/session/requests/books-sign-in.test.ts
++++ b/packages/app/src/session/requests/books-sign-in.test.ts
+@@ -31,7 +31,7 @@ test("wrong code stays open, and a successful sign-in resolves", async () => {
+   ;(doc.querySelector('[name="code"]') as HTMLInputElement).value = "123456"
+   ;(doc.querySelector("form") as HTMLFormElement).dispatchEvent(new window.Event("submit", { cancelable: true }) as unknown as Event)
+   await tick()
+-  expect(doc.querySelector('[role="alert"]')?.textContent).toBe("invalid_sign_in")
++  expect(doc.querySelector('[role="alert"]')?.textContent).toBe("That name or code does not work. Check it, or ask for a new code. This is your books sign-in code, not your chat password.")
+   expect(settled).toBe(false)
+   expect(calls[0][0]).toBe("/books/api/sign-in")
+   expect(JSON.parse(calls[0][1]!.body as string)).toEqual({ name: "Alex", code: "123456" })
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index 5e20ba317d..ac3c50fa9c 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -1,6 +1,30 @@
+ export type BooksFetch = (path: string, init?: RequestInit) => Promise<Response>
+ export type BooksSignIn = { show(fetchBooks: BooksFetch): Promise<boolean>; signOut(fetchBooks: BooksFetch): Promise<void> }
+ 
++// ERPClaw: plain texts for the person. The sign-in card
++// never shows a raw key, and never says which part of a sign-in was wrong.
++// Every opener of this card is a card's books call (the card store, and
++// the inbox), so its lead line is that call's 401 line.
++export const BOOKS_SIGN_IN_LEAD_LINE = "Sign in to answer this card. Your task is still here."
++export const BOOKS_SIGN_IN_INVALID_LINE =
++  "That name or code does not work. Check it, or ask for a new code. This is your books sign-in code, not your chat password."
++export const BOOKS_SIGN_IN_FAILED_LINE = "Unable to sign in. Please try again."
++export const BOOKS_SIGN_OUT_LINE = "You signed out of the books. The chat stays open."
++
++// The answer's key to its sentence, by key only: a key without a row, any
++// other status and a failed request all give the failed line. No text
++// matching on any message.
++const BOOKS_SIGN_IN_ERROR_TEXT: Record<string, string> = {
++  invalid_sign_in: BOOKS_SIGN_IN_INVALID_LINE,
++}
++
++function signInErrorText(body: unknown): string {
++  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : undefined
++  const key = record?.["error"]
++  if (typeof key === "string") return BOOKS_SIGN_IN_ERROR_TEXT[key] ?? BOOKS_SIGN_IN_FAILED_LINE
++  return BOOKS_SIGN_IN_FAILED_LINE
++}
++
+ let active: Promise<boolean> | undefined
+ let status: HTMLElement | undefined
+ 
+@@ -13,7 +37,11 @@ async function signOut(fetchBooks: BooksFetch): Promise<void> {
+   const response = await fetchBooks("/books/api/sign-out", { method: "POST", headers: { "x-csrf": csrf() } })
+   if (response.ok) {
+     status?.remove()
+-    status = undefined
++    status = document.createElement("aside")
++    status.setAttribute("aria-label", "Books session")
++    Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
++    status.textContent = BOOKS_SIGN_OUT_LINE
++    document.body.append(status)
+   }
+ }
+ 
+@@ -46,6 +74,8 @@ function show(fetchBooks: BooksFetch): Promise<boolean> {
+     Object.assign(form.style, { display: "grid", gap: "0.75rem", width: "min(90vw, 400px)", padding: "1.5rem", background: "white", color: "#252525", border: "1px solid #d8b875", borderRadius: "14px", boxShadow: "0 4px 20px #0002" })
+     const title = document.createElement("h2")
+     title.textContent = "Sign in to books"
++    const lead = document.createElement("p")
++    lead.textContent = BOOKS_SIGN_IN_LEAD_LINE
+     const nameLabel = document.createElement("label")
+     nameLabel.textContent = "Name"
+     const name = document.createElement("input")
+@@ -90,18 +120,18 @@ function show(fetchBooks: BooksFetch): Promise<boolean> {
+         const body = await response.json()
+         if (closed) return
+         if (!response.ok) {
+-          error.textContent = typeof body.error === "string" ? body.error : ""
++          error.textContent = signInErrorText(body)
+           return
+         }
+         signedIn(typeof body.name === "string" ? body.name : name.value, fetchBooks)
+         finish(true)
+       } catch {
+-        if (!closed) error.textContent = "Unable to sign in. Please try again."
++        if (!closed) error.textContent = BOOKS_SIGN_IN_FAILED_LINE
+       } finally {
+         submit.disabled = false
+       }
+     }
+-    form.append(title, nameLabel, codeLabel, error, submit, close)
++    form.append(title, lead, nameLabel, codeLabel, error, submit, close)
+     overlay.append(form)
+     document.body.append(overlay)
+     name.focus()

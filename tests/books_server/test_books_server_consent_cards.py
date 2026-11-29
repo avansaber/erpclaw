@@ -1,0 +1,304 @@
+"""The hosted-model consent, fixed.
+
+Every consent card leads with the decided paragraph, with the route's
+model and provider filled in by code; Muse keeps its own facts below it.
+A request that names no model is refused (``route_unknown``) with no
+consent card and no data; a model change in a session needs the new route's
+own consent. The handshake text holds no books data on books without the
+demo mark. ``get_approval_status`` checks the consent first. The
+consent card waits for "another person" when the person may not approve it,
+and never ends a card that waits in the same conversation. Marked books (the
+customer instance) do not change.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from mcp import Client
+from sqlalchemy import select
+
+from erpclaw_books_server import text as text_mod
+from erpclaw_core import administration, approvals, door
+from erpclaw_core import models as m
+from erpclaw_core.common import Refusal
+from erpclaw_core.hosted_consent import (TEXT, consent_matches_route, live_consent,
+                                          route_for_request, route_is_unknown)
+from erpclaw_core.plugins import REGISTRY
+from test_books_server_helpers import build_open, conv_id, meta, tool_payload
+from test_books_server_route_consent import (_call, _company_id, _route_meta,
+                                             _sign_in_owner, _unmark)
+
+MUSE_ROUTE = "muse/muse-spark-1.3"
+ANTHROPIC_ROUTE = "anthropic/claude-sonnet-5-5"
+OPENROUTER_ROUTE = "openrouter/qwen/qwen3.5-9b"
+PLACEHOLDER_HOST = "models.example.invalid"
+BOOKS_DATA = ("Stark", "USD", "4870", "3170", "INV-")
+
+ANTHROPIC_PARAGRAPH = (
+    "To answer you, Claude Sonnet 5.5 from Anthropic reads the parts of your books that each "
+    "question needs: names, amounts, dates and documents. Anthropic is a separate company, and "
+    "its own terms apply to that data. Nothing goes to Anthropic until you approve. You can "
+    "withdraw this consent at any time.")
+MUSE_PARAGRAPH = (
+    "To answer you, muse-spark-1.3 from Meta reads the parts of your books that each question "
+    "needs: names, amounts, dates and documents. Meta is a separate company, and its own terms "
+    "apply to that data. Nothing goes to Meta until you approve. You can withdraw this consent "
+    "at any time.")
+
+
+@pytest.fixture
+def real_books(engine, monkeypatch):
+    monkeypatch.delenv("ERPCLAW_TODAY", raising=False)
+    _unmark(engine)
+    return engine
+
+
+async def _metric(client, session, route):
+    return tool_payload(await client.call_tool(
+        "get_metric", {"metric": "receivables"}, meta=_route_meta(session, route)))
+
+
+async def _approve(app, cookies, token) -> dict:
+    status, _, payload = await _call(app, "GET", f"/api/cards/{token}", None, cookies)
+    assert status == 200, payload.decode()
+    shown = json.loads(payload.decode())
+    status, _, payload = await _call(
+        app, "POST", f"/api/cards/{token}/yes",
+        {"csrf": cookies["erpclaw_csrf"], "version": shown["version"]}, cookies)
+    assert status == 200, payload.decode()
+    return json.loads(payload.decode())
+
+
+def _token(out: dict) -> str:
+    return out["link"].rsplit("/a/", 1)[1]
+
+
+def _approval_status(engine, card_id: str) -> str:
+    with engine.connect() as conn:
+        return conn.execute(select(m.approval.c.status).where(m.approval.c.id == card_id)).scalar_one()
+
+
+def _consent_cards(built, session):
+    return [c for c in built.store._cards.values()
+            if c.action == "consent_hosted_model" and c.conversation_id == conv_id(session)]
+
+
+# --- the card's words ------------------------------------------------------
+
+
+@pytest.mark.parametrize("route,first", [(ANTHROPIC_ROUTE, ANTHROPIC_PARAGRAPH), (MUSE_ROUTE, MUSE_PARAGRAPH)])
+def test_every_consent_card_leads_with_the_decided_paragraph(real_books, route, first):
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            out = await _metric(client, "s-words", route)
+        assert out["kind"] == "card_waits" and out["action"] == "consent_hosted_model", out
+        (card,) = _consent_cards(built, "s-words")
+        books = [entry["text"] for entry in card.card["books"]]
+        assert books[0] == first
+        assert not any(PLACEHOLDER_HOST in entry for entry in books)
+        assert TEXT["unreviewed"] not in books
+        if route == MUSE_ROUTE:
+            assert books[1:] == [TEXT[k] for k in ("recipient", "sharing", "standard_training", "third_party",
+                                                   "guard", "undo", "private", "unknown_retention")]
+            assert ["Details", "api.meta.ai, muse-spark-1.3, muse"] in [
+                [row["label"], row["value"]] for row in card.card["rows"]]
+        else:
+            assert books[1:] == [TEXT[k] for k in ("guard", "undo", "private", "unknown_retention")]
+
+    asyncio.run(scenario())
+
+
+def test_a_non_muse_consent_card_never_shows_the_placeholder_host(real_books):
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            await _metric(client, "s-host", ANTHROPIC_ROUTE)
+        (card,) = _consent_cards(built, "s-host")
+        assert PLACEHOLDER_HOST not in json.dumps(card.card)
+
+    asyncio.run(scenario())
+
+
+# --- the route the chat program sends ----------------------------------------
+
+
+def test_the_unknown_route_is_never_made_or_accepted(engine):
+    unknown = route_for_request(None, None)
+    assert route_is_unknown(unknown)
+    assert route_is_unknown(route_for_request("anthropic", ""))
+    assert not route_is_unknown(route_for_request("anthropic", "claude-sonnet-5-5"))
+    assert not consent_matches_route(dict(unknown, status="live"), unknown)
+    with pytest.raises(Refusal) as refused:
+        approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(unknown))
+    assert refused.value.code == "consent_unavailable"
+
+
+@pytest.mark.parametrize("tool,args", [("get_metric", {"metric": "receivables"}),
+                                       ("get_approval_status", {}),
+                                       ("add_customer", {"name": "No Route Customer"})])
+def test_a_request_with_no_route_gets_route_unknown_and_nothing_else(real_books, tool, args):
+    with real_books.connect() as conn:
+        before = conn.execute(select(m.approval.c.id)).scalars().all()
+
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False, link_request="off")
+        async with Client(built.mcp_server, mode="legacy") as client:
+            out = tool_payload(await client.call_tool(tool, dict(args), meta=meta("s-none")))
+        assert out == {"kind": "refusal", "action": tool, "code": "route_unknown", "field": None,
+                       "text": "The chat program did not name its model, so the books cannot answer.",
+                       "choices": [], "next_action": None}
+        assert len(built.store) == 0
+
+    asyncio.run(scenario())
+    with real_books.connect() as conn:
+        assert conn.execute(select(m.approval.c.id)).scalars().all() == before
+
+
+def test_a_model_change_in_a_session_needs_the_new_routes_own_consent(real_books):
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            first = await _metric(client, "s-switch", ANTHROPIC_ROUTE)
+            cookies = await _sign_in_owner(real_books, built.app)
+            assert (await _approve(built.app, cookies, _token(first)))["state"] == "posted"
+            reads = await _metric(client, "s-switch", ANTHROPIC_ROUTE)
+            assert reads["kind"] == "read" and reads["data"]["value"] == "4870.00", reads
+            switched = await _metric(client, "s-switch", OPENROUTER_ROUTE)
+            assert switched["kind"] == "card_waits", switched
+            assert switched["action"] == "consent_hosted_model" and switched["link"] != first["link"]
+            assert not any(secret in json.dumps(switched) for secret in BOOKS_DATA)
+            newest = [c for c in _consent_cards(built, "s-switch") if c.state == "waits"]
+            assert [(c.card["fields"]["provider"], c.card["fields"]["model_id"]) for c in newest] == [
+                ("openrouter", "qwen/qwen3.5-9b")]
+            back = await _metric(client, "s-switch", ANTHROPIC_ROUTE)
+            assert back["kind"] == "read", back
+        with real_books.connect() as conn:
+            consent = live_consent(conn, _company_id(real_books), route_for_request("anthropic", "claude-sonnet-5-5"))
+            assert consent_matches_route(consent, route_for_request("anthropic", "claude-sonnet-5-5"))
+            assert not consent_matches_route(consent, route_for_request("openrouter", "qwen/qwen3.5-9b"))
+
+    asyncio.run(scenario())
+
+
+# --- the handshake ---------------------------------------------------------
+
+
+def test_the_handshake_on_real_books_holds_no_books_data(real_books):
+    assert text_mod.build(real_books) == text_mod.TOOLS
+
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            said = client.instructions
+        assert said == text_mod.TOOLS
+        info = door.books(real_books)
+        for value in (info["company"], info["currency"], info["today"], *BOOKS_DATA):
+            assert value not in said
+
+    asyncio.run(scenario())
+
+
+def test_the_handshake_on_marked_books_keeps_todays_text(engine, monkeypatch):
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
+    expected = ("Books of Stark Manufacturing. Currency: USD. Books date: 2026-11-15. "
+                "A read tool answers at once. A change tool prepares a card, "
+                "and a signed-in person answers it on the card page.")
+    assert door.books_marked(engine) is True
+    assert text_mod.build(engine) == expected
+
+    async def scenario():
+        built = build_open(engine, door.person(engine), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            assert client.instructions == expected
+            out = tool_payload(await client.call_tool(
+                "get_approval_status", {}, meta=meta("s-marked")))
+            assert out == {"kind": "card_status", "status": "none"}
+            none = tool_payload(await client.call_tool(
+                "get_metric", {"metric": "receivables"}, meta=meta("s-marked")))
+            assert none["kind"] == "read", none
+        assert len(built.store) == 0
+
+    asyncio.run(scenario())
+
+
+# --- get_approval_status --------------------------------------------------------
+
+
+def test_the_status_tool_checks_the_consent_first(real_books):
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            out = tool_payload(await client.call_tool(
+                "get_approval_status", {}, meta=_route_meta("s-status", ANTHROPIC_ROUTE)))
+            assert out["kind"] == "card_waits" and out["action"] == "consent_hosted_model", out
+            assert out["waits_for"] == "you" and out["link"]
+            again = tool_payload(await client.call_tool(
+                "get_approval_status", {}, meta=_route_meta("s-status", ANTHROPIC_ROUTE)))
+            assert again == out
+            assert len(_consent_cards(built, "s-status")) == 1
+            cookies = await _sign_in_owner(real_books, built.app)
+            assert (await _approve(built.app, cookies, _token(out)))["state"] == "posted"
+            status = tool_payload(await client.call_tool(
+                "get_approval_status", {}, meta=_route_meta("s-status", ANTHROPIC_ROUTE)))
+            assert status["kind"] == "card_status" and status["status"] == "answered", status
+            assert status["outcome"]["kind"] == "posted"
+
+    asyncio.run(scenario())
+
+
+# --- the consent card's wait ------------------------------------------------------
+
+
+def test_a_person_who_may_not_approve_waits_for_another_person(real_books):
+    with real_books.begin() as conn:
+        company = conn.execute(select(m.company.c.id)).scalar_one()
+        administration.add_principal(conn, "Mgr", ["view", "draft", "approve", "post"], [company])
+
+    async def scenario():
+        mgr = door.person(real_books, "Mgr")
+        built = build_open(real_books, mgr, open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            out = await _metric(client, "s-mgr", MUSE_ROUTE)
+            assert out == {"kind": "card_waits", "action": "consent_hosted_model",
+                           "waits_for": "another person",
+                           "text": "The card is ready. It waits for a person who may approve it."}
+            again = tool_payload(await client.call_tool(
+                "get_approval_status", {}, meta=_route_meta("s-mgr", MUSE_ROUTE)))
+            assert again == out
+        assert len(_consent_cards(built, "s-mgr")) == 1
+        owner_built = build_open(real_books, door.person(real_books), open_page=False)
+        async with Client(owner_built.mcp_server, mode="legacy") as client:
+            mine = await _metric(client, "s-owner", MUSE_ROUTE)
+        assert mine["waits_for"] == "you" and mine["link"]
+
+    asyncio.run(scenario())
+
+
+def test_the_consent_card_never_ends_a_card_that_waits_in_the_conversation(real_books):
+    async def scenario():
+        built = build_open(real_books, door.person(real_books), open_page=False, link_request="off")
+        async with Client(built.mcp_server, mode="legacy") as client:
+            first = await _metric(client, "s-both", ANTHROPIC_ROUTE)
+            cookies = await _sign_in_owner(real_books, built.app)
+            assert (await _approve(built.app, cookies, _token(first)))["state"] == "posted"
+            change = tool_payload(await client.call_tool(
+                "add_customer", {"name": "Both Wait Customer"},
+                meta=_route_meta("s-both", ANTHROPIC_ROUTE)))
+            assert change["kind"] == "card_waits" and change["action"] == "add_customer", change
+            consent = await _metric(client, "s-both", OPENROUTER_ROUTE)
+            assert consent["kind"] == "card_waits" and consent["action"] == "consent_hosted_model"
+            assert consent["link"] != change["link"]
+            waiting = {c.action: c for c in built.store._cards.values()
+                       if c.conversation_id == conv_id("s-both") and c.state == "waits"}
+            assert set(waiting) == {"add_customer", "consent_hosted_model"}
+            for card in waiting.values():
+                assert _approval_status(real_books, card.card_id) == "pending"
+            assert (await _approve(built.app, cookies, _token(change)))["state"] == "posted"
+            assert _approval_status(real_books, waiting["consent_hosted_model"].card_id) == "pending"
+            assert waiting["consent_hosted_model"].state == "waits"
+            # Approving this second route waits on one live consent per company and route.
+
+    asyncio.run(scenario())

@@ -1,0 +1,32 @@
+"""Expenses plugin: record a spend that is already paid."""
+from erpclaw_core.contracts import WriteContract
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.plugins import Plugin
+
+from . import numbers
+from . import tables as t
+from .expenses import (NAME, RecordExpenseInput, commit_expense, expense_by_key, preview_expense,
+                       read_set_expense)
+
+MANIFEST = Manifest(
+    name="expenses", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-expenses",
+    licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
+    engine=">=0.0.2", after_core_revision="0026", depends={}, conflicts=[],
+    owned_tables=[t.expense.name],
+    contracts={NAME: "write"}, calls=[],
+    events=Events(emits=[], consumes=[]), slots={}, voucher_types=["supplier_expense"],
+    capabilities=Capabilities(network=[], files=[]), metrics=[],
+    services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect)],
+)
+PLUGIN = Plugin(
+    manifest=MANIFEST, kind="business-module",
+    contracts=[
+        WriteContract(NAME, "expenses", "write",
+                 "Record a spend that is already paid, under an expense account. You may choose the expense "
+                 "account that fits the owner's words; the card shows it.", RecordExpenseInput,
+                 preview=preview_expense, commit=commit_expense, find_by_operation_key=expense_by_key,
+                 read_set=read_set_expense, amounts=("amount",),
+                 moves_money=True),
+    ],
+    services=[numbers.SERVICE],
+    title="Expenses", adds="Record a spend that is already paid.", sends="")

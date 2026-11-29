@@ -1,0 +1,212 @@
+diff --git a/packages/core/src/session/runner/erpclaw-step-limit.ts b/packages/core/src/session/runner/erpclaw-step-limit.ts
+new file mode 100644
+index 0000000000..a95ea039cf
+--- /dev/null
++++ b/packages/core/src/session/runner/erpclaw-step-limit.ts
+@@ -0,0 +1,49 @@
++export * as ErpclawStepLimit from "./erpclaw-step-limit.js"
++
++// ERPClaw: the end of a turn at the agent step limit, and the key
++// filter for the provider error log.
++//
++// (1) The step-limit request keeps the tools with the choice off (llm.ts),
++// and the step refuses a tool call on it before it runs (step.ts), so the
++// books are safe. Some models answer that request with a tool call and no
++// text; then the turn ends with the one plain sentence STEP_LIMIT_TEXT
++// (llm.ts), as a typed error the page shows as it is, the way the
++// books-ready line shows. A step-limit step with text ends as today.
++//
++// (2) The provider error log (step.ts) keeps the error's type and status
++// and writes its text through withoutKeys, which drops anything shaped
++// like a key. The shapes are characters only (a fixed prefix with the
++// value after it, or a long unbroken run of key characters), never words
++// of the text.
++
++/** The one plain sentence the person sees when the step-limit step ends without any text. */
++export const STEP_LIMIT_TEXT =
++  "I stopped here because this request took too many steps. Nothing more was changed. Please ask again in smaller parts."
++
++/** The session error type of that sentence: not a model provider's error, so it shows as it is. */
++export const STEP_LIMIT_TYPE = "erpclaw.step-limit"
++
++/** What anything shaped like a key becomes in the provider error log. */
++export const KEY_REPLACEMENT = "[redacted]"
++
++// A key that starts with the `sk-` shape runs to the next space.
++const SK_KEY = /sk-[^\s]*/g
++
++// A bearer credential: the scheme shape and the unbroken value after it.
++const BEARER_KEY = /Bearer[ \t]+[^\s]+/g
++
++// Any other long unbroken run of key characters. Ordinary error text has
++// no run this long without a space; keys, tokens and hashes do.
++const LONG_KEY = /[A-Za-z0-9_\-.+=]{32,}/g
++
++/**
++ * The provider error text without anything shaped like a key: an `sk-`
++ * value, a `Bearer` value, or any other long unbroken run of key
++ * characters. Character shapes only, never words; ordinary text stays.
++ */
++export function withoutKeys(text: string): string {
++  return text
++    .replace(SK_KEY, KEY_REPLACEMENT)
++    .replace(BEARER_KEY, KEY_REPLACEMENT)
++    .replace(LONG_KEY, KEY_REPLACEMENT)
++}
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index a2ea4903c7..116066b853 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -36,6 +36,7 @@ import { PluginHooks } from "../../plugin/hooks.js"
+ import { MAX_STEPS_PROMPT } from "./max-steps.js"
+ import { Mcp } from "../../mcp/index.js"
+ import { ErpclawBooksReady } from "./erpclaw-books-ready.js"
++import { ErpclawStepLimit } from "./erpclaw-step-limit.js"
+ 
+ const CONTINUE_AFTER_OUTPUT_LIMIT =
+   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+@@ -365,6 +366,17 @@ const layer = Layer.effect(
+         retryAttempt = undefined
+         const completed = yield* SessionStep.Outcome.$match(outcome, {
+           Completed: Effect.fnUntraced(function* (outcome) {
++            // ERPClaw: the step-limit step ended without any text
++            // from the model (its tool call, if any, was refused before it
++            // ran), so the turn ends with the one plain sentence. A
++            // step-limit step with text ends as today.
++            if (stepLimitReached && !outcome.needsContinuation && outcome.hasText !== true)
++              return yield* new StepFailedError({
++                error: {
++                  type: ErpclawStepLimit.STEP_LIMIT_TYPE,
++                  message: ErpclawStepLimit.STEP_LIMIT_TEXT,
++                },
++              })
+             // The Session is about to go idle, which leaves the background summary time to finish.
+             if (!outcome.needsContinuation)
+               yield* compaction.precompute(
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index 6ab47e4152..e09d89f93f 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -25,10 +25,14 @@ import { toSessionError } from "../to-session-error.js"
+ import { SessionUsage } from "../usage.js"
+ import { SessionRunnerModel } from "./model.js"
+ import { createLLMEventPublisher } from "./publish-llm-event.js"
++import { ErpclawStepLimit } from "./erpclaw-step-limit.js"
+ import { SessionRunnerRetry } from "./retry.js"
+ 
+ export type Outcome = Data.TaggedEnum<{
+-  Completed: { readonly needsContinuation: boolean }
++  // ERPClaw: `hasText` tells whether the model's answer held any
++  // text. It stays absent without text, so a completed step without text
++  // keeps its shape.
++  Completed: { readonly needsContinuation: boolean; readonly hasText?: boolean }
+   Retry: {
+     readonly error: SessionError.Error
+     readonly decision: SessionRunnerRetry.Decision
+@@ -80,6 +84,11 @@ export const make = Effect.gen(function* () {
+     const pendingStartSnapshot = yield* snapshots.capture().pipe(Effect.forkScoped)
+     const started = yield* Clock.currentTimeMillis
+     let firstOutputAt: number | undefined
++    // ERPClaw: whether the model's answer held any text. The turn
++    // ends with the step-limit sentence when the step-limit step held no text.
++    let stepText = false
++    const completedStep = (needsContinuation: boolean) =>
++      stepText ? Outcome.Completed({ needsContinuation, hasText: true }) : Outcome.Completed({ needsContinuation })
+     const modelAttributes = {
+       "gen_ai.provider.name": input.model.ref.providerID,
+       "gen_ai.request.model": input.model.ref.id,
+@@ -140,6 +149,10 @@ export const make = Effect.gen(function* () {
+           // Wait here, where cancellation still works, rather than inside the uninterruptible publish.
+           if (!publisher.hasStarted()) yield* Fiber.join(pendingStartSnapshot)
+           yield* publisher.publish(event)
++          // ERPClaw: some text arrived; reasoning and tool
++          // calls are not the answer's text.
++          if (event.type === "text-delta" && event.text !== "") stepText = true
++          if (event.type === "text-end" && event.text !== "") stepText = true
+           if (firstOutputAt === undefined && publisher.record().outputStarted)
+             firstOutputAt = yield* Clock.currentTimeMillis
+           if (event.type !== "tool-call" || event.providerExecuted) return
+@@ -222,13 +235,14 @@ export const make = Effect.gen(function* () {
+         const llmError = llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined
+         // ERPClaw: the web app shows a fixed plain text for each
+         // provider error kind; the provider's own text goes to this log.
++        // ERPClaw: without anything shaped like a key.
+         if (llmError)
+           yield* Effect.logWarning("model provider error", {
+             sessionID: input.sessionID,
+             model: input.model.ref,
+             type: llmError.type,
+             status: llmError.status,
+-            text: llmError.message,
++            text: ErpclawStepLimit.withoutKeys(llmError.message),
+           })
+         const tokens = recorded.finish?.usage
+         yield* Effect.annotateCurrentSpan({
+@@ -329,7 +343,7 @@ export const make = Effect.gen(function* () {
+ 
+         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
+         if (tools.declines.length > 0) {
+-          if (input.isLocationClosed()) return Outcome.Completed({ needsContinuation: true })
++          if (input.isLocationClosed()) return completedStep(true)
+           return yield* Effect.interrupt
+         }
+         if (tools.interrupted && tools.failure) return yield* Effect.failCause(tools.failure)
+@@ -337,7 +351,7 @@ export const make = Effect.gen(function* () {
+         if (record.failure) return yield* new StepFailedError({ error: record.failure })
+         const needsContinuation = input.prepared.request.toolChoice?.type !== "none" && record.needsContinuation
+         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })
+-        return Outcome.Completed({ needsContinuation })
++        return completedStep(needsContinuation)
+       }),
+     )
+   }, Effect.scoped)
+diff --git a/packages/core/test/erpclaw-step-limit.test.ts b/packages/core/test/erpclaw-step-limit.test.ts
+new file mode 100644
+index 0000000000..92901ebb34
+--- /dev/null
++++ b/packages/core/test/erpclaw-step-limit.test.ts
+@@ -0,0 +1,44 @@
++// ERPClaw: the step-limit sentence is the one fixed text of the
++// step, and the key filter drops key-shaped runs from provider error
++// text while ordinary text stays.
++import { describe, expect, test } from "bun:test"
++import { ErpclawStepLimit } from "../src/session/runner/erpclaw-step-limit"
++
++describe("ERPClaw step limit", () => {
++  test("the sentence is the fixed one, with its own type", () => {
++    expect(ErpclawStepLimit.STEP_LIMIT_TEXT).toBe(
++      "I stopped here because this request took too many steps. Nothing more was changed. Please ask again in smaller parts.",
++    )
++    expect(ErpclawStepLimit.STEP_LIMIT_TYPE).toBe("erpclaw.step-limit")
++    expect(ErpclawStepLimit.STEP_LIMIT_TYPE.startsWith("provider.")).toBe(false)
++  })
++
++  test("the filter drops a made-up sk- key", () => {
++    const text = ErpclawStepLimit.withoutKeys(
++      "activation failed for sk-test-not-a-real-key-000, please try again",
++    )
++    expect(text).not.toContain("sk-test-not-a-real-key-000")
++    expect(text).toContain("activation failed for")
++    expect(text).toContain("please try again")
++  })
++
++  test("the filter drops a made-up Bearer value", () => {
++    const text = ErpclawStepLimit.withoutKeys("denied: Bearer test-not-a-real-value-000 (expired)")
++    expect(text).not.toContain("test-not-a-real-value-000")
++    expect(text).toContain("denied:")
++    expect(text).toContain("(expired)")
++  })
++
++  test("the filter drops a long key-like run", () => {
++    const run = "7f3a9cQmZtYx".repeat(4)
++    const text = ErpclawStepLimit.withoutKeys(`token mismatch near ${run}, please try again`)
++    expect(text).not.toContain(run)
++    expect(text).toContain("token mismatch near")
++    expect(text).toContain("please try again")
++  })
++
++  test("the filter keeps ordinary error text", () => {
++    const text = "Rate limit reached for requests. Provider request failed with HTTP 429."
++    expect(ErpclawStepLimit.withoutKeys(text)).toBe(text)
++  })
++})

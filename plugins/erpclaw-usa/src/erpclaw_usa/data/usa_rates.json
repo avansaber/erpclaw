@@ -1,0 +1,12 @@
+[
+  {"name": "Ohio 5.75%", "rate": "5.75", "state": "Ohio", "source": null, "checked_on": null},
+  {"name": "California 7.25%", "rate": "7.25", "state": "California", "source": null, "checked_on": null},
+  {"name": "Texas 6.25%", "rate": "6.25", "state": "Texas", "source": null, "checked_on": null},
+  {"name": "New York 4%", "rate": "4", "state": "New York", "source": null, "checked_on": null},
+  {"name": "Wisconsin 5%", "rate": "5", "state": "Wisconsin", "source": null, "checked_on": null},
+  {"name": "Florida 6%", "rate": "6", "state": "Florida", "source": null, "checked_on": null},
+  {"name": "Indiana 7%", "rate": "7", "state": "Indiana", "source": null, "checked_on": null},
+  {"name": "New Jersey 6.625%", "rate": "6.625", "state": "New Jersey", "source": null, "checked_on": null},
+  {"name": "Minnesota 6.875%", "rate": "6.875", "state": "Minnesota", "source": null, "checked_on": null},
+  {"name": "US ST 0%", "rate": "0", "state": null, "source": null, "checked_on": null}
+]

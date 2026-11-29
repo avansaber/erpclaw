@@ -1,0 +1,250 @@
+"""Aged payables: per supplier and per bill what is owed, bucketed by lateness.
+
+The mirror of aged receivables for suppliers: submitted bills joined to their
+payable item, plus opening and delivery payable items counted as bills dated at
+their posting date. Read with SELECT only. Nothing posts.
+
+Every figure is books money: a bill in another currency counts at its open
+amount in the books (`functional_outstanding`), its own figure named beside
+it, so the total is what the payable account holds.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from erpclaw_core import masters
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx
+from erpclaw_core.contracts import Result, Shown
+from erpclaw_core.money import fmt, quantize, to_decimal
+from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
+
+from erpclaw_reports import shared
+
+REPORT_NAME = "aged_payables"
+TITLE = "Aged payables"
+
+BUCKETS = ("current", "1_30", "31_60", "61_90", "over_90")
+LABELS = {
+    "current": "current",
+    "1_30": "1-30 days",
+    "31_60": "31-60 days",
+    "61_90": "61-90 days",
+    "over_90": "over 90 days",
+}
+OTHER_SOURCES = ("opening", "stock_goods_received")
+ZERO = Decimal("0")
+
+
+def _bucket(age_days: int) -> str:
+    if age_days <= 0:
+        return "current"
+    if age_days <= 30:
+        return "1_30"
+    if age_days <= 60:
+        return "31_60"
+    if age_days <= 90:
+        return "61_90"
+    return "over_90"
+
+
+def _money(value: Decimal, currency: str) -> str:
+    return format(quantize(value, currency), "f")
+
+
+def _undone(ctx: Ctx, voucher_type: str, as_of) -> set[str]:
+    """The documents of `voucher_type` whose posting a reversal dated on or before `as_of` undid. A reversal
+    dated later does not count yet."""
+    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
+    return set(ctx.conn.execute(select(original.c.voucher_id).join(
+        reversal, (reversal.c.company_id == original.c.company_id)
+        & (reversal.c.reverses_posting_id == original.c.id)).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == voucher_type,
+        reversal.c.posting_date <= as_of)).scalars())
+
+
+def _posted(ctx: Ctx, voucher_type: str, as_of) -> set[str]:
+    """The documents of `voucher_type` with a posting dated on or before `as_of`."""
+    p = m.posting
+    return set(ctx.conn.execute(select(p.c.voucher_id).where(
+        p.c.company_id == ctx.company_id, p.c.voucher_type == voucher_type,
+        p.c.posting_date <= as_of)).scalars())
+
+
+def build(ctx: Ctx, inp) -> Result:
+    if inp.period is not None:
+        shared.resolve_period(ctx, inp)
+    as_of, capped = shared.resolve_as_of(ctx, inp)
+    asked = inp.as_of
+    supplier = None
+    if inp.supplier is not None:
+        supplier = masters.find_supplier(ctx, inp.supplier)
+
+    sp = supplier_payable
+    party = m.party
+    cols = (sp.c.id, sp.c.source_id, sp.c.posting_id, sp.c.posting_date, sp.c.due_date,
+            sp.c.amount, sp.c.functional_amount, sp.c.currency,
+            sp.c.source_type, sp.c.source_number, party.c.name.label("supplier_name"))
+    # No join to the bills table: a "supplier_bill" payable item opens only when
+    # its bill is submitted, so drafts never appear here. The item carries the
+    # bill number, dates and totals; core tables are all this reads.
+    bill_q = (select(*cols)
+              .join(party, (party.c.company_id == sp.c.company_id)
+                    & (party.c.id == sp.c.supplier_id))
+              .where(sp.c.company_id == ctx.company_id,
+                     sp.c.source_type == "supplier_bill",
+                     sp.c.posting_date <= as_of))
+    other_q = (select(*cols)
+               .join(party, (party.c.company_id == sp.c.company_id)
+                     & (party.c.id == sp.c.supplier_id))
+               .where(sp.c.company_id == ctx.company_id,
+                      sp.c.source_type.in_(OTHER_SOURCES),
+                      sp.c.posting_date <= as_of))
+    if supplier is not None:
+        bill_q = bill_q.where(sp.c.supplier_id == supplier["id"])
+        other_q = other_q.where(sp.c.supplier_id == supplier["id"])
+    found = (list(ctx.conn.execute(bill_q).mappings())
+             + list(ctx.conn.execute(other_q).mappings()))
+
+    # A payable counts when its own posting still stood on the date: a reversal dated on or before it takes
+    # the item out, one dated later does not count yet. Bills are reversed by cancel_bill
+    # (supplier_bill:reversal); deliveries are reversed too.
+    undone_bill = _undone(ctx, "supplier_bill", as_of)
+    undone_delivery = _undone(ctx, "stock_goods_received", as_of)
+    opening_ids = [r["posting_id"] for r in found
+                   if r["source_type"] == "opening" and r["posting_id"] is not None]
+    undone_opening: set[str] = set()
+    if opening_ids:
+        undone_opening = set(ctx.conn.execute(select(m.posting.c.reverses_posting_id).where(
+            m.posting.c.company_id == ctx.company_id,
+            m.posting.c.reverses_posting_id.in_(opening_ids),
+            m.posting.c.posting_date <= as_of)).scalars())
+    live_items = []
+    for row in found:
+        if row["source_type"] == "supplier_bill" and row["source_id"] in undone_bill:
+            continue
+        if row["source_type"] == "stock_goods_received" and row["source_id"] in undone_delivery:
+            continue
+        if row["source_type"] == "opening" and row["posting_id"] in undone_opening:
+            continue
+        live_items.append(row)
+
+    # Each payable's open amount at the date is its total less what stood against it on it: allocations of
+    # payments posted on or before it and not reversed by then, in its own currency and in books money.
+    pay_q = select(supplier_payment.c.id).where(supplier_payment.c.company_id == ctx.company_id,
+                                                supplier_payment.c.posting_date <= as_of)
+    if supplier is not None:
+        pay_q = pay_q.where(supplier_payment.c.supplier_id == supplier["id"])
+    payment_ids = list(ctx.conn.execute(pay_q).scalars())
+    posted = _posted(ctx, "supplier_payment", as_of)
+    undone = _undone(ctx, "supplier_payment", as_of)
+    live = [pid for pid in payment_ids if pid in posted and pid not in undone]
+    paid: dict[str, list[Decimal]] = {}
+    if live:
+        alloc = supplier_payment_allocation
+        for r in ctx.conn.execute(select(alloc.c.payable_id, alloc.c.amount,
+                                         alloc.c.functional_amount).where(
+                alloc.c.company_id == ctx.company_id, alloc.c.payment_id.in_(live))).mappings():
+            sums = paid.setdefault(r["payable_id"], [ZERO, ZERO])
+            sums[0] += to_decimal(r["amount"])
+            sums[1] += to_decimal(r["functional_amount"])
+
+    detail = []
+    for row in live_items:
+        taken, taken_functional = paid.get(row["id"], [ZERO, ZERO])
+        own = to_decimal(row["amount"]) - taken
+        out = to_decimal(row["functional_amount"]) - taken_functional
+        if own == 0 and out == 0:
+            continue
+        age_date = row["due_date"] or row["posting_date"]
+        age_days = (as_of - age_date).days
+        currency = row["currency"] or ctx.currency
+        foreign = {}
+        if currency != ctx.currency:
+            foreign = {"transaction_currency": currency, "transaction_outstanding": _money(own, currency),
+                       "_own_shown": f"{fmt(own, currency)} {currency}"}
+        detail.append({
+            "supplier": row["supplier_name"],
+            "bill": row["source_number"],
+            "source_type": row["source_type"],
+            "due_date": row["due_date"].isoformat() if row["due_date"] else None,
+            "posting_date": row["posting_date"].isoformat(),
+            "age_days": age_days,
+            "outstanding": _money(out, ctx.currency),
+            "bucket": _bucket(age_days),
+            **foreign,
+            "_out": out,
+            "_due": row["due_date"],
+            "_posting": row["posting_date"],
+        })
+    detail.sort(key=lambda d: (-d["age_days"], -d["_out"], d["bill"]))
+
+    buckets: dict[str, Decimal] = {b: ZERO for b in BUCKETS}
+    for d in detail:
+        buckets[d["bucket"]] += d["_out"]
+    total = sum((d["_out"] for d in detail), ZERO)
+
+    supplier_name = supplier["name"] if supplier is not None else None
+    if not detail:
+        text = shared.zero_text()
+        if capped and asked is not None:
+            text = f"{text} Asked {asked:%d %b %Y}, answered as of today {as_of:%d %b %Y}."
+        data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
+                "supplier": supplier_name, "total": _money(ZERO, ctx.currency),
+                "buckets": {b: _money(ZERO, ctx.currency) for b in BUCKETS},
+                "rows": [], "subtotals": [],
+                "total_row": {"supplier": "Total", "total": _money(ZERO, ctx.currency)}}
+        return Result(text, data)
+
+    sh = Shown(ctx.currency)
+    total_shown = sh.amount(total, "total", "owed")
+    figures = [total_shown]
+    parts = []
+    for name in BUCKETS:
+        if buckets[name] != 0:
+            shown = sh.amount(buckets[name], "row", LABELS[name])
+            figures.append(shown)
+            parts.append(f"{shown} {LABELS[name]}")
+    if capped and asked is not None:
+        head = (f"{total_shown} owed at {as_of:%d %b %Y} "
+                f"(today; you asked for {asked:%d %b %Y}): {', '.join(parts)}.")
+    else:
+        head = f"{total_shown} owed at {as_of:%d %b %Y}: {', '.join(parts)}."
+    lines = [head]
+    visible = detail[:8]
+    for d in visible:
+        shown = sh.amount(d["_out"], "outstanding", d["bill"])
+        figures.append(shown)
+        if "_own_shown" in d:
+            shown = f"{shown} ({d['_own_shown']})"
+        if d["age_days"] > 0:
+            age_phrase = f"{d['age_days']} days late"
+        elif d["age_days"] == 0:
+            age_phrase = "due today"
+        else:
+            age_phrase = f"due in {-d['age_days']} days"
+        if d["_due"] is not None:
+            date_phrase = f"due {d['_due']:%d %b %Y}"
+        else:
+            date_phrase = f"dated {d['_posting']:%d %b %Y}"
+        lines.append(f"  {d['bill']} {d['supplier']}  {shown} {age_phrase} ({date_phrase})")
+    tail_line = shared.tail(len(detail), len(visible))
+    if tail_line:
+        lines.append(tail_line)
+
+    sub: dict[str, Decimal] = {}
+    for d in detail:
+        sub[d["supplier"]] = sub.get(d["supplier"], ZERO) + d["_out"]
+    rows = [{k: d[k] for k in ("supplier", "bill", "source_type", "due_date", "posting_date", "age_days",
+                               "outstanding", "bucket", "transaction_currency", "transaction_outstanding")
+             if k in d} for d in detail]
+    data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
+            "supplier": supplier_name, "total": _money(total, ctx.currency),
+            "buckets": {b: _money(buckets[b], ctx.currency) for b in BUCKETS},
+            "rows": rows,
+            "subtotals": [{"supplier": name, "total": _money(sub[name], ctx.currency)}
+                          for name in sorted(sub)],
+            "total_row": {"supplier": "Total", "total": _money(total, ctx.currency)}}
+    return Result("\n".join(lines), data, figures, sh.amounts)

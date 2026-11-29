@@ -1,0 +1,865 @@
+diff --git a/packages/app/src/session/erpclaw-books-panel.tsx b/packages/app/src/session/erpclaw-books-panel.tsx
+new file mode 100644
+index 0000000000..8b90a9333d
+--- /dev/null
++++ b/packages/app/src/session/erpclaw-books-panel.tsx
+@@ -0,0 +1,186 @@
++// ERPClaw: the Books panel on the right side of the conversation.
++// It shows whether the books changed in this conversation and each document
++// that a posted card touched in it: its type, number, status and total, each
++// exactly as the books server gave it (session-ui erpclaw-books-panel.ts).
++// It reads this conversation's loaded messages, the card JSON the dock
++// fetched and what the panel kept; it makes no request of its own. The
++// person can fold it; the fold is kept in this browser.
++//
++// It reuses opencode's own panel frame (SessionPanelFrame, the frame of the
++// conversation) and icon button. opencode's side region is not used: it holds
++// only the panels of the built-in GUI plugins, which the allow list keeps to the
++// session context and the sources.
++import { For, Show, createEffect, createMemo } from "solid-js"
++import type { SessionMessageInfo } from "@opencode/client/promise"
++import { Icon } from "@opencode/ui/icon"
++import { IconButton } from "@opencode/ui/icon-button"
++import {
++  BOOKS_PANEL_CHANGED,
++  BOOKS_PANEL_DOCUMENTS,
++  BOOKS_PANEL_FOLD,
++  BOOKS_PANEL_NO_TOTAL,
++  BOOKS_PANEL_OPEN,
++  BOOKS_PANEL_TITLE,
++  BOOKS_PANEL_UNCHANGED,
++  booksPanelType,
++  booksResultsOf,
++  erpclawBooksPanel,
++} from "@opencode/session-ui/tools/erpclaw-books-panel"
++import { SessionPanelFrame } from "./session-frame"
++
++export const ERPCLAW_BOOKS_PANEL_WIDTH = 280
++export const ERPCLAW_BOOKS_PANEL_FOLDED_WIDTH = 44
++
++export function ErpclawBooksPanel(props: { sessionID: string | undefined; messages: readonly SessionMessageInfo[] }) {
++  const panel = createMemo(() => erpclawBooksPanel.of(props.sessionID, booksResultsOf(props.messages)))
++  // Keep what the panel shows, so a reload, which has no card JSON and may
++  // load fewer messages, shows the same.
++  createEffect(() => erpclawBooksPanel.keep(props.sessionID, panel()))
++  const folded = () => erpclawBooksPanel.folded()
++
++  return (
++    <section
++      data-component="erpclaw-books-panel"
++      data-state={folded() ? "folded" : "open"}
++      data-books={panel().changed ? "changed" : "unchanged"}
++      aria-label={BOOKS_PANEL_TITLE}
++      class="relative flex min-h-0 shrink-0 flex-col"
++      style={{ width: `${folded() ? ERPCLAW_BOOKS_PANEL_FOLDED_WIDTH : ERPCLAW_BOOKS_PANEL_WIDTH}px` }}
++    >
++      <SessionPanelFrame raised>
++        <Show
++          when={!folded()}
++          fallback={
++            <button
++              type="button"
++              data-action="erpclaw-books-panel-open"
++              aria-label={BOOKS_PANEL_OPEN}
++              aria-expanded="false"
++              title={BOOKS_PANEL_OPEN}
++              onClick={() => erpclawBooksPanel.setFolded(false)}
++              style={{
++                display: "flex",
++                "flex-direction": "column",
++                "align-items": "center",
++                gap: "8px",
++                height: "100%",
++                width: "100%",
++                padding: "12px 0",
++                background: "transparent",
++                border: "none",
++                cursor: "pointer",
++              }}
++            >
++              <span
++                data-slot="erpclaw-books-panel-mark"
++                aria-hidden="true"
++                style={{
++                  width: "8px",
++                  height: "8px",
++                  "border-radius": "999px",
++                  background: panel().changed ? "#3a5a4e" : "#c9c4b8",
++                }}
++              />
++              <span
++                style={{
++                  "writing-mode": "vertical-rl",
++                  "font-size": "13px",
++                  "font-weight": 600,
++                  color: "#1a1814",
++                }}
++              >
++                {BOOKS_PANEL_TITLE}
++              </span>
++            </button>
++          }
++        >
++          <div style={{ display: "flex", "flex-direction": "column", gap: "10px", padding: "12px 12px 14px", overflow: "auto" }}>
++            <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
++              <h2 data-slot="erpclaw-books-panel-title" style={{ "font-size": "15px", "font-weight": 700, color: "#1a1814", margin: 0 }}>
++                {BOOKS_PANEL_TITLE}
++              </h2>
++              <IconButton
++                data-action="erpclaw-books-panel-fold"
++                icon={<Icon name="outline-chevron-right" />}
++                variant="ghost-muted"
++                aria-label={BOOKS_PANEL_FOLD}
++                aria-expanded="true"
++                title={BOOKS_PANEL_FOLD}
++                onClick={() => erpclawBooksPanel.setFolded(true)}
++              />
++            </div>
++            <p
++              data-slot="erpclaw-books-panel-state"
++              style={{
++                margin: 0,
++                padding: "4px 10px",
++                "border-radius": "999px",
++                "align-self": "flex-start",
++                "font-size": "13px",
++                "font-weight": 600,
++                background: panel().changed ? "#e3efe9" : "#f1efe9",
++                color: panel().changed ? "#3a5a4e" : "#6b675c",
++              }}
++            >
++              {panel().changed ? BOOKS_PANEL_CHANGED : BOOKS_PANEL_UNCHANGED}
++            </p>
++            <Show when={panel().documents.length > 0}>
++              <p style={{ margin: "4px 0 0", "font-size": "12px", "font-weight": 600, color: "#6b675c" }}>{BOOKS_PANEL_DOCUMENTS}</p>
++              <ul
++                data-slot="erpclaw-books-panel-documents"
++                style={{ margin: 0, padding: 0, "list-style": "none", display: "flex", "flex-direction": "column", gap: "8px" }}
++              >
++                <For each={panel().documents}>
++                  {(document) => (
++                    <li
++                      data-slot="erpclaw-books-panel-document"
++                      data-number={document.number}
++                      style={{
++                        border: "1px solid #e4e0d6",
++                        "border-radius": "10px",
++                        padding: "8px 10px",
++                        display: "flex",
++                        "flex-direction": "column",
++                        gap: "4px",
++                        background: "#ffffff",
++                      }}
++                    >
++                      <span data-slot="erpclaw-books-panel-type" style={{ "font-size": "12px", color: "#6b675c", "overflow-wrap": "anywhere" }}>
++                        {booksPanelType(document)}
++                      </span>
++                      <div style={{ display: "flex", "align-items": "baseline", "justify-content": "space-between", gap: "8px" }}>
++                        <span data-slot="erpclaw-books-panel-number" style={{ "font-size": "14px", "font-weight": 700, color: "#1a1814", "overflow-wrap": "anywhere" }}>
++                          {document.number}
++                        </span>
++                        <span
++                          data-slot="erpclaw-books-panel-total"
++                          style={{ "font-size": "14px", color: "#1a1814", "font-variant-numeric": "tabular-nums", "white-space": "nowrap" }}
++                        >
++                          {document.total ?? BOOKS_PANEL_NO_TOTAL}
++                        </span>
++                      </div>
++                      <span
++                        data-slot="erpclaw-books-panel-status"
++                        style={{
++                          "align-self": "flex-start",
++                          "font-size": "12px",
++                          "font-weight": 600,
++                          color: "#3a5a4e",
++                          background: "#e3efe9",
++                          "border-radius": "999px",
++                          padding: "1px 8px",
++                        }}
++                      >
++                        {document.status}
++                      </span>
++                    </li>
++                  )}
++                </For>
++              </ul>
++            </Show>
++          </div>
++        </Show>
++      </SessionPanelFrame>
++    </section>
++  )
++}
+diff --git a/packages/app/src/session/requests/session-elicitation-dock.tsx b/packages/app/src/session/requests/session-elicitation-dock.tsx
+index 316653ac2c..ad41525fab 100644
+--- a/packages/app/src/session/requests/session-elicitation-dock.tsx
++++ b/packages/app/src/session/requests/session-elicitation-dock.tsx
+@@ -271,6 +271,10 @@ function inputType(format: FormStringField["format"]) {
+   return format ? inputTypes[format] : "text"
+ }
+ 
++// ERPClaw: the event that hands a fetched card's JSON to the Books
++// panel (session-ui erpclaw-books-panel.ts, BOOKS_PANEL_CARD_EVENT).
++const BOOKS_PANEL_CARD_EVENT = "erpclaw:books-panel-card"
++
+ // ERPClaw: the books card inside the chat, drawn from the books
+ // server's JSON only. Yes, No and Change go by direct
+ // request to the books server, never through a tool call. The token never
+@@ -299,6 +303,16 @@ function BooksCardPanel(props: { request: FormInfo; onSettled: () => void; onLoa
+   ]
+   onCleanup(() => offSettled.forEach((off) => off()))
+ 
++  // ERPClaw: the card JSON this panel fetched goes to the Books
++  // panel (session-ui erpclaw-books-panel.ts listens; a posted card's ledger
++  // names the type of the document of the same number). An event, not an
++  // import, like patch 20's choice event: the dock's bun tests load the
++  // pin's session-ui, which has no Books panel.
++  createEffect(() => {
++    const card = store.card()
++    if (card) window.dispatchEvent(new CustomEvent(BOOKS_PANEL_CARD_EVENT, { detail: { card } }))
++  })
++
+   createEffect(() => {
+     const shown = store.card()
+     if (shown && shown.state !== "waits") props.onSettled()
+diff --git a/packages/app/src/session/screen.tsx b/packages/app/src/session/screen.tsx
+index 814ed52302..559889b7ea 100644
+--- a/packages/app/src/session/screen.tsx
++++ b/packages/app/src/session/screen.tsx
+@@ -23,6 +23,7 @@ import type { SessionModel } from "@/session/model"
+ import { SESSION_PANEL_WIDTH_MIN } from "@/session/session-panel-width"
+ import { useLayout } from "@/shell/state/layout"
+ import { SessionPanelFrame } from "@/session/session-frame"
++import { ErpclawBooksPanel } from "@/session/erpclaw-books-panel"
+ import { PluginLinks } from "@/runtime/plugin/render"
+ import { createPanelSidebar, createRegion, MobilePanel } from "@/runtime/plugin/panels"
+ import { createMobileViews, MobileViewTabs } from "@/runtime/plugin/mobile"
+@@ -478,9 +479,20 @@ function SessionScreenContent(props: {
+             onKeyDown={revealTimelineScrollbar}
+           >
+             <Show when={!!session.identity.params.id}>
+-              <SessionPanelFrame raised>
+-                <ErrorBoundary fallback={sessionErrorFallback}>{sessionPanelContent()}</ErrorBoundary>
+-              </SessionPanelFrame>
++              {/* ERPClaw: the Books panel on the right side of the conversation. */}
++              <div class="flex min-h-0 flex-1 flex-row gap-2">
++                <SessionPanelFrame raised>
++                  <ErrorBoundary fallback={sessionErrorFallback}>{sessionPanelContent()}</ErrorBoundary>
++                </SessionPanelFrame>
++                <Show when={isDesktop()}>
++                  <ErrorBoundary fallback={() => null}>
++                    <ErpclawBooksPanel
++                      sessionID={session.identity.sessionID()}
++                      messages={((id) => (id ? server.ctx.data.session.message.list(id) : []))(session.identity.sessionID())}
++                    />
++                  </ErrorBoundary>
++                </Show>
++              </div>
+             </Show>
+             <Show when={windowDragEnabled(platform)}>
+               <SessionHeaderDrag pane={chat} gap={headerGap()} />
+diff --git a/packages/session-ui/package.json b/packages/session-ui/package.json
+index 2363de9691..2002ffe2de 100644
+--- a/packages/session-ui/package.json
++++ b/packages/session-ui/package.json
+@@ -49,6 +49,7 @@
+     "./styles": "./src/styles/index.css",
+     "./storybook": "./src/storybook/index.ts",
+     "./tools/ansi": "./src/tools/ansi.ts",
++    "./tools/erpclaw-books-panel": "./src/tools/erpclaw-books-panel.ts",
+     "./tools/shell-output": "./src/tools/shell-output.ts",
+     "./v2/*.css": "./src/v2/components/*.css",
+     "./v2/*": "./src/v2/components/*.tsx"
+diff --git a/packages/session-ui/src/tools/erpclaw-books-panel.test.ts b/packages/session-ui/src/tools/erpclaw-books-panel.test.ts
+new file mode 100644
+index 0000000000..26d48e80d4
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-panel.test.ts
+@@ -0,0 +1,225 @@
++// ERPClaw: unit tests for the Books panel's data. Every figure
++// comes from the books server's answers (a receipt's JSON or a posted card's
++// JSON), never from text; a read adds nothing; a reload shows the same.
++import { describe, expect, test } from "bun:test"
++import type { SessionMessageInfo } from "@opencode/client/promise"
++import {
++  BOOKS_PANEL_CARD_EVENT,
++  BOOKS_PANEL_EMPTY,
++  BOOKS_PANEL_KEPT,
++  BOOKS_PANEL_KEYS,
++  booksPanelAdd,
++  booksPanelOf,
++  booksPanelType,
++  booksPostedOfCard,
++  booksPostedOfResult,
++  booksResultsOf,
++  createBooksPanelStore,
++  listenBooksCards,
++} from "./erpclaw-books-panel"
++
++const EXPENSE = {
++  kind: "posted",
++  action: "record_expense",
++  text: "Recorded expense EXP-2026-00001: 45.00 USD for Office Supplies, paid from Bank on 15 Nov 2026.",
++  data: { number: "EXP-2026-00001", amount: "45.00" },
++}
++
++const INVOICE = {
++  kind: "posted",
++  action: "create_invoice",
++  text: "Saved and submitted invoice INV-2026-00007 for Acme Corporation: 56.00 USD, due 15 Dec 2026.",
++  data: { number: "INV-2026-00007", total: "56.00" },
++}
++
++// The dock's card JSON once the expense is posted (page.py card_json).
++const EXPENSE_CARD = {
++  state: "posted",
++  action: "record_expense",
++  title: "Record an expense",
++  currency: "USD",
++  rows: [{ label: "Company", value: "Stark Manufacturing", amounts: [] }],
++  text: EXPENSE.text,
++  data: EXPENSE.data,
++  amounts: [{ what: "amount", of: "EXP-2026-00001", value: "45.00", currency: "USD" }],
++  ledger: [
++    {
++      seq: 12,
++      date: "2026-11-15",
++      voucher_type: "supplier_expense",
++      lines: [
++        { account: "6300", name: "Office Supplies", side: "debit", amount: "45.00", party: null },
++        { account: "1100", name: "Bank", side: "credit", amount: "45.00", party: null },
++      ],
++    },
++  ],
++}
++
++const NOT_CHANGED = [
++  { kind: "read", action: "get_metric", fields: { metric: "receivables" }, text: "Owed: 585.00 USD", data: { value: "585.00" }, amounts: [] },
++  { kind: "refusal", action: "create_invoice", code: "item_unknown", field: "items.0.item", text: "No item 99.00.", choices: [], next_action: null },
++  { kind: "declined", action: "create_invoice", text: "Not saved. Nothing changed in your books." },
++  { kind: "change_asked", action: "create_invoice", note: "make it 3", text: "The person asked for a change." },
++  { kind: "too_old", action: "create_invoice", text: "The card was not answered in time. Nothing was saved." },
++  { kind: "card_waits", action: "create_invoice", waits_for: "another person", text: "The card waits." },
++  // A card answered outside this conversation: its outcome read later.
++  { kind: "card_status", status: "answered", outcome: { kind: "posted", action: "create_invoice", data: { number: "INV-2026-00009", total: "10.00" } } },
++].map((item) => JSON.stringify(item))
++
++function memory() {
++  const items = new Map<string, string>()
++  return {
++    items,
++    getItem: (key: string) => items.get(key) ?? null,
++    setItem: (key: string, value: string) => void items.set(key, value),
++  }
++}
++
++describe("the Books panel's data", () => {
++  test("reads, refusals, declined, waiting and outside cards leave the books unchanged", () => {
++    expect(booksPanelOf(undefined, NOT_CHANGED)).toEqual(BOOKS_PANEL_EMPTY)
++    expect(booksPanelOf(undefined, ["not json", "", "{}"])).toEqual(BOOKS_PANEL_EMPTY)
++    for (const card of [
++      { ...EXPENSE_CARD, state: "waits" },
++      { ...EXPENSE_CARD, state: "declined" },
++      { ...EXPENSE_CARD, state: "refused" },
++      { ...EXPENSE_CARD, state: "too_old" },
++      null,
++      "posted",
++    ]) {
++      expect(booksPostedOfCard(card)).toBeNull()
++    }
++  })
++
++  test("a posted expense and a declined card: one document, its figures exactly as the receipt gives them", () => {
++    const panel = booksPanelOf(undefined, [
++      ...NOT_CHANGED,
++      JSON.stringify(EXPENSE),
++      JSON.stringify({ kind: "declined", action: "create_invoice", text: "Not saved." }),
++    ])
++    expect(panel.changed).toBe(true)
++    expect(panel.documents).toEqual([
++      { number: "EXP-2026-00001", voucherType: null, action: "record_expense", status: "posted", total: "45.00" },
++    ])
++    // A total, else an amount; never a figure of the text.
++    expect(booksPostedOfResult(JSON.stringify(INVOICE))?.total).toBe("56.00")
++    expect(booksPostedOfResult(JSON.stringify({ ...EXPENSE, data: { number: "EXP-2026-00002" } }))?.total).toBeNull()
++    expect(booksPostedOfResult(JSON.stringify({ ...INVOICE, data: { number: "INV-1", total: "1000.10" } }))?.total).toBe("1000.10")
++    // A posted answer with no number changes the books and names no document.
++    expect(booksPanelOf(undefined, [JSON.stringify({ kind: "posted", action: "add_customer", text: "Added Hooli.", data: { name: "Hooli" } })])).toEqual({
++      changed: true,
++      documents: [],
++    })
++  })
++
++  test("the dock's posted card names the voucher type of the receipt of its number; the same answer twice changes nothing", () => {
++    const fromCard = booksPostedOfCard(EXPENSE_CARD)
++    expect(fromCard).toEqual({
++      number: "EXP-2026-00001",
++      voucherType: "supplier_expense",
++      action: "record_expense",
++      status: "posted",
++      total: "45.00",
++    })
++    const types = new Map([["EXP-2026-00001", "supplier_expense"]])
++    const panel = booksPanelOf(undefined, [JSON.stringify(EXPENSE), JSON.stringify(INVOICE), JSON.stringify(EXPENSE)], types)
++    expect(panel.documents.map((document) => [booksPanelType(document), document.number, document.status, document.total])).toEqual([
++      ["supplier_expense", "EXP-2026-00001", "posted", "45.00"],
++      ["create_invoice", "INV-2026-00007", "posted", "56.00"],
++    ])
++    expect(booksPanelOf(panel, [JSON.stringify(EXPENSE), JSON.stringify(INVOICE)], types)).toEqual(panel)
++    // A card alone names no document: only the conversation's receipts do.
++    expect(booksPanelOf(undefined, NOT_CHANGED, types)).toEqual(BOOKS_PANEL_EMPTY)
++    // A later answer about the same document without a ledger or a total
++    // keeps both (sending an invoice).
++    const sent = booksPanelAdd(panel, { number: "EXP-2026-00001", voucherType: null, action: "send_invoice", status: "posted", total: null })
++    expect(sent.documents[0]).toEqual(panel.documents[0])
++
++    // The dock hands each card JSON it fetched over by the event; only a
++    // posted card's ledger is kept.
++    const target = new EventTarget()
++    const storage = memory()
++    const store = createBooksPanelStore(() => storage)
++    const stop = listenBooksCards(target, store)
++    const hand = (detail: unknown) => target.dispatchEvent(new CustomEvent(BOOKS_PANEL_CARD_EVENT, { detail }))
++    hand({ card: { ...EXPENSE_CARD, state: "waits" } })
++    hand("not a card")
++    hand(null)
++    expect(storage.items.has(BOOKS_PANEL_KEYS.types)).toBe(false)
++    hand({ card: EXPENSE_CARD })
++    expect(booksPanelType(store.of("ses_a", [JSON.stringify(EXPENSE)]).documents[0]!)).toBe("supplier_expense")
++    stop()
++    hand({ card: { ...EXPENSE_CARD, data: { number: "EXP-2026-00002", amount: "1.00" } } })
++    expect(JSON.parse(storage.items.get(BOOKS_PANEL_KEYS.types)!)).toEqual([["EXP-2026-00001", "supplier_expense"]])
++  })
++
++  test("only finished books tool calls are read from the messages", () => {
++    const tool = (name: string, status: string, text: string) => ({
++      type: "tool",
++      id: `${name}-${status}`,
++      name,
++      state: status === "completed" ? { status, input: {}, content: [{ type: "text", text }] } : { status, input: {}, metadata: {} },
++      time: { created: 1 },
++    })
++    const messages = [
++      { type: "user", id: "u1" },
++      {
++        type: "assistant",
++        id: "a1",
++        content: [
++          { type: "text", text: JSON.stringify(INVOICE) },
++          tool("books_record_expense", "completed", JSON.stringify(EXPENSE)),
++          tool("books_create_invoice", "running", JSON.stringify(INVOICE)),
++          tool("websearch", "completed", JSON.stringify(INVOICE)),
++        ],
++      },
++    ] as unknown as SessionMessageInfo[]
++    expect(booksResultsOf(messages)).toEqual([JSON.stringify(EXPENSE)])
++  })
++
++  test("a reload shows what the panel kept for each conversation; the fold is kept", () => {
++    const storage = memory()
++    const first = createBooksPanelStore(() => storage)
++    first.noteCard(EXPENSE_CARD)
++    first.noteCard({ ...EXPENSE_CARD, state: "declined", data: { number: "EXP-2026-00009" } })
++    // The card alone changes no conversation.
++    expect(first.of("ses_a", [])).toEqual(BOOKS_PANEL_EMPTY)
++    const shown = first.of("ses_a", [JSON.stringify(EXPENSE)])
++    expect(booksPanelType(shown.documents[0]!)).toBe("supplier_expense")
++    first.keep("ses_a", shown)
++    first.keep("ses_b", first.of("ses_b", NOT_CHANGED))
++    first.keep(undefined, shown)
++    expect(first.folded()).toBe(false)
++    first.setFolded(true)
++
++    // The page again: no card JSON, no loaded message.
++    const again = createBooksPanelStore(() => storage)
++    expect(again.of("ses_a", [])).toEqual(shown)
++    expect(again.of("ses_b", NOT_CHANGED)).toEqual(BOOKS_PANEL_EMPTY)
++    expect(JSON.parse(storage.items.get(BOOKS_PANEL_KEYS.state)!).map((entry: unknown[]) => entry[0])).toEqual(["ses_a"])
++    expect(JSON.parse(storage.items.get(BOOKS_PANEL_KEYS.types)!)).toEqual([["EXP-2026-00001", "supplier_expense"]])
++    // A receipt that arrives after the reload still gets its card's type.
++    expect(booksPanelType(again.of("ses_c", [JSON.stringify(EXPENSE)]).documents[0]!)).toBe("supplier_expense")
++    expect(again.folded()).toBe(true)
++    again.setFolded(false)
++    expect(createBooksPanelStore(() => storage).folded()).toBe(false)
++
++    // Kept text that is not a kept panel is dropped; no storage keeps nothing.
++    storage.items.set(BOOKS_PANEL_KEYS.state, "{not json")
++    expect(createBooksPanelStore(() => storage).of("ses_a", [])).toEqual(BOOKS_PANEL_EMPTY)
++    const none = createBooksPanelStore(() => undefined)
++    none.keep("ses_a", shown)
++    expect(none.of("ses_a", []).documents.length).toBe(1)
++    expect(createBooksPanelStore(() => undefined).of("ses_a", [])).toEqual(BOOKS_PANEL_EMPTY)
++  })
++
++  test("the oldest conversation goes once more than the kept number are kept", () => {
++    const storage = memory()
++    const store = createBooksPanelStore(() => storage)
++    for (let at = 0; at <= BOOKS_PANEL_KEPT; at++) store.keep(`ses_${at}`, store.of(`ses_${at}`, [JSON.stringify(EXPENSE)]))
++    const again = createBooksPanelStore(() => storage)
++    expect(again.of("ses_0", [])).toEqual(BOOKS_PANEL_EMPTY)
++    expect(again.of("ses_1", []).documents.length).toBe(1)
++    expect(again.of(`ses_${BOOKS_PANEL_KEPT}`, []).changed).toBe(true)
++  })
++})
+diff --git a/packages/session-ui/src/tools/erpclaw-books-panel.ts b/packages/session-ui/src/tools/erpclaw-books-panel.ts
+new file mode 100644
+index 0000000000..7d480f955e
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-panel.ts
+@@ -0,0 +1,356 @@
++// ERPClaw: the Books panel beside the conversation shows what the
++// books did in this conversation.
++//
++// Its figures come only from the books server's own answers, never from the
++// model's text (rules 3 and 6):
++// - the posted tool results of this conversation's timeline (the receipts):
++//   parseBooksResult (erpclaw-books-results.ts) decides which result is a
++//   receipt, from the result's JSON. Only these name the conversation's
++//   documents and make its books "changed";
++// - the posted card JSON that the dock fetched (booksFetch; the books
++//   server's card JSON holds text, data, amounts and ledger once the card is
++//   posted), which the dock hands over by BOOKS_PANEL_CARD_EVENT on the
++//   window. The books server's cards are owned by the folder, not by one
++//   conversation (the dock shows a waiting card in whichever conversation is
++//   open), so a card's JSON is kept by its document number and only adds the
++//   ledger's voucher type to a receipt of the same number.
++// A read, a refusal, a declined card and a card that still waits add nothing.
++// An outcome read later through get_approval_status (a card_status result: a
++// card answered outside this conversation) is not shown, nor is a card whose
++// receipt is in another conversation.
++//
++// One document for each data.number of a receipt ("the
++// document number, when there is one, is data["number"]"). Its fields, each
++// exactly as the books server gave it:
++// - number: data.number;
++// - type: the voucher_type of the posted card's first ledger posting; for a
++//   card that wrote no ledger posting, or whose JSON this browser never
++//   fetched, the receipt's action;
++// - status: the receipt's kind ("posted", the posted card's state too);
++// - total: data.total, else data.amount: the figure the receipt shows.
++//
++// The dock's card JSON lives in the page's memory only, and the chat loads a
++// long conversation's older messages in pages, so the panel keeps what it
++// showed for each conversation, and each card's voucher type, in this
++// browser's local storage: a reload shows the same. The books are
++// append-only, so a kept document never goes.
++import type { SessionMessageInfo } from "@opencode/client/promise"
++import { createSignal } from "solid-js"
++import { currentToolOutput } from "../message/current-tool-state"
++import { isBooksTool, parseBooksResult } from "./erpclaw-books-results"
++
++export const BOOKS_PANEL_TITLE = "Books"
++export const BOOKS_PANEL_CHANGED = "Books changed"
++export const BOOKS_PANEL_UNCHANGED = "Books unchanged"
++export const BOOKS_PANEL_DOCUMENTS = "Documents touched"
++export const BOOKS_PANEL_FOLD = "Fold the Books panel"
++export const BOOKS_PANEL_OPEN = "Open the Books panel"
++// A document whose posted answer names no total.
++export const BOOKS_PANEL_NO_TOTAL = "—"
++
++// This browser's local storage.
++export const BOOKS_PANEL_KEYS = {
++  // The kept panel of each conversation, newest last.
++  state: "erpclaw.booksPanel",
++  // The voucher type of each posted card the dock fetched, by its document
++  // number, newest last.
++  types: "erpclaw.booksPanel.types",
++  // "folded" while the person keeps the panel folded.
++  folded: "erpclaw.booksPanel.folded",
++} as const
++
++// The event by which the dock hands each card JSON it fetched to the panel
++// (detail: { card }); the dock (app session-elicitation-dock.tsx) names it
++// too, as patch 20 names the choice event, so it imports nothing of this.
++export const BOOKS_PANEL_CARD_EVENT = "erpclaw:books-panel-card"
++
++// The conversations and the card types kept; the oldest goes first.
++export const BOOKS_PANEL_KEPT = 200
++export const BOOKS_PANEL_KEPT_TYPES = 1000
++
++export type BooksPanelDocument = {
++  number: string
++  // The voucher type of the ledger posting of a posted card of this number,
++  // when the dock fetched the card's JSON.
++  voucherType: string | null
++  // The action of the first receipt of this number.
++  action: string
++  status: string
++  total: string | null
++}
++
++export type BooksPanelState = { changed: boolean; documents: BooksPanelDocument[] }
++
++export const BOOKS_PANEL_EMPTY: BooksPanelState = { changed: false, documents: [] }
++
++// One posted answer of the books server: a receipt or a posted card's JSON.
++export type BooksPosted = {
++  number: string | null
++  voucherType: string | null
++  action: string
++  status: string
++  total: string | null
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value)
++}
++
++function given(value: unknown): string | null {
++  return typeof value === "string" && value !== "" ? value : null
++}
++
++function voucherTypeOf(ledger: unknown): string | null {
++  if (!Array.isArray(ledger)) return null
++  for (const posting of ledger) {
++    if (!isRecord(posting)) continue
++    const type = given(posting.voucher_type)
++    if (type !== null) return type
++  }
++  return null
++}
++
++function postedOf(action: unknown, status: string, data: unknown, ledger: unknown): BooksPosted {
++  const fields = isRecord(data) ? data : {}
++
++  return {
++    number: given(fields.number),
++    voucherType: voucherTypeOf(ledger),
++    action: typeof action === "string" ? action : "",
++    status,
++    total: given(fields.total) ?? given(fields.amount),
++  }
++}
++
++// A tool result's text: a receipt gives its posted answer, anything else
++// (a read, a refusal, a declined card, a card that waits, raw text) null.
++export function booksPostedOfResult(output: string | undefined): BooksPosted | null {
++  const view = parseBooksResult(output)
++  if (view.kind !== "posted" || output === undefined) return null
++  const parsed: unknown = JSON.parse(output)
++  if (!isRecord(parsed)) return null
++
++  return postedOf(parsed.action, view.kind, parsed.data, parsed.ledger)
++}
++
++// The card JSON the dock fetched: a posted card gives its posted answer,
++// any other state null.
++export function booksPostedOfCard(card: unknown): BooksPosted | null {
++  if (!isRecord(card) || card.state !== "posted") return null
++
++  return postedOf(card.action, card.state, card.data, card.ledger)
++}
++
++// The panel after one more receipt. The same receipt twice changes nothing;
++// the documents keep the order in which they were first touched.
++export function booksPanelAdd(state: BooksPanelState, posted: BooksPosted): BooksPanelState {
++  const documents = [...state.documents]
++  if (posted.number !== null) {
++    const at = documents.findIndex((document) => document.number === posted.number)
++    const before = at === -1 ? undefined : documents[at]
++    const next: BooksPanelDocument = {
++      number: posted.number,
++      voucherType: posted.voucherType ?? before?.voucherType ?? null,
++      action: before?.action ?? posted.action,
++      status: posted.status,
++      total: posted.total ?? before?.total ?? null,
++    }
++    if (at === -1) documents.push(next)
++    else documents[at] = next
++  }
++
++  return { changed: true, documents }
++}
++
++// The document's type as the panel shows it.
++export function booksPanelType(document: BooksPanelDocument): string {
++  return document.voucherType ?? document.action
++}
++
++// The text of each books tool result of a conversation's loaded messages,
++// in timeline order. Only finished calls: a call that still runs has no
++// answer yet.
++export function booksResultsOf(messages: readonly SessionMessageInfo[]): string[] {
++  const out: string[] = []
++  for (const message of messages) {
++    if (message.type !== "assistant") continue
++    for (const content of message.content) {
++      if (content.type !== "tool" || !isBooksTool(content.name)) continue
++      if (content.state.status !== "completed") continue
++      const output = currentToolOutput(content)
++      if (output !== undefined) out.push(output)
++    }
++  }
++  return out
++}
++
++// The panel of one conversation: what it kept, then the receipts of its
++// loaded messages, each with the voucher type of its posted card when the
++// dock fetched that card's JSON.
++export function booksPanelOf(
++  kept: BooksPanelState | undefined,
++  results: readonly string[],
++  types: ReadonlyMap<string, string> = new Map(),
++): BooksPanelState {
++  let state = kept ?? BOOKS_PANEL_EMPTY
++  for (const output of results) {
++    const posted = booksPostedOfResult(output)
++    if (posted === null) continue
++    const type = posted.number === null ? undefined : types.get(posted.number)
++    state = booksPanelAdd(state, type === undefined ? posted : { ...posted, voucherType: type })
++  }
++  return state
++}
++
++function documentOf(value: unknown): BooksPanelDocument | null {
++  if (!isRecord(value)) return null
++  const number = given(value.number)
++  if (number === null || typeof value.action !== "string" || typeof value.status !== "string") return null
++
++  return {
++    number,
++    voucherType: given(value.voucherType),
++    action: value.action,
++    status: value.status,
++    total: given(value.total),
++  }
++}
++
++function pairsOf(text: string | null): unknown[][] {
++  if (text === null) return []
++  let parsed: unknown
++  try {
++    parsed = JSON.parse(text)
++  } catch {
++    return []
++  }
++  if (!Array.isArray(parsed)) return []
++  return parsed.filter((entry): entry is unknown[] => Array.isArray(entry) && typeof entry[0] === "string")
++}
++
++// The kept panels, read back; anything that is not a kept panel is dropped.
++export function booksPanelRead(text: string | null): Map<string, BooksPanelState> {
++  const out = new Map<string, BooksPanelState>()
++  for (const [sessionID, value] of pairsOf(text)) {
++    if (!isRecord(value) || value.changed !== true) continue
++    const documents = Array.isArray(value.documents) ? value.documents : []
++    out.set(sessionID as string, { changed: true, documents: documents.flatMap((item: unknown) => documentOf(item) ?? []) })
++  }
++  return out
++}
++
++// The kept card types, read back.
++export function booksPanelReadTypes(text: string | null): Map<string, string> {
++  const out = new Map<string, string>()
++  for (const [number, type] of pairsOf(text)) {
++    if (typeof type === "string" && type !== "") out.set(number as string, type)
++  }
++  return out
++}
++
++type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void }
++
++export type BooksPanelStore = {
++  // The panel of a conversation: what it kept and the receipts of its loaded
++  // messages. Reactive.
++  of: (sessionID: string | undefined, results: readonly string[]) => BooksPanelState
++  // Keeps a conversation's panel when its books changed.
++  keep: (sessionID: string | undefined, state: BooksPanelState) => void
++  // Keeps the voucher type of a card's JSON that the dock fetched, once posted.
++  noteCard: (card: unknown) => void
++  folded: () => boolean
++  setFolded: (folded: boolean) => void
++}
++
++function newestLast<Value>(all: Map<string, Value>, key: string, value: Value, kept: number): void {
++  all.delete(key)
++  all.set(key, value)
++  for (const oldest of all.keys()) {
++    if (all.size <= kept) break
++    all.delete(oldest)
++  }
++}
++
++export function createBooksPanelStore(storage: () => Storage | undefined): BooksPanelStore {
++  const [version, setVersion] = createSignal(0)
++  let states: Map<string, BooksPanelState> | undefined
++  let types: Map<string, string> | undefined
++
++  const read = (key: string): string | null => {
++    try {
++      return storage()?.getItem(key) ?? null
++    } catch {
++      return null
++    }
++  }
++  const write = (key: string, value: string): void => {
++    try {
++      storage()?.setItem(key, value)
++    } catch {
++      // No storage (a private window that refuses it): the panel still
++      // shows the loaded messages, and keeps nothing.
++    }
++  }
++  const loadedStates = (): Map<string, BooksPanelState> => {
++    states ??= booksPanelRead(read(BOOKS_PANEL_KEYS.state))
++    return states
++  }
++  const loadedTypes = (): Map<string, string> => {
++    types ??= booksPanelReadTypes(read(BOOKS_PANEL_KEYS.types))
++    return types
++  }
++
++  return {
++    of: (sessionID, results) => {
++      version()
++      const kept = sessionID === undefined ? undefined : loadedStates().get(sessionID)
++      return booksPanelOf(kept, results, loadedTypes())
++    },
++    keep: (sessionID, state) => {
++      if (sessionID === undefined || !state.changed) return
++      const all = loadedStates()
++      if (JSON.stringify(all.get(sessionID)) === JSON.stringify(state)) return
++      newestLast(all, sessionID, state, BOOKS_PANEL_KEPT)
++      write(BOOKS_PANEL_KEYS.state, JSON.stringify([...all.entries()]))
++      setVersion((value) => value + 1)
++    },
++    noteCard: (card) => {
++      const posted = booksPostedOfCard(card)
++      if (posted === null || posted.number === null || posted.voucherType === null) return
++      const all = loadedTypes()
++      if (all.get(posted.number) === posted.voucherType) return
++      newestLast(all, posted.number, posted.voucherType, BOOKS_PANEL_KEPT_TYPES)
++      write(BOOKS_PANEL_KEYS.types, JSON.stringify([...all.entries()]))
++      setVersion((value) => value + 1)
++    },
++    folded: () => {
++      version()
++      return read(BOOKS_PANEL_KEYS.folded) === "folded"
++    },
++    setFolded: (folded) => {
++      write(BOOKS_PANEL_KEYS.folded, folded ? "folded" : "open")
++      setVersion((value) => value + 1)
++    },
++  }
++}
++
++// Keeps the card JSON of each BOOKS_PANEL_CARD_EVENT on the target. Returns
++// the stop.
++export function listenBooksCards(
++  target: Pick<EventTarget, "addEventListener" | "removeEventListener">,
++  store: Pick<BooksPanelStore, "noteCard">,
++): () => void {
++  const listener = (event: Event) => {
++    const detail: unknown = (event as CustomEvent).detail
++    if (isRecord(detail)) store.noteCard(detail.card)
++  }
++  target.addEventListener(BOOKS_PANEL_CARD_EVENT, listener)
++  return () => target.removeEventListener(BOOKS_PANEL_CARD_EVENT, listener)
++}
++
++// The page's one store, on this browser's local storage. It listens for the
++// dock's cards from the page's start, whether or not the panel is drawn.
++export const erpclawBooksPanel = createBooksPanelStore(() =>
++  typeof localStorage === "undefined" ? undefined : localStorage,
++)
++if (typeof window !== "undefined") listenBooksCards(window, erpclawBooksPanel)

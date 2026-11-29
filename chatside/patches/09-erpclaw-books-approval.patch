@@ -1,0 +1,500 @@
+diff --git a/packages/app/src/session/requests/books-approval.test.ts b/packages/app/src/session/requests/books-approval.test.ts
+new file mode 100644
+index 0000000000..fd2a1e9db7
+--- /dev/null
++++ b/packages/app/src/session/requests/books-approval.test.ts
+@@ -0,0 +1,272 @@
++// ERPClaw: the dock knows a books card and never answers it
++// but by the form cancel.
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { createRoot } from "solid-js"
++import type { FormInfo } from "@opencode/client/promise"
++import type { ServerScope } from "@/runtime/server/scope"
++import { createElicitationDock, elicitationCache } from "./elicitation-controller"
++import {
++  booksApprovalLine,
++  booksCardOrigin,
++  displayExternalUrl,
++  isBooksApproval,
++  redactBooksUrls,
++} from "./books-approval"
++
++const ORIGIN = "http://127.0.0.1:8001"
++const TOKEN = "test-token-t468"
++const BOOKS_URL = `${ORIGIN}/a/${TOKEN}`
++
++function booksForm(): FormInfo {
++  return {
++    id: "frm_books_approval",
++    sessionID: "ses_books_approval",
++    title: "books is requesting input",
++    metadata: {
++      kind: "mcp-elicitation",
++      server: "books",
++      elicitationID: "elig-books-1",
++      message: "Create a sales invoice. Open the page to answer.",
++    },
++    fields: [{ key: "elicitation", type: "external", url: BOOKS_URL }],
++  }
++}
++
++describe("isBooksApproval", () => {
++  test("true for the exact books shape", () => {
++    expect(isBooksApproval(booksForm())).toBe(true)
++  })
++
++  test("false for another metadata.kind", () => {
++    const form = booksForm()
++    form.metadata = { ...form.metadata, kind: "question" }
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for another metadata.server", () => {
++    const form = booksForm()
++    form.metadata = { ...form.metadata, server: "other" }
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for a missing metadata.elicitationID", () => {
++    const form = booksForm()
++    const { elicitationID: _, ...rest } = form.metadata ?? {}
++    form.metadata = rest
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for an empty metadata.elicitationID", () => {
++    const form = booksForm()
++    form.metadata = { ...form.metadata, elicitationID: "" }
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for two fields", () => {
++    const form = booksForm()
++    form.fields = [...form.fields, { key: "extra", type: "external", url: BOOKS_URL }]
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for a field whose type is not external", () => {
++    const form = booksForm()
++    form.fields = [{ key: "elicitation", type: "string" }]
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for another key", () => {
++    const form = booksForm()
++    form.fields = [{ key: "other", type: "external", url: BOOKS_URL }]
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for a url without /a/<token>", () => {
++    const form = booksForm()
++    form.fields = [{ key: "elicitation", type: "external", url: `${ORIGIN}/waiting` }]
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for a url with more after the token", () => {
++    const form = booksForm()
++    form.fields = [{ key: "elicitation", type: "external", url: `${BOOKS_URL}/extra` }]
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false for a missing url", () => {
++    const form = booksForm()
++    form.fields = [{ key: "elicitation", type: "external" }] as unknown as FormInfo["fields"]
++    expect(isBooksApproval(form)).toBe(false)
++  })
++
++  test("false when in doubt: unparseable, trailing slash, missing parts", () => {
++    const trailing = booksForm()
++    trailing.fields = [{ key: "elicitation", type: "external", url: `${BOOKS_URL}/` }]
++    expect(isBooksApproval(trailing)).toBe(false)
++
++    const broken = booksForm()
++    broken.fields = [{ key: "elicitation", type: "external", url: "::::" }]
++    expect(isBooksApproval(broken)).toBe(false)
++
++    const noMeta = booksForm()
++    delete (noMeta as { metadata?: unknown }).metadata
++    expect(isBooksApproval(noMeta)).toBe(false)
++
++    const noFields = booksForm() as unknown as { fields: unknown }
++    noFields.fields = []
++    expect(isBooksApproval(noFields as unknown as FormInfo)).toBe(false)
++
++    expect(isBooksApproval(null)).toBe(false)
++    expect(isBooksApproval(undefined)).toBe(false)
++  })
++})
++
++describe("origin-only text", () => {
++  test("the books line holds the origin and the waits words, never the token", () => {
++    const line = booksApprovalLine(BOOKS_URL)
++    expect(line).toContain(ORIGIN)
++    expect(line).toContain("waits on the books page")
++    expect(line).not.toContain(TOKEN)
++    expect(line).not.toContain("/a/")
++  })
++
++  test("booksCardOrigin reads the origin in memory only", () => {
++    expect(booksCardOrigin(BOOKS_URL)).toBe(ORIGIN)
++    expect(booksCardOrigin("::::")).toBeUndefined()
++    expect(booksCardOrigin(undefined)).toBeUndefined()
++  })
++
++  test("displayExternalUrl keeps other URLs as today", () => {
++    expect(displayExternalUrl("https://example.com/authorize")).toBe("https://example.com/authorize")
++  })
++
++  test("displayExternalUrl cuts every /a/ path to its origin", () => {
++    expect(displayExternalUrl(BOOKS_URL)).toBe(ORIGIN)
++    expect(displayExternalUrl(`${BOOKS_URL}/extra`)).toBe(ORIGIN)
++    const cut = displayExternalUrl(BOOKS_URL)
++    expect(cut).not.toContain(TOKEN)
++  })
++
++  test("displayExternalUrl never shows a token it cannot parse either", () => {
++    const cut = displayExternalUrl(`/a/${TOKEN}`)
++    expect(cut).not.toContain(TOKEN)
++    expect(displayExternalUrl("not a url")).toBe("not a url")
++  })
++
++  test("redactBooksUrls cuts books URLs in error text to the origin", () => {
++    const text = redactBooksUrls(`request failed for ${BOOKS_URL}: timeout`)
++    expect(text).toContain(ORIGIN)
++    expect(text).not.toContain(TOKEN)
++    expect(text).not.toContain("/a/")
++    expect(redactBooksUrls("plain failure")).toBe("plain failure")
++  })
++})
++
++// A data layer that records every reply and dismissal, and settles at once.
++const scope = "test-books-approval" as ServerScope
++
++function setup(request: FormInfo) {
++  const calls: { op: "reply" | "cancel"; args: unknown[] }[] = []
++  const listeners = new Map<string, (event: { data: { id: string } }) => void>()
++  const sdk = {
++    scope,
++    event: {
++      on: ((type: string, handler: (event: { data: { id: string } }) => void) => {
++        listeners.set(type, handler)
++        return () => listeners.delete(type)
++      }) as never,
++    },
++  }
++  const owned = createRoot((dispose) => ({
++    dock: createElicitationDock({
++      sdk: sdk as never,
++      forms: {
++        reply: (async (...args: unknown[]) => void calls.push({ op: "reply", args })) as never,
++        cancel: (async (...args: unknown[]) => void calls.push({ op: "cancel", args })) as never,
++      },
++      language: { t: () => "failed" },
++      request: () => request,
++      onSubmit: () => undefined,
++    }),
++    dispose,
++  }))
++  return { ...owned, calls }
++}
++
++const settled = () =>
++  Promise.resolve()
++    .then(() => undefined)
++    .then(() => undefined)
++    .then(() => undefined)
++
++describe("createElicitationDock for a books card", () => {
++  beforeEach(() => {
++    jest.useFakeTimers()
++    elicitationCache.delete(`${scope}\u0000frm_books_approval`)
++    elicitationCache.delete(`${scope}\u0000frm_other`)
++  })
++
++  afterEach(() => {
++    jest.clearAllTimers()
++    jest.useRealTimers()
++  })
++
++  test("Submit sends nothing: reply records no call and the dock stays open", async () => {
++    const owner = setup(booksForm())
++    owner.dock.reply()
++    await settled()
++
++    expect(owner.calls).toEqual([])
++    expect(owner.dock.busy()).toBe(false)
++    owner.dispose()
++  })
++
++  test("Dismiss sends the form cancel and nothing else", async () => {
++    const owner = setup(booksForm())
++    owner.dock.dismiss()
++    await settled()
++
++    expect(owner.calls).toHaveLength(1)
++    expect(owner.calls[0]?.op).toBe("cancel")
++    expect(owner.calls[0]?.args[0]).toEqual({ sessionID: "ses_books_approval", formID: "frm_books_approval" })
++    expect(owner.calls[0]?.args[1]).toBeUndefined()
++    const raw = JSON.stringify(owner.calls)
++    expect(raw).not.toContain(TOKEN)
++    expect(raw).not.toContain("csrf")
++    expect(raw).not.toContain("version")
++    owner.dispose()
++  })
++
++  test("the controller sends no accept for a books card, whatever the draft", async () => {
++    const owner = setup(booksForm())
++    owner.dock.reply()
++    owner.dock.reply()
++    await settled()
++
++    expect(owner.calls).toEqual([])
++    owner.dispose()
++  })
++
++  test("a form that is not a books card behaves as today: Submit sends its reply", async () => {
++    const other: FormInfo = {
++      id: "frm_other",
++      sessionID: "ses_books_approval",
++      title: "other is requesting input",
++      metadata: { kind: "mcp-elicitation", server: "other" },
++      fields: [{ key: "env", type: "string", title: "Environment" }],
++    }
++    expect(isBooksApproval(other)).toBe(false)
++    const owner = setup(other)
++    owner.dock.setText("env", "prod")
++    owner.dock.reply()
++    await settled()
++
++    expect(owner.calls).toHaveLength(1)
++    expect(owner.calls[0]?.op).toBe("reply")
++    expect(owner.calls[0]?.args[0]).toMatchObject({
++      sessionID: "ses_books_approval",
++      formID: "frm_other",
++      answer: { env: "prod" },
++    })
++    owner.dispose()
++  })
++})
+diff --git a/packages/app/src/session/requests/books-approval.ts b/packages/app/src/session/requests/books-approval.ts
+new file mode 100644
+index 0000000000..19b2df8ccf
+--- /dev/null
++++ b/packages/app/src/session/requests/books-approval.ts
+@@ -0,0 +1,99 @@
++// ERPClaw: a books card in the elicitation dock. Fail closed:
++// anything that is not exactly the books shape is not a books card.
++import type { FormInfo } from "@opencode/client/promise"
++
++type BooksLike = Pick<FormInfo, "metadata" | "fields">
++
++// Whether a form is a books card: kind `mcp-elicitation` from the `books`
++// server, with the elicitation id the books server always sends, and exactly
++// one external field with the key `elicitation` and a URL whose path is
++// `/a/<token>` (one part after `/a/`, nothing after it). The one entry that
++// the chat card and the inbox use. Anything else, a missing part included, is false.
++export function isBooksApproval(request: BooksLike | null | undefined): boolean {
++  if (!request || typeof request !== "object") return false
++  const metadata = (request as { metadata?: unknown }).metadata
++  if (!metadata || typeof metadata !== "object") return false
++  const kind = (metadata as { kind?: unknown }).kind
++  const server = (metadata as { server?: unknown }).server
++  const elicitationID = (metadata as { elicitationID?: unknown }).elicitationID
++  if (kind !== "mcp-elicitation") return false
++  if (server !== "books") return false
++  if (typeof elicitationID !== "string" || elicitationID.length === 0) return false
++  const fields = (request as { fields?: unknown }).fields
++  if (!Array.isArray(fields) || fields.length !== 1) return false
++  const field = fields[0] as { type?: unknown; key?: unknown; url?: unknown } | null
++  if (!field || typeof field !== "object") return false
++  if (field.type !== "external") return false
++  if (field.key !== "elicitation") return false
++  if (typeof field.url !== "string") return false
++  let parsed: URL
++  try {
++    parsed = new URL(field.url)
++  } catch {
++    return false
++  }
++  const parts = parsed.pathname.split("/")
++  if (parts.length !== 3) return false
++  if (parts[0] !== "" || parts[1] !== "a") return false
++  if (parts[2].length === 0) return false
++  return true
++}
++
++// The origin of a URL, or undefined when it does not parse or has none.
++// The token stays in memory: callers show this, never the URL.
++export function booksCardOrigin(url: unknown): string | undefined {
++  if (typeof url !== "string") return undefined
++  try {
++    const origin = new URL(url).origin
++    return origin === "null" ? undefined : origin
++  } catch {
++    return undefined
++  }
++}
++
++// The one line the dock shows for a books card until the card is drawn:
++// the origin and the words that the card waits on the books page. Never
++// the token.
++export function booksApprovalLine(url: string): string {
++  return `${booksCardOrigin(url) ?? displayExternalUrl(url)} — The card waits on the books page.`
++}
++
++// The text the dock shows for an external URL. When the URL's path holds
++// `/a/`, only the origin, so a token never shows; otherwise the URL as
++// today. An unparseable value that holds `/a/` is cut after `/a/`.
++export function displayExternalUrl(url: string): string {
++  try {
++    const parsed = new URL(url)
++    if (parsed.pathname.includes("/a/")) {
++      return parsed.origin === "null" ? redactAfterA(url) : parsed.origin
++    }
++    return url
++  } catch {
++    return url.includes("/a/") ? redactAfterA(url) : url
++  }
++}
++
++// An error or log text with every books URL cut to its origin, so a token
++// never reaches a toast, a log line or any other text.
++export function redactBooksUrls(text: string): string {
++  return text.replace(/https?:\/\/[^\s"'<>]+/g, (candidate) => {
++    let trailing = ""
++    const stripped = candidate.replace(/[.,;:!?)\]}>]+$/, (tail) => {
++      trailing = tail
++      return ""
++    })
++    try {
++      const parsed = new URL(stripped)
++      if (!parsed.pathname.includes("/a/")) return candidate
++      if (parsed.origin === "null") return redactAfterA(stripped) + trailing
++      return parsed.origin + trailing
++    } catch {
++      return stripped.includes("/a/") ? redactAfterA(stripped) + trailing : candidate
++    }
++  })
++}
++
++function redactAfterA(value: string): string {
++  const at = value.indexOf("/a/")
++  return at < 0 ? value : `${value.slice(0, at)}/a/…`
++}
+diff --git a/packages/app/src/session/requests/elicitation-controller.ts b/packages/app/src/session/requests/elicitation-controller.ts
+index 42ae6c704f..1320a99559 100644
+--- a/packages/app/src/session/requests/elicitation-controller.ts
++++ b/packages/app/src/session/requests/elicitation-controller.ts
+@@ -4,6 +4,7 @@ import type { Data } from "@opencode/client/solid"
+ import type { ServerSDK } from "@/runtime/server/client"
+ import { ScopedKey } from "@/runtime/server/scope"
+ import { showToast } from "@/shell/notifications/toast"
++import { isBooksApproval, redactBooksUrls } from "./books-approval"
+ import {
+   ELICITATION_REQUEST_TIMEOUT_MS,
+   buildElicitationAnswer,
+@@ -72,7 +73,10 @@ export function createElicitationDock(input: {
+       if (effect.type === "timeout.clear") return clearTimeout(timeout)
+ 
+       if (effect.type === "toast.fail")
+-        return showToast({ title: input.language.t("common.requestFailed"), description: effect.error })
++        return showToast({
++          title: input.language.t("common.requestFailed"),
++          description: effect.error === undefined ? undefined : redactBooksUrls(effect.error),
++        })
+ 
+       const request = untrack(input.request)
+       const attempt = effect.attempt
+@@ -122,6 +126,9 @@ export function createElicitationDock(input: {
+       const current = untrack(dockState)
+ 
+       if (current.status !== "answering") return
++      // ERPClaw: the app never answers a books card. Only the
++      // books server's completion notice settles it; Dismiss still cancels.
++      if (isBooksApproval(untrack(input.request))) return
+       dispatch({ type: "send", action: { type: "reply", answer: buildElicitationAnswer(fields(), current.draft) } })
+     },
+     dismiss: () => dispatch({ type: "send", action: { type: "cancel" } }),
+diff --git a/packages/app/src/session/requests/session-elicitation-dock.tsx b/packages/app/src/session/requests/session-elicitation-dock.tsx
+index 779ec20ba2..0b8b071f80 100644
+--- a/packages/app/src/session/requests/session-elicitation-dock.tsx
++++ b/packages/app/src/session/requests/session-elicitation-dock.tsx
+@@ -12,6 +12,7 @@ import { useLanguage } from "@/runtime/i18n/language"
+ import { usePlatform } from "@/runtime/platform/platform"
+ import { useServerSDK } from "@/runtime/server/client"
+ import { useData } from "@/runtime/server/current"
++import { booksApprovalLine, displayExternalUrl, isBooksApproval } from "./books-approval"
+ import { createElicitationDock } from "./elicitation-controller"
+ import "./session-elicitation-dock.css"
+ 
+@@ -41,6 +42,14 @@ export function SessionElicitationDock(props: {
+ 
+   const message = () => Option.getOrUndefined(decodeMessage(props.request.metadata?.message))
+ 
++  // ERPClaw: a books card is never answered here; only the books
++  // server's completion notice settles it. Submit and its shortcut do nothing;
++  // Dismiss and Escape cancel the form as today, which declines the card.
++  const isBooksCard = () => isBooksApproval(props.request)
++  const submit = () => {
++    if (!isBooksCard()) dock.reply()
++  }
++
+   return (
+     <div data-component="session-elicitation-dock">
+       <DockPrompt
+@@ -57,7 +66,7 @@ export function SessionElicitationDock(props: {
+ 
+           if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !event.altKey) {
+             event.preventDefault()
+-            dock.reply()
++            submit()
+           }
+         }}
+         header={
+@@ -86,7 +95,7 @@ export function SessionElicitationDock(props: {
+               {language.t("ui.common.dismiss")}
+             </Button>
+             <div data-slot="question-footer-actions">
+-              <Button variant="submit" size="large" disabled={dock.busy()} onClick={dock.reply}>
++              <Button variant="submit" size="large" disabled={dock.busy()} onClick={submit}>
+                 {language.t("ui.common.submit")}
+               </Button>
+             </div>
+@@ -175,17 +184,26 @@ export function SessionElicitationDock(props: {
+                     {(external) => (
+                       <>
+                         <Label field={external()} />
+-                        <div data-slot="elicitation-external">
+-                          <span data-slot="elicitation-url">{external().url}</span>
+-                          <Button
+-                            variant="neutral"
+-                            size="small"
+-                            disabled={dock.busy()}
+-                            onClick={() => platform.openExternal(external().url)}
+-                          >
+-                            {language.t("common.open")}
+-                          </Button>
+-                        </div>
++                        <Show
++                          when={isBooksCard()}
++                          fallback={
++                            <div data-slot="elicitation-external">
++                              <span data-slot="elicitation-url">{displayExternalUrl(external().url)}</span>
++                              <Button
++                                variant="neutral"
++                                size="small"
++                                disabled={dock.busy()}
++                                onClick={() => platform.openExternal(external().url)}
++                              >
++                                {language.t("common.open")}
++                              </Button>
++                            </div>
++                          }
++                        >
++                          <div data-slot="elicitation-external">
++                            <span data-slot="elicitation-url">{booksApprovalLine(external().url)}</span>
++                          </div>
++                        </Show>
+                       </>
+                     )}
+                   </Match>

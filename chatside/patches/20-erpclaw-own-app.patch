@@ -1,0 +1,1058 @@
+diff --git a/packages/app/src/composer/model.ts b/packages/app/src/composer/model.ts
+index aff0c3c30c..f0a13a83a2 100644
+--- a/packages/app/src/composer/model.ts
++++ b/packages/app/src/composer/model.ts
+@@ -35,6 +35,7 @@ import { createComposerSubmit } from "./submit"
+ import { composerSubmitView } from "./machine"
+ import { useAttachmentDestination } from "./attachments/destination"
+ import { parseClientSlashCommand } from "./client-slash-command"
++import { ERPCLAW_PLACEHOLDER } from "@/session/requests/erpclaw-own-app"
+ 
+ export type ComposerModel = ComposerEditorModel & {
+   readonly model: ComposerControls["model"]
+@@ -120,8 +121,9 @@ export function createComposerModel(adapter: ComposerAdapter, options?: { queue?
+     if (mode() === "shell") return language.t("prompt.placeholder.shell", { example: "git status" })
+ 
+     // ERPClaw: "/" and "@" open nothing, so the placeholder names neither.
++    // ERPClaw: the books placeholder, in every language of the app.
+     if (ERPCLAW_PLAIN_TEXT)
+-      return adapter.working() || (options?.queue?.count() ?? 0) > 0 ? "Add follow-up…" : "Ask anything…"
++      return adapter.working() || (options?.queue?.count() ?? 0) > 0 ? "Add follow-up…" : ERPCLAW_PLACEHOLDER
+ 
+     if (adapter.working() || (options?.queue?.count() ?? 0) > 0)
+       return language.t("ui.promptInput.placeholder.followUp", { slash: "/", at: "@" })
+diff --git a/packages/app/src/new-session/erpclaw-welcome.tsx b/packages/app/src/new-session/erpclaw-welcome.tsx
+new file mode 100644
+index 0000000000..b05a6d915d
+--- /dev/null
++++ b/packages/app/src/new-session/erpclaw-welcome.tsx
+@@ -0,0 +1,61 @@
++import { For, Show } from "solid-js"
++import { Button } from "@opencode/ui/button"
++import {
++  ERPCLAW_EXAMPLES,
++  ERPCLAW_NAME,
++  ERPCLAW_WELCOME_LINE,
++  dispatchErpclawChoice,
++  erpclawCompany,
++  erpclawFirstRun,
++} from "@/session/requests/erpclaw-own-app"
++
++// ERPClaw: a new session shows ERPClaw's name and the books'
++// company in place of opencode's animated logo. Until this browser sends its
++// first message, the welcome adds one line on what ERPClaw does and fixed
++// example questions; a click on one fills the input the way a refusal's
++// choice does (the window event that the draft page listens to) and sends
++// nothing.
++export function ErpclawWelcome() {
++  return (
++    <div data-component="erpclaw-welcome" class="mx-auto flex w-full max-w-[720px] flex-col items-center gap-1 text-center">
++      <h1
++        data-slot="erpclaw-welcome-name"
++        class="text-[28px] font-[600] leading-9 tracking-[-0.4px] text-v2-text-text-base"
++      >
++        {ERPCLAW_NAME}
++      </h1>
++      <Show when={erpclawCompany()}>
++        {(company) => (
++          <div
++            data-slot="erpclaw-welcome-company"
++            dir="auto"
++            class="max-w-full truncate text-[14px] font-[530] leading-5 text-v2-text-text-muted"
++          >
++            {company()}
++          </div>
++        )}
++      </Show>
++      <Show when={erpclawFirstRun()}>
++        <p
++          data-slot="erpclaw-welcome-line"
++          class="mt-2 max-w-[560px] text-[13px] font-[440] leading-5 text-v2-text-text-muted"
++        >
++          {ERPCLAW_WELCOME_LINE}
++        </p>
++        <div data-slot="erpclaw-welcome-examples" class="mt-3 flex flex-wrap justify-center gap-2">
++          <For each={ERPCLAW_EXAMPLES}>
++            {(text) => (
++              <Button
++                variant="outline"
++                data-slot="erpclaw-welcome-example"
++                onClick={() => dispatchErpclawChoice(window, text)}
++              >
++                {text}
++              </Button>
++            )}
++          </For>
++        </div>
++      </Show>
++    </div>
++  )
++}
+diff --git a/packages/app/src/new-session/screen.tsx b/packages/app/src/new-session/screen.tsx
+index 9e50542095..59bff67d74 100644
+--- a/packages/app/src/new-session/screen.tsx
++++ b/packages/app/src/new-session/screen.tsx
+@@ -11,6 +11,8 @@ import { NewSessionView } from "./view"
+ import { createNewSessionWorkspaceController } from "./workspace/controller"
+ import { useNewSessionCommands } from "./commands"
+ import { createDraftMcpControls } from "./mcp"
++import { makeEventListener } from "@solid-primitives/event-listener"
++import { ERPCLAW_CHOICE_EVENT, erpclawNoteFirstMessage } from "@/session/requests/erpclaw-own-app"
+ 
+ /** The draft-only Session page. Submitting promotes the draft into a real Session. */
+ export default function NewSessionPage(props: { draftId: string }) {
+@@ -46,7 +48,11 @@ export default function NewSessionPage(props: { draftId: string }) {
+     worktree: workspace.selection.value,
+     root: workspace.project.root,
+     branch: workspace.bar.branch,
+-    submitted: workspace.selection.remember,
++    // ERPClaw: a sent message ends this browser's first run (the welcome's line and examples).
++    submitted: () => {
++      erpclawNoteFirstMessage()
++      workspace.selection.remember()
++    },
+     mcp,
+     start,
+   })
+@@ -89,6 +95,15 @@ export default function NewSessionPage(props: { draftId: string }) {
+       setSearch({ ...search, prompt: undefined })
+     })
+   })
++  // ERPClaw: an example of the welcome fills the composer, as a refusal's choice does in a session
++  // (session/composer/region.tsx). It sends nothing; the person reviews and sends it.
++  makeEventListener(window, ERPCLAW_CHOICE_EVENT, (event: Event) => {
++    const text = (event as CustomEvent<{ text?: unknown }>).detail?.text
++
++    if (typeof text !== "string" || text === "" || !composer.ready()) return
++    composer.adapter.state.set([{ type: "text", content: text, start: 0, end: text.length }], text.length)
++    model.restoreFocus()
++  })
+   const ready = Promise.resolve()
+ 
+   const [suspendUntilPromptReady] = createResource(
+diff --git a/packages/app/src/new-session/view.tsx b/packages/app/src/new-session/view.tsx
+index d82991ab6a..6aa4721682 100644
+--- a/packages/app/src/new-session/view.tsx
++++ b/packages/app/src/new-session/view.tsx
+@@ -26,7 +26,6 @@ import { useLanguage } from "@/runtime/i18n/language"
+ import { NEW_SESSION_CONTENT_WIDTH } from "@/new-session/layout"
+ import { Persist, persisted } from "@/runtime/persistence/storage"
+ import { Persistence } from "@/runtime/persistence/schema"
+-import { useSettings } from "@/settings/model"
+ import type { NewSessionWorkspaceController } from "./workspace/controller"
+ import {
+   CHECKOUT_PLACEHOLDER_DELAY_MS,
+@@ -36,16 +35,7 @@ import {
+   type CheckoutLabelEvent,
+ } from "./workspace/checkout-machine"
+ import { BaseBranchPicker } from "./workspace/selector"
+-import { NewSessionBrickBreaker } from "./brick-breaker"
+-import { NewSessionPinBoard } from "./pin-board"
+-import { NewSessionWordmark } from "./wordmark"
+-import {
+-  createWordmarkState,
+-  selectBrickBreaker,
+-  selectPinBoard,
+-  transitionWordmark,
+-  type WordmarkEvent,
+-} from "./wordmark-machine"
++import { ErpclawWelcome } from "./erpclaw-welcome"
+ 
+ const ERPCLAW_ONE_FOLDER = true
+ 
+@@ -71,19 +61,6 @@ export function NewSessionView(props: {
+     { used: false },
+   )
+ 
+-  const settings = useSettings()
+-
+-  const [wordmark, setWordmark] = createSignal(createWordmarkState(false))
+-  const [logo, setLogo] = createSignal<HTMLDivElement>()
+-
+-  const dispatchWordmark = (event: WordmarkEvent) =>
+-    untrack(() => {
+-      const next = transitionWordmark(wordmark(), event)
+-      setWordmark(next.state)
+-
+-      if (next.effects.some((effect) => effect.type === "focus.composer")) props.composer.restoreFocus()
+-    })
+-
+   const location = (project?: PromptProject) =>
+     props.location({
+       project,
+@@ -92,12 +69,9 @@ export function NewSessionView(props: {
+       },
+     })
+ 
+-  let panel!: HTMLDivElement
+-
+   return (
+     <div class="@container relative flex flex-col min-h-0 h-full flex-1">
+       <div
+-        ref={panel}
+         data-component="new-session"
+         class="relative isolate flex-1 min-h-0 overflow-hidden rounded-[10px] bg-v2-background-bg-base shadow-[var(--v2-elevation-raised)]"
+       >
+@@ -107,13 +81,9 @@ export function NewSessionView(props: {
+         />
+         <div class="absolute inset-x-0 top-[25.375%] flex justify-center px-6">
+           <div class={NEW_SESSION_CONTENT_WIDTH}>
+-            <NewSessionWordmark
+-              ref={setLogo}
+-              state={wordmark}
+-              onEvent={dispatchWordmark}
+-              play
+-              sound={settings.sounds.interfaceEnabled}
+-            />
++            {/* ERPClaw: ERPClaw's name, the company and the first-run welcome in place of opencode's
++                animated logo (and its pin board and brick game). */}
++            <ErpclawWelcome />
+             <div class="mt-8 flex flex-col gap-3">
+               <div data-slot="new-session-composer" class="flex flex-col gap-1">
+                 <div class="relative z-10">
+@@ -140,28 +110,6 @@ export function NewSessionView(props: {
+             </div>
+           </div>
+         </div>
+-        <Show when={selectPinBoard(wordmark(), logo())}>
+-          {(board) => (
+-            <NewSessionPinBoard
+-              logo={board().logo}
+-              sound={settings.sounds.interfaceEnabled}
+-              entrance={board().entrance}
+-              closing={board().closing}
+-              ref={(handle) => dispatchWordmark({ type: "board.mounted", board: handle })}
+-            />
+-          )}
+-        </Show>
+-        <Show when={selectBrickBreaker(wordmark())}>
+-          {(game) => (
+-            <NewSessionBrickBreaker
+-              panel={panel}
+-              board={game().board}
+-              ball={game().ball}
+-              sound={settings.sounds.interfaceEnabled}
+-              onDone={() => dispatchWordmark({ type: "game.done" })}
+-            />
+-          )}
+-        </Show>
+       </div>
+     </div>
+   )
+diff --git a/packages/app/src/runtime/i18n/en.ts b/packages/app/src/runtime/i18n/en.ts
+index a4095e65be..458ea107db 100644
+--- a/packages/app/src/runtime/i18n/en.ts
++++ b/packages/app/src/runtime/i18n/en.ts
+@@ -349,7 +349,7 @@ export const dict = {
+   "common.attachment": "attachment",
+ 
+   "prompt.placeholder.shell": "Enter shell command… {{example}}",
+-  "prompt.placeholder.normal": 'Ask anything… "{{example}}"',
++  "prompt.placeholder.normal": "Ask about your books, or tell me what to record",
+   "prompt.mode.shell": "Shell",
+   "prompt.mode.normal": "Prompt",
+   "session.child.backToParent": "Main session",
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index 557aebc5cb..b3c071b102 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -10,6 +10,7 @@
+ import { createSignal, onCleanup } from "solid-js"
+ import { isBooksApproval } from "./books-approval"
+ import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++import { erpclawNoteCompany } from "./erpclaw-own-app"
+ 
+ export type { BooksFetch } from "./books-sign-in"
+ 
+@@ -370,6 +371,9 @@ export function createBooksCard(input: {
+     const record = asRecord(body)
+     if (!record || typeof record["state"] !== "string") return false
+     setCard(body as BooksCardData)
++    // ERPClaw: the header and a new session name the books'
++    // company from the card's Company row.
++    erpclawNoteCompany(record["rows"])
+     hasCard = true
+     expiresAt = Date.now() + expiresSecOf(body) * 1000
+     setSecsLeft(Math.floor((expiresAt - Date.now()) / 1000))
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index ac3c50fa9c..1d7462dc7e 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -1,3 +1,5 @@
++import { erpclawNoteSignIn } from "./erpclaw-own-app"
++
+ export type BooksFetch = (path: string, init?: RequestInit) => Promise<Response>
+ export type BooksSignIn = { show(fetchBooks: BooksFetch): Promise<boolean>; signOut(fetchBooks: BooksFetch): Promise<void> }
+ 
+@@ -28,6 +30,52 @@ function signInErrorText(body: unknown): string {
+ let active: Promise<boolean> | undefined
+ let status: HTMLElement | undefined
+ 
++// ERPClaw: the header's chip (titlebar.tsx) shows the books
++// session: "Signed in to books as <name>" with Sign out, then the sign-out
++// line. While the header watches, no corner box is drawn; the corner box
++// stays only where no header is.
++export type BooksSession = { state: "none" } | { state: "in"; name: string } | { state: "out" }
++
++let session: BooksSession = { state: "none" }
++const watchers = new Set<(value: BooksSession) => void>()
++
++function setSession(value: BooksSession) {
++  session = value
++  for (const watch of watchers) watch(value)
++}
++
++export function watchBooksSession(watch: (value: BooksSession) => void): () => void {
++  watchers.add(watch)
++  status?.remove()
++  status = undefined
++  watch(session)
++  return () => {
++    watchers.delete(watch)
++  }
++}
++
++// The session when the page starts: GET /books/api/me answers the signed-in
++// person's name. It changes nothing on the books server. Asked only while
++// this browser holds the books session's csrf cookie (set by a sign-in,
++// cleared by a sign-out): with none there is no session, and the page makes
++// no call that the books server must refuse. A sign-in or a sign-out while
++// it waits is newer, and wins.
++export async function readBooksSession(fetchBooks: BooksFetch): Promise<void> {
++  if (csrf() === "") return
++  const before = session
++  let body: unknown
++  try {
++    const response = await fetchBooks("/books/api/me", { method: "GET", headers: { Accept: "application/json" } })
++    if (!response.ok) return
++    body = await response.json()
++  } catch {
++    return
++  }
++  const name = typeof body === "object" && body !== null ? (body as Record<string, unknown>)["name"] : undefined
++  if (session !== before) return
++  if (typeof name === "string" && name !== "") setSession({ state: "in", name })
++}
++
+ function csrf(): string {
+   const cookie = document.cookie.split("; ").find((part) => part.startsWith("erpclaw_csrf="))
+   return cookie ? decodeURIComponent(cookie.slice("erpclaw_csrf=".length)) : ""
+@@ -37,6 +85,9 @@ async function signOut(fetchBooks: BooksFetch): Promise<void> {
+   const response = await fetchBooks("/books/api/sign-out", { method: "POST", headers: { "x-csrf": csrf() } })
+   if (response.ok) {
+     status?.remove()
++    status = undefined
++    setSession({ state: "out" })
++    if (watchers.size > 0) return
+     status = document.createElement("aside")
+     status.setAttribute("aria-label", "Books session")
+     Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
+@@ -47,6 +98,9 @@ async function signOut(fetchBooks: BooksFetch): Promise<void> {
+ 
+ function signedIn(name: string, fetchBooks: BooksFetch) {
+   status?.remove()
++  status = undefined
++  setSession({ state: "in", name })
++  if (watchers.size > 0) return
+   status = document.createElement("aside")
+   status.setAttribute("aria-label", "Books session")
+   Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
+@@ -64,6 +118,7 @@ function show(fetchBooks: BooksFetch): Promise<boolean> {
+   if (active) return active
+   status?.remove()
+   status = undefined
++  setSession({ state: "none" })
+   active = new Promise<boolean>((resolve) => {
+     const overlay = document.createElement("div")
+     Object.assign(overlay.style, { position: "fixed", inset: "0", zIndex: "9999", display: "grid", placeItems: "center", background: "rgba(0,0,0,.35)" })
+@@ -124,6 +179,7 @@ function show(fetchBooks: BooksFetch): Promise<boolean> {
+           return
+         }
+         signedIn(typeof body.name === "string" ? body.name : name.value, fetchBooks)
++        erpclawNoteSignIn()
+         finish(true)
+       } catch {
+         if (!closed) error.textContent = BOOKS_SIGN_IN_FAILED_LINE
+diff --git a/packages/app/src/session/requests/erpclaw-own-app.test.ts b/packages/app/src/session/requests/erpclaw-own-app.test.ts
+new file mode 100644
+index 0000000000..e753fe56ec
+--- /dev/null
++++ b/packages/app/src/session/requests/erpclaw-own-app.test.ts
+@@ -0,0 +1,347 @@
++// ERPClaw: ERPClaw as its own app.
++//
++// The state: the welcome shows until this browser sends its first message;
++// the first successful books sign-in in this browser opens one help card,
++// which stays until it is closed and never comes back; the company name is
++// the card's Company row. Each reads stored app state or a code field of
++// the books server's answers, never the person's words (rule 6).
++//
++// The draws: a new session shows ERPClaw's name and, on the first run, one
++// line and fixed examples whose click fills the input (the refusal choice's
++// window event) and sends nothing; the header shows ERPClaw with the
++// company, and the books session from GET /books/api/me and the sign-in
++// card ("Signed in to books as <name>" with Sign out, then the sign-out
++// line), in place of the sign-in card's corner box; the help card closes
++// for good.
++//
++// Runs with `--conditions=browser --preload ./happydom.ts --preload
++// ./src/session/requests/books-inbox-tsx-preload.ts` (Solid's client build
++// and the TSX compiler of the inbox suite). Each view loads once in
++// beforeAll with a long timeout (a first TSX compile under load can pass
++// bun's default 5 s), each test has its own timeout, and each wait polls
++// until a deadline inside it.
++import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
++import { render } from "solid-js/web"
++import {
++  BOOKS_SIGN_OUT_LINE,
++  booksSignIn,
++  readBooksSession,
++  watchBooksSession,
++  type BooksFetch,
++  type BooksSession,
++} from "./books-sign-in"
++import {
++  ERPCLAW_CHOICE_EVENT,
++  ERPCLAW_EXAMPLES,
++  ERPCLAW_HELP_LINES,
++  ERPCLAW_HELP_TITLE,
++  ERPCLAW_PLACEHOLDER,
++  ERPCLAW_STATE_KEYS,
++  ERPCLAW_WELCOME_LINE,
++  erpclawCloseHelpCard,
++  erpclawCompany,
++  erpclawFirstRun,
++  erpclawHelpCardOpen,
++  erpclawNoteCompany,
++  erpclawNoteFirstMessage,
++  erpclawNoteSignIn,
++} from "./erpclaw-own-app"
++
++// The page has an http address, so the books session's csrf cookie can be
++// set (happy-dom's about:blank keeps no cookie).
++;(window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://localhost/")
++
++const COMPANY = "Stark Manufacturing"
++const CARD_ROWS = [
++  { label: "Company", value: COMPANY, amounts: [] },
++  { label: "Customer", value: "Acme Corporation", amounts: [] },
++  { label: "Total", value: "56.00 USD", amounts: ["56.00"] },
++]
++
++// Every request the views make, so a test can prove that nothing was sent.
++const requests: string[] = []
++let meAnswer: { status: number; body: unknown } = { status: 401, body: { error: "sign_in_needed" } }
++const realFetch = globalThis.fetch
++globalThis.fetch = (async (input: RequestInfo | URL) => {
++  const path = String(input)
++  requests.push(path)
++  if (path === "/books/api/me") return Response.json(meAnswer.body, { status: meAnswer.status })
++  if (path === "/books/api/sign-out") return Response.json({ ok: true })
++  return Response.json({ error: "not_found" }, { status: 404 })
++}) as typeof fetch
++afterAll(() => {
++  globalThis.fetch = realFetch
++})
++
++const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
++
++async function until(check: () => boolean, ms = 10_000): Promise<void> {
++  const deadline = Date.now() + ms
++  while (!check()) {
++    if (Date.now() > deadline) throw new Error("timed out")
++    await new Promise((resolve) => setTimeout(resolve, 10))
++  }
++}
++
++const mounted: (() => void)[] = []
++const unwatch: (() => void)[] = []
++
++function clearCookies() {
++  for (const part of document.cookie.split(";")) {
++    const name = part.split("=")[0]?.trim()
++    if (name) document.cookie = `${name}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`
++  }
++}
++
++beforeEach(() => {
++  localStorage.clear()
++  clearCookies()
++  requests.length = 0
++  meAnswer = { status: 401, body: { error: "sign_in_needed" } }
++})
++
++afterEach(() => {
++  for (const dispose of mounted.splice(0)) dispose()
++  for (const stop of unwatch.splice(0)) stop()
++  document.body.innerHTML = ""
++})
++
++function mount(view: () => unknown): HTMLElement {
++  const host = document.createElement("div")
++  document.body.appendChild(host)
++  mounted.push(render(view as () => Element, host))
++  return host
++}
++
++function submitSignIn(name: string, code: string) {
++  ;(document.querySelector('[name="name"]') as HTMLInputElement).value = name
++  ;(document.querySelector('[name="code"]') as HTMLInputElement).value = code
++  ;(document.querySelector("form") as HTMLFormElement).dispatchEvent(new Event("submit", { cancelable: true }))
++}
++
++describe("the app's state, never the person's words", () => {
++  test("the placeholder and the welcome are fixed books texts", () => {
++    expect(ERPCLAW_PLACEHOLDER).toBe("Ask about your books, or tell me what to record")
++    for (const text of [ERPCLAW_PLACEHOLDER, ERPCLAW_WELCOME_LINE]) {
++      expect(text).not.toContain("Ask anything")
++      expect(text).not.toContain("command")
++      expect(text).not.toContain("context")
++    }
++    expect(ERPCLAW_EXAMPLES.length).toBeGreaterThanOrEqual(3)
++    expect(ERPCLAW_EXAMPLES.length).toBeLessThanOrEqual(5)
++    expect(ERPCLAW_CHOICE_EVENT).toBe("erpclaw:books-choice")
++  })
++
++  test("a new browser is on its first run; its first sent message ends it", () => {
++    expect(erpclawFirstRun()).toBe(true)
++    erpclawNoteFirstMessage()
++    expect(erpclawFirstRun()).toBe(false)
++    expect(localStorage.getItem(ERPCLAW_STATE_KEYS.firstRun)).toBe("done")
++  })
++
++  test("the first sign-in opens the help card once; closed, it never comes back", () => {
++    expect(erpclawHelpCardOpen()).toBe(false)
++    expect(erpclawNoteSignIn()).toBe(true)
++    expect(erpclawHelpCardOpen()).toBe(true)
++    // A reload keeps it open until it is closed.
++    expect(localStorage.getItem(ERPCLAW_STATE_KEYS.helpCard)).toBe("open")
++    expect(erpclawNoteSignIn()).toBe(false)
++    erpclawCloseHelpCard()
++    expect(erpclawHelpCardOpen()).toBe(false)
++    expect(erpclawNoteSignIn()).toBe(false)
++    expect(erpclawHelpCardOpen()).toBe(false)
++    expect(localStorage.getItem(ERPCLAW_STATE_KEYS.helpCard)).toBe("closed")
++  })
++
++  test("the company is the value of the card's Company row, and nothing else", () => {
++    expect(erpclawCompany()).toBe("")
++    erpclawNoteCompany("Company")
++    erpclawNoteCompany([{ label: "Customer", value: "Acme Corporation" }])
++    erpclawNoteCompany([{ label: "Company", value: "" }])
++    erpclawNoteCompany([{ label: "Company", value: 42 }])
++    expect(erpclawCompany()).toBe("")
++    erpclawNoteCompany(CARD_ROWS)
++    expect(erpclawCompany()).toBe(COMPANY)
++    expect(localStorage.getItem(ERPCLAW_STATE_KEYS.company)).toBe(COMPANY)
++  })
++})
++
++describe("the sign-in card while the header watches the session", () => {
++  test(
++    "a sign-in draws no corner box: the header's session names the person, and only the first opens the help card",
++    async () => {
++      const seen: BooksSession[] = []
++      unwatch.push(watchBooksSession((value) => seen.push(value)))
++      const fetchBooks: BooksFetch = async (path) =>
++        path === "/books/api/sign-out" ? Response.json({ ok: true }) : Response.json({ name: "Alex" })
++
++      const first = booksSignIn.show(fetchBooks)
++      submitSignIn("Alex", "right-code")
++      expect(await first).toBe(true)
++      expect(seen.at(-1)).toEqual({ state: "in", name: "Alex" })
++      expect(document.querySelector('aside[aria-label="Books session"]')).toBeNull()
++      expect(erpclawHelpCardOpen()).toBe(true)
++
++      await booksSignIn.signOut(fetchBooks)
++      expect(seen.at(-1)).toEqual({ state: "out" })
++      expect(document.querySelector('aside[aria-label="Books session"]')).toBeNull()
++
++      erpclawCloseHelpCard()
++      const second = booksSignIn.show(fetchBooks)
++      expect(seen.at(-1)).toEqual({ state: "none" })
++      submitSignIn("Alex", "right-code")
++      expect(await second).toBe(true)
++      expect(seen.at(-1)).toEqual({ state: "in", name: "Alex" })
++      expect(erpclawHelpCardOpen()).toBe(false)
++      await booksSignIn.signOut(fetchBooks)
++    },
++    30_000,
++  )
++
++  test(
++    "GET /books/api/me gives the session when the page starts, asked only with a books session's cookie",
++    async () => {
++      const seen: BooksSession[] = []
++      unwatch.push(watchBooksSession((value) => seen.push(value)))
++      // No books session in this browser: no call at all, so nothing for the books server to refuse.
++      const asked: string[] = []
++      await readBooksSession(async (path) => {
++        asked.push(path)
++        return Response.json({ name: "Alex" })
++      })
++      expect(asked).toEqual([])
++      document.cookie = "erpclaw_csrf=t427-made-up-csrf; path=/"
++      await readBooksSession(async () => Response.json({ error: "sign_in_needed" }, { status: 401 }))
++      expect(seen.at(-1)).not.toEqual(expect.objectContaining({ state: "in" }))
++      const paths: string[] = []
++      await readBooksSession(async (path, init) => {
++        paths.push(`${init?.method ?? "GET"} ${path}`)
++        return Response.json({ name: "Alex" })
++      })
++      expect(paths).toEqual(["GET /books/api/me"])
++      expect(seen.at(-1)).toEqual({ state: "in", name: "Alex" })
++      await booksSignIn.signOut(async () => Response.json({ ok: true }))
++      expect(seen.at(-1)).toEqual({ state: "out" })
++    },
++    30_000,
++  )
++})
++
++type Views = {
++  ErpclawWelcome: () => unknown
++  ErpclawBrand: () => unknown
++  ErpclawBooksChip: () => unknown
++}
++
++describe("the views", () => {
++  let views: Views
++
++  beforeAll(async () => {
++    const welcome = await import("@/new-session/erpclaw-welcome")
++    const chip = await import("@/shell/titlebar/erpclaw-books-chip")
++    views = { ErpclawWelcome: welcome.ErpclawWelcome, ...chip } as Views
++  }, 120_000)
++
++  test(
++    "a new browser: the name, the line and the examples; a click fills the input and sends nothing",
++    async () => {
++      const host = mount(() => views.ErpclawWelcome())
++      expect(host.querySelector('[data-slot="erpclaw-welcome-name"]')?.textContent).toBe("ERPClaw")
++      expect(host.querySelector('[data-slot="erpclaw-welcome-company"]')).toBeNull()
++      expect(host.querySelector('[data-slot="erpclaw-welcome-line"]')?.textContent).toBe(ERPCLAW_WELCOME_LINE)
++      const buttons = Array.from(host.querySelectorAll('[data-slot="erpclaw-welcome-example"]')) as HTMLButtonElement[]
++      expect(buttons.map((button) => button.textContent)).toEqual([...ERPCLAW_EXAMPLES])
++      for (const button of buttons) expect(button.getAttribute("type")).toBe("button")
++
++      const filled: unknown[] = []
++      const listen = (event: Event) => filled.push((event as CustomEvent<{ text: unknown }>).detail.text)
++      window.addEventListener(ERPCLAW_CHOICE_EVENT, listen)
++      try {
++        buttons[1]!.click()
++        await tick()
++      } finally {
++        window.removeEventListener(ERPCLAW_CHOICE_EVENT, listen)
++      }
++      expect(filled).toEqual([ERPCLAW_EXAMPLES[1]])
++      expect(requests).toEqual([])
++    },
++    30_000,
++  )
++
++  test(
++    "after the first message, a new session shows the name and the company only",
++    async () => {
++      erpclawNoteCompany(CARD_ROWS)
++      const host = mount(() => views.ErpclawWelcome())
++      expect(host.querySelector('[data-slot="erpclaw-welcome-examples"]')).not.toBeNull()
++      erpclawNoteFirstMessage()
++      await until(() => host.querySelector('[data-slot="erpclaw-welcome-examples"]') === null)
++      expect(host.querySelector('[data-slot="erpclaw-welcome-name"]')?.textContent).toBe("ERPClaw")
++      expect(host.querySelector('[data-slot="erpclaw-welcome-company"]')?.textContent).toBe(COMPANY)
++      expect(host.querySelector('[data-slot="erpclaw-welcome-line"]')).toBeNull()
++    },
++    30_000,
++  )
++
++  test(
++    "the header names ERPClaw and, once a card named it, the company",
++    async () => {
++      const host = mount(() => views.ErpclawBrand())
++      expect(host.textContent).toBe("ERPClaw")
++      erpclawNoteCompany(CARD_ROWS)
++      await until(() => host.querySelector('[data-slot="erpclaw-brand-company"]') !== null)
++      expect(host.querySelector('[data-slot="erpclaw-brand-company"]')?.textContent).toBe(COMPANY)
++    },
++    30_000,
++  )
++
++  test(
++    "the chip: signed in as the name of GET /books/api/me with Sign out, then the sign-out line; no corner box",
++    async () => {
++      meAnswer = { status: 200, body: { name: "Alex" } }
++      document.cookie = "erpclaw_csrf=t427-made-up-csrf; path=/"
++      const host = mount(() => views.ErpclawBooksChip())
++      await until(() => host.querySelector('[data-component="erpclaw-books-chip"][data-state="in"]') !== null)
++      const chip = host.querySelector('[data-component="erpclaw-books-chip"]')!
++      expect(chip.querySelector('[data-slot="erpclaw-books-chip-name"]')?.textContent).toBe("Signed in to books as Alex")
++      const signOut = chip.querySelector('[data-action="erpclaw-books-sign-out"]') as HTMLButtonElement
++      expect(signOut.textContent).toBe("Sign out")
++      expect(requests).toEqual(["/books/api/me"])
++
++      signOut.click()
++      await until(() => host.querySelector('[data-component="erpclaw-books-chip"][data-state="out"]') !== null)
++      expect(host.textContent).toBe(BOOKS_SIGN_OUT_LINE)
++      expect(requests).toEqual(["/books/api/me", "/books/api/sign-out"])
++      expect(document.querySelector('aside[aria-label="Books session"]')).toBeNull()
++      // No help card: no sign-in happened in this browser.
++      expect(document.querySelector('[data-component="erpclaw-help-card"]')).toBeNull()
++    },
++    30_000,
++  )
++
++  test(
++    "the help card after the first sign-in says what a card is, that nothing posts before Yes, how to ask; closed, it stays closed",
++    async () => {
++      const host = mount(() => views.ErpclawBooksChip())
++      expect(document.querySelector('[data-component="erpclaw-help-card"]')).toBeNull()
++      // No books session's cookie: the chip asks nothing.
++      await tick()
++      expect(requests).toEqual([])
++      expect(erpclawNoteSignIn()).toBe(true)
++      await until(() => document.querySelector('[data-component="erpclaw-help-card"]') !== null)
++      const card = document.querySelector('[data-component="erpclaw-help-card"]')!
++      expect(card.textContent).toContain(ERPCLAW_HELP_TITLE)
++      for (const line of ERPCLAW_HELP_LINES) expect(card.textContent).toContain(line)
++      expect(card.textContent).toContain("card")
++      expect(card.textContent).toContain("before you press Yes")
++      ;(card.querySelector('[data-action="erpclaw-help-close"]') as HTMLButtonElement).click()
++      await until(() => document.querySelector('[data-component="erpclaw-help-card"]') === null)
++      expect(localStorage.getItem(ERPCLAW_STATE_KEYS.helpCard)).toBe("closed")
++      expect(erpclawNoteSignIn()).toBe(false)
++      await tick()
++      expect(document.querySelector('[data-component="erpclaw-help-card"]')).toBeNull()
++      expect(host.isConnected).toBe(true)
++    },
++    30_000,
++  )
++})
+diff --git a/packages/app/src/session/requests/erpclaw-own-app.ts b/packages/app/src/session/requests/erpclaw-own-app.ts
+new file mode 100644
+index 0000000000..2d26d92731
+--- /dev/null
++++ b/packages/app/src/session/requests/erpclaw-own-app.ts
+@@ -0,0 +1,137 @@
++// ERPClaw: ERPClaw as its own app. The fixed texts of the
++// welcome, the input box and the help card, and the app's own state that
++// decides when each shows.
++//
++// Every decision here reads stored app state (this browser's local storage)
++// or a code field of the books server's answers, never the person's words
++// (rule 6): the welcome shows until this browser sends its first message,
++// the help card opens at the first successful books sign-in in this browser
++// and stays until the person closes it, and the company name is the value of
++// the Company row that the books server puts first on every card
++// (approvals._preview; the page draws it first too, booksRowsFirstCompany).
++import { createSignal } from "solid-js"
++
++export const ERPCLAW_NAME = "ERPClaw"
++
++export const ERPCLAW_WELCOME_LINE =
++  "Ask about your books in plain words, or tell ERPClaw what to record: each change comes as a card, and nothing is saved until you say Yes."
++
++// Fixed text. A click fills the input; it sends nothing.
++export const ERPCLAW_EXAMPLES: readonly string[] = [
++  "How much do our customers owe us?",
++  "Which invoices are not paid yet?",
++  "What did we record today?",
++  "Record an expense of 45.00 for office supplies, paid today",
++]
++
++export const ERPCLAW_PLACEHOLDER = "Ask about your books, or tell me what to record"
++
++export const ERPCLAW_HELP_TITLE = "How ERPClaw works"
++
++export const ERPCLAW_HELP_LINES: readonly string[] = [
++  "When you ask for a change, ERPClaw shows a card: what it will record, with its amounts and accounts.",
++  "Nothing is posted to your books before you press Yes on the card. No keeps your books as they are, and Change lets you say what to fix.",
++  "Ask in your own words, one thing at a time, for example: How much do our customers owe us?",
++]
++
++export const ERPCLAW_HELP_CLOSE = "Got it"
++
++// The refusal choice's event (session-ui erpclaw-books-results.ts,
++// BOOKS_CHOICE_EVENT): an example of the welcome fills the composer the same
++// way a refusal's choice does. It sends nothing.
++export const ERPCLAW_CHOICE_EVENT = "erpclaw:books-choice"
++
++export function dispatchErpclawChoice(target: { dispatchEvent(event: Event): boolean }, text: string): void {
++  target.dispatchEvent(new CustomEvent(ERPCLAW_CHOICE_EVENT, { detail: { text } }))
++}
++
++// The app's state in this browser's local storage.
++export const ERPCLAW_STATE_KEYS = {
++  // "done" once this browser sent its first message: the welcome's line and
++  // examples show until then.
++  firstRun: "erpclaw.firstRun",
++  // "done" after the first successful books sign-in in this browser.
++  firstSignIn: "erpclaw.firstSignIn",
++  // "open" from that first sign-in until the person closes the help card,
++  // then "closed" for good.
++  helpCard: "erpclaw.helpCard",
++  // The books' company name, from a card's Company row.
++  company: "erpclaw.company",
++} as const
++
++type Key = (typeof ERPCLAW_STATE_KEYS)[keyof typeof ERPCLAW_STATE_KEYS]
++
++function read(key: Key): string | null {
++  try {
++    return typeof localStorage === "undefined" ? null : localStorage.getItem(key)
++  } catch {
++    return null
++  }
++}
++
++function write(key: Key, value: string): void {
++  try {
++    if (typeof localStorage !== "undefined") localStorage.setItem(key, value)
++  } catch {
++    // No storage (a private window that refuses it): the state stays as it is.
++  }
++}
++
++// One signal for every stored value: a write bumps it, so each reader below
++// is reactive.
++const [version, setVersion] = createSignal(0)
++const changed = () => setVersion((value) => value + 1)
++
++function stored(key: Key): string | null {
++  version()
++  return read(key)
++}
++
++export function erpclawFirstRun(): boolean {
++  return stored(ERPCLAW_STATE_KEYS.firstRun) !== "done"
++}
++
++export function erpclawHelpCardOpen(): boolean {
++  return stored(ERPCLAW_STATE_KEYS.helpCard) === "open"
++}
++
++export function erpclawCompany(): string {
++  return stored(ERPCLAW_STATE_KEYS.company) ?? ""
++}
++
++// The draft composer sent a message: the first run is over.
++export function erpclawNoteFirstMessage(): void {
++  if (read(ERPCLAW_STATE_KEYS.firstRun) === "done") return
++  write(ERPCLAW_STATE_KEYS.firstRun, "done")
++  changed()
++}
++
++// A books sign-in succeeded. The first one in this browser opens the help
++// card; true only then.
++export function erpclawNoteSignIn(): boolean {
++  if (read(ERPCLAW_STATE_KEYS.firstSignIn) === "done") return false
++  write(ERPCLAW_STATE_KEYS.firstSignIn, "done")
++  write(ERPCLAW_STATE_KEYS.helpCard, "open")
++  changed()
++  return true
++}
++
++export function erpclawCloseHelpCard(): void {
++  write(ERPCLAW_STATE_KEYS.helpCard, "closed")
++  changed()
++}
++
++// A card's rows, as the books server sent them: the Company row's value is
++// the books' company name.
++export function erpclawNoteCompany(rows: unknown): void {
++  if (!Array.isArray(rows)) return
++  const row = rows.find(
++    (item): item is { label: unknown; value: unknown } =>
++      typeof item === "object" && item !== null && (item as { label?: unknown }).label === "Company",
++  )
++  const name = row?.value
++  if (typeof name !== "string" || name.trim() === "") return
++  if (read(ERPCLAW_STATE_KEYS.company) === name) return
++  write(ERPCLAW_STATE_KEYS.company, name)
++  changed()
++}
+diff --git a/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx b/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx
+new file mode 100644
+index 0000000000..4fec407f9d
+--- /dev/null
++++ b/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx
+@@ -0,0 +1,136 @@
++import { For, Match, Show, Switch, createSignal, onCleanup, onMount } from "solid-js"
++import { Portal } from "solid-js/web"
++import { Button } from "@opencode/ui/button"
++import { Card, CardActions, CardDescription, CardTitle } from "@opencode/ui/card"
++import { booksFetch } from "@/session/requests/books-card"
++import {
++  BOOKS_SIGN_OUT_LINE,
++  booksSignIn,
++  readBooksSession,
++  watchBooksSession,
++  type BooksSession,
++} from "@/session/requests/books-sign-in"
++import {
++  ERPCLAW_HELP_CLOSE,
++  ERPCLAW_HELP_LINES,
++  ERPCLAW_HELP_TITLE,
++  ERPCLAW_NAME,
++  erpclawCloseHelpCard,
++  erpclawCompany,
++  erpclawHelpCardOpen,
++} from "@/session/requests/erpclaw-own-app"
++
++// ERPClaw: ERPClaw's name in the header, with the books' company
++// once a card has named it.
++export function ErpclawBrand() {
++  return (
++    <div
++      data-component="erpclaw-brand"
++      class="flex min-w-0 max-w-[260px] shrink items-center gap-1.5 px-1.5 text-[13px] leading-4"
++    >
++      <span data-slot="erpclaw-brand-name" class="shrink-0 font-[600] text-v2-text-text-base">
++        {ERPCLAW_NAME}
++      </span>
++      <Show when={erpclawCompany()}>
++        {(company) => (
++          <span data-slot="erpclaw-brand-company" dir="auto" class="min-w-0 truncate font-[440] text-v2-text-text-muted">
++            {company()}
++          </span>
++        )}
++      </Show>
++    </div>
++  )
++}
++
++// ERPClaw: the books session in the header, in place of the
++// sign-in card's corner box: "Signed in to books as <name>" with Sign out,
++// from GET /books/api/me when the page starts and from the sign-in card
++// after; after a sign-out, the sign-out line. Then the help card, once,
++// after the first sign-in in this browser.
++export function ErpclawBooksChip() {
++  const [session, setSession] = createSignal<BooksSession>({ state: "none" })
++  const [busy, setBusy] = createSignal(false)
++
++  onMount(() => {
++    onCleanup(watchBooksSession(setSession))
++    void readBooksSession(booksFetch)
++  })
++
++  const signedIn = () => {
++    const value = session()
++
++    return value.state === "in" ? value : undefined
++  }
++
++  const signOut = () => {
++    if (busy()) return
++    setBusy(true)
++    void booksSignIn
++      .signOut(booksFetch)
++      .catch(() => {})
++      .finally(() => setBusy(false))
++  }
++
++  return (
++    <>
++      <Switch>
++        <Match when={signedIn()}>
++          {(signed) => (
++            <div
++              data-component="erpclaw-books-chip"
++              data-state="in"
++              aria-label="Books session"
++              class="flex min-w-0 max-w-[420px] shrink items-center gap-2 rounded-full border border-v2-border-border-muted bg-v2-background-bg-base ps-3 pe-1 py-0.5 text-[12px] leading-4 [app-region:no-drag]"
++            >
++              <span data-slot="erpclaw-books-chip-name" dir="auto" class="min-w-0 truncate text-v2-text-text-base">
++                {`Signed in to books as ${signed().name}`}
++              </span>
++              <Button
++                variant="ghost"
++                size="small"
++                data-action="erpclaw-books-sign-out"
++                disabled={busy()}
++                onClick={signOut}
++              >
++                Sign out
++              </Button>
++            </div>
++          )}
++        </Match>
++        <Match when={session().state === "out"}>
++          <div
++            data-component="erpclaw-books-chip"
++            data-state="out"
++            aria-label="Books session"
++            class="min-w-0 max-w-[420px] shrink truncate px-2 text-[12px] leading-4 text-v2-text-text-muted"
++          >
++            {BOOKS_SIGN_OUT_LINE}
++          </div>
++        </Match>
++      </Switch>
++      <Show when={erpclawHelpCardOpen()}>
++        <Portal>
++          {/* On its own surface at the right, below a session's header row (its token and cost counter stays clear). */}
++          <div
++            data-component="erpclaw-help-card"
++            role="region"
++            aria-label={ERPCLAW_HELP_TITLE}
++            class="fixed end-4 top-[92px] z-50 w-[min(360px,calc(100vw-32px))] rounded-[10px] border border-v2-border-border-muted bg-v2-background-bg-base p-1.5 shadow-[var(--v2-elevation-raised)]"
++          >
++            <Card variant="info">
++              <CardTitle variant="info">{ERPCLAW_HELP_TITLE}</CardTitle>
++              <For each={ERPCLAW_HELP_LINES}>
++                {(line) => <CardDescription data-slot="erpclaw-help-line">{line}</CardDescription>}
++              </For>
++              <CardActions>
++                <Button variant="contrast" data-action="erpclaw-help-close" onClick={erpclawCloseHelpCard}>
++                  {ERPCLAW_HELP_CLOSE}
++                </Button>
++              </CardActions>
++            </Card>
++          </div>
++        </Portal>
++      </Show>
++    </>
++  )
++}
+diff --git a/packages/app/src/shell/titlebar/titlebar.tsx b/packages/app/src/shell/titlebar/titlebar.tsx
+index f9710a3bc9..655639d09f 100644
+--- a/packages/app/src/shell/titlebar/titlebar.tsx
++++ b/packages/app/src/shell/titlebar/titlebar.tsx
+@@ -42,6 +42,7 @@ import { useSettingsCommand, useSettingsDialog } from "@/settings/command"
+ import { TitlebarItems, useTitlebarItems } from "@/runtime/plugin/titlebar-items"
+ import { createRouteTabSync } from "./route-sync"
+ import { createNewSessionWait } from "./erpclaw-new-session-wait"
++import { ErpclawBooksChip, ErpclawBrand } from "./erpclaw-books-chip"
+ import {
+   INITIAL_MOBILE_TABS_STATE,
+   selectMobileTabsOpen,
+@@ -664,6 +665,10 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+                     {searchButton()}
+                   </div>
+                 </Show>
++                {/* ERPClaw: ERPClaw's name and the books' company in the header. */}
++                <Show when={!mobile()}>
++                  <ErpclawBrand />
++                </Show>
+ 
+                 <Show
+                   when={!mobile()}
+@@ -904,6 +909,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+                 <Show when={!mobile()}>
+                   <div class="flex-1" />
+                 </Show>
++                {/* ERPClaw: the books session (signed in as, Sign out) in the header; the help card. */}
++                <ErpclawBooksChip />
+                 <Show when={!props.verticalTabs}>
+                   <div class="relative z-20 flex shrink-0 items-center justify-end gap-0 overflow-visible">
+                     <TitlebarItems items={titlebarItems} />
+diff --git a/packages/ui/src/i18n/en.ts b/packages/ui/src/i18n/en.ts
+index 1256f0c9e3..b0340caa22 100644
+--- a/packages/ui/src/i18n/en.ts
++++ b/packages/ui/src/i18n/en.ts
+@@ -233,7 +233,7 @@ const source = {
+   "ui.promptInput.uploading": "{{percent}}%",
+   "ui.promptInput.label": "Prompt",
+   "ui.promptInput.placeholder.shell": "Enter shell command…",
+-  "ui.promptInput.placeholder.normal": "Ask anything, {{slash}} for commands, {{at}} for context…",
++  "ui.promptInput.placeholder.normal": "Ask about your books, or tell me what to record",
+   "ui.promptInput.placeholder.followUp": "Add follow-up, {{slash}} for commands, {{at}} for context…",
+   "ui.promptInput.add": "Add images and files",
+   "ui.promptInput.attachments": "Images and files",

@@ -1,0 +1,227 @@
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index 267bd24d9d..25d94c53f4 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -32,6 +32,10 @@ const noProxy = [
+ process.env.NO_PROXY = noProxy
+ process.env.no_proxy = noProxy
+ 
++// ERPClaw: free models off in every mode (`run`, `serve` in all its forms, the full-screen chat), without any
++// setting by the person. Every mode passes through here; a server started any other way reads the same flag.
++process.env.OPENCODE_DISABLE_FREE_MODELS = "1"
++
+ ensurePluginRuntime()
+ 
+ if (process.env.OPENCODE_SSH_ASKPASS_PORT) {
+diff --git a/packages/core/src/model-resolver.ts b/packages/core/src/model-resolver.ts
+index 75c622c0df..fb630df209 100644
+--- a/packages/core/src/model-resolver.ts
++++ b/packages/core/src/model-resolver.ts
+@@ -147,7 +147,7 @@ export type MediaError =
+ 
+ export interface Interface {
+   readonly resolve: (requested?: Ref) => Effect.Effect<Resolved | undefined, Error>
+-  /** The model used when nothing is selected: the configured default, or the first available text model. */
++  /** ERPClaw: the model used when nothing is selected: the configured default only, else nothing. */
+   readonly fallback: () => Effect.Effect<Info | undefined>
+   readonly resolveModel: (model: Info, variant?: VariantID) => Effect.Effect<Resolved, Error>
+   /** An enabled image model by ref, or undefined when no image model has that ref. */
+@@ -539,10 +539,12 @@ export const layer = Layer.effect(
+         dependencies,
+       )
+     })
++    // ERPClaw: no catalogue pick. The fallback is the configured default only (the settings' top-level model when it
++    // names an enabled model); otherwise nothing, never the first available text model.
+     const fallback = Effect.fn("ModelResolver.fallback")(function* () {
+       const model = yield* models.default()
+       if (model && hasPackage(model)) return model
+-      return (yield* models.available()).find((model) => hasPackage(model) && Model.supportsText(model))
++      return undefined
+     })
+     return Service.of({
+       resolve: Effect.fn("ModelResolver.resolve")(function* (requested) {
+diff --git a/packages/core/src/model.ts b/packages/core/src/model.ts
+index f3715b4e6d..03439c5f9e 100644
+--- a/packages/core/src/model.ts
++++ b/packages/core/src/model.ts
+@@ -299,11 +299,13 @@ const layer = Layer.effect(
+           ),
+         ),
+       ),
++      // ERPClaw: no catalogue pick. The default is the configured default only (the settings' top-level model when it
++      // names an enabled model); otherwise nothing, never the first available text model.
+       default: Effect.fn("Model.default")(function* () {
+         const value = yield* read()
+         const requested = value.data.defaultModel
+         const model = requested && value.byProvider.get(requested.providerID)?.get(requested.modelID)
+-        return model?.enabled ? model : value.available.find(supportsText)
++        return model?.enabled ? model : undefined
+       }),
+       small: Effect.fn("Model.small")(function* (providerID) {
+         const value = yield* read()
+diff --git a/packages/core/src/session/context.ts b/packages/core/src/session/context.ts
+index eea20c76fb..59a6146818 100644
+--- a/packages/core/src/session/context.ts
++++ b/packages/core/src/session/context.ts
+@@ -96,41 +96,16 @@ const layer = Layer.effect(
+       request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
+     ) => models.resolve(session, model.available, request)
+ 
++    // ERPClaw: the title uses the turn's own model, never a catalogue pick. If that model cannot be used, no title
++    // request is sent.
+     const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
+       const agent = yield* agents.get(Agent.ID.make("title"))
+       if (!agent) return
+       const primary = yield* resolveModel(session, { kind: "title", agent: agent.id }).pipe(
+         Effect.orElseSucceed(() => undefined),
+       )
+-      const candidate = yield* Effect.gen(function* () {
+-        if (agent.model) {
+-          const info = yield* model.get(agent.model.providerID, agent.model.id)
+-          return info && { info, variant: agent.model.variant ?? minimalVariant(info) }
+-        }
+-        if (!primary) return
+-        const small = yield* model.small(primary.ref.providerID)
+-        if (small) return { info: small, variant: minimalVariant(small) }
+-        // Without a lower variant, the primary model at its selected variant is already the fallback.
+-        const info = yield* model.get(primary.ref.providerID, primary.ref.id)
+-        const variant = info && lowerVariant(info, primary.ref.variant)
+-        return variant && { info, variant }
+-      })
+-      const preferred =
+-        candidate &&
+-        (yield* resolveModel(
+-          {
+-            ...session,
+-            model: Model.Ref.make({
+-              providerID: candidate.info.providerID,
+-              id: candidate.info.id,
+-              ...(candidate.variant ? { variant: candidate.variant } : {}),
+-            }),
+-          },
+-          { kind: "title", agent: agent.id },
+-        ).pipe(Effect.orElseSucceed(() => undefined)))
+-      const selected = preferred ?? primary
+-      if (!selected) return
+-      return { agent, primary, selected }
++      if (!primary) return
++      return { agent, primary, selected: primary }
+     })
+ 
+     const select = Effect.fn("SessionContext.select")(function* (sessionID: SessionSchema.ID) {
+@@ -197,20 +172,8 @@ const layer = Layer.effect(
+   }),
+ )
+ 
+-/** Variant IDs that minimize reasoning output, in preference order. */
+-const MINIMAL_REASONING_VARIANTS = ["none", "minimal", "low"].map((id) => Model.VariantID.make(id))
+-
+-const minimalVariant = (info: Model.Info) =>
+-  MINIMAL_REASONING_VARIANTS.find((id) => info.variants.some((item) => item.id === id))
+-
+-/**
+- * `none` and `minimal` always reduce reasoning. `low` can enable reasoning on a model whose default
+- * does not reason, so it is only used when it ranks below the variant the session selected.
+- */
+-const lowerVariant = (info: Model.Info, selected: Model.VariantID | undefined) => {
+-  const rank = (id: Model.VariantID | undefined) => info.variants.findIndex((item) => item.id === id)
+-  return MINIMAL_REASONING_VARIANTS.find((id) => rank(id) !== -1 && (id !== "low" || rank(id) < rank(selected)))
+-}
++// ERPClaw: the title helpers that picked a smaller or lower variant from the catalogue are gone with selectTitle's
++// catalogue pick above.
+ 
+ export const node = makeLocationNode({
+   service: Service,
+diff --git a/packages/core/src/session/runner/model.ts b/packages/core/src/session/runner/model.ts
+index 918b20680b..0673edafd0 100644
+--- a/packages/core/src/session/runner/model.ts
++++ b/packages/core/src/session/runner/model.ts
+@@ -91,11 +91,14 @@ const layer = Layer.effect(
+         if (info) return { info, variant: session.model.variant }
+         return yield* new ModelUnavailableError({ providerID: session.model.providerID, modelID: session.model.id })
+       }
++      // ERPClaw: no fallback. A turn runs only on the session's model (the person's picker choice) or the agent's
++      // model from the settings. An unknown agent model is unavailable, never another model.
+       const agent = (yield* agents.select(session.agent)).info?.model
+-      const preferred = agent && (yield* find(agent))
+-      if (preferred) return { info: preferred, variant: agent.variant }
+-      const info = yield* resolver.fallback()
+-      if (info) return { info, variant: undefined }
++      if (agent) {
++        const preferred = yield* find(agent)
++        if (preferred) return { info: preferred, variant: agent.variant }
++        return yield* new ModelUnavailableError({ providerID: agent.providerID, modelID: agent.id })
++      }
+       return yield* new ModelNotSelectedError({ sessionID: session.id })
+     })
+     return Service.of({
+diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
+index f2d8673528..29ee477b62 100644
+--- a/packages/core/src/session/to-session-error.ts
++++ b/packages/core/src/session/to-session-error.ts
+@@ -85,8 +85,14 @@ export function toSessionError(cause: unknown): SessionError.Error {
+   if (cause instanceof ModelResolver.UnsupportedCompactionError)
+     return { type: "provider.unsupported-operation", message: cause.message }
+   if (cause instanceof AgentNotFoundError) return { type: "unknown", message: cause.message }
++  // ERPClaw: the settings-named model cannot be used. One plain line names it; no fallback, no request, and the
++  // provider's own text (when a request was sent and failed) stays in the server's log only.
++  if (cause instanceof SessionRunnerModel.ModelNotSelectedError)
++    return {
++      type: "provider.unavailable",
++      message: "The model in your settings cannot be used. Check its name, its provider and its key.",
++    }
+   if (
+-    cause instanceof SessionRunnerModel.ModelNotSelectedError ||
+     cause instanceof SessionRunnerModel.ModelUnavailableError ||
+     cause instanceof ModelResolver.VariantUnavailableError ||
+     cause instanceof ModelResolver.UnsupportedPackageError ||
+@@ -94,7 +100,10 @@ export function toSessionError(cause: unknown): SessionError.Error {
+     cause instanceof ModelResolver.ModelInitializationError ||
+     cause instanceof ModelResolver.UnresolvedProviderVariablesError
+   )
+-    return { type: "provider.no-route", message: cause.message }
++    return {
++      type: "provider.unavailable",
++      message: `The model in your settings, ${cause.providerID}/${cause.modelID}, cannot be used. Check its name, its provider and its key.`,
++    }
+   if (cause instanceof Integration.AuthorizationError) return { type: "provider.auth", message: cause.message }
+   return { type: "unknown", message: cause instanceof Error ? cause.message : String(cause) }
+ }
+diff --git a/packages/session-ui/src/timeline/erpclaw-plain-errors.ts b/packages/session-ui/src/timeline/erpclaw-plain-errors.ts
+index 5b0c9981d6..404ad94af9 100644
+--- a/packages/session-ui/src/timeline/erpclaw-plain-errors.ts
++++ b/packages/session-ui/src/timeline/erpclaw-plain-errors.ts
+@@ -23,6 +23,7 @@
+   unreachable:
+     "The AI service could not be reached. Your books are safe. Please check the connection, then try again.",
+   refused: "The AI service would not answer this message. Your books are safe. Please say it another way.",
++  modelUnavailable: "The model in your settings cannot be used. Your books are safe. Check its name, its provider and its key.",
+   other: "The AI service could not answer. Your books are safe. Please try again, or tell your administrator.",
+ } as const
+ 
+@@ -45,6 +46,7 @@
+   ["provider.transport", "unreachable"],
+   ["provider.timeout", "unreachable"],
+   ["provider.content-filter", "refused"],
++  ["provider.unavailable", "modelUnavailable"],
+ ])
+ 
+ function providerType(error: ErrorLike): string | undefined {
+diff --git a/packages/cli/src/run/noninteractive.ts b/packages/cli/src/run/noninteractive.ts
+index ee8db3e..2fd2d68 100644
+--- a/packages/cli/src/run/noninteractive.ts
++++ b/packages/cli/src/run/noninteractive.ts
+@@ -244,7 +244,12 @@ export async function runNonInteractivePrompt(input: Input) {
+       if (input.signal.aborted) return
+       const projected = await projectedMessages(input.client, input.sessionID, messageID)
+       if (state.failure || state.outcomes.length > 0 || projected.messages.some((item) => item.type === "idle")) {
+-        const pending = state.failure ? undefined : await background()
++        // ERPClaw: a failed turn shows its own plain line. The allow list refuses the job list, so a failed turn
++        // must not wait on it; a succeeded turn still does, as before.
++        const failed =
++          state.outcomes.some((turn) => turn.outcome === "failed") ||
++          projected.messages.some((item) => item.type === "idle" && item.outcome === "failed")
++        const pending = state.failure || failed ? undefined : await background()
+         if (!pending) return { ...projected, background: waited }
+         if (pending.length > 0 && pending.length !== shown) render.waiting(pending)
+         shown = pending.length || shown

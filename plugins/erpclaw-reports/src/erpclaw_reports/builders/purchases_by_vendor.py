@@ -1,0 +1,83 @@
+"""Spend per supplier in a period, ranked highest first, submitted bills only."""
+from __future__ import annotations
+
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from erpclaw_core import masters
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx
+from erpclaw_core.contracts import Result, Shown
+
+from erpclaw_reports import shared
+
+REPORT_NAME = "purchases_by_vendor"
+TITLE = "Purchases by vendor"
+
+ZERO = Decimal("0")
+
+SUPPLIER_BILL = "supplier_bill"
+
+
+def _when(period) -> str:
+    start, end = period.start, period.end
+    if start.year == end.year and (start.month, start.day) == (1, 1) and (end.month, end.day) == (12, 31):
+        return f"in {start.year}"
+    return f"for {start:%d %b %Y} to {end:%d %b %Y}"
+
+
+def build(ctx: Ctx, inp) -> Result:
+    period = shared.resolve_period(ctx, inp)
+    only = masters.find_supplier(ctx, inp.supplier) if inp.supplier is not None else None
+
+    le, p = m.ledger_entry, m.posting
+    bills = (select(le.c.party_id.label("supplier_id"), le.c.functional_credit.label("total"),
+                    m.party.c.name)
+             .join(p, p.c.id == le.c.posting_id)
+             .join(m.account, m.account.c.id == le.c.account_id)
+             .join(m.party, m.party.c.id == le.c.party_id)
+             .where(le.c.company_id == ctx.company_id,
+                    p.c.company_id == ctx.company_id,
+                    m.account.c.company_id == ctx.company_id,
+                    m.party.c.company_id == ctx.company_id,
+                    m.account.c.account_type == "payable",
+                    p.c.voucher_type == SUPPLIER_BILL,
+                    p.c.posting_date >= period.start,
+                    p.c.posting_date <= period.end))
+    if only is not None:
+        bills = bills.where(le.c.party_id == only["id"])
+
+    names: dict[str, str] = {}
+    billed: dict[str, Decimal] = {}
+    for row in ctx.conn.execute(bills).all():
+        names[row.supplier_id] = row.name
+        billed[row.supplier_id] = billed.get(row.supplier_id, ZERO) + row.total
+
+    ranked = sorted(
+        ((names[sid], billed[sid]) for sid in names if billed.get(sid, ZERO) != 0),
+        key=lambda r: (-r[1], r[0]))
+
+    rows = [{"supplier": name, "billed": format(total, "f")} for name, total in ranked]
+    total = sum((subtotal for _, subtotal in ranked), ZERO)
+    data = {"report": REPORT_NAME, "total": format(total, "f"), "currency": ctx.currency,
+            "from": period.start.isoformat(), "to": period.end.isoformat(), "rows": rows}
+    if not rows:
+        return Result(shared.zero_text(), data)
+
+    sh = Shown(ctx.currency)
+    total_shown = sh.amount(total, "total", "spend")
+    best_shown = sh.amount(Decimal(rows[0]["billed"]), "row", rows[0]["supplier"])
+    figures = [total_shown, best_shown]
+    count = len(rows)
+    lines = [f"{total_shown} spend {_when(period)} with {count} "
+             f"supplier{'s' if count != 1 else ''}; biggest is {rows[0]['supplier']} at {best_shown}."]
+    visible = rows[:8]
+    for row in visible:
+        row_shown = sh.amount(Decimal(row["billed"]), "row", row["supplier"])
+        figures.append(row_shown)
+        lines.append(f"  {row['supplier']}  {row_shown}")
+    tail_line = shared.tail(len(rows), len(visible))
+    if tail_line:
+        lines.append(tail_line)
+    return Result("\n".join(lines), data, figures, sh.amounts)

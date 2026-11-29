@@ -1,0 +1,491 @@
+"""The cards of this server process.
+
+A card is a door card result plus the page token, the request id for the
+chat side, the preparer, the conversation, its state, its outcome for the
+model, and the time when it is too old. Cards live in memory only: there
+is no table for them. A restart empties the store: the waiting page then
+lists a person's own waiting cards again from the approvals the engine
+keeps, under fresh page tokens minted for them, until they expire.
+
+The ``async`` handlers of the tool server and of the page read and change
+the store on the event loop. The waiting payload is built in a worker
+thread and mints store entries for this person's own cards when the map
+does not cover them (after a restart); one lock guards every read and
+change, held only for short synchronous sections, never across an
+``await``. A door call runs in a worker thread and gets plain values.
+"""
+from __future__ import annotations
+
+import asyncio
+import secrets
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+WAITS = "waits"
+POSTED = "posted"
+DECLINED = "declined"
+CHANGE_ASKED = "change_asked"
+TOO_OLD = "too_old"
+STOPPED = "stopped"
+REPLACED = "replaced"
+REFUSED = "refused"
+
+ANSWERED_KEEP = timedelta(hours=1)
+
+#: ``newest_for`` with no person: the newest card of any person.
+ANY_PERSON = object()
+
+_LOCK = threading.RLock()
+"""Guards the card store and every card in it.
+
+The event loop and the waiting payload's worker thread both reach the
+store (the worker mints entries for this person's own cards after a
+restart), so every read and change takes this lock. Sections are short
+and synchronous and never span an ``await``, so neither side stalls the
+other.
+"""
+
+
+def utcnow() -> datetime:
+    """The current time as an aware UTC datetime."""
+    return datetime.now(timezone.utc)
+
+
+def parse_prepared_at(stamp: str) -> datetime:
+    """The door's ``prepared_at`` (``...Z``) as an aware UTC datetime."""
+    try:
+        parsed = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+        return parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def normalize_valid_for(valid_for: timedelta | float | int) -> timedelta:
+    """A validity as a timedelta; a plain number means that many seconds."""
+    if isinstance(valid_for, timedelta):
+        return valid_for
+    return timedelta(seconds=float(valid_for))
+
+
+@dataclass
+class Card:
+    """One stored card. ``card`` is the door's card result (it holds the
+    card id and the digest, which never leave this process). ``outcome`` is
+    the model-facing result once the card has an answer. ``version`` starts
+    at 1 and grows by one with each fresh card under this page token: a page
+    sends it with its Yes, so a page that shows an older card cannot approve
+    the fresh one. It is neither the card id nor the digest."""
+
+    seq: int
+    page_token: str
+    elicitation_id: str
+    card_id: str
+    digest: str
+    action: str
+    card: dict
+    preparer: dict
+    conversation_id: str | None
+    expires_at: datetime
+    state: str = WAITS
+    outcome: dict | None = None
+    note: str | None = None
+    answered_at: datetime | None = None
+    posted: dict | None = None
+    refusal_text: str | None = None
+    fresh_note: bool = False
+    replaced_by_token: str | None = None
+    answered_by: str | None = None
+    version: int = 1
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    # Serializes the answer door-calls for this card (page yes/no/change, the
+    # expiry decline, the chat-side decline, the stop clean-up): the check, the
+    # door call and the apply run under it, so the first answer wins and a
+    # card that already has an answer is never declined again.
+    answer_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
+
+
+def expired_due(card: Card, now: datetime) -> bool:
+    """Whether a waiting card has passed its too-old time."""
+    return card.state == WAITS and now >= card.expires_at
+
+
+class CardStore:
+    """The cards of this process, by page token."""
+
+    def __init__(self) -> None:
+        self._cards: dict[str, Card] = {}
+        self._seq = 0
+
+    def __len__(self) -> int:
+        with _LOCK:
+            return len(self._cards)
+
+    def add(self, *, card_result: dict, preparer: dict, conversation_id: str | None,
+            valid_for: timedelta) -> Card:
+        """Keep a door card result under a fresh page token."""
+        with _LOCK:
+            self._seq += 1
+            expires_at = parse_prepared_at(card_result["prepared_at"]) + valid_for
+            card = Card(seq=self._seq, page_token=secrets.token_urlsafe(32),
+                        elicitation_id=secrets.token_urlsafe(16),
+                        card_id=card_result["card_id"], digest=card_result["digest"],
+                        action=card_result.get("action", ""), card=card_result,
+                        preparer=dict(preparer), conversation_id=conversation_id,
+                        expires_at=expires_at)
+            self._cards[card.page_token] = card
+            return card
+
+    def sweep(self, now: datetime) -> None:
+        """Drop cards answered more than an hour ago."""
+        with _LOCK:
+            old = [token for token, card in self._cards.items()
+                   if card.answered_at is not None and now - card.answered_at >= ANSWERED_KEEP]
+            for token in old:
+                del self._cards[token]
+
+    def by_token(self, token: str, now: datetime) -> Card | None:
+        """The card for a page token, after dropping hour-old answers."""
+        with _LOCK:
+            self.sweep(now)
+            return self._cards.get(token)
+
+    def newest_for(self, conversation_id: str | None, now: datetime, *,
+                   preparer_id: object = ANY_PERSON) -> Card | None:
+        """The newest kept card of a conversation, or None.
+
+        With ``preparer_id``, only a card that this person prepared: the
+        conversation id is a value of the chat side and never a sign-in, so
+        two persons may send the same one, or none at all. A card that the
+        waiting page stored names no preparer id and never matches; no
+        preparer id (None) matches no card.
+        """
+        with _LOCK:
+            self.sweep(now)
+            if preparer_id is None:
+                return None
+            best: Card | None = None
+            for card in self._cards.values():
+                if card.conversation_id != conversation_id:
+                    continue
+                if preparer_id is not ANY_PERSON and card.preparer.get("id") != preparer_id:
+                    continue
+                if best is None or card.seq > best.seq:
+                    best = card
+            return best
+
+    def newest_waiting(self, conversation_id: str | None, now: datetime,
+                       exclude_token: str | None = None) -> Card | None:
+        """The newest waiting card of a conversation, or None."""
+        with _LOCK:
+            self.sweep(now)
+            best: Card | None = None
+            for card in self._cards.values():
+                if card.conversation_id != conversation_id or card.state != WAITS:
+                    continue
+                if card.page_token == exclude_token:
+                    continue
+                if best is None or card.seq > best.seq:
+                    best = card
+            return best
+
+
+# --- results for the model --------------------------------------------------
+# Never a card id, never a digest, never a page token. The link appears only
+# in the one "the chat side cannot show a link" result.
+
+def posted_result(action: str, text: str | None, data: dict | None) -> dict:
+    return {"kind": "posted", "action": action, "text": text, "data": data}
+
+
+def declined_result(action: str, text: str | None) -> dict:
+    return {"kind": "declined", "action": action, "text": text}
+
+
+def change_asked_result(action: str, note: str) -> dict:
+    return {"kind": "change_asked", "action": action, "note": note,
+            "text": "The person asked for a change. Nothing was saved. "
+                    "Prepare a new card that follows the note."}
+
+
+def too_old_result(action: str) -> dict:
+    return {"kind": "too_old", "action": action,
+            "text": "The card was not answered in time. Nothing was saved."}
+
+
+def card_waits_another(action: str) -> dict:
+    return {"kind": "card_waits", "action": action, "waits_for": "another person",
+            "text": "The card is ready. It waits for a person who may approve it."}
+
+
+def card_waits_you(action: str, link: str) -> dict:
+    return {"kind": "card_waits", "action": action, "waits_for": "you", "link": link,
+            "text": "The card is ready. Open the link to answer. Then ask for the status."}
+
+
+def card_waits_for(action: str, link: str, *, may_approve: bool) -> dict:
+    """The waiting result for the person who asked: "you" with the link only
+    when that person may approve the card, else "another person" and no link.
+    The server's own consent card answers this way too."""
+    if not may_approve:
+        return card_waits_another(action)
+    return card_waits_you(action, link)
+
+
+def status_result(status: str, *, waits_for: str | None = None, outcome: dict | None = None) -> dict:
+    out: dict = {"kind": "card_status", "status": status}
+    if waits_for is not None:
+        out["waits_for"] = waits_for
+    if outcome is not None:
+        out["outcome"] = outcome
+    return out
+
+
+def nothing_fits_result(action: str, actions: list[str]) -> dict:
+    return {"kind": "nothing_fits", "action": action,
+            "text": f"ERPClaw has no action called {action}. Nothing was changed.",
+            "actions": list(actions)}
+
+
+def loaded_result(area: str, tools: list[str], purpose: str) -> dict:
+    """The loader's answer when the area's tools are in the list now. The
+    text is a plain sentence with no tool name: the chat page shows it."""
+    return {"kind": "loaded", "area": area, "tools": list(tools),
+            "text": f"Ready: {purpose or area}."}
+
+
+def not_loaded_result(area: str, areas: list[str]) -> dict:
+    """The loader's answer for a name that is no area, or an area with no
+    tool to offer. Not a refusal: an area is never the owner's choice."""
+    return {"kind": "not_loaded", "area": area, "areas": list(areas),
+            "text": f"ERPClaw has no tool area called {area}."}
+
+
+STOPPED_TEXT = "Not saved. Nothing changed in your books."
+
+
+def mark_expired(card: Card, now: datetime) -> None:
+    """End a waiting card as too old, with its outcome. Set before the
+    expiry's door call, so the card is declined exactly once."""
+    with _LOCK:
+        card.state = TOO_OLD
+        card.answered_at = now
+        card.outcome = too_old_result(card.action)
+        card.event.set()
+
+
+def mark_stopped(card: Card, now: datetime) -> None:
+    """End a waiting card as stopped, with a tentative declined outcome that
+    the stop's door answer refines. Set before the door call."""
+    with _LOCK:
+        card.state = STOPPED
+        card.answered_at = now
+        card.outcome = declined_result(card.action, STOPPED_TEXT)
+        card.event.set()
+
+
+def refine_stopped(card: Card, result: dict | None) -> None:
+    """Refine a stopped card's outcome from its decline's door answer."""
+    if not isinstance(result, dict):
+        return
+    with _LOCK:
+        if result.get("kind") == "declined":
+            card.outcome = declined_result(card.action, result.get("text", STOPPED_TEXT))
+        elif result.get("kind") == "refusal":
+            card.outcome = dict(result)
+
+
+def apply_door_answer(card: Card, result: dict, *, note: str | None,
+                      valid_for, now: datetime) -> None:
+    """Apply the door's answer to a yes, no, change or chat-side decline.
+
+    Total: every door kind maps to a state and an outcome, and a fresh card
+    replaces the stored one while the wait goes on (no outcome, no event).
+    """
+    with _LOCK:
+        _apply_door_answer(card, result, note=note, valid_for=valid_for, now=now)
+
+
+def _apply_door_answer(card: Card, result: dict | None, *, note: str | None,
+                       valid_for, now: datetime) -> None:
+    """The locked body of ``apply_door_answer``."""
+    kind = result.get("kind") if isinstance(result, dict) else None
+    action = (result.get("action") if isinstance(result, dict) else None) or card.action
+    if kind == "posted":
+        card.state = POSTED
+        card.posted = result
+        card.answered_at = now
+        card.outcome = posted_result(action, result.get("text"), result.get("data"))
+        card.event.set()
+    elif kind == "declined":
+        card.answered_at = now
+        if note is not None:
+            card.state = CHANGE_ASKED
+            card.note = note
+            card.outcome = change_asked_result(action, note)
+        else:
+            card.state = DECLINED
+            card.outcome = declined_result(action, result.get("text"))
+        card.event.set()
+    elif kind == "card":
+        card.card_id = result["card_id"]
+        card.digest = result["digest"]
+        card.action = action
+        card.card = result
+        card.expires_at = parse_prepared_at(result["prepared_at"]) + valid_for
+        card.fresh_note = True
+        card.version += 1
+    elif kind == "refusal":
+        code = result.get("code")
+        card.answered_at = now
+        if code == "expired":
+            card.state = TOO_OLD
+            card.outcome = too_old_result(action)
+        elif code == "superseded":
+            card.state = REPLACED
+            card.outcome = dict(result)
+        elif code == "declined":
+            card.state = DECLINED
+            card.outcome = declined_result(action, result.get("text"))
+        else:
+            card.state = REFUSED
+            card.refusal_text = result.get("text")
+            card.outcome = dict(result)
+        card.event.set()
+    else:
+        card.state = REFUSED
+        card.refusal_text = "The engine refused the approval."
+        card.answered_at = now
+        card.outcome = {"kind": "refusal", "action": action, "code": "unknown",
+                        "text": "The engine refused the approval.",
+                        "choices": [], "next_action": None}
+        card.event.set()
+
+
+def ensure_card(store: CardStore, card_result: dict, valid_for) -> Card:
+    """The stored entry for a door card id, minting one when missing."""
+    with _LOCK:
+        wanted = card_result.get("card_id")
+        for card in store._cards.values():
+            if card.card_id == wanted:
+                return card
+        return store.add(card_result=card_result,
+                         preparer={"name": card_result["prepared_by"]},
+                         conversation_id=None, valid_for=valid_for)
+
+
+class Links(dict):
+    """A card-id-to-link map that mints links for cards it does not cover.
+
+    ``links_for`` builds it on the event loop for the waiting payload. The
+    payload itself is built in a worker thread; for this person's own cards
+    from the engine (after a restart) it mints missing links here, under
+    the store lock, instead of leaving those cards out.
+    """
+
+    def __init__(self, store: CardStore, valid_for, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.store = store
+        self.valid_for = valid_for
+
+    def mint(self, entry: dict) -> tuple[str, int]:
+        """The page link and version for a door card entry, minting the
+        stored card when missing. Atomic under the store lock, from any
+        thread; the caller pairs the version with this entry's content."""
+        with _LOCK:
+            card = ensure_card(self.store, entry, self.valid_for)
+            link = "/a/" + card.page_token
+            self[entry["card_id"]] = link
+            return link, card.version
+
+
+def links_for(store: CardStore, door_cards, valid_for) -> Links:
+    """Each door card id to its page link, minting tokens when missing."""
+    with _LOCK:
+        return Links(store, valid_for,
+                     {entry["card_id"]: "/a/" + ensure_card(store, entry, valid_for).page_token
+                      for entry in door_cards})
+
+
+def versions_for(store: CardStore, door_cards, valid_for) -> dict:
+    """Each door card id to the version of its stored card, minting when missing.
+
+    Call it next to ``links_for``, with no ``await`` between: the stored card
+    then still holds that door card, so the version belongs to what is shown.
+    """
+    with _LOCK:
+        return {entry["card_id"]: ensure_card(store, entry, valid_for).version
+                for entry in door_cards}
+
+
+def version_differs(card: Card, sent) -> bool:
+    """Whether a version that a page sent is not the stored card's version.
+
+    ``sent`` is the raw value of the request: a number from JSON, or digits
+    from a form. Anything else is not the version of the stored card.
+    """
+    if isinstance(sent, bool):
+        return True
+    if isinstance(sent, int):
+        return sent != card.version
+    if isinstance(sent, str) and sent.isascii() and sent.isdigit():
+        return int(sent) != card.version
+    return True
+
+
+def waiting_consent_for(store: CardStore, conversation_id: str | None, preparer_id: object,
+                         route: dict, now) -> Card | None:
+    """The newest waiting consent card of this person and conversation for the
+    same route, or None.
+
+    The route is the full fields the server built from the request data
+    (provider, model, host and digest). A card for another route does not
+    count. Expired cards are skipped; the caller makes a fresh one.
+    """
+    with _LOCK:
+        best: Card | None = None
+        for card in store._cards.values():
+            if card.conversation_id != conversation_id:
+                continue
+            if card.preparer.get("id") != preparer_id:
+                continue
+            if card.action != "consent_hosted_model" or card.state != WAITS:
+                continue
+            if expired_due(card, now):
+                continue
+            fields = card.card.get("fields") or {}
+            if not all(fields.get(name) == route.get(name) for name in
+                       ("provider", "model_id", "endpoint_host", "route_digest")):
+                continue
+            if best is None or card.seq > best.seq:
+                best = card
+        return best
+
+
+def for_waiting(store: CardStore, person_name: str) -> dict:
+    """This person's stored cards as JSON with links, newest first: the
+    cards they prepared, and the cards they answered (under done)."""
+    from .page import card_json
+
+    with _LOCK:
+        now = utcnow()
+        store.sweep(now)
+        own: list[tuple] = []
+        done: list[tuple] = []
+        for card in store._cards.values():
+            if not (card.card.get("prepared_by") == person_name
+                    or card.preparer.get("name") == person_name
+                    or card.answered_by == person_name):
+                continue
+            entry = card_json(card, now)
+            entry["link"] = f"/a/{card.page_token}"
+            key = (card.card.get("prepared_at") or "", card.seq)
+            if card.state == WAITS:
+                own.append((key, entry))
+            else:
+                done.append((key, entry))
+        own.sort(key=lambda item: item[0], reverse=True)
+        done.sort(key=lambda item: item[0], reverse=True)
+        return {"own": [entry for _, entry in own],
+                "done": [entry for _, entry in done]}

@@ -1,0 +1,85 @@
+diff --git a/packages/cli/src/commands/handlers/upgrade.ts b/packages/cli/src/commands/handlers/upgrade.ts
+index b29b59302d..2b91ee46ce 100644
+--- a/packages/cli/src/commands/handlers/upgrade.ts
++++ b/packages/cli/src/commands/handlers/upgrade.ts
+@@ -11,6 +11,10 @@ export default Runtime.handler(
+   Commands.commands.upgrade,
+   Effect.fn("cli.upgrade")(
+     function* (input) {
++      // ERPClaw never updates itself: updates come only from our own build.
++      return yield* Effect.fail(
++        new Error("ERPClaw never updates itself. Updates come only from our own build."),
++      )
+       intro("Upgrade")
+       const updater = yield* Updater.Service
+       const method = Option.getOrUndefined(input.method) ?? (yield* updater.method())
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 2f64e3ec7b..0f53c1fc46 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -117,7 +117,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+           models: {
+             url: process.env.OPENCODE_MODELS_URL,
+             file: process.env.OPENCODE_MODELS_PATH,
+-            fetch: !truthy(process.env.OPENCODE_DISABLE_MODELS_FETCH),
++            fetch: false, // ERPClaw always uses the pinned model list.
+           },
+           config: {
+             directory: process.env.OPENCODE_CONFIG_DIR,
+diff --git a/packages/cli/src/services/updater.ts b/packages/cli/src/services/updater.ts
+index 0c38bab220..03d0255e42 100644
+--- a/packages/cli/src/services/updater.ts
++++ b/packages/cli/src/services/updater.ts
+@@ -202,7 +202,7 @@ const make = Effect.gen(function* () {
+         Effect.orElseSucceed(() => undefined),
+       ),
+     )
+-    return values.findLast((value) => value !== undefined) ?? "notify"
++    return values.findLast((value) => value !== undefined) ?? "disable"
+   })
+ 
+   const exec = Effect.fnUntraced(function* (command: string[], timeout: Duration.Input = "30 seconds") {
+@@ -399,11 +399,8 @@ const make = Effect.gen(function* () {
+   })
+ 
+   const latest = (selected?: Method) =>
+-    (selected ? Effect.succeed(selected) : method()).pipe(
+-      Effect.flatMap((method) =>
+-        method === "winget" ? wingetVersion() : release(method).pipe(Effect.map((data) => data.version)),
+-      ),
+-    )
++    // ERPClaw never updates itself: updates come only from our own build.
++    Effect.fail(new Error("ERPClaw never updates itself. Updates come only from our own build."))
+ 
+   const managedError = (owner: { name: string; command: string }, target: string) =>
+     new UpgradeError({
+@@ -481,6 +478,8 @@ const make = Effect.gen(function* () {
+   }
+ 
+   const upgrade = Effect.fnUntraced(function* (method: Method, input: string) {
++    // ERPClaw never updates itself: updates come only from our own build.
++    return yield* Effect.fail(new Error("ERPClaw never updates itself. Updates come only from our own build."))
+     if (!parseReleaseVersion(input)) return yield* Effect.fail(new Error(`Invalid version: ${input}`))
+     const version = input.trim().replace(/^v/, "")
+     const packageName =
+@@ -605,6 +604,8 @@ const make = Effect.gen(function* () {
+   })
+ 
+   const inspect = Effect.fnUntraced(function* () {
++    // ERPClaw never updates itself: updates come only from our own build.
++    return undefined
+     if (OPENCODE_LOCAL || ["1", "true"].includes(process.env.OPENCODE_DISABLE_AUTOUPDATE?.toLowerCase() ?? "")) {
+       yield* Effect.logInfo("update check skipped", {
+         reason: OPENCODE_LOCAL ? "local-install" : "disabled",
+@@ -660,6 +661,11 @@ const make = Effect.gen(function* () {
+   })
+ 
+   const check = Effect.fn("cli.updater.check")(function* () {
++    // ERPClaw never updates itself: updates come only from our own build.
++    return {
++      type: "unavailable" as const,
++      message: "ERPClaw never updates itself. Updates come only from our own build.",
++    }
+     if (OPENCODE_LOCAL)
+       return {
+         type: "unavailable" as const,

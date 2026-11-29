@@ -1,0 +1,254 @@
+"""Send money back to a customer from unallocated payment credit.
+
+Ported from ERPNext's payment entry (`payment_entry.py`): a Pay entry pays
+from the bank to the party account, and submit refuses unless the difference
+amount is zero. ERPNext computes with `flt` in places; this port uses exact
+decimal text throughout.
+
+An overpayment or a cancelled visit leaves credit on the customer's
+submitted payments (`unallocated`). A refund posts Dr 1200 Accounts
+Receivable with the customer as party against Cr bank, and consumes that
+credit oldest-first by payment date then number, one allocation row per
+payment. The consumed sum always equals the refund: the difference is zero.
+A credit note only lowers what its invoice owes and keeps no open balance,
+so its amounts are never consumed here.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Annotated
+
+from pydantic import BeforeValidator, Field
+from sqlalchemy import select
+
+from erpclaw_core import ledger
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.masters import customer_label, find_customer
+from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
+from erpclaw_core.numbering import next_number
+
+from . import service as s
+from . import tables as t
+
+RECEIVABLE = "1200"
+VOUCHER = "sales_refund"
+
+
+def _no_float(v):
+    """Refuse floats and bools before Pydantic could coerce them to Decimal."""
+    if isinstance(v, (float, bool)):
+        raise ValueError("amounts and quantities must be exact (text or integer), never floating point")
+    return v
+
+
+# A refund amount as the model sends it: exact decimal text (or a whole number), never a float.
+RefundText = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, decimal_places=4)]
+
+
+def _token(*parts) -> str:
+    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+
+
+def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
+    return f"{sh.amount(v, what, of)} {sh.currency}"
+
+
+def _refund_amount(ctx: Ctx, value) -> Decimal:
+    """A refund amount as a posted amount; a malformed one, or one at or below zero, is refused."""
+    try:
+        amount = to_amount(value, ctx.currency)
+    except MoneyError as e:
+        raise Refusal(f"The refund must be a plain amount in {ctx.currency}: {e}.",
+                      "bad_amount", field="amount") from None
+    if amount <= 0:
+        raise Refusal("The refund must be more than zero.", "bad_amount", field="amount")
+    return amount
+
+
+@dataclass
+class RefundPlan:
+    """Everything a refund will write, worked out once from the books: the card shows it, the read
+    set names its rows, and the commit writes exactly it (recomputed under the commit's locks)."""
+    customer: dict
+    amount: Decimal
+    when: date
+    bank: dict
+    receivable: dict
+    allocations: list[tuple[dict, Decimal]]  # (submitted payment as read, credit consumed), oldest first
+    refundable: Decimal       # the customer's unallocated credit over submitted payments
+    method: str | None
+    reference: str | None
+
+    def posting_lines(self) -> list:
+        return [ledger.Line(self.receivable["id"], debit=self.amount, party_id=self.customer["id"]),
+                ledger.Line(self.bank["id"], credit=self.amount)]
+
+
+def plan_refund(ctx: Ctx, said: str, amount, account: str | None, method: str | None,
+                reference: str | None, when: date) -> RefundPlan:
+    """What refunding the customer writes: the customer exists, the amount is above zero and at most
+    the refundable credit, the bank resolves by the payment rule, and the date is not in the future.
+    The credit is consumed oldest-first by payment date then number; the consumed sum equals the refund."""
+    customer = find_customer(ctx, said)
+    money = _refund_amount(ctx, amount)
+    if when > ctx.today:
+        raise Refusal("A refund can't be dated in the future.", "future_date")
+    bank = s.bank_account(ctx, account)
+    receivable = ledger.account_by_number(ctx, RECEIVABLE)
+    payments = [dict(r) for r in ctx.conn.execute(select(t.payment).where(
+        t.payment.c.company_id == ctx.company_id, t.payment.c.customer_id == customer["id"],
+        t.payment.c.status == "submitted").order_by(
+        t.payment.c.posting_date, t.payment.c.number)).mappings()]
+    def _is_foreign(p) -> bool:  # foreign credit is left out of the refundable sum; refunding it is not in 3.0
+        return (p["currency"] or ctx.currency) != ctx.currency or p["rate"] is not None
+    foreign_has_credit = any(
+        to_decimal(p["unallocated"]) > 0 for p in payments if _is_foreign(p))
+    credited = [(p, to_decimal(p["unallocated"])) for p in payments if not _is_foreign(p)]
+    refundable = sum((u for _, u in credited), Decimal("0"))
+    if money > refundable:
+        if refundable == 0 and foreign_has_credit:
+            raise Refusal("A refund of credit in a foreign currency is not in ERPClaw yet.",
+                          "foreign_refund_unsupported")
+        raise Refusal(f"The refund of {fmt(money, ctx.currency)} {ctx.currency} is more than the refundable "
+                      f"credit {fmt(refundable, ctx.currency)} {ctx.currency} for {customer['name']}.",
+                      "refund_exceeds_credit", field="amount")
+    left, allocations = money, []
+    for pay, avail in credited:
+        if left <= 0:
+            break
+        if avail <= 0:
+            continue
+        take = min(left, avail)
+        allocations.append((pay, take))
+        left -= take
+    if left != 0 or sum((a for _, a in allocations), Decimal("0")) != money:
+        raise Refusal("The refunded amount must equal the consumed credit.", "refund_exceeds_credit",
+                      field="amount")
+    plan = RefundPlan(customer, money, when, bank, receivable, allocations, refundable, method, reference)
+    # no card for a posting the books would refuse
+    ledger.check_post(ctx, when, VOUCHER, None, plan.posting_lines())
+    return plan
+
+
+def apply_refund(ctx: Ctx, plan: RefundPlan, operation_key: str | None = None) -> dict:
+    """Store one refund row with its number, post it, and consume each payment's unallocated credit
+    (conditional on the unallocated read). The payments' own allocations and postings are never
+    touched. The number comes before the chain head, the writes under it."""
+    number = next_number(ctx, "REF", plan.when)
+    ledger.lock_chain(ctx)
+    rid = new_id()
+    ctx.conn.execute(t.refund.insert().values(
+        id=rid, company_id=ctx.company_id, number=number, customer_id=plan.customer["id"],
+        bank_account_id=plan.bank["id"], posting_date=plan.when, currency=ctx.currency,
+        amount=plan.amount, method=plan.method, reference=plan.reference, status="submitted",
+        operation_key=operation_key, created_at=now()))
+    ledger.post(ctx, plan.when, VOUCHER, rid, plan.posting_lines())
+    for pay, take in plan.allocations:
+        ctx.conn.execute(t.refund_allocation.insert().values(
+            id=new_id(), company_id=ctx.company_id, refund_id=rid, payment_id=pay["id"],
+            currency=ctx.currency, amount=take))
+        res = ctx.conn.execute(t.payment.update().where(
+            t.payment.c.id == pay["id"], t.payment.c.unallocated == pay["unallocated"]).values(
+            unallocated=to_decimal(pay["unallocated"]) - take))
+        if res.rowcount != 1:
+            raise Refusal("That payment changed while the refund was being saved; nothing was saved.", "conflict")
+    audit(ctx, "refund_customer", "sales_refund", rid,
+          detail={"number": number, "amount": str(plan.amount)})
+    return {"id": rid, "number": number}
+
+
+# ---------- refund_customer ----------
+
+class RefundCustomer(Input):
+    customer: str = Field(description="Customer name exactly as the owner said it.", max_length=200)
+    amount: RefundText = Field(description="Amount to refund, exactly as the owner said.")
+    account: str | None = Field(
+        default=None, max_length=200,
+        description="The bank account the money goes from, only if the owner named one.")
+    method: str | None = Field(
+        default=None, max_length=60, description="How it was refunded if the owner said.")
+    reference: str | None = Field(
+        default=None, max_length=140, description="A reference the owner gave.")
+    date: dt.date | None = Field(default=None, description="The refund date, only if the owner said one (ISO).")
+
+
+def _refund_plan(ctx: Ctx, inp: RefundCustomer) -> RefundPlan:
+    return plan_refund(ctx, inp.customer, inp.amount, inp.account, inp.method, inp.reference,
+                       inp.date or ctx.today)
+
+
+def preview_refund(ctx: Ctx, inp: RefundCustomer) -> Preview:
+    plan = _refund_plan(ctx, inp)
+    sh = Shown(ctx.currency)
+    sh.line("Customer", customer_label(ctx, plan.customer))
+    sh.line("Amount", _money(sh, plan.amount))
+    sh.line("From account", f"{plan.bank['number']} {plan.bank['name']}")
+    for pay, take in plan.allocations:
+        sh.line("Against", f"{pay['number']} ({sh.amount(take)} of "
+                           f"{sh.amount(to_decimal(pay['unallocated']))} credit)")
+    sh.line("Method", plan.method or "not stated (will be saved as not recorded)")
+    if plan.reference:
+        sh.line("Reference", plan.reference)
+    if inp.account is None:
+        label = f"{plan.bank['number']} {plan.bank['name']}"
+        sh.filled("account", label, "only_one",
+                  f"{label}: you did not name an account, and it is the only bank account.")
+    if inp.date is None:
+        iso = plan.when.isoformat()
+        sh.filled("date", iso, "today",
+                  f"{iso}: you did not send date, so today is used.")
+    if inp.method is None:
+        sh.filled("method", "not recorded", "standard",
+                  "not recorded: you did not send method, so not recorded is saved.")
+    sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.amount)}")
+    sh.book(f"{plan.bank['number']} {plan.bank['name']} -{sh.amount(plan.amount)}")
+    sh.title("Refund a customer")
+    return Preview(sh.card(), _token(plan.customer["id"], plan.amount, plan.bank["id"], plan.when,
+                                     plan.method, plan.reference,
+                                     *[(p["id"], p["status"], p["unallocated"]) for p, _ in plan.allocations]))
+
+
+def read_set_refund(ctx: Ctx, inp: RefundCustomer) -> list[tuple[str, str]]:
+    plan = _refund_plan(ctx, inp)
+    return [("company", ctx.company_id), ("party", plan.customer["id"]),
+            ("fiscal_period", ledger.find_period(ctx, plan.when)["id"]),
+            ("account", plan.bank["id"]), ("account", plan.receivable["id"]),
+            *[("sales_payment", pay["id"]) for pay, _ in plan.allocations]]
+
+
+def _refund_result(ctx: Ctx, number: str, customer: str, amount: Decimal, bank_label: str) -> Result:
+    sh = Shown(ctx.currency)
+    paid = _money(sh, amount, "amount", number)
+    return Result(f"Refunded {paid} to {customer} from {bank_label}. Refund {number}.",
+                  {"number": number, "amount": str(amount)}, [paid], sh.amounts)
+
+
+def commit_refund(ctx: Ctx, inp: RefundCustomer, key: str) -> Result:
+    plan = _refund_plan(ctx, inp)
+    r = apply_refund(ctx, plan, key)
+    return _refund_result(ctx, r["number"], plan.customer["name"], plan.amount,
+                          f"{plan.bank['number']} {plan.bank['name']}")
+
+
+def refund_by_key(ctx: Ctx, key: str) -> Result | None:
+    row = ctx.conn.execute(select(t.refund).where(t.refund.c.operation_key == key)).mappings().first()
+    if row is None:
+        return None
+    row = dict(row)
+    bank = dict(ctx.conn.execute(select(m.account).where(m.account.c.id == row["bank_account_id"])).mappings().one())
+    return _refund_result(ctx, row["number"], s.customer_name(ctx, row["customer_id"]), row["amount"],
+                          f"{bank['number']} {bank['name']}")
+
+
+CONTRACT = WriteContract(
+    "refund_customer", "sales", "write",
+    "Refund a customer from their unallocated payment credit.",
+    RefundCustomer, preview=preview_refund, commit=commit_refund,
+    find_by_operation_key=refund_by_key, read_set=read_set_refund,
+    amounts=("amount",), moves_money=True)

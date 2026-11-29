@@ -1,0 +1,300 @@
+diff --git a/packages/core/src/session/runner/erpclaw-books-ready.ts b/packages/core/src/session/runner/erpclaw-books-ready.ts
+new file mode 100644
+index 0000000000..0ea163a345
+--- /dev/null
++++ b/packages/core/src/session/runner/erpclaw-books-ready.ts
+@@ -0,0 +1,74 @@
++export * as ErpclawBooksReady from "./erpclaw-books-ready.js"
++
++// ERPClaw: a session's first turn waits until the books tools have arrived.
++//
++// The chat server connects its MCP servers (the books server) in the background when it starts,
++// and a model call waits at most 2 s for a server that is still connecting (mcp/index.ts,
++// STARTUP_GRACE_MS). Under load the books server's tool list took 3.7 s, so the first prompt went
++// to the model without the books tools and the model's call was refused ("No tool named ... is
++// currently available"). Now the runner (llm.ts) has a session's first turn wait here, before it
++// selects the turn's tools, until every configured MCP server that is not disabled is connected,
++// which means its tool list has arrived. A server whose last attempt ended without connecting is
++// asked to connect once more. The wait is bounded by BOOKS_READY_WAIT_MS:
++//
++// - "ready": every server is connected; the turn goes to the model with the tools.
++// - "late": a server is still connecting when the wait ends; the turn does not go to the model and
++//   the person sees BOOKS_NOT_READY_TEXT.
++// - "failed": every server that is not connected ended its attempt, also the one more, without
++//   connecting (nothing listens at its address, or it refused the connection); the turn ends
++//   as a late one does, with BOOKS_NOT_READY_TEXT and no model call.
++//
++// A server that is already connected adds no wait.
++
++import { Clock, Effect } from "effect"
++import type { Mcp } from "../../mcp/index.js"
++
++/** How long a session's first turn waits for the books tools. */
++export const BOOKS_READY_WAIT_MS = 30_000
++
++/** The one plain line the person sees when the books tools did not arrive within the wait. */
++export const BOOKS_NOT_READY_TEXT = "The books are not reachable yet; try again in a moment."
++
++/** The session error type of that line: not a model provider's error, so it shows as it is. */
++export const BOOKS_NOT_READY_TYPE = "erpclaw.books-not-ready"
++
++export type Outcome = "ready" | "late" | "failed"
++
++// How often the wait reads the servers' status.
++const POLL_MS = 100
++
++type Servers = Pick<Mcp.Interface, "servers" | "connect">
++
++/** The configured servers that are neither connected nor disabled. */
++const unready = (mcp: Servers) =>
++  mcp
++    .servers()
++    .pipe(
++      Effect.map((servers) =>
++        servers.filter((server) => server.status.status !== "connected" && server.status.status !== "disabled"),
++      ),
++    )
++
++/** True when every configured server that is not disabled is connected: no wait at all. */
++export const connected = (mcp: Servers) => unready(mcp).pipe(Effect.map((servers) => servers.length === 0))
++
++/** Waits, at most `wait` ms, until every configured server that is not disabled is connected. */
++export const wait = Effect.fnUntraced(function* (mcp: Servers, wait: number = BOOKS_READY_WAIT_MS) {
++  const deadline = (yield* Clock.currentTimeMillis) + wait
++  const asked = new Set<string>()
++  while (true) {
++    const servers = yield* unready(mcp)
++    if (servers.length === 0) return "ready" satisfies Outcome
++    const now = yield* Clock.currentTimeMillis
++    const again = servers.find((server) => server.status.status !== "pending" && !asked.has(server.name))
++    if (again && now < deadline) {
++      asked.add(again.name)
++      // The attempt runs to its end in the MCP service even when this wait ends first.
++      yield* mcp.connect(again.name).pipe(Effect.timeoutOption(deadline - now), Effect.ignore)
++      continue
++    }
++    if (servers.every((server) => server.status.status !== "pending")) return "failed" satisfies Outcome
++    if (now >= deadline) return "late" satisfies Outcome
++    yield* Effect.sleep(Math.min(POLL_MS, deadline - now))
++  }
++})
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index 77ecc97d97..a2ea4903c7 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -34,6 +34,8 @@ import { ToolOutput } from "../../tool-output.js"
+ import { Plugin } from "../../plugin.js"
+ import { PluginHooks } from "../../plugin/hooks.js"
+ import { MAX_STEPS_PROMPT } from "./max-steps.js"
++import { Mcp } from "../../mcp/index.js"
++import { ErpclawBooksReady } from "./erpclaw-books-ready.js"
+ 
+ const CONTINUE_AFTER_OUTPUT_LIMIT =
+   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+@@ -56,6 +58,7 @@ const layer = Layer.effect(
+     const title = yield* SessionTitle.Service
+     const steps = yield* SessionStep.make
+     const pty = yield* PersistentPty.Service
++    const mcp = yield* Mcp.Service
+     // Title generation starts once input is visible and must not delay model execution.
+     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
+ 
+@@ -190,6 +193,8 @@ const layer = Layer.effect(
+               }
+               const ready = yield* restore(
+                 Effect.gen(function* () {
++                  // ERPClaw: a session's first turn waits for the books tools before it selects its tools.
++                  const books = entering && !continuing ? yield* booksReady(sessionID) : "ready"
+                   const selected = yield* prepareContext(sessionID)
+                   const promoted = yield* SessionInbox.promote(
+                     db,
+@@ -199,6 +204,12 @@ const layer = Layer.effect(
+                   )
+                   // A control admitted during context preparation owns this boundary.
+                   if (promoted === undefined) return undefined
++                  // ERPClaw: the books server was still connecting when the wait ended, so the turn does not
++                  // go to the model; the person's message is delivered and the turn ends with the one plain line.
++                  if (books === "late") return yield* booksNotReady()
++                  // ERPClaw: books that cannot be reached at all (nothing listens at their address, or the
++                  // connection is refused) end the turn the same way: the model never sees a turn without the books tools.
++                  if (books === "failed") return yield* booksNotReady()
+                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
+                     yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
+                       onlyIfMissing: true,
+@@ -224,6 +235,33 @@ const layer = Layer.effect(
+       }
+     })
+ 
++    // ERPClaw: whether this turn may go to the model with the books tools. A server already connected adds
++    // no wait, and a session that has had an answer keeps today's turns; a session's first turn (no assistant
++    // message yet, so also a turn that the books did not reach before) waits, bounded, for the books tools.
++    const booksReady = Effect.fn("SessionRunner.booksReady")(function* (
++      sessionID: SessionSchema.ID,
++    ): Effect.fn.Return<ErpclawBooksReady.Outcome> {
++      if (yield* ErpclawBooksReady.connected(mcp)) return "ready"
++      const answered = yield* db
++        .select({ id: SessionMessageTable.id })
++        .from(SessionMessageTable)
++        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, "assistant")))
++        .limit(1)
++        .all()
++        .pipe(Effect.orDie)
++      if (answered.length > 0) return "ready"
++      return yield* ErpclawBooksReady.wait(mcp)
++    })
++
++    // ERPClaw: the end of a first turn that the books tools did not reach: the one plain line.
++    const booksNotReady = () =>
++      new StepFailedError({
++        error: {
++          type: ErpclawBooksReady.BOOKS_NOT_READY_TYPE,
++          message: ErpclawBooksReady.BOOKS_NOT_READY_TEXT,
++        },
++      })
++
+     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {
+       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
+       yield* plugins.awaitActivation
+@@ -466,5 +504,6 @@ export const node = makeLocationNode({
+     PersistentPty.node,
+     ToolOutput.node,
+     Database.node,
++    Mcp.node,
+   ],
+ })
+diff --git a/packages/core/test/erpclaw-books-ready.test.ts b/packages/core/test/erpclaw-books-ready.test.ts
+new file mode 100644
+index 0000000000..51ef0d1ba0
+--- /dev/null
++++ b/packages/core/test/erpclaw-books-ready.test.ts
+@@ -0,0 +1,130 @@
++// ERPClaw: the wait of a session's first turn for the books tools, alone, with a stand-in
++// MCP service whose servers' status the test sets.
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import type { Mcp } from "../src/mcp/index"
++import { ErpclawBooksReady } from "../src/session/runner/erpclaw-books-ready"
++
++type Status = Mcp.Status
++
++function standIn(initial: Record<string, Status>) {
++  const status = new Map<string, Status>(Object.entries(initial))
++  const asked: string[] = []
++  const state = {
++    status,
++    asked,
++    reads: 0,
++    // What a connect does to the server's status; by default the attempt fails again at once.
++    onConnect: (_name: string): Effect.Effect<void> => Effect.void,
++  }
++  const mcp: Pick<Mcp.Interface, "servers" | "connect"> = {
++    servers: () =>
++      Effect.sync(() => {
++        state.reads++
++        return [...status].map(([name, value]) => ({ name, status: value }))
++      }),
++    connect: (name) =>
++      Effect.suspend(() => {
++        asked.push(String(name))
++        return state.onConnect(String(name))
++      }),
++  }
++  return { mcp, state }
++}
++
++const run = <A>(effect: Effect.Effect<A>) => Effect.runPromise(effect)
++
++const after = (ms: number, effect: () => void) => setTimeout(effect, ms)
++
++describe("ERPClaw books ready", () => {
++  test("the wait is 30 s and the plain line is the fixed one", () => {
++    expect(ErpclawBooksReady.BOOKS_READY_WAIT_MS).toBe(30_000)
++    expect(ErpclawBooksReady.BOOKS_NOT_READY_TEXT).toBe("The books are not reachable yet; try again in a moment.")
++    expect(ErpclawBooksReady.BOOKS_NOT_READY_TYPE.startsWith("provider.")).toBe(false)
++  })
++
++  test("a connected server adds no wait and is never asked again", async () => {
++    const { mcp, state } = standIn({ books: { status: "connected" } })
++    expect(await run(ErpclawBooksReady.connected(mcp))).toBe(true)
++    const started = performance.now()
++    expect(await run(ErpclawBooksReady.wait(mcp))).toBe("ready")
++    expect(performance.now() - started).toBeLessThan(50)
++    expect(state.reads).toBe(2)
++    expect(state.asked).toEqual([])
++  })
++
++  test("no server, or a disabled one only, adds no wait", async () => {
++    expect(await run(ErpclawBooksReady.wait(standIn({}).mcp))).toBe("ready")
++    const { mcp, state } = standIn({ other: { status: "disabled" } })
++    expect(await run(ErpclawBooksReady.connected(mcp))).toBe(true)
++    expect(await run(ErpclawBooksReady.wait(mcp))).toBe("ready")
++    expect(state.asked).toEqual([])
++  })
++
++  test("a server still connecting is waited for until its tools have arrived", async () => {
++    const { mcp, state } = standIn({ books: { status: "pending" } })
++    expect(await run(ErpclawBooksReady.connected(mcp))).toBe(false)
++    after(400, () => state.status.set("books", { status: "connected" }))
++    const started = performance.now()
++    expect(await run(ErpclawBooksReady.wait(mcp, 5_000))).toBe("ready")
++    const waited = performance.now() - started
++    expect(waited).toBeGreaterThanOrEqual(350)
++    expect(waited).toBeLessThan(2_000)
++    // A server still connecting is never asked to connect again.
++    expect(state.asked).toEqual([])
++  })
++
++  test("a server still connecting when the wait ends makes the turn late", async () => {
++    const { mcp, state } = standIn({ books: { status: "pending" } })
++    const started = performance.now()
++    expect(await run(ErpclawBooksReady.wait(mcp, 600))).toBe("late")
++    const waited = performance.now() - started
++    expect(waited).toBeGreaterThanOrEqual(550)
++    expect(waited).toBeLessThan(2_000)
++    expect(state.asked).toEqual([])
++  })
++
++  test("a failed server is asked to connect once more, and its tools arriving ends the wait", async () => {
++    const { mcp, state } = standIn({ books: { status: "failed", error: "connection refused" } })
++    state.onConnect = (name) => Effect.sync(() => state.status.set(name, { status: "connected" }))
++    expect(await run(ErpclawBooksReady.wait(mcp, 5_000))).toBe("ready")
++    expect(state.asked).toEqual(["books"])
++  })
++
++  test("a server that fails again at once ends the wait at once as failed", async () => {
++    const { mcp, state } = standIn({ books: { status: "failed", error: "connection refused" } })
++    const started = performance.now()
++    expect(await run(ErpclawBooksReady.wait(mcp, 5_000))).toBe("failed")
++    expect(performance.now() - started).toBeLessThan(200)
++    expect(state.asked).toEqual(["books"])
++  })
++
++  test("a server that failed while the turn waited is asked once more, and that attempt still connecting makes the turn late", async () => {
++    const { mcp, state } = standIn({ books: { status: "pending" } })
++    after(200, () => state.status.set("books", { status: "failed", error: "timed out" }))
++    state.onConnect = (name) => Effect.sync(() => state.status.set(name, { status: "pending" }))
++    expect(await run(ErpclawBooksReady.wait(mcp, 800))).toBe("late")
++    expect(state.asked).toEqual(["books"])
++  })
++
++  test("a connect that never settles does not hold the wait past its bound", async () => {
++    const { mcp, state } = standIn({ books: { status: "failed", error: "connection refused" } })
++    state.onConnect = (name) =>
++      Effect.sync(() => state.status.set(name, { status: "pending" })).pipe(Effect.andThen(Effect.never))
++    const started = performance.now()
++    expect(await run(ErpclawBooksReady.wait(mcp, 500))).toBe("late")
++    expect(performance.now() - started).toBeLessThan(2_000)
++    expect(state.asked).toEqual(["books"])
++  })
++
++  test("every server that is not disabled must be connected", async () => {
++    const { mcp, state } = standIn({
++      books: { status: "connected" },
++      other: { status: "pending" },
++      off: { status: "disabled" },
++    })
++    expect(await run(ErpclawBooksReady.wait(mcp, 300))).toBe("late")
++    state.status.set("other", { status: "connected" })
++    expect(await run(ErpclawBooksReady.wait(mcp, 300))).toBe("ready")
++  })
++})

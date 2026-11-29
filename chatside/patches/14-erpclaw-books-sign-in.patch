@@ -1,0 +1,183 @@
+diff --git a/packages/app/src/session/requests/books-sign-in.test.ts b/packages/app/src/session/requests/books-sign-in.test.ts
+new file mode 100644
+index 0000000000..17226eee5e
+--- /dev/null
++++ b/packages/app/src/session/requests/books-sign-in.test.ts
+@@ -0,0 +1,58 @@
++import { afterEach, expect, test } from "bun:test"
++import { Window } from "happy-dom"
++import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++
++const window = new Window({ url: "http://localhost/" })
++Object.assign(globalThis, { document: window.document })
++const doc = window.document
++const click = (selector: string) => (doc.querySelector(selector) as HTMLButtonElement).click()
++const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
++afterEach(() => { doc.body.innerHTML = "" })
++
++test("exports preserve the stub interface", () => {
++  const api: BooksSignIn = booksSignIn
++  const fetchBooks: BooksFetch = async () => new Response()
++  expect(typeof api.show).toBe("function")
++  expect(typeof api.signOut).toBe("function")
++  expect(typeof fetchBooks).toBe("function")
++})
++
++test("wrong code stays open, and a successful sign-in resolves", async () => {
++  const calls: Array<[string, RequestInit | undefined]> = []
++  let good = false
++  const fetchBooks: BooksFetch = async (path, init) => {
++    calls.push([path, init])
++    return Response.json(good ? { name: "Alex" } : { error: "invalid_sign_in" }, { status: good ? 200 : 401 })
++  }
++  let settled = false
++  const result = booksSignIn.show(fetchBooks).then((value) => { settled = true; return value })
++  expect(doc.querySelector('[role="dialog"]')?.textContent).toContain("Sign in to books")
++  ;(doc.querySelector('[name="name"]') as HTMLInputElement).value = "Alex"
++  ;(doc.querySelector('[name="code"]') as HTMLInputElement).value = "123456"
++  ;(doc.querySelector("form") as HTMLFormElement).dispatchEvent(new window.Event("submit", { cancelable: true }) as unknown as Event)
++  await tick()
++  expect(doc.querySelector('[role="alert"]')?.textContent).toBe("invalid_sign_in")
++  expect(settled).toBe(false)
++  expect(calls[0][0]).toBe("/books/api/sign-in")
++  expect(JSON.parse(calls[0][1]!.body as string)).toEqual({ name: "Alex", code: "123456" })
++  good = true
++  ;(doc.querySelector("form") as HTMLFormElement).dispatchEvent(new window.Event("submit", { cancelable: true }) as unknown as Event)
++  expect(await result).toBe(true)
++  expect(doc.body.textContent).toContain("Signed in to books as Alex")
++  expect(doc.body.textContent).not.toContain("123456")
++})
++
++test("close resolves false", async () => {
++  const result = booksSignIn.show(async () => new Response())
++  click('button[type="button"]')
++  expect(await result).toBe(false)
++})
++
++test("sign-out sends the csrf header", async () => {
++  doc.cookie = "erpclaw_csrf=test-csrf; path=/"
++  let request: [string, RequestInit | undefined] | undefined
++  await booksSignIn.signOut(async (path, init) => { request = [path, init]; return new Response() })
++  expect(request?.[0]).toBe("/books/api/sign-out")
++  expect(request?.[1]?.method).toBe("POST")
++  expect(request?.[1]?.headers).toEqual({ "x-csrf": "test-csrf" })
++})
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index a11808a3f7..5e20ba317d 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -1,4 +1,112 @@
+-// The books sign-in card. The card change writes this file exactly as it is here; the sign-in change replaces its body.
+ export type BooksFetch = (path: string, init?: RequestInit) => Promise<Response>
+ export type BooksSignIn = { show(fetchBooks: BooksFetch): Promise<boolean>; signOut(fetchBooks: BooksFetch): Promise<void> }
+-export const booksSignIn: BooksSignIn = { show: async () => false, signOut: async () => {} }
++
++let active: Promise<boolean> | undefined
++let status: HTMLElement | undefined
++
++function csrf(): string {
++  const cookie = document.cookie.split("; ").find((part) => part.startsWith("erpclaw_csrf="))
++  return cookie ? decodeURIComponent(cookie.slice("erpclaw_csrf=".length)) : ""
++}
++
++async function signOut(fetchBooks: BooksFetch): Promise<void> {
++  const response = await fetchBooks("/books/api/sign-out", { method: "POST", headers: { "x-csrf": csrf() } })
++  if (response.ok) {
++    status?.remove()
++    status = undefined
++  }
++}
++
++function signedIn(name: string, fetchBooks: BooksFetch) {
++  status?.remove()
++  status = document.createElement("aside")
++  status.setAttribute("aria-label", "Books session")
++  Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
++  const label = document.createElement("span")
++  label.textContent = `Signed in to books as ${name} `
++  const button = document.createElement("button")
++  button.type = "button"
++  button.textContent = "Sign out"
++  button.onclick = () => { void signOut(fetchBooks).catch(() => {}) }
++  status.append(label, button)
++  document.body.append(status)
++}
++
++function show(fetchBooks: BooksFetch): Promise<boolean> {
++  if (active) return active
++  status?.remove()
++  status = undefined
++  active = new Promise<boolean>((resolve) => {
++    const overlay = document.createElement("div")
++    Object.assign(overlay.style, { position: "fixed", inset: "0", zIndex: "9999", display: "grid", placeItems: "center", background: "rgba(0,0,0,.35)" })
++    const form = document.createElement("form")
++    form.setAttribute("role", "dialog")
++    form.setAttribute("aria-modal", "true")
++    form.setAttribute("aria-label", "Sign in to books")
++    Object.assign(form.style, { display: "grid", gap: "0.75rem", width: "min(90vw, 400px)", padding: "1.5rem", background: "white", color: "#252525", border: "1px solid #d8b875", borderRadius: "14px", boxShadow: "0 4px 20px #0002" })
++    const title = document.createElement("h2")
++    title.textContent = "Sign in to books"
++    const nameLabel = document.createElement("label")
++    nameLabel.textContent = "Name"
++    const name = document.createElement("input")
++    name.name = "name"
++    name.autocomplete = "username"
++    name.required = true
++    nameLabel.append(name)
++    const codeLabel = document.createElement("label")
++    codeLabel.textContent = "One-time code"
++    const code = document.createElement("input")
++    code.name = "code"
++    code.autocomplete = "one-time-code"
++    code.required = true
++    codeLabel.append(code)
++    const error = document.createElement("p")
++    error.setAttribute("role", "alert")
++    const submit = document.createElement("button")
++    submit.type = "submit"
++    submit.textContent = "Sign in"
++    const close = document.createElement("button")
++    close.type = "button"
++    close.textContent = "Close"
++    let closed = false
++    const finish = (result: boolean) => {
++      closed = true
++      code.value = ""
++      overlay.remove()
++      active = undefined
++      resolve(result)
++    }
++    close.onclick = () => finish(false)
++    form.onsubmit = async (event) => {
++      event.preventDefault()
++      if (submit.disabled) return
++      submit.disabled = true
++      error.textContent = ""
++      try {
++        const response = await fetchBooks("/books/api/sign-in", {
++          method: "POST", headers: { "Content-Type": "application/json" },
++          body: JSON.stringify({ name: name.value, code: code.value }),
++        })
++        const body = await response.json()
++        if (closed) return
++        if (!response.ok) {
++          error.textContent = typeof body.error === "string" ? body.error : ""
++          return
++        }
++        signedIn(typeof body.name === "string" ? body.name : name.value, fetchBooks)
++        finish(true)
++      } catch {
++        if (!closed) error.textContent = "Unable to sign in. Please try again."
++      } finally {
++        submit.disabled = false
++      }
++    }
++    form.append(title, nameLabel, codeLabel, error, submit, close)
++    overlay.append(form)
++    document.body.append(overlay)
++    name.focus()
++  })
++  return active
++}
++
++export const booksSignIn: BooksSignIn = { show, signOut }

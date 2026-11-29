@@ -1,0 +1,18 @@
+[project]
+name = "erpclaw-manufacturing"
+version = "0.0.2"
+description = "ERPClaw manufacturing plugin: one-level bills of materials"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core", "erpclaw-stock"]
+
+[project.entry-points."erpclaw.plugins"]
+manufacturing = "erpclaw_manufacturing:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }
+erpclaw-stock = { workspace = true }

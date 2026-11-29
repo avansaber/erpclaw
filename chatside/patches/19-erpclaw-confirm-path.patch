@@ -1,0 +1,816 @@
+diff --git a/packages/app/src/session/requests/erpclaw-confirm-path.test.ts b/packages/app/src/session/requests/erpclaw-confirm-path.test.ts
+new file mode 100644
+index 0000000000..7de8922f22
+--- /dev/null
++++ b/packages/app/src/session/requests/erpclaw-confirm-path.test.ts
+@@ -0,0 +1,323 @@
++// ERPClaw: the confirm path.
++//
++// The card only (patch 17): a books card in the elicitation dock draws no
++// form title ("books is requesting input") and no Dismiss and Submit bar;
++// the card's own Yes, No and Change something are its only controls, and
++// Escape still cancels the form. Any other form keeps its title and bar.
++//
++// Loading feedback (patch 19): a New session click before the page is
++// ready is kept with a busy state and opens the draft once, when the page
++// is ready; a held send is busy (opencode's own composerSubmitView, which
++// the send button draws as its Loader).
++//
++// Runs with `--conditions=browser --preload ./happydom.ts --preload
++// ./src/session/requests/books-inbox-tsx-preload.ts` (Solid's client
++// build and the TSX compiler of the inbox suite).
++//
++// Under load (many suites at once) the first draw paid for
++// compiling the dock's TSX tree and took over bun's default 5 s. So the
++// dock module loads once, in beforeAll with its own long timeout; every
++// test has an explicit, generous timeout; and every wait polls for what it
++// needs until a deadline well inside that timeout, so a test's body always
++// ends (passed or failed) before the test does, and nothing of it runs
++// after its end. Each draw is disposed in a finally, which stops the
++// card's timers.
++import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test"
++import { render } from "solid-js/web"
++import { composerSubmitView } from "@/composer/machine"
++import { createNewSessionWait } from "@/shell/titlebar/erpclaw-new-session-wait"
++
++const TOKEN = "t425-made-up-card-token"
++const BOOKS_URL = `http://127.0.0.1:8765/a/${TOKEN}`
++
++const cancels: unknown[] = []
++const replies: unknown[] = []
++const fetched: string[] = []
++
++mock.module("@/runtime/i18n/language", () => ({
++  useLanguage: () => ({
++    t: (key: string) =>
++      ({ "ui.common.dismiss": "Dismiss", "ui.common.submit": "Submit", "common.open": "Open" })[key] ?? key,
++  }),
++}))
++mock.module("@/runtime/platform/platform", () => ({ usePlatform: () => ({ openExternal: () => {} }) }))
++mock.module("@/runtime/server/client", () => ({
++  useServerSDK: () => ({ scope: "test-scope", event: { on: () => () => {} } }),
++}))
++mock.module("@/runtime/server/current", () => ({
++  useData: () => ({
++    session: {
++      form: {
++        reply: async (target: unknown) => void replies.push(target),
++        cancel: async (target: unknown) => void cancels.push(target),
++      },
++    },
++  }),
++}))
++
++function waitsCard(): Record<string, unknown> {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title: "Invoice for Acme Corporation",
++    rows: [{ label: "Total", value: "56.00 USD" }],
++    books: [],
++    warnings: [],
++    filled_in: [],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++  }
++}
++
++const realFetch = globalThis.fetch
++globalThis.fetch = (async (input: RequestInfo | URL) => {
++  fetched.push(String(input))
++  return new Response(JSON.stringify(waitsCard()), { status: 200, headers: { "Content-Type": "application/json" } })
++}) as typeof fetch
++
++function booksForm() {
++  return {
++    id: "frm_books",
++    sessionID: "ses_confirm",
++    title: "books is requesting input",
++    metadata: { kind: "mcp-elicitation", server: "books", elicitationID: "eli_confirm", message: "Open the page." },
++    fields: [{ key: "elicitation", type: "external", url: BOOKS_URL }],
++  }
++}
++
++function otherForm() {
++  return {
++    id: "frm_other",
++    sessionID: "ses_confirm",
++    title: "notes is requesting input",
++    metadata: { kind: "mcp-elicitation", server: "notes", message: "Your name, please." },
++    fields: [{ key: "name", type: "string", title: "Name" }],
++  }
++}
++
++const settled = async (rounds = 40) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
++
++const LOAD_TIMEOUT_MS = 120_000
++const TEST_TIMEOUT_MS = 30_000
++const WAIT_MS = 15_000
++
++// Polls until `ready()` holds or the deadline passes; the expects after it
++// say what is missing.
++async function until(ready: () => boolean, deadline: number) {
++  await settled()
++  while (!ready() && Date.now() < deadline) {
++    await sleep(5)
++    await settled()
++  }
++}
++
++const CAN_RENDER = (() => {
++  try {
++    const probe = document.createElement("div")
++    const dispose = render(() => null, probe)
++    dispose()
++    return true
++  } catch {
++    return false
++  }
++})()
++
++let dockModule: typeof import("./session-elicitation-dock") | undefined
++
++// Draws the dock; the caller disposes it in a finally.
++function drawDock(request: Record<string, unknown>) {
++  const { SessionElicitationDock } = dockModule!
++  const container = document.createElement("div")
++  document.body.append(container)
++  const dispose = render(
++    () => SessionElicitationDock({ request: request as never, onSubmit: () => {} }),
++    container,
++  )
++  return { container, dispose }
++}
++
++function buttons(root: Element) {
++  return Array.from(root.querySelectorAll("button")).map((button) => (button.textContent ?? "").trim())
++}
++
++afterEach(() => {
++  document.body.innerHTML = ""
++  cancels.length = 0
++  replies.length = 0
++})
++
++describe("the elicitation dock (patch 17)", () => {
++  beforeAll(async () => {
++    if (CAN_RENDER) dockModule = await import("./session-elicitation-dock")
++  }, LOAD_TIMEOUT_MS)
++
++  test(
++    "a books card shows the card only, and Escape still cancels the form",
++    async () => {
++      if (!CAN_RENDER) return
++      const deadline = Date.now() + WAIT_MS
++      const { container, dispose } = drawDock(booksForm())
++      try {
++        // The card loads its JSON from the books page, then draws its controls.
++        await until(
++          () =>
++            fetched.some((url) => url.includes(TOKEN)) &&
++            container.querySelector('[data-slot="books-card-yes"]') !== null &&
++            container.querySelector('[data-slot="books-card-no"]') !== null &&
++            container.querySelector('[data-slot="books-card-change-open"]') !== null,
++          deadline,
++        )
++        const dock = container.querySelector('[data-component="session-elicitation-dock"]') as HTMLElement
++        expect(dock).not.toBeNull()
++        // The card is drawn with its own controls.
++        expect(container.querySelector('[data-component="erpclaw-books-card"]')).not.toBeNull()
++        expect(container.querySelector('[data-slot="books-card-yes"]')).not.toBeNull()
++        expect(container.querySelector('[data-slot="books-card-no"]')).not.toBeNull()
++        expect(container.querySelector('[data-slot="books-card-change-open"]')).not.toBeNull()
++        expect(fetched.some((url) => url.includes(TOKEN))).toBe(true)
++        // No form title and no Dismiss or Submit bar.
++        expect(container.textContent ?? "").not.toContain("is requesting input")
++        expect(container.querySelector('[data-slot="question-header-title"]')).toBeNull()
++        const labels = buttons(container)
++        expect(labels).not.toContain("Dismiss")
++        expect(labels).not.toContain("Submit")
++        // The prompt's own header and footer slots stay hidden.
++        expect(dock.className).toContain("[&_[data-slot=question-header]]:!hidden")
++        expect(dock.className).toContain("[&_[data-slot=question-footer]]:!hidden")
++        // Escape cancels the form (which declines the card), as for any form.
++        const prompt = container.querySelector('[data-component="dock-prompt"]') as HTMLElement
++        const yes = container.querySelector('[data-slot="books-card-yes"]') as HTMLElement
++        yes.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
++        await until(() => cancels.length > 0, deadline)
++        await settled()
++        expect(prompt).not.toBeNull()
++        expect(cancels).toEqual([{ sessionID: "ses_confirm", formID: "frm_books" }])
++        expect(replies).toEqual([])
++      } finally {
++        dispose()
++      }
++    },
++    TEST_TIMEOUT_MS,
++  )
++
++  test(
++    "any other form keeps its title and its Dismiss and Submit bar",
++    async () => {
++      if (!CAN_RENDER) return
++      const deadline = Date.now() + WAIT_MS
++      const { container, dispose } = drawDock(otherForm())
++      try {
++        await until(
++          () =>
++            container.querySelector('[data-slot="question-header-title"]') !== null &&
++            buttons(container).includes("Dismiss") &&
++            buttons(container).includes("Submit"),
++          deadline,
++        )
++        const dock = container.querySelector('[data-component="session-elicitation-dock"]') as HTMLElement
++        expect(container.querySelector('[data-slot="question-header-title"]')?.textContent).toBe(
++          "notes is requesting input",
++        )
++        const labels = buttons(container)
++        expect(labels).toContain("Dismiss")
++        expect(labels).toContain("Submit")
++        expect(dock.className).not.toContain("!hidden")
++        expect(container.querySelector('[data-component="erpclaw-books-card"]')).toBeNull()
++      } finally {
++        dispose()
++      }
++    },
++    TEST_TIMEOUT_MS,
++  )
++})
++
++describe("loading feedback (patch 19)", () => {
++  test(
++    "a New session click before the page is ready waits busy and opens once",
++    async () => {
++      let ready = false
++      const opened: string[] = []
++      let next = 0
++      const wait = createNewSessionWait({
++        open: (draftID) => {
++          if (!ready) return false
++          opened.push(draftID)
++          return true
++        },
++        id: () => `draft-${++next}`,
++        everyMs: 5,
++      })
++      try {
++        expect(wait.busy()).toBe(false)
++        expect(wait.open()).toBe(true)
++        expect(wait.busy()).toBe(true)
++        // A second click while the first waits adds nothing.
++        wait.open()
++        await sleep(30)
++        expect(opened).toEqual([])
++        expect(wait.busy()).toBe(true)
++        ready = true
++        await until(() => opened.length > 0 && !wait.busy(), Date.now() + WAIT_MS)
++        expect(opened).toEqual(["draft-1"])
++        expect(wait.busy()).toBe(false)
++        // Once ready, a click opens at once and is never busy.
++        wait.open()
++        expect(opened).toEqual(["draft-1", "draft-2"])
++        expect(wait.busy()).toBe(false)
++      } finally {
++        wait.dispose()
++      }
++    },
++    TEST_TIMEOUT_MS,
++  )
++
++  test(
++    "a page that is ready opens at once; dispose stops a waiting click",
++    async () => {
++      const opened: string[] = []
++      const now = createNewSessionWait({ open: (id) => opened.push(id) > 0, id: () => "draft-now", everyMs: 5 })
++      let tries = 0
++      const never = createNewSessionWait({ open: () => (tries++, false), id: () => "draft-never", everyMs: 5 })
++      try {
++        now.open()
++        expect(opened).toEqual(["draft-now"])
++        expect(now.busy()).toBe(false)
++        never.open()
++        await sleep(20)
++        expect(never.busy()).toBe(true)
++        never.dispose()
++        const after = tries
++        await sleep(20)
++        expect(tries).toBe(after)
++        expect(never.busy()).toBe(false)
++      } finally {
++        now.dispose()
++        never.dispose()
++      }
++    },
++    TEST_TIMEOUT_MS,
++  )
++
++  test(
++    "a held send is busy: opencode's own state, drawn as the send button's Loader",
++    () => {
++      const held = composerSubmitView({ type: "held" } as never)
++      expect(held).toEqual({ held: true, busy: true, canSubmit: false })
++      const idle = composerSubmitView({ type: "idle" } as never)
++      expect(idle.busy).toBe(false)
++    },
++    TEST_TIMEOUT_MS,
++  )
++})
++
++afterAll(() => {
++  globalThis.fetch = realFetch
++})
+diff --git a/packages/app/src/shell/titlebar/erpclaw-new-session-wait.ts b/packages/app/src/shell/titlebar/erpclaw-new-session-wait.ts
+new file mode 100644
+index 0000000000..f1c93e2673
+--- /dev/null
++++ b/packages/app/src/shell/titlebar/erpclaw-new-session-wait.ts
+@@ -0,0 +1,49 @@
++import { createSignal, getOwner, onCleanup } from "solid-js"
++
++// ERPClaw: a click on New session is never lost in silence.
++// Until the page knows the server's folder (its project, one of the page's
++// first answers with /api/info; late on a slow box), opening a draft has
++// nowhere to go, and the pin's click did nothing and showed nothing. Here
++// the click is kept: `busy` turns on,
++// so the button shows opencode's own busy state (the Loader that the send
++// button shows while a send is held), the open is tried again every
++// `everyMs` outside any reactive owner, as a click runs, and the draft
++// opens once, as soon as the page is ready. A second click while one
++// waits opens nothing more.
++export const NEW_SESSION_RETRY_MS = 200
++
++export function createNewSessionWait(input: {
++  open: (draftID: string) => boolean
++  id: () => string
++  everyMs?: number
++}) {
++  const [busy, setBusy] = createSignal(false)
++  let timer: ReturnType<typeof setInterval> | undefined
++
++  const stop = () => {
++    if (timer !== undefined) clearInterval(timer)
++    timer = undefined
++    setBusy(false)
++  }
++
++  if (getOwner()) onCleanup(stop)
++
++  return {
++    busy,
++    open() {
++      if (timer !== undefined) return true
++
++      const draftID = input.id()
++
++      if (input.open(draftID)) return true
++
++      setBusy(true)
++      timer = setInterval(() => {
++        if (input.open(draftID)) stop()
++      }, input.everyMs ?? NEW_SESSION_RETRY_MS)
++
++      return true
++    },
++    dispose: stop,
++  }
++}
+diff --git a/packages/app/src/shell/titlebar/recently-closed-tabs-menu.tsx b/packages/app/src/shell/titlebar/recently-closed-tabs-menu.tsx
+index fe11510264..68645abde0 100644
+--- a/packages/app/src/shell/titlebar/recently-closed-tabs-menu.tsx
++++ b/packages/app/src/shell/titlebar/recently-closed-tabs-menu.tsx
+@@ -5,6 +5,7 @@ import { useQueries } from "@tanstack/solid-query"
+ import { Icon } from "@opencode/ui/icon"
+ import { IconButton } from "@opencode/ui/icon-button"
+ import { Keybind } from "@opencode/ui/keybind"
++import { Loader } from "@opencode/ui/loader"
+ import { Menu } from "@opencode/ui/menu"
+ import { MenuScroll } from "@opencode/ui/menu-scroll"
+ import { TextInput } from "@opencode/ui/text-input"
+@@ -26,6 +27,9 @@ export function RecentlyClosedTabsMenu(props: {
+   tooltip?: JSX.Element
+   vertical?: boolean
+   keybind?: string[]
++  // ERPClaw: a New session click waits for the page; the button
++  // shows opencode's own busy state (the Loader of a held send) meanwhile.
++  busy?: boolean
+ }) {
+   const language = useLanguage()
+   const tabs = useTabs()
+@@ -100,7 +104,8 @@ export function RecentlyClosedTabsMenu(props: {
+               variant="ghost-muted"
+               size="large"
+               class="shrink-0"
+-              icon={<Icon name="plus" />}
++              icon={props.busy ? <Loader class="size-4" /> : <Icon name="plus" />}
++              aria-busy={props.busy ?? false}
+               onClick={props.onNewTab}
+               aria-label={language.t("command.session.new")}
+             />
+@@ -114,9 +119,12 @@ export function RecentlyClosedTabsMenu(props: {
+           data-action="vertical-tabs-new-session"
+           class="group flex h-7 w-full shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:text-v2-text-text-base"
+           onClick={props.onNewTab}
++          aria-busy={props.busy ?? false}
+           aria-label={language.t("command.session.new")}
+         >
+-          <Icon name="edit" class="shrink-0" />
++          <Show when={props.busy} fallback={<Icon name="edit" class="shrink-0" />}>
++            <Loader class="size-4 shrink-0" />
++          </Show>
+           <span class="min-w-0 truncate">{language.t("command.session.new")}</span>
+           <div class="ms-auto hidden shrink-0 group-hover:block group-focus-visible:block" aria-hidden="true">
+             <Keybind keys={props.keybind ?? []} variant="neutral" dir="ltr" />
+diff --git a/packages/app/src/shell/titlebar/titlebar.tsx b/packages/app/src/shell/titlebar/titlebar.tsx
+index 01029d192e..f9710a3bc9 100644
+--- a/packages/app/src/shell/titlebar/titlebar.tsx
++++ b/packages/app/src/shell/titlebar/titlebar.tsx
+@@ -41,6 +41,7 @@ import { RecentlyClosedTabsMenu } from "./recently-closed-tabs-menu"
+ import { useSettingsCommand, useSettingsDialog } from "@/settings/command"
+ import { TitlebarItems, useTitlebarItems } from "@/runtime/plugin/titlebar-items"
+ import { createRouteTabSync } from "./route-sync"
++import { createNewSessionWait } from "./erpclaw-new-session-wait"
+ import {
+   INITIAL_MOBILE_TABS_STATE,
+   selectMobileTabsOpen,
+@@ -349,7 +350,10 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+               }
+             }
+ 
+-            const openNewTab = () => openDraft(uuid())
++            // ERPClaw: a click before the page is ready waits with a
++            // busy button and opens the draft once the page can (never lost).
++            const newSessionWait = createNewSessionWait({ open: openDraft, id: uuid })
++            const openNewTab = () => newSessionWait.open()
+ 
+             const toggleHome = () => tabs.toggleHome({ home: layout.route().type === "home", current: currentTab() })
+ 
+@@ -457,7 +461,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+             )
+ 
+             const newSessionButton = () => (
+-              <RecentlyClosedTabsMenu vertical onNewTab={openNewTab} keybind={command.keybindParts("tab.new")} />
++              <RecentlyClosedTabsMenu
++                vertical
++                busy={newSessionWait.busy()}
++                onNewTab={openNewTab}
++                keybind={command.keybindParts("tab.new")}
++              />
+             )
+ 
+             const settingsButton = () => {
+@@ -804,6 +813,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+                           onReorder={(keys) => tabsStoreActions.reorder(keys)}
+                         />
+                         <RecentlyClosedTabsMenu
++                          busy={newSessionWait.busy()}
+                           onNewTab={openNewTab}
+                           tooltip={
+                             <>
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index da69c87ff0..6ab47e4152 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -220,6 +220,16 @@ export const make = Effect.gen(function* () {
+             : undefined
+         const llmFailure = streamFailure instanceof AIError ? streamFailure : unknownFinish
+         const llmError = llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined
++        // ERPClaw: the web app shows a fixed plain text for each
++        // provider error kind; the provider's own text goes to this log.
++        if (llmError)
++          yield* Effect.logWarning("model provider error", {
++            sessionID: input.sessionID,
++            model: input.model.ref,
++            type: llmError.type,
++            status: llmError.status,
++            text: llmError.message,
++          })
+         const tokens = recorded.finish?.usage
+         yield* Effect.annotateCurrentSpan({
+           ...(firstOutputAt === undefined ? {} : { "opencode.llm.first_output_ms": firstOutputAt - started }),
+diff --git a/packages/session-ui/src/timeline-next/errors.ts b/packages/session-ui/src/timeline-next/errors.ts
+index e1516ca16f..2123a72b21 100644
+--- a/packages/session-ui/src/timeline-next/errors.ts
++++ b/packages/session-ui/src/timeline-next/errors.ts
+@@ -1,6 +1,7 @@
+ import type { SessionMessageAssistant } from "@opencode/client/promise"
+ import { Effect, Option, Schema } from "effect"
+ import type { TurnErrorInfo } from "../timeline/turn-phase-machine"
++import { plainProviderError } from "../timeline/erpclaw-plain-errors"
+ 
+ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
+ 
+@@ -21,6 +22,12 @@ const decodeErrorDetails = Schema.decodeUnknownOption(
+ 
+ /** What a failed step or turn shows: its message, and when a usage limit or budget comes back. */
+ export function errorInfo(message: Parameters<typeof usageLimit>[0]): TurnErrorInfo {
++  // ERPClaw: a model provider's error shows the fixed plain text
++  // of its kind, never the provider's own text and never a limit notice.
++  const plain = plainProviderError(message.error)
++
++  if (plain !== undefined) return { text: plain }
++
+   return {
+     text: unwrapErrorMessage(message.error?.message ?? ""),
+     ...usageLimit(message),
+diff --git a/packages/session-ui/src/timeline-next/projection.ts b/packages/session-ui/src/timeline-next/projection.ts
+index e8ce30454d..847aeae4ea 100644
+--- a/packages/session-ui/src/timeline-next/projection.ts
++++ b/packages/session-ui/src/timeline-next/projection.ts
+@@ -22,6 +22,7 @@ import {
+   type TurnThinkingPlacement,
+ } from "../timeline/turn-phase-machine"
+ import { errorInfo } from "./errors"
++import { plainProviderRetry } from "../timeline/erpclaw-plain-errors"
+ import { noticeEvent, toolEvent, workKey, type TimelineEvent } from "./events"
+ import {
+   contentGroup,
+@@ -603,8 +604,13 @@ function stepEvent(
+       last?.content.type === "reasoning" && last.content.time?.completed === undefined
+         ? { ref: { messageID: message.id, partID: last.id }, placement }
+         : undefined,
++    // ERPClaw: a provider error tried again shows the fixed retry text.
+     retry: message.retry
+-      ? { attempt: message.retry.attempt, message: message.retry.error.message, next: message.retry.at }
++      ? {
++          attempt: message.retry.attempt,
++          message: plainProviderRetry(message.retry.error) ?? message.retry.error.message,
++          next: message.retry.at,
++        }
+       : undefined,
+     error: !message.error
+       ? undefined
+diff --git a/packages/session-ui/src/timeline/erpclaw-plain-errors.test.ts b/packages/session-ui/src/timeline/erpclaw-plain-errors.test.ts
+new file mode 100644
+index 0000000000..17cc742d28
+--- /dev/null
++++ b/packages/session-ui/src/timeline/erpclaw-plain-errors.test.ts
+@@ -0,0 +1,146 @@
++// ERPClaw: each model provider error kind shows one fixed plain
++// sentence, in both timelines and in the retry banner; never the
++// provider's text and never a limit notice. Other errors are unchanged.
++import { describe, expect, test } from "bun:test"
++import type { SessionMessageAssistant, SessionMessageInfo } from "@opencode/client/promise"
++import { createRoot } from "solid-js"
++import { PLAIN_ERROR_TEXTS, PLAIN_RETRY_TEXT, plainProviderError, plainProviderRetry } from "./erpclaw-plain-errors"
++import { timelinePresets } from "./detail"
++import { createTimelineProjection } from "./projection"
++import { createNextTimelineProjection } from "../timeline-next/projection"
++import { errorInfo } from "../timeline-next/errors"
++
++// A made-up provider text that names an account's limits; it must never show.
++const RAW = "You have reached your specified API usage limits. t425-made-up-provider-text"
++
++const detailed = timelinePresets.find((preset) => preset.id === "detailed")!.value
++
++const step = (rest: Partial<SessionMessageAssistant>): SessionMessageAssistant => ({
++  id: "msg_assistant",
++  type: "assistant",
++  agent: "erpclaw",
++  model: { id: "model", providerID: "provider" },
++  content: [],
++  time: { created: 2, completed: 3 },
++  ...rest,
++})
++
++const conversation = (assistant: SessionMessageAssistant): SessionMessageInfo[] => [
++  { id: "msg_user", type: "user", text: "List my invoices.", time: { created: 1 } },
++  assistant,
++]
++
++const legacyRows = (assistant: SessionMessageAssistant, status: Parameters<typeof createTimelineProjection>[0]["status"]) =>
++  createTimelineProjection({ sessionMessages: conversation(assistant), status, reasoningMode: "full" }).rows
++
++const nextRows = (assistant: SessionMessageAssistant, status: Parameters<typeof createTimelineProjection>[0]["status"]) =>
++  createRoot((dispose) => {
++    const rows = createNextTimelineProjection({
++      sessionMessages: () => conversation(assistant),
++      status: () => status,
++      timelineDetail: () => detailed,
++    }).rows()
++    dispose()
++    return rows
++  })
++
++describe("plainProviderError", () => {
++  test("a rate limit, a quota error and any other provider error each show their own plain sentence", () => {
++    expect(plainProviderError({ type: "provider.rate-limit" })).toBe(PLAIN_ERROR_TEXTS.rateLimit)
++    for (const type of [
++      "provider.quota",
++      "provider.free-limit",
++      "provider.budget-limit",
++      "provider.model-budget-limit",
++      "provider.go-limit",
++      "provider.chatgpt-limit",
++    ])
++      expect(plainProviderError({ type })).toBe(PLAIN_ERROR_TEXTS.quota)
++    expect(plainProviderError({ type: "provider.auth" })).toBe(PLAIN_ERROR_TEXTS.access)
++    expect(plainProviderError({ type: "provider.transport" })).toBe(PLAIN_ERROR_TEXTS.unreachable)
++    expect(plainProviderError({ type: "provider.timeout" })).toBe(PLAIN_ERROR_TEXTS.unreachable)
++    expect(plainProviderError({ type: "provider.content-filter" })).toBe(PLAIN_ERROR_TEXTS.refused)
++    for (const type of [
++      "provider.invalid-request",
++      "provider.internal",
++      "provider.invalid-output",
++      "provider.unsupported-operation",
++      "provider.unknown",
++      "provider.no-route",
++      "provider.not-yet-named",
++    ])
++      expect(plainProviderError({ type })).toBe(PLAIN_ERROR_TEXTS.other)
++    const texts = Object.values(PLAIN_ERROR_TEXTS)
++    expect(new Set(texts).size).toBe(texts.length)
++    for (const text of texts) {
++      expect(text).toContain("Your books are safe.")
++      expect(text.toLowerCase()).not.toContain("limit")
++      expect(text.toLowerCase()).not.toContain("account")
++      expect(text).not.toContain(":")
++    }
++  })
++
++  test("the kind and the status choose the text; the provider's words never do and never show", () => {
++    const quota = plainProviderError({ type: "provider.quota", status: 402, message: RAW } as never)
++    expect(quota).toBe(`${PLAIN_ERROR_TEXTS.quota} (Provider request failed with HTTP 402)`)
++    const other = plainProviderError({ type: "provider.invalid-request", status: 400, message: RAW } as never)
++    expect(other).toBe(`${PLAIN_ERROR_TEXTS.other} (Provider request failed with HTTP 400)`)
++    expect(plainProviderError({ type: "provider.invalid-request", status: 400, message: "anything else" } as never)).toBe(
++      other,
++    )
++    expect(plainProviderError({ type: "provider.transport", status: undefined })).toBe(PLAIN_ERROR_TEXTS.unreachable)
++    expect(plainProviderError({ type: "provider.rate-limit", status: 7 })).toBe(PLAIN_ERROR_TEXTS.rateLimit)
++    expect(plainProviderError({ type: "provider.rate-limit", status: "429" })).toBe(PLAIN_ERROR_TEXTS.rateLimit)
++  })
++
++  test("errors that are not a provider's keep their own text", () => {
++    for (const error of [
++      { type: "tool.execution", message: "failed" },
++      { type: "unknown", message: "failed" },
++      { type: "aborted", message: "stopped" },
++      { type: "ProviderError", message: "rate limited" },
++      undefined,
++      null,
++    ]) {
++      expect(plainProviderError(error)).toBeUndefined()
++      expect(plainProviderRetry(error)).toBeUndefined()
++    }
++    expect(plainProviderRetry({ type: "provider.rate-limit" })).toBe(PLAIN_RETRY_TEXT)
++    expect(PLAIN_RETRY_TEXT.length).toBeLessThanOrEqual(80)
++  })
++})
++
++describe("both timelines", () => {
++  test("a failed turn shows the plain sentence, never the provider's text and never a limit notice", () => {
++    const failed = step({ error: { type: "provider.quota", message: RAW, status: 429, response: { body: RAW } } })
++    const legacy = legacyRows(failed, { type: "idle" }).filter((row) => row._tag === "Error")
++    const next = nextRows(failed, { type: "idle" }).filter((row) => row._tag === "Error")
++    const want = `${PLAIN_ERROR_TEXTS.quota} (Provider request failed with HTTP 429)`
++    for (const rows of [legacy, next]) {
++      expect(rows.length).toBe(1)
++      const row = rows[0] as unknown as { text: string; kind?: string }
++      expect(row.text).toBe(want)
++      expect(row.text).not.toContain("t425-made-up-provider-text")
++      expect(row.kind).toBeUndefined()
++    }
++    // A free usage limit with a reset time draws no limit notice either.
++    const limited = step({ error: { type: "provider.free-limit", message: RAW, retryAfterMs: 60_000 } })
++    expect(errorInfo(limited)).toEqual({ text: PLAIN_ERROR_TEXTS.quota })
++    const tool = step({ error: { type: "tool.execution", message: "made-up tool failed" } })
++    expect(errorInfo(tool).text).toBe("made-up tool failed")
++  })
++
++  test("a provider error tried again shows the plain retry text", () => {
++    const retrying = step({
++      time: { created: 2 },
++      retry: { attempt: 2, at: 10, error: { type: "provider.rate-limit", message: RAW, status: 429 } },
++    })
++    const status = { type: "retry", attempt: 2, next: 10, message: RAW } as const
++    const legacy = legacyRows(retrying, status).filter((row) => row._tag === "Retry")
++    const next = nextRows(retrying, status).filter((row) => row._tag === "Retry")
++    for (const rows of [legacy, next]) {
++      expect(rows.length).toBe(1)
++      expect((rows[0] as unknown as { message: string }).message).toBe(PLAIN_RETRY_TEXT)
++    }
++  })
++})
+diff --git a/packages/session-ui/src/timeline/erpclaw-plain-errors.ts b/packages/session-ui/src/timeline/erpclaw-plain-errors.ts
+new file mode 100644
+index 0000000000..a7436fcdd8
+--- /dev/null
++++ b/packages/session-ui/src/timeline/erpclaw-plain-errors.ts
+@@ -0,0 +1,69 @@
++// ERPClaw: plain error texts for the owner.
++//
++// A model provider's own error text used to reach the person as it came
++// (for example "You have reached your specified API usage limits ...").
++// Now each provider error kind shows one fixed plain sentence. The kind
++// is the error's type (the core's toSessionError names it from the
++// provider's answer); the sentence is never chosen by, and never holds,
++// a word of the provider's message. No sentence names a provider's
++// account or its limits. The provider's own text goes to the chat
++// server's log only (the core's step logs it).
++//
++// When the error carries an HTTP status, the sentence ends with opencode's
++// own fixed text for that status ("Provider request failed with HTTP 404",
++// packages/ai/src/route/executor.ts), a reference for the administrator
++// made from the status alone.
++
++type ErrorLike = { readonly type?: unknown; readonly status?: unknown } | null | undefined
++
++export const PLAIN_ERROR_TEXTS = {
++  rateLimit: "The AI service is busy right now. Your books are safe. Please wait a minute, then try again.",
++  quota: "The AI service is not available now. Your books are safe. Please try again later, or tell your administrator.",
++  access: "The AI service did not accept this app. Your books are safe. Please tell your administrator.",
++  unreachable:
++    "The AI service could not be reached. Your books are safe. Please check the connection, then try again.",
++  refused: "The AI service would not answer this message. Your books are safe. Please say it another way.",
++  other: "The AI service could not answer. Your books are safe. Please try again, or tell your administrator.",
++} as const
++
++// While opencode tries a failed model call again (its retry banner).
++export const PLAIN_RETRY_TEXT = "The AI service did not answer. Your books are safe. Trying again."
++
++const PROVIDER_PREFIX = "provider."
++
++// Each provider error type of the core (to-session-error.ts) and its text;
++// every other provider type shows the `other` text.
++const BY_TYPE: ReadonlyMap<string, keyof typeof PLAIN_ERROR_TEXTS> = new Map([
++  ["provider.rate-limit", "rateLimit"],
++  ["provider.quota", "quota"],
++  ["provider.free-limit", "quota"],
++  ["provider.budget-limit", "quota"],
++  ["provider.model-budget-limit", "quota"],
++  ["provider.go-limit", "quota"],
++  ["provider.chatgpt-limit", "quota"],
++  ["provider.auth", "access"],
++  ["provider.transport", "unreachable"],
++  ["provider.timeout", "unreachable"],
++  ["provider.content-filter", "refused"],
++])
++
++function providerType(error: ErrorLike): string | undefined {
++  const type = error?.type
++  if (typeof type !== "string" || !type.startsWith(PROVIDER_PREFIX)) return undefined
++  return type
++}
++
++/** The plain text of a model provider error, or undefined for any other error. */
++export function plainProviderError(error: ErrorLike): string | undefined {
++  const type = providerType(error)
++  if (type === undefined) return undefined
++  const text = PLAIN_ERROR_TEXTS[BY_TYPE.get(type) ?? "other"]
++  const status = error?.status
++  if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) return text
++  return `${text} (Provider request failed with HTTP ${status})`
++}
++
++/** The plain retry text while a model provider error is tried again, or undefined for any other error. */
++export function plainProviderRetry(error: ErrorLike): string | undefined {
++  return providerType(error) === undefined ? undefined : PLAIN_RETRY_TEXT
++}
+diff --git a/packages/session-ui/src/timeline/projection.ts b/packages/session-ui/src/timeline/projection.ts
+index 9b2be485da..edfa4ebc2b 100644
+--- a/packages/session-ui/src/timeline/projection.ts
++++ b/packages/session-ui/src/timeline/projection.ts
+@@ -16,6 +16,7 @@ import {
+   currentToolHasLoadedFiles,
+ } from "../message/current-tool-state"
+ import { isBooksTool } from "../tools/erpclaw-books-results"
++import { plainProviderError, plainProviderRetry } from "./erpclaw-plain-errors"
+ import { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap } from "./timeline-row"
+ import { timelineCategory, timelineNoticePlacement, timelineNoticeRequired, type TimelineDetail } from "./detail"
+ import {
+@@ -735,8 +736,13 @@ function stepEvent(
+       last?.content.type === "reasoning" && last.content.time?.completed === undefined
+         ? { ref: { messageID: message.id, partID: last.id }, placement }
+         : undefined,
++    // ERPClaw: a provider error tried again shows the fixed retry text.
+     retry: message.retry
+-      ? { attempt: message.retry.attempt, message: message.retry.error.message, next: message.retry.at }
++      ? {
++          attempt: message.retry.attempt,
++          message: plainProviderRetry(message.retry.error) ?? message.retry.error.message,
++          next: message.retry.at,
++        }
+       : undefined,
+     error: !message.error
+       ? undefined
+@@ -747,6 +753,12 @@ function stepEvent(
+ }
+ 
+ function errorInfo(message: Parameters<typeof usageLimit>[0]): TurnErrorInfo {
++  // ERPClaw: a model provider's error shows the fixed plain text
++  // of its kind, never the provider's own text and never a limit notice.
++  const plain = plainProviderError(message.error)
++
++  if (plain !== undefined) return { text: plain }
++
+   return {
+     text: unwrapErrorMessage(message.error?.message ?? ""),
+     ...usageLimit(message),
