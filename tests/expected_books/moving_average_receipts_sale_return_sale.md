@@ -1,6 +1,6 @@
 # Moving average: three receipts at different costs, a sale, a return, a second sale
 
-Provenance: worked out from scratch under `CONVENTIONS.md`. The same moves are valued by FIFO in
+Provenance: worked out from scratch under `conventions.md`. The same moves are valued by FIFO in
 `fifo_receipts_sale_return_sale.md`.
 
 ## Starting books
@@ -46,7 +46,7 @@ invoice outstanding 900.00).
 Same books through step 4 (60 on hand, value 665.00; the step 4 invoice is 120 @ 20.00 = 2400.00,
 issued at 1330.00). Then, instead of steps 5 and 6, Acme sends back the whole 120 in three parts,
 each with its own credit note against the step 4 invoice. Return cost is allocated cumulatively
-(`CONVENTIONS.md`): `round(1330.00 x returned so far / 120)` less the earlier returns.
+(`conventions.md`): `round(1330.00 x returned so far / 120)` less the earlier returns.
 
 | Return | Date | Qty | Credit | Cost back | Worked | Qty after | Value after | Invoice outstanding |
 |---|---|---|---|---|---|---|---|---|

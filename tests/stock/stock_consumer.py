@@ -1,4 +1,4 @@
-"""A planted consumer of the stock contract, for the commit-path tests (test_stock_commits.py, test_stock_locks.py): a card that sells stock (receivable, sales,
+"""A planted consumer of the stock contract, for the commit-path tests (test_stock_commits.py, test_stock_locks.py): a card that sells stock (bank, sales,
 and the stock service's cost and inventory lines in one posting), and one that cancels such a sale by reversal. Its
 `tamper` switch makes the posting differ from what the stock service returned, in each way the pre-commit comparison
 must catch."""
@@ -71,10 +71,10 @@ def commit_sale(ctx: Ctx, inp: Sale, key: str) -> Result:
     out = call_service(ctx, NAME, "stock.issue", {
         "voucher_type": "planted_sale", "voucher": inp.voucher, "posting_date": inp.posting_date.isoformat(),
         "lines": [{"item": inp.item_id, "warehouse": inp.warehouse_id, "qty": inp.qty}]})
-    receivable = ledger.account_by_type(ctx, "receivable")["id"]
+    bank = ledger.account_by_type(ctx, "bank")["id"]
     sales = ledger.account_by_type(ctx, "income")["id"]
     price = Decimal(inp.price)  # zero: a delivery, which owes nothing and posts only its stock lines
-    lines = [ledger.Line(receivable, debit=price, party_id=inp.customer_id), ledger.Line(sales, credit=price)] \
+    lines = [ledger.Line(bank, debit=price), ledger.Line(sales, credit=price)] \
         if price else []
     stock_lines = _lines(out["ledger_lines"])
     if inp.tamper == "drop_cost":
@@ -117,7 +117,7 @@ def commit_cancel(ctx: Ctx, inp: Cancel, key: str) -> Result:
     posting = ledger.posting_for_voucher(ctx, "planted_sale", inp.voucher)
     ledger.reverse(ctx, posting["id"], inp.reversal_date)
     if inp.tamper == "post_stock_twice":  # the stock lines posted again under the reversal's own voucher
-        lines = [ln for ln in _lines_of(ctx, posting["id"]) if ln.party_id is None]
+        lines = [ln for ln in _lines_of(ctx, posting["id"]) if ln.account_id in _stock_accounts(ctx)]
         stock = [ledger.Line(ln.account_id, debit=ln.credit, credit=ln.debit) for ln in lines
                  if ln.account_id in _stock_accounts(ctx)]
         if stock:

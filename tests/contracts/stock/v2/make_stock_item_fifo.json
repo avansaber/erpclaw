@@ -33,6 +33,7 @@
     },
     "on_hand": {
       "@item:copper_wire": {
+        "read_set": [["stock_item", "@stock_item:copper_wire"]],
         "warehouses": [
           {
             "warehouse": "@wh:main",

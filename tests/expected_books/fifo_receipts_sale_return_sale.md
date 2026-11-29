@@ -1,6 +1,6 @@
 # FIFO: three receipts at different costs, a sale, a return, a second sale
 
-Provenance: worked out from scratch under `CONVENTIONS.md`. The same moves are valued by moving
+Provenance: worked out from scratch under `conventions.md`. The same moves are valued by moving
 average in `moving_average_receipts_sale_return_sale.md`.
 
 ## Starting books

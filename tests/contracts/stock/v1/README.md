@@ -6,7 +6,7 @@ service call, and what that call must return. The producer (the stock plugin) mu
 a change on either side shows up as a failing fixture, not as a surprise in production.
 
 The figures come from the hand-worked answer keys in `tests/expected_books/`, under the rules in
-`tests/expected_books/CONVENTIONS.md`, and were checked by a separate Decimal-only calculation.
+`tests/expected_books/conventions.md`, and were checked by a separate Decimal-only calculation.
 
 ## Format
 

@@ -1,0 +1,239 @@
+"""Tax owed: the one servicing query plus the ``tax_owed`` measure.
+
+Ported from Tryton's ``Tax.get_amount``
+(``modules/account/tax.py:878-947``): one grouped sum over stored tax line
+records, split invoice vs credit by sign, with the base/tax split. The port
+keeps the grouped sum over stored rows and the sign split (credit notes carry
+negative amounts); the draft gate is ours (a row counts only when a core
+posting exists for its voucher, so draft rows never count), and money is exact
+decimal text throughout.
+
+``owed_by_tax`` is the shared math: the ``tax_owed`` metric calls it with the
+asked period, and the payment cards call it unbounded for the owed-before and
+owed-after figures. One math, two callers.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import select
+
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx, Refusal
+from erpclaw_core.db import metadata
+from erpclaw_core.metrics import Metric, MetricResult, MetricRow
+from erpclaw_core.money import fmt, quantize, to_decimal
+from erpclaw_core.periods import Period
+
+from . import tables_lines as lt
+from .rates import _company_rates, _latest_versions
+
+BASIS = ("posted lines dated in the period, accrual; a cancelled invoice or bill comes off on the date "
+         "of its cancel")
+
+PAYMENT_VOUCHERS = ("tax_payment", "tax_payment:reversal")
+REVERSAL = ":reversal"
+# the documents whose tax rows the report reads, by voucher type: the table that numbers them
+VOUCHER_TABLES = {"sales_invoice": "sales_invoice", "sales_credit_note": "sales_credit_note",
+                  "supplier_bill": "purchase_bill"}
+
+
+@dataclass(frozen=True)
+class TaxCheck:
+    """A foreign voucher whose tax rows, valued at its rate, differ from the tax its posting holds (rows
+    stored the old way and recomputed by tax_0004): both figures stay visible, and the ledger is unchanged."""
+
+    number: str
+    rows: Decimal    # what the stored rows come to in books money
+    ledger: Decimal  # what the voucher's posting holds on the tax's account
+
+
+@dataclass(frozen=True)
+class TaxOwed:
+    """One tax's figures for a date range: what was collected, what bills
+    took off, what went to the office, and what is still owed."""
+
+    name: str
+    collected: Decimal  # kind tax, direction out (credit notes negative)
+    base: Decimal       # kind base, direction out (credit notes negative)
+    on_bills: Decimal   # kind tax, direction in
+    to_office: Decimal  # debits minus credits on the tax account (refunds credit)
+    owed: Decimal       # collected - on_bills - to_office
+    checks: tuple[TaxCheck, ...] = ()
+
+
+def _voucher_rates(ctx: Ctx) -> dict[tuple[str, str], Decimal]:
+    """Each voucher with foreign ledger lines: its document rate. Every foreign line of one
+    voucher carries the same rate (the document's rate), so the first one names it."""
+    out: dict[tuple[str, str], Decimal] = {}
+    q = (select(m.posting.c.voucher_type, m.posting.c.voucher_id, m.ledger_entry.c.rate)
+         .join(m.posting, m.posting.c.id == m.ledger_entry.c.posting_id)
+         .where(m.posting.c.company_id == ctx.company_id,
+                m.ledger_entry.c.currency != ctx.currency))
+    for row in ctx.conn.execute(q):
+        out.setdefault((row.voucher_type, row.voucher_id), to_decimal(row.rate))
+    return out
+
+
+def _to_books(ctx: Ctx, foreign: Decimal, rate: Decimal) -> Decimal:
+    """A foreign figure in books money: round_half_up(foreign x rate) at the books scale, the math of
+    `currency.convert` that the postings use (the tax plugin declares no call to the currency plugin)."""
+    return quantize(foreign * rate, ctx.currency)
+
+
+def _voucher_number(ctx: Ctx, voucher_type: str, voucher_id: str) -> str:
+    """The number the owner knows a voucher by, read through core's table registry."""
+    table = metadata.tables.get(VOUCHER_TABLES.get(voucher_type, ""))
+    if table is None:
+        return voucher_id
+    number = ctx.conn.execute(select(table.c.number).where(
+        table.c.company_id == ctx.company_id, table.c.id == voucher_id)).scalar_one_or_none()
+    return number or voucher_id
+
+
+def _posted_tax(ctx: Ctx, keys: set[tuple[str, str]], accounts: set[str]) -> dict[tuple, Decimal]:
+    """What each voucher's own posting (not its reversal) holds on each tax account, in books money:
+    (voucher_type, voucher_id, account_id) -> functional credit less debit (a bill's input tax comes out
+    negative; the caller turns it)."""
+    if not keys or not accounts:
+        return {}
+    out: dict[tuple, Decimal] = {}
+    q = (select(m.posting.c.voucher_type, m.posting.c.voucher_id, m.ledger_entry.c.account_id,
+                m.ledger_entry.c.functional_debit, m.ledger_entry.c.functional_credit)
+         .join(m.posting, m.posting.c.id == m.ledger_entry.c.posting_id)
+         .where(m.posting.c.company_id == ctx.company_id,
+                m.posting.c.voucher_id.in_(sorted({vid for _, vid in keys})),
+                m.ledger_entry.c.account_id.in_(sorted(accounts))))
+    for row in ctx.conn.execute(q):
+        if (row.voucher_type, row.voucher_id) not in keys:
+            continue
+        key = (row.voucher_type, row.voucher_id, row.account_id)
+        out[key] = out.get(key, Decimal(0)) + to_decimal(row.functional_credit) - to_decimal(row.functional_debit)
+    return out
+
+
+def owed_by_tax(ctx: Ctx, start: date | None = None, end: date | None = None) -> list[TaxOwed]:
+    """Per-tax owed for posting dates in [start, end]; None bounds the range
+    nowhere, so the payment cards call it unbounded for lifetime figures.
+
+    Accrual, posted rows only: a ``tax_line`` row counts only when a core
+    posting row exists for its (voucher_type, voucher_id). A voucher whose
+    posting was reversed (a cancelled invoice or bill: a ``:reversal`` posting
+    of the same voucher) counts its rows again, negated, on the reversal's
+    date: before it the document stood, from it on it is as if it never was.
+    Every company tax is listed, even with zeros, so the report text names
+    every tax and an empty period answers zeros, never "no data".
+
+    Figures are books money: a voucher's rows stored in a foreign currency
+    convert once per voucher and tax at its document rate, as its posting
+    converts each tax, so the collected figures tie to the liability ledger
+    to the cent. A foreign voucher whose rows come to another figure than its
+    posting holds (rows stored the old way, recomputed by tax_0004) is listed
+    in ``checks`` with both figures; the ledger is never changed.
+    """
+    rates = _company_rates(ctx)
+    if not rates:
+        return []
+    name_of = {r["id"]: r["name"] for r in rates}
+    liability_of = {r["name"]: r["liability_account_id"] for r in _latest_versions(rates)}
+    zero = quantize(Decimal(0), ctx.currency)
+    acc: dict[str, list[Decimal]] = {name: [zero, zero, zero, zero] for name in liability_of}
+    posted: set[tuple[str, str]] = set()
+    reversed_on: dict[tuple[str, str], date] = {}
+    for r in ctx.conn.execute(select(m.posting.c.voucher_type, m.posting.c.voucher_id,
+                                     m.posting.c.posting_date).where(m.posting.c.company_id == ctx.company_id)):
+        posted.add((r.voucher_type, r.voucher_id))
+        if r.voucher_type.endswith(REVERSAL):
+            reversed_on[(r.voucher_type[:-len(REVERSAL)], r.voucher_id)] = r.posting_date
+    doc_rates = _voucher_rates(ctx)
+    # one figure per voucher, tax version, kind and direction: the posting converts each tax once
+    groups: dict[tuple, list] = {}
+    for ln in ctx.conn.execute(select(lt.tax_line).where(lt.tax_line.c.company_id == ctx.company_id)).mappings():
+        voucher = (ln["voucher_type"], ln["voucher_id"])
+        if voucher not in posted or ln["tax_rate_id"] not in name_of:
+            continue
+        key = (*voucher, ln["tax_rate_id"], ln["kind"], ln["direction"], ln["currency"], ln["posting_date"])
+        slot = groups.setdefault(key, [Decimal(0)])
+        slot[0] += to_decimal(ln["amount"])
+    foreign_tax: dict[tuple, list] = {}  # (voucher_type, voucher_id, account_id) -> [books figure, direction, day]
+    for (vtype, vid, tax_id, kind, direction, currency, day), (amount,) in groups.items():
+        name = name_of[tax_id]
+        figure = amount
+        if currency != ctx.currency:
+            rate = doc_rates.get((vtype, vid))
+            if rate is None:
+                raise Refusal(f"The tax report can't value {name} without its document rate.",
+                              "tax_rate_missing")
+            figure = _to_books(ctx, amount, rate)
+            if kind == "tax":
+                held = foreign_tax.setdefault((vtype, vid, liability_of.get(name)), [Decimal(0), direction, day])
+                held[0] += figure
+        slot = acc.setdefault(name, [zero, zero, zero, zero])
+        dated = [(day, figure)]
+        if (vtype, vid) in reversed_on:
+            dated.append((reversed_on[(vtype, vid)], -figure))
+        for when, value in dated:
+            if (start is not None and when < start) or (end is not None and when > end):
+                continue
+            if direction == "out" and kind == "tax":
+                slot[0] += value
+            elif direction == "out" and kind == "base":
+                slot[1] += value
+            elif direction == "in" and kind == "tax":
+                slot[2] += value
+    checks: dict[str, list[TaxCheck]] = {}
+    shown = {key: v for key, v in foreign_tax.items() if key[2] is not None
+             and not ((start is not None and v[2] < start) or (end is not None and v[2] > end))}
+    if shown:
+        account_name = {aid: name for name, aid in liability_of.items()}
+        ledger_tax = _posted_tax(ctx, {(vt, vid) for vt, vid, _ in shown}, {aid for _, _, aid in shown})
+        for (vtype, vid, aid), (rows, direction, _) in sorted(shown.items()):
+            held = ledger_tax.get((vtype, vid, aid), Decimal(0))
+            held = quantize(-held if direction == "in" else held, ctx.currency)  # input tax is a debit
+            if held != rows:
+                checks.setdefault(account_name[aid], []).append(
+                    TaxCheck(_voucher_number(ctx, vtype, vid), rows, held))
+    want = set(liability_of.values())
+    q = (select(m.ledger_entry.c.account_id, m.ledger_entry.c.debit,
+                m.ledger_entry.c.credit)
+         .join(m.posting, m.posting.c.id == m.ledger_entry.c.posting_id)
+         .where(m.posting.c.company_id == ctx.company_id,
+                m.posting.c.voucher_type.in_(PAYMENT_VOUCHERS),
+                m.ledger_entry.c.account_id.in_(sorted(want))))
+    if start is not None:
+        q = q.where(m.posting.c.posting_date >= start)
+    if end is not None:
+        q = q.where(m.posting.c.posting_date <= end)
+    account_name = {aid: name for name, aid in liability_of.items()}
+    for row in ctx.conn.execute(q):
+        name = account_name.get(row.account_id)
+        if name is None:  # a renamed tax keeps its account; its name still maps above
+            continue
+        acc[name][3] += to_decimal(row.debit) - to_decimal(row.credit)
+    out = []
+    for name in sorted(acc):
+        collected, base, bills, office = acc[name]
+        out.append(TaxOwed(name, collected, base, bills, office, collected - bills - office,
+                           tuple(checks.get(name, ()))))
+    return out
+
+
+def _run_tax_owed(ctx: Ctx, period: Period, customer: str | None, city: str | None) -> MetricResult:
+    """Sales tax collected, paid and owed per tax for a period. Customer and
+    city are ignored: there is no tax filter field in 3.0."""
+    per = owed_by_tax(ctx, period.start, period.end)
+    total = sum((p.owed for p in per), quantize(Decimal(0), ctx.currency))
+    rows = [MetricRow(
+        p.name, p.owed,
+        f"collected {fmt(p.collected, ctx.currency)} on base {fmt(p.base, ctx.currency)}; "
+        f"paid {fmt(p.to_office, ctx.currency)} to the office" + "".join(
+            f"; check {c.number}: its tax rows give {fmt(c.rows, ctx.currency)}, "
+            f"its posting holds {fmt(c.ledger, ctx.currency)}" for c in p.checks)) for p in per]
+    return MetricResult("tax_owed", "Tax owed", period, BASIS, total, rows=rows, row_count=len(rows))
+
+
+TAX_OWED = Metric("tax_owed", "Tax owed",
+                  "sales tax collected, paid and owed per tax for a period",
+                  _run_tax_owed, planned=None)

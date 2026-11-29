@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-export"
+version = "0.0.1"
+description = "ERPClaw export plugin"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+export = "erpclaw_export:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

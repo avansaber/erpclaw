@@ -22,8 +22,9 @@ from .common import Ctx, Refusal, company_ctx, new_id
 from .db import DEMO_MARK, EVAL_MARK, owner, read_only
 from .plugins import REGISTRY, EmptySlot, enabled_plugins
 
-# Delivering messages is off in this release, with emailing an invoice (planned for the core release); it comes
-# back on through its own specification and review. Until then nothing is delivered, and nothing is queued.
+# Delivering messages is on: an approved message is queued and delivered through the connector these books have
+# Only sending a message again stays planned for the core release.
+DELIVERY_PLANNED = None
 PLANNED = "Core"
 
 LEASE = dt.timedelta(minutes=5)
@@ -218,7 +219,8 @@ def enqueue(ctx: Ctx, slot: str, recipient: str, subject: str, body: str, operat
         from_address=sender.from_address if sender else None, from_name=sender.from_name if sender else None,
         reply_to=sender.reply_to if sender else None, tries=0))
     for part in parts:
-        ctx.conn.execute(m.outbox_attachment.insert().values(id=new_id(), outbox_id=oid, **part))
+        ctx.conn.execute(m.outbox_attachment.insert().values(id=new_id(), outbox_id=oid,
+                                                            company_id=ctx.company_id, **part))
     return oid
 
 
@@ -261,7 +263,8 @@ def claim(engine: Engine, oid: str) -> str | None:
         if r is None or r["status"] != "queued" or (r["next_try_at"] is not None and r["next_try_at"] > now):
             return None
         aid = new_id()
-        conn.execute(m.outbox_attempt.insert().values(id=aid, outbox_id=oid, started_at=now, lease_until=now + LEASE))
+        conn.execute(m.outbox_attempt.insert().values(id=aid, outbox_id=oid, company_id=r["company_id"],
+                                                      started_at=now, lease_until=now + LEASE))
         conn.execute(m.outbox.update().where(m.outbox.c.id == oid).values(status="sending", current_attempt_id=aid))
     return aid
 
@@ -504,7 +507,7 @@ def _adapt(engine: Engine, r: dict, fn: Callable) -> None:
         return
     fault("after_claim")
     try:
-        _read_attachments(engine, r)
+        parts = _read_attachments(engine, r)
     except AttachmentUnavailable:
         record_result(engine, r["id"], aid, UNAVAILABLE)
         return
@@ -512,7 +515,7 @@ def _adapt(engine: Engine, r: dict, fn: Callable) -> None:
         return
     fault("after_data_mark")
     try:
-        detail = fn(r)
+        detail = fn(r, parts)
         outcome = SendOutcome("after_data", "accepted", None, str(detail))
     except Exception as e:
         outcome = SendOutcome("after_data", "no_answer", None, type(e).__name__)
@@ -532,7 +535,7 @@ def due_rows(conn: Connection) -> list[dict]:
 def deliver_pending(engine: Engine) -> list[dict]:
     """Recover first, then send each due queued message through the connector these books have now: the enabled
     send_message filler, else the folder connector in demo or eval books; otherwise it stays queued with the reason."""
-    if PLANNED:
+    if DELIVERY_PLANNED:
         return []
     recover(engine)
     with engine.connect() as conn:
@@ -567,7 +570,7 @@ class OutboxSweeper:
 
     ERPCLAW_OUTBOX_SWEEP_SECONDS is a host environment setting (default 60 seconds),
     never a company setting or chat capability. Each pass uses deliver_pending's
-    existing due checks and attempt ownership, including its PLANNED switch.
+    existing due checks and attempt ownership, including its DELIVERY_PLANNED switch.
     stop() wakes the timer and joins any in-flight pass before returning; the host
     must stop the sweeper before disposing its engine.
     """
@@ -601,7 +604,7 @@ class OutboxSweeper:
     def start(self) -> None:
         """Best-effort synchronous catch-up, then a worker; repeated starts are harmless."""
         with self._lifecycle:
-            if PLANNED or (self._worker is not None and self._worker.is_alive()):
+            if DELIVERY_PLANNED or (self._worker is not None and self._worker.is_alive()):
                 return
             self._stopping.clear()
             self._sweep()

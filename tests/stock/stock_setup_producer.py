@@ -179,6 +179,11 @@ class SetupBooks(Books):
         assert result.status == "committed", (result.status, result.text, result.data)
         if service == "create_warehouse":
             self.ids["@wh:new#1"] = result.data["out"]["warehouse"]
+        if service == "make_stock_item":
+            with self.engine.connect() as conn:
+                self.ids["@stock_item:" + self.case["input"]["item"].split(":", 1)[1]] = conn.execute(
+                    select(t.stock_item.c.id).where(t.stock_item.c.company_id == self.company,
+                                                     t.stock_item.c.item_id == inp["item"])).scalar_one()
         return result.data["out"]
 
     def assert_after(self) -> None:

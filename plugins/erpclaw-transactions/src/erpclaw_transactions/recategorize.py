@@ -1,0 +1,333 @@
+"""Move one posted line's amount to another account.
+
+The original posting is never edited: the approval posts one journal dated
+like the original that mirrors the line off its account and onto the new one
+(Tryton's cancel-by-copy shape: mirror, never edit). Checks in order: (1) the
+posting and line exist in this company; (1a) the line was not already moved
+by an earlier recategorize; (2) the source is not a control account, not a
+line its document can undo and not a stock account; (3) the new account is a
+live leaf, not a control account, not a stock account, not the same; (4) the
+source is not a year-end close or a reversal; (5) the original date is in an
+open period.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+
+from pydantic import Field
+from sqlalchemy import select
+
+from erpclaw_core import ledger
+from erpclaw_core import models as m
+from erpclaw_core.accounts import find_account
+from erpclaw_core.common import Ctx, Refusal
+from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.money import fmt, quantize, to_decimal
+from erpclaw_core.numbering import next_journal_entry_number
+
+from .listing import CONTROL_TYPES, PROTECTED_VOUCHER_TYPES, display_voucher, resolve_line, resolve_posting
+
+NAME = "recategorize_transaction"
+
+
+class RecategorizeTransaction(Input):
+    voucher: str = Field(min_length=1, max_length=30, description="The voucher number as the owner named it, "
+                                                                  "e.g. JE-2026-00004, or the posting number.")
+    line: int | None = Field(default=None, ge=1, le=100,
+                             description="The line number, when the posting has more than the one line to move.")
+    account: str = Field(min_length=1, max_length=200, description="The new account number or name.")
+
+    def takes_no_date(self, ctx: Ctx) -> bool:
+        """A recategorize is dated like the posting it fixes, so it takes no date."""
+        return True
+
+
+# What the owner fixes instead of a control line, by source document.
+_DOCUMENTS = {
+    "sales_invoice": "that invoice",
+    "sales_payment": "that payment",
+    "sales_credit_note": "that credit note",
+    "stock_goods_received": "that delivery",
+    "supplier_payment": "that payment",
+    "opening": "the opening position",
+}
+
+# A protected posting, by voucher type: what it is and how its undo reads.
+# The owner undoes the document and records it again; no line moves.
+_PROTECTED = {
+    "sales_payment": ("a payment", "reverse the payment"),
+    "sales_invoice": ("an invoice", "cancel the invoice"),
+    "supplier_payment": ("a supplier payment", "reverse the payment"),
+    "tax_payment": ("a tax payment", "reverse the tax payment"),
+    "stock_goods_received": ("a goods receipt", "reverse the goods receipt"),
+    "stock_opening": ("a stock movement", "cancel the stock movement"),
+    "stock_count": ("a stock movement", "cancel the stock movement"),
+    "stock_write_off": ("a stock movement", "cancel the stock movement"),
+}
+
+# Sales lines move only when they are not a real document: direct test
+# postings (number-like voucher ids) keep the default-line card, and
+# direct foreign lines keep the foreign-row mirror. Real sales documents all carry
+# UUID voucher ids, so the shape tells real from direct with no sales tables.
+_SALES = ("sales_payment", "sales_invoice")
+
+
+def _is_real_sales(posting: dict) -> bool:
+    try:
+        uuid.UUID(posting["voucher_id"], version=4)
+    except ValueError:
+        return False
+    return True
+
+_ROOT_WORDS = {"asset": "an asset", "liability": "a liability", "equity": "equity",
+               "income": "income", "expense": "an expense"}
+
+
+@dataclass
+class RecatPlan:
+    posting: dict
+    line_no: int
+    entry: dict
+    src: dict
+    dst: dict
+    amount: Decimal
+    src_side: str
+    when: dt.date
+    period: dict
+    cross: bool
+    lines: list[ledger.Line]
+    read_set: list[tuple[str, str]]
+    currency: str = ""
+    rate: Decimal | None = None
+    functional: Decimal | None = None
+
+    @property
+    def foreign(self) -> bool:
+        return self.rate is not None
+
+
+def _party_name(ctx: Ctx, party_id: str) -> str:
+    return ctx.conn.execute(select(m.party.c.name).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == party_id)).scalar_one()
+
+
+def _prior_recategorize_journal(ctx: Ctx, posting_id: str, entry_id: str) -> str | None:
+    """The number of the earliest committed recategorize that moved this line, or None.
+
+    Matched on the link (the original posting and ledger entry in the card's read set),
+    never on the memo text: a manual journal's memo is free text and its read set never
+    names another posting's line, so it cannot block by mistake. The memo stays for display.
+    """
+    outcome, approval = m.operation_outcome, m.approval
+    rows = ctx.conn.execute(select(
+        approval.c.read_set_json, approval.c.operation_key,
+        outcome.c.result_json, outcome.c.committed_at).join(
+        outcome, outcome.c.approval_id == approval.c.id).where(
+        approval.c.company_id == ctx.company_id, approval.c.contract == NAME,
+        outcome.c.company_id == ctx.company_id, outcome.c.status == "committed")).all()
+    matches: list[tuple[str, str, str]] = []  # (committed_at, operation_key, number)
+    for read_set_json, operation_key, result_json, committed_at in rows:
+        try:
+            pairs = {(r[0], r[1]) for r in json.loads(read_set_json)}
+        except (TypeError, ValueError, IndexError, AttributeError):
+            continue
+        if ("posting", posting_id) not in pairs or ("ledger_entry", entry_id) not in pairs:
+            continue
+        try:
+            number = json.loads(result_json).get("data", {}).get("number")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not isinstance(number, str) or not number:
+            continue
+        matches.append((str(committed_at), operation_key, number))
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0][2]
+    # Several (only books with double moves stored before the change): name the earliest journal.
+    seqs: dict[str, int] = {}
+    for _, operation_key, _ in matches:
+        seq = ctx.conn.execute(select(m.posting.c.seq).where(
+            m.posting.c.company_id == ctx.company_id,
+            m.posting.c.operation_key == operation_key)).scalar_one_or_none()
+        seqs[operation_key] = seq if seq is not None else 10 ** 9
+    matches.sort(key=lambda item: (seqs[item[1]], item[0]))
+    return matches[0][2]
+
+
+def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
+    posting = resolve_posting(ctx, inp.voucher)
+    entry, line_no = resolve_line(ctx, posting, inp.voucher, inp.line)
+    prior_journal = _prior_recategorize_journal(ctx, posting["id"], entry["id"])
+    if prior_journal is not None:
+        raise Refusal(f"{inp.voucher} line {line_no} was already moved by {prior_journal}. "
+                      f"Recategorize {prior_journal} line 2 instead.",
+                      "already_recategorized")
+    src = dict(ctx.conn.execute(select(m.account).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.id == entry["account_id"])).mappings().one())
+    if src["account_type"] in CONTROL_TYPES:
+        doc = _DOCUMENTS.get(posting["voucher_type"], "that document")
+        who = _party_name(ctx, entry["party_id"])
+        if src["account_type"] == "receivable":
+            raise Refusal(f"What {who} owes changes only through {doc}; ask to fix that document.",
+                          "control_account")
+        raise Refusal(f"What is owed to {who} changes only through {doc}; ask to fix that document.",
+                      "control_account")
+    if posting["voucher_type"] in PROTECTED_VOUCHER_TYPES:
+        if posting["voucher_type"] in _SALES:
+            if not _is_real_sales(posting):
+                pass  # direct sales lines stay movable
+            else:
+                label, undo = _PROTECTED[posting["voucher_type"]]
+                raise Refusal(f"{inp.voucher} is {label}; to fix it, {undo} and record it again.",
+                              "document_has_undo")
+        else:
+            label, undo = _PROTECTED[posting["voucher_type"]]
+            raise Refusal(f"{inp.voucher} is {label}; to fix it, {undo} and record it again.",
+                          "document_has_undo")
+    if src["account_type"] == "stock":
+        raise Refusal(f"{src['number']} {src['name']} can only be changed by stock actions: "
+                      "goods received, opening stock, a stock count.", "stock_account")
+    dst = find_account(ctx, inp.account)
+    if dst["account_type"] in CONTROL_TYPES:
+        if dst["account_type"] == "receivable":
+            raise Refusal(f"{dst['number']} {dst['name']} holds what customers owe; it changes only through "
+                          "an invoice or a payment. Name another account.", "control_account")
+        raise Refusal(f"{dst['number']} {dst['name']} holds what is owed to suppliers; it changes only "
+                      "through a bill or a payment. Name another account.", "control_account")
+    if dst["account_type"] == "stock":
+        raise Refusal(f"{dst['number']} {dst['name']} can only be changed by stock actions: "
+                      "goods received, opening stock, a stock count.", "stock_account")
+    if dst["id"] == src["id"]:
+        raise Refusal(f"{inp.voucher} line {line_no} is already on {dst['number']} {dst['name']}.",
+                      "same_account")
+    if (posting["voucher_type"] == "year_end_close" or posting["reverses_posting_id"] is not None
+            or posting["voucher_type"].endswith(":reversal")):
+        raise Refusal("A year-end closing entry is not reclassified.", "close_not_reclassified")
+    period = ledger.open_period(ctx, posting["posting_date"])
+    ccy = entry["currency"] or ctx.currency
+    foreign = ccy != ctx.currency
+    rate = to_decimal(entry["rate"]) if foreign else None
+    zero = quantize(Decimal(0), ctx.currency)
+    if entry["debit"] > 0:
+        amount, src_side = entry["debit"], "debit"
+        func = entry["functional_debit"]
+        if foreign:
+            # a foreign line mirrors with its currency, rate and functional amounts, as a
+            # reversal does: a home-currency mirror would book the FX difference away
+            lines = [ledger.Line(src["id"], credit=amount, currency=ccy, rate=rate,
+                                 functional_debit=zero, functional_credit=func),
+                     ledger.Line(dst["id"], debit=amount, currency=ccy, rate=rate,
+                                 functional_debit=func, functional_credit=zero)]
+        else:
+            lines = [ledger.Line(src["id"], credit=amount), ledger.Line(dst["id"], debit=amount)]
+    else:
+        amount, src_side = entry["credit"], "credit"
+        func = entry["functional_credit"]
+        if foreign:
+            lines = [ledger.Line(src["id"], debit=amount, currency=ccy, rate=rate,
+                                 functional_debit=func, functional_credit=zero),
+                     ledger.Line(dst["id"], credit=amount, currency=ccy, rate=rate,
+                                 functional_debit=zero, functional_credit=func)]
+        else:
+            lines = [ledger.Line(src["id"], debit=amount), ledger.Line(dst["id"], credit=amount)]
+    # The engine's own posting checks (a group or frozen account, the balance):
+    # the order above already refused what it names first.
+    ledger.check_post(ctx, posting["posting_date"], "journal", None, lines)
+    rows = [("company", ctx.company_id), ("posting", posting["id"]), ("ledger_entry", entry["id"]),
+            ("account", src["id"]), ("account", dst["id"]), ("fiscal_period", period["id"])]
+    return RecatPlan(posting, line_no, entry, src, dst, amount, src_side, posting["posting_date"],
+                     period, src["root_type"] != dst["root_type"], lines, rows,
+                     ccy, rate, to_decimal(func) if foreign else None)
+
+
+def _moved(sh: Shown, ctx: Ctx, plan: RecatPlan) -> str:
+    """The moved figure as the card and result show it: both monies when foreign."""
+    if not plan.foreign:
+        return sh.amount(plan.amount)
+    assert plan.functional is not None
+    return (f"{fmt(plan.amount, plan.currency)} {plan.currency} = "
+            f"{sh.amount(plan.functional)} {ctx.currency}")
+
+
+def preview_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> Preview:
+    plan = plan_recategorize(ctx, inp)
+    sh = Shown(ctx.currency)
+    sh.title("Recategorize a transaction")
+    sh.line("Voucher", display_voucher(ctx, plan.posting))
+    sh.line("Date", f"{plan.when:%d %b %Y}")
+    sh.line("Line", f"{_moved(sh, ctx, plan)} {plan.src_side} on {plan.src['number']} {plan.src['name']}")
+    sh.line("New account", f"{plan.dst['number']} {plan.dst['name']}")
+    if plan.cross:
+        sh.line("Warning", f"This moves {_moved(sh, ctx, plan)} from "
+                           f"{_ROOT_WORDS[plan.src['root_type']]} to {_ROOT_WORDS[plan.dst['root_type']]}.")
+    by_id = {plan.src["id"]: plan.src, plan.dst["id"]: plan.dst}
+    for ln in plan.lines:
+        acc = by_id[ln.account_id]
+        if ln.debit > 0:
+            side, value, func = "debit", ln.debit, ln.functional_debit
+        else:
+            side, value, func = "credit", ln.credit, ln.functional_credit
+        if plan.foreign:
+            assert func is not None
+            sh.book(f"{acc['number']} {acc['name']} {side} {fmt(value, plan.currency)} "
+                    f"{plan.currency} = {sh.amount(func)} {ctx.currency}")
+        else:
+            sh.book(f"{acc['number']} {acc['name']} {side} {sh.amount(value)}")
+    card = sh.card()
+    token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
+                                      sort_keys=True).encode()).hexdigest()
+    return Preview(card, token)
+
+
+def recategorize_read_set(ctx: Ctx, inp: RecategorizeTransaction) -> list[tuple[str, str]]:
+    return plan_recategorize(ctx, inp).read_set
+
+
+def commit_recategorize(ctx: Ctx, inp: RecategorizeTransaction, key: str) -> Result:
+    plan = plan_recategorize(ctx, inp)
+    number = next_journal_entry_number(ctx, plan.when)
+    ledger.post(ctx, plan.when, "journal", number, plan.lines,
+                memo=f"reclassifies posting {plan.posting['seq']} line {plan.line_no}",
+                operation_key=key)
+    sh = Shown(ctx.currency)
+    if not plan.foreign:
+        shown = sh.amount(plan.amount, "amount", number)
+        text = (f"Moved {shown} {ctx.currency} from {plan.src['number']} {plan.src['name']} "
+                f"to {plan.dst['number']} {plan.dst['name']} ({number}, dated {plan.when:%d %b %Y}).")
+        return Result(text, {"number": number, "amount": format(quantize(plan.amount, ctx.currency), "f")},
+                      [shown], sh.amounts)
+    assert plan.functional is not None and plan.rate is not None
+    functional_text = sh.amount(plan.functional, "amount", number)
+    shown = f"{fmt(plan.amount, plan.currency)} {plan.currency} = {functional_text} {ctx.currency}"
+    text = (f"Moved {shown} from {plan.src['number']} {plan.src['name']} "
+            f"to {plan.dst['number']} {plan.dst['name']} ({number}, dated {plan.when:%d %b %Y}).")
+    return Result(text, {"number": number, "amount": format(plan.amount, "f"),
+                         "currency": plan.currency, "rate": format(plan.rate, "f")},
+                  [shown], sh.amounts)
+
+
+def recategorize_by_key(ctx: Ctx, key: str) -> Result | None:
+    outcome, approval = m.operation_outcome, m.approval
+    raw = ctx.conn.execute(select(outcome.c.result_json).join(approval, approval.c.id == outcome.c.approval_id).where(
+        outcome.c.company_id == ctx.company_id, outcome.c.key == key, outcome.c.status == "committed",
+        approval.c.contract == NAME)).scalar_one_or_none()
+    if raw is None:
+        return None
+    result = json.loads(raw)
+    return Result(result["text"], result.get("data", {}), result.get("figures", []),
+                  [Amount(**a) for a in result.get("amounts", [])])
+
+
+CONTRACT = WriteContract(
+    NAME, "transactions", "write",
+    "Move one posted line's amount to another account with an adjustment dated like the original.",
+    RecategorizeTransaction, preview=preview_recategorize, commit=commit_recategorize,
+    find_by_operation_key=recategorize_by_key, read_set=recategorize_read_set,
+    amounts=("amount",), moves_money=True,
+    no_date_reason={"en": "A recategorize is dated like the posting it fixes."})

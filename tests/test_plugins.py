@@ -1,5 +1,5 @@
 """The plugin interface: manifest, loader (fails closed), table ownership,
-per-books installs and slots (plugin interface spec)."""
+per-books installs and slots."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -245,8 +245,8 @@ def test_books_do_not_open_when_a_plugin_changed(engine, column, what):
     recorded = "0" * 20 if column == "version" else REGISTRY.plugins["sales"].version
     assert str(caught.value) == (f"These books were set up with plugin sales {recorded}; this engine has "
                                  f"{REGISTRY.plugins['sales'].version} with a different {what}. "
-                                 "An update for existing books is not available yet, so these books need "
-                                 "the engine version they were set up with. Nothing was changed.")
+                                 "Run `erpclaw-books-update` as the owner to update these books. "
+                                 "Nothing was changed.")
 
 
 def test_a_code_change_with_the_same_version_and_manifest_refuses_the_books(engine, tmp_path):
@@ -272,6 +272,9 @@ def test_a_code_change_with_the_same_version_and_manifest_refuses_the_books(engi
 
 def test_a_disabled_plugin_stops_its_operations_and_keeps_its_history(engine):
     with engine.begin() as conn:
+        disable_plugin(conn, "reports")
+        disable_plugin(conn, "sales_documents")
+        disable_plugin(conn, "year_end")
         disable_plugin(conn, "sales")
     with engine.connect() as conn:
         assert "sales" not in enabled_plugins(conn)
@@ -284,6 +287,9 @@ def test_a_disabled_plugin_stops_its_operations_and_keeps_its_history(engine):
 
 def test_install_needs_dependencies_enabled_in_the_same_books(engine):
     with engine.begin() as conn:
+        disable_plugin(conn, "reports")
+        disable_plugin(conn, "sales_documents")
+        disable_plugin(conn, "year_end")
         disable_plugin(conn, "sales")
     needy = plug("needy", depends={"sales": ">=0.0.1"})
     with engine.begin() as conn:
@@ -304,6 +310,10 @@ def test_disable_and_uninstall_are_refused_while_a_dependent_is_installed(engine
 
 
 def test_uninstall_is_refused_while_postings_depend_on_the_plugin(engine):
+    with engine.begin() as conn:
+        uninstall_plugin(conn, "reports")
+        uninstall_plugin(conn, "sales_documents")
+        uninstall_plugin(conn, "year_end")
     with engine.begin() as conn:
         with pytest.raises(Refusal, match="posted documents in these books depend on it"):
             uninstall_plugin(conn, "sales")
@@ -370,25 +380,6 @@ def test_the_ownership_check_finds_planted_writes_and_allows_reads_and_core_serv
     assert len(found) == 3  # the read and the core-service call are not flagged
 
 
-def test_install_shows_the_preview_and_installs_nothing_without_yes(engine, runtime_login, monkeypatch):
-    from typer.testing import CliRunner
-
-    from conftest import cli_urls
-    from erpclaw_cli.main import app
-
-    cli_urls(monkeypatch, engine, runtime_login)
-    with engine.begin() as conn:
-        uninstall_plugin(conn, "email_folder")
-    out = CliRunner().invoke(app, ["plugins", "install", "email_folder"])
-    assert out.exit_code == 0 and "slots: deliver_message" in out.output and "Nothing was installed" in out.output
-    with engine.connect() as conn:
-        assert "email_folder" not in enabled_plugins(conn)
-    out = CliRunner().invoke(app, ["plugins", "install", "email_folder", "--yes"])
-    assert out.exit_code == 0 and "email_folder installed" in out.output
-    with engine.connect() as conn:
-        assert "email_folder" in enabled_plugins(conn)
-
-
 def test_no_plugin_imports_another_plugins_package():
     """A plugin reaches another plugin only through core (call_service), never by importing its package, its
     declared dependencies included."""
@@ -404,18 +395,6 @@ def test_the_import_check_finds_planted_imports_of_another_plugin():
                      "bad.py:5 imports erpclaw_email_folder"]
 
 
-def test_the_cli_exits_with_the_loaders_message(monkeypatch, capsys):
-    import erpclaw_cli.main as cli
-
-    def boom():
-        raise PluginRefused("plugin extra: is in a dependency cycle: a -> b -> a. Break the cycle.")
-
-    monkeypatch.setattr(cli, "app", boom)
-    with pytest.raises(SystemExit) as e:
-        cli.run()
-    assert e.value.code == 1 and "dependency cycle" in capsys.readouterr().out
-
-
 # --- plugin boundary regressions --------------------------------------------
 
 def test_core_tables_are_a_fixed_set_not_a_mark_anyone_can_set(extra_table):
@@ -428,25 +407,6 @@ def test_core_tables_are_a_fixed_set_not_a_mark_anyone_can_set(extra_table):
 def test_a_plugin_cannot_claim_a_core_table_even_if_its_mark_changes(monkeypatch):
     monkeypatch.setitem(m.posting.info, "owner", "extra")  # a changed mark is itself refused
     assert "core table posting is marked for plugin extra" in refused(plug(owned_tables=["posting"]))
-
-
-@pytest.mark.parametrize("command", [["plugins", "uninstall", "email_folder"], ["plugins", "disable", "email_folder"],
-                                     ["plugins", "install", "email_folder", "--yes"]])
-def test_lifecycle_commands_refuse_books_whose_installs_do_not_match(engine, runtime_login, monkeypatch, command):
-    from typer.testing import CliRunner
-
-    from conftest import cli_urls
-    from erpclaw_cli.main import app
-
-    cli_urls(monkeypatch, engine, runtime_login)
-    with engine.begin() as conn:
-        conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == "email_folder")
-                     .values(artifact_digest="0" * 64))
-    out = CliRunner().invoke(app, command)
-    assert out.exit_code == 1 and "different code" in out.output
-    with engine.connect() as conn:  # nothing changed: the stale record is still there, still installed
-        row = conn.execute(select(m.plugin_install).where(m.plugin_install.c.name == "email_folder")).mappings().one()
-    assert row["artifact_digest"] == "0" * 64 and row["status"] == "installed"
 
 
 def test_lifecycle_functions_check_the_books_first(engine):

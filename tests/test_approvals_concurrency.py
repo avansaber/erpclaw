@@ -325,7 +325,8 @@ def test_the_commit_locks_every_read_set_table_the_runtime_role_may_change(engin
         approvals._lock_read_set(conn, ctx, rs)
         tables = {tb for tb, _, _ in rs}
         updatable = {tb for tb in tables if m.metadata.tables[tb].info["runtime"].update}
-        assert updatable - {"fiscal_period"} <= set(locked) and "party" not in locked and "company" in locked
+        assert updatable <= set(locked)
+        assert not (tables - updatable) & set(locked)
         conn.rollback()
     locked.clear()
     monkeypatch.setitem(m.item.info, "runtime", Runtime(insert=True, update=("standard_rate",)))

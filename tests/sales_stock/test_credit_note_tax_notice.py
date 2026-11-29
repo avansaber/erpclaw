@@ -50,5 +50,5 @@ def test_credit_note_card_includes_exact_tax_line(
         ["Total credit", f"{total} USD"],
         ["Outstanding after", f"{outstanding} USD"],
         ["Date", "26 Oct 2026"],
-        ["Tax", NO_TAX_NOTICE],
+        ["Tax", "No tax on any line."],
     ]

@@ -12,9 +12,10 @@ once submitted.
 from sqlalchemy import (CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String,
                         Table, Text, UniqueConstraint)
 
-from erpclaw_core.db import APPEND, Money, MoneyText, Qty, Runtime, metadata, rate_check, scale_check, sign_check
+from erpclaw_core.db import (APPEND, Money, MoneyText, Qty, Runtime, metadata, rate8_check, rate_check, scale_check,
+                           sign_check)
 
-INVOICE_STATUS = "status in ('draft','submitted','partly_paid','paid','credited','cancelled')"
+INVOICE_STATUS = "status in ('draft','submitted','partly_paid','paid','credited','written_off','cancelled')"
 ORDER_STATUS = "status in ('submitted','partly_delivered','delivered','completed')"
 PAYMENT_STATUS = "status in ('submitted','cancelled')"
 def _sign(column: str, sign: str) -> str:
@@ -24,6 +25,28 @@ def _sign(column: str, sign: str) -> str:
 def _amount(table: str, column: str, sign: str) -> list:
     return [CheckConstraint(scale_check(column, "currency"), name=f"ck_{table}_{column}_scale"),
             CheckConstraint(_sign(column, sign), name=f"ck_{table}_{column}_sign")]
+
+
+def _functional(table: str, column: str, sign: str) -> list:
+    """A books figure: at the functional currency's scale, with its sign (an invoice's functional total and
+    outstanding; the allocation's functional amount has no functional currency of its own, so it keeps a sign
+    check only, as the core payable allocation does)."""
+    return [CheckConstraint(scale_check(column, "functional_currency"), name=f"ck_{table}_{column}_scale"),
+            CheckConstraint(_sign(column, sign), name=f"ck_{table}_{column}_sign")]
+
+
+def _rate_home(table: str) -> CheckConstraint:
+    """A home document keeps no rate; a foreign one always has one."""
+    return CheckConstraint("(currency = functional_currency AND rate IS NULL) OR "
+                           "(currency <> functional_currency AND rate IS NOT NULL)",
+                           name=f"ck_{table}_rate_home")
+
+
+def _allocation_functional(context):
+    """A home allocation's books figure equals its amount. `record_payment` is untouched until payments
+    write each allocation's books figure explicitly, so a row that leaves it out keeps the home rule
+    (B equals the amount); only home allocations exist before then, and an explicit value always wins."""
+    return context.get_current_parameters().get("amount")
 
 
 invoice = Table(
@@ -37,6 +60,13 @@ invoice = Table(
     Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
     Column("total", MoneyText, nullable=False),
     Column("outstanding", MoneyText, nullable=False),
+    Column("rate", Money, nullable=True),  # units of books currency for one of the invoice's (sales_0008): null home
+    Column("functional_currency", String(3), ForeignKey("currency.code", name="fk_sales_invoice_functional"),
+           nullable=False),
+    Column("functional_total", MoneyText, nullable=False),
+    Column("functional_outstanding", MoneyText, nullable=False),
+    Column("discount_percent", Money, nullable=True),  # creation path only (sales_0005): the percent, or null
+    Column("discount_amount", MoneyText, nullable=True),  # the money off: the fixed amount, or the computed money
     Column("status", String(14), nullable=False),
     Column("operation_key", String(36), nullable=True),
     Column("submit_operation_key", String(36), nullable=True),
@@ -53,6 +83,13 @@ invoice = Table(
     CheckConstraint(INVOICE_STATUS, name="ck_inv_status"),
     *_amount("sales_invoice", "total", "positive"),
     *_amount("sales_invoice", "outstanding", "not_negative"),
+    CheckConstraint(rate8_check("rate"), name="ck_sales_invoice_rate"),
+    _rate_home("sales_invoice"),
+    *_functional("sales_invoice", "functional_total", "positive"),
+    *_functional("sales_invoice", "functional_outstanding", "not_negative"),
+    *_amount("sales_invoice", "discount_amount", "positive"),
+    CheckConstraint(rate_check("discount_percent"), name="ck_sales_invoice_discount_percent_shape"),
+    CheckConstraint("discount_percent::numeric < 100", name="ck_sales_invoice_discount_percent_range"),
     # a draft owes nothing: a state rule, so it holds for restored rows too
     CheckConstraint(f"status <> 'draft' OR ({_sign('outstanding', 'zero')})", name="ck_sales_invoice_draft_owes_nothing"),
     # status follows outstanding (the reversal revision, sales_0002; credit notes, sales_0003)
@@ -63,6 +100,7 @@ invoice = Table(
         ("ck_sales_invoice_submitted_owes",
          "status <> 'submitted' OR (outstanding::numeric > 0 AND outstanding::numeric <= total::numeric)"),
         ("ck_sales_invoice_credited_owes_nothing", "status <> 'credited' OR outstanding::numeric = 0"),
+        ("ck_sales_invoice_written_off_owes_nothing", "status <> 'written_off' OR outstanding::numeric = 0"),
         ("ck_sales_invoice_cancelled_owes_nothing", "status <> 'cancelled' OR outstanding::numeric = 0"))],
 )
 
@@ -99,6 +137,7 @@ payment = Table(
     Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
     Column("amount", MoneyText, nullable=False),
     Column("unallocated", MoneyText, nullable=False),
+    Column("rate", Money, nullable=True),  # units of books currency for one of the payment's (sales_0008)
     Column("method", String(60), nullable=True),
     Column("reference", Text, nullable=True),
     Column("status", String(12), nullable=False),
@@ -115,6 +154,7 @@ payment = Table(
     CheckConstraint(PAYMENT_STATUS, name="ck_pay_status"),
     *_amount("sales_payment", "amount", "positive"),
     *_amount("sales_payment", "unallocated", "not_negative"),
+    CheckConstraint(rate8_check("rate"), name="ck_sales_payment_rate"),
 )
 
 allocation = Table(
@@ -125,6 +165,7 @@ allocation = Table(
     Column("invoice_id", String(36), nullable=False),
     Column("currency", String(3), nullable=False),
     Column("amount", MoneyText, nullable=False),
+    Column("functional_amount", MoneyText, nullable=False, default=_allocation_functional),
     ForeignKeyConstraint(["company_id", "payment_id", "currency"],
                          ["sales_payment.company_id", "sales_payment.id", "sales_payment.currency"],
                          name="fk_sales_allocation_payment"),
@@ -133,6 +174,8 @@ allocation = Table(
                          name="fk_sales_allocation_invoice"),
     UniqueConstraint("company_id", "id", name="uq_sales_allocation_company_id"),
     *_amount("sales_payment_allocation", "amount", "positive"),
+    CheckConstraint(sign_check("functional_amount", "positive"),
+                    name="ck_sales_payment_allocation_functional_amount_sign"),
 )
 
 # ---------------------------------------------------------------- stock-backed documents (sales_0003)
@@ -324,7 +367,114 @@ STOCK_TABLES = (invoice_issue, order, order_line, delivery, delivery_line, invoi
 for _table in (invoice, invoice_line, payment, allocation, *STOCK_TABLES):
     _table.info["owner"] = "sales"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges
-invoice.info["runtime"] = Runtime(insert=True, update=("status", "outstanding", "submit_operation_key",
-                                                       "cancel_operation_key"))
-payment.info["runtime"] = Runtime(insert=True, update=("status", "cancel_operation_key"))  # a reversal (sales_0002)
+invoice.info["runtime"] = Runtime(insert=True, update=("status", "outstanding", "functional_outstanding",
+                                                       "submit_operation_key", "cancel_operation_key"))
+payment.info["runtime"] = Runtime(insert=True, update=("status", "cancel_operation_key",
+                                                       "unallocated"))  # a reversal (sales_0002), a refund (sales_0007)
 order.info["runtime"] = Runtime(insert=True, update=("status",))  # delivered and invoiced (sales_0003)
+
+discount = Table(
+    "sales_invoice_discount", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("invoice_id", String(36), nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("amount", MoneyText, nullable=False),
+    Column("reason", String(140), nullable=True),
+    Column("posting_date", Date, nullable=False),
+    Column("operation_key", String(36), nullable=True),
+    ForeignKeyConstraint(["company_id", "invoice_id", "currency"],
+                         ["sales_invoice.company_id", "sales_invoice.id", "sales_invoice.currency"],
+                         name="fk_sales_discount_invoice"),
+    UniqueConstraint("company_id", "id", name="uq_sales_discount_company_id"),
+    UniqueConstraint("operation_key", name="uq_sales_discount_operation_key"),
+    *_amount("sales_invoice_discount", "amount", "positive"),
+    info={"owner": "sales", "runtime": APPEND},
+)
+
+writeoff = Table(
+    "sales_write_off", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("invoice_id", String(36), nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("amount", MoneyText, nullable=False),
+    Column("account", String(20), nullable=False),
+    Column("reason", String(140), nullable=True),
+    Column("posting_date", Date, nullable=False),
+    Column("operation_key", String(36), nullable=True),
+    ForeignKeyConstraint(["company_id", "invoice_id", "currency"],
+                         ["sales_invoice.company_id", "sales_invoice.id", "sales_invoice.currency"],
+                         name="fk_sales_write_off_invoice"),
+    UniqueConstraint("company_id", "id", name="uq_sales_write_off_company_id"),
+    UniqueConstraint("operation_key", name="uq_sales_write_off_operation_key"),
+    *_amount("sales_write_off", "amount", "positive"),
+    info={"owner": "sales", "runtime": APPEND},
+)
+
+refund = Table(
+    "sales_refund", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("number", String(30), nullable=False),
+    Column("customer_id", String(36), nullable=False),
+    Column("bank_account_id", String(36), nullable=False),
+    Column("posting_date", Date, nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("amount", MoneyText, nullable=False),
+    Column("method", String(60), nullable=True),
+    Column("reference", Text, nullable=True),
+    Column("status", String(12), nullable=False),
+    Column("operation_key", String(36), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "customer_id"], ["party.company_id", "party.id"],
+                         name="fk_sales_refund_customer"),
+    ForeignKeyConstraint(["company_id", "bank_account_id"], ["account.company_id", "account.id"],
+                         name="fk_sales_refund_bank"),
+    UniqueConstraint("company_id", "id", name="uq_sales_refund_company_id"),
+    UniqueConstraint("company_id", "id", "currency", name="uq_sales_refund_currency_key"),
+    UniqueConstraint("company_id", "number", name="uq_sales_refund_number"),
+    UniqueConstraint("operation_key", name="uq_sales_refund_operation_key"),
+    CheckConstraint(PAYMENT_STATUS, name="ck_refund_status"),
+    *_amount("sales_refund", "amount", "positive"),
+    info={"owner": "sales", "runtime": APPEND},
+)
+
+refund_allocation = Table(
+    "sales_refund_allocation", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("refund_id", String(36), nullable=False),
+    Column("payment_id", String(36), nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("amount", MoneyText, nullable=False),
+    ForeignKeyConstraint(["company_id", "refund_id", "currency"],
+                         ["sales_refund.company_id", "sales_refund.id", "sales_refund.currency"],
+                         name="fk_sales_refund_allocation_refund"),
+    ForeignKeyConstraint(["company_id", "payment_id", "currency"],
+                         ["sales_payment.company_id", "sales_payment.id", "sales_payment.currency"],
+                         name="fk_sales_refund_allocation_payment"),
+    UniqueConstraint("company_id", "id", name="uq_sales_refund_allocation_company_id"),
+    UniqueConstraint("refund_id", "payment_id", name="uq_sales_refund_allocation_item"),
+    *_amount("sales_refund_allocation", "amount", "positive"),
+    info={"owner": "sales", "runtime": APPEND},
+)
+
+opening_allocation = Table(
+    "customer_opening_allocation", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("payment_id", String(36), nullable=False),
+    Column("receivable_id", String(36), nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("amount", MoneyText, nullable=False),
+    ForeignKeyConstraint(["company_id", "payment_id", "currency"],
+                         ["sales_payment.company_id", "sales_payment.id", "sales_payment.currency"],
+                         name="fk_opening_allocation_payment"),
+    ForeignKeyConstraint(["company_id", "receivable_id", "currency"],
+                         ["customer_opening_receivable.company_id", "customer_opening_receivable.id",
+                          "customer_opening_receivable.currency"], name="fk_opening_allocation_receivable"),
+    UniqueConstraint("payment_id", "receivable_id", name="uq_opening_allocation_item"),
+    *_amount("customer_opening_allocation", "amount", "positive"),
+    info={"owner": "sales", "runtime": APPEND},
+)

@@ -1,0 +1,436 @@
+diff --git a/packages/app/src/app.tsx b/packages/app/src/app.tsx
+index 78083534ac..419bb8478a 100644
+--- a/packages/app/src/app.tsx
++++ b/packages/app/src/app.tsx
+@@ -63,9 +63,9 @@ export function AppBaseProviders(
+         <LanguageProvider locale={props.locale} onNativeTranslations={props.onNativeTranslations}>
+           <UiI18nBridge>
+             <ErrorBoundary
++              // ERPClaw: no error reporting. A crash shows the error
++              // page only; nothing is sent to an outside address.
+               fallback={(error) => {
+-                void import("@sentry/solid").then(({ captureException }) => captureException(error))
+-
+                 return <ErrorPage error={error} />
+               }}
+             >
+diff --git a/packages/app/src/entry.tsx b/packages/app/src/entry.tsx
+index 969f506c1f..a758899726 100644
+--- a/packages/app/src/entry.tsx
++++ b/packages/app/src/entry.tsx
+@@ -1,7 +1,8 @@
+ // @refresh reload
+ 
+ import "@/runtime/polyfills"
+-import { init } from "@sentry/solid"
++// ERPClaw: no error reporting. The Sentry import and init below were
++// removed, so the page never calls an outside address on its own.
+ import { render } from "solid-js/web"
+ import { AppBaseProviders, AppInterface } from "@/app"
+ import { loadInitialLocale } from "@/runtime/i18n/language"
+@@ -56,24 +57,8 @@ if (import.meta.env.PROD && "serviceWorker" in navigator) {
+   window.addEventListener("load", () => void navigator.serviceWorker.register("/sw.js"), { once: true })
+ }
+ 
+-if (import.meta.env.VITE_SENTRY_DSN) {
+-  init({
+-    dsn: import.meta.env.VITE_SENTRY_DSN,
+-    environment: import.meta.env.VITE_SENTRY_ENVIRONMENT ?? import.meta.env.MODE,
+-    release: import.meta.env.VITE_SENTRY_RELEASE ?? `web@${pkg.version}`,
+-    initialScope: {
+-      tags: {
+-        platform: "web",
+-      },
+-    },
+-    integrations: (integrations) => {
+-      return integrations.filter(
+-        (i) =>
+-          i.name !== "Breadcrumbs" && !(import.meta.env.OPENCODE_CHANNEL === "prod" && i.name === "GlobalHandlers"),
+-      )
+-    },
+-  })
+-}
++// ERPClaw: no error reporting. The Sentry init was removed, so no
++// build-time DSN can make the page call an outside address.
+ 
+ if (root instanceof HTMLElement && root.dataset.opencodeMounted === undefined) {
+   // Lazy chunks can import the entry chunk back under a distinct URL, so claim the root before async startup.
+diff --git a/packages/app/src/session/composer/session-composer-region.tsx b/packages/app/src/session/composer/session-composer-region.tsx
+index 90acc061d8..5009e0d135 100644
+--- a/packages/app/src/session/composer/session-composer-region.tsx
++++ b/packages/app/src/session/composer/session-composer-region.tsx
+@@ -4,7 +4,7 @@ import { SessionPermissionDock } from "@/session/requests/session-permission-doc
+ import { SessionQuestionDock } from "@/session/requests/session-question-dock"
+ import { questionMotion } from "@/session/requests/question-motion"
+ import { useSettings } from "@/settings/model"
+-import { SessionWebSearchDock } from "@/session/requests/session-websearch-dock"
++// ERPClaw: no web search. The websearch dock import was removed.
+ import type { SessionComposerRegionController } from "./session-composer-region-controller"
+ import { ComposerMorph, Grow } from "./spring-height"
+ 
+@@ -64,9 +64,7 @@ export function SessionComposerRegion(props: {
+           >
+             {(current) => (
+               <div class="flex flex-col">
+-                <Grow when={current().websearch} fade card class={controller.child() ? "mb-2" : undefined}>
+-                  <SessionWebSearchDock model={controller.state.websearch} onSubmit={controller.onResponseSubmit} />
+-                </Grow>
++                {/* ERPClaw: no web search. The websearch dock was removed. */}
+                 <Grow
+                   when={current().question}
+                   instant={!settings.general.newQuestionUI() || !questionMotion()}
+diff --git a/packages/app/src/session/requests/model.ts b/packages/app/src/session/requests/model.ts
+index 765ef4476f..a54c669777 100644
+--- a/packages/app/src/session/requests/model.ts
++++ b/packages/app/src/session/requests/model.ts
+@@ -88,23 +88,13 @@ export function createSessionRequestModel() {
+     void data.session.form.sync("global", ref).catch(() => undefined)
+   })
+ 
++  // ERPClaw: no web search. The panel never sees a request, so it
++  // loads no providers and answers nothing; the dock below is not rendered.
+   const websearch = createWebSearchRequest({
+     owner: () => params.id,
+     connected: () => serverSDK.connection.status() === "connected",
+-    request: () => {
+-      const form = formRequest()
+-
+-      return form?.metadata?.kind === "websearch.provider" ? form : undefined
+-    },
+-    providers: async (sessionID) => {
+-      const session = data.session.get(sessionID) ?? (await serverSDK.api.session.get({ sessionID }))
+-
+-      const result = await serverSDK.api.websearch.providers({
+-        location: { directory: session.location.directory },
+-      })
+-
+-      return result.data.map((provider) => ({ value: provider.id, label: provider.name }))
+-    },
++    request: () => undefined,
++    providers: async () => [],
+     reply: (input) => data.session.form.reply(input),
+     events: serverSDK.event,
+   })
+diff --git a/packages/app/src/shell/errors/error.tsx b/packages/app/src/shell/errors/error.tsx
+index 176b01cbda..01668c785d 100644
+--- a/packages/app/src/shell/errors/error.tsx
++++ b/packages/app/src/shell/errors/error.tsx
+@@ -1,5 +1,5 @@
+ import { TextField } from "@opencode/ui/text-field"
+-import type { captureException } from "@sentry/solid"
++// ERPClaw: no error reporting. The Sentry import was removed.
+ import { Logo } from "@opencode/ui/logo"
+ import { Button } from "@opencode/ui/button"
+ import { Component, createEffect, createSignal, on, onCleanup, onMount, Show, untrack } from "solid-js"
+@@ -273,7 +273,6 @@ export const ErrorPage: Component<ErrorPageProps> = (props) => {
+   const formattedError = () => formatError(props.error, language.t)
+   const status = () => errorStatus(props.error)
+   const [pageState, setPageState] = createSignal(INITIAL_ERROR_PAGE_STATE)
+-  let capture: typeof captureException | undefined
+   // The crash record in flight, which Export Logs waits for instead of recording the crash twice.
+   let recording: Promise<boolean> | undefined
+   const timers = new Set<ReturnType<typeof setTimeout>>()
+@@ -292,7 +291,8 @@ export const ErrorPage: Component<ErrorPageProps> = (props) => {
+   }
+ 
+   function run(effect: ErrorPageEffect) {
+-    if (effect.type === "sentry.capture") return capture?.(props.error)
++    // ERPClaw: no error reporting. The report effect never sends.
++    if (effect.type === "sentry.capture") return
+ 
+     if (effect.type === "fatal.record") {
+       const attempt = effect.attempt
+@@ -382,15 +382,10 @@ export const ErrorPage: Component<ErrorPageProps> = (props) => {
+     ),
+   )
+ 
++  // ERPClaw: no error reporting. Sentry stays off, so the machine
++  // keeps the report hidden (`selectCanReport` needs an enabled Sentry).
+   onMount(() => {
+-    void import("@sentry/solid")
+-      .then(({ captureException, isEnabled }) => {
+-        const enabled = isEnabled()
+-
+-        if (enabled) capture = captureException
+-        dispatch({ type: "sentry.loaded", enabled })
+-      })
+-      .catch(() => undefined)
++    dispatch({ type: "sentry.loaded", enabled: false })
+   })
+ 
+   onCleanup(() => {
+diff --git a/packages/session-ui/src/components/markdown-cache.tsx b/packages/session-ui/src/components/markdown-cache.tsx
+index e1897bd693..936cc680dd 100644
+--- a/packages/session-ui/src/components/markdown-cache.tsx
++++ b/packages/session-ui/src/components/markdown-cache.tsx
+@@ -41,6 +41,52 @@ const workerIds = new Map<number, number>()
+ // A private instance keeps this hook set separate from other DOMPurify users.
+ const purifier = typeof window !== "undefined" ? DOMPurify(window) : DOMPurify
+ 
++// ERPClaw: true when the value names a web address outside the page's
++// own origin. Relative, data:, blob: and other non-web values stay.
++function isOutsideUrl(value: string) {
++  const trimmed = value.trim()
++
++  if (!trimmed) return false
++
++  let url: URL
++
++  try {
++    url = new URL(trimmed, window.location.href)
++  } catch {
++    return false
++  }
++
++  if (url.protocol !== "http:" && url.protocol !== "https:") return false
++
++  return url.origin !== window.location.origin
++}
++
++// ERPClaw: drop the fetchable addresses of one media element when
++// they point outside. What stays (alt text, local sources) still renders.
++function stripOutsideMedia(node: Element) {
++  for (const name of ["src", "poster"]) {
++    const value = node.getAttribute(name)
++
++    if (value && isOutsideUrl(value)) node.removeAttribute(name)
++  }
++
++  const srcset = node.getAttribute("srcset")
++
++  if (!srcset) return
++
++  const kept = srcset
++    .split(",")
++    .map((candidate) => candidate.trim())
++    .filter((candidate) => {
++      const url = candidate.split(/\s+/, 1)[0] ?? ""
++
++      return !!url && !isOutsideUrl(url)
++    })
++
++  if (kept.length === 0) node.removeAttribute("srcset")
++  else if (kept.length !== srcset.split(",").length) node.setAttribute("srcset", kept.join(", "))
++}
++
+ if (typeof window !== "undefined" && purifier.isSupported) {
+   // A config passed to sanitize() rebuilds every allow-list on each call; set once, every call reuses them.
+   purifier.setConfig({
+@@ -67,15 +113,34 @@ if (typeof window !== "undefined" && purifier.isSupported) {
+       return
+     }
+ 
+-    if (!(node instanceof HTMLImageElement)) return
+-    // Local paths are not browser URLs. Keep them inert until the host reads them.
+-    node.removeAttribute("data-local-image")
+-    const path = localImagePath(node.getAttribute("src") ?? "")
++    if (node instanceof HTMLImageElement) {
++      // Local paths are not browser URLs. Keep them inert until the host reads them.
++      node.removeAttribute("data-local-image")
++      const path = localImagePath(node.getAttribute("src") ?? "")
++
++      if (path) {
++        node.setAttribute("data-local-image", path)
++        node.removeAttribute("src")
++        node.removeAttribute("srcset")
++
++        return
++      }
++
++      // ERPClaw: no outside calls. A remote image stays in the text
++      // as its alt text; its bytes are never fetched.
++      stripOutsideMedia(node)
++
++      return
++    }
++
++    // ERPClaw: no outside calls. Remote media never loads.
++    if (node instanceof HTMLMediaElement || node instanceof HTMLSourceElement) stripOutsideMedia(node)
++
++    if (node instanceof HTMLTrackElement) {
++      const src = node.getAttribute("src")
+ 
+-    if (!path) return
+-    node.setAttribute("data-local-image", path)
+-    node.removeAttribute("src")
+-    node.removeAttribute("srcset")
++      if (src && isOutsideUrl(src)) node.removeAttribute("src")
++    }
+   })
+   purifier.addHook("afterSanitizeAttributes", (node: Element) => {
+     if (!(node instanceof HTMLAnchorElement)) return
+diff --git a/packages/session-ui/src/components/markdown.tsx b/packages/session-ui/src/components/markdown.tsx
+index d0d120efb0..e5c06c3307 100644
+--- a/packages/session-ui/src/components/markdown.tsx
++++ b/packages/session-ui/src/components/markdown.tsx
+@@ -514,10 +514,7 @@ function wrapTables(root: HTMLDivElement) {
+   })
+ }
+ 
+-const publicFaviconHost = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
+-
+-const privateFaviconSuffix = /\.(?:alt|example|internal|invalid|local|localhost|onion|test|ts\.net)$/
+-
++// ERPClaw: the favicon-host allow-lists were removed with the fetch.
+ function markExternalLinkFavicons(root: HTMLDivElement) {
+   root.querySelectorAll<HTMLAnchorElement>("a.external-link[href]").forEach((link) => {
+     if (!link.textContent?.trim() || link.querySelector("img")) return
+@@ -533,22 +530,8 @@ function markExternalLinkFavicons(root: HTMLDivElement) {
+     const host = url.hostname.toLowerCase()
+ 
+     if (host === "github.com") favicon.dataset.github = ""
+-    else if (
+-      publicFaviconHost.test(host) &&
+-      !privateFaviconSuffix.test(host) &&
+-      host !== "home.arpa" &&
+-      !host.endsWith(".home.arpa")
+-    ) {
+-      const image = document.createElement("img")
+-      image.src = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(url.host)}&sz=32`
+-      favicon.style.setProperty("--markdown-link-favicon", `url("${image.src}")`)
+-      image.alt = ""
+-      image.setAttribute("data-markdown-favicon", "")
+-      image.width = 14
+-      image.height = 14
+-      image.decoding = "async"
+-      favicon.appendChild(image)
+-    }
++    // ERPClaw: no outside calls. The Google favicon fetch was
++    // removed; every other link keeps the local globe artwork.
+ 
+     link.insertBefore(favicon, link.firstChild)
+   })
+diff --git a/packages/ui/src/data-display/project-avatar/project-avatar.test.ts b/packages/ui/src/data-display/project-avatar/project-avatar.test.ts
+index ff68a7a20d..e6faf3ab44 100644
+--- a/packages/ui/src/data-display/project-avatar/project-avatar.test.ts
++++ b/packages/ui/src/data-display/project-avatar/project-avatar.test.ts
+@@ -11,10 +11,12 @@ describe("getProjectAvatarSource", () => {
+     expect(getProjectAvatarSource("abc", { url: "data:auto" })).toBe("data:auto")
+   })
+ 
+-  test("recognizes the OpenCode repository by its remote-derived project ID", () => {
++  // ERPClaw: no outside calls. The opencode.ai favicon for the
++  // OpenCode repository was removed; it uses the generated avatar instead.
++  test("gives the OpenCode repository no outside icon", () => {
+     const id = createHash("sha1").update("git-remote:github.com/anomalyco/opencode").digest("hex")
+ 
+-    expect(getProjectAvatarSource(id)).toBe("https://opencode.ai/favicon.svg")
++    expect(getProjectAvatarSource(id)).toBeUndefined()
+     expect(getProjectAvatarSource(id, { override: "data:custom" })).toBe("data:custom")
+     expect(getProjectAvatarSource(id, { color: "blue" })).toBeUndefined()
+   })
+diff --git a/packages/ui/src/data-display/project-avatar/project-avatar.tsx b/packages/ui/src/data-display/project-avatar/project-avatar.tsx
+index 0f960dd518..4ff46e11c9 100644
+--- a/packages/ui/src/data-display/project-avatar/project-avatar.tsx
++++ b/packages/ui/src/data-display/project-avatar/project-avatar.tsx
+@@ -68,20 +68,13 @@ export type ProjectAvatarVariant = (typeof PROJECT_AVATAR_VARIANTS)[number]
+ // "outline" is a neutral, muted style (e.g. recently closed projects) and is not part of the color rotation.
+ export type ProjectAvatarStyle = ProjectAvatarVariant | "outline"
+ 
+-// Project IDs hash the normalized origin remote (`git-remote:github.com/anomalyco/opencode`); V1 used the root commit.
+-const OPENCODE_PROJECT_IDS = new Set([
+-  "012780c4098d08caa4ea8c479ed0a4690489f38d",
+-  "476fbfe6befa9e63ddd7f9ae71655999a0104256",
+-  "4b0ea68d7af9a6031a7ffda7ad66e0cb83315750",
+-])
+-
+ export function getProjectAvatarSource(id?: string, icon?: { color?: string; url?: string; override?: string }) {
+   if (icon?.override) return icon.override
+ 
+   if (icon?.color) return undefined
+ 
+-  if (id && OPENCODE_PROJECT_IDS.has(id)) return "https://opencode.ai/favicon.svg"
+-
++  // ERPClaw: no outside calls. The opencode.ai favicon for the
++  // opencode projects was removed; they use the generated avatar instead.
+   return icon?.url
+ }
+ 
+diff --git a/packages/app/src/settings/about/contributors.ts b/packages/app/src/settings/about/contributors.ts
+index 0a8589f8f9..9fe4e51dfc 100644
+--- a/packages/app/src/settings/about/contributors.ts
++++ b/packages/app/src/settings/about/contributors.ts
+@@ -12,16 +12,11 @@ export function otherContributorCount(link: string | null) {
+   return total - CREDITED_CONTRIBUTORS
+ }
+ 
++// ERPClaw: no outside calls. The GitHub contributor count fetch was
++// removed; the page shows the baked-in count.
+ export function loadOtherContributorCount(fetcher: typeof fetch) {
+-  request ??= fetcher("https://api.github.com/repos/anomalyco/opencode/contributors?anon=1&per_page=1", {
+-    headers: {
+-      Accept: "application/vnd.github+json",
+-      "X-GitHub-Api-Version": "2022-11-28",
+-    },
+-  }).then(
+-    (response) => (response.ok ? otherContributorCount(response.headers.get("Link")) : FALLBACK_OTHER_CONTRIBUTORS),
+-    () => FALLBACK_OTHER_CONTRIBUTORS,
+-  )
++  void fetcher
++  request ??= Promise.resolve(FALLBACK_OTHER_CONTRIBUTORS)
+ 
+   return request
+ }
+diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
+index 38e59839b2..9366f8b627 100644
+--- a/packages/cli/src/services/web-ui.ts
++++ b/packages/cli/src/services/web-ui.ts
+@@ -82,8 +82,11 @@ function isRouteNotFound(error: unknown) {
+ // Chrome on Windows and Linux). Without worker-src that worker falls under script-src 'self' and never starts.
+ // Artifact previews render HTML and PDF files from blob: URLs; without frame-src and object-src they fall back to
+ // default-src 'self' and are blocked.
++// ERPClaw: the page calls the chat server that serves it only, so
++// connect-src is 'self' (was *) and img-src lost https: (the favicon and
++// remote image fetches are gone; local, data: and blob: images still load).
+ function csp(hash = "") {
+-  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; media-src 'self' data:; connect-src * data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
++  return `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'${hash ? ` 'sha256-${hash}'` : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'self' blob:`
+ }
+ 
+ function cspForHtml(body: string) {
+diff --git a/packages/server/src/cors.ts b/packages/server/src/cors.ts
+index 92296a3b7d..fc28a6005b 100644
+--- a/packages/server/src/cors.ts
++++ b/packages/server/src/cors.ts
+@@ -1,21 +1,18 @@
+ import { Context } from "effect"
+ 
+-const opencodeOrigin = /^https:\/\/([a-z0-9-]+\.)*opencode\.ai$/
+-
+ export type CorsOptions = { readonly cors?: ReadonlyArray<string> }
+ 
+ export const CorsConfig = Context.Reference<CorsOptions | undefined>("@opencode/ServerCorsConfig", {
+   defaultValue: () => undefined,
+ })
+ 
++// ERPClaw: the chat API grants CORS permission to the origins
++// `serve --cors` names only. The page the server serves calls it from its own
++// origin, which needs no CORS permission. The pinned build also allowed any
++// http://localhost:*, http://127.0.0.1:*, oc://renderer, tauri and
++// https://*.opencode.ai origin, so another page on the machine could call it.
+ export function isAllowedCorsOrigin(input: string | undefined, opts?: CorsOptions) {
+   if (!input) return true
+-  if (input.startsWith("http://localhost:")) return true
+-  if (input.startsWith("http://127.0.0.1:")) return true
+-  if (input.startsWith("oc://renderer")) return true
+-  if (input === "tauri://localhost" || input === "http://tauri.localhost" || input === "https://tauri.localhost")
+-    return true
+-  if (opencodeOrigin.test(input)) return true
+   return opts?.cors?.includes(input) ?? false
+ }
+ 
+diff --git a/packages/session-ui/src/sources/site-icon.tsx b/packages/session-ui/src/sources/site-icon.tsx
+index 17c00c19ca..bd119313e1 100644
+--- a/packages/session-ui/src/sources/site-icon.tsx
++++ b/packages/session-ui/src/sources/site-icon.tsx
+@@ -10,7 +10,9 @@ const failed = new Set<string>()
+ /** A site's letter tile, or with `site` its own favicon over the tile, falling back to the letter if that fails. */
+ export function SiteIcon(props: { site: string; host: string; mode: SiteIconMode }) {
+   const [state, setState] = createSignal<"loading" | "loaded" | "failed">(failed.has(props.host) ? "failed" : "loading")
+-  const favicon = () => props.mode === "site" && state() !== "failed"
++  // ERPClaw: no outside calls. The site's own favicon fetch was
++  // removed; the tile always shows its letter.
++  const favicon = () => false
+ 
+   return (
+     <span

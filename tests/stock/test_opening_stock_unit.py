@@ -7,6 +7,7 @@ import copy
 import datetime as dt
 import importlib.util
 import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from sqlalchemy.sql.dml import Insert
 from erpclaw_core import approvals, ledger, masters
 from erpclaw_core.common import Refusal
 from erpclaw_core.contracts import check_card_amounts, check_answer
+from erpclaw_core.db import scale_check
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import MANIFEST, PLUGIN, opening_stock as o, service as s, tables as t
 
@@ -182,12 +184,22 @@ def test_service_item_refused(world):
     assert exc.value.code == "item_not_stock"
 
 
-@pytest.mark.parametrize("field,said,code", [("item", "Copper", "item_ambiguous"), ("warehouse", "Main", "warehouse_ambiguous"),
+@pytest.mark.parametrize("field,said,code", [("item", "Copper", None), ("warehouse", "Main", None),
                                            ("warehouse", "Nowhere", "warehouse_unknown")])
-def test_near_names_are_not_silently_selected(world, field, said, code):
+def test_part_names_follow_the_new_name_rule(world, field, said, code):
     data = inputs().model_dump(); data["lines"][0][field] = said
-    with pytest.raises(Refusal) as exc: o.plan_opening(world.ctx, o.RecordOpeningStock.model_validate(data))
+    inp = o.RecordOpeningStock.model_validate(data)
+    if code is None:
+        if field == "item":
+            assert masters.find_item(world.ctx, said)["name"] == "Copper Wire"
+        else:
+            assert o._warehouse(world.ctx, said)["name"] == "Main Warehouse"
+        assert o.plan_opening(world.ctx, inp).moves[0].qty == D("5")
+        return
+    with pytest.raises(Refusal) as exc: o.plan_opening(world.ctx, inp)
     assert exc.value.code == code and world.conn.events == []
+    assert exc.value.data["field"] == "warehouse"
+    assert [c["ref"] for c in exc.value.data["choices"]] == ["Main Warehouse"]
 
 
 @pytest.mark.parametrize("history", ["entry", "empty_head"])
@@ -332,7 +344,23 @@ def test_frozen_migration_matches_declared_tables_without_database():
     assert (rev.revision, rev.down_revision, rev.depends_on, rev.branch_labels) == ("stock_0002", "stock_0001", None, None)
     assert rev.creates == ("stock_voucher", "stock_voucher_line")
     ddl = [str(CreateTable(table).compile(dialect=postgresql.dialect())).strip() for table in (t.voucher, t.voucher_line)]
-    assert list(rev.DDL) == ["\n".join(line.rstrip() for line in sql.splitlines()) for sql in ddl]
+    declared = ["\n".join(line.rstrip() for line in sql.splitlines()) for sql in ddl]
+    # The currency list was widened on purpose and the one scale check below is rebuilt in stock_0004 under
+    # the same name, so the frozen stock_0002 DDL differs from the declared tables in that constraint only.
+    frozen = list(rev.DDL)
+    assert len(frozen) == len(declared) == 2
+    assert frozen[0] == declared[0]
+    SCALE = "ck_stock_voucher_line_value_scale"
+    frozen_lines, declared_lines = frozen[1].splitlines(), declared[1].splitlines()
+    assert len(frozen_lines) == len(declared_lines)
+    assert sum(SCALE in line for line in frozen_lines) == sum(SCALE in line for line in declared_lines) == 1
+    for frozen_line, declared_line in zip(frozen_lines, declared_lines):
+        if SCALE in declared_line:
+            assert SCALE in frozen_line
+            assert declared_line == f"\tCONSTRAINT {SCALE} CHECK ({scale_check('value', 'currency')}),"
+            assert re.findall(r"WHEN '([A-Z]{3})' THEN", frozen_line) == ["EUR", "GBP", "INR", "JPY", "KWD", "USD"]
+        else:
+            assert frozen_line == declared_line
     assert {table.name for table in t.TABLES} == set(MANIFEST.owned_tables)
     for table in (t.voucher, t.voucher_line):
         assert table.info["owner"] == "stock" and table.info["runtime"].insert
@@ -357,16 +385,6 @@ def test_migration_triggers_are_append_only_and_schema_qualified(monkeypatch):
     bind.dialect.name = "sqlite"
     with pytest.raises(RuntimeError): rev.upgrade()
     with pytest.raises(NotImplementedError): rev.downgrade()
-
-
-def test_contract_is_registered_but_planned_and_versions_are_consistent(as_released):
-    assert o.CONTRACT in PLUGIN.contracts
-    assert o.CONTRACT.planned == "Core" and o.CONTRACT.moves_money is True
-    assert o.CONTRACT.effect == "write" and o.CONTRACT.plugin == "stock"
-    assert MANIFEST.contracts[o.NAME] == "write" and "stock_opening" in MANIFEST.voucher_types
-    assert MANIFEST.version == "0.1.3" and MANIFEST.after_core_revision == "0015"
-    with pytest.raises(Refusal) as exc: approvals._write_contract(o.CONTRACT)
-    assert exc.value.code == "planned" and exc.value.capability == "planned.op.record_opening_stock"
 
 
 def two_warehouses(world, monkeypatch):
@@ -447,7 +465,6 @@ def test_oversized_opening_values_are_typed_refusals_before_writes(world, monkey
     assert exc.value.code == "opening_stock_value"
     assert "quantities and unit costs" in exc.value.message
     assert world.conn.events == [] and world.conn.inserts == []
-
 
 
 def external_accounting(world, monkeypatch, system="Test ERP", codes=None):

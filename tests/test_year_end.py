@@ -379,7 +379,7 @@ def test_an_opening_entry_carries_balance_sheet_balances_only(engine, fresh):
         ctx = ctx_of(conn, fresh)
         assert refused_code(lambda: jp(ctx, date(2025, 1, 1), "1100", "4100", "10.00",
                                        voucher=ledger.OPENING)) == "opening_pl"
-        jp(ctx, date(2025, 1, 1), "1200", "3200", "500.00", voucher=ledger.OPENING, party=party(ctx, "customer"))
+        jp(ctx, date(2025, 1, 1), "1100", "3200", "500.00", voucher=ledger.OPENING)
 
 
 def test_an_opening_receivable_needs_this_companys_customer(engine, fresh):

@@ -280,55 +280,6 @@ def test_runtime_can_update_settings(configured, runtime_login):
     assert sender_rows(configured)[0]["port"] == 465
 
 
-@pytest.mark.parametrize("smtp_already_installed", [False, True])
-def test_production_bootstrap_and_cli_install_grant_runtime_access(
-        engine, runtime_login, monkeypatch, smtp_already_installed):
-    """Both owner install paths grant table policies to an already existing runtime role."""
-    from typer.testing import CliRunner
-
-    from conftest import cli_urls, drop_everything
-    from erpclaw_cli.main import app
-    from erpclaw_core.db import metadata
-    from erpclaw_core.grants import validate_runtime_session
-    from erpclaw_core.setup import _schema
-
-    # Bootstrap through the production CLI, with the role created before any plugin table.
-    drop_everything(engine)
-    if smtp_already_installed:
-        # An interrupted bootstrap may have schema and installs but no company yet.
-        with engine.begin() as conn:
-            _schema(conn)
-        plugins.install_plugin(engine, "email")  # bootstrap must supply the missing runtime grants
-    cli_urls(monkeypatch, engine, runtime_login)
-    runner = CliRunner()
-    result = runner.invoke(app, ["init", "--own-books"])
-    assert result.exit_code == 0, (result.output, result.exception)
-    runtime = make_engine(runtime_login)
-    try:
-        assert validate_runtime_session(runtime) is None
-        with runtime.connect() as conn:
-            installed = set(conn.execute(select(m.plugin_install.c.name)).scalars())
-            connector = "email" if smtp_already_installed else "email_folder"
-            assert installed == {"sales", "stock", connector}
-            if not smtp_already_installed:
-                # Bootstrap deliberately leaves the real SMTP connector to the owner.
-                assert not inspect(conn).has_table("email_sender")
-            for name in installed:
-                for table in plugins.REGISTRY.plugins[name].manifest.owned_tables:
-                    conn.execute(select(metadata.tables[table]).limit(1)).all()
-
-        if not smtp_already_installed:
-            result = runner.invoke(app, ["plugins", "disable", "email_folder"])
-            assert result.exit_code == 0, (result.output, result.exception)
-            result = runner.invoke(app, ["plugins", "install", "email", "--yes"])
-            assert result.exit_code == 0, (result.output, result.exception)
-        assert validate_runtime_session(runtime) is None
-        with runtime.connect() as conn:
-            assert conn.execute(select(email.tables.email_sender)).all() == []
-    finally:
-        runtime.dispose()
-
-
 def test_disabled_plugin_card_cannot_write(configured):
     card = propose(configured)
     with configured.begin() as conn:
@@ -403,20 +354,6 @@ def test_password_presence_drift_supersedes(configured, monkeypatch):
     assert result.status == "superseded"
     assert dict(result.card["lines"])["Password"] == "set"
     assert sender_rows(configured) == []
-
-
-def test_operation_http_readback(configured):
-    from fastapi.testclient import TestClient
-    from erpclaw_api.app import create_app
-    from erpclaw_assistant.model import ScriptedModel
-    card = propose(configured)
-    result = approve(configured, card)
-    client = TestClient(create_app(configured, ScriptedModel([]), embedded_owner=True),
-                        base_url="http://127.0.0.1")
-    response = client.get("/v1/operations/" + card.operation_key)
-    assert response.status_code == 200
-    assert response.json()["status"] == "committed"
-    assert response.json()["text"] == result.text
 
 
 @pytest.mark.parametrize("field", ["from_address", "reply_to"])

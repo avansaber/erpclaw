@@ -1,17 +1,18 @@
 {
  "none_refusal": {"min_gap": 3, "min_ratio": 2},
+ "customer_count": {
+  "id": "planned.customer_counts",
+  "instead_of": ["get_metric", "list_customers"],
+  "name": "customer counts",
+  "pattern": "\\b(?:how many customers|customer count|number of customers)\\b",
+  "wave": "later"
+ },
  "entries": [
  {
   "id": "planned.advanced_accounting",
   "installed_as": [],
   "kind": "area",
   "name": "advanced accounting: consolidation and revenue schedules",
-  "synonyms": [
-   "consolidation",
-   "intercompany",
-   "revenue recognition",
-   "group accounts"
-  ],
   "wave": "v3.1"
  },
  {
@@ -19,13 +20,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "rule alerts",
-  "synonyms": [
-   "alert",
-   "notify me",
-   "warn me",
-   "threshold",
-   "reminder"
-  ],
   "wave": "Core"
  },
  {
@@ -33,12 +27,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "fixed assets and depreciation",
-  "synonyms": [
-   "asset",
-   "assets",
-   "depreciation",
-   "fixed asset"
-  ],
   "wave": "later"
  },
  {
@@ -46,12 +34,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "budgets",
-  "synonyms": [
-   "budget",
-   "budgets",
-   "forecast",
-   "budget vs actual"
-  ],
   "wave": "later"
  },
  {
@@ -59,11 +41,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "bank statement import",
-  "synonyms": [
-   "bank statement",
-   "bank feed",
-   "import statement"
-  ],
   "wave": "later"
  },
  {
@@ -71,13 +48,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "CSV export",
-  "synonyms": [
-   "csv",
-   "spreadsheet",
-   "export",
-   "csv export",
-   "export csv"
-  ],
   "wave": "v3.0"
  },
  {
@@ -85,12 +55,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "full CSV import",
-  "synonyms": [
-   "import",
-   "upload",
-   "csv import",
-   "import csv"
-  ],
   "wave": "v3.1"
  },
  {
@@ -98,11 +62,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "CSV journal import",
-  "synonyms": [
-   "csv journal",
-   "csv journals",
-   "import journals"
-  ],
   "wave": "v3.1"
  },
  {
@@ -110,9 +69,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "NetSuite connector",
-  "synonyms": [
-   "netsuite"
-  ],
   "wave": "later"
  },
  {
@@ -120,11 +76,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "QuickBooks Online connector",
-  "synonyms": [
-   "quickbooks",
-   "qbo",
-   "sync"
-  ],
   "wave": "v3.1"
  },
  {
@@ -132,13 +83,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "Shopify and webshop connector",
-  "synonyms": [
-   "shopify",
-   "webshop",
-   "online store",
-   "ecommerce",
-   "e-commerce"
-  ],
   "wave": "v3.1"
  },
  {
@@ -146,13 +90,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "single sign-on",
-  "synonyms": [
-   "sso",
-   "single sign-on",
-   "login with google",
-   "saml",
-   "oidc"
-  ],
   "wave": "v3.1"
  },
  {
@@ -160,11 +97,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "Stripe connector",
-  "synonyms": [
-   "stripe",
-   "card payments",
-   "online payments"
-  ],
   "wave": "later"
  },
  {
@@ -172,9 +104,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "Xero connector",
-  "synonyms": [
-   "xero"
-  ],
   "wave": "v3.1"
  },
  {
@@ -182,17 +111,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "country packs: tax and compliance rules per country",
-  "synonyms": [
-   "country",
-   "localisation",
-   "localization",
-   "compliance",
-   "canada",
-   "uk",
-   "eu",
-   "india",
-   "us"
-  ],
   "wave": "later"
  },
  {
@@ -200,14 +118,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "CRM: leads, contacts and opportunities",
-  "synonyms": [
-   "crm",
-   "lead",
-   "leads",
-   "opportunity",
-   "pipeline",
-   "contact"
-  ],
   "wave": "later"
  },
  {
@@ -215,12 +125,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "discounts",
-  "synonyms": [
-   "discount",
-   "discounted",
-   "percent off",
-   "off list"
-  ],
   "wave": "later"
  },
  {
@@ -228,13 +132,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "documents and attachments",
-  "synonyms": [
-   "document",
-   "attachment",
-   "file",
-   "pdf",
-   "receipt"
-  ],
   "wave": "v3.1"
  },
  {
@@ -242,11 +139,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "electronic signatures",
-  "synonyms": [
-   "e-sign",
-   "esign",
-   "signature"
-  ],
   "wave": "v3.1"
  },
  {
@@ -254,12 +146,14 @@
   "installed_as": [],
   "kind": "area",
   "name": "HR: employees and leave",
-  "synonyms": [
-   "hr",
-   "employee",
-   "employees",
-   "leave",
-   "staff"
+  "except_exact_phrases": [
+   "leave the books",
+   "leave everything",
+   "didn't ask about hr",
+   "forget hr",
+   "don't want hr",
+   "not hr",
+   "nothing about employees"
   ],
   "wave": "later"
  },
@@ -268,13 +162,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "a rate, an invoice date or a memo on an invoice",
-  "synonyms": [
-   "rate per item",
-   "item rate",
-   "invoice date",
-   "memo",
-   "note on the invoice"
-  ],
   "wave": "Core"
  },
  {
@@ -282,14 +169,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "dimensions on the ledger: cost centres, departments, projects",
-  "synonyms": [
-   "dimension",
-   "cost centre",
-   "cost center",
-   "department",
-   "segment",
-   "tag"
-  ],
   "wave": "later"
  },
  {
@@ -297,12 +176,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "loans and lending",
-  "synonyms": [
-   "loan",
-   "loans",
-   "lending",
-   "interest"
-  ],
   "wave": "v3.1"
  },
  {
@@ -310,11 +183,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "maintenance",
-  "synonyms": [
-   "maintenance",
-   "service visit",
-   "repair"
-  ],
   "wave": "later"
  },
  {
@@ -322,13 +190,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "manufacturing: bills of materials and work orders",
-  "synonyms": [
-   "manufacturing",
-   "bom",
-   "bill of materials",
-   "work order",
-   "production"
-  ],
   "wave": "later"
  },
  {
@@ -336,12 +197,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "plain-text email",
-  "synonyms": [
-   "email",
-   "message",
-   "send",
-   "mail"
-  ],
   "wave": "v3.0"
  },
  {
@@ -349,15 +204,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "invoices and payments in another currency",
-  "synonyms": [
-   "foreign currency",
-   "another currency",
-   "in euros",
-   "in pounds",
-   "exchange rate",
-   "exchange rates",
-   "fx rates"
-  ],
   "wave": "v3.1"
  },
  {
@@ -365,12 +211,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "payment terms and due dates",
-  "synonyms": [
-   "payment terms",
-   "net 30",
-   "due date",
-   "due in 30 days"
-  ],
   "wave": "later"
  },
  {
@@ -378,12 +218,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "bank accounts, reconciliation and payment runs",
-  "synonyms": [
-   "bank",
-   "reconcile",
-   "reconciliation",
-   "payment run"
-  ],
   "wave": "later",
   "except_phrases": [
    "opening bank balance",
@@ -395,13 +229,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "payroll",
-  "synonyms": [
-   "payroll",
-   "salary",
-   "salaries",
-   "payslip",
-   "wages"
-  ],
   "wave": "later"
  },
  {
@@ -409,13 +236,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "closing periods and the year by chat",
-  "synonyms": [
-   "close the month",
-   "close the year",
-   "year end",
-   "period close",
-   "lock period"
-  ],
   "wave": "v3.1"
  },
  {
@@ -423,13 +243,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "projects and timesheets",
-  "synonyms": [
-   "project",
-   "projects",
-   "timesheet",
-   "timesheets",
-   "hours"
-  ],
   "wave": "later"
  },
  {
@@ -437,27 +250,19 @@
   "installed_as": [],
   "kind": "area",
   "name": "purchasing: purchase orders and supplier invoices",
-  "synonyms": [
-   "purchase",
-   "purchase order",
-   "supplier invoice",
-   "bill",
-   "bills",
-   "vendor",
-   "supplier"
-  ],
-  "wave": "later"
+  "wave": "later",
+  "except_exact_phrases": [
+   "what do we owe suppliers",
+   "what do we owe supplier",
+   "my supplier bills",
+   "bills we still owe suppliers"
+  ]
  },
  {
   "id": "planned.quality",
   "installed_as": [],
   "kind": "area",
   "name": "quality inspections",
-  "synonyms": [
-   "quality",
-   "inspection",
-   "qc"
-  ],
   "wave": "later"
  },
  {
@@ -467,13 +272,6 @@
   ],
   "kind": "area",
   "name": "sales and invoicing",
-  "synonyms": [
-   "invoice",
-   "sales",
-   "quote",
-   "quotation",
-   "sales order"
-  ],
   "wave": "v3.0"
  },
  {
@@ -481,14 +279,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "accrual and prepaid schedules",
-  "synonyms": [
-   "accrual",
-   "prepaid",
-   "amortisation",
-   "amortization",
-   "deferral",
-   "schedule"
-  ],
   "wave": "v3.1"
  },
  {
@@ -496,12 +286,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "several changes drafted from one message",
-  "synonyms": [
-   "several invoices at once",
-   "batch",
-   "both at once",
-   "several changes at once"
-  ],
   "wave": "later"
  },
  {
@@ -509,20 +293,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "stock and inventory",
-  "synonyms": [
-   "stock",
-   "inventory",
-   "warehouse",
-   "stock level",
-   "receive the delivery into stock",
-   "receive stock",
-   "goods received",
-   "stock receipt",
-   "goods receipt",
-   "delivery of goods",
-   "goods delivered",
-   "undo the delivery"
-  ],
   "wave": "v3.0"
  },
  {
@@ -534,13 +304,6 @@
   "kind": "area",
   "name": "add an item I keep in stock",
   "reply": "Adding an item you keep in stock isn't available yet; I can add it as a service item, or you can add it later.",
-  "synonyms": [
-   "keep in stock",
-   "item i keep in stock",
-   "goods i keep in stock",
-   "stock item",
-   "stocked item"
-  ],
   "wave": "v3.0"
  },
  {
@@ -548,12 +311,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "subscriptions and usage billing",
-  "synonyms": [
-   "subscription",
-   "recurring",
-   "usage billing",
-   "mrr"
-  ],
   "wave": "later"
  },
  {
@@ -561,13 +318,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "support tickets and SLAs",
-  "synonyms": [
-   "support",
-   "ticket",
-   "tickets",
-   "sla",
-   "helpdesk"
-  ],
   "wave": "later"
  },
  {
@@ -575,13 +325,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "tax calculation",
-  "synonyms": [
-   "tax",
-   "sales tax",
-   "vat",
-   "gst",
-   "tax rate"
-  ],
   "wave": "later"
  },
  {
@@ -589,14 +332,6 @@
   "installed_as": [],
   "kind": "area",
   "name": "users and permissions",
-  "synonyms": [
-   "user",
-   "users",
-   "permission",
-   "role",
-   "access",
-   "invite"
-  ],
   "wave": "Core",
   "reply": "These books have a named owner and message authors. Second-person screens and roles are not in ERPClaw yet."
  }

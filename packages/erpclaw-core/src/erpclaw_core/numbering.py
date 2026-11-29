@@ -25,3 +25,9 @@ def next_number(ctx: Ctx, series: str, posting_date: date) -> str:
     value = ctx.conn.execute(_for_update(ctx, select(ns.c.next_value).where(key))).scalar_one()
     ctx.conn.execute(ns.update().where(key).values(next_value=value + 1))
     return f"{series}-{fy}-{value:05d}"
+
+
+def next_journal_entry_number(ctx: Ctx, posting_date: date) -> str:
+    """The next number of the shared journal-entry series (manual journals and
+    recategorizations are one series). The only caller of next_number with "JE"."""
+    return next_number(ctx, "JE", posting_date)

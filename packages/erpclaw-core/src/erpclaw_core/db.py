@@ -83,6 +83,13 @@ def rate_check(column: str) -> str:
     return f"{a} ~ '^(0|[1-9][0-9]*)(\\.[0-9]{{1,4}})?$' AND {a} ~ '[1-9]'"
 
 
+def rate8_check(column: str) -> str:
+    """CHECK for an exchange rate: canonical decimal text, positive, at most eight decimal places
+    (the contract input enforces the same bounds)."""
+    a = column
+    return f"{a} ~ '^(0|[1-9][0-9]*)(\\.[0-9]{{1,8}})?$' AND {a} ~ '[1-9]'"
+
+
 def sign_check(column: str, sign: str) -> str:
     """CHECK on an amount's sign, on its canonical text: positive, not_negative or zero."""
     a = column
@@ -246,7 +253,7 @@ def make_engine(url: str | None = None) -> Engine:
     """An engine on the books at `url` (default: ERPCLAW_DATABASE_URL). Refuses any URL that does not
     name a PostgreSQL database, and books this engine does not own."""
     url = require_postgresql(url) if url else database_url()
-    engine = create_engine(url, future=True)
+    engine = create_engine(url, future=True, hide_parameters=True)
     event.listen(engine, "begin", _postgres_begin)
     refuse_foreign_books(engine)
     return engine
@@ -283,7 +290,7 @@ def create_all(engine: Engine) -> None:
     load_plugins()
     with engine.begin() as conn:
         conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": SETUP_LOCK_KEY})  # one at a time
-        upgrade(conn)  # core's tables, by migration (plan section 10); each plugin's come with its install
+        upgrade(conn)  # core's tables, by migration; each plugin's come with its install
         if not conn.execute(select(owner.c.mark)).first():
             conn.execute(owner.insert().values(mark=OWNER_MARK))
         if not conn.execute(select(books_identity.c.books_id)).first():  # written once, at the books' first init

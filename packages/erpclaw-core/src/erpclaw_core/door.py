@@ -1,0 +1,642 @@
+"""The one door every request passes through.
+
+The chat loop, the test runner and the slash menu call this module and
+nothing else. A read answers at once. A change returns a card and writes
+nothing but the card. Only `approve` posts, and it posts exactly the card.
+"""
+from __future__ import annotations
+
+import json
+import os
+from datetime import timezone
+
+from pydantic import ValidationError
+from sqlalchemy import select
+
+from . import approvals, common, contracts, db, models as m, plugins, principals
+from .common import Refusal
+from .core_contracts import say as _say
+from .db import DEMO_MARK, EVAL_MARK
+
+
+class StartRefused(RuntimeError):
+    """The test date is set on books without the test or demo mark."""
+
+    def __init__(self, message: str = ("ERPCLAW_TODAY is set, but these books carry no test or demo mark; "
+                                       "refusing to run on real books."),
+                 code: str = "test_date_on_real_books"):
+        super().__init__(message)
+        self.code = code
+
+
+def _marked(conn) -> bool:
+    marks = set(conn.execute(select(db.owner.c.mark)).scalars())
+    return EVAL_MARK in marks or DEMO_MARK in marks
+
+
+def books_marked(engine) -> bool:
+    """True when the books carry the test or demo mark."""
+    with db.read_only(engine) as conn:
+        return _marked(conn)
+
+
+def _check_start(engine) -> None:
+    if os.environ.get("ERPCLAW_TODAY") and not books_marked(engine):
+        raise StartRefused()
+
+
+def _needs_person(principal) -> bool:
+    return not isinstance(principal, dict) or not principal.get("id")
+
+
+def _no_person_text() -> str:
+    return "No person was given, so nothing was changed."
+
+
+def _find_float(value, path: str = "") -> str | None:
+    """The dotted path of the first Python float in plain dicts and lists."""
+    if isinstance(value, float):
+        return path
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found = _find_float(item, f"{path}.{key}" if path else str(key))
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found = _find_float(item, f"{path}.{index}" if path else str(index))
+            if found is not None:
+                return found
+    return None
+
+
+def _invalid_field(action, error) -> dict:
+    loc = error.get("loc", ())
+    field = ".".join(str(part) for part in loc) or None
+    message = error.get("msg", "invalid field")
+    return {"kind": "refusal", "action": action, "code": "invalid_field", "field": field,
+            "text": f"{field}: {message}" if field else message,
+            "choices": [], "next_action": None}
+
+
+def _choices(field, choices_raw, options) -> list[dict]:
+    if choices_raw:
+        out = []
+        for entry in choices_raw:
+            if not isinstance(entry, dict) or "label" not in entry:
+                continue
+            label = entry.get("label")
+            if "ref" in entry and entry["ref"] is not None:
+                ref = entry["ref"]
+                if isinstance(ref, dict):
+                    out.append({"label": label, "fields": ref})
+                elif field is not None:
+                    out.append({"label": label, "fields": {field: ref}})
+                else:
+                    out.append({"label": label})
+            else:
+                out.append({"label": label})
+        return out
+    return [{"label": option} for option in (options or [])]
+
+
+def _next_action(code, raw):
+    if raw:
+        return raw
+    return {"customer_unknown": "add_customer",
+            "supplier_unknown": "add_supplier",
+            "item_unknown": "add_item"}.get(code)
+
+
+def _refusal(action, code: str, text: str, field=None, choices_raw=None,
+             options=None, next_raw=None) -> dict:
+    return {"kind": "refusal", "action": action, "code": code, "field": field,
+            "text": text, "choices": _choices(field, choices_raw, options),
+            "next_action": _next_action(code, next_raw)}
+
+
+def _refusal_from_parts(action, code: str, text: str, data: dict, options) -> dict:
+    data = data or {}
+    return _refusal(action, code, text, field=data.get("field"),
+                    choices_raw=data.get("choices"), options=options,
+                    next_raw=data.get("next_action"))
+
+
+# Never a tool of the model: the door neither lists nor runs it.
+NOT_OFFERED = frozenset({"consent_hosted_model"})
+
+
+def _never_offered(name: str, contract) -> bool:
+    """True for an action that no person is offered: unknown, planned, or held back from the model."""
+    return contract is None or bool(contract.planned) or name in NOT_OFFERED
+
+
+def _nothing_fits_action(engine, capability: str, principal) -> dict:
+    return {"kind": "nothing_fits", "action": capability,
+            "text": f"ERPClaw has no action called {capability}. Nothing was changed.",
+            "actions": [t["function"]["name"] for t in tools(engine, principal)]}
+
+
+def _switch_on_action(capability: str, plugin_name: str) -> dict:
+    plugin = plugins.REGISTRY.plugins.get(plugin_name)
+    title = getattr(plugin, "title", None) or plugin_name.capitalize()
+    return {"kind": "switch_on", "action": capability, "plugin": plugin_name, "title": title,
+            "text": f"{title} is not switched on in these books. A card can switch it on.",
+            "next_action": "switch_on_plugin", "next_fields": {"plugin": plugin_name}}
+
+
+def _refusal_from_raised(engine, action, error: Refusal, principal, contract=None) -> dict:
+    if error.code == "planned":
+        return _nothing_fits_action(engine, action, principal)
+    if error.code == "plugin_not_enabled":
+        name = (contract.plugin if contract is not None
+                else plugins.REGISTRY.contract_plugin.get(action))
+        return _switch_on_action(action, name)
+    return _refusal_from_parts(action, error.code, error.message, error.data, error.options)
+
+
+def _refusal_from_outcome(action, outcome: "approvals.Outcome") -> dict:
+    data = outcome.data or {}
+    code = data.get("code") or ("no_card" if outcome.status == "unknown" else outcome.status)
+    return _refusal_from_parts(action, code, outcome.text, data.get("data"), data.get("options"))
+
+
+def _utc_stamp(value) -> str:
+    aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return aware.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _card_result(engine, approval_id: str, digest: str, action: str, card: dict,
+                 fields: dict, replaces: bool, viewer) -> dict:
+    with db.read_only(engine) as conn:
+        row = dict(conn.execute(
+            select(m.approval).where(m.approval.c.id == approval_id)).mappings().one())
+        approvable = principals.holds(conn, viewer["id"], row["company_id"], *principals.rights_to_approve(row["contract"]))
+        try:
+            prepared_by = principals.by_id(conn, row["principal_id"])["name"]
+        except Refusal:
+            prepared_by = row["principal_id"]
+        prepared_at = _utc_stamp(row["created_at"])
+    amounts = card.get("amounts") or []
+    rows = [{"label": label, "value": value,
+             "amounts": [a["value"] for a in amounts
+                         if a.get("where") == "lines" and a.get("index") == i]}
+            for i, (label, value) in enumerate(card.get("lines", []))]
+    books = []
+    for i, text in enumerate(card.get("books", [])):
+        hit = [a["value"] for a in amounts if a.get("where") == "books" and a.get("index") == i]
+        books.append({"text": text, "amount": hit[0] if hit else None})
+    out = {"kind": "card", "card_id": approval_id, "digest": digest, "action": action,
+           "approvable": approvable, "replaces": replaces, "prepared_by": prepared_by,
+           "prepared_at": prepared_at, "fields": fields,
+           "filled_in": list(card.get("filled_in") or []), "title": card.get("title"),
+           "currency": card.get("currency"), "rows": rows, "books": books,
+           "warnings": list(card.get("warnings") or []), "footer": card.get("footer")}
+    if "business_date" in card:
+        out["business_date"] = card["business_date"]
+    return out
+
+
+def _do_read(engine, contract, inp, action: str, fields: dict, principal) -> dict:
+    try:
+        with db.read_only(engine) as conn:
+            ctx = common.company_ctx(conn, actor=principal.get("name") or "owner")
+            status = conn.execute(
+                select(m.company.c.status).where(m.company.c.id == ctx.company_id)).scalar_one()
+            if status == "pending":
+                raise Refusal(_say("books_not_set_up"), "books_not_set_up")
+            who = principals.by_id(conn, principal["id"])
+            principals.require(conn, who, ctx.company_id, "view")
+            result = contract.run(ctx, inp)
+            amounts = contracts.check_answer(contract, result)
+    except Refusal as error:
+        return _refusal_from_raised(engine, action, error, principal, contract)
+    return {"kind": "read", "action": action, "fields": fields, "text": result.text,
+            "data": result.data, "amounts": amounts, "source": result.source}
+
+
+def _do_change(engine, contract, fields: dict, action: str, principal,
+               conversation_id) -> dict:
+    try:
+        outcome = approvals.propose(engine, contract, fields, conversation_id,
+                                    principal=principal, ownership_check=lambda _id: True)
+    except Refusal as error:
+        return _refusal_from_raised(engine, action, error, principal, contract)
+    except ValidationError as error:
+        return _invalid_field(action, error.errors()[0])
+    if outcome.status != "card" or outcome.card is None:
+        return _refusal_from_outcome(action, outcome)
+    return _card_result(engine, outcome.approval_id, outcome.digest, action, outcome.card,
+                        fields, "replaces" in (outcome.data or {}), principal)
+
+
+def _refuse_sender_unless_owner(engine, action: str, principal) -> dict | None:
+    """Refuse update_email_sender at propose for anyone without manage_secrets; else None.
+
+    Only the owner may prepare the card: anyone else could only prepare one that
+    nobody may approve. The check is the right, not a role name. An unknown
+    principal or missing company falls through to the usual path, which refuses it.
+    """
+    with db.read_only(engine) as conn:
+        try:
+            ctx = common.company_ctx(conn)
+        except Refusal:
+            return None
+        try:
+            who = principals.by_id(conn, principal["id"])
+        except Refusal:
+            return None
+        if principals.holds(conn, who["id"], ctx.company_id, "manage_secrets"):
+            return None
+    return _refusal(action, "owner_only", "Only the owner may change email sender settings.")
+
+
+def _refuse_resend_unless_owner(engine, action: str, principal) -> dict | None:
+    """Refuse resend_message at propose for anyone but the owner; else None.
+
+    Only the owner may prepare the card: anyone else could only prepare one that
+    nobody may approve. The check is the commit's own: the preparer is
+    principals.owner(conn) and the owner is not disabled. An unknown
+    principal or missing company falls through to the usual path, which refuses it.
+    """
+    with db.read_only(engine) as conn:
+        try:
+            common.company_ctx(conn)
+        except Refusal:
+            return None
+        try:
+            who = principals.by_id(conn, principal["id"])
+        except Refusal:
+            return None
+        try:
+            owner = principals.owner(conn)
+        except Refusal:
+            return None
+        if not owner["disabled"] and who["id"] == owner["id"]:
+            return None
+    return _refusal(action, "owner_only", "Only the owner may send a message again.")
+
+
+def act(engine, capability: str, fields: dict, principal, conversation_id: str | None = None) -> dict:
+    """Answer a read at once, or return a card for a change. Never raises for a business reason."""
+    _check_start(engine)
+    if _needs_person(principal):
+        return _refusal(capability, "no_person", _no_person_text())
+    floated = _find_float(fields)
+    if floated is not None:
+        return _refusal(capability, "not_exact", f'{floated} must be sent as text, like "28.50".',
+                        field=floated)
+    plugins.load_plugins()
+    contract = plugins.REGISTRY.contracts.get(capability)
+    if _never_offered(capability, contract):
+        return _nothing_fits_action(engine, capability, principal)
+    with db.read_only(engine) as conn:
+        enabled = plugins.enabled_plugins(conn)
+    if plugins.REGISTRY.contract_plugin.get(capability) not in enabled:
+        return _switch_on_action(capability, plugins.REGISTRY.contract_plugin[capability])
+    if capability == "update_email_sender":
+        refused = _refuse_sender_unless_owner(engine, capability, principal)
+        if refused is not None:
+            return refused
+    if capability == "resend_message":
+        refused = _refuse_resend_unless_owner(engine, capability, principal)
+        if refused is not None:
+            return refused
+    try:
+        inp = contract.input_model.model_validate(fields)
+    except ValidationError as error:
+        return _invalid_field(capability, error.errors()[0])
+    if contract.effect == "read":
+        return _do_read(engine, contract, inp, capability, fields, principal)
+    return _do_change(engine, contract, fields, capability, principal, conversation_id)
+
+
+def _lookup(engine, card_id: str):
+    with db.read_only(engine) as conn:
+        row = conn.execute(select(m.approval).where(m.approval.c.id == card_id)).mappings().first()
+        if row is None:
+            return None
+        row = dict(row)
+        head = conn.execute(select(m.posting_chain_head.c.last_seq).where(
+            m.posting_chain_head.c.company_id == row["company_id"])).first()
+        return row, head[0] if head else 0
+
+
+def _ledger(engine, company_id: str, last_seq: int) -> list[dict]:
+    post, entry, account, party = m.posting, m.ledger_entry, m.account, m.party
+    with db.read_only(engine) as conn:
+        postings = conn.execute(select(post).where(
+            post.c.company_id == company_id, post.c.seq > last_seq
+        ).order_by(post.c.seq)).mappings().all()
+        out = []
+        for posting in postings:
+            lines = conn.execute(select(
+                entry.c.functional_debit, entry.c.functional_credit,
+                account.c.number, account.c.name, party.c.name.label("party")).join(
+                account, account.c.id == entry.c.account_id).outerjoin(
+                party, party.c.id == entry.c.party_id).where(
+                entry.c.posting_id == posting["id"]).order_by(entry.c.line_no)).mappings().all()
+            out.append({"seq": posting["seq"], "date": posting["posting_date"].isoformat(),
+                        "voucher_type": posting["voucher_type"], "lines": [
+                            {"account": line["number"], "name": line["name"],
+                             "side": "debit" if line["functional_debit"] > 0 else "credit",
+                             "amount": format(line["functional_debit"]
+                                              if line["functional_debit"] > 0
+                                              else line["functional_credit"], "f"),
+                             "party": line["party"]} for line in lines]})
+        return out
+
+
+def approve(engine, card_id: str, digest: str, principal, open_mode: bool = False) -> dict:
+    """Post exactly the approved card. Never raises for a business reason.
+
+    In the open mode (``open_mode``) the approval record says "open mode":
+    the audit row of the commit is written by ``approvals.approve`` in the
+    same transaction as the approval, with the mode passed here, so the
+    row's actor says "open mode" and the mark travels as its own field of
+    that row's detail. The commit runs as the approving person either way
+    (``ctx.actor``). The posted answer still names the person
+    (``approved_by``). A failed approval writes no record either way.
+    """
+    _check_start(engine)
+    found = _lookup(engine, card_id)
+    if _needs_person(principal):
+        return _refusal(found[0]["contract"] if found else None, "no_person", _no_person_text())
+    if found is None:
+        return _refusal(None, "no_card", "That approval card does not exist.")
+    row, last_seq = found
+    action = row["contract"]
+    actor = principal.get("name") or "owner"
+    try:
+        outcome = approvals.approve(engine, card_id, digest, principal=principal,
+                                    actor=actor, open_mode=open_mode,
+                                    ownership_check=lambda _id: True)
+    except Refusal as error:
+        return _refusal_from_raised(engine, action, error, principal)
+    except ValidationError as error:
+        return _invalid_field(action, error.errors()[0])
+    if outcome.status == "committed":
+        with db.read_only(engine) as conn:
+            try:
+                prepared_by = principals.by_id(conn, row["principal_id"])["name"]
+            except Refusal:
+                prepared_by = row["principal_id"]
+        return {"kind": "posted", "card_id": card_id, "action": action,
+                "prepared_by": prepared_by, "approved_by": actor, "text": outcome.text,
+                "data": outcome.data, "amounts": outcome.amounts,
+                "ledger": _ledger(engine, row["company_id"], last_seq)}
+    if outcome.status == "superseded" and outcome.card is not None:
+        with db.read_only(engine) as conn:
+            fresh = dict(conn.execute(
+                select(m.approval).where(m.approval.c.id == outcome.approval_id)).mappings().one())
+        return _card_result(engine, outcome.approval_id, outcome.digest, action, outcome.card,
+                            json.loads(fresh["args_json"]), True, principal)
+    return _refusal_from_outcome(action, outcome)
+
+
+def decline(engine, card_id: str, principal, note: str | None = None) -> dict:
+    """Decline a waiting card. Never raises for a business reason."""
+    _check_start(engine)
+    found = _lookup(engine, card_id)
+    if _needs_person(principal):
+        return _refusal(found[0]["contract"] if found else None, "no_person", _no_person_text())
+    if found is None:
+        return _refusal(None, "no_card", "That approval card does not exist.")
+    action = found[0]["contract"]
+    try:
+        outcome = approvals.decline(engine, card_id, principal=principal,
+                                    ownership_check=lambda _id: True, note=note)
+    except Refusal as error:
+        return _refusal_from_raised(engine, action, error, principal)
+    except ValidationError as error:
+        return _invalid_field(action, error.errors()[0])
+    if outcome.status == "declined":
+        return {"kind": "declined", "card_id": card_id, "action": action, "text": outcome.text}
+    return _refusal_from_outcome(action, outcome)
+
+
+def expire(engine, card_id: str, principal=None) -> dict:
+    """End a waiting card as expired. Never raises for a business reason.
+
+    The books server calls this when its own card passes its too-old time:
+    the approval ends ``expired`` with approvals' own text, even when the
+    approval's own time has not quite passed (the server's time comes from
+    the card's second-precision ``prepared_at``). A card already answered
+    or ended stays as it is. Nothing posts.
+    """
+    _check_start(engine)
+    found = _lookup(engine, card_id)
+    if found is None:
+        return _refusal(None, "no_card", "That approval card does not exist.")
+    action = found[0]["contract"]
+    try:
+        status = approvals._touch(engine, found[0])
+        if status == "expired":
+            return {"kind": "expired", "card_id": card_id, "action": action,
+                    "text": approvals.GONE["expired"]}
+        if status != "pending":
+            outcome = approvals.Outcome(
+                status, approvals.GONE.get(status, f"That card is {status}."),
+                card_id)
+            return _refusal_from_outcome(action, outcome)
+        with engine.begin() as conn:
+            done = approvals._end(
+                conn, card_id, "expired",
+                approvals._decision("expired", approvals.GONE["expired"]))
+        if not done:
+            return _refusal_from_outcome(
+                action, approvals.Outcome(
+                    "unknown", "That card is no longer waiting for a decision.",
+                    card_id))
+        return {"kind": "expired", "card_id": card_id, "action": action,
+                "text": approvals.GONE["expired"]}
+    except Refusal as error:
+        return _refusal_from_raised(engine, action, error, principal)
+    except ValidationError as error:
+        return _invalid_field(action, error.errors()[0])
+
+
+def _tool_person(conn, principal):
+    if _needs_person(principal):
+        return None
+    try:
+        return principals.by_id(conn, principal["id"])
+    except Refusal:
+        return None
+
+
+def tools(engine, principal) -> list[dict]:
+    """The tool list for the model, built on every call."""
+    _check_start(engine)
+    plugins.load_plugins()
+    setup_schema = plugins.REGISTRY.contracts["set_up_company"].tool_schema()
+    with db.read_only(engine) as conn:
+        enabled = plugins.enabled_plugins(conn)
+        recorded = set(conn.execute(select(m.plugin_install.c.name)).scalars())
+        try:
+            ctx = common.company_ctx(conn)
+        except Refusal:
+            return [setup_schema]
+        if conn.execute(select(m.company.c.status).where(
+                m.company.c.id == ctx.company_id)).scalar_one() == "pending":
+            return [setup_schema]
+        me = _tool_person(conn, principal)
+        company_id = ctx.company_id
+        rights = {(name, contract.effect == "read") for name, contract in
+                  plugins.REGISTRY.contracts.items()}
+        have = {name for name, is_read in rights
+                if me is not None and principals.holds(
+                    conn, me["id"], company_id, "view" if is_read else "draft")}
+        # The sender settings are offered only to a holder of manage_secrets (the owner):
+        # anyone else could only prepare a card that nobody may approve.
+        may_sender = me is not None and principals.holds(conn, me["id"], company_id, "manage_secrets")
+        # Sending a message again is offered only to the owner: anyone else
+        # could only prepare a card that nobody may approve.
+        try:
+            _owner = principals.owner(conn)
+        except Refusal:
+            _owner = None
+        may_resend = (me is not None and _owner is not None
+                      and not _owner["disabled"] and me["id"] == _owner["id"])
+        # The export is offered only to a holder of export: anyone else would
+        # only get its refusal.
+        may_export = me is not None and principals.holds(conn, me["id"], company_id, "export")
+    out = []
+    for name, contract in plugins.REGISTRY.contracts.items():
+        if _never_offered(name, contract):
+            continue
+        if plugins.REGISTRY.contract_plugin.get(name) not in enabled:
+            continue
+        if name not in have:
+            continue
+        if name == "update_email_sender" and not may_sender:
+            continue
+        if name == "resend_message" and not may_resend:
+            continue
+        if name == "export_books" and not may_export:
+            continue
+        schema = contract.tool_schema()
+        if name == "get_metric":
+            enum = schema["function"]["parameters"]["properties"]["metric"].get("enum", [])
+            schema["function"]["parameters"]["properties"]["metric"]["enum"] = [
+                figure for figure in enum if figure == "other" or
+                plugins.REGISTRY.metric_plugin.get(figure) in enabled]
+        if name == "switch_on_plugin":
+            off = [n for n in plugins.REGISTRY.order
+                   if n != "core" and n not in enabled and n in recorded]
+            if any(plugins.MESSAGE_SLOTS & set(plugins.REGISTRY.plugins[n].slots)
+                   for n in enabled if n in plugins.REGISTRY.plugins):
+                off = [n for n in off if not (
+                    plugins.MESSAGE_SLOTS & set(plugins.REGISTRY.plugins[n].slots))]
+            if not off:
+                continue
+            prop = schema["function"]["parameters"]["properties"]["plugin"]
+            prop["enum"] = off
+            lines = []
+            for n in off:
+                p = plugins.REGISTRY.plugins[n]
+                title = p.title or n
+                lines.append(f"{n}: {title}. {p.adds}" if p.adds else f"{n}: {title}.")
+            prop["description"] = "\n".join(lines)
+        out.append(schema)
+    return out
+
+
+# Cards that only the owner may both prepare and approve: their commit refuses
+# any other card (the email plugin's sender settings, erpclaw_email.settings,
+# and sending a message again, core_contracts.commit_resend_message).
+# The card itself says so.
+OWNER_ONLY = frozenset({"update_email_sender", "resend_message"})
+
+
+def _waiting_cards(engine, principal, *, own: bool) -> list[dict]:
+    """Pending, unexpired card results, oldest first: the person's own with
+    ``own`` (even those the person may not approve, with ``approvable``
+    false), other people's that this person may approve without."""
+    _check_start(engine)
+    if _needs_person(principal):
+        return []
+    plugins.load_plugins()
+    with db.read_only(engine) as conn:
+        try:
+            me = principals.by_id(conn, principal["id"])
+        except Refusal:
+            return []
+        who = (m.approval.c.principal_id == me["id"] if own
+               else m.approval.c.principal_id != me["id"])
+        rows = conn.execute(select(m.approval).where(
+            m.approval.c.status == "pending", who).order_by(
+            m.approval.c.created_at, m.approval.c.id)).mappings().all()
+        live = []
+        for row in rows:
+            row = dict(row)
+            expires = row["expires_at"]
+            if (expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)) <= common.now():
+                continue
+            if not own and not principals.holds(
+                    conn, me["id"], row["company_id"],
+                    *principals.rights_to_approve(row["contract"])):
+                continue
+            # An owner-only card is never on the others' list: the commit refuses it
+            # unless the owner both prepared and approved it, which no
+            # rights check expresses (it stays off the page).
+            # On the own list it stays for the owner, so a restart keeps it
+            # in "mine"; anyone else's own owner-only card stays off.
+            if row["contract"] in OWNER_ONLY:
+                if not own:
+                    continue
+                try:
+                    _owner = principals.owner(conn)
+                except Refusal:
+                    continue
+                if me["id"] != _owner["id"]:
+                    continue
+            live.append(row)
+    return [_card_result(engine, row["id"], row["digest"], row["contract"],
+                         json.loads(row["card_json"]), json.loads(row["args_json"]),
+                         False, principal) for row in live]
+
+
+def waiting(engine, principal) -> list[dict]:
+    """Cards others prepared that this person may approve, oldest first."""
+    return _waiting_cards(engine, principal, own=False)
+
+
+def own_waiting(engine, principal) -> list[dict]:
+    """Cards this person prepared that this person may approve, oldest first.
+
+    Pending, unexpired cards the person prepared and may approve under
+    ``principals.rights_to_approve``: after a restart of the books server
+    the waiting page rebuilds ``mine`` from this list. Cards only
+    the owner may approve stay off it.
+    """
+    return _waiting_cards(engine, principal, own=True)
+
+
+def person(engine, name: str = "owner") -> dict:
+    """The principal row by name; refuses unknown or disabled."""
+    _check_start(engine)
+    with db.read_only(engine) as conn:
+        row = conn.execute(select(m.principal).where(m.principal.c.name == name)).mappings().first()
+        if row is None:
+            raise Refusal(f"There is no principal called {name}.", "no_principal")
+        row = dict(row)
+        if row["disabled"]:
+            raise Refusal(f"The principal {name} is disabled.", "forbidden")
+        return row
+
+
+def books(engine) -> dict:
+    """The company, currency, today and set-up flag for the chat's system text."""
+    _check_start(engine)
+    with db.read_only(engine) as conn:
+        try:
+            ctx = common.company_ctx(conn)
+        except Refusal:
+            return {"company": None, "currency": None,
+                    "today": common.company_today(None).isoformat(), "set_up": False}
+        set_up = conn.execute(select(m.company.c.status).where(
+            m.company.c.id == ctx.company_id)).scalar_one() == "ready"
+        return {"company": ctx.company_name if set_up else None,
+                "currency": ctx.currency if set_up else None,
+                "today": ctx.today.isoformat(), "set_up": set_up}

@@ -11,7 +11,7 @@ from erpclaw_core.plugins import REGISTRY
 
 
 @pytest.mark.parametrize("what", ["customer", "supplier", "item"])
-def test_filter_returns_all_matches_and_empty_list(engine, as_released, what):
+def test_filter_returns_all_matches_and_empty_list(engine, what):
     with engine.begin() as conn:
         ctx = company_ctx(conn)
         for name in ("Fernway Workshop", "Fernway Studio", "Other Place"):
@@ -35,7 +35,7 @@ def test_filter_returns_all_matches_and_empty_list(engine, as_released, what):
 
 @pytest.mark.parametrize("stored,query", [("東京商店", "東京商店"), ("Straße", "STRASSE")])
 @pytest.mark.parametrize("what", ["customer", "supplier", "item"])
-def test_filter_matches_unicode_names(engine, as_released, stored, query, what):
+def test_filter_matches_unicode_names(engine, stored, query, what):
     with engine.begin() as conn:
         ctx = company_ctx(conn)
         if what == "item":
@@ -50,7 +50,7 @@ def test_filter_matches_unicode_names(engine, as_released, stored, query, what):
 
 @pytest.mark.parametrize("stored,query", [("東京商店", "東京商店"), ("Straße", "STRASSE")])
 @pytest.mark.parametrize("what", ["customer", "supplier", "item"])
-def test_resolver_matches_unicode_names(engine, as_released, stored, query, what):
+def test_resolver_matches_unicode_names(engine, stored, query, what):
     with engine.begin() as conn:
         ctx = company_ctx(conn)
         if what == "item":
@@ -63,7 +63,7 @@ def test_resolver_matches_unicode_names(engine, as_released, stored, query, what
 
 
 @pytest.mark.parametrize("what", ["customer", "supplier", "item"])
-def test_filter_pages_only_matches_and_stops_at_last(engine, as_released, what):
+def test_filter_pages_only_matches_and_stops_at_last(engine, what):
     with engine.begin() as conn:
         ctx = company_ctx(conn)
         for n in range(MASTER_PAGE_SIZE + 1):
@@ -90,7 +90,7 @@ def test_filter_pages_only_matches_and_stops_at_last(engine, as_released, what):
     assert "There are no" in pages[2].text and "page 4" not in pages[2].text
 
 
-def test_unfiltered_last_page_has_no_next_page(engine, as_released):
+def test_unfiltered_last_page_has_no_next_page(engine):
     with engine.begin() as conn:
         create_party(company_ctx(conn), "customer", "Only Customer")
     contract = REGISTRY.contracts["list_customers"]
@@ -100,7 +100,7 @@ def test_unfiltered_last_page_has_no_next_page(engine, as_released):
     assert "page 2" not in result.text
 
 
-def test_single_filtered_match_is_not_repeated_on_later_page(engine, as_released):
+def test_single_filtered_match_is_not_repeated_on_later_page(engine):
     with engine.begin() as conn:
         create_party(company_ctx(conn), "customer", "Sole Juniper")
     contract = REGISTRY.contracts["list_customers"]

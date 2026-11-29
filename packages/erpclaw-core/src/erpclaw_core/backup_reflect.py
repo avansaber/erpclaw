@@ -53,6 +53,21 @@ FORMAT_KEY_ORDER: dict[str, tuple[str, ...]] = {
     "outbox": ("id", "company_id", "operation_key", "slot", "recipient", "subject", "body", "status", "created_at",
                "delivered_at", "detail", "message_id", "from_address", "from_name", "reply_to", "current_attempt_id",
                "next_try_at", "tries", "first_failed_at", "accepted_at"),
+    # sales_0005 appended the discount columns and sales_0008 the rate and functional amounts at the physical
+    # end; the model has the rate and functional amounts before the discount columns, both before `status`.
+    # sales_0012 appends the recurring run link at the physical end; the model appends it too.
+    "sales_invoice": ("id", "company_id", "number", "customer_id", "posting_date", "due_date", "currency", "total",
+                      "outstanding", "rate", "functional_currency", "functional_total", "functional_outstanding",
+                      "discount_percent", "discount_amount", "status", "operation_key",
+                      "submit_operation_key", "cancel_operation_key", "created_at", "recurring_run_id"),
+    # sales_0008 appended `rate` at the physical end; the model has it after `unallocated`
+    "sales_payment": ("id", "company_id", "number", "customer_id", "posting_date", "currency", "amount",
+                      "unallocated", "rate", "method", "reference", "status", "operation_key", "created_at",
+                      "cancel_operation_key"),
+    # 0032 appended `company_id` at the physical end; the model has it after `id`
+    "outbox_attempt": ("id", "company_id", "outbox_id", "started_at", "lease_until", "data_at", "finished_at",
+                       "code", "result", "text"),
+    "outbox_attachment": ("id", "company_id", "outbox_id", "name", "media_type", "sha256", "file_id"),
 }
 
 

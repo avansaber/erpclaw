@@ -92,11 +92,20 @@ def raw_draft(conn, cid, party, currency="USD", total="10.00", number=None, stat
     """A draft inserted as the owner, below the engine; returns its id."""
     iid = new_id()
     zero = {"JPY": "0", "KWD": "0.000"}.get(currency, "0.00")
+    books = conn.execute(text("SELECT functional_currency FROM company WHERE id = :c"), {"c": cid}).scalar_one()
+    if currency == books:
+        rate, fcur, ftotal, fout = None, currency, total, zero
+    else:
+        rate, fcur = "1", books
+        ftotal = {"JPY": "100", "KWD": "100.000"}.get(books, "100.00")
+        fout = {"JPY": "0", "KWD": "0.000"}.get(books, "0.00")
     conn.execute(text(
         "INSERT INTO sales_invoice (id, company_id, number, customer_id, posting_date, due_date, currency, total, "
-        "outstanding, status, created_at) VALUES (:id, :c, :n, :p, '2026-10-26', '2026-11-25', :cur, :total, :zero, "
+        "outstanding, rate, functional_currency, functional_total, functional_outstanding, status, created_at) "
+        "VALUES (:id, :c, :n, :p, '2026-10-26', '2026-11-25', :cur, :total, :zero, :rate, :fcur, :ftotal, :fout, "
         ":status, :now)"), {"id": iid, "c": cid, "n": number or f"T-{iid[:8]}", "p": party, "cur": currency,
-                            "total": total, "zero": zero, "status": status, "now": NOW})
+                            "total": total, "zero": zero, "rate": rate, "fcur": fcur, "ftotal": ftotal, "fout": fout,
+                            "status": status, "now": NOW})
     return iid
 
 
@@ -175,7 +184,7 @@ def test_the_admitted_moves_happen_only_with_the_rows_that_justify_them(engine):
 
 
 @pytest.mark.parametrize("column, value", [
-    ("number", "'X-1'"), ("customer_id", "(SELECT id FROM party WHERE name = 'Hooli')"), ("posting_date", "'2026-10-01'"),
+    ("number", "'INV-1'"), ("customer_id", "(SELECT id FROM party WHERE name = 'Hooli')"), ("posting_date", "'2026-10-01'"),
     ("due_date", "'2026-12-31'"), ("total", "'11.00'"), ("operation_key", "'k'"), ("submit_operation_key", "'k'"),
     ("created_at", "'2026-10-01 00:00:00+00:00'"), ("currency", "'EUR'"),
 ])
@@ -198,7 +207,7 @@ def test_status_outstanding_and_the_cancel_key_change_only_with_the_rows_behind_
 
 
 def test_the_back_to_draft_sequence_cannot_start_and_ids_never_change(engine):
-    """r2's sequence: back to draft, add a line, submitted again with the stale posting."""
+    """The sequence: back to draft, add a line, submitted again with the stale posting."""
     inv, lines = submitted(engine)
     refused(engine, "UPDATE sales_invoice SET status = 'draft', outstanding = '0.00' WHERE id = :i",
             {"i": inv["id"]}, match="status only moves forward")
@@ -348,8 +357,8 @@ def test_cross_company_references_are_refused_by_the_database(engine, two):
     with engine.begin() as conn:
         pay1 = new_id()
         conn.execute(text(pay), {"id": pay1, "c": k["c1"], "n": "P-y", "p": k["p1"], "now": NOW})
-    refused(engine, "INSERT INTO sales_payment_allocation (id, company_id, payment_id, invoice_id, currency, amount) "
-                    "VALUES (:id, :c, :pay, :inv, 'USD', '5.00')",
+    refused(engine, "INSERT INTO sales_payment_allocation (id, company_id, payment_id, invoice_id, currency, amount, "
+                    "functional_amount) VALUES (:id, :c, :pay, :inv, 'USD', '5.00', '5.00')",
             {"id": new_id(), "c": k["c1"], "pay": pay1, "inv": k["d2"]})  # across companies
     passes(engine, "INSERT INTO sales_invoice_line (id, company_id, invoice_id, currency, item_id, quantity, rate, "
                    "amount) VALUES ('ok', :c, :i, 'USD', :item, '1', '10.00', '10.00')",
@@ -455,6 +464,7 @@ def test_submit_invoice_posts_the_draft_through_its_card_and_reads_back(engine):
     [posting_id] = [k[0] for k in after["posting"] if k not in before["posting"]]
     assert_changes(before, after, {
         "sales_invoice": {"changed": [({"id": d["id"]}, {"status": "submitted", "outstanding": "84.00",
+                                                         "functional_outstanding": "84.00",
                                                          "submit_operation_key": out.operation_key})]},
         "posting": {"added": [{"id": posting_id, "company_id": cid, "voucher_type": "sales_invoice", "voucher_id": d["id"],
                                "seq": head + 1, "posting_date": "2026-10-26"}]},

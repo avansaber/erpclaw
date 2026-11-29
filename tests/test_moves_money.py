@@ -1,11 +1,15 @@
 """A write that says it moves no money is checked, not trusted: its own scenario, drafted and approved through the real
-card path, leaves the books' money byte-identical. The snapshot comes from the schema: every table of the books with a
-money column, and the ledger heads by name. A scenario lives in its plugin's tests (tests/<plugin>/scenarios.py,
-NO_MONEY_SCENARIOS), and a write that says it moves no money without one fails here."""
+card path, shows no amounts in its card's books section and leaves every money table except the statement drafts
+unchanged. Moves money means posts to the ledger: amounts elsewhere on the card only inform the owner, and a draft
+statement, its lines, a proposed link and a reconcile checkpoint are not postings. The snapshot comes from the schema:
+every table of the books with a money column, and the ledger heads by name; the gate skips the draft tables for every
+action. A scenario lives in its plugin's tests (tests/<plugin>/scenarios.py, NO_MONEY_SCENARIOS), and a write that says
+it moves no money without one fails here."""
 from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import json
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -25,38 +29,122 @@ TESTS = Path(__file__).resolve().parent
 # the ledger tables that hold no money column of their own, named, never inferred: a posting's header (its amounts are in
 # ledger_entry) and each ledger head (a hash and a count)
 LEDGER_NAMED = ("posting", "posting_chain_head", "stock_head")
+# the tables a draft statement lives in, named, never inferred: storing a draft, its lines, a proposed link or a
+# reconcile checkpoint posts nothing, so the gate skips these for every action. No action is named as an exception.
+DRAFT_TABLES = ("bank_statement", "bank_statement_line", "bank_line_link", "bank_reconcile_run")
 
 
-def money_snapshot(engine) -> dict[str, list[str]]:
-    """Every table of these books that has a money column, and each ledger head, all rows in their canonical form."""
+def money_snapshot(engine, leave_out=None) -> dict[str, list[str]]:
+    """Omit only columns declared by the write under test, so its non-money changes can pass.
+
+    Ledger-named tables stay whole, and without exclusions every row stays whole.
+    """
     with engine.connect() as conn:
         tables = [t for t in bk.books_tables(conn)
                   if t.name in LEDGER_NAMED or any(isinstance(c.type, (Money, MoneyText)) for c in t.columns)]
-        return {t.name: bk._dump(conn, t) for t in tables}
+        snapshot = {}
+        for table in tables:
+            excluded = (leave_out or {}).get(table.name, ()) if table.name not in LEDGER_NAMED else ()
+            rows = (json.loads(line) for line in bk._dump(conn, table))
+            snapshot[table.name] = [json.dumps({k: v for k, v in row.items() if k not in excluded},
+                                               separators=(",", ":"), ensure_ascii=False) for row in rows]
+        return snapshot
+
+
+# a removed draft posted nothing: deleting a draft document takes its own rows, and the gate accepts their removal.
+# The draft is the status value, named; a voucher reference is the column, named, that holds a voucher's id (tax_line).
+DRAFT = "draft"
+VOUCHER_REFERENCES = ("voucher_id",)
+# the tables whose removed rows are never accepted, whatever their status, named, never inferred: the ledger and its
+# heads, payables, receivables, bank, stock and allocations
+NEVER_EXEMPT = (*LEDGER_NAMED, "ledger_entry",
+                "supplier_payable", "customer_opening_receivable",
+                "bank_account_detail", "bank_statement", "bank_statement_line", "bank_line_link", "bank_reconcile_run",
+                "stock_goods_received", "stock_item", "stock_layer", "stock_layer_take", "stock_ledger_entry",
+                "stock_voucher", "stock_voucher_line", "stock_warehouse",
+                "customer_opening_allocation", "sales_payment_allocation", "sales_refund_allocation",
+                "supplier_payment_allocation")
+
+
+def _removed_drafts_left_out(engine, before: dict[str, list[str]], after: dict[str, list[str]]) -> dict[str, list[str]]:
+    """`before` without the rows the write removed that, in `before`, were a draft or belonged to one.
+
+    A row is left out only when its primary key is gone from `after` and, in `before`, its status was the draft, or
+    a foreign key or a voucher reference of it named a row whose status was the draft. A changed or added row stays
+    to be compared, and a table of NEVER_EXEMPT keeps every row."""
+    with engine.connect() as conn:
+        tables = {t.name: t for t in bk.books_tables(conn)}
+    rows = {name: [json.loads(line) for line in lines] for name, lines in before.items()}
+    drafts = {name: [r for r in found if r.get("status") == DRAFT] for name, found in rows.items()}
+    draft_ids = {(r.get("company_id"), r["id"]) for found in drafts.values() for r in found if r.get("id")}
+
+    def belongs_to_draft(table, row) -> bool:
+        if row.get("status") == DRAFT:
+            return True
+        if any((row.get("company_id"), row[c]) in draft_ids for c in VOUCHER_REFERENCES if row.get(c)):
+            return True
+        for fk in table.foreign_key_constraints:
+            key = tuple(row.get(e.parent.name) for e in fk.elements)
+            parents = {tuple(p.get(e.column.name) for e in fk.elements) for p in drafts.get(fk.referred_table.name, ())}
+            if None not in key and key in parents:
+                return True
+        return False
+
+    kept = {}
+    for name, lines in before.items():
+        table = tables.get(name)
+        pk = [c.name for c in table.primary_key.columns] if table is not None else []
+        if name in NEVER_EXEMPT or not pk:
+            kept[name] = lines
+            continue
+        remaining = {tuple(r.get(c) for c in pk) for r in map(json.loads, after.get(name, []))}
+        kept[name] = [line for line, row in zip(lines, rows[name])
+                      if not (all(c in row for c in pk) and tuple(row[c] for c in pk) not in remaining
+                              and belongs_to_draft(table, row))]
+    return kept
+
+
+def no_money_snapshot(engine, leave_out=None) -> dict[str, list[str]]:
+    """The money snapshot the no-money gate compares: every money table and head, except the statement drafts."""
+    return {name: rows for name, rows in money_snapshot(engine, leave_out=leave_out).items()
+            if name not in DRAFT_TABLES}
 
 
 def approve_leaves_money(engine, contract: Contract, args: dict, owner_words: str = "") -> None:
-    """Draft the card through the real path, approve it, and require the books' money to be unchanged."""
-    before = money_snapshot(engine)
+    """Draft the card through the real path, approve it, and require no posting: the card's books section carries
+    no amounts, and every money table except the statement drafts is unchanged, but for the rows of a draft it
+    removed (`_removed_drafts_left_out`)."""
+    leave_out = _scenario_updates().get(contract.name, {})
+    before = no_money_snapshot(engine, leave_out=leave_out)
     assert before["posting"] and before["ledger_entry"], "an empty ledger cannot show a write left it unchanged"
     card = approvals.propose(engine, contract, args, owner_words=owner_words or None)
     assert card.status == "card", (card.status, card.text)
-    assert card.card["amounts"] == [], f"{contract.name} says it moves no money, and its card shows amounts"
+    books_amounts = [a for a in card.card["amounts"] if a["where"] == "books"]
+    assert books_amounts == [], f"{contract.name} says it moves no money, and its card's books section shows amounts"
     out = approvals.approve(engine, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text)
-    after = money_snapshot(engine)
+    after = no_money_snapshot(engine, leave_out=leave_out)
+    before = _removed_drafts_left_out(engine, before, after)
     changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
     assert not changed, f"{contract.name} says it moves no money, and it changed {changed}"
 
 
-def _scenarios() -> dict:
+def _scenario_data(attribute) -> dict:
     found = {}
     for path in sorted(TESTS.glob("*/scenarios.py")):
         spec = importlib.util.spec_from_file_location(f"scenarios_{path.parent.name}", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        found.update(getattr(module, "NO_MONEY_SCENARIOS", {}))
+        found.update(getattr(module, attribute, {}))
     return found
+
+
+def _scenarios() -> dict:
+    return _scenario_data("NO_MONEY_SCENARIOS")
+
+
+def _scenario_updates() -> dict:
+    return _scenario_data("NO_MONEY_UPDATES")
 
 
 NO_MONEY = sorted(c.name for c in REGISTRY.contracts.values() if c.effect != "read" and not moves_money(c)) \
@@ -83,7 +171,7 @@ def test_the_snapshot_holds_the_ledger_its_documents_and_the_heads(engine):
 # --- planted writes that say they move no money --------------------------------------------------------------------
 
 class _Act(Input):
-    act: Literal["nothing", "post", "head"]
+    act: Literal["nothing", "post", "head", "item_rate", "item_unit", "payment_status"]
 
 
 def _preview(ctx, inp) -> Preview:
@@ -104,6 +192,16 @@ def _commit(ctx, inp: _Act, key: str) -> Result:
     elif inp.act == "head":
         ctx.conn.execute(update(m.posting_chain_head).where(m.posting_chain_head.c.company_id == ctx.company_id)
                          .values(last_hash="0" * 64))
+    elif inp.act == "item_rate":
+        ctx.conn.execute(update(m.item).where(m.item.c.name == "Copper Wire").values(standard_rate=Decimal("123.45")))
+    elif inp.act == "item_unit":
+        ctx.conn.execute(update(m.item).where(m.item.c.name == "Copper Wire").values(unit="planted"))
+    elif inp.act == "payment_status":
+        from erpclaw_sales.tables import payment
+
+        result = ctx.conn.execute(update(payment).where(payment.c.company_id == ctx.company_id,
+                                  payment.c.status == "submitted").values(status="cancelled"))
+        assert result.rowcount > 0
     return Result("Done.")
 
 
@@ -115,6 +213,8 @@ PLANTED = WriteContract("nomoney_change", "nomoney", "write", "Planted.", _Act, 
 @pytest.fixture
 def planted(engine, monkeypatch):
     install(monkeypatch, engine, plug("nomoney", contracts=[PLANTED]))
+    updates = {**_scenario_updates(), "nomoney_change": _scenario_updates()["change_item"]}
+    monkeypatch.setattr(sys.modules[__name__], "_scenario_updates", lambda: updates)
     return REGISTRY.contracts["nomoney_change"]
 
 
@@ -126,6 +226,24 @@ def test_a_write_that_changes_nothing_passes(engine, planted):
 def test_a_write_that_says_it_moves_no_money_and_writes_the_ledger_fails(engine, planted, act, table):
     with pytest.raises(AssertionError, match=table):
         approve_leaves_money(engine, planted, {"act": act})
+
+
+@pytest.mark.parametrize("act", ["item_rate", "item_unit"])
+def test_a_write_that_changes_item_money_or_ungranted_column_fails(engine, planted, act):
+    with pytest.raises(AssertionError, match="item"):
+        approve_leaves_money(engine, planted, {"act": act})
+
+
+def test_item_rename_does_not_change_money_snapshot(request, engine):
+    args, words = _scenarios()["change_item"](request, engine)
+    leave_out = _scenario_updates()["change_item"]
+    before = money_snapshot(engine, leave_out=leave_out)
+    whole_before = money_snapshot(engine)
+    approve_leaves_money(engine, REGISTRY.contracts["change_item"], args, words)
+    assert money_snapshot(engine, leave_out=leave_out) == before
+    assert money_snapshot(engine)["item"] != whole_before["item"]
+    with engine.connect() as conn:
+        assert conn.execute(select(m.item.c.name).where(m.item.c.name == args["name"])).scalar_one() == args["name"]
 
 
 def test_a_write_that_says_it_moves_no_money_and_issues_stock_fails(engine, monkeypatch):
@@ -148,7 +266,6 @@ def test_a_write_that_says_it_moves_no_money_and_issues_stock_fails(engine, monk
     assert "stock_head" in after
 
 
-
 def approve_setup_leaves_global_money(request, engine):
     """Set up fresh company B while preserving every company's money, including A's populated ledger."""
     args, words = _scenarios()["set_up_company"](request, engine)
@@ -157,15 +274,16 @@ def approve_setup_leaves_global_money(request, engine):
         assert conn.execute(select(m.posting.c.id).where(m.posting.c.company_id != company)).first()
         assert conn.execute(select(m.ledger_entry.c.id).where(m.ledger_entry.c.company_id != company)).first()
         assert conn.execute(select(m.posting.c.id).where(m.posting.c.company_id == company)).first() is None
-    # money_snapshot/_dump read every row globally, without a company filter.
-    before = money_snapshot(engine)
+    # money_snapshot/_dump read every row globally, without a company filter; the gate skips the draft tables.
+    before = no_money_snapshot(engine)
     assert before["posting"] and before["ledger_entry"], "an empty ledger cannot show a write left it unchanged"
     card = approvals.propose(engine, REGISTRY.contracts["set_up_company"], args, company_id=company, owner_words=words)
     assert card.status == "card", (card.status, card.text)
-    assert card.card["amounts"] == []
+    books_amounts = [a for a in card.card["amounts"] if a["where"] == "books"]
+    assert books_amounts == [], "set_up_company says it moves no money, and its card's books section shows amounts"
     out = approvals.approve(engine, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text)
-    after = money_snapshot(engine)
+    after = no_money_snapshot(engine)
     assert before == after, "setting up company B changed the global money snapshot"
     with engine.connect() as conn:
         row = conn.execute(select(m.company).where(m.company.c.id == company)).mappings().one()

@@ -21,6 +21,22 @@ def add_cash_account(request, engine):
     return ({}, "Add a cash account.")
 
 
+def change_customer(request, engine):
+    return {"customer": "Hooli", "city": "York"}, "Change Hooli city to York"
+
+
+def change_supplier(request, engine):
+    from erpclaw_core import masters
+    from erpclaw_core.common import company_ctx
+    with engine.begin() as conn:
+        masters.create_party(company_ctx(conn), "supplier", "Copperline Metals")
+    return {"supplier": "Copperline Metals", "city": "York"}, "Change Copperline Metals city to York"
+
+
+def change_item(request, engine):
+    return {"item": "Copper Wire", "name": "Lakeside Parts"}, "Change Copper Wire name to Lakeside Parts"
+
+
 def set_up_company(request, engine):
     """A second company in the bootstrap's pending state; the demo company retains its real postings."""
     with engine.begin() as conn:
@@ -31,8 +47,8 @@ def set_up_company(request, engine):
             fiscal_year_start_month=None, date_order=None, status="pending", created_at=now()))
         _chart(conn, company)
         ensure_owner(conn, company)
-    return ({"name": "Juniper Trading", "currency": "US dollars", "fiscal_year_start_month": 1, "date_order": "MDY"},
-            "Set up Juniper Trading in US dollars, with a January financial year and month-first dates.")
+    return ({"name": "Juniper Trading", "currency": "USD", "fiscal_year_start_month": 1, "date_order": "MDY", "time_zone": "UTC"},
+            "Set up Juniper Trading in USD, with a January financial year and month-first dates.")
 
 
 def resend_message(request, engine):
@@ -42,8 +58,27 @@ def resend_message(request, engine):
     return {"message": oid}, f"Send message {oid} again"
 
 
-NO_MONEY_SCENARIOS = {"add_customer": add_customer, "add_supplier": add_supplier, "add_cash_account": add_cash_account,
-                      "set_up_company": set_up_company, "resend_message": resend_message}
+def switch_on_plugin(request, engine):
+    from erpclaw_core import plugins
+
+    with engine.begin() as conn:
+        plugins.disable_plugin(conn, "manufacturing")
+    return ({"plugin": "manufacturing"}, "")
+
+
+NO_MONEY_UPDATES = {"change_item": {"item": ("name",)}}
+
+
+def consent_hosted_model(request, engine):
+    from erpclaw_core.hosted_consent import route_fields
+
+    return route_fields("muse", "muse", "muse-spark-1.3", "api.meta.ai"), ""
+
+
+NO_MONEY_SCENARIOS = {"consent_hosted_model": consent_hosted_model, "change_customer": change_customer, "change_supplier": change_supplier,
+                      "change_item": change_item, "add_customer": add_customer, "add_supplier": add_supplier, "add_cash_account": add_cash_account,
+                      "set_up_company": set_up_company, "resend_message": resend_message,
+                      "switch_on_plugin": switch_on_plugin}
 
 
 def record_opening_position(request, engine):
@@ -59,7 +94,48 @@ def record_opening_position(request, engine):
             "Record an opening position with 1234.56 in Bank and 78.91 in Cash on Hand.")
 
 
-MONEY_SCENARIOS = {"record_opening_position": record_opening_position}
+def add_item(request, engine):
+    return ({"name": "Maple Dowel", "price": "12.50", "unit": "each", "kind": "service"},
+            "Add Maple Dowel at 12.50 each as a service item.")
+
+
+def _supplier_with_bill(engine, supplier: str, amount: str, day: str):
+    """A supplier with one submitted home-currency bill; returns the bill's number."""
+    from erpclaw_core import approvals
+    from erpclaw_core.plugins import REGISTRY
+
+    card = approvals.propose(engine, REGISTRY.contracts["add_supplier"], {"name": supplier})
+    out = approvals.approve(engine, card.approval_id, card.digest)
+    assert out.status == "committed", out
+    card = approvals.propose(engine, REGISTRY.contracts["record_bill"],
+                             {"supplier": supplier, "date": day,
+                              "lines": [{"account": "Electricity", "amount": amount}]})
+    out = approvals.approve(engine, card.approval_id, card.digest)
+    assert out.status == "committed", out
+    return out.data["number"]
+
+
+def pay_supplier(request, engine):
+    _supplier_with_bill(engine, "Lakeside Paper Supply", "250.00", "2026-10-16")
+    return ({"supplier": "Lakeside Paper Supply", "amount": "250.00"},
+            "Pay Lakeside Paper Supply 250.00.")
+
+
+def reverse_supplier_payment(request, engine):
+    from erpclaw_core import approvals
+    from erpclaw_core.plugins import REGISTRY
+
+    _supplier_with_bill(engine, "Lakeside Paper Supply", "250.00", "2026-10-16")
+    card = approvals.propose(engine, REGISTRY.contracts["pay_supplier"],
+                             {"supplier": "Lakeside Paper Supply", "amount": "250.00"})
+    out = approvals.approve(engine, card.approval_id, card.digest)
+    assert out.status == "committed", out
+    return ({"payment": out.data["number"]},
+            f"Reverse supplier payment {out.data['number']}.")
+
+
+MONEY_SCENARIOS = {"record_opening_position": record_opening_position, "add_item": add_item,
+                   "pay_supplier": pay_supplier, "reverse_supplier_payment": reverse_supplier_payment}
 
 
 def stored_opening_position(engine, out, before):

@@ -17,7 +17,6 @@
    "schema_hook",
    "read_set",
    "planned",
-   "synonyms",
    "plain",
    "planned_name",
    "amounts"
@@ -97,5 +96,8 @@
    "fn"
   ]
  },
- "note": "The names this version freezes: the contract version, Contract's fields (the card path calls preview(ctx, input), commit(ctx, input, operation_key), read_set(ctx, input); a read calls run(ctx, input); the loader requires find_by_operation_key(ctx, operation_key) of a write), Service's fields, Plugin's fields, Ctx's fields, the manifest's fields, and the signatures of call_service and Ctx.register_check."
+ "note": "The names this version freezes: the contract version, Contract's fields (the card path calls preview(ctx, input), commit(ctx, input, operation_key), read_set(ctx, input); a read calls run(ctx, input); the loader requires find_by_operation_key(ctx, operation_key) of a write), Service's fields, Plugin's fields, Ctx's fields, the manifest's fields, and the signatures of call_service and Ctx.register_check.",
+ "history": [
+  "18 Nov 2026: synonyms removed before the first release (dead field)"
+ ]
 }

@@ -75,58 +75,6 @@ def assert_clean(value, *outputs):
         assert value[:8] not in rendered
 
 
-@pytest.mark.parametrize("secret,target", [
-    ("smtp_password", "company"), ("model_key", "muse"),
-    ("model_key", "qwen3_5_9b_openrouter_primeintellect"),
-    ("model_key", "qwen3_5_9b_openrouter_deepinfra"),
-])
-def test_save_remove_only_audit_metadata(books, memory, sentinel, caplog, capsys, secret, target):
-    from erpclaw_assistant import store as assistant_store
-
-    engine, cid, _, owner, _ = books
-    target = cid if target == "company" else target
-    before = dump_books(engine)
-    assistant = assistant_store._open()
-    try:
-        assistant_before = list(assistant.iterdump())
-    finally:
-        assistant.close()
-    sql = []
-    def capture(conn, cursor, statement, parameters, context, executemany):
-        sql.append((statement, parameters))
-    event.listen(engine, "before_cursor_execute", capture)
-    try:
-        with caplog.at_level(logging.DEBUG):
-            saved = secrets.save_secret(engine, owner, secret, target, sentinel)
-            assert memory.items
-            removed = secrets.remove_secret(engine, owner, secret, target)
-    finally:
-        event.remove(engine, "before_cursor_execute", capture)
-    assert saved == {"saved": True}
-    assert removed == {"removed": True}
-    assert memory.items == {}
-    after = dump_books(engine)
-    old_audit, new_audit = before.pop("audit_log"), after.pop("audit_log")
-    assert before == after
-    added = [r for r in new_audit if r["id"] not in {a["id"] for a in old_audit}]
-    assert {r["action"] for r in added} == {"set_secret", "remove_secret"}
-    assert all(r["actor"] == owner and r["at"] for r in added)
-    assert all(json.loads(r["detail"]) == {"secret": secret, "for": target} for r in added)
-    if secret == "smtp_password":
-        assert all(r["company_id"] == cid for r in added)
-    else:
-        assert len(added) == 2
-    assistant = assistant_store._open()
-    try:
-        assistant_after = list(assistant.iterdump())
-    finally:
-        assistant.close()
-    assert assistant_before == assistant_after
-    captured = capsys.readouterr()
-    assert_clean(sentinel, saved, removed, added, after, assistant_after, sql, caplog.text,
-                 captured, repr(memory), repr(secrets.SecretValue(sentinel)))
-
-
 @pytest.mark.parametrize("operation", ["save", "remove"])
 @pytest.mark.parametrize("secret,target,allowed", [
     ("smtp_password", "first", True), ("smtp_password", "second", False),
@@ -333,16 +281,6 @@ def test_windows_native_byte_limit_refused_before_write(monkeypatch, sentinel):
         store.write("erpclaw-v3-muse", sentinel * 100)
     api.CredWriteW.assert_not_called()
     assert_clean(sentinel, exc.value)
-
-
-def test_profile_destinations_match_existing_readers():
-    from erpclaw_assistant import muse, profiles
-
-    shipped = profiles.load()
-    assert secrets.MODEL_ITEMS["muse"] == muse.MUSE_ITEM_NAME
-    for name, profile in shipped.items():
-        if profile.key_item:
-            assert secrets.MODEL_ITEMS[name] == profile.key_item
 
 
 @pytest.mark.parametrize("platform,expected", [("win32", "_WindowsStore"), ("darwin", "_MacStore"),

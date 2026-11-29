@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-bank"
+version = "0.0.1"
+description = "ERPClaw bank plugin"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core", "ofxparse==0.21", "python-stdnum==2.2"]
+
+[project.entry-points."erpclaw.plugins"]
+bank = "erpclaw_bank:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

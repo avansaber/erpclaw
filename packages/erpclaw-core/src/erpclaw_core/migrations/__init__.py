@@ -1,1 +1,1 @@
-"""Alembic migrations for the core tables (plan section 10: identical on both databases)."""
+"""Alembic migrations for the core tables (identical on both databases)."""

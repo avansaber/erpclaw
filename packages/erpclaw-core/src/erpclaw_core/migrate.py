@@ -43,7 +43,13 @@ CORE_TABLES = ("currency", "company", "fiscal_year", "fiscal_period", "account",
                # revision 0016: principal sign-in and session history
                "principal_sign_in", "principal_session",
                # revision 0017: hosted model consent
-               "hosted_books_consent")
+               "hosted_books_consent",
+               # revision 0019: customer opening receivables
+               "customer_opening_receivable",
+               # revision 0031: tag kinds and values
+               "dimension_type", "dimension_value",
+               # revision 0036: held uploads and document attachments
+               "upload", "attachment")
 
 
 def config(connection: Connection | None = None, *, plugins: bool = True,

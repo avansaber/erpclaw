@@ -9,7 +9,7 @@ from typing import Literal
 from pydantic import ConfigDict, Field, field_validator
 from sqlalchemy import select
 
-from erpclaw_core import approvals, models as m, principals
+from erpclaw_core import approvals, models as m, principals, secrets
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Card, Input, Preview, Result, WriteContract
 from erpclaw_core.outbox import ReadCtx, SenderSnapshot
@@ -17,6 +17,11 @@ from erpclaw_core.outbox import ReadCtx, SenderSnapshot
 from . import smtp, tables
 
 NAME = "update_email_sender"
+# Why a sender card that another person prepared cannot be approved: the commit
+# below refuses any card the owner did not both prepare and approve. Every
+# sender card says so, for the preview cannot know who prepares it; the page
+# and the waiting list then show such a card as not approvable.
+ONLY_OWNER = "Only the owner can approve this, and only on a card the owner prepared."
 _LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _LOCAL = re.compile(r"[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+)*")
 
@@ -102,13 +107,17 @@ def message_sender(ctx: Ctx) -> SenderSnapshot:
 
 def preview_sender(ctx: Ctx, inp: UpdateEmailSender) -> Preview:
     # Read through the same company-scoped read interface as the connector.
-    sender_row(ctx)
-    card = Card("Update email sender", [
+    old = sender_row(ctx)
+    lines = [
         ("From address", inp.from_address), ("Display name", inp.display_name),
         ("SMTP host", inp.smtp_host), ("Port", str(inp.port)), ("Security", inp.security),
         ("Username", inp.username), ("Reply-To", inp.reply_to or "Not set"),
         ("Password", "set" if smtp.company_password(ctx.company_id) else "not set"),
-    ], [], currency=ctx.currency)
+    ]
+    if old is not None and (old["smtp_host"] != inp.smtp_host or old["username"] != inp.username):
+        lines.append(("Password after save",
+                      "Cleared because the host or user changed. Enter it again."))
+    card = Card("Update email sender", lines, [], warnings=[ONLY_OWNER], currency=ctx.currency)
     return Preview(card, approvals.digest(card.as_dict()))
 
 
@@ -132,6 +141,11 @@ def commit_sender(ctx: Ctx, inp: UpdateEmailSender, key: str) -> Result:
     if owner["disabled"] or card["principal_id"] != owner["id"] or card["approved_by"] != owner["id"]:
         raise Refusal("Only the owner may change email sender settings.", "forbidden")
     values = UpdateEmailSender.model_validate(inp.model_dump()).model_dump()
+    old = ctx.conn.execute(select(tables.email_sender).where(
+        tables.email_sender.c.company_id == ctx.company_id)).mappings().first()
+    old = dict(old) if old else None
+    clears = old is not None and (old["smtp_host"] != values["smtp_host"]
+                                  or old["username"] != values["username"])
     # Approval holds the company's read-set/chain locks, including when no
     # sender exists yet. Name each updated column so the runtime-policy audit
     # can derive exactly the privileges this write needs.
@@ -144,8 +158,23 @@ def commit_sender(ctx: Ctx, inp: UpdateEmailSender, key: str) -> Result:
     if changed.rowcount == 0:
         ctx.conn.execute(tables.email_sender.insert().values(
             id=ctx.company_id, company_id=ctx.company_id, **values))
+    if clears:
+        # A new host or user never gets the old password: the owner enters it again.
+        secrets.remove_secret_in_commit(ctx.conn, owner["id"], "smtp_password", ctx.company_id)
+    # The host and user the password belongs to, after any clearing: the password
+    # the next send would use. Without this binding the send refuses.
+    try:
+        mail_secret = smtp.company_password(ctx.company_id)
+    except Exception:
+        mail_secret = None
+    bound = smtp.bind_saved_sender(ctx.company_id, values["smtp_host"], values["username"],
+                                   (old["smtp_host"], old["username"]) if old else None, mail_secret)
+    text = "Email sender settings updated."
+    if not bound:
+        text += (" The record of the host and user the mail password belongs to could not be written,"
+                 " so no mail is sent until a save of these settings writes it.")
     # Core stores this result under its minted key in this same transaction.
-    return Result("Email sender settings updated.", {"company_id": ctx.company_id})
+    return Result(text, {"company_id": ctx.company_id})
 
 
 def find_sender(ctx: Ctx, key: str) -> Result | None:
@@ -162,6 +191,6 @@ def find_sender(ctx: Ctx, key: str) -> Result | None:
 UPDATE_EMAIL_SENDER = WriteContract(
     NAME, "email", "write", "Update the company's email sender settings, with the owner's approval.",
     UpdateEmailSender, preview=preview_sender, commit=commit_sender, find_by_operation_key=find_sender,
-    read_set=sender_read_set, plain="update email sender settings", synonyms=("email settings", "sender settings"),
+    read_set=sender_read_set,
     moves_money=False, no_date_reason={"en": "Changing email settings posts nothing to the books."},
 )

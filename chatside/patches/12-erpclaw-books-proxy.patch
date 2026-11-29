@@ -1,0 +1,857 @@
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 2f64e3ec7b..efa5726e74 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -9,7 +9,7 @@ import { AppProcess } from "@opencode/util/process"
+ import { randomBytes, randomUUID } from "node:crypto"
+ import { Effect, Option, Redacted, Schema } from "effect"
+ import { PersistentPty } from "@opencode/schema/persistent-pty"
+-import { HttpServer } from "effect/http"
++import { HttpServer, HttpServerResponse } from "effect/http"
+ import { NetAddress } from "effect/net"
+ import { Env } from "./env"
+ import { PortOwner } from "./services/port-owner"
+@@ -17,6 +17,7 @@ import { ServiceConfig } from "./services/service-config"
+ import { RetainedImage } from "./services/retained-image"
+ import { ServiceRegistration } from "./services/service-registration"
+ import { RemoteTunnel } from "./services/remote-tunnel"
++import { BooksProxy } from "./services/books-proxy"
+ import { WebUi } from "./services/web-ui"
+ import { databasePath } from "./database-path"
+ 
+@@ -96,7 +97,14 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+             : randomBytes(32).toString("base64url")
+       if (!password) return yield* Effect.fail(new Error("Missing server password"))
+       const instanceID = randomUUID()
+-      const transform = yield* WebUi.handler()
++      // The books proxy wraps outside the web UI: it
++      // answers `/books/...` itself, before chat authentication, and the
++      // books server's own sign-in guards its routes as before. A books
++      // address that names another host stops `serve` here.
++      const webui = yield* WebUi.handler()
++      const books = yield* BooksProxy.handler()
++      const transform = <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
++        books(webui(app))
+       const remote = { urls: [] as ReadonlyArray<string> }
+       const launch = start(
+         {
+diff --git a/packages/cli/src/services/books-proxy.test.ts b/packages/cli/src/services/books-proxy.test.ts
+new file mode 100644
+index 0000000000..cc3ea68b56
+--- /dev/null
++++ b/packages/cli/src/services/books-proxy.test.ts
+@@ -0,0 +1,400 @@
++// Unit tests for the one-origin books proxy.
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import {
++  ADDRESS_NOT_SET,
++  BOOKS_URL_ENV,
++  ALLOW_LIST,
++  allowedMethodFor,
++  answerBooksRequest,
++  checkAllowList,
++  filterCookieHeader,
++  filterRequestHeaders,
++  handler,
++  isBooksRequest,
++  isCleanPath,
++  isLoopbackHost,
++  rawPathOf,
++  rawQueryOf,
++  redactForLog,
++  resolveBooksTarget,
++} from "./books-proxy"
++
++const TOKEN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY0123456789-_"
++
++describe("the allow list", () => {
++  test("holds the JSON routes only, each with its method", () => {
++    expect(ALLOW_LIST).toEqual([
++      { method: "POST", pattern: "/api/sign-in" },
++      { method: "POST", pattern: "/api/sign-out" },
++      { method: "GET", pattern: "/api/me" },
++      { method: "GET", pattern: "/api/waiting" },
++      { method: "GET", pattern: "/api/cards/{token}" },
++      { method: "POST", pattern: "/api/cards/{token}/yes" },
++      { method: "POST", pattern: "/api/cards/{token}/no" },
++      { method: "POST", pattern: "/api/cards/{token}/change" },
++    ])
++  })
++
++  test("each allowed route with its method passes", () => {
++    for (const route of ALLOW_LIST) {
++      const rest = route.pattern.replace("{token}", TOKEN)
++      expect(checkAllowList(rest, route.method)).toBe("allow")
++    }
++  })
++
++  test("the same route with another method is refused as such", () => {
++    expect(checkAllowList("/api/sign-in", "GET")).toBe("method-not-allowed")
++    expect(checkAllowList("/api/sign-out", "GET")).toBe("method-not-allowed")
++    expect(checkAllowList("/api/me", "POST")).toBe("method-not-allowed")
++    expect(checkAllowList("/api/waiting", "POST")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}`, "POST")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}/yes`, "GET")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}/no`, "GET")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}/change`, "GET")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}/yes`, "PUT")).toBe("method-not-allowed")
++  })
++
++  test("every other path is unknown", () => {
++    for (const rest of [
++      "/mcp",
++      "/api/mcp",
++      `/a/${TOKEN}`,
++      "/waiting",
++      "/sign-in",
++      "/api/anything-else",
++      "/api/cards",
++      `/api/cards/${TOKEN}/maybe`,
++      `/api/cards/${TOKEN}/yes/now`,
++      "/api/sign-in/extra",
++      "/health",
++      "/",
++      "",
++    ]) {
++      expect(checkAllowList(rest, "GET")).toBe("not-found")
++      expect(checkAllowList(rest, "POST")).toBe("not-found")
++    }
++  })
++
++  test("allowedMethodFor names the route's method", () => {
++    expect(allowedMethodFor("/api/me")).toBe("GET")
++    expect(allowedMethodFor(`/api/cards/${TOKEN}/no`)).toBe("POST")
++    expect(allowedMethodFor("/api/anything-else")).toBeUndefined()
++  })
++})
++
++describe("raw paths", () => {
++  test("rawPathOf cuts the query and the fragment", () => {
++    expect(rawPathOf("/books/api/me?x=1#y")).toBe("/books/api/me")
++    expect(rawPathOf("/books/api/me")).toBe("/books/api/me")
++    expect(rawPathOf("/books/api/me#y")).toBe("/books/api/me")
++  })
++
++  test("rawQueryOf keeps the query for the upstream request", () => {
++    expect(rawQueryOf("/books/api/me?x=1&y=2")).toBe("?x=1&y=2")
++    expect(rawQueryOf("/books/api/me")).toBe("")
++  })
++
++  test("isBooksRequest matches the prefix only", () => {
++    expect(isBooksRequest("/books")).toBe(true)
++    expect(isBooksRequest("/books/api/me")).toBe(true)
++    expect(isBooksRequest("/bookshelf/api/me")).toBe(false)
++    expect(isBooksRequest("/api/me")).toBe(false)
++  })
++
++  test("isCleanPath refuses encoding, dots and empty segments", () => {
++    expect(isCleanPath("/api/me")).toBe(true)
++    expect(isCleanPath(`/api/cards/${TOKEN}/yes`)).toBe(true)
++    expect(isCleanPath("")).toBe(false)
++    expect(isCleanPath("api/me")).toBe(false)
++    expect(isCleanPath("/")).toBe(false)
++    expect(isCleanPath("/api//me")).toBe(false)
++    expect(isCleanPath("/api/me/")).toBe(false)
++    expect(isCleanPath("//api/me")).toBe(false)
++    expect(isCleanPath("/api/../mcp")).toBe(false)
++    expect(isCleanPath("/api/./me")).toBe(false)
++    expect(isCleanPath("/%2e%2e/mcp")).toBe(false)
++    expect(isCleanPath("/%2E%2E/mcp")).toBe(false)
++    expect(isCleanPath("/api%2fme")).toBe(false)
++    expect(isCleanPath(`/api/cards/${TOKEN}%2fyes`)).toBe(false)
++    expect(isCleanPath("/api\\me")).toBe(false)
++  })
++})
++
++describe("the fixed target", () => {
++  test("loopback addresses pass", () => {
++    for (const raw of [
++      "http://127.0.0.1:8101",
++      "http://127.0.0.1:8101/",
++      "http://localhost:8101",
++      "http://LOCALHOST:8101",
++      "http://[::1]:8101",
++      "http://127.1.2.3:8101",
++      "https://127.0.0.1:8101",
++    ]) {
++      const resolved = resolveBooksTarget(raw)
++      expect("target" in resolved).toBe(true)
++    }
++    expect(resolveBooksTarget("http://127.0.0.1:8101")).toEqual({ target: "http://127.0.0.1:8101" })
++  })
++
++  test("another host is an error", () => {
++    for (const raw of [
++      "http://books.example.com:8101",
++      "http://10.0.0.5:8101",
++      "http://0.0.0.0:8101",
++      "http://[2001:db8::1]:8101",
++      "http://localhost.example.com:8101",
++      "http://localhost.:8101",
++      "http://127.0.0.1.nip.io:8101",
++      "http://user@127.0.0.1:8101",
++    ]) {
++      const resolved = resolveBooksTarget(raw)
++      expect("error" in resolved).toBe(true)
++    }
++    const resolved = resolveBooksTarget("http://books.example.com:8101")
++    expect("error" in resolved && resolved.error).toContain("loopback")
++  })
++
++  test("a malformed setting is an error", () => {
++    for (const raw of ["not-an-address", "ftp://127.0.0.1:8101", "http://127.0.0.1:8101/books", "http://127.0.0.1:8101?x=1"]) {
++      expect("error" in resolveBooksTarget(raw)).toBe(true)
++    }
++  })
++
++  test("no setting is missing, not an error", () => {
++    expect(resolveBooksTarget(undefined)).toEqual({ missing: true })
++    expect(resolveBooksTarget("")).toEqual({ missing: true })
++    expect(resolveBooksTarget("   ")).toEqual({ missing: true })
++  })
++
++  test("isLoopbackHost matches the books server's rule", () => {
++    for (const host of ["127.0.0.1", "127.1.2.3", "localhost", "LOCALHOST", "[::1]", "::1"]) {
++      expect(isLoopbackHost(host)).toBe(true)
++    }
++    for (const host of ["books.example.com", "10.0.0.5", "0.0.0.0", "", "localhost.", "[127.0.0.1]", "user@127.0.0.1"]) {
++      expect(isLoopbackHost(host)).toBe(false)
++    }
++  })
++})
++
++describe("headers", () => {
++  test("the chat session cookie is dropped, the books cookies pass", () => {
++    expect(filterCookieHeader("opencode_session=abc; erpclaw_session=books; erpclaw_csrf=csrf")).toBe(
++      "erpclaw_session=books; erpclaw_csrf=csrf",
++    )
++    expect(filterCookieHeader("opencode_session_4096=abc; erpclaw_session=books")).toBe("erpclaw_session=books")
++    expect(filterCookieHeader("opencode_session=abc")).toBeUndefined()
++    expect(filterCookieHeader("opencode_session_4096=abc")).toBeUndefined()
++    expect(filterCookieHeader(undefined)).toBeUndefined()
++    expect(filterCookieHeader("")).toBeUndefined()
++    // A look-alike name is not the chat cookie.
++    expect(filterCookieHeader("my_opencode_session=x")).toBe("my_opencode_session=x")
++  })
++
++  test("forwarded headers and chat authorization are dropped, the rest passes", () => {
++    const incoming = new Headers({
++      forwarded: "for=1.2.3.4",
++      "x-forwarded-for": "1.2.3.4",
++      "x-forwarded-host": "evil.example",
++      "x-forwarded-proto": "https",
++      "x-real-ip": "1.2.3.4",
++      authorization: "Basic b3BlbmNvZGU6c2VjcmV0",
++      "x-csrf": "csrf-token",
++      "content-type": "application/json",
++      "user-agent": "test",
++    })
++    incoming.set("cookie", "opencode_session_4096=chat; erpclaw_session=books")
++    const out = filterRequestHeaders(incoming)
++    for (const name of ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "authorization"]) {
++      expect(out.get(name)).toBeNull()
++    }
++    expect(out.get("x-csrf")).toBe("csrf-token")
++    expect(out.get("content-type")).toBe("application/json")
++    expect(out.get("user-agent")).toBe("test")
++    expect(out.get("cookie")).toBe("erpclaw_session=books")
++  })
++
++  test("no forwarded header is added", () => {
++    const out = filterRequestHeaders(new Headers({ "x-csrf": "csrf-token" }))
++    const names: Array<string> = []
++    out.forEach((_value, name) => names.push(name))
++    expect(names).toEqual(["x-csrf"])
++  })
++})
++
++describe("redactForLog", () => {
++  test("the token is cut", () => {
++    expect(redactForLog(`GET /books/api/cards/${TOKEN}/yes`)).toBe("GET /books/api/cards/[redacted]/yes")
++    expect(redactForLog(`/api/cards/${TOKEN}`)).toBe("/api/cards/[redacted]")
++  })
++
++  test("other paths pass unchanged", () => {
++    expect(redactForLog("GET /books/api/me")).toBe("GET /books/api/me")
++    expect(redactForLog("GET /books/api/waiting")).toBe("GET /books/api/waiting")
++  })
++})
++
++describe("answerBooksRequest", () => {
++  function recordingFetch(answer: Response) {
++    const calls: Array<{ url: string; init: RequestInit }> = []
++    const impl = (async (url: unknown, init?: RequestInit) => {
++      calls.push({ url: String(url), init: init ?? {} })
++      return answer.clone()
++    }) as typeof fetch
++    return { calls, impl }
++  }
++
++  test("an allowed route passes to the fixed target with its query", async () => {
++    const { calls, impl } = recordingFetch(Response.json({ name: "owner" }))
++    const answered = await answerBooksRequest(
++      "/books/api/me?x=1",
++      "GET",
++      new Headers({ "x-csrf": "csrf-token" }),
++      undefined,
++      "http://127.0.0.1:8101",
++      impl,
++    )
++    expect(answered.status).toBe(200)
++    expect(calls.length).toBe(1)
++    expect(calls[0].url).toBe("http://127.0.0.1:8101/api/me?x=1")
++    expect(calls[0].init.method).toBe("GET")
++    expect((calls[0].init.headers as Headers).get("x-csrf")).toBe("csrf-token")
++  })
++
++  test("a card route passes with the path after /books unchanged", async () => {
++    const { calls, impl } = recordingFetch(Response.json({ state: "waits" }))
++    await answerBooksRequest(
++      `/books/api/cards/${TOKEN}/yes`,
++      "POST",
++      new Headers({ "content-type": "application/json" }),
++      new TextEncoder().encode(JSON.stringify({ version: 1 })).buffer as ArrayBuffer,
++      "http://127.0.0.1:8101",
++      impl,
++    )
++    expect(calls.length).toBe(1)
++    expect(calls[0].url).toBe(`http://127.0.0.1:8101/api/cards/${TOKEN}/yes`)
++  })
++
++  test("refused paths make no request to the books server", async () => {
++    const cases: Array<[string, string, number]> = [
++      ["/books/mcp", "POST", 404],
++      ["/books/api/mcp", "POST", 404],
++      [`/books/a/${TOKEN}`, "GET", 404],
++      ["/books/waiting", "GET", 404],
++      ["/books/sign-in", "GET", 404],
++      ["/books/api/anything-else", "GET", 404],
++      ["/books/../mcp", "POST", 404],
++      ["/books/%2e%2e/mcp", "POST", 404],
++      ["/books/%2E%2E/mcp", "POST", 404],
++      ["/books/api%2fme", "GET", 404],
++      ["/books//api/me", "GET", 404],
++      ["/books/api/me/", "GET", 404],
++      ["/books", "GET", 404],
++      ["/books/", "GET", 404],
++      ["/books/api/me", "POST", 405],
++      ["/books/api/sign-in", "GET", 405],
++      [`/books/api/cards/${TOKEN}/yes`, "GET", 405],
++    ]
++    for (const [url, method, status] of cases) {
++      const { calls, impl } = recordingFetch(Response.json({}))
++      const answered = await answerBooksRequest(url, method, new Headers(), undefined, "http://127.0.0.1:8101", impl)
++      expect(answered.status).toBe(status)
++      expect(calls).toEqual([])
++    }
++  })
++
++  test("a 405 names the allowed method", async () => {
++    const { impl } = recordingFetch(Response.json({}))
++    const answered = await answerBooksRequest("/books/api/me", "POST", new Headers(), undefined, "http://127.0.0.1:8101", impl)
++    expect(answered.status).toBe(405)
++    expect(answered.headers.get("allow")).toBe("GET")
++  })
++
++  test("with no setting every /books request answers 503", async () => {
++    const { calls, impl } = recordingFetch(Response.json({}))
++    for (const url of ["/books/api/me", "/books/mcp", `/books/api/cards/${TOKEN}`]) {
++      const answered = await answerBooksRequest(url, "GET", new Headers(), undefined, undefined, impl)
++      expect(answered.status).toBe(503)
++      expect(await answered.text()).toBe(ADDRESS_NOT_SET)
++    }
++    expect(calls).toEqual([])
++  })
++
++  test("the books answer passes back: status, location, cookies, no access-control headers", async () => {
++    const upstream = new Response(JSON.stringify({ name: "owner" }), {
++      status: 200,
++      headers: {
++        "content-type": "application/json",
++        location: "/waiting",
++        "access-control-allow-origin": "https://evil.example",
++        "access-control-allow-credentials": "true",
++      },
++    })
++    const { impl } = recordingFetch(upstream)
++    const answered = await answerBooksRequest("/books/api/me", "GET", new Headers(), undefined, "http://127.0.0.1:8101", impl)
++    expect(answered.status).toBe(200)
++    expect(answered.headers.get("location")).toBe("/waiting")
++    expect(answered.headers.get("content-type")).toContain("application/json")
++    expect(answered.headers.get("access-control-allow-origin")).toBeNull()
++    expect(answered.headers.get("access-control-allow-credentials")).toBeNull()
++    expect(await answered.json()).toEqual({ name: "owner" })
++  })
++
++  test("set-cookie headers pass back", async () => {
++    const upstream = new Headers({ "content-type": "application/json" })
++    upstream.append("set-cookie", "erpclaw_session=books; Path=/; HttpOnly")
++    upstream.append("set-cookie", "erpclaw_csrf=csrf; Path=/")
++    const { impl } = recordingFetch(new Response("{}", { status: 200, headers: upstream }))
++    const answered = await answerBooksRequest(
++      "/books/api/sign-in",
++      "POST",
++      new Headers({ "content-type": "application/json" }),
++      new TextEncoder().encode("{}").buffer as ArrayBuffer,
++      "http://127.0.0.1:8101",
++      impl,
++    )
++    expect(answered.headers.getSetCookie().length).toBe(2)
++  })
++
++  test("redirects are not followed", async () => {
++    const { calls, impl } = recordingFetch(new Response(null, { status: 302, headers: { location: "/waiting" } }))
++    const answered = await answerBooksRequest("/books/api/sign-in", "POST", new Headers(), undefined, "http://127.0.0.1:8101", impl)
++    expect(answered.status).toBe(302)
++    expect(answered.headers.get("location")).toBe("/waiting")
++    expect(calls[0].init.redirect).toBe("manual")
++  })
++
++  test("an unreachable books server answers 502", async () => {
++    const failing = (async () => {
++      throw new Error("connection refused")
++    }) as unknown as typeof fetch
++    const answered = await answerBooksRequest("/books/api/me", "GET", new Headers(), undefined, "http://127.0.0.1:8101", failing)
++    expect(answered.status).toBe(502)
++  })
++})
++
++describe("handler", () => {
++  test("a setting that names another host stops serve with a clear error", async () => {
++    const before = process.env[BOOKS_URL_ENV]
++    process.env[BOOKS_URL_ENV] = "http://books.example.com:8101"
++    try {
++      const exit = await Effect.runPromiseExit(handler())
++      expect(exit._tag).toBe("Failure")
++    } finally {
++      if (before === undefined) delete process.env[BOOKS_URL_ENV]
++      else process.env[BOOKS_URL_ENV] = before
++    }
++  })
++
++  test("with no setting serve starts", async () => {
++    const before = process.env[BOOKS_URL_ENV]
++    delete process.env[BOOKS_URL_ENV]
++    try {
++      const transform = await Effect.runPromise(handler())
++      expect(typeof transform).toBe("function")
++    } finally {
++      if (before !== undefined) process.env[BOOKS_URL_ENV] = before
++    }
++  })
++})
+diff --git a/packages/cli/src/services/books-proxy.ts b/packages/cli/src/services/books-proxy.ts
+new file mode 100644
+index 0000000000..271f2a90c7
+--- /dev/null
++++ b/packages/cli/src/services/books-proxy.ts
+@@ -0,0 +1,408 @@
++// The one-origin proxy from the chat server to the books server's JSON
++// routes (trust rule 4).
++//
++// The chat server forwards `/books/<route>` to the books server on
++// loopback, with the path after `/books` unchanged. The proxy is dumb:
++// a fixed target from one setting, an allow list of the JSON routes
++// only (each with its method), no forwarded header added, the chat
++// server's own sign-in never passed on, and no log line holding a page
++// token. The chat server's own sign-in does not guard `/books/...`:
++// this transform answers before chat authentication (it wraps outside
++// the web UI transform, which wraps outside the authenticated app),
++// and the books server's own sign-in guards its routes as before.
++import { isIP } from "node:net"
++import { Effect } from "effect"
++import { Cookies, HttpMiddleware, HttpServerRequest, HttpServerResponse } from "effect/http"
++
++export const BOOKS_URL_ENV = "ERPCLAW_BOOKS_URL"
++export const BOOKS_PREFIX = "/books"
++export const ADDRESS_NOT_SET = "the books address is not set"
++export const UPSTREAM_FAILED = "the books server did not answer"
++export const UNREADABLE_REQUEST = "the request could not be read"
++export const NOT_FOUND = "not found"
++export const METHOD_NOT_ALLOWED = "method not allowed"
++
++// The allow list: the books server's JSON routes only, each with its
++// method (`page_routes` in the books server). `{token}` matches one
++// path segment. Every other path or method is refused by the proxy
++// itself, with no request to the books server.
++export interface AllowedRoute {
++  readonly method: string
++  readonly pattern: string
++}
++
++export const ALLOW_LIST: ReadonlyArray<AllowedRoute> = [
++  { method: "POST", pattern: "/api/sign-in" },
++  { method: "POST", pattern: "/api/sign-out" },
++  { method: "GET", pattern: "/api/me" },
++  { method: "GET", pattern: "/api/waiting" },
++  { method: "GET", pattern: "/api/cards/{token}" },
++  { method: "POST", pattern: "/api/cards/{token}/yes" },
++  { method: "POST", pattern: "/api/cards/{token}/no" },
++  { method: "POST", pattern: "/api/cards/{token}/change" },
++]
++
++export type RouteDecision = "allow" | "method-not-allowed" | "not-found"
++
++function routeMatches(pattern: string, rest: string): boolean {
++  const want = pattern.split("/")
++  const got = rest.split("/")
++  if (want.length !== got.length) return false
++  for (let index = 0; index < want.length; index++) {
++    if (want[index] === "{token}") {
++      if (got[index] === "") return false
++      continue
++    }
++    if (want[index] !== got[index]) return false
++  }
++  return true
++}
++
++export function checkAllowList(rest: string, method: string): RouteDecision {
++  let known = false
++  for (const route of ALLOW_LIST) {
++    if (!routeMatches(route.pattern, rest)) continue
++    if (route.method === method) return "allow"
++    known = true
++  }
++  return known ? "method-not-allowed" : "not-found"
++}
++
++export function allowedMethodFor(rest: string): string | undefined {
++  for (const route of ALLOW_LIST) {
++    if (routeMatches(route.pattern, rest)) return route.method
++  }
++  return undefined
++}
++
++// The raw path of a request target: the part before any `?` or `#`.
++// The match runs on the raw target, never on a normalized URL, so an
++// encoded traversal (`%2e%2e`) or a dot segment cannot hide from it.
++export function rawPathOf(url: string): string {
++  const query = url.indexOf("?")
++  const hash = url.indexOf("#")
++  let end = url.length
++  if (query !== -1) end = query
++  if (hash !== -1 && hash < end) end = hash
++  return url.slice(0, end)
++}
++
++export function rawQueryOf(url: string): string {
++  const query = url.indexOf("?")
++  if (query === -1) return ""
++  const hash = url.indexOf("#", query)
++  return url.slice(query, hash === -1 ? url.length : hash)
++}
++
++export function isBooksRequest(rawPath: string): boolean {
++  return rawPath === BOOKS_PREFIX || rawPath.startsWith(BOOKS_PREFIX + "/")
++}
++
++// Whether the path after `/books` is safe to match: no encoding, no
++// backslash, no empty segment (no doubled or trailing slash) and no
++// dot segment. Anything else is refused, never normalized.
++export function isCleanPath(rest: string): boolean {
++  if (!rest.startsWith("/")) return false
++  if (rest.includes("%") || rest.includes("\\")) return false
++  const segments = rest.split("/")
++  for (let index = 1; index < segments.length; index++) {
++    const segment = segments[index]
++    if (segment === "" || segment === "." || segment === "..") return false
++  }
++  return true
++}
++
++function isIPv6Loopback(name: string): boolean {
++  if (isIP(name) !== 6) return false
++  try {
++    const canonical = new URL(`http://[${name}]`).hostname.replace(/^\[|\]$/g, "")
++    return canonical === "::1"
++  } catch {
++    return false
++  }
++}
++
++export function isLoopbackHost(host: string): boolean {
++  const name = host.trim().toLowerCase()
++  // Brackets hold an IPv6 address only: `[127.0.0.1]` is not a host.
++  if (name.startsWith("[") || name.endsWith("]")) {
++    if (!name.startsWith("[") || !name.endsWith("]")) return false
++    return isIPv6Loopback(name.slice(1, -1))
++  }
++  if (name === "localhost") return true
++  const family = isIP(name)
++  if (family === 4) return name.split(".")[0] === "127"
++  if (family === 6) return isIPv6Loopback(name)
++  return false
++}
++
++export type BooksTarget = { readonly missing: true } | { readonly target: string } | { readonly error: string }
++
++// The fixed target from `ERPCLAW_BOOKS_URL`: a loopback http(s) origin
++// only, with no credentials, path, query or fragment. Empty or missing
++// is not an error: `serve` starts and every `/books/...` request then
++// answers 503.
++export function resolveBooksTarget(raw: string | undefined): BooksTarget {
++  const value = (raw ?? "").trim()
++  if (value === "") return { missing: true }
++  let url: URL
++  try {
++    url = new URL(value)
++  } catch {
++    return {
++      error:
++        `${BOOKS_URL_ENV} is ${JSON.stringify(value)}, which is not a valid address ` +
++        `(for example http://127.0.0.1:8101).`,
++    }
++  }
++  if (url.protocol !== "http:" && url.protocol !== "https:") {
++    return { error: `${BOOKS_URL_ENV} is ${JSON.stringify(value)}: the address must start with http:// or https://.` }
++  }
++  if (url.username !== "" || url.password !== "") {
++    return { error: `${BOOKS_URL_ENV} must not hold a username or password.` }
++  }
++  if (!isLoopbackHost(url.hostname)) {
++    return {
++      error:
++        `${BOOKS_URL_ENV} names ${url.hostname}, which is not a loopback address. ` +
++        `The books server is reached on loopback only.`,
++    }
++  }
++  if (url.pathname !== "/" || url.search !== "" || url.hash !== "") {
++    return { error: `${BOOKS_URL_ENV} must name the books server's address only, with no path, query or fragment.` }
++  }
++  return { target: url.origin }
++}
++
++// The chat server's own session cookie: `opencode_session` or
++// `opencode_session_<port>` (the name carries the port). It never
++// reaches the books server; the books cookies pass as they are.
++const CHAT_SESSION_COOKIE = /^opencode_session(?:_[0-9]+)?$/
++
++export function filterCookieHeader(value: string | undefined): string | undefined {
++  if (!value) return undefined
++  const kept: Array<string> = []
++  for (const pair of value.split(";")) {
++    const trimmed = pair.trim()
++    if (trimmed === "") continue
++    const cut = trimmed.indexOf("=")
++    const name = (cut === -1 ? trimmed : trimmed.slice(0, cut)).trim()
++    if (name === "" || CHAT_SESSION_COOKIE.test(name)) continue
++    kept.push(trimmed)
++  }
++  return kept.length > 0 ? kept.join("; ") : undefined
++}
++
++function dropRequestHeader(name: string): boolean {
++  // The proxy adds no forwarded header and drops any incoming one; the
++  // chat server's own Authorization never reaches the books server; the
++  // routing headers are the proxy's own to set.
++  return (
++    name === "forwarded" ||
++    name.startsWith("x-forwarded-") ||
++    name === "x-real-ip" ||
++    name === "authorization" ||
++    name === "host" ||
++    name === "content-length" ||
++    name === "connection" ||
++    name === "keep-alive" ||
++    name === "transfer-encoding" ||
++    name === "upgrade"
++  )
++}
++
++export function filterRequestHeaders(headers: Headers): Headers {
++  const out = new Headers()
++  headers.forEach((value, name) => {
++    if (dropRequestHeader(name)) return
++    if (name === "cookie") {
++      const kept = filterCookieHeader(value)
++      if (kept !== undefined) out.set("cookie", kept)
++      return
++    }
++    out.append(name, value)
++  })
++  return out
++}
++
++function dropResponseHeader(name: string): boolean {
++  // The books server's answers pass back with no `Access-Control-*`
++  // header: the one origin needs none. Hop headers are the proxy's own.
++  return (
++    name === "connection" ||
++    name === "keep-alive" ||
++    name === "transfer-encoding" ||
++    name === "upgrade" ||
++    name === "access-control-allow-origin" ||
++    name.startsWith("access-control-")
++  )
++}
++
++const TOKEN_PATH = /\/api\/cards\/[^/?#\s/]+/g
++
++// A path for the log: the page token cut, never the token itself.
++export function redactForLog(value: string): string {
++  TOKEN_PATH.lastIndex = 0
++  return value.replace(TOKEN_PATH, "/api/cards/[redacted]")
++}
++
++function textResponse(status: number, body: string, headers?: Headers): Response {
++  const out = headers ?? new Headers()
++  out.set("content-type", "text/plain; charset=utf-8")
++  return new Response(body, { status, headers: out })
++}
++
++// The proxy's answer for one `/books/...` request as a plain fetch
++// `Response`. Redirects are never followed: the books server's answer,
++// its status and its `Location` pass as they are.
++export async function answerBooksRequest(
++  rawUrl: string,
++  method: string,
++  headers: Headers,
++  body: ArrayBuffer | undefined,
++  target: string | undefined,
++  fetchImpl: typeof fetch = fetch,
++): Promise<Response> {
++  if (target === undefined) return textResponse(503, ADDRESS_NOT_SET)
++  const rawPath = rawPathOf(rawUrl)
++  const rest = rawPath.slice(BOOKS_PREFIX.length)
++  if (!isCleanPath(rest)) return textResponse(404, NOT_FOUND)
++  const decision = checkAllowList(rest, method)
++  if (decision === "not-found") return textResponse(404, NOT_FOUND)
++  if (decision === "method-not-allowed") {
++    const out = new Headers()
++    const allowed = allowedMethodFor(rest)
++    if (allowed !== undefined) out.set("allow", allowed)
++    return textResponse(405, METHOD_NOT_ALLOWED, out)
++  }
++  const upstream = target + rest + rawQueryOf(rawUrl)
++  let answered: Response
++  try {
++    answered = await fetchImpl(upstream, {
++      method,
++      headers: filterRequestHeaders(headers),
++      body: body === undefined || body.byteLength === 0 ? undefined : body,
++      redirect: "manual",
++    })
++  } catch {
++    return textResponse(502, UPSTREAM_FAILED)
++  }
++  const bytes = await answered.arrayBuffer().catch(() => undefined)
++  if (bytes === undefined) return textResponse(502, UPSTREAM_FAILED)
++  const out = new Headers()
++  answered.headers.forEach((value, name) => {
++    if (name === "set-cookie" || dropResponseHeader(name)) return
++    out.append(name, value)
++  })
++  for (const cookie of answered.headers.getSetCookie()) out.append("set-cookie", cookie)
++  if ((answered.status === 204 || answered.status === 304) && bytes.byteLength === 0) {
++    out.delete("content-length")
++    return new Response(null, { status: answered.status, headers: out })
++  }
++  return new Response(bytes, { status: answered.status, headers: out })
++}
++
++function incomingHeaders(headers: HttpServerRequest.HttpServerRequest["headers"]): Headers {
++  const out = new Headers()
++  for (const [name, value] of Object.entries(headers)) {
++    if (typeof value === "string") out.append(name, value)
++  }
++  return out
++}
++
++type ServedApp = Effect.Effect<HttpServerResponse.HttpServerResponse, never, HttpServerRequest.HttpServerRequest>
++
++// One `/books/...` request inside the server: the proxy answers, with
++// the stock access logger off (it would print the request URL with the
++// page token in it) and one redacted log line for answers of 400 and
++// up. Anything the proxy refuses never reaches the books server, and a
++// body that cannot be read is never forwarded half.
++function serveBooksRequest(rawUrl: string, method: string, headers: Headers, target: string | undefined): ServedApp {
++  return Effect.gen(function* () {
++    if (target === undefined) {
++      yield* HttpMiddleware.withLoggerDisabled(Effect.void)
++      return HttpServerResponse.text(ADDRESS_NOT_SET, { status: 503 })
++    }
++    const rawPath = rawPathOf(rawUrl)
++    const rest = rawPath.slice(BOOKS_PREFIX.length)
++    if (!isCleanPath(rest) || checkAllowList(rest, method) !== "allow") {
++      yield* HttpMiddleware.withLoggerDisabled(Effect.void)
++      const decision = isCleanPath(rest) ? checkAllowList(rest, method) : "not-found"
++      if (decision === "method-not-allowed") {
++        const allowed = allowedMethodFor(rest)
++        return HttpServerResponse.text(METHOD_NOT_ALLOWED, {
++          status: 405,
++          headers: allowed === undefined ? undefined : { allow: allowed },
++        })
++      }
++      return HttpServerResponse.text(NOT_FOUND, { status: 404 })
++    }
++    const request = yield* HttpServerRequest.HttpServerRequest
++    let body: ArrayBuffer | undefined
++    if (method !== "GET" && method !== "HEAD") {
++      body = yield* request.arrayBuffer.pipe(Effect.catch(() => Effect.succeed(undefined)))
++      if (body === undefined) {
++        yield* HttpMiddleware.withLoggerDisabled(Effect.void)
++        yield* Effect.log("Sent HTTP response").pipe(
++          Effect.annotateLogs({
++            "http.method": method,
++            "http.url": redactForLog(rawPath),
++            "http.status": 400,
++          }),
++        )
++        return HttpServerResponse.text(UNREADABLE_REQUEST, { status: 400 })
++      }
++    }
++    const answered = yield* Effect.promise(() => answerBooksRequest(rawUrl, method, headers, body, target)).pipe(
++      Effect.catch(() => Effect.succeed(textResponse(502, UPSTREAM_FAILED))),
++    )
++    const bytes = yield* Effect.promise(() => answered.arrayBuffer()).pipe(
++      Effect.catch(() => Effect.succeed(new ArrayBuffer(0))),
++    )
++    const pairs: Array<[string, string]> = []
++    answered.headers.forEach((value, name) => {
++      if (name !== "set-cookie") pairs.push([name, value])
++    })
++    const cookies = Cookies.fromSetCookie(answered.headers.getSetCookie())
++    yield* HttpMiddleware.withLoggerDisabled(Effect.void)
++    if (answered.status >= 400) {
++      yield* Effect.log("Sent HTTP response").pipe(
++        Effect.annotateLogs({
++          "http.method": method,
++          "http.url": redactForLog(rawPath),
++          "http.status": answered.status,
++        }),
++      )
++    }
++    return HttpServerResponse.raw(new Uint8Array(bytes), {
++      status: answered.status,
++      headers: pairs,
++      cookies,
++    })
++  })
++}
++
++// The transform: `/books/...` is proxied (or refused, or 503s with no
++// setting); every other request runs the wrapped app unchanged.
++export function withBooksProxy<E, R>(
++  app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
++  target: string | undefined,
++): Effect.Effect<HttpServerResponse.HttpServerResponse, E, R | HttpServerRequest.HttpServerRequest> {
++  return Effect.gen(function* () {
++    const request = yield* HttpServerRequest.HttpServerRequest
++    if (!isBooksRequest(rawPathOf(request.url))) return yield* app
++    return yield* serveBooksRequest(request.url, request.method, incomingHeaders(request.headers), target)
++  })
++}
++
++// Wired where `serve` starts: a setting that names another host stops
++// `serve` with a clear error; with no setting `serve` starts and every
++// `/books/...` request answers 503.
++export const handler = Effect.fn("cli.books-proxy.handler")(function* () {
++  const resolved = resolveBooksTarget(process.env[BOOKS_URL_ENV])
++  if ("error" in resolved) return yield* Effect.fail(new Error(resolved.error))
++  const target = "target" in resolved ? resolved.target : undefined
++  return <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) => withBooksProxy(app, target)
++})
++
++export * as BooksProxy from "./books-proxy"

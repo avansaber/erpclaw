@@ -33,6 +33,7 @@
     },
     "on_hand": {
       "@item:part": {
+        "read_set": [["stock_item", "@stock_item:part"]],
         "warehouses": [
           {
             "warehouse": "@wh:tokyo",

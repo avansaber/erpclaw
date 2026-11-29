@@ -15,7 +15,5 @@ build-backend = "hatchling.build"
 
 [tool.uv.sources]
 erpclaw-core = { workspace = true }
-erpclaw-assistant = { workspace = true }
-erpclaw-api = { workspace = true }
 erpclaw-sales = { workspace = true }
 erpclaw-email-folder = { workspace = true }

@@ -20,6 +20,7 @@ class MetricRow:
     label: str
     value: Decimal
     extra: str = ""
+    party_id: str | None = None
 
 
 @dataclass
@@ -35,6 +36,7 @@ class MetricResult:
     method: str = ""
     as_of: bool = False              # balances are "as of" the period end
     asked_end: date | None = None    # set when an as-of period was capped at today
+    supplier_count: int = 0
 
 
 @dataclass
@@ -43,9 +45,7 @@ class Metric:
     title: str
     definition: str
     run: Callable[[Ctx, Period, str | None, str | None], MetricResult]
-    default_period: str = "this year"
     as_of: bool = False   # a balance: never stated as of a date after today
-    synonyms: tuple[str, ...] = ()  # the owner's words for it, for the capability catalogue
     planned: str | None = None  # the release it is planned for; until then it is off (as Contract.planned)
 
 
@@ -72,6 +72,8 @@ def render(r: MetricResult, sh: Shown) -> tuple[str, list[str]]:
     head = f"{r.title}{when}: {value}"
     figures.append(value)
     lines = [head, f"Basis: {r.basis}."]
+    if r.metric == "payables" and not r.rows:
+        lines.append("Nothing outstanding.")
     if r.method:
         lines.append(f"Method: {r.method}.")
     if r.rows:
@@ -80,4 +82,6 @@ def render(r: MetricResult, sh: Shown) -> tuple[str, list[str]]:
             val = _v(x.value, r.unit, sh, "row", x.label)
             figures.append(val)
             lines.append(f"  {x.label.ljust(width)}  {val}{('  ' + x.extra) if x.extra else ''}")
+    if r.metric == "payables" and r.supplier_count > len(r.rows):
+        lines.append(f"{r.supplier_count} suppliers in total; {r.supplier_count - len(r.rows)} omitted.")
     return "\n".join(lines), figures

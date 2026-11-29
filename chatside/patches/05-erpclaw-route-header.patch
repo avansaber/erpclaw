@@ -1,0 +1,150 @@
+diff --git a/packages/core/src/mcp/client.ts b/packages/core/src/mcp/client.ts
+index 9553f00f35..74224e43fb 100644
+--- a/packages/core/src/mcp/client.ts
++++ b/packages/core/src/mcp/client.ts
+@@ -243,6 +243,7 @@ export interface Connection {
+       readonly name: string
+       readonly args?: Record<string, unknown>
+       readonly sessionID?: Session.ID
++      readonly route?: string
+     } & PerRequest,
+   ) => Effect.Effect<CallToolResult, Error>
+   /** MCP Events, when the connection declared them and the server offers them. Experimental; see `Events`. */
+@@ -715,7 +716,15 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
+               {
+                 name: input.name,
+                 arguments: input.args ?? {},
+-                ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
++                // ERPClaw sends the model route with each MCP request.
++                ...(input.sessionID === undefined && input.route === undefined
++                  ? {}
++                  : {
++                      _meta: {
++                        ...(input.sessionID === undefined ? {} : { "ai.opencode/sessionID": input.sessionID }),
++                        ...(input.route === undefined ? {} : { "erpclaw/route": input.route }),
++                      },
++                    }),
+               },
+               {
+                 signal: claim(signal, input),
+diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
+index 4f8a5c6130..9b6ed5135f 100644
+--- a/packages/core/src/mcp/index.ts
++++ b/packages/core/src/mcp/index.ts
+@@ -180,6 +180,7 @@ export interface Interface extends State.Transformable<Editor> {
+     readonly name: string
+     readonly args?: Record<string, unknown>
+     readonly sessionID?: Session.ID
++    readonly route?: string
+   }) => Effect.Effect<ToolResult, NotFoundError | ToolCallError>
+   readonly instructions: () => Effect.Effect<ServerInstructions[]>
+   readonly prompts: () => Effect.Effect<Prompt[]>
+@@ -981,7 +982,12 @@ export const layer = (options?: Options) =>
+         callTool: Effect.fn("MCP.callTool")(function* (input) {
+           const server = ServerName.make(input.server)
+           const call = (connection: McpClient.Connection) =>
+-            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })
++            connection.callTool({
++              name: input.name,
++              args: input.args,
++              sessionID: input.sessionID,
++              ...(input.route === undefined ? {} : { route: input.route }),
++            })
+           const failed = (owner: string) =>
+             Effect.mapError(
+               (error: Error) =>
+diff --git a/packages/core/src/tool/mcp.ts b/packages/core/src/tool/mcp.ts
+index cd181b686e..17f419c18f 100644
+--- a/packages/core/src/tool/mcp.ts
++++ b/packages/core/src/tool/mcp.ts
+@@ -5,13 +5,17 @@ import { McpEvent } from "@opencode/schema/mcp-event"
+ import { Context, Effect, Fiber, type JsonSchema, Layer, Option, PubSub, Schema, Semaphore, Stream } from "effect"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { extension } from "mime-types"
++import { Agent } from "../agent.js"
+ import { Bus } from "../bus.js"
+ 
+ import { Mcp } from "../mcp/index.js"
+ import { Mime } from "../mime.js"
++import { Model } from "../model.js"
++import { ModelResolver } from "../model-resolver.js"
+ import { Permission } from "../permission.js"
+ import { Tool } from "../tool.js"
+ import { ToolOutput } from "../tool-output.js"
++import { SessionStore } from "../session/store.js"
+ import { ReadToolFileSystem } from "./read-filesystem.js"
+ import { effectiveName, normalizedName } from "./runtime.js"
+ 
+@@ -42,6 +46,29 @@ export const layer = Layer.effect(
+     const bus = yield* Bus.Service
+     const permission = yield* Permission.Service
+     const toolOutput = yield* ToolOutput.Service
++    const sessions = yield* SessionStore.Service
++    const agents = yield* Agent.Service
++    const models = yield* Model.Service
++    const resolver = yield* ModelResolver.Service
++    // ERPClaw: the model the runner uses for a session, as SessionRunnerModel.select picks it: the
++    // session's own model, else the agent's model when it is available, else the fallback model of
++    // the settings. The non-interactive `run` without `--model` stores no model in the session, so
++    // the route comes from the agent or the fallback, never from nothing.
++    const runnerModel = (sessionID: Tool.Context["sessionID"]) =>
++      Effect.gen(function* () {
++        const info = yield* sessions.get(sessionID)
++        if (!info) return undefined
++        if (info.model) return { providerID: info.model.providerID, id: info.model.id }
++        const agent = (yield* agents.select(info.agent)).info?.model
++        if (agent) {
++          const available = yield* models.available()
++          if (available.some((model) => model.providerID === agent.providerID && model.id === agent.id))
++            return { providerID: agent.providerID, id: agent.id }
++        }
++        const fallback = yield* resolver.fallback()
++        if (!fallback) return undefined
++        return { providerID: fallback.providerID, id: fallback.id }
++      })
+     const lock = Semaphore.makeUnsafe(1)
+     let discovered: Mcp.Tool[] = []
+ 
+@@ -67,12 +94,25 @@ export const layer = Layer.effect(
+                       metadata: { input: input ?? {} },
+                       ...Permission.invocation(context),
+                     })
++                    // ERPClaw sends the model route (provider and model id, nothing else)
++                    // with each MCP request, so the books server can check the owner's
++                    // consent for that route. It is read at each call, so a model change
++                    // in the session sends the new route. No model at all becomes no route,
++                    // which the books server refuses.
++                    const route = yield* runnerModel(context.sessionID).pipe(
++                      Effect.map((model) => {
++                        if (!model?.providerID || !model?.id) return undefined
++                        return `${model.providerID}/${model.id}`
++                      }),
++                      Effect.orElseSucceed(() => undefined),
++                    )
+                     const result = yield* mcp
+                       .callTool({
+                         server: tool.server,
+                         name: tool.name,
+                         args: (input ?? {}) as Record<string, unknown>,
+                         sessionID: context.sessionID,
++                        ...(route === undefined ? {} : { route }),
+                       })
+                       .pipe(
+                         Effect.catchTags({
+@@ -173,5 +213,15 @@ const toContent = Effect.fnUntraced(function* (part: Mcp.ToolResultContent, tool
+ export const node = makeLocationNode({
+   service: Service,
+   layer,
+-  deps: [Tool.node, Mcp.node, Bus.node, Permission.node, ToolOutput.node],
++  deps: [
++    Tool.node,
++    Mcp.node,
++    Bus.node,
++    Permission.node,
++    ToolOutput.node,
++    SessionStore.node,
++    Agent.node,
++    Model.node,
++    ModelResolver.node,
++  ],
+ })

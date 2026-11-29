@@ -39,10 +39,14 @@ def test_customer_email_requires_one_address(email):
 def test_company_choices_are_not_in_the_models_tool_schema():
     props = SetUpCompany.model_json_schema()["properties"]
     assert "name" in props and "currency" in props
-    assert "fiscal_year_start_month" not in props
-    assert "date_order" not in props
+    assert "fiscal_year_start_month" in props
+    assert "date_order" in props
+    assert "time_zone" in props
+    assert "books_start" in props
     assert SetUpCompany(name="Acme").fiscal_year_start_month is None
     assert SetUpCompany(name="Acme").date_order is None
+    assert SetUpCompany(name="Acme").time_zone is None
+    assert SetUpCompany(name="Acme").books_start is None
 
 
 @pytest.mark.parametrize("unit", ["   ", "\t", "\n"])

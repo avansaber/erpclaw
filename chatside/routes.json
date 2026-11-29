@@ -1,0 +1,63 @@
+{
+  "about": [
+    "The test routes: each route's model, variant, provider standard, address and key by name.",
+    "Read by chatside/settings.py and, with the second file merged in, by the test tools and the stand-in check. A test points ERPCLAW_ROUTES_FILE at another file of this form.",
+    "Each route: name (the --route word), display (the page name), standard (a key of standards), model (provider/id as the chat program names it), variant (the effort the route plays, or null), key (the key's name; the chat program's environment keeps only this key).",
+    "Only where needed: base_url (the provider's address), prices (US dollars per million tokens, only where the chat program's model table has none), model_settings (the chat program's settings for the model), display_variant (the variant that the display name already stands for).",
+    "A route whose provider is not its standard's own (ollama-cloud is not openai-compatible) gets a provider entry in the chat settings with the standard's package, base_url and the key by name.",
+    "The pin knows ollama-cloud/gemma4:31b with its prices ($0.14 input, $0.05 cached, $0.40 output per million; models-dev/snapshot.txt), so the gemma route names no prices.",
+    "A second file beside this one holds each route's key file and the test tools' routes."
+  ],
+  "standards": {
+    "openai-compatible": "@opencode/ai/providers/openai-compatible",
+    "openrouter": "@opencode/ai/providers/openrouter",
+    "anthropic": "@opencode/ai/providers/anthropic-compatible",
+    "google": "@opencode/ai/providers/google"
+  },
+  "routes": [
+    {
+      "name": "openrouter",
+      "display": "Qwen 9B",
+      "standard": "openrouter",
+      "model": "openrouter/qwen/qwen3.5-9b",
+      "variant": null,
+      "key": "OPENROUTER_API_KEY",
+      "model_settings": {"reasoning": {"effort": "low"}}
+    },
+    {
+      "name": "qwen27b",
+      "display": "Qwen 27B",
+      "standard": "openrouter",
+      "model": "openrouter/qwen/qwen3.5-27b",
+      "variant": null,
+      "key": "OPENROUTER_API_KEY",
+      "model_settings": {"reasoning": {"effort": "low"}}
+    },
+    {
+      "name": "gemma",
+      "display": "Gemma 4 31B",
+      "standard": "openai-compatible",
+      "model": "ollama-cloud/gemma4:31b",
+      "variant": null,
+      "base_url": "https://ollama.com/v1",
+      "key": "OLLAMA_API_KEY"
+    },
+    {
+      "name": "haiku",
+      "display": "Claude Haiku 5.5",
+      "standard": "anthropic",
+      "model": "anthropic/claude-haiku-5-5",
+      "variant": "high",
+      "key": "ANTHROPIC_API_KEY"
+    },
+    {
+      "name": "claude",
+      "display": "Claude Sonnet 5.5",
+      "standard": "anthropic",
+      "model": "anthropic/claude-sonnet-5-5",
+      "variant": "high",
+      "display_variant": "high",
+      "key": "ANTHROPIC_API_KEY"
+    }
+  ]
+}

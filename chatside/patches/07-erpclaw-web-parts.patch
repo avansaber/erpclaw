@@ -1,0 +1,99 @@
+diff --git a/packages/app/index.html b/packages/app/index.html
+index 1cec152cd0..b733185d1d 100644
+--- a/packages/app/index.html
++++ b/packages/app/index.html
+@@ -7,7 +7,7 @@
+       content="width=device-width, initial-scale=1, interactive-widget=resizes-content, viewport-fit=cover"
+     />
+     <!-- data-sm lets the MetaProvider replace this pre-load title with the app's <Title> tags. -->
+-    <title data-sm>OpenCode</title>
++    <title data-sm>ERPClaw</title>
+     <link rel="icon" type="image/x-icon" href="%OPENCODE_FAVICON%" />
+     <link rel="apple-touch-icon" sizes="180x180" href="%OPENCODE_APPLE_TOUCH_ICON%" />
+     <link rel="manifest" href="/site.webmanifest" crossorigin="use-credentials" />
+diff --git a/packages/app/manifest.json b/packages/app/manifest.json
+index d3dff469c2..0202c03a5e 100644
+--- a/packages/app/manifest.json
++++ b/packages/app/manifest.json
+@@ -1,6 +1,6 @@
+ {
+-  "name": "OpenCode",
+-  "short_name": "OpenCode",
++  "name": "ERPClaw",
++  "short_name": "ERPClaw",
+   "id": "/",
+   "start_url": "/",
+   "scope": "/",
+diff --git a/packages/app/public/erpclaw-icon-96.png b/packages/app/public/erpclaw-icon-96.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..339fbbf2ac82eee77da5e42962fe9a48caf9f424
+GIT binary patch
+literal 240
+zcmeAS@N?(olHy`uVBq!ia0vp^2_VeD1SE5RJ;(=A+dW+zLn>~)y|a;*K|sJEFj-^D
+zxB15zxRP%;EIObX_lbSSo>xj9J41B6I2ah2SU3a}92y`bkgMX*(8thwZ{8N`FJ~)Z
+z()G-Hqb@0(VFoLO2{r&3Uz7v3G#fgAm>?6nm4HSe%Yy{pAHB1M9cunt=9A~SVJcvD
+hGcYb<;J9#5P1|1Yu$jy$N1zuNJYD@<);T3K0RVMiKBoWx
+
+literal 0
+HcmV?d00001
+
+diff --git a/packages/app/src/app.tsx b/packages/app/src/app.tsx
+index 78083534ac..abf1cf94fc 100644
+--- a/packages/app/src/app.tsx
++++ b/packages/app/src/app.tsx
+@@ -57,7 +57,7 @@ export function AppBaseProviders(
+ ) {
+   return (
+     <MetaProvider>
+-      <Title>OpenCode</Title>
++      <Title>ERPClaw</Title>
+       <Font />
+       <ThemeProvider onThemeApplied={(mode, scheme) => props.onThemeApplied?.(mode, scheme)}>
+         <LanguageProvider locale={props.locale} onNativeTranslations={props.onNativeTranslations}>
+diff --git a/packages/app/src/runtime/platform/web.ts b/packages/app/src/runtime/platform/web.ts
+index 28944b0657..df01876d76 100644
+--- a/packages/app/src/runtime/platform/web.ts
++++ b/packages/app/src/runtime/platform/web.ts
+@@ -28,7 +28,7 @@ export function createWebPlatform(version: string) {
+ 
+       const notification = new Notification(title, {
+         body: description ?? "",
+-        icon: "https://opencode.ai/favicon-96x96-v3.png",
++        icon: "/erpclaw-icon-96.png",
+       })
+ 
+       notification.onclick = () => {
+diff --git a/packages/app/src/session/route.tsx b/packages/app/src/session/route.tsx
+index a0489c0b5c..c4733bbe3e 100644
+--- a/packages/app/src/session/route.tsx
++++ b/packages/app/src/session/route.tsx
+@@ -290,7 +290,7 @@ function SessionDocumentTitle(props: { title: () => string | undefined }) {
+   // Keyed: <Title> reads its text inside a meta effect, which would hit a stale Show accessor once the session is deleted.
+   return (
+     <Show when={props.title()} keyed>
+-      {(value) => <Title>{`${value} · OpenCode`}</Title>}
++      {(value) => <Title>{`${value} · ERPClaw`}</Title>}
+     </Show>
+   )
+ }
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index 0f53c1fc46..faa28687db 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -88,6 +88,16 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+         delete process.env.OPENCODE_PASSWORD
+         delete process.env.OPENCODE_SERVER_PASSWORD
+       }
++      // ERPClaw never serves the chat without a password: one chat server serves one
++      // person, and its password is shared. The terminal program's own servers (service
++      // and stdio modes) keep their credentials; only serve on its own refuses here.
++      if (
++        options.mode === "default" &&
++        (!environmentPassword || Redacted.value(environmentPassword) === "")
++      )
++        return yield* Effect.fail(
++          new Error("Refusing to start the chat server without a password: set OPENCODE_SERVER_PASSWORD."),
++        )
+       const password =
+         options.mode === "service"
+           ? config.password || randomBytes(32).toString("base64url")

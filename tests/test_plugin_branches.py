@@ -149,6 +149,9 @@ def test_uninstall_keeps_the_sales_tables_and_version_row_and_a_reinstall_change
         rows = {t: conn.execute(text(f"SELECT count(*) FROM {t}")).scalar_one()
                 for t in REGISTRY.plugins["sales"].manifest.owned_tables}
     with engine.begin() as conn:
+        uninstall_plugin(conn, "reports")
+        uninstall_plugin(conn, "sales_documents")
+        uninstall_plugin(conn, "year_end")
         uninstall_plugin(conn, "sales")
     assert set(REGISTRY.plugins["sales"].manifest.owned_tables) <= _tables(engine)
     assert sales_head() in _versions(engine) and _installed(engine, "sales") == 0
@@ -162,10 +165,12 @@ def test_an_install_into_books_before_the_plugins_core_revision_is_refused(engin
     drop_everything(engine)
     with engine.begin() as conn:
         upgrade(conn, "0003")
-    with pytest.raises(Refusal, match="needs these books at core revision 0013 or later; they are at 0003"):
+    # sales needs sales_quotes installed first, and sales_quotes itself needs core
+    # revision 0026: the core-revision refusal is reached through that plugin.
+    with pytest.raises(Refusal, match="needs these books at core revision 0026 or later; they are at 0003"):
         with engine.begin() as conn:
-            install_into(conn, REGISTRY.plugins["sales"])
-    assert not {"sales_invoice"} & _tables(engine)
+            install_into(conn, REGISTRY.plugins["sales_quotes"])
+    assert not {"sales_estimate"} & _tables(engine)
 
 
 def _branch(tmp_path, name, body):

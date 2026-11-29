@@ -1,0 +1,113 @@
+"""Reports plugin: one read action over named builders."""
+from __future__ import annotations
+
+import datetime as dt
+import importlib
+import pkgutil
+from typing import Annotated, Literal
+
+from pydantic import BeforeValidator, Field
+
+from erpclaw_core.common import Ctx, Refusal
+from erpclaw_core.contracts import Contract, Input, Result
+from erpclaw_core.core_contracts import MetricPeriod
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, Source
+from erpclaw_core.plugins import Plugin
+
+from . import builders
+from . import shared
+
+
+def _lower_root(v):
+    if isinstance(v, str):
+        return v.lower()
+    return v
+
+
+RootType = Annotated[Literal["asset", "liability", "equity", "income", "expense"],
+                     BeforeValidator(_lower_root)]
+
+
+class GetReport(Input):
+    report: str = Field(description="Which report. One of the listed names.")
+    period: MetricPeriod | None = Field(default=None, description=(
+        "Which dates the report covers: kind this_month, last_month, year (with year) or from_to "
+        "(with start and end). Leave empty for as of today (a balance) or the current financial year to today."))
+    as_of: dt.date | None = Field(default=None, description=(
+        "The date a balance is taken at, YYYY-MM-DD. Leave empty for today."))
+    account: str | None = Field(default=None, description=(
+        "An account number or name to limit the lines to."))
+    party: str | None = Field(default=None, description=(
+        "A customer or supplier name to limit the lines to."))
+    customer: str | None = Field(default=None, description=(
+        "A customer name the report is limited to."))
+    supplier: str | None = Field(default=None, description=(
+        "A supplier name the report is limited to."))
+    root_type: RootType | None = Field(default=None, description="Limit to one root.")
+    page: int | None = Field(default=None, ge=1, description=(
+        "Page number, 500 lines per page. Leave empty for page 1."))
+
+
+REPORTS: dict = {}
+for _, _mod_name, _ in sorted(pkgutil.iter_modules(builders.__path__), key=lambda x: x[1]):
+    _mod = importlib.import_module(f"{__package__}.builders.{_mod_name}")
+    if hasattr(_mod, "REPORT_NAME"):
+        REPORTS[_mod.REPORT_NAME] = _mod
+
+
+REPORT_LABELS = {
+    "profit_and_loss": "Profit and loss: what the business made in a period (sales, costs and net profit)",
+}
+
+
+def _report_hook(schema: dict) -> dict:
+    names = sorted(REPORTS)
+    schema["properties"]["report"]["enum"] = names
+    schema["properties"]["report"]["description"] = "Which report: " + "; ".join(
+        f"{n} = {REPORT_LABELS.get(n, REPORTS[n].TITLE)}" for n in names) + "."
+    return schema
+
+
+def run_report(ctx: Ctx, inp: GetReport) -> Result:
+    if inp.period is not None:
+        shared.resolve_period(ctx, inp)
+    mod = REPORTS.get(inp.report)
+    if mod is None:
+        names = sorted(REPORTS)
+        raise Refusal(
+            f"ERPClaw has no report called {inp.report}. The reports are: {', '.join(names)}. "
+            "Nothing was changed.", "report_unknown")
+    return mod.build(ctx, inp)
+
+
+GET_REPORT = Contract(
+    "get_report", "reports", "read",
+    "Run one named whole report over these books: profit and loss, balance sheet, cash flow, "
+    "trial balance, ledger, aged lists, by customer or supplier. Returns the report with its rows. "
+    "Reads only; answers at once. For a single figure of a period "
+    "(sales, receivables, payables, profit as sales less the cost of goods sold), use get_metric. "
+    "For income, costs and profit of a period, use profit_and_loss. "
+    "A cash or bank balance is this tool (account_balances or balance_sheet); "
+    "net profit is the profit_and_loss report.",
+    GetReport, run=run_report, schema_hook=_report_hook,
+    amounts=("total", "value", "row", "outstanding"),
+)
+
+
+MANIFEST = Manifest(
+    name="reports", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-reports",
+    licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
+    engine=">=0.0.2", after_core_revision="0026",
+    depends={"purchases": ">=0.0.1"},
+    conflicts=[], owned_tables=[], contracts={"get_report": "read"}, calls=[],
+    events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+    capabilities=Capabilities(network=[], files=[]), metrics=[],
+    uses=["sales.open_invoices?", "sales.income_by_customer?",
+          "sales.voucher_numbers?", "purchases.voucher_numbers", "stock.voucher_numbers?",
+          "expenses.voucher_numbers?", "journal.voucher_numbers?", "tax.voucher_numbers?",
+          "transfer.voucher_numbers?", "transactions.voucher_numbers?"],
+)
+PLUGIN = Plugin(
+    manifest=MANIFEST, kind="business-module", contracts=[GET_REPORT],
+    title="Reports", adds="Profit, balance sheet, cash flow and other reports over these books.", sends="",
+)

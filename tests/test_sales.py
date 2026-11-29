@@ -97,14 +97,15 @@ def test_11b_amounts_are_stored_in_currency_form(engine):
     assert raw == "500.00" and led == "500.00"
 
 
-def test_10b_name_inside_extra_words_is_a_confirm_never_a_silent_match(engine):
-    """Masters never match silently inside extra words (the resolution step's rule A): one candidate is a confirm."""
+def test_10b_extra_words_that_match_nothing_are_unknown_never_a_match(engine):
+    """A sent word that matches no word of any name fits nothing (the name rule's step 3): unknown, not a question."""
     from erpclaw_core.masters import find_customer
     with engine.connect() as conn:
         ctx = company_ctx(conn)
         with pytest.raises(Refusal) as e:
             find_customer(ctx, "bill hooli")
-        assert (e.value.code, e.value.options) == ("customer_ambiguous", ["Hooli"])
+        assert e.value.code == "customer_unknown" and e.value.options == []
+        assert e.value.message == "I can't find a customer called 'bill hooli'."
         with pytest.raises(Refusal):
             find_customer(ctx, "hooli and initech")
 

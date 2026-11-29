@@ -5,24 +5,29 @@ Money posts only through the core ledger service. Invoice rows are documents
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
-from decimal import Decimal
-from typing import Callable
+from decimal import Decimal, InvalidOperation
+import re
+from typing import Callable, Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
-from erpclaw_core import ledger, outbox
+from erpclaw_core import ledger, opening_position, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Shown
-from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.contracts import Service, ServiceModel, Shown
+from erpclaw_core.db import metadata
+from erpclaw_core.money import canonical, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.numbering import next_number
+from erpclaw_core.plugins import call_service, enabled_plugins
 
 from . import tables as t
 
 PAYMENT_TERMS_DAYS = 30
 AR, SALES, BANK = "1200", "4100", "1100"
+NO_LINE_TAX = "No tax on any line."
+TAX_OFF_TEXT = "Tax on invoices is not switched on in these books."
 
 
 @dataclass
@@ -34,25 +39,571 @@ class PricedLine:
 
 
 def price_lines(ctx: Ctx, lines: list[tuple[dict, Decimal]],
-                rates: list[Decimal | None] | None = None) -> tuple[list[PricedLine], Decimal]:
-    """Each line at the item's rate, or at the rates given (an order's)."""
+                rates: list[Decimal | None] | None = None,
+                currency: str | None = None) -> tuple[list[PricedLine], Decimal]:
+    """Each line at the item's rate, or at the rates given (an order's, or the rates a foreign invoice states:
+    there is no list price in foreign money). Amounts round at the invoice currency's scale."""
+    ccy = currency or ctx.currency
     out = []
     for n, (item, qty) in enumerate(lines):
         q = to_decimal(qty)
         if q <= 0:
             raise Refusal(f"The quantity for {item['name']} must be more than zero.", "bad_quantity")
         rate = to_decimal(rates[n] if rates is not None and rates[n] is not None else item["standard_rate"])
-        out.append(PricedLine(item, q, rate, quantize(q * rate, ctx.currency)))
+        out.append(PricedLine(item, q, rate, quantize(q * rate, ccy)))
     return out, sum((x.amount for x in out), Decimal("0"))
 
 
+def convert_to_books(ctx: Ctx, foreign: Decimal, invoice_currency: str, rate_spelling: str) -> Decimal:
+    """A foreign amount in books money: round_half_up(foreign x rate) at the books scale, through
+    `currency.convert`, so the card, the stored rows and the posting convert one way."""
+    out = call_service(ctx, "sales", "currency.convert", {
+        "amount": {"value": format(to_decimal(foreign), "f"), "currency": invoice_currency},
+        "rate": rate_spelling, "currency": ctx.currency})
+    return to_decimal(out["value"]["value"])
+
+
+# ---------------------------------------------------------------- invoice taxes
+
+def tax_on(ctx: Ctx) -> bool:
+    """Whether these books work out tax: the tax plugin is enabled here."""
+    return "tax" in enabled_plugins(ctx.conn)
+
+
+def planned_tax() -> Refusal:
+    return Refusal(TAX_OFF_TEXT, "planned", capability="planned.tax")
+
+
+@dataclass
+class TaxedLine:
+    """One document line's tax: its base and one entry per tax (tax_id, name, base, amount)."""
+    base: Decimal
+    taxes: list
+
+
+@dataclass
+class InvoiceTax:
+    """The tax on an invoice's lines, as its card shows and its posting carries it: per line (`by_no`, keyed by
+    the 1-based line number) and per tax (`by_tax`, ordered by name). `total` is what the customer owes
+    (untaxed plus the tax); `excluded` is the tax added on top (price-included taxes stay inside the net).
+    A tax that comes to 0.00 (a 0% rate) stays on its line in `by_no`, so its rows are stored and the document
+    shows it, but not in `by_tax`: it posts no ledger line, and the card's books are the posting."""
+    by_no: dict
+    by_tax: list
+    untaxed: Decimal
+    total: Decimal
+    excluded: Decimal
+    on: bool
+    stored_ids: list
+    rate_ids: list
+
+
+def _clean_names(names) -> list[str]:
+    return [n.strip() for n in (names or []) if n.strip()]
+
+
+def split_discount(ctx: Ctx, nets: list[Decimal], money: Decimal,
+                   currency: str | None = None) -> list[Decimal]:
+    """Each line's share of a creation discount, in line order: cumulative rounding (round(money x prefix/net)),
+    so the shares add to the money exactly and no share leaves its line negative. Shares round at the invoice
+    currency's scale."""
+    ccy = currency or ctx.currency
+    net = sum((to_decimal(n) for n in nets), Decimal(0))
+    money = to_decimal(money)
+    if money == 0 or net == 0:
+        return [quantize(Decimal(0), ccy) for _ in nets]
+    shares, prefix, target = [], Decimal(0), Decimal(0)
+    for n in nets:
+        prefix += to_decimal(n)
+        goal = quantize(money * prefix / net, ccy)
+        shares.append(goal - target)
+        target = goal
+    return shares
+
+
+def creation_discount_ccy(ctx: Ctx, net: Decimal, percent: Decimal | None,
+                        amount, currency: str) -> tuple[Decimal | None, Decimal | None, Decimal]:
+    """A creation-path discount in the invoice currency, for a foreign invoice (no discounts file changes
+    here, so the books-currency `discounts.creation_discount` keeps its shape and the foreign
+    spelling lives here): (percent stored or null, money off or null, total). Exactly one of percent or
+    amount when a discount is given; neither means no discount. 0 < percent < 100 and 0 < amount < net,
+    all in the invoice currency."""
+    from erpclaw_core.money import MoneyError, to_amount
+    net = to_decimal(net)
+    if percent is not None and amount is not None:
+        raise Refusal("Give either discount_percent or discount_amount, not both.", "discount_both")
+    if percent is None and amount is None:
+        return None, None, net
+    if percent is not None:
+        p = to_decimal(percent)
+        if p <= 0 or p >= 100:
+            raise Refusal("The discount percent must be more than 0 and less than 100.", "discount_bad_percent",
+                          field="discount_percent")
+        money = quantize(net * p / 100, currency)
+        if money <= 0:
+            raise Refusal(f"A discount of {fmt_qty(p)}% on {fmt(net, currency)} {currency} comes to nothing "
+                          "at the currency's smallest unit.", "discount_bad_percent", field="discount_percent")
+        if money >= net:
+            raise Refusal(f"The discount ({fmt(money, currency)} {currency}) must be less than the net "
+                          f"({fmt(net, currency)} {currency}).", "discount_exceeds_total",
+                          field="discount_percent")
+        return p, money, net - money
+    try:
+        fixed = to_amount(amount, currency)
+    except MoneyError as e:
+        raise Refusal(f"The discount must be a plain amount in {currency}: {e}.",
+                      "discount_exceeds_total") from None
+    if fixed <= 0:
+        raise Refusal(f"The discount must be more than zero and less than the net "
+                      f"({fmt(net, currency)} {currency}).", "discount_exceeds_total",
+                      field="discount_amount")
+    if fixed >= net:
+        raise Refusal(f"The discount ({fmt(fixed, currency)} {currency}) must be less than the net "
+                      f"({fmt(net, currency)} {currency}).", "discount_exceeds_total",
+                      field="discount_amount")
+    return None, fixed, net - fixed
+
+
+def _price_included(ctx: Ctx, tax_ids: list[str]) -> dict[str, bool]:
+    """Each stored tax's price-included flag, for splitting the added tax from the included one."""
+    if not tax_ids:
+        return {}
+    table = metadata.tables.get("tax_rate")
+    return {r["id"]: bool(r["price_included"]) for r in ctx.conn.execute(select(table).where(
+        table.c.company_id == ctx.company_id, table.c.id.in_(tax_ids))).mappings()}
+
+
+def _by_tax(slots: list[TaxedLine], *, keep_zero: bool = False) -> list[dict]:
+    """Per tax, ordered by name: the taxes the posting carries, one line each. A tax that comes to 0.00 posts
+    nothing (the ledger takes no line without a side), so it is left out unless `keep_zero` (the document's
+    rows)."""
+    agg: dict[str, dict] = {}
+    for slot in slots:
+        for item in slot.taxes:
+            row = agg.setdefault(item["tax_id"], {"tax_id": item["tax_id"], "name": item["name"],
+                                                 "base": Decimal(0), "amount": Decimal(0)})
+            row["base"] += item["base"]
+            row["amount"] += item["amount"]
+    return [agg[k] for k in sorted(agg, key=lambda k: agg[k]["name"]) if keep_zero or agg[k]["amount"] != 0]
+
+
+def has_tax_rows(tax: InvoiceTax | None) -> bool:
+    """Whether a line names a tax that was worked out: its rows are stored, even when every tax came to 0.00."""
+    return tax is not None and any(slot.taxes for slot in tax.by_no.values())
+
+
+def _rate_ids(slots) -> list[str]:
+    """Every tax on the stored lines, 0.00 ones too, sorted: the rate rows a card reads."""
+    return sorted({item["tax_id"] for slot in slots for item in slot.taxes})
+
+
+def plan_invoice_tax(ctx: Ctx, customer_id: str, priced: list, day: date,
+                     nets: list[Decimal], names: list[list[str]],
+                     currency: str | None = None) -> InvoiceTax:
+    """The tax on priced lines at their discounted nets: `tax.compute` when a line names taxes (its refusals pass
+    through; naming taxes while the plugin is off is the planned reply), otherwise today's untaxed plan. An
+    exempt customer computes no tax, whatever was named. `priced` carries the quantities, `nets` the taxable
+    base of each line (net less its discount share), `names` each line's tax names. Bases and amounts round at
+    the invoice currency's scale, so a foreign invoice keeps its tax in its own money."""
+    ccy = currency or ctx.currency
+    on = tax_on(ctx)
+    cleaned = [_clean_names(n) for n in names]
+    if not any(cleaned):
+        untaxed = sum((quantize(n, ccy) for n in nets), Decimal(0))
+        return InvoiceTax({}, [], untaxed, untaxed, Decimal(0), on, [], [])
+    try:
+        out = call_service(ctx, "sales", "tax.compute", {
+            "customer_id": customer_id, "document": "invoice", "date": day.isoformat(),
+            "currency": ccy,
+            "lines": [{"line": n, "net": format(to_decimal(net), "f"),
+                       "quantity": format(to_decimal(p.quantity), "f"), "taxes": tax}
+                      for n, (p, net, tax) in enumerate(zip(priced, nets, cleaned), 1)]})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        raise planned_tax() from None
+    by_no = {}
+    for n, slot in enumerate(out["lines"], 1):
+        by_no[n] = TaxedLine(quantize(to_decimal(slot["base"]), ccy), [
+            {"tax_id": item["tax_id"], "name": item["tax"],
+             "base": quantize(to_decimal(item["base"]), ccy),
+             "amount": quantize(to_decimal(item["amount"]), ccy)} for item in slot["taxes"]])
+    by_tax = _by_tax([by_no[n] for n in sorted(by_no)])
+    included = _price_included(ctx, [item["tax_id"] for item in by_tax])
+    excluded = sum((item["amount"] for item in by_tax if not included.get(item["tax_id"])), Decimal(0))
+    return InvoiceTax(by_no, by_tax, quantize(to_decimal(out["untaxed"]), ccy),
+                      quantize(to_decimal(out["total"]), ccy), excluded, True,
+                      [], [item["tax_id"] for item in _by_tax(list(by_no.values()), keep_zero=True)])
+
+
+def _active_tax_names(ctx: Ctx, table) -> list[str]:
+    """The active sale and both taxes valid today, sorted, each name once: the choices an unmatched tax name on an
+    invoice or a credit note comes back with. A purchase tax is never offered."""
+    rows = ctx.conn.execute(select(table.c.name).where(
+        table.c.company_id == ctx.company_id, table.c.active.is_(True), table.c.kind.in_(("sale", "both")),
+        or_(table.c.start_date.is_(None), table.c.start_date <= ctx.today),
+        or_(table.c.end_date.is_(None), table.c.end_date >= ctx.today))).all()
+    return sorted({row[0] for row in rows})
+
+
+def _tax_accounts(ctx: Ctx, by_tax: list[dict]) -> list[tuple[str, dict]]:
+    """Each tax's liability account id with its totals, ordered by tax name. The account comes from the tax
+    plugin's rate table, read through core's table registry, never an import of its package."""
+    table = metadata.tables.get("tax_rate")
+    if table is None:
+        raise planned_tax()
+    rows = {row["id"]: row for row in ctx.conn.execute(select(table).where(
+        table.c.company_id == ctx.company_id,
+        table.c.id.in_([item["tax_id"] for item in by_tax]))).mappings()}
+    out = []
+    for item in sorted(by_tax, key=lambda item: item["name"]):
+        row = rows.get(item["tax_id"])
+        if row is None:
+            names = _active_tax_names(ctx, table)
+            raise Refusal(f"I can't find a tax called '{item['name']}'.", "tax_unknown", options=names,
+                          field="tax", choices=[{"label": n, "ref": n} for n in names])
+        out.append((row["liability_account_id"], item))
+    return out
+
+
+def output_tax_lines(ctx: Ctx, by_tax: list[dict], *, currency: str | None = None,
+                     rate: Decimal | None = None, functionals: list[Decimal] | None = None) -> list:
+    """One output-tax credit per tax to its own liability account, ordered by tax name. A foreign invoice converts
+    each tax like a sales line: `functionals` carries the converted books figure per tax, in `by_tax` order."""
+    if not by_tax:
+        return []
+    if currency is None or currency == ctx.currency:
+        return [ledger.Line(account_id, credit=item["amount"])
+                for account_id, item in _tax_accounts(ctx, by_tax) if item["amount"] != 0]
+    assert rate is not None and functionals is not None and len(functionals) == len(by_tax)
+    zero = quantize(Decimal(0), ctx.currency)
+    funcs = dict(zip((item["tax_id"] for item in by_tax), functionals))
+    return [ledger.Line(account_id, credit=item["amount"], currency=currency, rate=rate,
+                        functional_debit=zero, functional_credit=funcs[item["tax_id"]])
+            for account_id, item in _tax_accounts(ctx, by_tax) if item["amount"] != 0]
+
+
+def credit_tax_lines(ctx: Ctx, by_tax: list[dict]) -> list:
+    """One tax debit per tax to its own liability account, ordered by tax name: the mirror of an invoice's."""
+    return [ledger.Line(account_id, debit=item["amount"])
+            for account_id, item in _tax_accounts(ctx, by_tax)] if by_tax else []
+
+
+def store_tax_lines(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, owner_type: str,
+                    slots: list[tuple[int, str, TaxedLine]], direction: str, sign: int = 1,
+                    currency: str | None = None) -> None:
+    """The link and report rows for a voucher's taxes, through `tax.store`: once per voucher, in the commit,
+    after the posting. Nothing to store means no call. A credit note stores negated rows (`sign=-1`). A foreign
+    invoice stores its tax in its own money, rows labelled with the invoice currency, as bills do."""
+    taxed = [(no, lid, slot) for no, lid, slot in slots if slot.taxes]
+    if not taxed:
+        return
+    ccy = currency or ctx.currency
+    call_service(ctx, "sales", "tax.store", {
+        "voucher_type": voucher_type, "voucher_id": voucher_id,
+        "posting_date": posting_date.isoformat(), "direction": direction, "currency": ccy,
+        "lines": [{"line_no": no, "line_id": lid, "owner_type": owner_type,
+                   "taxes": [{"tax_id": item["tax_id"],
+                              "base": canonical(sign * item["base"], ccy),
+                              "amount": canonical(sign * item["amount"], ccy)}
+                             for item in slot.taxes]} for no, lid, slot in taxed]})
+
+
+def read_stored_tax(ctx: Ctx, voucher_type: str, voucher_id: str, total: Decimal) -> InvoiceTax | None:
+    """The stored tax of a voucher, read straight from its `tax_line` rows: no recompute, no service call. No
+    rows means no taxes. Names and price-included flags come from the rate table; the untaxed base is the
+    stored total less the stored tax."""
+    line_table = metadata.tables.get("tax_line")
+    if line_table is None:
+        return None
+    rows = [dict(r) for r in ctx.conn.execute(select(line_table).where(
+        line_table.c.company_id == ctx.company_id, line_table.c.voucher_type == voucher_type,
+        line_table.c.voucher_id == voucher_id)).mappings()]
+    if not rows:
+        return None
+    rate_table = metadata.tables.get("tax_rate")
+    info = {r["id"]: r for r in ctx.conn.execute(select(rate_table).where(
+        rate_table.c.company_id == ctx.company_id)).mappings()} if rate_table is not None else {}
+    by_no: dict[int, TaxedLine] = {}
+    for row in sorted((r for r in rows if r["kind"] == "tax"), key=lambda r: (r["line_no"], r["tax_rate_id"])):
+        slot = by_no.setdefault(row["line_no"], TaxedLine(Decimal(0), []))
+        slot.taxes.append({"tax_id": row["tax_rate_id"],
+                           "name": info.get(row["tax_rate_id"], {}).get("name", row["tax_rate_id"]),
+                           "base": to_decimal(row["base"]), "amount": to_decimal(row["amount"])})
+    for slot in by_no.values():
+        slot.taxes.sort(key=lambda item: item["name"])
+        # the line's sales leg: an excluded item's base is the line base; with included tax only,
+        # the first item's base is the line base for the usual one-tax line
+        plain = [item for item in slot.taxes
+                 if not info.get(item["tax_id"], {}).get("price_included")]
+        slot.base = sum((item["base"] for item in (plain[:1] or slot.taxes[:1])), Decimal(0))
+    by_tax = _by_tax([by_no[n] for n in sorted(by_no)])
+    excluded = sum((item["amount"] for item in by_tax
+                    if not info.get(item["tax_id"], {}).get("price_included")), Decimal(0))
+    taxed = sum((item["amount"] for item in by_tax), Decimal(0))
+    return InvoiceTax(by_no, by_tax, to_decimal(total) - taxed, to_decimal(total), excluded, True,
+                      sorted(r["id"] for r in rows), _rate_ids(by_no.values()))
+
+
+class InvoiceTaxIn(ServiceModel):
+    voucher_type: Literal["sales_invoice", "sales_credit_note"]
+    voucher_id: str
+
+
+class InvoiceTaxRow(ServiceModel):
+    name: str
+    base: str
+    amount: str
+    included: bool = False
+    rate: str | None = None
+
+
+class InvoiceTaxOut(ServiceModel):
+    taxes: list[InvoiceTaxRow]
+    untaxed: str
+    total: str
+    currency: str
+
+
+def invoice_tax_fn(ctx: Ctx, inp: InvoiceTaxIn) -> dict:
+    """The stored tax of one invoice or credit note, one row per rate in the
+    invoice currency: `read_stored_tax` as a read service for the documents
+    plugin. Each row also tells whether the tax is included in the price (the
+    rate's `price_included`) and its percent rate (the rate table's `rate`,
+    null for a fixed amount). No rows means no taxes. Credit notes store
+    negated rows, returned here as the positive amounts the document shows."""
+    table = t.invoice if inp.voucher_type == "sales_invoice" else t.credit_note
+    row = ctx.conn.execute(select(table).where(
+        table.c.company_id == ctx.company_id, table.c.id == inp.voucher_id)).mappings().first()
+    if row is None:
+        raise Refusal(f"I can't find invoice '{inp.voucher_id}'.", "invoice_unknown")
+    currency, total = row["currency"], to_decimal(row["total"])
+    stored = read_stored_tax(ctx, inp.voucher_type, inp.voucher_id, total)
+    if stored is None or not has_tax_rows(stored):
+        spelling = canonical(total, currency)
+        return {"taxes": [], "untaxed": spelling, "total": spelling, "currency": currency}
+    # one row per stored rate, a 0% rate too: the document shows every tax the lines carry
+    stored.by_tax = _by_tax([stored.by_no[n] for n in sorted(stored.by_no)], keep_zero=True)
+    rate_table = metadata.tables.get("tax_rate")
+    flags: dict[str, tuple[bool, str | None]] = {}
+    if rate_table is not None:
+        ids = [item["tax_id"] for item in stored.by_tax]
+        if ids:
+            for r in ctx.conn.execute(select(rate_table).where(
+                    rate_table.c.company_id == ctx.company_id,
+                    rate_table.c.id.in_(ids))).mappings():
+                flags[r["id"]] = (bool(r["price_included"]), r["rate"])
+    if inp.voucher_type == "sales_credit_note":
+        positives = [{"name": item["name"], "base": -item["base"], "amount": -item["amount"],
+                      "tax_id": item["tax_id"]} for item in stored.by_tax]
+        untaxed = total - sum((item["amount"] for item in positives), Decimal(0))
+        taxes = [{"name": item["name"], "base": canonical(item["base"], currency),
+                  "amount": canonical(item["amount"], currency),
+                  "included": flags.get(item["tax_id"], (False, None))[0],
+                  "rate": flags.get(item["tax_id"], (False, None))[1]} for item in positives]
+        return {"taxes": taxes, "untaxed": canonical(untaxed, currency),
+                "total": canonical(total, currency), "currency": currency}
+    taxes = [{"name": item["name"], "base": canonical(item["base"], currency),
+              "amount": canonical(item["amount"], currency),
+              "included": flags.get(item["tax_id"], (False, None))[0],
+              "rate": flags.get(item["tax_id"], (False, None))[1]} for item in stored.by_tax]
+    return {"taxes": taxes, "untaxed": canonical(stored.untaxed, currency),
+            "total": canonical(stored.total, currency), "currency": currency}
+
+
+INVOICE_TAX = Service("invoice_tax", "read", InvoiceTaxIn, InvoiceTaxOut, invoice_tax_fn)
+
+
+def exempt_row_id(ctx: Ctx, customer_id: str) -> str | None:
+    """The customer's exemption row, if the books hold one (the compute call reads it too)."""
+    table = metadata.tables.get("tax_exempt_party")
+    if table is None:
+        return None
+    return ctx.conn.execute(select(table.c.id).where(
+        table.c.company_id == ctx.company_id, table.c.customer_id == customer_id)).scalar_one_or_none()
+
+
+@dataclass
+class CreditTax:
+    """The tax a credit note takes off: per credit line (`lines`, in pick order), per tax (`by_tax`, ordered by
+    name) and the tax total. Each credited line copies its invoice line's stored taxes, pro-rated by quantity
+    with cumulative rounding, so partial credits add to the invoice line's tax exactly."""
+    lines: list
+    by_tax: list
+    total: Decimal
+    stored_ids: list
+    rate_ids: list
+
+
+def _charged_tax_ids(ctx: Ctx, inv: dict) -> set[str] | None:
+    """Tax ids the invoice's posting charged: those whose liability account it carries. None when the invoice
+    posted nothing. Report rows alone never prove a charge: an untaxed invoice keeps a two-line posting even
+    when `tax_line` rows were seeded for it afterwards."""
+    posting_id = ctx.conn.execute(select(m.posting.c.id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == "sales_invoice",
+        m.posting.c.voucher_id == inv["id"])).scalar_one_or_none()
+    if posting_id is None:
+        return None
+    rate_table = metadata.tables.get("tax_rate")
+    if rate_table is None:
+        return set()
+    liabilities = {r["id"]: r["liability_account_id"] for r in ctx.conn.execute(select(rate_table).where(
+        rate_table.c.company_id == ctx.company_id)).mappings()}
+    if not liabilities:
+        return set()
+    posted = set(ctx.conn.execute(select(m.ledger_entry.c.account_id).where(
+        m.ledger_entry.c.posting_id == posting_id)).scalars())
+    return {tid for tid, aid in liabilities.items() if aid in posted}
+
+
+def plan_credit_tax(ctx: Ctx, inv: dict, picked: list, so_far: dict) -> CreditTax:
+    """What a credit note takes off in tax: for each pick (position, invoice line, quantity), its invoice
+    line's stored taxes pro-rated by quantity, less what earlier credit notes (and this note's earlier lines)
+    already took back. Never recomputes: posted rates keep their meaning. Only taxes the invoice's posting
+    charged are credited, no more."""
+    line_table = metadata.tables.get("tax_line")
+    if line_table is None:
+        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+    stored = [dict(r) for r in ctx.conn.execute(select(line_table).where(
+        line_table.c.company_id == ctx.company_id, line_table.c.voucher_type == "sales_invoice",
+        line_table.c.voucher_id == inv["id"])).mappings()]
+    if not stored:
+        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+    charged = _charged_tax_ids(ctx, inv)
+    if not charged:
+        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+    rate_table = metadata.tables.get("tax_rate")
+    names = dict(ctx.conn.execute(select(rate_table.c.id, rate_table.c.name).where(
+        rate_table.c.company_id == ctx.company_id)).all()) if rate_table is not None else {}
+    per_line: dict[int, list] = {}
+    for row in sorted((r for r in stored if r["kind"] == "tax"),
+                      key=lambda r: (r["line_no"], r["tax_rate_id"])):
+        if row["tax_rate_id"] not in charged:
+            continue
+        per_line.setdefault(row["line_no"], []).append({
+            "tax_id": row["tax_rate_id"], "name": names.get(row["tax_rate_id"], row["tax_rate_id"]),
+            "base": to_decimal(row["base"]), "amount": to_decimal(row["amount"])})
+    if not any(per_line.values()):
+        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+    credited_base: dict[tuple[str, str], Decimal] = {}
+    credited_tax: dict[tuple[str, str], Decimal] = {}
+    cn, cnl = t.credit_note, t.credit_note_line
+    for row in ctx.conn.execute(select(
+            cnl.c.invoice_line_id, line_table.c.tax_rate_id, line_table.c.kind,
+            line_table.c.amount).select_from(line_table).join(
+            cn, (cn.c.company_id == line_table.c.company_id) & (cn.c.id == line_table.c.voucher_id)).join(
+            cnl, (cnl.c.company_id == cn.c.company_id) & (cnl.c.credit_note_id == cn.c.id)
+            & (cnl.c.line_no == line_table.c.line_no)).where(
+            line_table.c.company_id == ctx.company_id, line_table.c.voucher_type == "sales_credit_note",
+            cn.c.invoice_id == inv["id"])).mappings():
+        # credit notes store negated rows: what came back is the negation
+        back = credited_base if row["kind"] == "base" else credited_tax
+        key = (row["invoice_line_id"], row["tax_rate_id"])
+        back[key] = back.get(key, Decimal(0)) - to_decimal(row["amount"])
+    taken_qty: dict[str, Decimal] = {}
+    taken_base: dict[tuple[str, str], Decimal] = {}
+    taken_tax: dict[tuple[str, str], Decimal] = {}
+    out = []
+    for _, ln, qty in picked:
+        q_inv = to_decimal(ln["quantity"])
+        before_q = so_far[ln["id"]][0] + taken_qty.get(ln["id"], Decimal(0))
+        taken_qty[ln["id"]] = before_q + qty
+        slot: list = []
+        for item in per_line.get(ln["line_no"] if ln["line_no"] is not None else -1, []):
+            key = (ln["id"], item["tax_id"])
+            base = quantize(item["base"] * (before_q + qty) / q_inv, ctx.currency) - (
+                credited_base.get(key, Decimal(0)) + taken_base.get(key, Decimal(0)))
+            amount = quantize(item["amount"] * (before_q + qty) / q_inv, ctx.currency) - (
+                credited_tax.get(key, Decimal(0)) + taken_tax.get(key, Decimal(0)))
+            taken_base[key] = taken_base.get(key, Decimal(0)) + base
+            taken_tax[key] = taken_tax.get(key, Decimal(0)) + amount
+            slot.append({"tax_id": item["tax_id"], "name": item["name"], "base": base, "amount": amount})
+        slot.sort(key=lambda item: item["name"])
+        out.append(TaxedLine(sum((item["base"] for item in slot[:1]), Decimal(0)), slot))
+    by_tax = _by_tax(out)
+    return CreditTax(out, by_tax, sum((item["amount"] for item in by_tax), Decimal(0)),
+                     sorted(r["id"] for r in stored), sorted({i["tax_id"] for i in by_tax}))
+
+
+def next_credit_note_number(ctx: Ctx, posting_date: date) -> str:
+    """The next number of the shared credit-note series (taxed and untaxed credits are one series).
+    The only caller of next_number with "CN"."""
+    return next_number(ctx, "CN", posting_date)
+
+
+def credit_taxed(ctx: Ctx, plan, operation_key: str | None) -> dict:
+    """A taxed credit note's commit: the stock returns, the mirror posting and the invoice's outstanding.
+
+    It writes what `stock_sales.credit` writes (the credit note, its lines, one return per issue, the
+    outstanding conditional on the read) but posts the mirror of a taxed invoice — sales debit for the
+    untaxed credit, one liability debit per tax, receivable credit for the whole — then stores the
+    negated link and report rows. Untaxed credits keep calling `stock_sales.credit` untouched; no
+    stock file changes here, so the taxed path lives here."""
+    from . import stock_sales as ss
+
+    inv = plan.invoice
+    number = next_credit_note_number(ctx, plan.when)
+    ledger.lock_chain(ctx)
+    cid = new_id()
+    ctx.conn.execute(t.credit_note.insert().values(
+        id=cid, company_id=ctx.company_id, number=number, invoice_id=inv["id"], customer_id=inv["customer_id"],
+        posting_date=plan.when, currency=ctx.currency, total=plan.total, operation_key=operation_key,
+        created_at=now()))
+    stock_lines: list[ledger.Line] = []
+    stored: list[tuple[int, str, object]] = []
+    for k, cl in enumerate(plan.lines, 1):
+        lid = new_id()
+        ctx.conn.execute(t.credit_note_line.insert().values(
+            id=lid, company_id=ctx.company_id, credit_note_id=cid, currency=ctx.currency, line_no=k,
+            invoice_line_id=cl.invoice_line["id"], item_id=cl.item["id"], quantity=cl.qty,
+            rate=cl.invoice_line["rate"], amount=cl.amount))
+        slot = plan.line_taxes[k - 1] if getattr(plan, "line_taxes", None) else None
+        stored.append((k, lid, slot))
+        for p in cl.parts:
+            out = ss.stock(ctx, "return_in", voucher_type="sales_credit_note", voucher=cid,
+                           posting_date=plan.when.isoformat(),
+                           original={"voucher": p.voucher_id, "line": p.stock_line}, qty=fmt_qty(p.qty))
+            stock_lines += ss.lines_of(out["ledger_lines"])
+            ctx.conn.execute(t.credit_note_return.insert().values(
+                id=new_id(), company_id=ctx.company_id, credit_note_line_id=lid, currency=ctx.currency,
+                original_voucher_type=p.voucher_type, original_voucher_id=p.voucher_id, original_line=p.stock_line,
+                warehouse_id=p.warehouse, quantity=p.qty, cost=to_decimal(out["cost"]),
+                stock_entry_id=out["entry_id"]))
+    lines = [ledger.Line(plan.returns_account["id"], debit=plan.untaxed),
+             *credit_tax_lines(ctx, plan.by_tax),
+             ledger.Line(ledger.account_by_number(ctx, AR)["id"], credit=plan.total,
+                         party_id=plan.customer["id"]),
+             *ss.summed(stock_lines)]
+    ledger.post(ctx, plan.when, "sales_credit_note", cid, lines)
+    store_tax_lines(ctx, "sales_credit_note", cid, plan.when, "sales_credit_note_line",
+                    [(k, lid, slot) for k, lid, slot in stored if slot is not None and slot.taxes], "out", sign=-1)
+    res = ctx.conn.execute(t.invoice.update().where(
+        t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],
+        t.invoice.c.functional_outstanding == inv["functional_outstanding"]).values(
+        outstanding=plan.outstanding,
+        functional_outstanding=to_decimal(inv["functional_outstanding"]) - plan.total,
+        status=plan.status))
+    if res.rowcount != 1:
+        raise Refusal("That invoice changed while the credit note was being saved; nothing was saved.", "conflict")
+    audit(ctx, "create_credit_note", "sales_credit_note", cid, detail={"number": number, "total": str(plan.total),
+                                                                      "invoice": inv["number"]})
+    return {"id": cid, "number": number}
+
+
 def invoice_email(customer: dict, number: str, priced: list[PricedLine], total: Decimal, due: date,
-                  ctx: Ctx, *, shown: Shown | None = None) -> tuple[str, str]:
+                  ctx: Ctx, *, shown: Shown | None = None, currency: str | None = None) -> tuple[str, str]:
     """One text builder for the card's template and the allocated invoice's message.
 
     Record logical lines while building them, so newlines in customer/item data
     cannot shift the card's money records onto a different line.
+
+    Every figure is in the invoice's `currency` (the books currency when not
+    given), at that currency's scale, and the total names it. A card
+    records a figure as its amount only when the card's currency is the
+    invoice's: a foreign figure is shown, never recorded as books money.
     """
+    ccy = currency or ctx.currency
+    record = shown if shown is not None and shown.currency == ccy else None
     subject = f"Invoice {number} from {ctx.company_name}"
     if shown is not None:
         shown.line("Email subject", subject)
@@ -66,12 +617,12 @@ def invoice_email(customer: dict, number: str, priced: list[PricedLine], total: 
     for value in (f"Hello {customer['name']},", "", f"Please find invoice {number} below.", ""):
         line(value)
     for p in priced:
-        rate = shown.unit_price(p.rate) if shown is not None else fmt_rate(p.rate, ctx.currency)
-        amount = shown.amount(p.amount) if shown is not None else fmt(p.amount, ctx.currency)
+        rate = record.unit_price(p.rate) if record is not None else fmt_rate(p.rate, ccy)
+        amount = record.amount(p.amount) if record is not None else fmt(p.amount, ccy)
         line(f"  {fmt_qty(p.quantity)} x {p.item['name']} @ {rate} = {amount}")
     line("")
-    total_text = shown.amount(total) if shown is not None else fmt(total, ctx.currency)
-    for value in (f"Total: {total_text} {ctx.currency}", f"Due: {due:%d %b %Y}", "",
+    total_text = record.amount(total) if record is not None else fmt(total, ccy)
+    for value in (f"Total: {total_text} {ccy}", f"Due: {due:%d %b %Y}", "",
                   f"Thank you, {ctx.company_name}"):
         line(value)
     return subject, "\n".join(body_lines)
@@ -86,28 +637,62 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
                    warehouses: list[str | None] | None = None, order: dict | None = None, *,
                    sender: outbox.SenderSnapshot | None = None,
                    email_check: Callable[[], None] | None = None,
-                   rates: list[Decimal | None] | None = None) -> dict:
+                   rates: list[Decimal | None] | None = None,
+                   discount_percent: Decimal | None = None, discount_amount=None,
+                   line_taxes: list[list[str]] | None = None,
+                   currency: str | None = None, rate_spelling: str | None = None,
+                   recurring_run_id: str | None = None) -> dict:
     """Save the invoice as a draft with its lines, then, unless a draft was asked for, submit it in the
     same transaction (the database admits lines only into a draft). A stock line keeps the id of the warehouse the
     owner named, if any (`warehouses`: resolved ids, never the owner's words). From an order, the lines are what its deliveries hold uninvoiced, worked out under the order's
-    lock (the number, the chain head, then the order: the engine's one lock order), each covering its deliveries."""
+    lock (the number, the chain head, then the order: the engine's one lock order), each covering its deliveries.
+    A creation discount (`discount_percent` or `discount_amount`, never both) is taken off the lines' net; the
+    stored total is the reduced total, and the lines keep their net amounts. `line_taxes` names each line's taxes
+    in line order (an order's lines carry none): the taxable base of a line is its net less its discount share,
+    the stored total is the compute's total, and the link and report rows are stored after the posting (for a
+    draft, at its creation). A foreign invoice (`currency`, with its resolved `rate_spelling`) prices, discounts
+    and taxes in its own money and stores its rate with its converted books figures."""
     from . import stock_sales as ss
+    from . import discounts as discounts
 
+    inv_ccy = currency or ctx.currency
+    home = inv_ccy == ctx.currency
     number = next_number(ctx, "INV", posting_date)
     cover = None
     if order is not None:
         ledger.lock_chain(ctx)
         cover = ss.plan_order_invoice(ctx, ss.lock_order(ctx, order["id"]))
         lines = [(b.item, b.qty) for b in cover.lines]
-        priced, total = price_lines(ctx, lines, [b.order_line["rate"] for b in cover.lines])
+        priced, net = price_lines(ctx, lines, [b.order_line["rate"] for b in cover.lines], inv_ccy)
     else:
-        priced, total = price_lines(ctx, lines, rates)
+        priced, net = price_lines(ctx, lines, rates, inv_ccy)
+    if home:
+        stored_percent, stored_amount, total = discounts.creation_discount(ctx, net, discount_percent,
+                                                                           discount_amount)
+    else:
+        stored_percent, stored_amount, total = creation_discount_ccy(ctx, net, discount_percent, discount_amount,
+                                                                     inv_ccy)
+    names = [[] for _ in priced] if cover is not None else [
+        _clean_names(line_taxes[n] if line_taxes is not None and n < len(line_taxes) else []) for n in range(len(priced))]
+    discounted = [p.amount - share for p, share in zip(
+        priced, split_discount(ctx, [p.amount for p in priced], stored_amount or Decimal(0), inv_ccy))]
+    tax = plan_invoice_tax(ctx, customer["id"], priced, posting_date, discounted, names, inv_ccy)
+    if tax.by_tax:
+        total = tax.total
+    rate_value = None if home or rate_spelling is None else to_decimal(rate_spelling)
+    functional_total = total if home else convert_to_books(ctx, total, inv_ccy, rate_spelling or "")
     inv_id = new_id()
     due = posting_date + timedelta(days=PAYMENT_TERMS_DAYS)
-    ctx.conn.execute(t.invoice.insert().values(
+    _invoice_values = dict(
         id=inv_id, company_id=ctx.company_id, number=number, customer_id=customer["id"],
-        posting_date=posting_date, due_date=due, currency=ctx.currency, total=total, outstanding=_zero(ctx),
-        status="draft", operation_key=operation_key, created_at=now()))
+        posting_date=posting_date, due_date=due, currency=inv_ccy, total=total,
+        outstanding=quantize(Decimal(0), inv_ccy), rate=rate_value, functional_currency=ctx.currency,
+        functional_total=functional_total, functional_outstanding=_zero(ctx),
+        discount_percent=stored_percent, discount_amount=stored_amount,
+        status="draft", operation_key=operation_key, created_at=now())
+    if "recurring_run_id" in t.invoice.c:
+        _invoice_values["recurring_run_id"] = recurring_run_id
+    ctx.conn.execute(t.invoice.insert().values(**_invoice_values))
     # a line's kind is what it was sold as: the item's kind now, or, for a line billing an order's deliveries, the
     # kind they were delivered as (an item delivered as a service and made a stock item since moved no stock)
     kinds = [p.item["kind"] for p in priced] if cover is None else [b.kind for b in cover.lines]
@@ -115,30 +700,36 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
     for n, p in enumerate(priced):
         line_ids.append(new_id())
         ctx.conn.execute(t.invoice_line.insert().values(
-            id=line_ids[-1], company_id=ctx.company_id, invoice_id=inv_id, currency=ctx.currency,
+            id=line_ids[-1], company_id=ctx.company_id, invoice_id=inv_id, currency=inv_ccy,
             item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount, line_no=n + 1,
             named_warehouse_id=(warehouses or [None] * len(priced))[n], item_kind=kinds[n]))
     if cover is not None:
         ss.record_order_cover(ctx, cover, line_ids)
     if submit:
-        submit_draft(ctx, inv_id, None, audited=False)
+        submit_draft(ctx, inv_id, None, audited=False, invoice_tax=tax if has_tax_rows(tax) else None)
+    elif has_tax_rows(tax):
+        store_tax_lines(ctx, "sales_invoice", inv_id, posting_date, "sales_invoice_line",
+                        [(n, lid, tax.by_no[n]) for n, lid in enumerate(line_ids, 1)], "out",
+                        currency=inv_ccy)
     if cover is not None:
         ss.set_order_status(ctx, cover.order)
     queued_to = None
-    if email:
-        subject, body = invoice_email(customer, number, priced, total, due, ctx)
+    # A draft is never emailed, whatever the caller asked: submit it, then email it.
+    if email and submit:
+        subject, body = invoice_email(customer, number, priced, total, due, ctx, currency=inv_ccy)
     # Run on both send paths, after invoice writes and immediately before queueing.
     # A changed approval rolls these writes and the allocated number back too.
     if email_check is not None:
         email_check()
-    if email:
+    if email and submit:
         outbox.enqueue(ctx, "send_message", customer["email"], subject, body, operation_key,
                        sender=sender, attachments=())
         queued_to = customer["email"]
     audit(ctx, "submit_invoice" if submit else "save_draft_invoice", "sales_invoice", inv_id,
           detail={"number": number, "total": str(total)})
     return {"id": inv_id, "number": number, "total": total, "due": due, "submitted": submit,
-            "email_to": queued_to}
+            "email_to": queued_to, "currency": inv_ccy,
+            "rate": None if home else rate_spelling, "functional_total": functional_total}
 
 
 def invoice_lines(ctx: Ctx, inv_id: str) -> list[dict]:
@@ -148,8 +739,10 @@ def invoice_lines(ctx: Ctx, inv_id: str) -> list[dict]:
     ).order_by(t.invoice_line.c.line_no.asc().nulls_last(), t.invoice_line.c.id)).mappings()]
 
 
-def check_draft(ctx: Ctx, inv: dict) -> list[dict]:
-    """The refusals before a draft is submitted; returns its lines."""
+def check_draft(ctx: Ctx, inv: dict, invoice_tax: InvoiceTax | None = None) -> list[dict]:
+    """The refusals before a draft is submitted; returns its lines. With tax (`invoice_tax`: the computed plan
+    on the create-and-submit path, the stored rows on a later submit), the lines less the discount plus the
+    added tax add to the stored total; without it the lines add to the net, not to the stored (reduced) total."""
     if inv["company_id"] != ctx.company_id:
         raise Refusal("That invoice belongs to another company.", "invoice_unknown")
     if inv["status"] != "draft":
@@ -157,24 +750,75 @@ def check_draft(ctx: Ctx, inv: dict) -> list[dict]:
                       "not_a_draft")
     ledger.open_period(ctx, inv["posting_date"])
     lines = invoice_lines(ctx, inv["id"])
-    if not lines or sum((ln["amount"] for ln in lines), Decimal(0)) != inv["total"]:
+    net = sum((ln["amount"] for ln in lines), Decimal(0))
+    added = invoice_tax.excluded if invoice_tax is not None and invoice_tax.by_tax else Decimal(0)
+    if not lines or net - (inv["discount_amount"] or Decimal(0)) + added != inv["total"]:
         raise Refusal(f"{inv['number']}'s lines do not add up to its total, so it can't be submitted.",
                       "lines_differ")
     return lines
 
 
-def invoice_posting_lines(ctx: Ctx, customer_id: str, total) -> list:
-    """The invoice's posting: receivable (the customer as party) against sales, the total each side. The
-    submit, its preview and the create-and-submit preview use these same lines."""
-    return [ledger.Line(ledger.account_by_number(ctx, AR)["id"], debit=total, party_id=customer_id),
-            ledger.Line(ledger.account_by_number(ctx, SALES)["id"], credit=total)]
+def sale_leg_bases(discounted: list[Decimal], by_no: dict | None,
+                   numbers: list[int]) -> list[Decimal] | None:
+    """Each foreign sales leg's credit, in line order: the line's tax base when the invoice carries tax
+    (a line without tax keeps its discounted net), else None, meaning the legs credit the discounted nets.
+    `numbers` are the lines' numbers on the invoice, matching `by_no`'s keys."""
+    if not by_no:
+        return None
+    return [by_no[no].base if no in by_no else net for net, no in zip(discounted, numbers)]
 
 
-def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: bool = True) -> dict:
+def invoice_posting_lines(ctx: Ctx, customer_id: str, total, untaxed=None, taxes: list | None = None, *,
+                          currency: str | None = None, rate: Decimal | None = None,
+                          rate_spelling: str | None = None, lines: list | None = None,
+                          sale_bases: list | None = None) -> list:
+    """The invoice's posting: receivable (the customer as party) for the total against sales for the untaxed
+    base, with one credit per tax to its liability account. The submit, its preview and the create-and-submit
+    preview use these same lines. Without tax it is the two-line posting, byte for byte.
+
+    A foreign invoice converts each line at the invoice rate and keeps the foreign amount on the line: the
+    receivable debit of the foreign total, one sales credit per line (`sale_bases`: each line's tax base in
+    the invoice currency, in order; the discounted nets when no tax) and one credit per tax, each with its
+    converted books figure, plus one home-currency line on the realised exchange account when the converted
+    credits and debit differ by a rounding remainder."""
+    inv_ccy = currency or ctx.currency
+    if inv_ccy == ctx.currency:
+        sales = total if untaxed is None else untaxed
+        return [ledger.Line(ledger.account_by_number(ctx, AR)["id"], debit=total, party_id=customer_id),
+                ledger.Line(ledger.account_by_number(ctx, SALES)["id"], credit=sales),
+                *output_tax_lines(ctx, taxes or [])]
+    assert rate is not None and rate_spelling is not None and lines is not None
+    credits = sale_bases if sale_bases is not None else lines
+    zero = quantize(Decimal(0), ctx.currency)
+    sales_id = ledger.account_by_number(ctx, SALES)["id"]
+    line_functionals = [convert_to_books(ctx, amt, inv_ccy, rate_spelling) for amt in credits]
+    tax_list = taxes or []
+    tax_functionals = [convert_to_books(ctx, item["amount"], inv_ccy, rate_spelling) for item in tax_list]
+    functional_total = convert_to_books(ctx, to_decimal(total), inv_ccy, rate_spelling)
+    posting = [ledger.Line(ledger.account_by_number(ctx, AR)["id"], debit=to_decimal(total),
+                           party_id=customer_id, currency=inv_ccy, rate=rate,
+                           functional_debit=functional_total, functional_credit=zero)]
+    posting += [ledger.Line(sales_id, credit=amt, currency=inv_ccy, rate=rate,
+                            functional_debit=zero, functional_credit=func)
+                for amt, func in zip(credits, line_functionals)]
+    posting += output_tax_lines(ctx, tax_list, currency=inv_ccy, rate=rate, functionals=tax_functionals)
+    remainder = sum(line_functionals, Decimal(0)) + sum(tax_functionals, Decimal(0)) - functional_total
+    if remainder != 0:
+        exchange = ledger.account_by_type(ctx, "exchange_gain_loss_realised")
+        if remainder > 0:
+            posting.append(ledger.Line(exchange["id"], debit=remainder))
+        else:
+            posting.append(ledger.Line(exchange["id"], credit=-remainder))
+    return posting
+
+
+def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: bool = True,
+                 invoice_tax: InvoiceTax | None = None) -> dict:
     """Submit a draft, in the caller's transaction and under the chain-head lock: lock and re-read the draft
     and its lines, issue its stock lines (from the warehouse named, or the one chosen now, recorded in
     sales_invoice_issue), post it with their cost, then set it submitted with its outstanding, refused if the row
-    changed."""
+    changed. `invoice_tax` is the computed plan on the create-and-submit path (its link and report rows are
+    stored after the posting); a later submit reads the stored rows and never recomputes."""
     from . import stock_sales as ss
 
     ledger.lock_chain(ctx)  # the ledger's lock order: the chain head first
@@ -183,20 +827,45 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
     if inv is None:
         raise Refusal("That invoice does not exist in this company.", "invoice_unknown")
     inv = dict(inv)
-    lines = check_draft(ctx, inv)
+    if invoice_tax is None:
+        invoice_tax = read_stored_tax(ctx, "sales_invoice", inv["id"], inv["total"])
+    lines = check_draft(ctx, inv, invoice_tax)
     stock = ss.issue(ctx, "sales_invoice", inv["id"], inv["posting_date"], ss.draft_issues(ctx, lines))
-    posted = ledger.post(ctx, inv["posting_date"], "sales_invoice", inv["id"],
-                         invoice_posting_lines(ctx, inv["customer_id"], inv["total"]) + stock.lines)
+    untaxed = invoice_tax.untaxed if invoice_tax is not None and invoice_tax.by_tax else None
+    taxes = invoice_tax.by_tax if invoice_tax is not None else None
+    inv_ccy = inv["currency"] or ctx.currency
+    if inv_ccy == ctx.currency:
+        posting_lines = invoice_posting_lines(ctx, inv["customer_id"], inv["total"], untaxed, taxes)
+    else:
+        # the draft's stored rate is the rate: never re-resolved, even after the day rate changed
+        discounted = [ln["amount"] - share for ln, share in zip(
+            lines, split_discount(ctx, [ln["amount"] for ln in lines],
+                                  inv["discount_amount"] or Decimal(0), inv_ccy))]
+        spelling = format(to_decimal(inv["rate"]), "f")
+        taxed_by_no = invoice_tax.by_no if invoice_tax is not None and invoice_tax.by_tax else None
+        numbers = [ln["line_no"] if ln["line_no"] is not None else pos
+                   for pos, ln in enumerate(lines, 1)]
+        posting_lines = invoice_posting_lines(ctx, inv["customer_id"], inv["total"], untaxed, taxes,
+                                              currency=inv_ccy, rate=to_decimal(inv["rate"]),
+                                              rate_spelling=spelling, lines=discounted,
+                                              sale_bases=sale_leg_bases(discounted, taxed_by_no, numbers))
+    posted = ledger.post(ctx, inv["posting_date"], "sales_invoice", inv["id"], posting_lines + stock.lines)
     ss.record_issues(ctx, stock)
+    if has_tax_rows(invoice_tax) and not invoice_tax.stored_ids:
+        store_tax_lines(ctx, "sales_invoice", inv["id"], inv["posting_date"], "sales_invoice_line",
+                        [(n, ln["id"], invoice_tax.by_no[n]) for n, ln in enumerate(lines, 1)], "out",
+                        currency=inv_ccy)
     res = ctx.conn.execute(t.invoice.update().where(
         t.invoice.c.id == inv["id"], t.invoice.c.status == "draft", t.invoice.c.total == inv["total"]).values(
-        status="submitted", outstanding=inv["total"], submit_operation_key=operation_key))
+        status="submitted", outstanding=inv["total"], functional_outstanding=inv["functional_total"],
+        submit_operation_key=operation_key))
     if res.rowcount != 1:
         raise Refusal("That invoice changed while it was being submitted; try again.", "conflict")
     if audited:
         audit(ctx, "submit_invoice", "sales_invoice", inv["id"], detail={"number": inv["number"],
                                                                           "total": str(inv["total"])})
-    return {**inv, "status": "submitted", "outstanding": inv["total"], "posting": posted}
+    return {**inv, "status": "submitted", "outstanding": inv["total"],
+            "functional_outstanding": inv["functional_total"], "posting": posted}
 
 
 def open_invoices(ctx: Ctx, customer_id: str) -> list[dict]:
@@ -204,6 +873,40 @@ def open_invoices(ctx: Ctx, customer_id: str) -> list[dict]:
         t.invoice.c.company_id == ctx.company_id, t.invoice.c.customer_id == customer_id,
         t.invoice.c.status.in_(("submitted", "partly_paid")),
     ).order_by(t.invoice.c.posting_date, t.invoice.c.number)).mappings()]
+
+
+def opening_dependencies(ctx: Ctx, item: dict, receivable: dict) -> set[tuple[str, str]]:
+    """Verify the stored control line and standing shares before settling an item."""
+    posting = ctx.conn.execute(select(m.posting).where(m.posting.c.company_id == ctx.company_id,
+        m.posting.c.id == item["posting_id"])).mappings().first()
+    line = ctx.conn.execute(select(m.ledger_entry).where(m.ledger_entry.c.company_id == ctx.company_id,
+        m.ledger_entry.c.posting_id == item["posting_id"],
+        m.ledger_entry.c.line_no == item["control_line_no"])).mappings().first()
+    if (posting is None or line is None or posting["voucher_type"] != "opening"
+        or posting["voucher_id"] != item["source_voucher_id"] or posting["memo"] != item["source_number"]
+        or posting["posting_date"] != item["posting_date"] or line["account_id"] != receivable["id"]
+        or line["party_id"] != item["customer_id"] or line["currency"] != item["currency"]
+        or line["debit"] != item["amount"] or line["credit"] != 0):
+        raise Refusal("The stored opening balance does not match its ledger line.", "payment_source")
+    dependencies = {("customer_opening_receivable", item["id"]), ("posting", posting["id"]),
+                    ("ledger_entry", line["id"])}
+    rows = ctx.conn.execute(select(t.opening_allocation, t.payment.c.status.label("payment_status"),
+        t.payment.c.customer_id.label("payment_customer"), t.payment.c.posting_date.label("payment_date"))
+        .join(t.payment, (t.payment.c.company_id == t.opening_allocation.c.company_id)
+              & (t.payment.c.id == t.opening_allocation.c.payment_id))
+        .where(t.opening_allocation.c.company_id == ctx.company_id,
+               t.opening_allocation.c.receivable_id == item["id"])).mappings().all()
+    live = Decimal(0)
+    for row in rows:
+        if (row["currency"] != item["currency"] or row["payment_customer"] != item["customer_id"]
+                or row["payment_date"] < item["posting_date"] or row["payment_status"] not in ("submitted", "cancelled")):
+            raise Refusal("A stored allocation does not match its opening balance.", "payment_source")
+        if row["payment_status"] == "submitted":
+            live += to_decimal(row["amount"])
+        dependencies.update({("customer_opening_allocation", row["id"]), ("sales_payment", row["payment_id"])})
+    if to_decimal(item["amount"]) - live != to_decimal(item["outstanding"]):
+        raise Refusal("The opening balance does not match its standing receipts.", "payment_source")
+    return dependencies
 
 
 DUPLICATE_DAYS = 7  # a payment of the same amount this close is flagged as a possible duplicate
@@ -219,36 +922,90 @@ class PaymentPlan:
     bank: dict
     receivable: dict
     allocations: list[tuple[dict, Decimal]]  # (open invoice as read, amount applied)
+    opening_allocations: list[tuple[dict, Decimal]]
+    opening_read_set: set[tuple[str, str]]
     unallocated: Decimal
     skipped: list[dict]                      # open invoices dated after the payment, left out
+    skipped_opening: list[dict]
     duplicates: list[dict]                   # the customer's payments that look like this one
     method: str | None
     reference: str | None
+    currency: str = ""                       # the payment currency (the books currency when home)
+    rate: Decimal | None = None              # r2, units of books for one of the payment's (none when home)
+    rate_spelling: str | None = None         # r2 as stored and shown
+    rate_date: date | None = None            # the stored rate's first date (none when custom or home)
+    custom_rate: bool = False
+    functional_amount: Decimal | None = None  # the received total in books money (foreign only)
+    exchange: dict | None = None             # 6810 when some allocation's gain is nonzero
+    books: str = ""                          # the functional currency
+    allocation_bs: list[Decimal] = field(default_factory=list)    # B per allocation, in plan order
+    allocation_gains: list[Decimal] = field(default_factory=list)  # g per allocation, in plan order
 
     def posting_lines(self) -> list:
-        return [ledger.Line(self.bank["id"], debit=self.amount),
-                ledger.Line(self.receivable["id"], credit=self.amount, party_id=self.customer["id"])]
+        if self.rate is None:
+            return [ledger.Line(self.bank["id"], debit=self.amount),
+                    ledger.Line(self.receivable["id"], credit=self.amount, party_id=self.customer["id"])]
+        assert self.functional_amount is not None and self.currency and self.books
+        zero = quantize(Decimal(0), self.books)
+        lines = [ledger.Line(self.bank["id"], debit=self.functional_amount),
+                 ledger.Line(self.receivable["id"], credit=self.amount, party_id=self.customer["id"],
+                             currency=self.currency, rate=self.rate,
+                             functional_debit=zero, functional_credit=self.functional_amount)]
+        for gain in self.allocation_gains:
+            if gain == 0:
+                continue
+            assert self.exchange is not None
+            if gain > 0:
+                lines.append(ledger.Line(self.receivable["id"], debit=gain, party_id=self.customer["id"]))
+                lines.append(ledger.Line(self.exchange["id"], credit=gain))
+            else:
+                lines.append(ledger.Line(self.receivable["id"], credit=-gain, party_id=self.customer["id"]))
+                lines.append(ledger.Line(self.exchange["id"], debit=-gain))
+        return lines
 
 
 def _norm_ref(text: str | None) -> str:
     return " ".join((text or "").lower().split())
 
 
-def payment_amount(ctx: Ctx, value) -> Decimal:
-    """More than zero, exact at the currency's scale (JPY none, USD two, KWD three places)."""
+def payment_amount(ctx: Ctx, value, currency: str | None = None) -> Decimal:
+    """More than zero, exact at the payment currency's scale (JPY none, USD two, KWD three places)."""
     from erpclaw_core.money import MoneyError, to_amount
+    code = currency or ctx.currency
     try:
-        amount = to_amount(value, ctx.currency)
+        amount = to_amount(value, code)
     except MoneyError as e:
-        raise Refusal(f"The amount received must be a plain amount in {ctx.currency}: {e}.", "bad_amount") from None
+        raise Refusal(f"The amount received must be a plain amount in {code}: {e}.", "bad_amount") from None
     if amount <= 0:
         raise Refusal("The amount received must be more than zero.", "bad_amount")
     return amount
 
 
-def bank_account(ctx: Ctx, said: str | None) -> dict:
+_RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
+
+
+def _normalize_sent_rate(raw: object) -> str:
+    """A sent rate in its stored spelling: Decimal-normalized (no trailing zeros, which the ledger refuses),
+    positive, at most 8 places."""
+    if isinstance(raw, (float, bool)):
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
+    try:
+        text = raw.strip() if isinstance(raw, str) else raw
+        number = text if isinstance(text, Decimal) else Decimal(text)
+    except (InvalidOperation, ValueError, AttributeError, TypeError):
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate") from None
+    if not number.is_finite():
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
+    spelling = format(number.normalize(), "f")
+    if not _RATE_SHAPE.match(spelling) or not re.search(r"[1-9]", spelling):
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
+    return spelling
+
+
+def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False) -> dict:
     """The account the money went into: a named account first, whatever the number of bank accounts; otherwise the
-    one bank account; several and none named is a question; none at all is refused."""
+    default when one is marked (only when the caller opts in with `use_default`), else the one bank account;
+    several and none named is a question; none at all is refused."""
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id)).mappings()]
     eligible = sorted((a for a in rows if a["account_type"] == "bank" and not a["is_group"] and not a["frozen"]),
@@ -271,6 +1028,14 @@ def bank_account(ctx: Ctx, said: str | None) -> dict:
                       + (f"The bank accounts are: {', '.join(label)}." if label else ""),
                       "account_unknown", options=label, field="account",
                       choices=[{"label": lb, "ref": {"account": a["number"]}} for lb, a in zip(label, eligible)])
+    if use_default and eligible:
+        from erpclaw_core.bank_default import default_bank_account
+
+        default = default_bank_account(ctx, "sales")
+        if default is not None:
+            hit = next((a for a in eligible if a["id"] == default["id"]), None)
+            if hit is not None:
+                return {**hit, "Detail": default["Detail"]}
     if not eligible:
         raise Refusal(f"{ctx.company_name} has no bank account to record it in.", "no_bank_account")
     if len(eligible) > 1:
@@ -298,13 +1063,69 @@ def _not_open(inv: dict) -> str:
 
 def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: dict | None = None,
                  oldest_first: bool = False, account: str | None = None, method: str | None = None,
-                 reference: str | None = None) -> PaymentPlan:
+                 reference: str | None = None, currency: str | None = None, rate=None) -> PaymentPlan:
     """Which invoices the money goes to, and every refusal and question before a card is made."""
-    amount = payment_amount(ctx, amount)
+    sent_currency = currency.strip().upper() if isinstance(currency, str) and currency.strip() else None
+    if isinstance(rate, str):
+        sent_rate_raw = rate.strip() or None
+    else:
+        sent_rate_raw = rate
+    if invoice is None and (sent_currency is not None or sent_rate_raw is not None):
+        raise Refusal("Name the invoice to pay it in another currency.", "foreign_needs_invoice")
+    if invoice is not None:
+        inv_ccy = invoice["currency"] or ctx.currency
+        if sent_currency is not None:
+            known = ctx.conn.execute(select(m.currency.c.code).where(
+                m.currency.c.code == sent_currency)).first()
+            if known is None:
+                raise Refusal(f"ERPClaw knows no currency {sent_currency}.", "unknown_currency", field="currency")
+            pay_ccy = sent_currency
+        else:
+            pay_ccy = inv_ccy
+        if pay_ccy != inv_ccy:
+            raise Refusal(f"Invoice {invoice['number']} is in {inv_ccy}; this payment is in {pay_ccy}.",
+                          "currency_mismatch", field="currency")
+    else:
+        pay_ccy = ctx.currency
+    normalized = _normalize_sent_rate(sent_rate_raw) if sent_rate_raw is not None else None
+    pay_rate: Decimal | None = None
+    rate_spelling: str | None = None
+    rate_date: date | None = None
+    custom = False
+    if pay_ccy == ctx.currency:
+        if normalized is not None and Decimal(normalized) != 1:
+            raise Refusal(f"The payment is in {ctx.currency}, so its rate is 1.",
+                          "same_currency_rate", field="rate")
+    elif normalized is not None:
+        rate_spelling = normalized
+        pay_rate = Decimal(normalized)
+        custom = True
+    else:
+        try:
+            found = call_service(ctx, "sales", "currency.lookup_rate",
+                                 {"currency": pay_ccy, "date": received.isoformat()})
+        except Refusal as exc:
+            if exc.code == "no_rate":
+                raise Refusal(exc.message, "no_rate", next_action="set_exchange_rate") from None
+            raise
+        rate_spelling = found["rate"]
+        pay_rate = Decimal(rate_spelling)
+        rate_date = date.fromisoformat(found["rate_date"])
+    amount = payment_amount(ctx, amount, pay_ccy)
     if received > ctx.today:
         raise Refusal("A payment can't be dated in the future.", "future_date")
-    bank, receivable = bank_account(ctx, account), receivable_account(ctx)
+    bank, receivable = bank_account(ctx, account, use_default=True), receivable_account(ctx)
     opens = open_invoices(ctx, customer["id"])
+    opening_items = [dict(r) for r in ctx.conn.execute(select(m.customer_opening_receivable).where(
+        m.customer_opening_receivable.c.company_id == ctx.company_id,
+        m.customer_opening_receivable.c.customer_id == customer["id"],
+        m.customer_opening_receivable.c.status == "open")).mappings()]
+    opening_read_set = set()
+    if invoice is None:
+        for item in opening_items:
+            if (item["currency"] or ctx.currency) != pay_ccy:
+                continue
+            opening_read_set.update(opening_dependencies(ctx, item, receivable))
     if invoice is not None:
         if invoice["status"] not in ("submitted", "partly_paid"):
             raise Refusal(_not_open(invoice), "invoice_not_open")
@@ -313,31 +1134,75 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
                           f"{invoice['posting_date']:%d %b %Y}.", "payment_before_invoice")
         targets, skipped = [invoice], []
     else:
-        targets = [i for i in opens if i["posting_date"] <= received]
-        skipped = [i for i in opens if i["posting_date"] > received]
-        if len(targets) > 1 and not oldest_first:
+        targets = [i for i in opens if i["posting_date"] <= received
+                   and (i["currency"] or ctx.currency) == pay_ccy]
+        skipped = [i for i in opens if i["posting_date"] > received
+                   and (i["currency"] or ctx.currency) == pay_ccy]
+        if len(targets) > 1 and not oldest_first and not any(
+                i["posting_date"] <= received and (i["currency"] or ctx.currency) == pay_ccy
+                for i in opening_items):
             options = [f"{i['number']} ({fmt(i['outstanding'], ctx.currency)} outstanding)" for i in targets]
             raise Refusal(f"{customer['name']} has {len(targets)} open invoices: {'; '.join(options)}. Which should it "
                           "go to, or oldest first?", "invoice_ambiguous", options=[*options, "oldest first"],
                           field="invoice", choices=[  # what each answer settles (the reference never leaves the engine)
                               *({"label": o, "ref": {"invoice": i["number"]}} for o, i in zip(options, targets)),
                               {"label": "oldest first", "ref": {"oldest_first": True}}])
-    left, allocations = amount, []
-    for inv in targets:
+    candidates = [(i["posting_date"], 1, i["number"], i["id"], False, i) for i in targets]
+    if invoice is None:
+        candidates += [(i["posting_date"], 0, i["opening_sequence"], i["id"], True, i)
+                       for i in opening_items
+                       if i["posting_date"] <= received and (i["currency"] or ctx.currency) == pay_ccy]
+    candidates.sort(key=lambda x: x[:4])
+    left, allocations, opening_allocations = amount, [], []
+    for _, _, _, _, is_opening, inv in candidates:
         if left <= 0:
             break
         take = min(left, to_decimal(inv["outstanding"]))
-        allocations.append((inv, take))
+        (opening_allocations if is_opening else allocations).append((inv, take))
         left -= take
+    if pay_rate is None:
+        functional_amount = None
+        allocation_bs = [amt for _, amt in allocations]
+        allocation_gains = [quantize(Decimal(0), ctx.currency) for _ in allocations]
+        exchange = None
+    else:
+        assert rate_spelling is not None
+        functional_amount = convert_to_books(ctx, amount, pay_ccy, rate_spelling)
+        allocation_bs, allocation_gains = [], []
+        flocs: list[Decimal] = []
+        for inv, alloc in allocations:
+            closing = to_decimal(inv["outstanding"]) - alloc == 0
+            if closing:
+                bloc = to_decimal(inv["functional_outstanding"])
+            else:
+                r1_spelling = format(to_decimal(inv["rate"]), "f")
+                bloc = convert_to_books(ctx, alloc, pay_ccy, r1_spelling)
+            flocs.append(convert_to_books(ctx, alloc, pay_ccy, rate_spelling))
+            allocation_bs.append(bloc)
+        if flocs:
+            # The last allocation takes the remainder, so the allocations' functional
+            # amounts and the unallocated credit's add up exactly to the payment's:
+            # any rounding difference goes to the last exchange gain.
+            func_left = convert_to_books(ctx, left, pay_ccy, rate_spelling) if left > 0 else _zero(ctx)
+            flocs[-1] = functional_amount - func_left - sum(flocs[:-1], Decimal(0))
+            allocation_gains = [floc - bloc for floc, bloc in zip(flocs, allocation_bs)]
+        exchange = (ledger.account_by_type(ctx, "exchange_gain_loss_realised")
+                    if any(g != 0 for g in allocation_gains) else None)
+    plan = PaymentPlan(customer, amount, received, bank, receivable, allocations, opening_allocations, opening_read_set, left, skipped,
+                       [i for i in opening_items
+                        if i["posting_date"] > received and (i["currency"] or ctx.currency) == pay_ccy]
+                       if invoice is None else [],
+                       [], method, reference, pay_ccy, pay_rate, rate_spelling, rate_date, custom,
+                       functional_amount, exchange, ctx.currency, allocation_bs, allocation_gains)
+    ledger.check_post(ctx, received, "sales_payment", None, plan.posting_lines())  # a posting the books would refuse
     window = (received - timedelta(days=DUPLICATE_DAYS), received + timedelta(days=DUPLICATE_DAYS))
     dupes = [dict(r) for r in ctx.conn.execute(select(t.payment).where(
         t.payment.c.company_id == ctx.company_id, t.payment.c.customer_id == customer["id"],
         t.payment.c.status == "submitted").order_by(t.payment.c.posting_date, t.payment.c.number)).mappings()
-        if (to_decimal(r["amount"]) == amount and window[0] <= r["posting_date"] <= window[1])
-        or (_norm_ref(reference) and _norm_ref(r["reference"]) == _norm_ref(reference))]
-    plan = PaymentPlan(customer, amount, received, bank, receivable, allocations, left, skipped, dupes,
-                       method, reference)
-    ledger.check_post(ctx, received, "sales_payment", None, plan.posting_lines())  # a posting the books would refuse
+        if (r["currency"] or ctx.currency) == pay_ccy and (
+            (to_decimal(r["amount"]) == amount and window[0] <= r["posting_date"] <= window[1])
+            or (_norm_ref(reference) and _norm_ref(r["reference"]) == _norm_ref(reference)))]
+    plan.duplicates = dupes
     return plan
 
 
@@ -346,20 +1211,30 @@ def record_payment(ctx: Ctx, plan: PaymentPlan, operation_key: str | None = None
     outstanding read), the posting, the audit row. The caller holds the chain head (a card commit, or the seed)."""
     pay_id = new_id()
     number = next_number(ctx, "PAY", plan.received)
+    pay_ccy = plan.currency or ctx.currency
     ctx.conn.execute(t.payment.insert().values(
         id=pay_id, company_id=ctx.company_id, number=number, customer_id=plan.customer["id"],
-        posting_date=plan.received, currency=ctx.currency, amount=plan.amount, unallocated=plan.unallocated,
-        method=plan.method, reference=plan.reference, status="submitted", operation_key=operation_key,
-        created_at=now()))
-    for inv, amt in plan.allocations:
+        posting_date=plan.received, currency=pay_ccy, amount=plan.amount, unallocated=plan.unallocated,
+        rate=plan.rate, method=plan.method, reference=plan.reference, status="submitted",
+        operation_key=operation_key, created_at=now()))
+    for pos, (inv, amt) in enumerate(plan.allocations):
+        bloc = plan.allocation_bs[pos] if pos < len(plan.allocation_bs) else amt
         ctx.conn.execute(t.allocation.insert().values(id=new_id(), company_id=ctx.company_id, payment_id=pay_id,
-                                                      invoice_id=inv["id"], currency=ctx.currency, amount=amt))
+                                                      invoice_id=inv["id"], currency=pay_ccy, amount=amt,
+                                                      functional_amount=bloc))
         new_out = to_decimal(inv["outstanding"]) - amt
+        new_func_out = to_decimal(inv["functional_outstanding"]) - bloc
         res = ctx.conn.execute(t.invoice.update().where(
-            t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"]).values(
-            outstanding=new_out, status="paid" if new_out == 0 else "partly_paid"))
+            t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],
+            t.invoice.c.functional_outstanding == inv["functional_outstanding"]).values(
+            outstanding=new_out, functional_outstanding=new_func_out,
+            status="paid" if new_out == 0 else "partly_paid"))
         if res.rowcount != 1:
             raise Refusal("That invoice changed while the payment was being saved; nothing was saved.", "conflict")
+    for item, amt in plan.opening_allocations:
+        ctx.conn.execute(t.opening_allocation.insert().values(id=new_id(), company_id=ctx.company_id,
+            payment_id=pay_id, receivable_id=item["id"], currency=pay_ccy, amount=amt))
+        opening_position.settle_customer_receivable(ctx, item, amt)
     ledger.post(ctx, plan.received, "sales_payment", pay_id, plan.posting_lines())
     audit(ctx, "record_payment", "sales_payment", pay_id, detail={"number": number, "amount": str(plan.amount)})
     return {"id": pay_id, "number": number}
@@ -397,6 +1272,7 @@ class Reversal:
     original: dict | None            # the posting reversed; none for a draft invoice
     mirror: list                     # its lines mirrored, as the posting service will write them
     invoices: list[tuple[dict, Decimal]] = None  # a payment's invoices, each with the amount given back
+    opening_items: list[tuple[dict, Decimal]] = None
     stock: dict | None = None        # the invoice's own stock reversal, never a delivery's
 
 
@@ -408,6 +1284,8 @@ def _check_date(ctx: Ctx, when: date) -> None:
 def plan_cancel(ctx: Ctx, inv: dict, when: date) -> Reversal:
     if inv["status"] == "cancelled":
         raise Refusal(f"{inv['number']} is already cancelled.", "already_cancelled")
+    if inv["status"] == "written_off":
+        raise Refusal(f"{inv['number']} is written off, so it can't be cancelled.", "is_written_off")
     live = live_allocations(ctx, inv["id"])
     if live:
         names = ", ".join(f"{a['number']} ({fmt(a['amount'], ctx.currency)})" for a in live)
@@ -420,6 +1298,14 @@ def plan_cancel(ctx: Ctx, inv: dict, when: date) -> Reversal:
             t.credit_note.c.company_id == ctx.company_id,
             t.credit_note.c.invoice_id == inv["id"])).first():
         raise Refusal(f"{inv['number']} has credit notes applied; it can't be cancelled.", "has_credit_notes")
+    if ctx.conn.execute(select(t.discount.c.id).where(
+            t.discount.c.company_id == ctx.company_id,
+            t.discount.c.invoice_id == inv["id"])).first():
+        raise Refusal(f"{inv['number']} has discounts applied, so it can't be cancelled.", "has_discounts")
+    if ctx.conn.execute(select(t.writeoff.c.id).where(
+            t.writeoff.c.company_id == ctx.company_id,
+            t.writeoff.c.invoice_id == inv["id"])).first():
+        raise Refusal(f"{inv['number']} has write-offs applied, so it can't be cancelled.", "has_writeoffs")
     if inv["status"] == "draft":
         return Reversal(inv, when, None, [])
     _check_date(ctx, when)
@@ -433,22 +1319,48 @@ def plan_cancel(ctx: Ctx, inv: dict, when: date) -> Reversal:
 
 def cancel_invoice(ctx: Ctx, plan: Reversal, operation_key: str | None = None) -> dict:
     """The reversal first, so the database can check it (sales_0002), then the invoice cancelled. The caller holds
-    the chain head."""
+    the chain head. An order invoice gives its order its status back: the order's status is recomputed
+    in the same transaction, so it does not show completed while it has goods to invoice. An invoice converted
+    from a quote gives its quote back: the quotes plugin's service, in the same transaction, opens the
+    quote again with its link cleared, so it can be converted or changed again (ERPNext counts submitted
+    documents only)."""
+    from . import stock_sales as ss
+
     inv = plan.document
     if plan.original is not None:
         if plan.stock and plan.stock["mirror_entries"]:
-            from . import stock_sales
-
-            stock_sales.stock(ctx, "reverse_movements",
-                              original={"voucher_type": "sales_invoice", "voucher": inv["id"]},
-                              reversal_date=plan.reversal_date.isoformat(),
-                              reversal={"voucher_type": "sales_invoice_reversal", "voucher": inv["id"]})
+            ss.stock(ctx, "reverse_movements",
+                     original={"voucher_type": "sales_invoice", "voucher": inv["id"]},
+                     reversal_date=plan.reversal_date.isoformat(),
+                     reversal={"voucher_type": "sales_invoice_reversal", "voucher": inv["id"]})
         ledger.reverse(ctx, plan.original["id"], plan.reversal_date)
+    else:
+        try:
+            call_service(ctx, "sales", "tax.remove_unposted",
+                         {"voucher_type": "sales_invoice", "voucher_id": inv["id"]})
+        except Refusal as exc:
+            if exc.code != "plugin_not_enabled":
+                raise
     res = ctx.conn.execute(t.invoice.update().where(t.invoice.c.id == inv["id"],
                                                     t.invoice.c.status == inv["status"]).values(
-        status="cancelled", outstanding=_zero(ctx), cancel_operation_key=operation_key))
+        status="cancelled", outstanding=quantize(Decimal(0), inv["currency"] or ctx.currency),
+        functional_outstanding=_zero(ctx), cancel_operation_key=operation_key))
     if res.rowcount != 1:
         raise Refusal("That invoice changed while it was being cancelled; nothing was saved.", "conflict")
+    for order_id in ctx.conn.execute(select(t.order.c.id).distinct().select_from(
+            t.invoice_line.join(t.invoice_delivery,
+                              t.invoice_delivery.c.invoice_line_id == t.invoice_line.c.id).join(
+                t.delivery_line, t.delivery_line.c.id == t.invoice_delivery.c.delivery_line_id).join(
+                t.order_line, t.order_line.c.id == t.delivery_line.c.order_line_id).join(
+                t.order, t.order.c.id == t.order_line.c.order_id)).where(
+            t.invoice_line.c.company_id == ctx.company_id, t.invoice_line.c.invoice_id == inv["id"],
+            t.invoice_delivery.c.company_id == ctx.company_id, t.delivery_line.c.company_id == ctx.company_id,
+            t.order_line.c.company_id == ctx.company_id,
+            t.order.c.company_id == ctx.company_id)).scalars().all():
+        ss.set_order_status(ctx, ss.lock_order(ctx, order_id))
+    invoice = {"invoice_id": inv["id"], "invoice_number": inv["number"]}
+    if call_service(ctx, "sales", "sales_quotes.invoice_estimate", invoice)["ordered"]:
+        call_service(ctx, "sales", "sales_quotes.reopen_estimate", invoice)
     audit(ctx, "cancel_invoice", "sales_invoice", inv["id"], detail={"number": inv["number"]})
     return {"number": inv["number"]}
 
@@ -484,7 +1396,15 @@ def plan_reverse_payment(ctx: Ctx, pay: dict, when: date) -> Reversal:
         t.invoice, (t.invoice.c.company_id == t.allocation.c.company_id) & (t.invoice.c.id == t.allocation.c.invoice_id))
         .where(t.allocation.c.payment_id == pay["id"]).order_by(t.invoice.c.posting_date, t.invoice.c.number)).mappings()
     invoices = [({k: v for k, v in r.items() if k != "amount"}, to_decimal(r["amount"])) for r in rows]
-    return Reversal(pay, when, original, mirror, invoices)
+    rows = ctx.conn.execute(select(t.opening_allocation.c.amount.label("applied"), m.customer_opening_receivable).join(
+        m.customer_opening_receivable, (m.customer_opening_receivable.c.company_id == t.opening_allocation.c.company_id)
+        & (m.customer_opening_receivable.c.id == t.opening_allocation.c.receivable_id)).where(
+        t.opening_allocation.c.company_id == ctx.company_id, t.opening_allocation.c.payment_id == pay["id"])
+        .order_by(m.customer_opening_receivable.c.posting_date, m.customer_opening_receivable.c.opening_sequence)).mappings()
+    items = [({k: v for k, v in r.items() if k != "applied"}, to_decimal(r["applied"])) for r in rows]
+    for item, _ in items:
+        opening_dependencies(ctx, item, receivable_account(ctx))
+    return Reversal(pay, when, original, mirror, invoices, items)
 
 
 def new_status(total: Decimal, outstanding: Decimal, paid: bool | None = None) -> str:
@@ -506,14 +1426,39 @@ def reverse_payment(ctx: Ctx, plan: Reversal, operation_key: str | None = None, 
                            .values(status="cancelled", cancel_operation_key=operation_key))
     if res.rowcount != 1:
         raise Refusal("That payment changed while it was being reversed; nothing was saved.", "conflict")
+    stored_bs = {
+        row["invoice_id"]: to_decimal(row["functional_amount"])
+        for row in ctx.conn.execute(select(
+            t.allocation.c.invoice_id, t.allocation.c.functional_amount).where(
+            t.allocation.c.company_id == ctx.company_id,
+            t.allocation.c.payment_id == pay["id"])).mappings()
+    }
     for inv, amt in plan.invoices:
+        bloc = stored_bs.get(inv["id"], amt)
         out = to_decimal(inv["outstanding"]) + amt
+        func_out = to_decimal(inv["functional_outstanding"]) + bloc
         res = ctx.conn.execute(t.invoice.update().where(
-            t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"]).values(
-            outstanding=out, status=new_status(to_decimal(inv["total"]), out,
-                                               paid=bool(live_allocations(ctx, inv["id"])))))
+            t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],
+            t.invoice.c.functional_outstanding == inv["functional_outstanding"]).values(
+            outstanding=out, functional_outstanding=func_out,
+            status=new_status(to_decimal(inv["total"]), out,
+                              paid=bool(live_allocations(ctx, inv["id"])))))
         if res.rowcount != 1:
             raise Refusal("That invoice changed while the payment was being reversed; nothing was saved.", "conflict")
+    for item, amt in plan.opening_items:
+        opening_position.restore_customer_receivable(ctx, item, amt)
+    # The reversed voucher leaves every bank line link, as ERPNext does on cancel. A host without the bank
+    # plugin skips this (no bank code, no bank links); books with the bank plugin off refuse plugin_not_enabled.
+    # Deletes happen only inside an approved reversal: a direct call outside a commit unlinks nothing.
+    from erpclaw_core.approvals import committing
+    from erpclaw_core.plugins import REGISTRY
+    if "bank" in REGISTRY.plugins and committing(ctx) is not None:
+        try:
+            call_service(ctx, "sales", "bank.unlink_voucher", {
+                "voucher_type": "sales_payment", "voucher_id": pay["id"], "number": pay["number"]})
+        except Refusal as exc:
+            if exc.code != "plugin_not_enabled":
+                raise
     audit(ctx, "reverse_payment", "sales_payment", pay["id"], detail={"number": pay["number"], "reason": reason or ""})
     return {"number": pay["number"]}
 

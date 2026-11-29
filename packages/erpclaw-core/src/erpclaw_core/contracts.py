@@ -16,7 +16,7 @@ import copy
 import json
 import re
 from dataclasses import KW_ONLY, asdict, dataclass, field
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, field_serializer, field_validator, model_validator
@@ -133,14 +133,22 @@ class Shown:
         self._books: list[str] = []
         self._warnings: list[str] = []
         self._card: list[CardAmount] = []
+        self._filled: list[dict] = []
+
+    def filled(self, field: str, value: str, why: str, text: str) -> None:
+        """One value ERPClaw filled in because the caller did not send it. The card lists it under filled_in."""
+        self._filled.append({"field": field, "value": value, "why": why, "text": text})
 
     def amount(self, value, what: str | None = None, of: str | None = None) -> str:
         """A money figure at the currency's scale; with `what`, a figure of a result's text."""
-        if what is not None:
-            self.amounts.append(Amount(what, of, format(quantize(value, self.currency), "f"), self.currency))
-        else:
-            self._pending.append(("amount", format(quantize(value, self.currency), "f")))
-        return fmt(value, self.currency)
+        number = to_decimal(value)
+        with localcontext() as context:
+            context.prec = max(context.prec, len(number.as_tuple().digits) + abs(number.as_tuple().exponent) + 4)
+            if what is not None:
+                self.amounts.append(Amount(what, of, format(quantize(number, self.currency), "f"), self.currency))
+            else:
+                self._pending.append(("amount", format(quantize(number, self.currency), "f")))
+            return fmt(number, self.currency)
 
     def unit_price(self, value, what: str | None = None, of: str | None = None) -> str:
         """An item's price per unit, as stored (up to four places): every place it has, and at least the currency's,
@@ -181,7 +189,7 @@ class Shown:
         if self._pending:  # a figure formatted and never shown: a programming error, never a card
             raise RuntimeError(f"{len(self._pending)} money figure(s) recorded without a card string")
         return Card(self._title, list(self._lines), list(self._books), list(self._warnings), self._footer,
-                    self.currency, list(self._card))
+                    self.currency, list(self._card), list(self._filled))
 
 
 @dataclass
@@ -195,11 +203,15 @@ class Card:
     footer: str = ""
     currency: str = ""
     amounts: list[CardAmount] = field(default_factory=list)
+    filled_in: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
-        return {"title": self.title, "lines": [list(x) for x in self.lines], "books": self.books,
+        out = {"title": self.title, "lines": [list(x) for x in self.lines], "books": self.books,
                 "warnings": self.warnings, "footer": self.footer, "currency": self.currency,
                 "amounts": [asdict(a) for a in self.amounts]}
+        if self.filled_in:
+            out["filled_in"] = self.filled_in
+        return out
 
 
 def _figure(text: str) -> re.Pattern:
@@ -216,7 +228,9 @@ def _shown(kind: str, value: str, currency: str) -> str | None:
     except ValueError:
         return None
     if kind == "amount":
-        return fmt(d, currency) if d == quantize(d, currency) else None  # an amount is at the currency's scale
+        with localcontext() as context:
+            context.prec = max(context.prec, len(d.as_tuple().digits) + abs(d.as_tuple().exponent) + 4)
+            return fmt(d, currency) if d == quantize(d, currency) else None
     if kind == "unit_price":
         return fmt_rate(d, currency)
     return None
@@ -315,6 +329,7 @@ class Result:
     data: dict = field(default_factory=dict)
     figures: list[str] = field(default_factory=list)  # every figure shown, for the number check
     amounts: list[Amount] = field(default_factory=list)  # every money figure the text shows, named
+    source: dict | None = None
 
 
 @dataclass
@@ -335,7 +350,6 @@ class Contract:
     # the release it is planned for; until then the operation is off: not offered to the model, listed in the
     # catalogue as planned, and refused as planned wherever it is asked for
     planned: str | None = None
-    synonyms: tuple[str, ...] = ()  # the owner's words for it, for the capability catalogue
     # what it does in the owner's words, after "I can" ("draft invoices"): how the engine lists what is switched on
     plain: str = ""
     # its name in a planned reply, as the owner understands it ("recording a payment"; FIGURES for an operation that

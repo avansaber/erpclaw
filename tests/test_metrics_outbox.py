@@ -12,7 +12,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.core_contracts import GetMetric, get_metric
 from erpclaw_core.outbox import SendOutcome, SenderSnapshot, deliver_pending
-from erpclaw_core.periods import resolve
+from erpclaw_core.periods import period_for
 from erpclaw_core.plugins import REGISTRY, disable_plugin, install_plugin
 from slot_support import replace_filler
 
@@ -56,33 +56,40 @@ def test_18_receivables_net_of_payments(engine):
 
 
 def test_19_no_rows_is_no_data_not_zero(engine):
-    r = metric(engine, metric="sales", period="January 2026")
+    r = metric(engine, metric="sales",
+               period={"kind": "from_to", "start": "2026-01-01", "end": "2026-01-31"})
     assert r.data["value"] is None and "no data" in r.text and "0.00" not in r.text
-    assert metric(engine, metric="sales", period="FY 2025").data["value"] == "8100.00"
+    assert metric(engine, metric="sales", period={"kind": "year", "year": 2025}).data["value"] == "8100.00"
     assert "won't guess" in metric(engine, metric="mrr").text
 
 
-@pytest.mark.parametrize("phrase,start,end", [
-    ("this month", date(2026, 10, 1), date(2026, 10, 26)),
-    ("last month", date(2026, 9, 1), date(2026, 9, 30)),
-    ("last 6 months", date(2026, 5, 1), date(2026, 10, 26)),
-    ("FY 2025", date(2025, 1, 1), date(2025, 12, 31)),
-    ("Q3 2026", date(2026, 7, 1), date(2026, 9, 30)),
-    ("this year", date(2026, 1, 1), date(2026, 10, 26)),
-    ("October 2026", date(2026, 10, 1), date(2026, 10, 31)),
-    ("march", date(2026, 3, 1), date(2026, 3, 31)),
-    ("last quarter", date(2026, 7, 1), date(2026, 9, 30)),
-    ("calendar 2025", date(2025, 1, 1), date(2025, 12, 31)),
+@pytest.mark.parametrize("today,kind,kw,start,end", [
+    (date(2026, 10, 26), "this_month", {}, date(2026, 10, 1), date(2026, 10, 26)),
+    (date(2026, 10, 26), "last_month", {}, date(2026, 9, 1), date(2026, 9, 30)),
+    (date(2026, 1, 15), "last_month", {}, date(2025, 12, 1), date(2025, 12, 31)),
+    (date(2026, 10, 26), "year", {"year": 2025}, date(2025, 1, 1), date(2025, 12, 31)),
+    (date(2026, 10, 26), "from_to", {"start": date(2026, 10, 1), "end": date(2026, 10, 31)},
+     date(2026, 10, 1), date(2026, 10, 31)),
+    (date(2026, 10, 26), "from_to", {"start": date(2026, 10, 26), "end": date(2026, 10, 26)},
+     date(2026, 10, 26), date(2026, 10, 26)),
 ])
-def test_20_period_phrases(phrase, start, end):
-    p = resolve(phrase, date(2026, 10, 26))
+def test_20_typed_periods(today, kind, kw, start, end):
+    p = period_for(kind, today, 1, **kw)
     assert (p.start, p.end) == (start, end)
 
 
-def test_20b_unknown_phrase_refused():
-    with pytest.raises(Refusal):
-        resolve("around easter", date(2026, 10, 26))
-    p = resolve("FY 2025", date(2026, 10, 26), fy_start_month=4)
+def test_20b_bad_periods_are_refused():
+    with pytest.raises(Refusal) as e:
+        period_for("from_to", date(2026, 10, 26), 1,
+                   start=date(2026, 3, 31), end=date(2026, 1, 1))
+    assert e.value.code == "bad_period"
+    with pytest.raises(Refusal) as e:
+        period_for("someday", date(2026, 10, 26), 1)
+    assert e.value.code == "bad_period"
+    with pytest.raises(Refusal) as e:
+        period_for("year", date(2026, 10, 26), 1)
+    assert e.value.code == "bad_period"
+    p = period_for("year", date(2026, 10, 26), 4, year=2025)
     assert (p.start, p.end) == (date(2024, 4, 1), date(2025, 3, 31))
 
 
@@ -109,10 +116,11 @@ def test_21_email_queued_then_handed_to_the_mail_server(engine, email_delivery):
 
 
 def test_18b_balance_never_claims_a_future_as_of_date(engine):
-    # Today is pinned to 26 Oct 2026; "2026" runs to 31 Dec 2026.
-    r = metric(engine, metric="receivables", period="2026")
+    # Today is pinned to 26 Oct 2026; a from_to past December runs past today.
+    r = metric(engine, metric="receivables",
+               period={"kind": "from_to", "start": "2026-01-01", "end": "2026-12-31"})
     assert r.data["to"] == "2026-10-26"
     assert "as of 26 Oct 2026" in r.text and "as of 31 Dec 2026" not in r.text
     assert "runs to 31 Dec 2026" in r.text  # says why the date is today
-    past = metric(engine, metric="receivables", period="last year")
+    past = metric(engine, metric="receivables", period={"kind": "year", "year": 2025})
     assert "as of 31 Dec 2025" in past.text and "runs to" not in past.text

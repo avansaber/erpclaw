@@ -1,24 +1,26 @@
-"""Inactive goods-received backend, not a model/user contract.
+"""Goods-received planning and its public stock-owned contract.
 
-Requests contain engine-resolved IDs. Their caller must establish owner/supplier
-provenance; this module does not. No Contract, public Input or registry entry is
-created. Commit additionally requires this exact future stock-owned approval, so
-it cannot run through another stock card while that contract remains absent.
-Delivery reversal and managed grounding remain separate activation prerequisites.
+The public boundary resolves owner names to company records. The guarded writer
+requires its own approved card, and Core owns the transaction and outcome.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import datetime as dt
 from datetime import date, datetime
 from decimal import Decimal, localcontext
 import hashlib
 import json
+from typing import Annotated
+
+from pydantic import BeforeValidator, Field
 
 from sqlalchemy import select
 
-from erpclaw_core import integration, ledger, models as m, payables
+from erpclaw_core import integration, ledger, masters, models as m, payables
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, Preview, Result, Shown
+from erpclaw_core.contracts import Amount, Input as ContractInput, Preview, Result, Shown, WriteContract
+from erpclaw_core.core_contracts import say
 from erpclaw_core.money import MoneyError, fmt_qty, to_amount
 from erpclaw_core.numbering import next_number
 
@@ -44,6 +46,7 @@ class GoodsReceived:
     posting_date: date
     settlement: str
     bank_account_id: str | None = None
+    filled: tuple = field(default=())
 
 
 @dataclass
@@ -211,6 +214,17 @@ def preview_goods_received(ctx: Ctx, request: GoodsReceived) -> Preview:
         party = f" ({plan.supplier['name']})" if line.party_id else ""
         side, value = ("debit", line.debit) if line.debit else ("credit", line.credit)
         sh.book(f"{account['number']} {account['name']}{party}{mapped}: {side} {sh.amount(value)} {ctx.currency}")
+    sh.warning(say("receipt_reversal_pointer"))
+    for entry in getattr(request, "filled", ()):
+        if entry["field"] == "warehouse":
+            names = {line.warehouse["name"] for line in plan.lines}
+            if len(names) != 1:
+                continue
+            name = next(iter(names))
+            sh.filled("warehouse", name, "only_one",
+                      f"{name}: you did not name a warehouse, and it is the only one.")
+        else:
+            sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
     return Preview(card, token)
@@ -228,8 +242,7 @@ def _authorize(ctx: Ctx) -> None:
     approval_id = committing(ctx)
     contract = ctx.conn.execute(select(m.approval.c.contract).where(m.approval.c.id == approval_id,
         m.approval.c.company_id == ctx.company_id)).scalar_one_or_none() if approval_id else None
-    # The public contract is deliberately absent. Another registered stock card
-    # cannot grant this operation; no caller flag or Trusted argument bypasses it.
+    # Another registered stock card cannot grant this operation.
     if contract != NAME or REGISTRY.contract_plugin.get(NAME) != "stock":
         raise Refusal("Goods received runs only inside its own approved stock card.", "not_approved")
 
@@ -279,3 +292,76 @@ def find_goods_received(ctx: Ctx, operation_key: str) -> Result | None:
     result = json.loads(raw)
     return Result(result["text"], result.get("data", {}), result.get("figures", []),
                   [Amount(**amount) for amount in result.get("amounts", [])])
+
+
+
+def _quantity(value):
+    return s.parse_qty(value)
+
+
+Number = Annotated[Decimal, BeforeValidator(_quantity)]
+
+
+class GoodsReceivedLine(ContractInput):
+    item: str = Field(max_length=200,
+        description="The item name exactly as the owner said it.")
+    quantity: Number = Field(description="The quantity the owner said.")
+    rate: Number = Field(description="The owner's purchase price per unit.")
+
+
+class GoodsReceivedInput(ContractInput):
+    supplier: str = Field(max_length=200,
+        description="The supplier name exactly as the owner said it.")
+    date: dt.date | None = Field(
+        default=None, description="The receipt date if the owner said one; otherwise today.")
+    lines: list[GoodsReceivedLine] = Field(min_length=1, max_length=20)
+    warehouse: str | None = Field(
+        default=None, max_length=140, description="The destination warehouse only if the owner named one.")
+    settlement: str | None = Field(
+        default=None, description="Whether the goods were paid_now or are still_owed.")
+    paid_from: str | None = Field(
+        default=None, max_length=200, description="The account named by the owner if paid now.")
+
+
+def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
+    try:
+        supplier = masters.find_supplier(ctx, inp.supplier)
+    except Refusal as refusal:
+        if refusal.code == "supplier_unknown" and not refusal.options:
+            raise Refusal(say("supplier_missing_for_payment", name=inp.supplier), "supplier_unknown") from None
+        raise
+    warehouse = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
+    bank = payables.paying_account(ctx, inp.paid_from)["id"] if inp.paid_from or inp.settlement == "paid_now" else None
+    lines = []
+    for line in inp.lines:
+        item = masters.find_item(ctx, line.item)
+        if item["kind"] != "stock":
+            raise Refusal(say("service_item_not_stock", name=item["name"]), "item_not_stock")
+        lines.append(ReceiptLine(item["id"], line.quantity, line.rate, warehouse))
+    filled = []
+    if inp.date is None:
+        iso = (inp.date or ctx.today).isoformat()
+        filled.append({"field": "date", "value": iso, "why": "today",
+                       "text": f"{iso}: you did not send date, so today is used."})
+    if inp.warehouse is None:
+        filled.append({"field": "warehouse", "value": "", "why": "only_one", "text": ""})
+    return GoodsReceived(supplier["id"], tuple(lines), inp.date or ctx.today, inp.settlement, bank, tuple(filled))
+
+
+def preview(ctx: Ctx, inp: GoodsReceivedInput) -> Preview:
+    return preview_goods_received(ctx, _request(ctx, inp))
+
+
+def read_set(ctx: Ctx, inp: GoodsReceivedInput) -> list[tuple[str, str]]:
+    return goods_received_read_set(ctx, _request(ctx, inp))
+
+
+def commit_public_goods_received(ctx: Ctx, inp: GoodsReceivedInput, key: str) -> Result:
+    return commit_goods_received(ctx, _request(ctx, inp), key)
+
+
+CONTRACT = WriteContract(NAME, "stock", "write",
+    "Record goods received from a supplier at the owner's stated quantities and purchase prices.",
+    GoodsReceivedInput, preview=preview, commit=commit_public_goods_received, read_set=read_set,
+    find_by_operation_key=find_goods_received,
+    moves_money=True, amounts=("value",), planned=None)

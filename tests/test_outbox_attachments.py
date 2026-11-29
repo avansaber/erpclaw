@@ -107,9 +107,11 @@ def test_a_refused_attachment_queues_nothing(engine):
 
 def test_the_database_refuses_an_attachment_row_without_a_stored_file(engine):
     oid = _queue(engine, ())
+    company_id = row(engine, oid)["company_id"]
     with engine.begin() as conn, pytest.raises(DBAPIError):
-        conn.execute(m.outbox_attachment.insert().values(id="a" * 36, outbox_id=oid, name="x.pdf",
-                                                         media_type="application/pdf", sha256=SHA, file_id=None))
+        conn.execute(m.outbox_attachment.insert().values(id="a" * 36, outbox_id=oid, company_id=company_id,
+                                                         name="x.pdf", media_type="application/pdf", sha256=SHA,
+                                                         file_id=None))
 
 
 # --- at send time ----------------------------------------------------------------------------------------------------

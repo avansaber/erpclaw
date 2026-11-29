@@ -368,7 +368,7 @@ def _bad_mirror(path):
 
 
 @pytest.mark.parametrize("forge,match", [(_cancelling, "does not balance"), (_one_line, "fewer than two lines"),
-                                         (_other_currency, "ck_entry_functional_v30"),
+                                         (_other_currency, "ck_entry_functional_v31"),
                                          (_no_party, "receivable line without a customer"),
                                          (_bad_mirror, "does not mirror its original")])
 def test_a_hash_consistent_forgery_is_refused(books, tmp_path, forge, match):
@@ -1066,49 +1066,6 @@ def test_cleanup_never_lists_a_live_restore(books, tmp_path, monkeypatch):
 
 # --- the CLI -------------------------------------------------------------------------
 
-def test_the_cli_backs_up_restores_into_new_books_and_verifies(books, tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from erpclaw_cli.main import app
-
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", books.url.render_as_string(hide_password=False))
-    monkeypatch.setenv("ERPCLAW_MIGRATION_URL", PG_URL)  # restore's server, as the owner
-    said = lambda r: " ".join(r.output.split())  # noqa: E731 (the console wraps long lines)
-    out = CliRunner().invoke(app, ["backup", str(tmp_path / "books")])
-    assert out.exit_code == 0 and "Not encrypted" in said(out), out.output
-    z = tmp_path / "books.zip"
-    assert stat.S_IMODE(os.stat(z).st_mode) == 0o600
-    again = CliRunner().invoke(app, ["backup", str(z)])
-    assert again.exit_code == 1 and "never overwrites" in said(again)
-    final = _target()
-    out = CliRunner().invoke(app, ["restore", str(z), "--to-database", final.name])
-    assert out.exit_code == 0 and "Restored and proven" in said(out) and "old books are unchanged" in said(out), out.output
-    restored = _open(final)
-    assert bk.book_diff(books, restored) == []
-    restored.dispose()
-    out = CliRunner().invoke(app, ["restore", str(z), "--to-database", final.name])
-    assert out.exit_code == 1 and "Nothing was published" in said(out) and "restore-verify" in said(out)
-    out = CliRunner().invoke(app, ["restore-verify", str(z), "--database", final.name])
-    assert out.exit_code == 0 and "equal the backup" in said(out), out.output
-    out = CliRunner().invoke(app, ["restore-cleanup"])
-    assert out.exit_code == 0 and "Nothing to clean" in said(out)
-
-
-def test_the_cli_zip_is_private_from_the_start(books, tmp_path, monkeypatch):
-    from typer.testing import CliRunner
-
-    from erpclaw_cli.main import app
-
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", books.url.render_as_string(hide_password=False))
-    monkeypatch.setattr(os, "chmod", lambda *a, **k: None)  # nothing may rely on tightening afterwards
-    old = os.umask(0o022)
-    try:
-        out = CliRunner().invoke(app, ["backup", str(tmp_path / "early")])
-    finally:
-        os.umask(old)
-    assert out.exit_code == 0, out.output
-    assert stat.S_IMODE(os.stat(tmp_path / "early.zip").st_mode) == 0o600
-
 
 # --- restore safety regressions -------------------------------------------------------------
 
@@ -1311,7 +1268,6 @@ def test_a_start_time_unknown_when_marked_keeps_the_staging_database(books, tmp_
     bk.restore(tmp_path / "b", target)
     assert seen == [[]]  # the live restore was never stale
     assert bk.verify(tmp_path / "b", target) == []
-
 
 
 @pytest.fixture

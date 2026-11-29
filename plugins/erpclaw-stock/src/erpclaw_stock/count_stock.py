@@ -279,5 +279,4 @@ def find_count(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Record physical stock counts and adjust the differences at book cost.",
     RecordStockCount, preview=preview_count, commit=commit_count, find_by_operation_key=find_count,
-    read_set=count_read_set, planned="Core", planned_name="recording stock counts", plain="record stock counts",
-    synonyms=("stock count", "counted stock", "inventory count", "stock adjustment"), amounts=("value",), moves_money=True)
+    read_set=count_read_set, planned=None, amounts=("value",), moves_money=True)

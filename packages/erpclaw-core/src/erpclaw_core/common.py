@@ -8,11 +8,25 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Callable
+from functools import lru_cache
+from importlib import resources
+from pathlib import Path
+import zoneinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from . import models as m
+
+
+def __getattr__(name: str):
+    # Core contracts imports this module; resolve its text binding after initialization.
+    if name == "say":
+        from .core_contracts import say
+        globals()[name] = say
+        return say
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def new_id() -> str:
@@ -23,10 +37,63 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def today() -> date:
-    """Today, pinnable for tests and evals (ERPCLAW_TODAY=YYYY-MM-DD)."""
+def _zone_source_paths():
+    for root in zoneinfo.TZPATH:
+        yield Path(root) / "tzdata.zi"
+    try:
+        yield resources.files("tzdata.zoneinfo").joinpath("tzdata.zi")
+    except (ModuleNotFoundError, FileNotFoundError):
+        pass
+
+
+@lru_cache(maxsize=1)
+def _canonical_zones():
+    for path in _zone_source_paths():
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        return frozenset(line.split()[1] for line in lines if line.startswith("Z "))
+    return None
+
+
+def validate_time_zone(name: str | None) -> str:
+    value = name.strip() if isinstance(name, str) else ""
+    if value in ("UTC", "Etc/UTC"):
+        return "UTC"
+    zones = _canonical_zones()
+    valid = ("/" in value and not value.startswith(("right/", "posix/", "Etc/"))
+             and (value in zones if zones is not None else not value.startswith(("US/", "SystemV/"))))
+    if valid:
+        try:
+            zone = ZoneInfo(value)
+            if zones is not None or not all(datetime(y, m, 1, tzinfo=zone).utcoffset().total_seconds() == 0
+                                            for y in (1970, 2000, 2026) for m in (1, 7)):
+                return value
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    from .core_contracts import say
+    raise Refusal(say("time_zone_unknown"), "time_zone_unknown", field="time_zone")
+
+
+def company_today(time_zone: str | None) -> date:
+    zone = validate_time_zone(time_zone) if time_zone is not None else None
     pinned = os.environ.get("ERPCLAW_TODAY")
-    return date.fromisoformat(pinned) if pinned else date.today()
+    if pinned:
+        return date.fromisoformat(pinned)
+    return datetime.now(ZoneInfo(zone)).date() if zone else date.today()
+
+
+def company_now(time_zone: str | None) -> datetime:
+    zone = validate_time_zone(time_zone) if time_zone is not None else None
+    pinned = os.environ.get("ERPCLAW_TODAY")
+    if pinned:
+        return datetime.combine(date.fromisoformat(pinned), datetime.min.time(), ZoneInfo(zone) if zone else timezone.utc)
+    return datetime.now(ZoneInfo(zone)) if zone else datetime.now().astimezone()
+
+
+def today() -> date:
+    return company_today(None)
 
 
 QUESTION_SUFFIXES = ("_unknown", "_ambiguous", "_missing")
@@ -124,7 +191,7 @@ class Ctx:
 
 
 def company_ctx(conn: Connection, actor: str = "owner", company_name: str | None = None,
-                company_id: str | None = None) -> Ctx:
+                company_id: str | None = None, *, business_date: date | None = None) -> Ctx:
     q = select(m.company)
     if company_name:
         q = q.where(m.company.c.name == company_name)
@@ -136,7 +203,7 @@ def company_ctx(conn: Connection, actor: str = "owner", company_name: str | None
     if len(rows) > 1 and not company_name:
         raise Refusal("More than one company exists; say which one.", "company_ambiguous")
     c = rows[0]
-    return Ctx(conn, c["id"], c["name"], c["functional_currency"], today(), actor, date_order=c["date_order"])
+    return Ctx(conn, c["id"], c["name"], c["functional_currency"], business_date if business_date is not None else company_today(c["time_zone"]), actor, date_order=c["date_order"], extra={"time_zone": c["time_zone"]})
 
 
 def audit(ctx: Ctx, action: str, document_type: str | None = None, document_id: str | None = None,

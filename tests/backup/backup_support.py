@@ -19,6 +19,26 @@ ADMIN = make_url(PG_URL).set(database="postgres")
 NOW = "2026-10-26 12:00:00+00:00"
 _MADE: list[str] = []
 
+# Each minimum includes the requirements inherited from earlier plugin revisions.
+# Both initial branches reference core 0004's item; sales_0004 also references
+# core 0019's customer_opening_receivable.
+PLUGIN_MINIMUM_CORE = {
+    "sales_0001": "0004",
+    "sales_0002": "0004",
+    "sales_0003": "0004",
+    "sales_0004": "0019",
+    "stock_0001": "0004",
+    "stock_0002": "0004",
+    "stock_0003": "0004",
+}
+
+
+def skip_incompatible(core: str, *plugins: str) -> None:
+    for revision in plugins:
+        minimum = PLUGIN_MINIMUM_CORE[revision]
+        if core < minimum:
+            pytest.skip(f"{revision} requires core {minimum}; requested {core}")
+
 
 def new_target(runtime_role=None) -> bk.NewPostgresDatabase:
     name = f"restored_{secrets.token_hex(4)}_test"
@@ -114,8 +134,9 @@ def snapshot(engine_or_conn) -> dict[str, list[dict]]:
 def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> None:
     """Real demo history in a schema made at a supported older revision, with its own column lists.
 
-    Keep the requested plugin branches. The old schema's constraints remain active; plugin transition triggers are
-    suspended while copying the fixture's state, as opposed to replaying its business operations.
+    Keep the requested plugin branches, and the sales_quotes branch sales needs beside sales. The old
+    schema's constraints remain active; plugin transition triggers are suspended while copying the fixture's
+    state, as opposed to replaying its business operations.
     """
     source = snapshot(engine)
     drop_everything(engine)
@@ -124,6 +145,11 @@ def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> No
         upgrade(conn, sales)
         if stock:
             upgrade(conn, stock)
+        # Sales needs sales_quotes installed and enabled; without its
+        # branch and install row the restored books do not open. Its one
+        # revision only references company, currency, party and item, so it
+        # builds at every core this helper is asked for.
+        upgrade(conn, "sales_quotes@head")
         schema = MetaData()
         schema.reflect(conn)
         for t in schema.sorted_tables:
@@ -131,8 +157,9 @@ def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> No
                 continue
             rows = [{c.name: r[c.name] for c in t.columns} for r in source[t.name]]
             if t.name == "plugin_install":
+                keep = {"sales", "sales_quotes"} | ({"stock"} if stock else set())
                 rows = [dict(r, version="0.0.0", manifest_digest="0" * 64, artifact_digest="0" * 64)
-                        for r in rows if r["name"] in ({"sales", "stock"} if stock else {"sales"})]
+                        for r in rows if r["name"] in keep]
             if t.name == "account" and core < "0015":
                 rows = [r for r in rows if r["account_type"] not in
                         ("opening_balance", "stock_adjustment", "stock_write_off")]

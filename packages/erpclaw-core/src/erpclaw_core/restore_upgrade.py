@@ -39,7 +39,8 @@ from sqlalchemy.exc import DBAPIError
 
 from . import files as files_mod
 from .backup import (FORMAT, VERSION_TABLE, BackupRefused, NewPostgresDatabase, _decode, _digest, _integrity,
-                     _PostgresStage, _require_identity, _require_mark, _rows, _sha, _versions)
+                     _PostgresStage, _matches_restored_consent, _require_identity, _require_mark, _rows, _sha,
+                     _versions)
 from .backup_reflect import Reflected, Revisions, chains, classify, dump, key_order, reflect, restore_order
 from .migrate import applied_revisions, upgrade
 
@@ -275,6 +276,31 @@ def _refresh_install_records(conn: Connection) -> None:
                 version=now[0], manifest_digest=now[1], artifact_digest=now[2]))
 
 
+def _missing_branches(conn: Connection) -> list[str]:
+    """Loaded plugins the restored books never recorded, in dependency order, by the update's one rule.
+
+    Empty rows (no company setup yet) give no missing plugins: the setup installs them later as in a fresh
+    install. A real mail sender stays unrecorded, as after an update.
+    """
+    from . import models as m
+    from .books_update import _missing_plugins
+
+    rows = {r["name"]: dict(r) for r in conn.execute(select(m.plugin_install)).mappings()}
+    return _missing_plugins(rows)
+
+
+def _install_missing(conn: Connection, missing: list[str]) -> None:
+    """Each missing plugin's branch to its head, then its record switched off, as books_update.update does."""
+    from .migrate import upgrade_plugin
+    from .plugins import REGISTRY, record_disabled
+
+    for name in missing:  # in dependency order, as new books record them: branch, then off
+        p = REGISTRY.plugins[name]
+        if p.migrations is not None:
+            upgrade_plugin(conn, name)
+        record_disabled(conn, p)
+
+
 def _migrate(conn: Connection, recorded: Revisions) -> Revisions:
     try:
         upgrade(conn)  # core to this installation's head
@@ -292,6 +318,19 @@ def _migrate(conn: Connection, recorded: Revisions) -> Revisions:
     return migrated
 
 
+def _migrated_with_missing(conn: Connection, recorded: Revisions, missing: list[str]) -> Revisions:
+    """The published revisions after the missing branches: exactly the recorded plus the missing ones, all at head."""
+    from .plugins import REGISTRY
+
+    migrated = classify(applied_revisions(conn))
+    core_chain, plugin_chains = chains()
+    expected = set(recorded.plugins) | {n for n in missing if REGISTRY.plugins[n].migrations is not None}
+    if migrated.core != core_chain[0] or any(rev != plugin_chains[n][0] for n, rev in migrated.plugins.items()) \
+            or set(migrated.plugins) != expected:
+        raise BackupRefused("the migrations did not bring the restored books to this ERPClaw's revisions")
+    return migrated
+
+
 def _void_authentication(conn: Connection) -> None:
     """Only after the exact proof: copied credentials must be dead before the new books can serve."""
     from .restore_auth import invalidate_authentication
@@ -305,7 +344,7 @@ def restore(path: Path, target: NewPostgresDatabase) -> UpgradedRestore:
     """Restore the backup at `path` into new books at its recorded revisions, prove them, migrate them to this
     installation's head, check them, and publish them under `target`'s name. Takes no engine and reads no books URL:
     it never opens the books in use, and it never switches to the new ones."""
-    from .grants import apply_grants
+    from .grants import apply_grants, revoke_consent_executors
     from .plugins import BooksRefused, check_books, load_plugins
 
     load_plugins()
@@ -356,17 +395,30 @@ def restore(path: Path, target: NewPostgresDatabase) -> UpgradedRestore:
                 conn.execute(books_identity.insert().values(id=1, books_id=str(uuid.uuid4())))
             _void_authentication(conn)
             _hook("migrating", conn=conn, stage=stage)
+            try:
+                missing = _missing_branches(conn)
+                _install_missing(conn, missing)
+            except DBAPIError:
+                raise BackupRefused("This backup's books cannot be upgraded by this ERPClaw.") from None
+            migrated = _migrated_with_missing(conn, recorded, missing)
             _refresh_install_records(conn)
             _integrity(conn)
             try:
                 check_books(conn)  # the install records open with this engine
             except BooksRefused as e:
                 raise BackupRefused(f"the restored plugin install records do not open with this engine: {e}") from None
+            conn.execute(text("SELECT erpclaw_hosted_consent_restore_withdraw()"))
+            revoke_consent_executors(conn)
             if target.runtime_role:
                 apply_grants(conn, target.runtime_role)
             stage.check(conn)
             conn.commit()
         _hook("migrated", stage=stage)
+        if "hosted_books_consent" in files:
+            with engine.connect() as conn:
+                stage.check(conn)
+                if not _matches_restored_consent(files, conn):
+                    raise BackupRefused("the committed hosted consent differs from the backup")
         engine.dispose()
         engine = None
         if stored is not None and stored.refs:  # the files first, under the new name; then the database

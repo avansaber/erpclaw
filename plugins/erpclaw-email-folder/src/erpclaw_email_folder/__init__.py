@@ -16,12 +16,18 @@ def mail_dir() -> Path:
     return Path(os.environ.get("ERPCLAW_MAIL_DIR") or data_root() / "mail")
 
 
-def deliver_message(row: dict) -> str:
+def deliver_message(row: dict, attachments: tuple | None = None) -> str:
+    """Write the message as one .eml file, its approved parts as MIME parts; without parts, the text alone, as
+    before. `attachments` names the parts outright; left out or empty, only the text is written."""
+    parts = () if attachments is None else tuple(attachments)
     msg = EmailMessage()
     msg["To"] = row["recipient"]
     msg["From"] = "books@stark.example"
     msg["Subject"] = row["subject"]
     msg.set_content(row["body"])
+    for part in parts:
+        maintype, _, subtype = part.media_type.partition("/")
+        msg.add_attachment(part.data, maintype=maintype, subtype=subtype, filename=part.name)
     d = mail_dir()
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"{row['id']}.eml"
@@ -39,3 +45,4 @@ MANIFEST = Manifest(
 )
 
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector", slots={"deliver_message": deliver_message})
+PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Email to a folder", "Writing each invoice email as a file on this computer. Nothing is sent.", ""

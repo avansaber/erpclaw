@@ -12,6 +12,9 @@ dependencies = [
     "psycopg[binary]>=3.2",
 ]
 
+[project.scripts]
+erpclaw-books-update = "erpclaw_core.books_update:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

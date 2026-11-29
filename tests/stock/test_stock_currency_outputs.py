@@ -50,6 +50,7 @@ SERVICE_MONEY = {
     "create_warehouse": (),
     "preview_make_stock_item": (),
     "make_stock_item": (),
+    "voucher_numbers": (),
 }
 CONTRACTS = {
     "record_opening_stock": opening_stock,
@@ -58,6 +59,7 @@ CONTRACTS = {
     "cancel_stock_movement": cancellation,
     # The contract declares value; its Result carries Shown's currency-bearing amount.
     "reverse_goods_received": reverse_goods_received,
+    "record_goods_received": goods_received,
 }
 DELIVERIES = {
     "record_goods_received": goods_received,
@@ -69,8 +71,11 @@ def test_public_output_inventory_matches_manifest():
     assert {s.name: s.effect for s in MANIFEST.services} == {s.name: s.effect for s in PLUGIN.services}
     assert {c.name for c in PLUGIN.contracts} == set(CONTRACTS)
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
-    assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {"choose_warehouse", "write_position_stock"}
-    assert not set(DELIVERIES) & set(MANIFEST.contracts)
+    assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {"choose_warehouse", "write_position_stock", "voucher_numbers"}
+    assert {name: MANIFEST.contracts[name] for name in DELIVERIES} == {"record_goods_received": "write"}
+    assert goods_received.CONTRACT.effect == "write"
+    assert (goods_received.CONTRACT.commit.__module__, goods_received.CONTRACT.commit.__name__) == (
+        goods_received.commit_public_goods_received.__module__, goods_received.commit_public_goods_received.__name__)
     assert {c.amounts for c in PLUGIN.contracts} == {("value",)}
 
 

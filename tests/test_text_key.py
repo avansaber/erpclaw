@@ -18,7 +18,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
 from erpclaw_core.masters import create_party
 from erpclaw_core.migrate import upgrade
-from erpclaw_core.periods import resolve
+from erpclaw_core.periods import period_for
 from erpclaw_core.textkey import text_key
 
 # ---------------------------------------------------------------- the key
@@ -116,7 +116,7 @@ def cities(engine):
 
 def _found(engine, metric, said) -> set[str]:
     with engine.connect() as conn:
-        result = metric(company_ctx(conn), resolve("", date(2026, 10, 26)), None, said)
+        result = metric(company_ctx(conn), period_for("this_month", date(2026, 10, 26), 1), None, said)
     return {r.label for r in result.rows}
 
 

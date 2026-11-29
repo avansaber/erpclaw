@@ -122,6 +122,7 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
         "stock.list_warehouses", "stock.preview_create_warehouse", "stock.create_warehouse",
         "stock.preview_make_stock_item", "stock.make_stock_item",
         "stock.plan_position_stock", "stock.write_position_stock",
+        "stock.voucher_numbers",
     }
     for name, sv in services.items():
         fields = set(sv.input_model.model_fields)

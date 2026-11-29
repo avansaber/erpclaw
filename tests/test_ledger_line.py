@@ -20,9 +20,9 @@ from erpclaw_core.common import company_ctx, new_id, now
 
 D = date(2026, 10, 1)
 
-# The tests below that read or write the new columns need the schema half of this change (the line's columns and
-# checks, the dimension_set table, the posting's hash format) in models.py and its core revision, which change in
-# another branch: until it lands they are skipped, never silently passed.
+# The tests below that read or write the new columns need the schema half (the line's columns and
+# checks, the dimension_set table, the posting's hash format) in models.py and its core revision; without that
+# schema they are skipped, never silently passed.
 shape = pytest.mark.skipif(not hasattr(m, "dimension_set"),
                            reason="needs the ledger line's table changes in models.py and its core revision")
 
@@ -105,21 +105,21 @@ def test_a_set_whose_digest_does_not_hold_for_its_canonical_content_is_refused(c
 
 # --- the posting service takes no dimension, and every voucher type fits ------------------------------------------
 
-def test_the_posting_service_refuses_a_dimension_argument(engine):
-    names = [*inspect.signature(ledger.post).parameters, *inspect.signature(ledger.check_post).parameters,
-             *(f.name for f in dataclasses.fields(ledger.Line))]
+def test_the_posting_service_takes_dimensions_on_the_line_only(engine):
+    assert "dimensions" in {f.name for f in dataclasses.fields(ledger.Line)}
+    names = [*inspect.signature(ledger.post).parameters, *inspect.signature(ledger.check_post).parameters]
     assert not [n for n in names if "dimension" in n]
     with engine.connect() as conn:
         ctx = company_ctx(conn)
         bank, sales = (ledger.account_by_number(ctx, n)["id"] for n in ("1100", "4100"))
         before = _counts(conn)
+        assert ledger.Line(bank, debit=Decimal("1.00"), dimensions={"fund": "f1"}).dimensions == {"fund": "f1"}
+        lines = [ledger.Line(bank, debit=Decimal("1.00")), ledger.Line(sales, credit=Decimal("1.00"))]
         for kw in ("dimensions", "dimension_set_id", "dimension_set"):
             with pytest.raises(TypeError):
-                ledger.Line(bank, debit=Decimal("1.00"), **{kw: {"fund": "f1"}})
+                ledger.post(ctx, D, "journal", new_id(), lines, **{kw: {"fund": "f1"}})
             with pytest.raises(TypeError):
-                ledger.post(ctx, D, "journal", new_id(), [ledger.Line(bank, debit=Decimal("1.00")),
-                                                          ledger.Line(sales, credit=Decimal("1.00"))],
-                            **{kw: {"fund": "f1"}})
+                ledger.check_post(ctx, D, "journal", new_id(), lines, **{kw: {"fund": "f1"}})
         assert _counts(conn) == before
         conn.rollback()
 
@@ -222,27 +222,26 @@ def _a_set(conn, company_id, values=None) -> str:
     return sid
 
 
-V30 = "ck_entry_functional_v30"
+v31 = "ck_entry_functional_v31"
 
 
 @shape
 @pytest.mark.parametrize("over,constraint,without", [
-    ({"rate": Decimal("2")}, V30, ()),
-    ({"rate": Decimal("1.5")}, V30, ()),
-    ({"rate": None}, V30, ()),
-    ({"functional_debit": Decimal("2.00")}, V30, ()),
-    ({"functional_credit": Decimal("1.00")}, V30, ()),
-    ({"currency": "EUR"}, V30, ()),  # a line in another currency, until the multi-currency wave
-    ({"kind": "clearing"}, V30, ()),
+    ({"rate": Decimal("2")}, v31, ()),
+    ({"rate": Decimal("1.5")}, v31, ()),
+    ({"rate": None}, v31, ()),
+    ({"functional_debit": Decimal("2.00")}, v31, ()),
+    ({"functional_credit": Decimal("1.00")}, v31, ()),
+    ({"currency": "EUR", "functional_debit": Decimal("0.00")}, v31, ()),  # both books sides zero still refuses
+    ({"kind": "clearing"}, v31, ()),
     ({"currency": "EUR", "functional_currency": "EUR"}, "fk_entry_functional_currency", ()),  # not the company's
-    ({"dimension_set_id": "SET"}, "ck_entry_no_dimension_v30", ()),
     # the checks that stay when this release's check is dropped, each seen with it out of the way
-    ({"kind": "other"}, "ck_entry_kind", (V30,)),
-    ({"rate": None}, "ck_entry_rate", (V30,)),  # only an adjustment line has no rate
-    ({"rate": Decimal("1.0")}, "ck_entry_rate", (V30,)),  # one spelling per rate: no trailing zero
-    ({"rate": Decimal("1.0000000001")}, "ck_entry_rate", (V30,)),  # at most nine places
-    ({"rate": Decimal("1.000000001")}, None, (V30,)),  # nine places are accepted
-    ({"rate": Decimal("0.5"), "kind": "adjustment"}, "ck_entry_rate", (V30,)),  # an adjustment line has no rate
+    ({"kind": "other"}, "ck_entry_kind", (v31,)),
+    ({"rate": None}, "ck_entry_rate", (v31,)),  # only an adjustment line has no rate
+    ({"rate": Decimal("1.0")}, "ck_entry_rate", (v31,)),  # one spelling per rate: no trailing zero
+    ({"rate": Decimal("1.0000000001")}, "ck_entry_rate", (v31,)),  # at most nine places
+    ({"rate": Decimal("1.000000001")}, None, (v31,)),  # nine places are accepted
+    ({"rate": Decimal("0.5"), "kind": "adjustment"}, "ck_entry_rate", (v31,)),  # an adjustment line has no rate
     ({"functional_debit": Decimal("1.001")}, "ck_entry_functional_debit_scale", ()),
     ({"functional_credit": Decimal("0.0")}, "ck_entry_functional_credit_scale", ()),
 ])
@@ -274,7 +273,7 @@ def test_the_line_checks_refuse_every_other_shape(engine, over, constraint, with
 def test_each_new_check_in_the_books_is_the_one_the_models_declare(engine):
     """The books are made by the revisions; each new check, as PostgreSQL normalises it, equals the models' own
     check put on a scratch copy of the table's columns."""
-    names = {"ledger_entry": ("ck_entry_functional_v30", "ck_entry_no_dimension_v30", "ck_entry_rate", "ck_entry_kind",
+    names = {"ledger_entry": ("ck_entry_functional_v31", "ck_entry_rate", "ck_entry_kind",
                               "ck_entry_functional_debit_scale", "ck_entry_functional_credit_scale"),
              "posting": ("ck_posting_hash_format",),
              "dimension_set": ("ck_dimension_set_digest", "ck_dimension_set_content")}
@@ -297,7 +296,7 @@ def _tamperable(conn):
     """Triggers off and the shape checks dropped, inside the caller's transaction (rolled back)."""
     for table in ("posting", "ledger_entry", "dimension_set"):
         conn.execute(text(f"ALTER TABLE {table} DISABLE TRIGGER USER"))
-    for name in ("ck_entry_functional_v30", "ck_entry_no_dimension_v30", "ck_entry_one_side"):
+    for name in ("ck_entry_functional_v31", "ck_entry_one_side"):
         conn.execute(text(f"ALTER TABLE ledger_entry DROP CONSTRAINT {name}"))
 
 
@@ -410,7 +409,6 @@ def test_a_line_cannot_name_a_set_of_another_company(engine):
     with engine.connect() as conn:
         trans = conn.begin()
         sid = _a_set(conn, other)
-        conn.execute(text("ALTER TABLE ledger_entry DROP CONSTRAINT ck_entry_no_dimension_v30"))
         with pytest.raises(IntegrityError, match="fk_entry_dimension_set"):
             with conn.begin_nested():
                 conn.execute(m.ledger_entry.insert().values(

@@ -86,6 +86,7 @@
   "item": "@item:circuit_board"
  },
  "output": {
+  "read_set": [["stock_item", "@stock_item:circuit_board"], ["stock_head", "@head:circuit_board/raw"]],
   "warehouses": [
    {
     "warehouse": "@wh:main",

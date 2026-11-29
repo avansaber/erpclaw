@@ -129,3 +129,9 @@ def test_sales_draft_cancel_keeps_its_sentence():
     cancel = REGISTRY.contracts["cancel_invoice"]
     assert isinstance(cancel, WriteContract) and cancel.moves_money is True
     assert "No date applies: " + cancel.no_date_reason["en"] == DRAFT
+
+
+def test_bom_save_declares_no_money_and_no_date():
+    c = REGISTRY.contracts['mfg_bom_save']
+    assert isinstance(c, WriteContract) and not c.moves_money
+    assert c.no_date_reason and c.no_date_reason['en']

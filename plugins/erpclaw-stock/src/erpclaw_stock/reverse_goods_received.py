@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from erpclaw_core import integration, ledger, models as m, payables
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.core_contracts import resolution_field, reversal_document
+from erpclaw_core.core_contracts import reversal_document
 from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt_qty, to_amount
 
@@ -219,15 +219,10 @@ def find_reverse_goods_received(ctx: Ctx, operation_key: str) -> Result | None:
                   [Amount(**amount) for amount in result.get("amounts", [])])
 
 
-def _delivery_number(ctx: Ctx, said: str) -> str:
-    return reversal_document(ctx, t.voucher, said, "delivery", t.voucher.c.kind == "goods_received")["number"]
-
-
 class ReverseGoodsReceivedInput(Input):
-    delivery: Annotated[str, resolution_field("document", what="delivery", prefix="GR", nouns=("delivery", "receipt"),
-                                   resolve=_delivery_number)] = Field(min_length=1, max_length=40,
+    delivery: str = Field(min_length=1, max_length=40,
                           description="The stored GR number as the owner said it, or its trailing digits.")
-    date: Annotated[dt.date | None, resolution_field("date", presence="optional")] = Field(
+    date: dt.date | None = Field(
         default=None, description="The reversal date from the owner's words; defaults to today.")
 
 
@@ -292,5 +287,5 @@ def commit_goods_reversal(ctx: Ctx, inp: ReverseGoodsReceivedInput, key: str) ->
 CONTRACT = WriteContract(NAME, "stock", "write", "Reverse a stored goods-received delivery by its GR number.",
                          ReverseGoodsReceivedInput, preview=preview, commit=commit_goods_reversal, read_set=read_set,
                          find_by_operation_key=find_reverse_goods_received,
-                         planned="v3.0",
-                         plain="reverse goods received", moves_money=True, amounts=("value",))
+                         planned=None,
+                         moves_money=True, amounts=("value",))

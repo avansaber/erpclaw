@@ -1,4 +1,4 @@
-"""Stock valuation, the arithmetic alone (tests/expected_books/CONVENTIONS.md): every figure is an exact Decimal,
+"""Stock valuation, the arithmetic alone (tests/expected_books/conventions.md): every figure is an exact Decimal,
 and every rounding is half-up at the company currency's scale (0.01 for USD, 1 for JPY, 0.001 for KWD). Nothing here
 reads or writes the books."""
 from __future__ import annotations

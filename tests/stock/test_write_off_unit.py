@@ -182,11 +182,20 @@ def test_no_warehouses_is_actionable(world):
     assert exc.value.code == "no_warehouse" and "add a warehouse" in exc.value.message
 
 
-@pytest.mark.parametrize("field,said,code", [("item", "Copper", "item_ambiguous"), ("warehouse", "Main", "warehouse_ambiguous"),
+@pytest.mark.parametrize("field,said,code", [("item", "Copper", None), ("warehouse", "Main", None),
                                            ("warehouse", "Nowhere", "warehouse_unknown")])
-def test_near_names_never_silently_selected(world, field, said, code):
+def test_part_names_follow_the_new_name_rule(world, field, said, code):
+    if code is None:
+        if field == "item":
+            assert masters.find_item(world.ctx, said)["name"] == "Copper Wire"
+        else:
+            assert o.holder_warehouse(world.ctx, world.item, said)["id"] == "wh"
+        assert o.plan_write_off(world.ctx, inputs(**{field: said})).move.pair.wh["id"] == "wh"
+        return
     with pytest.raises(Refusal) as exc: o.plan_write_off(world.ctx, inputs(**{field: said}))
     assert exc.value.code == code and world.conn.events == []
+    assert exc.value.data["field"] == "warehouse"
+    assert [c["ref"] for c in exc.value.data["choices"]] == ["Main Warehouse", "Shop Warehouse"]
 
 
 def test_nonstock_item_refuses(world):
@@ -382,11 +391,3 @@ def test_operation_replay_is_exact_contract_company_and_key():
     assert result.data == payload["data"] and result.amounts[0].value == "22.56"
     ctx.conn.execute = lambda q: ResultRows()
     assert o.find_write_off(ctx, "none") is None
-
-
-def test_contract_is_real_registered_but_planned_gated(as_released):
-    assert o.CONTRACT in PLUGIN.contracts and o.CONTRACT.moves_money and o.CONTRACT.effect == "write"
-    assert MANIFEST.contracts[o.NAME] == "write" and "stock_write_off" in MANIFEST.voucher_types
-    assert o.CONTRACT.planned == "Core" and MANIFEST.version == "0.1.3"
-    with pytest.raises(Refusal) as exc: approvals._write_contract(o.CONTRACT)
-    assert exc.value.code == "planned" and exc.value.capability == "planned.op.write_off_stock"

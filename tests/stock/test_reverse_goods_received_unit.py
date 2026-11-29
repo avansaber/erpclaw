@@ -64,8 +64,10 @@ class Recording:
         self.layers = {"layer":dict(id="layer",company_id="co",entry_id="entry",group_id="layer",qty=D(200),value=D(1450))}
         self.takes, self.stock_reversed, self.posting_reversed = [], False, False
         self.posting = dict(id="posting", company_id="co", voucher_type=r.VOUCHER, voucher_id="gr", posting_date=ORIGINAL, reverses_posting_id=None, seq=9)
-        self.lines = [dict(id="le1",posting_id="posting",company_id="co",account_id="inventory",debit=D(1450),credit=D(0),party_id=None,line_no=1),
-                      dict(id="le2",posting_id="posting",company_id="co",account_id="ap",debit=D(0),credit=D(1450),party_id="supplier",line_no=2)]
+        self.lines = [dict(id="le1",posting_id="posting",company_id="co",account_id="inventory",debit=D(1450),credit=D(0),party_id=None,line_no=1,
+                      currency="USD",rate=D(1),functional_debit=D(1450),functional_credit=D(0),dimension_set_id=None),
+                      dict(id="le2",posting_id="posting",company_id="co",account_id="ap",debit=D(0),credit=D(1450),party_id="supplier",line_no=2,
+                      currency="USD",rate=D(1),functional_debit=D(0),functional_credit=D(1450),dimension_set_id=None)]
         self.payable = dict(id="payable",company_id="co",supplier_id="supplier",source_type=r.VOUCHER,source_id="gr",source_number="GR-2026-00001",currency="USD",amount=D(1450),outstanding=D(1450),status="open")
         self.period = dict(id="period",fiscal_year_id="year",status="open")
     def execute(self, stmt):
@@ -159,8 +161,8 @@ def paid(world):
     c.header.update(settlement="paid_now",account_id="bank")
     c.entries[0].update(qty=D(100),value=D(725))
     c.head.update(qty=D(100),value=D(725))
-    c.lines[0]["debit"] = D(725)
-    c.lines[1].update(account_id="bank",credit=D(725),party_id=None)
+    c.lines[0].update(debit=D(725),functional_debit=D(725))
+    c.lines[1].update(account_id="bank",credit=D(725),functional_credit=D(725),party_id=None)
     c.payable = None
 
 

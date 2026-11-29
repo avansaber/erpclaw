@@ -28,7 +28,8 @@ from .plugin_text import say
 
 log = logging.getLogger(__name__)
 
-MEDIA_TYPES = ("application/pdf",)
+MEDIA_TYPES = ("application/pdf", "image/png", "image/jpeg")
+PDF_TYPE, PNG_TYPE, JPEG_TYPE = MEDIA_TYPES
 MAX_SIZE = 10 * 1024 * 1024
 ROOT_MARKER = "ROOT.json"
 ROOT_FORMAT = 1
@@ -264,6 +265,111 @@ def check_root(engine: Engine) -> None:
                            "differ only in case on this file system; remove or rename the root that is not theirs.")
 
 
+# --- what the bytes are --------------------------------------------------------------------------------------------
+#
+# The first bytes decide the type: a name that says ".pdf" on other bytes never makes
+# it one. The sniff reads a small prefix only; the PDF scan reads the whole file, which is what it needs. Nothing
+# logged here names the bytes.
+
+PNG_MAGIC = bytes((0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+PDF_MAGIC = b"%PDF-"
+PDF_LEADING = b" \t\r\n\f\x00"  # blank bytes some writers emit before the header
+JPEG_SOI = bytes((0xFF, 0xD8))
+# A PDF name token of JavaScript or other active content (Frappe's rule, file.py:548-552): a viewer runs it. Case
+# counts (PDF names are case-sensitive); the next byte must end the name, so "/JSON" or prose never matches. Plain
+# /OpenAction (a jump to a page) is not listed: with JavaScript it holds /JavaScript too, and is caught that way.
+# Only plain tokens are found: JavaScript hidden inside a compressed stream is out of this check's reach, as in Frappe.
+PDF_ACTIVE = re.compile(rb"/(JavaScript|JS|AA|Launch|XFA|EmbeddedFiles|RichMedia)(?=[\s/<>\[\]()%{\x00]|$)")
+TYPE_REFUSED_TEXT = "Only PDF, PNG or JPEG files can be saved. Please choose one of those; nothing was changed."
+
+
+def sniff_media_type(data: bytes | bytearray) -> str:
+    """The type the first bytes name: PDF, PNG or JPEG. Anything else is refused, whatever the file's name says."""
+    head = bytes(data[:64])
+    if head[:8] == PNG_MAGIC:
+        return PNG_TYPE
+    if len(head) >= 3 and head[0] == 0xFF and head[1] == 0xD8 and head[2] == 0xFF:
+        return JPEG_TYPE
+    if head.lstrip(PDF_LEADING)[:5] == PDF_MAGIC:
+        return PDF_TYPE
+    log.warning("file_type_refused: the first bytes name no supported type")
+    raise Refusal(TYPE_REFUSED_TEXT, "file_type_refused")
+
+
+def check_pdf(data: bytes | bytearray) -> None:
+    """Refuse a PDF with JavaScript or other active content; a plain document passes."""
+    if PDF_ACTIVE.search(bytes(data)):
+        log.warning("pdf_active_content: a name of active content was found")
+        raise Refusal("The PDF holds JavaScript or other active content, so it was refused; nothing was changed.",
+                      "pdf_active_content")
+
+
+def _jpeg_refused() -> Refusal:
+    log.warning("file_type_refused: the JPEG markers cannot be read")
+    return Refusal(TYPE_REFUSED_TEXT, "file_type_refused")
+
+
+def strip_jpeg_metadata(data: bytes | bytearray) -> bytes:
+    """The JPEG without its APP1 segments (Exif and XMP: where a photo was taken hides there); every other byte is
+    kept, so the picture itself is untouched. A JPEG whose markers cannot be read is refused."""
+    raw = bytes(data)
+    if len(raw) < 4 or raw[0] != 0xFF or raw[1] != 0xD8 or raw[2] != 0xFF:
+        raise _jpeg_refused()
+    out, pos, end = bytearray(raw[:2]), 2, len(raw)
+    while pos < end:
+        if raw[pos] != 0xFF:
+            raise _jpeg_refused()
+        while pos < end and raw[pos] == 0xFF:  # fill bytes before the marker
+            pos += 1
+        if pos >= end:
+            raise _jpeg_refused()
+        marker = raw[pos]
+        pos += 1
+        if marker == 0x00 or marker == 0xD9:  # stuffed zero outside scan data, or an end with no image data (SOS
+            raise _jpeg_refused()  # returns directly, so the loop only meets EOI before any image data)
+        if marker == 0xDA:  # SOS: the segment, then the scan data verbatim to the end (never parsed: entropy bytes
+            if pos + 2 > end:  # look like markers but are not)
+                raise _jpeg_refused()
+            size = int.from_bytes(raw[pos:pos + 2], "big")
+            if size < 2 or pos + size > end:
+                raise _jpeg_refused()
+            rest = raw[pos + size:]
+            if b"\xFF\xD9" not in rest:  # truncated: no end of image
+                raise _jpeg_refused()
+            return bytes(out) + b"\xFF\xDA" + raw[pos:pos + size] + rest
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # standalone, no length
+            out += b"\xFF" + bytes((marker,))
+            continue
+        if pos + 2 > end:
+            raise _jpeg_refused()
+        size = int.from_bytes(raw[pos:pos + 2], "big")
+        if size < 2 or pos + size > end:
+            raise _jpeg_refused()
+        if marker != 0xE1:  # every segment but APP1 is kept
+            out += b"\xFF" + bytes((marker,)) + raw[pos:pos + size]
+        pos += size
+    raise _jpeg_refused()  # ended with no image data
+
+
+def prepare_file(data: bytes | bytearray) -> tuple[str, bytes]:
+    """Bytes from outside, made storable: the type its first bytes name, EXIF gone from a JPEG, a PDF with active
+    content refused. The store's size rule applies (the upload route already capped the body while reading it)."""
+    if not isinstance(data, (bytes, bytearray)):
+        log.warning("file_not_bytes: data must be bytes, not %s", type(data).__name__)
+        raise Refusal(say("file_not_bytes"), "file_not_bytes")
+    raw = bytes(data)
+    if not 0 < len(raw) <= MAX_SIZE:
+        log.warning("file_size_refused: size=%d; allowed=1..%d bytes", len(raw), MAX_SIZE)
+        raise Refusal(say("file_size_refused"), "file_size_refused")
+    media = sniff_media_type(raw)
+    if media == PDF_TYPE:
+        check_pdf(raw)
+        return media, raw
+    if media == JPEG_TYPE:
+        return media, strip_jpeg_metadata(raw)
+    return media, raw
+
+
 # --- put and get ---------------------------------------------------------------------------------------------------
 
 def lock_bytes(conn: Connection, sha256: str) -> None:
@@ -301,10 +407,25 @@ def put(ctx: Ctx, data: bytes, media_type: str, document: tuple[str, str], *,
         raise Refusal(say("file_not_bytes"), "file_not_bytes")
     if media_type not in MEDIA_TYPES:
         log.warning("file_type_refused: media_type=<key>; supported=%s", ", ".join(MEDIA_TYPES))
-        raise Refusal(say("file_type_refused"), "file_type_refused")
+        raise Refusal(TYPE_REFUSED_TEXT, "file_type_refused")
     if not 0 < len(data) <= MAX_SIZE:
         log.warning("file_size_refused: size=%d; allowed=1..%d bytes", len(data), MAX_SIZE)
         raise Refusal(say("file_size_refused"), "file_size_refused")
+    # The first bytes decide the type: when they name a supported type that differs from the declared one,
+    # the declared type is refused. Bytes naming no supported type stay storable as before (the size test
+    # stores % bytes as PDF); the upload path already refuses them via prepare_file.
+    _head = bytes(data[:64])
+    if _head[:8] == PNG_MAGIC:
+        _named = PNG_TYPE
+    elif len(_head) >= 3 and _head[0] == 0xFF and _head[1] == 0xD8 and _head[2] == 0xFF:
+        _named = JPEG_TYPE
+    elif _head.lstrip(PDF_LEADING)[:5] == PDF_MAGIC:
+        _named = PDF_TYPE
+    else:
+        _named = None
+    if _named is not None and _named != media_type:
+        log.warning("file_type_refused: the declared type is not the type the first bytes name")
+        raise Refusal(TYPE_REFUSED_TEXT, "file_type_refused")
     if (not isinstance(document, tuple) or len(document) != 2 or not all(isinstance(x, str) and x for x in document)
             or len(document[0]) > 40 or len(document[1]) > 36):
         log.warning("file_document: document=<key> must be a pair of bounded nonempty strings; received %s", type(document).__name__)

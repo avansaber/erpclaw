@@ -6,6 +6,7 @@ whatever the statement, and the triggers are the second layer.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 import os
 
 from sqlalchemy import inspect
@@ -29,9 +30,13 @@ def _policies(conn: Connection) -> dict[str, Runtime]:
     first, so a plugin's tables have their policies even in a process that has not imported the plugin yet."""
     from . import models  # noqa: F401  (core's tables and their policies)
     from .plugins import load_plugins
+    from .migrate import applied_core_revision, core_head
 
     load_plugins()
 
+    revision = applied_core_revision(conn)
+    upgrading = revision is not None and revision != core_head()
+    inspector = inspect(conn)
     out: dict[str, Runtime] = {}
     for name in sorted(inspect(conn).get_table_names()):
         if name == VERSION_TABLE:
@@ -42,6 +47,13 @@ def _policies(conn: Connection) -> dict[str, Runtime]:
         if not isinstance(policy, Runtime):
             raise GrantsRefused(f"table {name} has no runtime policy, so no privileges can be granted on it. "
                                 "Every table declares its policy (Table.info['runtime']).")
+        columns = {column["name"] for column in inspector.get_columns(name)}
+        missing = set(policy.update + policy.lock) - columns
+        if missing and not upgrading:
+            raise GrantsRefused(f"table {name} lacks policy columns: {', '.join(sorted(missing))}")
+        if missing:
+            policy = replace(policy, update=tuple(c for c in policy.update if c in columns),
+                             lock=tuple(c for c in policy.lock if c in columns))
         out[name] = policy
     return out
 
@@ -61,6 +73,53 @@ def expected(policy: Runtime, column: str, privilege: str) -> bool:
     return False  # REFERENCES
 
 
+
+CONSENT_FUNCTIONS = (
+    ("erpclaw_hosted_consent_commit", "text, text, text"),
+    ("erpclaw_hosted_consent_restore_withdraw", ""),
+)
+
+
+def _consent_functions(conn: Connection):
+    schema = conn.exec_driver_sql("SELECT current_schema()").scalar_one()
+    for name, arguments in CONSENT_FUNCTIONS:
+        signature = f"{_quote(conn, schema, name)}({arguments})"
+        oid = conn.exec_driver_sql("SELECT to_regprocedure(%(signature)s)::oid",
+                                   {"signature": signature}).scalar()
+        if oid is not None:
+            yield name, signature, oid
+
+
+def revoke_consent_executors(conn: Connection) -> None:
+    """Leave existing consent functions executable only by their owners."""
+    for _, signature, oid in _consent_functions(conn):
+        conn.exec_driver_sql(f"REVOKE EXECUTE ON FUNCTION {signature} FROM PUBLIC CASCADE")
+        grantees = conn.exec_driver_sql(
+            "SELECT DISTINCT r.rolname FROM pg_proc p "
+            "CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a "
+            "JOIN pg_roles r ON r.oid = a.grantee "
+            "WHERE p.oid = %(oid)s AND a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner",
+            {"oid": oid}).scalars().all()
+        for grantee in grantees:
+            conn.exec_driver_sql(f"REVOKE EXECUTE ON FUNCTION {signature} FROM {_quote(conn, grantee)} CASCADE")
+
+
+def _consent_differences(conn: Connection, role: str) -> list[str]:
+    diffs = []
+    for name, _, oid in _consent_functions(conn):
+        owner, runtime = conn.exec_driver_sql(
+            "SELECT proowner, (SELECT oid FROM pg_roles WHERE rolname = %(role)s) "
+            "FROM pg_proc WHERE oid = %(oid)s", {"role": role, "oid": oid}).one()
+        grantees = set(conn.exec_driver_sql(
+            "SELECT a.grantee FROM pg_proc p "
+            "CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a "
+            "WHERE p.oid = %(oid)s AND a.privilege_type = 'EXECUTE'", {"oid": oid}).scalars())
+        grantees.add(owner)
+        allowed = {owner, runtime} if name == CONSENT_FUNCTIONS[0][0] else {owner}
+        if grantees != allowed:
+            diffs.append(f"{name}: EXECUTE grantees differ from policy")
+    return diffs
+
 def apply_grants(conn: Connection, role: str) -> None:
     """As the owner, inside the command's transaction: revoke everything from
     PUBLIC and the runtime role on every table and the schema, grant exactly the
@@ -78,6 +137,10 @@ def apply_grants(conn: Connection, role: str) -> None:
     s = _quote(conn, schema)
     conn.exec_driver_sql(f"REVOKE ALL ON SCHEMA {s} FROM {who}")
     conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {s} TO {rq}")
+    revoke_consent_executors(conn)
+    for name, signature, _ in _consent_functions(conn):
+        if name == CONSENT_FUNCTIONS[0][0]:
+            conn.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {signature} TO {rq}")
     verify_grants(conn, role)
 
 
@@ -109,6 +172,7 @@ def privilege_differences(conn: Connection, role: str) -> list[str]:
                                    {"r": role, "s": s, "p": p}).scalar()
         if has != want:
             diffs.append(f"schema {schema}: {'has' if has else 'lacks'} {p}")
+    diffs.extend(_consent_differences(conn, role))
     return diffs
 
 

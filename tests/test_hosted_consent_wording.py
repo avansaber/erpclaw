@@ -1,0 +1,52 @@
+"""A consent covers only the words reviewed for its own version, and a Muse route must name its host."""
+import pytest
+
+from erpclaw_core import approvals
+from erpclaw_core.common import Refusal
+from erpclaw_core.hosted_consent import REVIEWED_WORDING, TEXT, WORDING_VERSION, paragraph, route_fields
+from erpclaw_core.plugins import REGISTRY
+
+
+def proposal(engine, args):
+    return approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], args)
+
+
+def words():
+    return {"recipient": "Your request goes to Example.", "training": "Example does not train on this."}
+
+
+def test_version_1_words_do_not_cover_a_version_2_route(engine, monkeypatch):
+    monkeypatch.setitem(REVIEWED_WORDING, ("other", "1"), words())
+    args = route_fields("other", "other", "model", "models.example.test")
+    assert args["wording_version"] == WORDING_VERSION == "2"
+    books = proposal(engine, args).card["books"]
+    assert books == [paragraph(args)] + [TEXT[k] for k in ("guard", "undo", "private", "unknown_retention")]
+    for word in words().values():
+        assert word not in books
+
+
+def test_current_version_words_are_shown(engine, monkeypatch):
+    monkeypatch.setitem(REVIEWED_WORDING, ("other", WORDING_VERSION), words())
+    args = route_fields("other", "other", "model", "models.example.test")
+    books = proposal(engine, args).card["books"]
+    assert books[0] == paragraph(args)
+    for word in words().values():
+        assert word in books
+
+
+def test_muse_route_without_a_host_is_refused(engine):
+    for profile in ("muse", "other"):
+        with pytest.raises(Refusal) as refused:
+            proposal(engine, route_fields(profile, "muse", "model", ""))
+        assert refused.value.code == "consent_unavailable"
+        assert refused.value.message == TEXT["invalid_host"]
+    card = proposal(engine, route_fields("muse", "muse", "muse-spark-1.3", "api.meta.ai")).card
+    assert TEXT["recipient"] in card["books"]
+    assert [TEXT["details"], "api.meta.ai, muse-spark-1.3, muse"] in card["lines"]
+
+
+def test_non_muse_route_without_a_host_still_gives_a_card(engine):
+    args = route_fields("other", "other", "model", "")
+    card = proposal(engine, args).card
+    assert card["books"][0] == paragraph(args)
+    assert [TEXT["details"], "model, other"] in card["lines"]

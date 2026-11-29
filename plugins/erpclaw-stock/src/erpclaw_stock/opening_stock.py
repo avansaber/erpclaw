@@ -234,5 +234,4 @@ def find_opening(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Record the goods held when these books began, at the owner's cost.",
     RecordOpeningStock, preview=preview_opening, commit=commit_opening, find_by_operation_key=find_opening,
-    read_set=opening_read_set, planned="Core", planned_name="recording opening stock", plain="record opening stock",
-    synonyms=("opening stock", "starting inventory", "opening inventory"), amounts=("value",), moves_money=True)
+    read_set=opening_read_set, planned=None, amounts=("value",), moves_money=True)

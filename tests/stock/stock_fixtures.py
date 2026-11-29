@@ -177,7 +177,7 @@ class Books:
                                                     name=sym.split(":", 1)[1].replace("_", " ").title(),
                                                     unit="unit", standard_rate="1"))
                 self.ids[sym] = item_id
-                stock.make_stock_item(ctx, item_id, it["method"])
+                self.ids["@stock_item:" + sym.split(":", 1)[1]] = stock.make_stock_item(ctx, item_id, it["method"])
         self.steps: dict[str, dict] = {}
         before = case["before"]
         n = 0

@@ -178,6 +178,17 @@ def test_existing_receipt_valuation_at_company_scale(world,currency,expected):
     assert plan.total==D(expected)
 
 
+def test_receipt_line_rounds_once_at_currency_scale(world, monkeypatch):
+    req = request(lines=(g.ReceiptLine("item", "1", "0.025"),))
+    plan = g.plan_goods_received(world.ctx, req)
+    assert plan.total == D("0.03")
+    moves = prepare_commit(world, monkeypatch, req)
+    result = g.commit_goods_received(world.ctx, req, "operation")
+    assert moves[0].qty == D("1") and moves[0].value == D("0.03")
+    assert result.amounts[0].value == "0.03"
+    assert "post" in world.c.events
+
+
 @pytest.mark.parametrize("change,code",[(dict(supplier_id="foreign"),"bad_party"),(dict(settlement="maybe"),"goods_received_settlement"),
     (dict(bank_account_id=None),"account_missing"),(dict(bank_account_id="foreign"),"account_not_bank"),
     (dict(lines=()),"goods_received_input"),(dict(posting_date=None),"goods_received_input")])
@@ -375,7 +386,7 @@ def test_header_frozen_ddl_company_constraints_and_metadata():
     uniques={tuple(c.name for c in u.columns) for u in t.goods_received.constraints if u.__class__.__name__=="UniqueConstraint"}
     assert uniques=={("company_id","id"),("company_id","voucher_id"),("company_id","number")}
     assert "stock_goods_received" in MANIFEST.owned_tables and g.VOUCHER in MANIFEST.voucher_types
-    assert MANIFEST.version=="0.1.3"
+    assert MANIFEST.version=="0.1.5"
 
 
 def test_migration_uses_only_recorded_ddl_and_schema_qualified_append_guards(monkeypatch):
@@ -391,11 +402,11 @@ def test_migration_uses_only_recorded_ddl_and_schema_qualified_append_guards(mon
     with pytest.raises(NotImplementedError):rev.downgrade()
 
 
-def test_no_public_contract_input_or_registry_operation():
-    assert not hasattr(g,"CONTRACT") and not hasattr(g,"Input") and not hasattr(g,"Trusted")
+def test_public_contract_input_and_registry_operation():
+    assert hasattr(g,"CONTRACT") and not hasattr(g,"Input") and not hasattr(g,"Trusted")
     assert dataclasses.is_dataclass(g.GoodsReceived) and not hasattr(g.GoodsReceived,"model_json_schema")
-    assert g.NAME not in {x.name for x in PLUGIN.contracts} and g.NAME not in MANIFEST.contracts
-    assert g.NAME not in REGISTRY.contract_plugin
+    assert g.NAME in {x.name for x in PLUGIN.contracts} and MANIFEST.contracts[g.NAME] == "write"
+    assert g.NAME in REGISTRY.contract_plugin and g.CONTRACT.effect == "write"
 
 
 @pytest.mark.parametrize("settlement",["paid_now","still_owed"])

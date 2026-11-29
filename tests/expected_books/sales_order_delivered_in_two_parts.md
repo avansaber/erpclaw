@@ -1,6 +1,6 @@
 # A sales order delivered in two parts, then invoiced once
 
-Provenance: worked out from scratch under `CONVENTIONS.md`.
+Provenance: worked out from scratch under `conventions.md`.
 
 ## Starting books
 

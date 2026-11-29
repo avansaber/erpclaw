@@ -16,13 +16,15 @@ from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
-from . import service, opening_stock
+from . import numbers, service, opening_stock
 from .tables import TABLES
 from .opening_stock import CONTRACT as OPENING_STOCK
 from .write_off import CONTRACT as WRITE_OFF
 from .count_stock import CONTRACT as STOCK_COUNT
 from .cancellation import CONTRACT as CANCEL_STOCK
 from .reverse_goods_received import CONTRACT as REVERSE_GOODS_RECEIVED
+from .goods_received import CONTRACT as GOODS_RECEIVED
+from .stock_metric import STOCK_ON_HAND
 
 # ---------------------------------------------------------------- the contract's models (stock/1)
 # Every figure crosses as a canonical decimal string; item and warehouse are ids (the consumer resolves names).
@@ -54,6 +56,7 @@ class WarehouseOnHand(ServiceModel):
 
 class OnHandOut(ServiceModel):
     warehouses: list[WarehouseOnHand]
+    read_set: list[list[str]]
 
 
 class ChooseIn(ServiceModel):
@@ -400,16 +403,19 @@ SERVICES = [
     Service("create_warehouse", "write", WarehouseIn, WarehouseOut, create_warehouse),
     Service("preview_make_stock_item", "read", PreviewStockItemIn, PreviewStockItemOut, preview_make_stock_item),
     Service("make_stock_item", "write", StockItemIn, StockItemOut, make_stock_item),
+    numbers.SERVICE,
 ]
 
 MANIFEST = Manifest(
-    name="stock", version="0.1.3", publisher=PUBLISHER, distribution="erpclaw-stock", licence="GPL-3.0-only",
+    name="stock", version="0.1.5", publisher=PUBLISHER, distribution="erpclaw-stock", licence="GPL-3.0-only",
     source=Source(repository="workspace", commit="workspace"), engine=">=0.0.2", after_core_revision="0015",
     depends={}, conflicts=[], owned_tables=[tbl.name for tbl in TABLES], contracts={OPENING_STOCK.name: OPENING_STOCK.effect, WRITE_OFF.name: WRITE_OFF.effect,
-        STOCK_COUNT.name: STOCK_COUNT.effect, CANCEL_STOCK.name: CANCEL_STOCK.effect, REVERSE_GOODS_RECEIVED.name: REVERSE_GOODS_RECEIVED.effect}, calls=[],
+        STOCK_COUNT.name: STOCK_COUNT.effect, CANCEL_STOCK.name: CANCEL_STOCK.effect, REVERSE_GOODS_RECEIVED.name: REVERSE_GOODS_RECEIVED.effect,
+        GOODS_RECEIVED.name: GOODS_RECEIVED.effect}, calls=[],
     events=Events(emits=[], consumes=[]), slots={}, voucher_types=["stock_receipt", "stock_opening", "stock_write_off", "stock_count", "stock_goods_received"],
-    capabilities=Capabilities(network=[], files=[]), metrics=[],
+    capabilities=Capabilities(network=[], files=[]), metrics=["stock_on_hand"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
 )
 
-PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[OPENING_STOCK, WRITE_OFF, STOCK_COUNT, CANCEL_STOCK, REVERSE_GOODS_RECEIVED], metrics=[], services=SERVICES)
+PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[OPENING_STOCK, WRITE_OFF, STOCK_COUNT, CANCEL_STOCK, REVERSE_GOODS_RECEIVED, GOODS_RECEIVED], metrics=[STOCK_ON_HAND], services=SERVICES)
+PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Stock", "Goods in stock: receipts, counts, write-offs and what each item cost.", ""

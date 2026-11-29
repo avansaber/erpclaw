@@ -31,6 +31,7 @@ SEEDED = {
     "4000": ("Income", "income", None, True, None, "credit"),
     "4100": ("Sales", "income", "income", False, "4000", "credit"),
     "4130": ("Sales Returns", "income", "sales_returns", False, "4000", "debit"),
+    "4120": ("Discounts Given", "income", None, False, "4000", "debit"),
     "5000": ("Cost of Goods Sold", "expense", None, True, None, "debit"),
     "5100": ("Cost of Goods Sold", "expense", "cost_of_goods_sold", False, "5000", "debit"),
     "5200": ("Stock Adjustment", "expense", "stock_adjustment", False, "5000", "debit"),
@@ -39,6 +40,11 @@ SEEDED = {
     "6810": ("Realized Exchange Gain/Loss", "expense", "exchange_gain_loss_realised", False, "6000", "debit"),
     "6820": ("Unrealized Exchange Gain/Loss", "expense", "exchange_gain_loss_unrealised", False, "6000", "debit"),
     "6900": ("Rounding", "expense", "rounding", False, "6000", "debit"),
+    "6830": ("Bad Debt Expense", "expense", None, False, "6000", "debit"),
+    "6100": ("Rent", "expense", None, False, "6000", "debit"),
+    "6200": ("Electricity", "expense", None, False, "6000", "debit"),
+    "6210": ("Phone", "expense", None, False, "6000", "debit"),
+    "6300": ("Office Supplies", "expense", None, False, "6000", "debit"),
 }
 
 

@@ -1,0 +1,79 @@
+diff --git a/packages/ai/src/providers/openrouter.ts b/packages/ai/src/providers/openrouter.ts
+index e8707ebe69..eb9ff46baf 100644
+--- a/packages/ai/src/providers/openrouter.ts
++++ b/packages/ai/src/providers/openrouter.ts
+@@ -1,10 +1,11 @@
+ import { Effect, Schema } from "effect"
+ import { Route } from "../route/client.js"
+ import { Endpoint } from "../route/endpoint.js"
+-import { Protocol } from "../route/protocol.js"
++import { Protocol, type ProtocolStream } from "../route/protocol.js"
+ import type { ProviderAuthOption } from "../route/auth-options.js"
+ import {
+   ProviderID,
++  type LLMEvent,
+   type ModelID,
+   type OpenString,
+   type ProviderOptions,
+@@ -141,6 +142,52 @@ const OpenRouterBody = Schema.StructWithRest(
+ )
+ export type OpenRouterBody = Schema.Schema.Type<typeof OpenRouterBody>
+ 
++// ERPClaw: OpenRouter names the provider that serves the answer in each chunk (`provider`), and
++// the OpenAI Chat stream reads no such field. Keep that name on the step-finish metadata, from
++// where the chat program stores the assistant message's `native.provider`. Chunks that name no
++// provider keep nothing, as before; chunks of one answer that name two providers keep nothing.
++interface ChunkProviderState<State> {
++  readonly chat: State
++  readonly provider?: string
++  readonly mixed: boolean
++}
++
++const chunkProvider = <State>(state: ChunkProviderState<State>, event: unknown): ChunkProviderState<State> => {
++  if (state.mixed || !isRecord(event)) return state
++  const name = event.provider
++  if (typeof name !== "string" || name === "" || name === state.provider) return state
++  if (state.provider === undefined) return { ...state, provider: name }
++  return { ...state, provider: undefined, mixed: true }
++}
++
++const withChunkProvider = (events: ReadonlyArray<LLMEvent>, provider: string | undefined, key: string) =>
++  provider === undefined
++    ? events
++    : events.map((event) =>
++        event.type === "step-finish"
++          ? {
++              ...event,
++              providerMetadata: { ...event.providerMetadata, [key]: { ...event.providerMetadata?.[key], provider } },
++            }
++          : event,
++      )
++
++const chunkProviderStream = <Frame, Event>(
++  chat: ProtocolStream<Frame, Event, OpenAIChat.ParserState>,
++): ProtocolStream<Frame, Event, ChunkProviderState<OpenAIChat.ParserState>> => ({
++  event: chat.event,
++  initial: (request) => ({ chat: chat.initial(request), mixed: false }),
++  step: (state, event) =>
++    chat
++      .step(state.chat, event)
++      .pipe(Effect.map(([next, events]) => [{ ...chunkProvider(state, event), chat: next }, events] as const)),
++  terminal: chat.terminal,
++  onHalt: (state) =>
++    (chat.onHalt ? chat.onHalt(state.chat) : Effect.succeed<ReadonlyArray<LLMEvent>>([])).pipe(
++      Effect.map((events) => withChunkProvider(events, state.provider, state.chat.providerMetadataKey)),
++    ),
++})
++
+ export const protocol = Protocol.make({
+   id: "openrouter-chat",
+   body: {
+@@ -165,7 +212,7 @@ export const protocol = Protocol.make({
+         },
+       }).pipe(Effect.map((body) => bodyOptions(body, request.providerOptions, request.maxTokens))),
+   },
+-  stream: OpenAIChat.protocol.stream,
++  stream: chunkProviderStream(OpenAIChat.protocol.stream),
+ })
+ 
+ // OpenRouter forwards `reasoning.max_tokens` as the upstream thinking budget. Upstreams such as Anthropic and Alibaba

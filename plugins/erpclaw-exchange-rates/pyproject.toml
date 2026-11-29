@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-exchange-rates"
+version = "0.0.1"
+description = "ERPClaw exchange rates plugin: reference rates from Frankfurter"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+exchange_rates = "erpclaw_exchange_rates:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

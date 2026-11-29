@@ -10,7 +10,7 @@ from bookdiff import changes, snapshot
 
 
 def test_switch_version_matches_manifest():
-    # dispatcher 1's ruling, 12 Nov 2026: the switch boundary is immutable.
+    # The switch boundary is immutable.
     assert PAYMENT_SWITCH_VERSION == '0.0.3'
     assert Version(MANIFEST.version) >= Version(PAYMENT_SWITCH_VERSION)
 

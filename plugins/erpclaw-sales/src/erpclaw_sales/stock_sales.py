@@ -23,7 +23,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, enabled_plugins
 
 from . import tables as t
-from .service import AR, SALES, invoice_lines, live_allocations
+from .service import AR, SALES, invoice_lines, live_allocations, next_credit_note_number
 
 ZERO = Decimal(0)
 PLANNED_STOCK = "Selling from stock isn't available yet."
@@ -295,11 +295,17 @@ def _delivery_lines(ctx: Ctx, order_line_ids: list[str]) -> list[dict]:
 
 
 def _invoiced(ctx: Ctx, delivery_line_ids: list[str]) -> dict[str, Decimal]:
+    """Per delivery line, the quantity order invoices still bill: the rows of a cancelled invoice bill nothing, so
+    after a cancel the order can be invoiced again for those goods (an order invoice is never a draft)."""
     if not delivery_line_ids:
         return {}
-    rows = ctx.conn.execute(select(t.invoice_delivery.c.delivery_line_id, t.invoice_delivery.c.quantity).where(
-        t.invoice_delivery.c.company_id == ctx.company_id,
-        t.invoice_delivery.c.delivery_line_id.in_(delivery_line_ids))).all()
+    idl, il, inv = t.invoice_delivery, t.invoice_line, t.invoice
+    rows = ctx.conn.execute(select(idl.c.delivery_line_id, idl.c.quantity).join(
+        il, (il.c.company_id == idl.c.company_id) & (il.c.id == idl.c.invoice_line_id)).join(
+        inv, (inv.c.company_id == il.c.company_id) & (inv.c.id == il.c.invoice_id)).where(
+        idl.c.company_id == ctx.company_id,
+        idl.c.delivery_line_id.in_(delivery_line_ids),
+        inv.c.status != "cancelled")).all()
     out: dict[str, Decimal] = {}
     for r in rows:
         out[r.delivery_line_id] = out.get(r.delivery_line_id, ZERO) + to_decimal(r.quantity)
@@ -714,7 +720,7 @@ def credit(ctx: Ctx, plan: CreditPlan, operation_key: str | None) -> dict:
     outstanding (conditional on the outstanding read): no payment, refund or allocation row. The number first,
     then the chain head, then the stock rows."""
     inv = plan.invoice
-    number = next_number(ctx, "CN", plan.when)
+    number = next_credit_note_number(ctx, plan.when)
     ledger.lock_chain(ctx)
     cid = new_id()
     ctx.conn.execute(t.credit_note.insert().values(
@@ -740,8 +746,11 @@ def credit(ctx: Ctx, plan: CreditPlan, operation_key: str | None) -> dict:
     lines = [*plan.posting_lines(ctx)[:2], *summed(stock_lines)]
     ledger.post(ctx, plan.when, "sales_credit_note", cid, lines)
     res = ctx.conn.execute(t.invoice.update().where(
-        t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"]).values(
-        outstanding=plan.outstanding, status=plan.status))
+        t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],
+        t.invoice.c.functional_outstanding == inv["functional_outstanding"]).values(
+        outstanding=plan.outstanding,
+        functional_outstanding=to_decimal(inv["functional_outstanding"]) - plan.total,
+        status=plan.status))
     if res.rowcount != 1:
         raise Refusal("That invoice changed while the credit note was being saved; nothing was saved.", "conflict")
     audit(ctx, "create_credit_note", "sales_credit_note", cid, detail={"number": number, "total": str(plan.total),

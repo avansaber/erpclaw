@@ -6,8 +6,8 @@ from hypothesis import strategies as st
 
 from erpclaw_core import approvals
 from erpclaw_core.common import Refusal, company_ctx
-from erpclaw_core.masters import (_match, create_item, create_party, customer_label, find_customer, find_item,
-                                  regular_plural, same_word)
+from erpclaw_core.masters import (_core_list, _fits, _match, _same_name, create_item, create_party, customer_label,
+                                  find_customer, find_item, regular_plural, same_word)
 from erpclaw_core.plugins import REGISTRY
 
 
@@ -79,9 +79,9 @@ def test_a_singular_or_plural_of_a_stored_item_finds_it(engine, stored, said):
 
 @pytest.mark.parametrize(("stored", "said"), [("Capes", "caps"), ("Tapes", "taps"), ("Dyes", "dies"),
                                               ("Caps", "capes")])
-def test_unrelated_words_never_meet_through_a_guessed_stem(engine, stored, said):
+def test_a_spelling_within_a_third_of_the_word_finds_the_item(engine, stored, said):
     add_items(engine, stored)
-    assert refused(engine, find_item, said).code == "item_unknown"
+    assert resolve(engine, find_item, said) == stored
 
 
 def test_a_tie_between_two_plural_readings_asks(engine):
@@ -97,17 +97,26 @@ WORDS = st.sampled_from(["cap", "cape", "caps", "capes", "tap", "tape", "taps", 
 
 @settings(max_examples=3000, deadline=None, derandomize=True)
 @given(stored=st.lists(WORDS, min_size=1, max_size=4, unique=True), said=WORDS)
-def test_property_a_silent_match_is_only_an_equal_word_or_a_generated_pair(stored, said):
+def test_property_a_silent_match_is_the_only_fit(stored, said):
     rows = [{"name": w.title(), "id": w} for w in stored]
+    named = [w for w in stored if _same_name(said, w.title(), True)]
+    fits = [w for w in stored if _fits(_core_list(said), _core_list(w), True)]
     try:
-        got = _match(rows, said, "item", plural=True)
+        got = _match(rows, said, "item", plural=True)["name"].lower()
     except Refusal as r:
-        assert r.code in ("item_ambiguous", "item_unknown")
+        if len(named) > 1:
+            assert r.code == "item_ambiguous" and set(r.options) == {w.title() for w in named}
+        else:
+            assert not named
+            if len(fits) > 1:
+                assert r.code == "item_ambiguous" and set(r.options) == {w.title() for w in fits}
+            else:
+                assert not fits and r.code == "item_unknown" and r.options == []
         return
-    g = got["name"].lower()
-    assert g == said or regular_plural(g) == said or regular_plural(said) == g, (stored, said, g)
-    others = [w for w in stored if w != g]
-    assert not any(same_word(said, w) for w in others), (stored, said)  # a collision never resolves silently
+    if len(named) == 1:
+        assert got == named[0]
+    else:
+        assert not named and fits == [got]  # exactly one fit is used; a collision never resolves silently
 
 
 def test_email_and_city_find_a_customer_after_names(engine):
@@ -128,24 +137,27 @@ def test_an_email_held_by_two_customers_asks(engine):
     assert r.code == "customer_ambiguous" and set(r.options) == {"Umbrella", "Tyrell"}
 
 
-def test_an_unknown_name_gets_at_most_five_near_names_nearest_first(engine):
+def test_a_word_matching_many_records_asks_with_every_fit(engine):
     add_customers(engine, *[(f"Acme Branch {i:02d}", None, None) for i in range(50)])
     r = refused(engine, find_customer, "Acmee Corporation")
-    assert r.code == "customer_unknown" and 1 <= len(r.options) <= 5
-    assert r.options[0] == "Acme Corporation"
-    assert "Known customers" not in r.message
+    assert r.code == "customer_ambiguous"
+    assert set(r.options) == {f"Acme Branch {i:02d}" for i in range(50)} | {"Acme Corporation"}
+    assert r.data["field"] == "customer"
+    assert {c["label"] for c in r.data["choices"]} == set(r.options)
 
 
-def test_an_unknown_name_with_nothing_near_says_so(engine):
+def test_an_unknown_name_is_one_sentence_with_no_choices(engine):
     r = refused(engine, find_customer, "Zzyzx")
     assert r.code == "customer_unknown" and r.options == []
-    assert "no customers with a similar name" in r.message and "isn't available in chat" in r.message
+    assert r.message == "I can't find a customer called 'Zzyzx'."
+    assert r.data == {}
 
 
-def test_an_empty_table_says_there_are_none():
+def test_an_empty_table_is_unknown_with_no_choices():
     with pytest.raises(Refusal) as e:
         _match([], "Acme", "customer")
-    assert e.value.code == "customer_unknown" and "There are no customers yet." in e.value.message
+    assert e.value.code == "customer_unknown" and e.value.options == []
+    assert e.value.message == "I can't find a customer called 'Acme'."
 
 
 def test_close_names_are_told_apart_on_the_card(engine):
@@ -168,16 +180,18 @@ def test_a_close_name_without_city_or_email_says_so(engine):
         assert customer_label(ctx, find_customer(ctx, "Hoolie")) == "Hoolie (no city or email on file)"
 
 
-def test_only_final_words_pair_as_plurals_in_every_rule(engine):
+def test_plural_pairs_match_in_any_position_when_fitting(engine):
     add_items(engine, "Glasses Case")
-    assert refused(engine, find_item, "Glass Cases").code == "item_unknown"  # "glass" never pairs with "glasses"
+    assert not _same_name("Glass Cases", "Glasses Case", True)  # step 1 still pairs final words only
+    assert resolve(engine, find_item, "Glass Cases") == "Glasses Case"
     assert resolve(engine, find_item, "Glasses Cases") == "Glasses Case"
 
 
-def test_near_names_count_a_plural_pair_as_a_shared_word(engine):
+def test_a_sent_word_matching_nothing_is_unknown_with_no_choices(engine):
     add_items(engine, "Heavy Duty Industrial Cable")
     r = refused(engine, find_item, "copper cables")
-    assert "Heavy Duty Industrial Cable" in r.options
+    assert r.code == "item_unknown" and r.options == []
+    assert r.message == "I can't find a item called 'copper cables'."
 
 
 ADJ = st.sampled_from(["glass", "glasses", "steel", "copper", "cap", "caps"])
@@ -186,15 +200,25 @@ ADJ = st.sampled_from(["glass", "glasses", "steel", "copper", "cap", "caps"])
 @settings(max_examples=3000, deadline=None, derandomize=True)
 @given(stored=st.lists(st.tuples(ADJ, WORDS), min_size=1, max_size=4, unique=True),
        said=st.one_of(st.tuples(ADJ, WORDS), WORDS.map(lambda w: (w,))))
-def test_property_multiword_a_silent_match_pairs_only_final_words(stored, said):
+def test_property_multiword_a_silent_match_is_the_only_fit(stored, said):
     rows = [{"name": f"{a} {n}".title(), "id": f"{a} {n}"} for a, n in stored]
     text = " ".join(said)
+    named = [r for r in rows if _same_name(text, r["name"], True)]
+    fits = [r for r in rows if _fits(_core_list(text), _core_list(r["name"]), True)]
     try:
         got = _match(rows, text, "item", plural=True)
     except Refusal as r:
-        assert r.code in ("item_ambiguous", "item_unknown")
+        if len(named) > 1:
+            assert r.code == "item_ambiguous" and set(r.options) == {x["name"] for x in named}
+        else:
+            assert not named
+            if len(fits) > 1:
+                assert r.code == "item_ambiguous" and set(r.options) == {x["name"] for x in fits}
+                assert r.data["field"] == "item"
+            else:
+                assert not fits and r.code == "item_unknown" and r.options == []
         return
-    have = got["name"].lower().split()
-    *head, last = said
-    assert all(w in have[:-1] or w == have[-1] for w in head), (stored, said, have)  # non-final words exact
-    assert last in have or same_word(last, have[-1]), (stored, said, have)
+    if len(named) == 1:
+        assert got["name"] == named[0]["name"]
+    else:
+        assert not named and [x["name"] for x in fits] == [got["name"]]

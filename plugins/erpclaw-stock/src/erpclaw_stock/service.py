@@ -860,14 +860,18 @@ def reverse_movements(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_dat
 # ---------------------------------------------------------------- reads
 
 def stock_on_hand(ctx: Ctx, item_id: str, warehouse_id: str | None = None) -> dict:
-    stock_item(ctx, item_id)
+    item = stock_item(ctx, item_id)
     whs = [warehouse(ctx, warehouse_id)] if warehouse_id else warehouses(ctx)
     out = []
+    read_set = [["stock_item", item["id"]]]
     for w in whs:
         qty, value = on_hand(ctx, item_id, w["id"])
+        current_head = head(ctx, item_id, w["id"])
+        if current_head is not None:
+            read_set.append(["stock_head", current_head["id"]])
         out.append({"warehouse": w["id"], "name": w["name"], "qty": qty_text(qty),
                     "value": money_text(value, ctx.currency), "currency": ctx.currency})
-    return {"warehouses": out}
+    return {"warehouses": out, "read_set": read_set}
 
 
 def choose_warehouse(ctx: Ctx, item_id: str, qty_value: object, warehouse_id: str | None = None) -> dict:

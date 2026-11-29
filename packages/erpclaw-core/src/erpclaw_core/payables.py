@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from . import ledger, models as m
 from .common import Ctx, Refusal, audit, new_id, now
@@ -22,9 +22,11 @@ DELIVERY = "stock_goods_received"
 PAYMENT = "supplier_payment"
 REVERSAL = ":reversal"
 OPENING = "opening"
-PAYABLE_SOURCES = (OPENING, DELIVERY, DELIVERY + REVERSAL, PAYMENT, PAYMENT + REVERSAL)
-ITEM_SOURCES = (DELIVERY, OPENING)
-WRITERS = ("core", "stock")
+BILL = "supplier_bill"
+PAYABLE_SOURCES = (OPENING, DELIVERY, DELIVERY + REVERSAL, PAYMENT, PAYMENT + REVERSAL, BILL,
+                  BILL + REVERSAL)
+ITEM_SOURCES = (DELIVERY, OPENING, BILL)
+WRITERS = ("core", "stock", "purchases")
 SOURCE_TEXT = ("Only an approved opening position, a delivery still owed or a supplier payment can change what a supplier "
                "is owed in these books. For a wrong supplier amount, pay or reverse against the actual items, or ask "
                "your accountant; do not journal the payable account.")
@@ -79,6 +81,84 @@ def _authorize(ctx: Ctx) -> None:
 def payable_account(ctx: Ctx) -> dict:
     return ledger.account_by_type(ctx, "payable")
 
+def paying_account(ctx: Ctx, said: str | None, field: str = "pay_from", *, use_default: bool = False) -> dict:
+    """Resolve the bank or cash account to pay from: the default when none is named and one is marked (only when
+    the caller opts in with `use_default`), else the only bank one; the named one when one is named, by whole
+    name, number or "number name" first, then by the said words, then by the rule that drops each said word
+    no row holds and fits the words left. A word fit carries `Read_as`, the sentence the card shows."""
+    from .masters import _core_list, _fits, _norm, _word_match
+
+    bank_rows = [dict(row) for row in ctx.conn.execute(select(m.account).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.account_type == "bank",
+        m.account.c.is_group.is_(False)).order_by(m.account.c.number)).mappings()]
+    bank_live = [row for row in bank_rows if not row["frozen"]]
+    bank_labels = [f"{row['number']} {row['name']}" for row in bank_live]
+    bank_choices = [{"label": label, "ref": label} for label in bank_labels]
+    if not said:
+        if use_default:
+            from .bank_default import default_bank_account
+
+            default = default_bank_account(ctx, "core")
+            if default is not None:
+                hit = next((row for row in bank_live if row["id"] == default["id"]), None)
+                if hit is not None:
+                    return {**hit, "Detail": default["Detail"]}
+        if len(bank_live) == 1:
+            return bank_live[0]
+        if not bank_live:
+            raise Refusal("Which account should the money come from? There are no bank accounts.",
+                          "account_missing", field=field)
+        raise Refusal(f"Which account should the money come from? {', '.join(bank_labels)}", "account_ambiguous",
+                      options=bank_labels, field=field, choices=bank_choices)
+    rows = [dict(row) for row in ctx.conn.execute(select(m.account).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.account_type.in_(["bank", "cash"]),
+        m.account.c.is_group.is_(False)).order_by(m.account.c.number)).mappings()]
+    live = [row for row in rows if not row["frozen"]]
+    labels = [f"{row['number']} {row['name']}" for row in live]
+    choices = [{"label": label, "ref": label} for label in labels]
+
+    def _frozen(row: dict) -> Refusal:
+        return Refusal(f"{row['number']} {row['name']} is frozen.", "account_frozen")
+
+    def _ambiguous(fits: list[dict]) -> Refusal:
+        fit = [f"{row['number']} {row['name']}" for row in fits if not row["frozen"]]
+        if not fit:
+            return _frozen(fits[0])
+        return Refusal(f"Which account did you mean by '{said}'? {', '.join(fit)}", "account_ambiguous",
+                       options=fit, field=field,
+                       choices=[{"label": label, "ref": label} for label in fit])
+
+    def _read(row: dict) -> dict:
+        return {**row, "Read_as": f"'{said}' was read as {row['number']} {row['name']}."}
+
+    matched = [row for row in rows if _norm(said) in {
+        _norm(row["name"]), _norm(row["number"]), _norm(f"{row['number']} {row['name']}")}]
+    if len(matched) == 1:
+        if matched[0]["frozen"]:
+            raise _frozen(matched[0])
+        return matched[0]
+    want = _core_list(said)
+    names = {row["id"]: _core_list(row["name"]) for row in rows}
+    fits = [row for row in rows if _fits(want, names[row["id"]], False)]
+    if len(fits) == 1:
+        if fits[0]["frozen"]:
+            raise _frozen(fits[0])
+        return _read(fits[0])
+    if len(fits) > 1:
+        raise _ambiguous(fits)
+    kept = [w for w in want if any(
+        any(_word_match(w, h, False) for h in names[row["id"]]) or w == _norm(row["number"]) for row in rows)]
+    again = [row for row in rows if _fits(kept, names[row["id"]], False)]
+    if len(again) == 1:
+        if again[0]["frozen"]:
+            raise _frozen(again[0])
+        return _read(again[0])
+    if len(again) > 1:
+        raise _ambiguous(again)
+    raise Refusal(f"Which account did you mean by '{said}'? {', '.join(labels)}", "account_unknown",
+                  options=labels, field=field, choices=choices)
+
+
 def _amount(ctx: Ctx, value, what: str) -> Decimal:
     try:
         amount = to_amount(value, ctx.currency)
@@ -98,10 +178,13 @@ def _supplier(ctx: Ctx, supplier_id: str) -> dict:
 def open_item(ctx: Ctx, *, supplier_id: str, source_type: str, source_id: str, source_number: str,
               posting_date: date, amount, posting_id: str | None = None, control_line_no: int | None = None,
               source_voucher_id: str | None = None, opening_sequence: int | None = None,
-              old_reference: str | None = None, due_date: date | None = None) -> ledger.Line:
+              old_reference: str | None = None, due_date: date | None = None,
+              currency: str | None = None, rate=None,
+              functional_currency: str | None = None, functional_amount=None,
+              functional_outstanding=None) -> ledger.Line:
     """Open the supplier payable item for one still-owed posting, in the caller's transaction, and return its line
-    (Accounts Payable credit, the supplier as party) for that posting. Refused outside an approved commit of core or
-    the stock plugin. The caller owns the transaction and its posting."""
+    (Accounts Payable credit, the supplier as party) for that posting. Refused outside an approved commit of core,
+    the stock plugin or the purchases plugin. The caller owns the transaction and its posting."""
     if source_type == OPENING:
         from .opening_position import _opening_item_commit
 
@@ -110,9 +193,35 @@ def open_item(ctx: Ctx, *, supplier_id: str, source_type: str, source_id: str, s
     _authorize(ctx)
     if source_type not in ITEM_SOURCES:
         raise Refusal(SOURCE_TEXT, "payable_source_not_allowed")
-    value = _amount(ctx, amount, "A payable")
+    bill_currency = currency or ctx.currency
+    try:
+        value = to_amount(amount, bill_currency)
+    except MoneyError as e:
+        raise Refusal(f"A payable must be a plain amount in {bill_currency}: {e}.", "bad_amount") from None
+    if value <= 0:
+        raise Refusal("A payable must be more than zero.", "bad_amount")
     _supplier(ctx, supplier_id)
     ap = payable_account(ctx)
+    home = bill_currency == ctx.currency
+    if home:
+        rate_value = None
+        functional_code = ctx.currency
+        functional_value = value
+        functional_due = value
+    else:
+        if functional_currency is None or functional_amount is None or functional_outstanding is None:
+            raise Refusal("A foreign payable needs its books amounts.", "payment_source")
+        try:
+            functional_value = to_amount(functional_amount, ctx.currency)
+            functional_due = to_amount(functional_outstanding, ctx.currency)
+        except MoneyError as e:
+            raise Refusal(f"A payable must be a plain amount in {ctx.currency}: {e}.", "bad_amount") from None
+        functional_code = functional_currency
+        if functional_code != ctx.currency:
+            raise Refusal("A payable's books currency must be the books currency.", "payment_source")
+        if rate is None:
+            raise Refusal("A foreign payable needs its rate.", "payment_source")
+        rate_value = to_decimal(rate) if not isinstance(rate, Decimal) else rate
     linkage = {}
     if source_type == OPENING:
         if not posting_id or not source_voucher_id or not control_line_no or not opening_sequence:
@@ -124,13 +233,23 @@ def open_item(ctx: Ctx, *, supplier_id: str, source_type: str, source_id: str, s
 
         _source(ctx, dict(id=source_id, company_id=ctx.company_id, supplier_id=supplier_id,
             source_type=source_type, source_id=source_id, source_number=source_number, posting_date=posting_date,
-            currency=ctx.currency, amount=value, outstanding=value, status="open", **linkage),
+            currency=ctx.currency, amount=value, outstanding=value, status="open",
+            rate=None, functional_currency=ctx.currency, functional_amount=value,
+            functional_outstanding=value, **linkage),
             supplier_id, ap, set(), MAX_HISTORY, {}, set())
+    elif source_type == BILL:
+        linkage = dict(due_date=due_date)
     ctx.conn.execute(supplier_payable.insert().values(
         id=new_id(), company_id=ctx.company_id, supplier_id=supplier_id, source_type=source_type, source_id=source_id,
-        source_number=source_number, posting_date=posting_date, currency=ctx.currency, amount=value,
-        outstanding=value, status="open", created_at=now(), **linkage))
-    return ledger.Line(ap["id"], credit=value, party_id=supplier_id)
+        source_number=source_number, posting_date=posting_date, currency=bill_currency, amount=value,
+        outstanding=value, status="open", created_at=now(),
+        rate=rate_value, functional_currency=functional_code, functional_amount=functional_value,
+        functional_outstanding=functional_due, **linkage))
+    if home:
+        return ledger.Line(ap["id"], credit=value, party_id=supplier_id)
+    return ledger.Line(ap["id"], credit=value, party_id=supplier_id, currency=bill_currency,
+                       rate=rate_value, functional_debit=quantize(Decimal(0), ctx.currency),
+                       functional_credit=functional_value)
 
 def _items(ctx: Ctx, supplier_id: str, *, status: tuple[str, ...] = ("open",)) -> list[dict]:
     """A supplier's items with one of `status` (all three: every item), oldest first: by date, then number. A read;
@@ -141,7 +260,7 @@ def _items(ctx: Ctx, supplier_id: str, *, status: tuple[str, ...] = ("open",)) -
         t.c.posting_date, t.c.source_number, t.c.opening_sequence, t.c.id)).mappings()]
 
 def _item_by_source(ctx: Ctx, source_type: str, source_id: str, lock: bool = False) -> dict:
-    if source_type not in (DELIVERY,):
+    if source_type not in (DELIVERY, BILL):
         raise Refusal(SOURCE_TEXT, "payable_source_not_allowed")
     t = supplier_payable
     q = select(t).where(t.c.company_id == ctx.company_id, t.c.source_type == source_type, t.c.source_id == source_id)
@@ -156,27 +275,64 @@ def check_close_item(ctx: Ctx, source_type: str, source_id: str, *, lock: bool =
     item = _item_by_source(ctx, source_type, source_id, lock=lock)
     if item["status"] == "reversed":
         raise Refusal(f"{item['source_number']} is already reversed.", "payable_reversed")
-    if item["status"] != "open" or to_decimal(item["outstanding"]) != to_decimal(item["amount"]):
+    if (item["status"] != "open" or to_decimal(item["outstanding"]) != to_decimal(item["amount"])
+            or to_decimal(item.get("functional_outstanding", item["outstanding"]))
+            != to_decimal(item.get("functional_amount", item["amount"]))):
         raise Refusal(f"{item['source_number']} has a payment against it; reverse the payment first.",
                       "payable_touched")
     return item
 
 def close_item(ctx: Ctx, source_type: str, source_id: str) -> dict:
     """Close an untouched item (status reversed, outstanding 0.00) in the caller's transaction, for the reversal of
-    its delivery. The item row is locked here, after the caller's stock heads, and checked
-    again under the lock; a touched item is refused. Refused outside an approved commit of core or the stock plugin,
-    with no independent authority bypass."""
+    its delivery or the cancellation of its bill. The item row is locked here, after the caller's stock heads, and
+    checked again under the lock; a touched item is refused. Refused outside an approved commit of core, the stock
+    plugin or the purchases plugin, with no independent authority bypass."""
     _authorize(ctx)
     item = check_close_item(ctx, source_type, source_id, lock=True)
     zero = quantize(Decimal(0), ctx.currency)
     res = ctx.conn.execute(supplier_payable.update().where(
         supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.id == item["id"],
         supplier_payable.c.status == "open",
-        supplier_payable.c.outstanding == item["outstanding"]).values(status="reversed", outstanding=zero))
+        supplier_payable.c.outstanding == item["outstanding"]).values(
+        status="reversed", outstanding=zero, functional_outstanding=zero))
     if res.rowcount != 1:
         raise Refusal("That delivery's payable changed while it was being reversed; nothing was saved.", "conflict")
     audit(ctx, "close_payable", "supplier_payable", item["id"], detail={"number": item["source_number"]})
-    return {**item, "status": "reversed", "outstanding": zero}
+    return {**item, "status": "reversed", "outstanding": zero, "functional_outstanding": zero}
+
+def take_over_receipt_item(ctx: Ctx, *, item_id: str, supplier_id: str, bill_number: str,
+                             total) -> dict:
+    """Point one open goods receipt payable item at the bill that names it, in the caller's transaction: only the
+    source number moves, from the receipt's number to the bill's number, once, with the same amounts and supplier;
+    the source type and id stay on the receipt, so the item's original posting (which the payables figure and every
+    supplier payment recheck) is still the receipt's, and the ledger keeps what the receipt posted. The item row
+    is locked here, after the caller's chain head, and checked again under the lock; an item that is no longer
+    the receipt's open item for this bill and total is refused as stale. The move itself runs through the
+    migration's writer, since the runtime role holds no UPDATE on the source columns; the row guard backstops its
+    shape. Refused outside an approved commit of core, the stock plugin or the purchases plugin, with no
+    independent authority bypass."""
+    _authorize(ctx)
+    row = ctx.conn.execute(ledger.for_update(ctx, select(supplier_payable).where(
+        supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.id == item_id))).mappings().first()
+    if row is None:
+        raise Refusal("That receipt's payable changed while the bill was being recorded; nothing was saved.",
+                      "stale")
+    item = dict(row)
+    if (item["source_type"] != DELIVERY or item["status"] != "open"
+            or item["supplier_id"] != supplier_id or to_decimal(item["outstanding"]) != to_decimal(total)):
+        raise Refusal(f"The payable of {item['source_number']} changed; nothing was saved. Ask for a fresh card.",
+                      "stale")
+    taken = ctx.conn.execute(text(
+        "SELECT erpclaw_takeover_payable(:company_id, :payable_id, :supplier_id, :outstanding, :bill_number)"),
+        {"company_id": ctx.company_id, "payable_id": item["id"], "supplier_id": supplier_id,
+         "outstanding": str(item["outstanding"]), "bill_number": bill_number}).scalar_one()
+    if taken != 1:
+        raise Refusal(f"The payable of {item['source_number']} changed; nothing was saved. Ask for a fresh card.",
+                      "stale")
+    audit(ctx, "take_over_payable", "supplier_payable", item["id"],
+          detail={"number": bill_number, "receipt": item["source_number"]})
+    return {**item, "source_number": bill_number}
+
 
 def open_items(ctx: Ctx, supplier_id: str, on_or_before: date | None = None) -> list[dict]:
     rows = _items(ctx, supplier_id)

@@ -189,3 +189,54 @@ def test_outer_stock_maps_closed_period(engine):
         approvals.propose(engine, REGISTRY.contracts['record_opening_position'], args(name))
     assert exc.value.code == 'opening_period_closed'
     assert changes(before, snapshot(engine)) == {}
+
+
+def test_bank_supplier_stock_and_customer_share_opening(engine):
+    from erpclaw_core import masters
+    from erpclaw_core.payable_tables import supplier_payable
+
+    item, _, name = pair(engine)
+    with engine.begin() as conn:
+        ctx = company_ctx(conn)
+        supplier = masters.create_party(ctx, 'supplier', 'Supplier X')
+        customer = masters.create_party(ctx, 'customer', 'Customer A')
+    data = args(name)
+    data['bank_lines'] = [{'account': 'Bank', 'amount': '5000.00'}]
+    data['supplier_lines'] = [{'supplier': 'Supplier X', 'amount': '1200.00'}]
+    data['customer_lines'] = [{'customer': 'Customer A', 'amount': '1000.00'}]
+    contract = REGISTRY.contracts['record_opening_position']
+    with engine.connect() as conn:
+        ctx = company_ctx(conn)
+        reads = set(contract.read_set(ctx, contract.input_model.model_validate(data)))
+        assert ('party', customer) in reads and ('party', supplier) in reads
+        assert set(opening_read_set(ctx, RecordOpeningStock(lines=data['stock_lines']))) <= reads
+        assert ('item', item['id']) in reads
+    card = approvals.propose(engine, contract, data)
+    for value in ('5000.00', '1200.00', '1000.00', '800.00', '5600.00'):
+        assert value in str(card.card)
+    out = approvals.approve(engine, card.approval_id, card.digest)
+    assert out.status == 'committed', out.text
+    with engine.connect() as conn:
+        lines = conn.execute(select(m.ledger_entry).where(
+            m.ledger_entry.c.posting_id == out.data['posting_id']).order_by(m.ledger_entry.c.line_no)).mappings().all()
+        payable = conn.execute(select(supplier_payable).where(supplier_payable.c.supplier_id == supplier)).mappings().one()
+        receivable = conn.execute(select(m.customer_opening_receivable).where(
+            m.customer_opening_receivable.c.customer_id == customer)).mappings().one()
+        ctx = company_ctx(conn)
+        bank = conn.execute(select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.name == 'Bank')).mappings().one()
+        assert [line['line_no'] for line in lines] == [1, 2, 3, 4, 5]
+        assert [line['account_id'] for line in lines] == [
+            bank['id'], ledger.account_by_type(ctx, 'stock')['id'],
+            ledger.account_by_type(ctx, 'payable')['id'], ledger.account_by_type(ctx, 'receivable')['id'],
+            ledger.account_by_type(ctx, 'opening_balance')['id'],
+        ]
+        assert [(line['debit'], line['credit']) for line in lines] == [
+            (Decimal('5000.00'), Decimal('0')), (Decimal('800.00'), Decimal('0')),
+            (Decimal('0'), Decimal('1200.00')), (Decimal('1000.00'), Decimal('0')),
+            (Decimal('0'), Decimal('5600.00')),
+        ]
+        assert (payable['control_line_no'], receivable['control_line_no']) == (3, 4)
+        assert lines[2]['party_id'] == supplier and lines[3]['party_id'] == customer
+        assert lines[4]['credit'] == Decimal('5600.00')
+        assert sum(line['debit'] for line in lines) == sum(line['credit'] for line in lines) == Decimal('6800.00')

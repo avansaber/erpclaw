@@ -25,7 +25,7 @@ from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, literal, select
 from sqlalchemy.engine import Connection, Engine
 
 from . import approval_scope
@@ -38,8 +38,8 @@ from .plugin_text import say
 log = logging.getLogger(__name__)
 
 # The plugin interface this engine offers: the manifest schema (with services and uses), the loader's refusals,
-# Contract's fields, the service declaration and registration, call_service and Ctx.register_check. Its contract
-# fixtures are in the engine's tests/contracts/plugin/v1/; a change that breaks a plugin is a new version.
+# Contract's fields, the service declaration and registration, call_service and Ctx.register_check. The names it
+# freezes are in tests/contracts/plugin/v1/contract_interface.json; a change that breaks a plugin is a new version.
 PLUGIN_CONTRACT = "plugin/1"
 GROUP = "erpclaw.plugins"
 # Code-defined service consumers have no plugin installation lifecycle.
@@ -82,6 +82,9 @@ class Plugin:
     artifact_digest: str | None = None  # set by the loader from the files on disk
     migrations: Path | None = None  # its branch's versions folder, set by the loader
     services: list[Service] = field(default_factory=list)  # registered for the manifest's `services`
+    title: str = ""  # the owner's name for it, on the switch-on card and the plugin list
+    adds: str = ""  # what switching it on adds, in the owner's words
+    sends: str = ""  # what leaves these books through it, in the owner's words; empty when nothing does
 
     @property
     def name(self) -> str:
@@ -521,8 +524,8 @@ def check_books(conn: Connection) -> None:
                                                ("code", r["artifact_digest"], p.artifact_digest)) if rec != now]
         if differs:
             raise BooksRefused(f"These books were set up with plugin {name} {r['version']}; this engine has "
-                               f"{p.version} with a different {' and '.join(differs)}. An update for existing books is not available yet, "
-                               "so these books need the engine version they were set up with. Nothing was changed.")
+                               f"{p.version} with a different {' and '.join(differs)}. Run `erpclaw-books-update` "
+                               "as the owner to update these books. Nothing was changed.")
         if r["status"] == "installed":
             for dep in p.manifest.depends:
                 if rows.get(dep, {}).get("status") != "installed":
@@ -848,6 +851,11 @@ def _install_checks(conn: Connection, p: Plugin) -> None:
     _check_consumer_name(p.name)
     rows = _install_rows(conn)
     if p.name in rows:
+        if rows[p.name]["status"] == "disabled":
+            title = p.title or p.name.capitalize()
+            raise Refusal(f"{title} is not switched on in these books. A card can switch it on.",
+                          "plugin_installed",
+                          next_action="switch_on_plugin", next_fields={"plugin": p.name})
         raise Refusal(f"The {p.name} plugin is already installed in these books.", "plugin_installed")
     for dep in p.manifest.depends:
         if rows.get(dep, {}).get("status") != "installed":
@@ -869,13 +877,15 @@ def _lock_install_chains(conn: Connection) -> None:
     """An install changes availability in every company, including an absent read-set row.
     Lock all heads in a stable order before checks or writes, held to transaction end."""
     from . import ledger, models as m
-    from .common import today
+    from .common import company_today
 
-    companies = select(m.company.c.id, m.company.c.name, m.company.c.functional_currency).order_by(m.company.c.id)
-    for company_id, name, currency in conn.execute(companies):
+    columns = {column["name"] for column in inspect(conn).get_columns("company")}
+    zone = m.company.c.time_zone if "time_zone" in columns else literal(None)
+    companies = select(m.company.c.id, m.company.c.name, m.company.c.functional_currency, zone).order_by(m.company.c.id)
+    for company_id, name, currency, time_zone in conn.execute(companies):
         # Only the required Ctx fields: no runtime or approval scope is needed.
         # Pending setup companies may have no name or currency yet, as in company_ctx.
-        ledger.lock_chain(Ctx(conn, company_id, name, currency, today()))
+        ledger.lock_chain(Ctx(conn, company_id, name, currency, company_today(time_zone)))
 
 
 def install_into(conn: Connection, p: Plugin, runtime_role: str | None = None) -> None:
@@ -901,13 +911,46 @@ def install_record(conn: Connection, p: Plugin) -> None:
     _record(conn, p)
 
 
-def _record(conn: Connection, p: Plugin) -> None:
+def _record(conn: Connection, p: Plugin, status: str = "installed") -> None:
     from . import models as m
     from .common import now
 
     conn.execute(m.plugin_install.insert().values(
         name=p.name, version=p.version, kind=p.kind, installed_at=now(), manifest_digest=p.manifest.digest(),
-        artifact_digest=p.artifact_digest, after_core_revision=p.manifest.after_core_revision, status="installed"))
+        artifact_digest=p.artifact_digest, after_core_revision=p.manifest.after_core_revision, status=status))
+
+
+def record_disabled(conn: Connection, p: Plugin) -> None:
+    """Record a loaded plugin as switched off: its tables exist, its operations refuse until a card switches it on."""
+    _record(conn, p, status="disabled")
+
+
+def enable_plugin(conn: Connection, name: str) -> None:
+    """Switch a recorded plugin on, on the caller's connection and transaction: the books check first, then the chain
+    locks, then the dependency and mail-connector checks, then its status to installed. It makes no table and changes
+    no grant."""
+    from . import models as m
+    from .common import Refusal
+
+    check_books(conn)
+    p = REGISTRY.plugins.get(name)
+    rows = _install_rows(conn)
+    if p is None or name not in rows:
+        raise Refusal(f"The {name} plugin is not installed in these books.", "plugin_not_installed")
+    if rows[name]["status"] == "installed":
+        raise Refusal(f"{p.title or name} is already switched on.", "plugin_already_on")
+    _lock_install_chains(conn)
+    for dep in p.manifest.depends:
+        if rows.get(dep, {}).get("status") != "installed":
+            raise Refusal(f"The {name} plugin needs {dep} installed and enabled in these books first.",
+                          "plugin_dependency")
+    if MESSAGE_SLOTS & set(p.slots):  # one message connector per set of books
+        for other, row in rows.items():
+            q = REGISTRY.plugins.get(other)
+            if row["status"] == "installed" and q is not None and MESSAGE_SLOTS & set(q.slots):
+                raise Refusal(f"These books already send messages through {other}; disable it first.",
+                              "message_connector_installed")
+    conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == name).values(status="installed"))
 
 
 def install_plugin(engine: Engine, name: str, runtime_role: str | None = None) -> None:

@@ -31,7 +31,7 @@ the conversation fence, the card, then the rest.
 """
 from __future__ import annotations
 
-from . import approval_scope, credentials
+from . import approval_scope, credentials, repeat_note
 
 import hashlib
 import hmac
@@ -130,6 +130,10 @@ def _fields(card: dict, args: dict, rs: list, preview: dict) -> dict:
             "nonce": card["nonce"], "operation_key": card["operation_key"], "expires_at": _stamp(card["expires_at"])}
 
 
+# A stored card without these keys cannot match a dated preview and is re-asked.
+BINDING_KEYS = ("business_date", "time_zone")
+
+
 DATE_SOURCE_MAX = 80  # the longest phrase of the owner's a card quotes as its date's source
 
 
@@ -192,9 +196,11 @@ def check_date_source(ctx, contract: Contract, inp, source: dict, owner_words: s
         raise bad
 
 
-def _preview(ctx, contract: Contract, inp, date_source: dict | None = None) -> dict:
+def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
+             principal_id: str | None = None) -> dict:
     """The card the owner sees: the contract's preview, with the company first and the validity footer last,
-    and its date's source last among its lines when the assistant drafted it."""
+    and its date's source last among its lines when the assistant drafted it. With a preparer, a repeat of a
+    change that posted for them in the last 30 minutes is noted as a warning, inside the digest."""
     card = contract.preview(ctx, inp).card.as_dict()
     card["lines"] = [["Company", ctx.company_name], *[list(x) for x in card["lines"]]]
     card["footer"] = (card["footer"] + " " if card["footer"] else "") + FOOTER
@@ -203,7 +209,18 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None) -> d
     if date_source is not None:  # at the end: no money index moves, and the line carries none
         card["date_source"] = date_source
         card["lines"].append(_date_source_line(date_source, no_date_sentence(contract)))
+    if principal_id is not None:
+        try:
+            note = repeat_note.repeat_warning(ctx, principal_id=principal_id,
+                                              contract_name=contract.name, inp=inp)
+        except Exception:
+            note = None
+        if note:
+            card["warnings"] = [*card.get("warnings", []), note]
     check_card_amounts(card)  # a card whose amounts disagree with what the owner reads is never stored or shown
+    if not takes_no_date(ctx, inp):
+        card["business_date"] = ctx.today.isoformat()
+        card["time_zone"] = ctx.extra.get("time_zone")
     return card
 
 
@@ -380,13 +397,15 @@ def _ended_text(conn: Connection, a: dict) -> str:
 def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str | None = None,
             principal: dict | None = None, company_id: str | None = None, request_card_token: str | None = None,
             replaces: str | None = None, date_source: dict | None = None, owner_words: str | None = None,
-            *, ownership_check: Callable[[str], bool] | None = None) -> Outcome:
+            *, ownership_check: Callable[[str], bool] | None = None,
+            business_date: date | None = None) -> Outcome:
     """Build the exact preview and its read set and store a pending card; writes no business row. Needs `draft`.
     In a conversation the new card supersedes the conversation's pending card, whatever its operation, and names it
-    in `data["set_aside"]`. With a request token the conversation's fence must hold it live. With
-    `replaces`, the named card must be this conversation's and still pending, else no card is made and its outcome
-    is returned; the new card takes the named card's token, if it has one, and passes that token's fence.
-    The fence and the named card are checked before the preview. While the company is pending (`init --own-books`),
+    in `data["set_aside"]`; a person ends only that person's card: while another person's card still waits there, the
+    conversation is not this person's (`no_conversation`) and nothing changes. With a request token the
+    conversation's fence must hold it live. With `replaces`, the named card must be this conversation's and still
+    pending, else no card is made and its outcome is returned; the new card takes the named card's token, if it has
+    one, and passes that token's fence. The fence and the named card are checked before the preview. While the company is pending (`init --own-books`),
     only its setup is accepted."""
     _check_ownership(conversation_id, ownership_check)
     from .core_contracts import SETUP, say as own_books_say
@@ -397,12 +416,13 @@ def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str
             if conn.execute(q.where(m.company.c.id == company_id) if company_id else q).first() is not None:
                 raise Refusal(own_books_say("books_not_set_up"), "books_not_set_up")
     return _propose(engine, contract, args, conversation_id, principal, company_id, request_card_token, replaces,
-                    date_source=date_source, owner_words=owner_words)
+                    date_source=date_source, owner_words=owner_words, business_date=business_date)
 
 
 def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: str | None, principal: dict | None,
              company_id: str | None, token: str | None, replaces: str | None, stale_of: dict | None = None,
-             date_source: dict | None = None, owner_words: str | None = None) -> Outcome:
+             date_source: dict | None = None, owner_words: str | None = None,
+             business_date: date | None = None) -> Outcome:
     """`stale_of` is approve's stale path: the fresh card replaces that card, which the engine itself chose,
     inherits its token and passes the fence like any tokened proposal."""
     credentials.refuse([args, owner_words])
@@ -418,7 +438,7 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
     credentials.refuse(norm)
     with engine.begin() as conn:
         who = principal or _owner(conn)
-        ctx = company_ctx(conn, company_id=company_id)
+        ctx = company_ctx(conn, company_id=company_id, business_date=business_date)
         who = pr.by_id(conn, who["id"])
         pr.require(conn, who, ctx.company_id, "draft")
         ensure_enabled(conn, REGISTRY.contract_plugin[contract.name], contract.name)
@@ -459,7 +479,7 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
             date_source = _recheck_date_source(ctx, inp, json.loads(stale_of["card_json"]).get("date_source"))
         elif date_source is not None:
             check_date_source(ctx, contract, inp, date_source, owner_words)
-        preview = _preview(ctx, contract, inp, date_source)
+        preview = _preview(ctx, contract, inp, date_source, principal_id=who["id"])
         credentials.refuse(preview)
         rs = read_set(conn, contract, ctx, inp)
         new = new_id()
@@ -470,8 +490,30 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
             a = m.approval
             for row in conn.execute(_for_update(conn, select(a).where(
                     a.c.conversation_id == conversation_id, a.c.status == "pending").order_by(a.c.id))).mappings().all():
+                if row["principal_id"] != who["id"]:
+                    # a conversation id is no sign-in: a person ends only that person's waiting cards; another
+                    # person's card that still waits makes the conversation not this person's, and nothing changes
+                    gone = _status_now(conn, dict(row))
+                    if gone == "pending":
+                        raise Refusal("That conversation was not found.", "no_conversation")
+                    _end(conn, row["id"], gone, _decision(gone, GONE[gone]))
+                    continue
                 _end(conn, row["id"], "superseded", _decision("superseded", GONE["superseded"]))
                 set_aside = {"approval_id": row["id"], "title": _title(row)}
+        change_pred_id = None
+        if conversation_id is not None and set_aside is None and pred is None:
+            # no waiting card ended: the next card after a change asked still says it replaces the old one, once
+            prior = conn.execute(select(
+                m.approval.c.id, m.approval.c.status, m.approval.c.decision_json).where(
+                m.approval.c.conversation_id == conversation_id).order_by(
+                m.approval.c.created_at.desc(), m.approval.c.id.desc()).limit(1)).mappings().first()
+            if prior is not None and prior["status"] == "declined" and prior["decision_json"]:
+                try:
+                    kept = json.loads(prior["decision_json"])
+                except ValueError:
+                    kept = {}
+                if isinstance(kept, dict) and kept.get("note"):
+                    change_pred_id = prior["id"]
         p = REGISTRY.plugins[REGISTRY.contract_plugin[contract.name]]
         card = {"id": new, "principal_id": who["id"], "company_id": ctx.company_id,
                 "conversation_id": conversation_id, "contract": contract.name, "contract_version": p.version,
@@ -486,6 +528,8 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         data["set_aside"] = set_aside
     if pred is not None or set_aside:
         data["replaces"] = pred["id"] if pred is not None else set_aside["approval_id"]
+    elif change_pred_id is not None:
+        data["replaces"] = change_pred_id
     return Outcome("card", preview["title"], card["id"], preview, card["operation_key"], digest=d, data=data)
 
 
@@ -535,8 +579,9 @@ def _touch(engine: Engine, a: dict) -> str:
 
 
 def decline(engine: Engine, approval_id: str, principal: dict | None = None, *,
-            ownership_check: Callable[[str], bool] | None = None) -> Outcome:
-    """Any principal with `draft` or `approve` on the card's company; writes no business row."""
+            ownership_check: Callable[[str], bool] | None = None, note: str | None = None) -> Outcome:
+    """Any principal with `draft` or `approve` on the card's company; writes no business row. A note ends the card
+    as a change asked: the conversation's next card says it replaces this one, exactly once."""
     with read_only(engine) as conn:
         a = _card(conn, approval_id)
         _check_ownership(a["conversation_id"], ownership_check)
@@ -548,7 +593,12 @@ def decline(engine: Engine, approval_id: str, principal: dict | None = None, *,
     if status != "pending":
         return Outcome(status, GONE.get(status, f"That card is {status}."), approval_id)
     with engine.begin() as conn:
-        done = _end(conn, approval_id, "declined", _decision("declined", GONE["declined"]))
+        decision = _decision("declined", GONE["declined"])
+        if note:
+            kept = json.loads(decision)
+            kept["note"] = note
+            decision = canonical(kept)
+        done = _end(conn, approval_id, "declined", decision)
     if not done:
         return Outcome("unknown", "That card is no longer waiting for a decision.", approval_id)
     getattr(engine, "_erpclaw_decision_emit", lambda *args: None)(a["conversation_id"], approval_id, "declined")
@@ -639,10 +689,29 @@ def committing(ctx: Ctx) -> str | None:
     return approval_scope.committing(ctx)
 
 
+def approver(ctx: Ctx) -> dict | None:
+    """The principal who approves the current live commit, from the claimed card's id, never by name; None
+    outside a commit. The row is the approving person as the approval holds them, so a rename between the
+    card and the approval changes nothing."""
+    aid = committing(ctx)
+    if aid is None:
+        return None
+    pid = ctx.conn.execute(select(m.approval.c.approved_by).where(m.approval.c.id == aid)).scalar_one_or_none()
+    if pid is None:
+        return None
+    return pr.by_id(ctx.conn, pid)
+
+
 def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal: dict | None = None,
-            actor: str = "owner", *, ownership_check: Callable[[str], bool] | None = None) -> Outcome:
+            actor: str = "owner", *, ownership_check: Callable[[str], bool] | None = None,
+            open_mode: bool = False) -> Outcome:
     """Approve and commit in one transaction. `principal` is the authenticated approver as seen at
-    authentication (its grants_version is rechecked under lock); the owner when called in-process."""
+    authentication (its grants_version is rechecked under lock); the owner when called in-process.
+    `actor` is the approving person's name as the caller saw it; the commit runs as the approving
+    person's current name instead (`ctx.actor`), so a rename between sign-in and approval changes
+    nothing. In the open mode (`open_mode`) the commit's audit row also carries the mark in its
+    own field of its detail (`open_mode`), in the same transaction."""
+    business_date = None
     with read_only(engine) as conn:
         a = _card(conn, approval_id)
         _check_ownership(a["conversation_id"], ownership_check)
@@ -673,6 +742,8 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
             historical = replace(contract, planned="Core")
             return _end_before_claim(engine, a, Refusal(planned_reply(historical), "planned",
                                                        capability=planned_capability(historical)), seen, ownership_check)
+    with read_only(engine) as conn:
+        business_date = company_ctx(conn, company_id=a["company_id"]).today
     args = json.loads(a["args_json"])
     credential_match = credentials.check([args, json.loads(a["card_json"])])
     inp = None if credential_match else contract.input_model.model_validate(args)
@@ -682,6 +753,9 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
     ended: Refusal | None = None
     try:
         with engine.begin() as conn:
+            if contract.name == "consent_hosted_model":
+                conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                conn.exec_driver_sql("SELECT pg_advisory_xact_lock(1919511099)")
             # 1. the principals first, by id, FOR SHARE: a grant change either committed before (refused here)
             # or waits until this transaction ends
             ids = sorted({a["principal_id"], seen["id"]})
@@ -691,6 +765,12 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                 raise Refusal("Your permissions changed since you signed in; nothing was saved.", "forbidden")
             if not pr.holds(conn, approver["id"], a["company_id"], "approve", "post"):
                 raise Refusal("You may not approve and post in this company; nothing was saved.", "forbidden")
+            missing = [r for r in pr.rights_to_approve(contract.name)
+                       if not pr.holds(conn, approver["id"], a["company_id"], r)]
+            if missing:
+                raise Refusal(f"You may not {' and '.join(missing)} in this company; nothing was saved.", "forbidden")
+            if contract.name == "consent_hosted_model":
+                pr.require(conn, approver, a["company_id"], "manage_secrets")
             if drafter["grants_version"] != a["policy_version"] or drafter["disabled"] \
                     or not pr.holds(conn, drafter["id"], a["company_id"], "draft"):
                 raise _Invalid()
@@ -708,7 +788,8 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                 decided_at=now()))
             if res.rowcount != 1:
                 raise _NotClaimed()
-            ctx = company_ctx(conn, actor=actor, company_id=a["company_id"])
+            ctx = company_ctx(conn, actor=approver["name"], company_id=a["company_id"],
+                                  business_date=business_date)
             # 3 and 4. the posting locks, then the document locks; then recompute under them. A refusal here (the
             # plugin no longer enabled, the request no longer allowed or now ambiguous) ends the card inside this
             # transaction, the claim still held, so no other approval can claim it in between: no outcome, no
@@ -728,8 +809,28 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                     # by commit. This marker grants no authority to write.
                     ctx.extra["approval_recheck"] = True
                     try:
+                        stored_card = json.loads(a["card_json"])
+                        # A fresh look at which posted document the repeat is (its
+                        # approval id or number), never at the note's text: a repeat
+                        # committed since the card was shown, or a named one gone,
+                        # remakes the card with the note by the stale-card rule;
+                        # otherwise the shown wording is carried over unchanged, so
+                        # "how long ago" never forces a remake.
                         preview = _preview(ctx, contract, inp,
-                                           _recheck_date_source(ctx, inp, json.loads(a["card_json"]).get("date_source")))
+                                           _recheck_date_source(ctx, inp, stored_card.get("date_source")))
+                        kept = [w for w in stored_card.get("warnings", [])
+                                if repeat_note.is_repeat_note(w)]
+                        if kept:
+                            preview["warnings"] = [*preview.get("warnings", []), *kept]
+                        try:
+                            _norm = inp.model_dump(mode="json")
+                        except Exception:
+                            _norm = None
+                        if _norm is not None and repeat_note.repeat_changed(
+                                ctx, principal_id=a["principal_id"], contract_name=contract.name,
+                                norm_args=_norm, stored_warnings=stored_card.get("warnings", []),
+                                current_conversation_id=a["conversation_id"]):
+                            raise _Changed()
                         credential_match = credentials.check(preview)
                         rs = read_set(conn, contract, ctx, inp)
                     finally:
@@ -764,8 +865,10 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                     for check_key, check in list(ctx.checks.items()):
                         with approval_scope._check(ctx, check_key, check):
                             check(ctx)
-                    audit(ctx, f"commit:{contract.name}", approval_id=approval_id,
-                          detail={"operation_key": key, **result.data})
+                    detail = {"operation_key": key, **result.data}
+                    if open_mode:
+                        detail["open_mode"] = "open mode"
+                    audit(ctx, f"commit:{contract.name}", approval_id=approval_id, detail=detail)
                     effect.commit()
                     stored = {"text": result.text, "data": result.data, "figures": result.figures,
                               "amounts": amount_dicts(result.amounts)}
@@ -779,32 +882,36 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
             conn.execute(m.operation_outcome.insert().values(
                 key=key, company_id=a["company_id"], approval_id=approval_id, card_digest=a["digest"],
                 status=outcome, result_json=canonical(stored), committed_at=now()))
+            if contract.name == "consent_hosted_model" and outcome == "committed":
+                from .hosted_consent import commit_consent
+
+                commit_consent(conn, approval_id, a["company_id"], args["route_digest"])
     except _Changed:
         # the fresh card replaces this one in one transaction, with this card's token and through its fence
         with read_only(engine) as conn:
             drafter = pr.by_id(conn, a["principal_id"])
         try:
             fresh = _propose(engine, contract, args, a["conversation_id"], drafter, a["company_id"],
-                             a["request_card_token"], None, stale_of=a)
+                             a["request_card_token"], None, stale_of=a, business_date=business_date)
         except Refusal as r:  # the fresh preview itself refused: the card ends with that refusal
             ended = _ended(approval_id, r)
             with engine.begin() as conn:
                 if _end(conn, approval_id, "superseded", _decision("superseded", ended.text, r)):
                     return ended
-            return _now_outcome(engine, approval_id, seen, ownership_check)
+            return _now_outcome(engine, approval_id, seen, ownership_check, business_date)
         if fresh.status == "ended":  # claimed or ended meanwhile
-            return _now_outcome(engine, approval_id, seen, ownership_check)
+            return _now_outcome(engine, approval_id, seen, ownership_check, business_date)
         if fresh.card is not None:
             fresh.status, fresh.text = "superseded", FRESH
             if payment_purpose_recovery:
-                payment_purpose_recovery(engine, fresh, a)
+                payment_purpose_recovery(engine, fresh, a, business_date=business_date)
         return fresh
     except _Invalid:
         with engine.begin() as conn:
             _end(conn, approval_id, "invalidated", _decision("invalidated", GONE["invalidated"]))
         return Outcome("invalidated", GONE["invalidated"], approval_id)
     except _NotClaimed:  # another attempt claimed it first, or it expired meanwhile
-        return _now_outcome(engine, approval_id, seen, ownership_check)
+        return _now_outcome(engine, approval_id, seen, ownership_check, business_date)
     if outcome == "refused":  # the refusal as stored, its catalogue id included when it has one
         return Outcome("refused", stored["text"], approval_id, operation_key=key,
                        data={k: stored[k] for k in ("code", "options", "data", "capability") if k in stored})
@@ -813,19 +920,19 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                    amounts=stored["amounts"])
 
 
-def _now_outcome(engine: Engine, approval_id: str, seen: dict, ownership_check) -> Outcome:
+def _now_outcome(engine: Engine, approval_id: str, seen: dict, ownership_check, business_date=None) -> Outcome:
     """A card's outcome as it stands now: committed or refused from its outcome row, else its stored decision."""
     with read_only(engine) as conn:
         a = _card(conn, approval_id)
     if a["status"] == "consumed":
         return read_back(engine, a["operation_key"], seen, ownership_check=ownership_check)
     if a["status"] != "pending":
-        return _decided(engine, a, seen, ownership_check)
+        return _decided(engine, a, seen, ownership_check, business_date=business_date)
     status = _touch(engine, a)
     return Outcome(status, GONE.get(status, "That card can no longer be approved."), approval_id)
 
 
-def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 0) -> Outcome:
+def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 0, business_date=None) -> Outcome:
     """A repeated approval of a card that ended without a commit, writing nothing: its stored decision
     as the same events; a fresh card while it is pending and its token live, else that card's own outcome. A card
     ended before decisions were stored (older books) gives the plain message of its status."""
@@ -842,14 +949,14 @@ def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 
             result = Outcome("superseded", d["text"], f["id"], json.loads(f["card_json"]), f["operation_key"],
                              digest=f["digest"], data={"replaces": a["id"]})
             if payment_purpose_recovery:
-                payment_purpose_recovery(engine, result, a)
+                payment_purpose_recovery(engine, result, a, business_date=business_date)
             return result
         if status == "pending":  # its request has ended: approving it would end it so
             return Outcome("superseded", ENDED, f["id"])
         if status == "consumed":
             return read_back(engine, f["operation_key"], seen, ownership_check=ownership_check)
         if f["status"] != "pending":
-            return _decided(engine, f, seen, ownership_check, depth + 1)
+            return _decided(engine, f, seen, ownership_check, depth + 1, business_date)
         return Outcome(status, GONE.get(status, "That card can no longer be approved."), f["id"])
     return Outcome(d["status"], d["text"], a["id"],
                    data={k: d[k] for k in ("code", "options", "data", "capability") if k in d})
@@ -883,13 +990,14 @@ def read_back(engine: Engine, key: str, principal: dict | None = None, *,
                    figures=r.get("figures"), data=r.get("data") or {}, amounts=r.get("amounts") or [])
 
 
-def books_currency(engine: Engine, approval_id: str | None = None, key: str | None = None) -> str | None:
+def books_currency(engine: Engine, approval_id: str | None = None, key: str | None = None,
+                   *, business_date: date | None = None) -> str | None:
     """The functional currency of the company a card (by its id or its operation key) belongs to, or of the books'
     one company; None when there is none (no books yet, or an unknown card)."""
     with read_only(engine) as conn:
         if approval_id is None and key is None:
             try:
-                return company_ctx(conn).currency
+                return company_ctx(conn, business_date=business_date).currency
             except Refusal:
                 return None
         a = m.approval

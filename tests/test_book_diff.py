@@ -118,7 +118,8 @@ def test_a_payment_changes_its_invoice_and_posts_bank_against_receivable(engine)
         "sales_payment": {"added": [{"id": pay_id, "company_id": cid, "customer_id": party["Hooli"], "amount": "40.00",
                                      "unallocated": "0.00"}]},
         "sales_payment_allocation": {"added": [{"payment_id": pay_id, "invoice_id": invoice["id"], "amount": "40.00"}]},
-        "sales_invoice": {"changed": [({"id": invoice["id"]}, {"outstanding": "50.00", "status": "partly_paid"})]},
+        "sales_invoice": {"changed": [({"id": invoice["id"]}, {"outstanding": "50.00", "functional_outstanding": "50.00",
+                                                                            "status": "partly_paid"})]},
         "posting": {"added": [{"id": posting_id, "voucher_type": "sales_payment", "voucher_id": pay_id, "seq": head + 2}]},
         "ledger_entry": {"added": [{"posting_id": posting_id, "account_id": acc["1100"], "debit": "40.00", "credit": "0.00"},
                                    {"posting_id": posting_id, "account_id": acc["1200"], "debit": "0.00",
@@ -147,6 +148,7 @@ def test_a_cancellation_reverses_with_mirror_lines_and_changes_only_its_invoice(
     assert Decimal(zero) == 0  # its value here; its spelling is checked on its own, below
     assert_changes(before, after, {
         "sales_invoice": {"changed": [({"id": invoice["id"]}, {"status": "cancelled", "outstanding": zero,
+                                                                "functional_outstanding": zero,
                                                                 "cancel_operation_key": out.operation_key})]},
         "posting": {"added": [{"id": posting_id, "reverses_posting_id": original["id"], "voucher_id": invoice["id"],
                                "seq": head + 2}]},

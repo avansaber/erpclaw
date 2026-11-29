@@ -419,15 +419,6 @@ def test_replay_is_company_key_and_actual_contract_scoped(world):
     assert set(params.values())=={"co","key","committed",o.NAME}
 
 
-def test_planned_contract_registered_without_new_voucher_namespace(as_released):
-    assert o.CONTRACT in PLUGIN.contracts and MANIFEST.contracts[o.NAME]=="write"
-    assert MANIFEST.voucher_types==["stock_receipt","stock_opening","stock_write_off","stock_count","stock_goods_received"]
-    assert o.CONTRACT.planned=="Core"
-    with pytest.raises(Refusal) as exc:approvals._write_contract(o.CONTRACT)
-    assert exc.value.code=="planned" and exc.value.capability=="planned.op.cancel_stock_movement"
-
-
-
 def test_every_readset_row_uses_registered_single_key_table(world):
     from erpclaw_core.db import metadata
     rows=o.cancellation_read_set(world.ctx,inputs())

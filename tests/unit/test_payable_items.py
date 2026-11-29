@@ -97,7 +97,8 @@ def test_si2_opens_exact_item_and_returns_supplier_credit(world, caller):
     assert {k: v for k,v in values.items() if k not in ("id", "created_at")} == dict(
         company_id="co", supplier_id="supplier", source_type=p.DELIVERY, source_id="receipt",
         source_number="GR-2026-00001", posting_date=DAY, currency="USD", amount=D("1450.00"),
-        outstanding=D("1450.00"), status="open")
+        outstanding=D("1450.00"), status="open", rate=None, functional_currency="USD",
+        functional_amount=D("1450.00"), functional_outstanding=D("1450.00"))
     assert values["id"] and values["created_at"]
     auth = params(world.conn.queries[0])
     assert auth["company_id_1"] == "co" and auth["id_1"] == "approval"
@@ -180,12 +181,18 @@ def test_matching_frozen_source_allowlist_needs_no_role_query(world, source, mon
 
 
 def test_source_allowlist_matches_frozen0015_without_importing_migration():
-    path = Path(p.__file__).parent / "migrations/versions/0015_supplier_payables.py"
-    tree = ast.parse(path.read_text())
+    versions = Path(p.__file__).parent / "migrations/versions"
+    tree = ast.parse((versions / "0015_supplier_payables.py").read_text())
     definition = next(n.value for n in tree.body if isinstance(n, ast.Assign)
                       and any(isinstance(t, ast.Name) and t.id == "PAYABLE_SOURCES" for t in n.targets))
-    assert (p.ITEM_SOURCES == ("stock_goods_received", "opening")
-            and p.PAYABLE_SOURCES == ("opening", *ast.literal_eval(definition)))
+    frozen = ast.literal_eval(definition)
+    # 0034, the latest backstop, read as text too: its voucher_type list keeps 0015's and adds the bill's sources
+    sql = next(n.value for n in ast.walk(ast.parse((versions / "0034_bill_reversal_source.py").read_text()))
+               if isinstance(n, ast.Constant) and isinstance(n.value, str) and "voucher_type IN (" in n.value)
+    latest = ast.literal_eval(sql.split("voucher_type IN (", 1)[1].split(")", 1)[0] + ",")
+    assert latest[:len(frozen)] == frozen
+    assert (p.ITEM_SOURCES == ("stock_goods_received", "opening", "supplier_bill")
+            and p.PAYABLE_SOURCES == ("opening", *frozen, *latest[len(frozen):]))
 
 
 @pytest.mark.parametrize("source", ["journal", "opening", "stock_receipt"])
@@ -243,8 +250,8 @@ def test_close_only_untouched_item_with_lock_and_conditional_update(world):
     assert params(query) == {"company_id_1": "co", "source_type_1": p.DELIVERY, "source_id_1": "receipt"}
     assert [q.table.name for q in world.conn.writes] == ["supplier_payable", "audit_log"]
     update = params(world.conn.writes[0])
-    assert update == dict(status="reversed", outstanding=D("0.00"), company_id_1="co", id_1="owed",
-                          status_1="open", outstanding_1=D("1450.00"))
+    assert update == dict(status="reversed", outstanding=D("0.00"), functional_outstanding=D("0.00"),
+                          company_id_1="co", id_1="owed", status_1="open", outstanding_1=D("1450.00"))
     assert result["status"] == "reversed" and result["outstanding"] == D("0.00")
     assert world.conn.item["status"] == "open"  # result is a copy
 

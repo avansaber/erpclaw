@@ -202,6 +202,9 @@ def test_every_table_declares_a_runtime_policy():
 def test_the_policy_grants_exactly_what_the_code_updates_deletes_and_locks():
     """The declared column privileges cover every runtime write found by the source scanner."""
     found, unknown = engine_writes()
+    # DELETE is granted on bank_line_link and bank_reconcile_run only, and on no other bank table.
+    assert {entry[1] for entry in found if entry[0] == "delete" and entry[1].startswith("bank_")} == {
+        "bank_line_link", "bank_reconcile_run"}
     assert unknown == []
     # Anti-vacuity: the scanner sees the writes found by review.
     assert {("update", "sales_invoice", "cancel_operation_key"), ("update", "posting_chain_head", "last_hash"),
@@ -249,7 +252,6 @@ def test_the_scanner_finds_a_planted_update_it_was_not_told_about(tmp_path, monk
     monkeypatch.setattr(sys.modules[__name__], "SOURCES", [tmp_path])
     found, unknown = engine_writes()
     assert found == {("update", "posting", "memo")} and unknown == []
-
 
 
 def test_the_scanner_follows_an_update_held_in_a_name_and_fails_closed_when_it_cannot(tmp_path, monkeypatch):
@@ -311,22 +313,6 @@ def test_the_two_urls_must_name_one_database_with_two_roles(monkeypatch):
         monkeypatch.setenv("ERPCLAW_MIGRATION_URL", mig)
         with pytest.raises(RoleRefused, match=why):
             migration_url()
-
-
-@pytest.mark.parametrize("command", [["serve"], ["chat"]])
-def test_serve_and_chat_refuse_the_owner_credential(monkeypatch, command):
-    from typer.testing import CliRunner
-
-    from erpclaw_cli.main import app
-
-    def started(*a, **k):  # if the refusal is gone, fail instead of serving or chatting forever
-        raise AssertionError("started with the owner credential")
-
-    monkeypatch.setattr("uvicorn.run", started)
-    monkeypatch.setattr("erpclaw_cli.main._client", started)
-    monkeypatch.setenv("ERPCLAW_MIGRATION_URL", "postgresql+psycopg://o@127.0.0.1/x_test")
-    out = CliRunner().invoke(app, command)
-    assert out.exit_code == 1 and "owner credential" in out.output
 
 
 # --- PostgreSQL: a genuine runtime login ----------------------------------------
@@ -711,91 +697,6 @@ def test_a_table_without_a_policy_refuses_naming_it(engine, rt, runtime_login):
 
 
 # --- lifecycle: each command that creates tables applies the grants ---------------
-
-def _exact(engine, runtime_login):
-    with engine.connect() as conn:
-        assert grants.privilege_differences(conn, _role(runtime_login)) == []
-        names = set(conn.exec_driver_sql("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()").scalars())
-    assert "alembic_version" in names
-
-
-def test_init_applies_the_grants(engine, rt, runtime_login, monkeypatch):
-    from typer.testing import CliRunner
-
-    from erpclaw_cli.main import app
-
-    rt.dispose()
-    drop_everything(engine)
-    cli_urls(monkeypatch, engine, runtime_login)
-    out = CliRunner().invoke(app, ["init"])
-    assert out.exit_code == 0, out.output
-    _exact(engine, runtime_login)
-    with rt.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar()
-    _approve(rt, "create_invoice", customer="Acme Corporation", items=[{"item": "copper wire", "quantity": 1}])
-
-
-def test_plugins_install_applies_the_grants_to_its_own_table(engine, rt, runtime_login, monkeypatch):
-    from sqlalchemy import Column, String
-    from typer.testing import CliRunner
-
-    from erpclaw_cli.main import app
-    from test_plugins import EXTRA_BRANCH, plug
-
-    extra = Table("extra_thing", metadata, Column("id", String(36), primary_key=True),
-                  info={"owner": "extra", "runtime": APPEND})
-    monkeypatch.setitem(REGISTRY.plugins, "extra", plug("extra", owned_tables=["extra_thing"], migrations=EXTRA_BRANCH))
-    try:
-        cli_urls(monkeypatch, engine, runtime_login)
-        out = CliRunner().invoke(app, ["plugins", "install", "extra", "--yes"])
-        assert out.exit_code == 0, out.output
-        with engine.connect() as conn:  # its revision ran in the install transaction
-            assert "extra_0001" in conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalars().all()
-        _exact(engine, runtime_login)
-        with rt.begin() as conn:
-            conn.exec_driver_sql("INSERT INTO extra_thing VALUES ('a')")
-        with pytest.raises(DBAPIError, match="permission denied"):
-            with rt.begin() as conn:
-                conn.exec_driver_sql("DELETE FROM extra_thing")
-    finally:
-        metadata.remove(extra)
-        with engine.begin() as conn:
-            conn.exec_driver_sql("DROP TABLE IF EXISTS extra_thing")
-            conn.exec_driver_sql("DELETE FROM alembic_version WHERE version_num = 'extra_0001'")
-
-
-def test_the_grants_command_repairs_the_privileges(engine, rt, runtime_login, monkeypatch):
-    from typer.testing import CliRunner
-
-    from erpclaw_cli.main import app
-
-    with engine.begin() as conn:
-        conn.exec_driver_sql(f"REVOKE INSERT ON posting FROM {_role(runtime_login)}")
-    with pytest.raises(grants.GrantsRefused, match="posting: lacks INSERT"):
-        grants.validate_runtime_session(rt)
-    cli_urls(monkeypatch, engine, runtime_login)
-    out = CliRunner().invoke(app, ["grants"])
-    assert out.exit_code == 0 and "holds exactly its policy" in out.output
-    assert grants.validate_runtime_session(rt) is None
-
-
-def test_the_api_and_the_cli_open_books_only_as_the_runtime_role(engine, rt, runtime_login, monkeypatch):
-    from typer.testing import CliRunner
-
-    from erpclaw_api.app import create_app
-    from erpclaw_cli.main import app
-
-    owner = make_engine(PG_URL)
-    try:
-        with pytest.raises(RoleRefused, match="superuser"):
-            create_app(owner, model=None)
-    finally:
-        owner.dispose()
-    assert create_app(rt, model=None)  # the genuine runtime login opens
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)  # the owner as runtime
-    out = CliRunner().invoke(app, ["plugins", "disable", "email_folder"])
-    assert out.exit_code == 1 and "superuser" in out.output
-
 
 
 def test_a_fresh_process_knows_every_loaded_plugins_tables_before_anything_imports_them(engine):

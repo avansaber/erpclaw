@@ -51,6 +51,17 @@ company = Table(
     Column("date_order", String(3), nullable=True),
     # pending: made by `init --own-books`, its business choices not made yet; ready: set up, those choices fixed
     Column("status", String(10), nullable=False, server_default="ready"),
+    Column("time_zone", String(64), nullable=True),
+    # the company profile for the documents (0038): address, contact and tax
+    # number, all null until set_company_profile sets them
+    Column("address_line1", String(200), nullable=True),
+    Column("address_line2", String(200), nullable=True),
+    Column("city", String(100), nullable=True),
+    Column("postcode", String(20), nullable=True),
+    Column("country", String(2), nullable=True),
+    Column("email", String(200), nullable=True),
+    Column("phone", String(40), nullable=True),
+    Column("tax_number", String(60), nullable=True),
     CheckConstraint("fiscal_year_start_month between 1 and 12", name="ck_company_fy_month"),
     CheckConstraint("date_order in ('MDY','DMY')", name="ck_company_date_order"),
     UniqueConstraint("id", "functional_currency", name="uq_company_functional_currency"),
@@ -112,6 +123,10 @@ ROLE_SIDES = {
     "opening_balance": ("equity", "credit"),  # opening stock's offset
     "stock_adjustment": ("expense", "debit"),  # a count's gain or loss
     "stock_write_off": ("expense", "debit"),  # a write-off
+    "cash": ("asset", "debit"),
+    "fixed_asset": ("asset", "debit"),
+    "depreciation": ("expense", "debit"),
+    "accumulated_depreciation": ("asset", "credit"),  # a contra-asset account
 }
 ACCOUNT_TYPES = ("receivable", "payable", "bank", "rounding", "retained_earnings", "income", *ROLE_SIDES)
 
@@ -230,6 +245,35 @@ dimension_set = Table(
     CheckConstraint("length(content) > 1", name="ck_dimension_set_content"),
 )
 
+dimension_type = Table(
+    "dimension_type", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("name", String(40), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("code", String(10), nullable=True),
+    UniqueConstraint("company_id", "id", name="uq_dimension_type_company_id"),
+    UniqueConstraint("company_id", "name", name="uq_dimension_type_name"),
+    UniqueConstraint("company_id", "code", name="uq_dimension_type_code"),
+    CheckConstraint("code is null or code ~ '^[A-Za-z0-9][A-Za-z0-9.-]*$'", name="ck_dimension_type_code"),
+)
+
+dimension_value = Table(
+    "dimension_value", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("type_id", String(36), nullable=False),
+    Column("name", String(40), nullable=False),
+    Column("frozen", Boolean, nullable=False, default=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("code", String(10), nullable=True),
+    _company_fk(["type_id"], "dimension_type", "fk_dimension_value_type"),
+    UniqueConstraint("company_id", "id", name="uq_dimension_value_company_id"),
+    UniqueConstraint("company_id", "type_id", "name", name="uq_dimension_value_name"),
+    UniqueConstraint("company_id", "type_id", "code", name="uq_dimension_value_code"),
+    CheckConstraint("code is null or code ~ '^[A-Za-z0-9][A-Za-z0-9.-]*$'", name="ck_dimension_value_code"),
+)
+
 ledger_entry = Table(
     "ledger_entry",
     metadata,
@@ -251,13 +295,16 @@ ledger_entry = Table(
     ForeignKeyConstraint(["company_id", "functional_currency"], ["company.id", "company.functional_currency"],
                          name="fk_entry_functional_currency"),
     _company_fk(["dimension_set_id"], "dimension_set", "fk_entry_dimension_set"),
-    CheckConstraint("dimension_set_id IS NULL", name="ck_entry_no_dimension_v30"),
     CheckConstraint("kind IN ('measured','clearing','adjustment')", name="ck_entry_kind"),
     CheckConstraint("(kind = 'adjustment' AND rate IS NULL) OR (kind <> 'adjustment' AND rate IS NOT NULL AND "
                     "rate ~ '^(0|[1-9][0-9]*)(\\.[0-9]{0,8}[1-9])?$' AND rate ~ '[1-9]')", name="ck_entry_rate"),
-    CheckConstraint("currency = functional_currency AND rate IS NOT NULL AND rate ~ '^1(\\.0+)?$' AND "
-                    "kind = 'measured' AND functional_debit = debit AND functional_credit = credit",
-                    name="ck_entry_functional_v30"),
+    CheckConstraint("(currency = functional_currency AND rate IS NOT NULL AND rate ~ '^1(\\.0+)?$' AND "
+                    "kind = 'measured' AND functional_debit = debit AND functional_credit = credit) OR "
+                    "(currency <> functional_currency AND kind = 'measured' AND "
+                    "rate ~ '^(0|[1-9][0-9]*)(\\.[0-9]{0,8}[1-9])?$' AND rate ~ '[1-9]' AND "
+                    "rate !~ '^1(\\.0+)?$' AND functional_debit not like '-%' AND functional_credit not like '-%' AND "
+                    "((functional_debit ~ '[1-9]') <> (functional_credit ~ '[1-9]')))",
+                    name="ck_entry_functional_v31"),
     *[CheckConstraint(scale_check(col, "functional_currency"), name=f"ck_entry_{col}_scale")
       for col in ("functional_debit", "functional_credit")],
     _company_fk(["posting_id"], "posting", "fk_entry_posting"),
@@ -268,6 +315,7 @@ ledger_entry = Table(
     # Not negative, and exactly one side non-zero (a zero amount has no digit 1-9).
     CheckConstraint("debit not like '-%' and credit not like '-%' and "
                     "((debit ~ '[1-9]') <> (credit ~ '[1-9]'))", name="ck_entry_one_side"),
+    Index("ix_ledger_entry_dimension", "company_id", "dimension_set_id"),
 )
 
 # Append-only: these refuse every UPDATE and DELETE.
@@ -458,8 +506,10 @@ approval = Table(  # the card: bound by its digest to everything it was built fr
     "approval",
     metadata,
     Column("id", String(36), primary_key=True),
-    Column("principal_id", String(36), ForeignKey("principal.id"), nullable=False),
-    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("principal_id", String(36), ForeignKey("principal.id", name="approval_r5_principal_id_fkey"),
+           nullable=False),
+    Column("company_id", String(36), ForeignKey("company.id", name="approval_r5_company_id_fkey"),
+           nullable=False),
     Column("conversation_id", String(36), nullable=True),
     Column("contract", String(100), nullable=False),
     Column("contract_version", String(20), nullable=False),
@@ -475,7 +525,8 @@ approval = Table(  # the card: bound by its digest to everything it was built fr
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("expires_at", DateTime(timezone=True), nullable=False),
     Column("decided_at", DateTime(timezone=True), nullable=True),
-    Column("approved_by", String(36), ForeignKey("principal.id"), nullable=True),
+    Column("approved_by", String(36), ForeignKey("principal.id", name="approval_r5_approved_by_fkey"),
+           nullable=True),
     Column("approver_grants_version", Integer, nullable=True),
     Column("decision_json", Text, nullable=True),  # what ended it without a commit, returned on a repeat
     Column("request_card_token", String(64), nullable=True),  # the turn's request that made it; never updated
@@ -534,12 +585,15 @@ outbox = Table(
     Column("first_failed_at", DateTime(timezone=True), nullable=True),
     Column("accepted_at", DateTime(timezone=True), nullable=True),
     CheckConstraint("status in ('queued','sending','accepted','unknown','failed')", name="ck_outbox_status"),
+    UniqueConstraint("company_id", "id", name="uq_outbox_company_id"),
 )
 
 outbox_attempt = Table(
     "outbox_attempt",
     metadata,
     Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id", name="fk_outbox_attempt_company"),
+           nullable=False),
     Column("outbox_id", String(36), ForeignKey("outbox.id"), nullable=False),
     Column("started_at", DateTime(timezone=True), nullable=False),
     Column("lease_until", DateTime(timezone=True), nullable=False),
@@ -548,6 +602,7 @@ outbox_attempt = Table(
     Column("code", Integer, nullable=True),
     Column("result", String(16), nullable=True),
     Column("text", String(200), nullable=True),
+    _company_fk(["outbox_id"], "outbox", "fk_outbox_attempt_outbox"),
     CheckConstraint("result is null or result in ('accepted','temporary','permanent','no_answer','lost_ownership',"
                     "'abandoned')", name="ck_outbox_attempt_result"),
 )
@@ -567,7 +622,8 @@ file_object = Table(  # a stored file of a document: immutable, content-addresse
     Column("render_inputs", Text, nullable=True),  # canonical JSON, the exact bytes
     CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_file_object_sha256"),
     CheckConstraint("size > 0 AND size <= 10485760", name="ck_file_object_size"),
-    CheckConstraint("media_type = 'application/pdf'", name="ck_file_object_media_type"),
+    CheckConstraint("media_type in ('application/pdf','image/png','image/jpeg')",
+                    name="ck_file_object_media_type"),
     CheckConstraint("render_inputs IS NULL OR render_inputs::json IS NOT NULL", name="ck_file_object_render_inputs"),
     UniqueConstraint("company_id", "voucher_type", "voucher_id", "sha256", name="uq_file_object_document"),
     Index("ix_file_object_sha256", "sha256", "company_id"),
@@ -577,12 +633,62 @@ outbox_attachment = Table(
     "outbox_attachment",
     metadata,
     Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id", name="fk_outbox_attachment_company"),
+           nullable=False),
     Column("outbox_id", String(36), ForeignKey("outbox.id"), nullable=False),
     Column("name", String(200), nullable=False),
     Column("media_type", String(100), nullable=False),
     Column("sha256", String(64), nullable=False),
     Column("file_id", String(36), ForeignKey("file_object.id", ondelete="RESTRICT", name="fk_outbox_attachment_file"),
            nullable=False),  # a file a message names can never be removed
+    _company_fk(["outbox_id"], "outbox", "fk_outbox_attachment_outbox"),
+)
+
+upload = Table(  # bytes from outside, held under the files root for 24 hours, outside the books (uploads.py)
+    "upload",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id", ondelete="RESTRICT"), nullable=False),
+    Column("person", String(100), nullable=False),  # the principal's name, as Ctx.actor carries it
+    Column("name", String(200), nullable=False),  # the outbox name rule, checked in code
+    Column("media_type", String(100), nullable=False),
+    Column("size", BigInteger, nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_upload_sha256"),
+    CheckConstraint("size > 0 AND size <= 10485760", name="ck_upload_size"),
+    CheckConstraint("media_type in ('application/pdf','image/png','image/jpeg')", name="ck_upload_media_type"),
+    CheckConstraint("expires_at > created_at", name="ck_upload_expiry"),
+    Index("ix_upload_person", "company_id", "person"),
+    Index("ix_upload_expires", "expires_at"),
+)
+
+attachment = Table(  # a stored file kept with a document (attachments.py); removal hides it, the bytes stay
+    "attachment",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id", ondelete="RESTRICT"), nullable=False),
+    Column("file_id", String(36), ForeignKey("file_object.id", ondelete="RESTRICT"), nullable=False),
+    Column("voucher_type", String(40), nullable=False),
+    Column("voucher_id", String(36), nullable=False),
+    Column("name", String(200), nullable=False),
+    Column("copy_to_invoice", Boolean, nullable=False, default=False),
+    Column("added_by", String(100), nullable=False),  # the principal's name
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("removed_at", DateTime(timezone=True), nullable=True),
+    Column("removed_by", String(100), nullable=True),
+    Column("operation_key", String(36), nullable=True),  # the attach card's key; one card attaches several files
+    Column("removed_operation_key", String(36), nullable=True),  # the removal card's key; one card removes one file
+    CheckConstraint("voucher_type in ('sales_invoice','sales_estimate','sales_recurring')",
+                    name="ck_attachment_voucher"),
+    CheckConstraint("(removed_at is null) = (removed_by is null)", name="ck_attachment_removed_pair"),
+    Index("ix_attachment_document", "company_id", "voucher_type", "voucher_id"),
+    Index("ix_attachment_operation_key", "company_id", "operation_key"),
+    Index("uq_attachment_removed_key", "company_id", "removed_operation_key", unique=True,
+          postgresql_where=text("removed_operation_key IS NOT NULL")),
+    Index("uq_attachment_document_file", "company_id", "voucher_type", "voucher_id", "file_id", unique=True,
+          postgresql_where=text("removed_at IS NULL")),
 )
 
 plugin_install = Table(
@@ -614,25 +720,30 @@ hosted_books_consent = Table(
     Column("consented_at", DateTime(timezone=True), nullable=False),
     Column("consented_by", String(100), nullable=False),
     Column("status", String(10), nullable=False),
-    Column("approval_id", String(36), nullable=False),
+    Column("approval_id", String(36), ForeignKey("approval.id", name="fk_hosted_consent_approval"),
+           nullable=False),
     Column("operation_key", String(36), nullable=False),
     PrimaryKeyConstraint("company_id", "operation_key", name="pk_hosted_books_consent"),
     CheckConstraint("status in ('live','withdrawn')", name="ck_hosted_books_consent_status"),
-    Index("uq_hosted_books_consent_live", "company_id", unique=True, postgresql_where=text("status = 'live'")),
+    Index("uq_hosted_books_consent_live", "company_id", "profile_name", "provider", "model_id", "endpoint_host", unique=True, postgresql_where=text("status = 'live'")),
 )
 
 # Core's tables, a fixed set: the loader checks marks against it, so neither a
 # table registered early nor a changed mark can make a table core's or take
 # one away (plugin interface: ownership is a mark, not import order).
 CORE_TABLES = frozenset({"currency", "company", "fiscal_year", "fiscal_period", "account", "party", "item",
-                         "posting_chain_head", "posting", "ledger_entry", "dimension_set", "number_series", "audit_log", "approval",
+                         "posting_chain_head", "posting", "ledger_entry", "dimension_set", "dimension_type",
+                         "dimension_value", "number_series", "audit_log", "approval",
                          "principal", "principal_grant", "principal_sign_in", "principal_session",
                          "hosted_books_consent",
                          "operation_outcome", "conversation_fence", "outbox",
-                         "outbox_attempt", "outbox_attachment", "file_object", "plugin_install", "erpclaw_books", "books_identity", "fiscal_year_close",
+                         "outbox_attempt", "outbox_attachment", "file_object", "upload", "attachment",
+                         "plugin_install", "erpclaw_books", "books_identity", "fiscal_year_close",
                          "system_of_record", "external_ref", "account_map", "sync_payload", "sync_journal"})
 from .payable_tables import PAYABLE_TABLES  # noqa: E402  (core's supplier payables tables)
-CORE_TABLES = CORE_TABLES | PAYABLE_TABLES
+from .receivable_tables import customer_opening_receivable
+
+CORE_TABLES = CORE_TABLES | PAYABLE_TABLES | frozenset({"customer_opening_receivable"})
 for _name in CORE_TABLES:
     metadata.tables[_name].info["owner"] = "core"
 
@@ -645,9 +756,13 @@ RUNTIME = {
     "hosted_books_consent": READ,
     # the setup card sets a pending company's choices; a trigger refuses the runtime role's change once it is ready
     "company": Runtime(insert=True, update=("name", "functional_currency", "fiscal_year_start_month", "date_order",
-                                            "status")),
-    "account": APPEND, "party": APPEND, "item": Runtime(insert=True, update=("kind",)),
-    "posting": APPEND, "ledger_entry": APPEND, "dimension_set": APPEND, "fiscal_year_close": APPEND, "audit_log": APPEND,
+                                            "status", "time_zone", "address_line1", "address_line2", "city",
+                                            "postcode", "country", "email", "phone", "tax_number")),
+    "account": APPEND, "party": Runtime(insert=True, update=("name", "email", "city", "city_key")),
+    "item": Runtime(insert=True, update=("kind", "name")),
+    "posting": APPEND, "ledger_entry": APPEND, "dimension_set": APPEND, "dimension_type": Runtime(insert=True),
+    "dimension_value": Runtime(insert=True, update=("frozen",)),
+    "fiscal_year_close": APPEND, "audit_log": APPEND,
     "external_ref": APPEND, "account_map": APPEND, "sync_payload": APPEND, "sync_journal": APPEND,
     "posting_chain_head": Runtime(insert=True, update=("last_seq", "last_hash")),
     "fiscal_year": Runtime(insert=True, update=("status",)),
@@ -657,8 +772,9 @@ RUNTIME = {
                                              "decision_json")),
     "conversation_fence": Runtime(insert=True, update=("generation", "live_token", "updated_at")),
     "operation_outcome": APPEND,
-    # read and locked FOR SHARE at commit, never written by the runtime: grants change as the owner only
-    "principal": Runtime(lock=("grants_version",)), "principal_grant": READ,
+    # inserted by the add_person card and locked FOR SHARE at commit; the runtime gains INSERT on both
+    # tables and no UPDATE and no DELETE on either
+    "principal": Runtime(insert=True, lock=("grants_version",)), "principal_grant": APPEND,
     "principal_sign_in": Runtime(update=("used_at",)),
     "principal_session": Runtime(insert=True, update=("last_seen_at", "idle_expires_at", "ended_at", "ended_why")),
     "outbox": Runtime(insert=True, update=("status", "detail", "current_attempt_id", "next_try_at", "tries",
@@ -666,6 +782,10 @@ RUNTIME = {
     "outbox_attempt": Runtime(insert=True, update=("data_at", "finished_at", "code", "result", "text")),
     "outbox_attachment": APPEND,
     "file_object": APPEND,  # removed only by the retention job, as the owner
+    # an upload is held, then consumed by an attach card or pruned after 24 hours; never updated
+    "upload": Runtime(insert=True, delete=True),
+    # an attachment is added by an attach card and hidden by a remove card; never deleted
+    "attachment": Runtime(insert=True, update=("removed_at", "removed_by", "removed_operation_key")),
     "plugin_install": Runtime(update=("status",), delete=True),  # installing is an owner command
     "system_of_record": Runtime(insert=True, delete=True),
 }

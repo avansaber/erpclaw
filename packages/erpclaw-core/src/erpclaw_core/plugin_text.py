@@ -1,6 +1,7 @@
 """Owner wording for core and model input refusals, independent of the registry and assistant."""
 
 TEXT = {"en": {
+    "payment_reversal_pointer": "To reverse this payment, ask to reverse it by its payment number.",
     "files_home_missing": "ERPClaw's storage folder isn't set up yet, so the file could not be saved.",
     "files_not_these_books": ("The file could not be saved. Please ask for help restoring these books' files; "
                               "nothing was changed."),

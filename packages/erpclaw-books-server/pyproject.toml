@@ -1,0 +1,22 @@
+[project]
+name = "erpclaw-books-server"
+version = "0.0.1"
+description = "ERPClaw books server: the door's actions as MCP tools, with an approval page"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "erpclaw-core",
+  "mcp>=2.3,<3",
+  "starlette",
+  "uvicorn",
+]
+
+[project.scripts]
+erpclaw-books-server = "erpclaw_books_server.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

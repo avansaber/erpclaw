@@ -64,17 +64,14 @@ def _same_name(said: str, name: str, plural: bool) -> bool:
     return len(s) == len(n) > 0 and s[:-1] == n[:-1] and same_word(s[-1], n[-1])
 
 
-def _words_within(want: list[str], have: list[str], plural: bool) -> bool:
-    """Every word of `want` is a word of `have`; with `plural`, only the two final words may differ as a generated
-    singular/plural pair ("glass cases" never meets "Glasses Case")."""
-    rest = list(enumerate(have))  # (position in `have`, word): a plural pairs only the two names' real final words
-    for i, w in enumerate(want):
-        final = plural and i == len(want) - 1
-        hit = next((p for p in rest if p[1] == w or (final and p[0] == len(have) - 1 and same_word(w, p[1]))), None)
-        if hit is None:
-            return False
-        rest.remove(hit)
-    return True
+def _word_match(a: str, b: str, plural: bool) -> bool:
+    """Two name words match: equal, a generated singular/plural pair (items), or within a third of the longer word."""
+    return a == b or (plural and same_word(a, b)) or _distance(a, b) <= max(len(a), len(b)) // 3
+
+
+def _fits(want: list[str], have: list[str], plural: bool) -> bool:
+    """Every word sent matches a word of the record's name."""
+    return bool(want) and all(any(_word_match(w, h, plural) for h in have) for w in want)
 
 
 def _core_list(s: str) -> list[str]:
@@ -134,27 +131,23 @@ def _match(rows: list[dict], said: str, what: str, plural: bool = False, referen
         if refs:
             raise Refusal(f"More than one {what} matches '{said}': {', '.join(sorted(r['name'] for r in refs))}. "
                           "Which one?", f"{what}_ambiguous", options=[r["name"] for r in refs])
-    # A part of a name, or a name inside longer words, never resolves without the owner's answer: one candidate is
-    # a confirm, several a question.
+    # A record fits when every word sent matches a word of its name. Exactly one fit is used; several are a
+    # question with each as a choice; none is one sentence, with no choices for a customer, supplier or item (the
+    # door names the action that adds it) and the given rows as choices for a warehouse or an account.
     want = _core_list(said)
-    cands = [r for r in rows if want and _words_within(want, _core_list(r["name"]), plural)] or \
-        [r for r in rows if (have := _core_list(r["name"])) and _words_within(have, want, plural)]
+    cands = [r for r in rows if _fits(want, _core_list(r["name"]), plural)]
     if len(cands) == 1:
-        raise Refusal(f"Do you mean {cands[0]['name']}?", f"{what}_ambiguous", options=[cands[0]["name"]],
-                      confirm=True)
+        return cands[0]
     if cands:
-        names = ", ".join(sorted(r["name"] for r in cands))
-        raise Refusal(f"More than one {what} matches '{said}': {names}. Which one?",
-                      f"{what}_ambiguous", options=[r["name"] for r in cands])
-    if not rows:
-        raise Refusal(f"I can't find a {what} called '{said}'. There are no {what}s yet.", f"{what}_unknown",
-                      options=[])
-    near = _near(rows, said, plural=plural)
-    if near:
-        raise Refusal(f"I can't find a {what} called '{said}'. Did you mean: "
-                      f"{', '.join(r['name'] for r in near)}?", f"{what}_unknown", options=[r["name"] for r in near])
-    raise Refusal(f"I can't find a {what} called '{said}'. There are no {what}s with a similar name, and adding "
-                  f"a {what} isn't available in chat yet.", f"{what}_unknown", options=[])
+        names = sorted(r["name"] for r in cands)
+        raise Refusal(f"More than one {what} matches '{said}': {', '.join(names)}. Which one?",
+                      f"{what}_ambiguous", options=names, field=what,
+                      choices=[{"label": n, "ref": n} for n in names])
+    if what in ("warehouse", "account"):
+        labels = [r["name"] for r in rows]
+        raise Refusal(f"I can't find a {what} called '{said}'.", f"{what}_unknown",
+                      options=labels, field=what, choices=[{"label": n, "ref": n} for n in labels])
+    raise Refusal(f"I can't find a {what} called '{said}'.", f"{what}_unknown")
 
 
 def customers(ctx: Ctx) -> list[dict]:

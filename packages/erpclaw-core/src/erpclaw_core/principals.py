@@ -19,6 +19,34 @@ from .ledger import _for_share
 
 OWNER = "owner"
 
+UNDO_ACTIONS = frozenset({"reverse_supplier_payment", "cancel_invoice", "reverse_payment",
+                          "cancel_stock_movement", "reverse_goods_received", "write_off_invoice",
+                          "reverse_tax_payment", "cancel_bill"})
+
+
+def rights_to_approve(action: str) -> tuple[str, ...]:
+    """Every right an approver must hold for the action: approve and post, plus reverse for an
+    undo action, plus administer_users for adding a person, plus close_period for closing a year,
+    locking periods and opening a fiscal year, plus install_plugins for switching on a plugin, plus
+    manage_secrets for changing the mail sender and for consenting to a hosted model."""
+    if action == "add_person":
+        return ("approve", "post", "administer_users")
+    if action == "close_year":
+        return ("approve", "post", "close_period")
+    if action == "lock_periods":
+        return ("approve", "post", "close_period")
+    if action == "open_fiscal_year":
+        return ("approve", "post", "close_period")
+    if action == "switch_on_plugin":
+        return ("approve", "post", "install_plugins")
+    if action == "update_email_sender":
+        return ("approve", "post", "manage_secrets")
+    if action == "consent_hosted_model":
+        return ("approve", "post", "manage_secrets")
+    if action in UNDO_ACTIONS:
+        return ("approve", "post", "reverse")
+    return ("approve", "post")
+
 
 def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()

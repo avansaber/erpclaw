@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-sales-quotes"
+version = "0.0.1"
+description = "ERPClaw sales quotes plugin"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+sales_quotes = "erpclaw_sales_quotes:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

@@ -10,7 +10,7 @@ from erpclaw_core.contracts import Shown
 
 TAX_LINE = (
     "Tax",
-    "No tax calculated: no tax template is set. That is not a statement that no tax is owed.",
+    "No tax on any line.",
 )
 
 

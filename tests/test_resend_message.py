@@ -221,8 +221,8 @@ def test_only_approved_resend_opens_a_new_attempt_with_the_same_message(engine, 
     before = row(engine, oid)
     with engine.begin() as conn:
         old = new_id()
-        conn.execute(m.outbox_attempt.insert().values(id=old, outbox_id=oid, started_at=now(),
-            lease_until=now(), data_at=now()))
+        conn.execute(m.outbox_attempt.insert().values(id=old, outbox_id=oid, company_id=before["company_id"],
+                                                      started_at=now(), lease_until=now(), data_at=now()))
         conn.execute(m.outbox.update().where(m.outbox.c.id == oid).values(current_attempt_id=old))
     assert outbox.deliver_pending(engine) == []
     card = propose(engine, oid)

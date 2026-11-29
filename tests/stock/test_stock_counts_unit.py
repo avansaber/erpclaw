@@ -234,8 +234,8 @@ def test_holder_questions_are_scoped_to_the_count_line(world):
     with pytest.raises(Refusal) as exc:o.plan_count(world.ctx,inputs(row(warehouse=None)))
     assert exc.value.code=="warehouse_ambiguous" and exc.value.data["field"]=="lines.0.warehouse"
     assert len(exc.value.options)==2
-    with pytest.raises(Refusal) as exc:o.plan_count(world.ctx,inputs(row("Copper",184)))
-    assert exc.value.code=="item_ambiguous"
+    plan=o.plan_count(world.ctx,inputs(row("Copper",184)))
+    assert plan.observations[0].item["id"]=="wire"
 
 
 def test_service_item_refused(world):
@@ -430,11 +430,3 @@ def test_replay_is_scoped_to_actual_count_contract_company_and_key():
     assert "JOIN approval" in str(seen[0]) and result.data==payload["data"]
     ctx.conn.execute=lambda q:ReadRows()
     assert o.find_count(ctx,"none") is None
-
-
-def test_registered_contract_stays_planned(as_released):
-    assert o.CONTRACT in PLUGIN.contracts and o.CONTRACT.moves_money
-    assert MANIFEST.contracts[o.NAME]=="write" and "stock_count" in MANIFEST.voucher_types
-    assert o.CONTRACT.planned=="Core"
-    with pytest.raises(Refusal) as exc:approvals._write_contract(o.CONTRACT)
-    assert exc.value.code=="planned" and exc.value.capability=="planned.op.record_stock_count"

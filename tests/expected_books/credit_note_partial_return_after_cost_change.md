@@ -1,6 +1,6 @@
 # A credit note for part of a partly paid invoice, after the item's cost has changed
 
-Provenance: worked out from scratch under `CONVENTIONS.md`.
+Provenance: worked out from scratch under `conventions.md`.
 
 ## Starting books
 

@@ -33,3 +33,4 @@ MANIFEST = Manifest(
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector",
                 contracts=[UPDATE_EMAIL_SENDER],
                 slots={"send_message": send_message, "message_sender": message_sender})
+PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Email", "Sending invoices by email through your own mail server.", "The invoice email, to the customer's address."

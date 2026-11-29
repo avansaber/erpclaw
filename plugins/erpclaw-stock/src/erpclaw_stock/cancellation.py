@@ -196,5 +196,4 @@ def find_cancellation(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Cancel an opening stock, stock count or stock write-off at its original value.",
     CancelStockMovement, preview=preview_cancellation, commit=commit_cancellation, find_by_operation_key=find_cancellation,
-    read_set=cancellation_read_set, planned="Core", planned_name="cancelling stock movements", plain="cancel stock movement",
-    synonyms=("cancel stock count", "cancel opening stock", "cancel stock write-off"), amounts=("value",), moves_money=True)
+    read_set=cancellation_read_set, planned=None, amounts=("value",), moves_money=True)

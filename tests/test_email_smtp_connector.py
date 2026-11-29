@@ -32,7 +32,7 @@ MSG = OutboundMessage(
 
 
 class Settings:
-    """ReadCtx.one's interface; this step adds no persistent sender settings or secrets."""
+    """ReadCtx.one's interface; no persistent sender settings or secrets here."""
 
     def __init__(self, port, security="starttls"):
         self.row = dict(smtp_host="127.0.0.1", port=port, security=security, username="books")
@@ -487,6 +487,22 @@ def test_noncanonical_company_is_refused_before_any_lookup(monkeypatch, company_
         operation.assert_not_called()
 
 
+class _MemoryStore:
+    """A working system store for the binding where tests fake darwin without a keychain."""
+
+    def __init__(self):
+        self.items = {}
+
+    def read(self, item):
+        return self.items.get(item)
+
+    def write(self, item, value):
+        self.items[item] = value
+
+    def delete(self, item):
+        self.items.pop(item, None)
+
+
 @pytest.mark.parametrize("implicit_tls", [False, True])
 @pytest.mark.parametrize("company_id", [MSG.company_id, "c0ffee00-0000-4000-8000-000000000002"])
 def test_registered_slot_reads_distinct_company_env_secrets_at_send_time(
@@ -499,6 +515,9 @@ def test_registered_slot_reads_distinct_company_env_secrets_at_send_time(
     runner = Mock(side_effect=AssertionError("environment must take precedence over keychain"))
     monkeypatch.setattr("erpclaw_email.smtp.sys.platform", "darwin")
     monkeypatch.setattr("erpclaw_email.smtp.subprocess.run", runner)
+    # the binding lives in the store, so it gets a working memory store (no subprocess).
+    bindings = _MemoryStore()
+    monkeypatch.setattr("erpclaw_email.smtp._usable_store", lambda: bindings)
     with smtp_server(implicit_tls=implicit_tls,
                      auth_check=lambda payload: payload == f"\0books\0{passwords[company_id]}".encode()) as fake:
         # Set after loading the plugin: every send must read the current environment.
@@ -596,13 +615,14 @@ def test_plaintext_security_is_refused_before_connecting(smtp_server, certificat
         assert fake.connections == 0
 
 
-@pytest.mark.parametrize("source", ["env", "keychain"])
+@pytest.mark.parametrize("source", ["env", "keychain", "store"])
 @pytest.mark.parametrize("non_ascii", [False, True])
 @pytest.mark.parametrize("command,code,status", [("AUTH", 535, "failed"), ("RCPT", 550, "failed"),
                                                  ("DATA", 250, "accepted"),
                                                  ("drop", None, "unknown")])
 def test_real_mark_and_result_keep_rows_and_attempts_free_of_secrets(
-        engine, smtp_server, trusted_slot, monkeypatch, caplog, capsys, command, code, status, source, non_ascii):
+        engine, smtp_server, trusted_slot, monkeypatch, caplog, capsys, tmp_path,
+        command, code, status, source, non_ascii):
     from sqlalchemy import select
 
     from erpclaw_core import models as m
@@ -622,12 +642,29 @@ def test_real_mark_and_result_keep_rows_and_attempts_free_of_secrets(
     msg = replace(MSG, id=oid, company_id=queued["company_id"], message_id=queued["message_id"])
     env_name = "ERPCLAW_SMTP_PASSWORD_" + msg.company_id.replace("-", "_")
     runner = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=secret + "\n"))
-    monkeypatch.setattr("erpclaw_email.smtp.sys.platform", "darwin")
-    if source == "env":
-        monkeypatch.setenv(env_name, secret)
-    else:
+    # the store case uses the real Linux file store in a temp folder (no subprocess).
+    if source == "store":
+        from pathlib import Path as _Path
+
+        from erpclaw_core import principals as _principals
+        from erpclaw_core import secrets as _secrets
+
+        monkeypatch.setenv("ERPCLAW_SECRETS_DIR", str(tmp_path / "secrets"))
+        monkeypatch.setattr("erpclaw_email.smtp.sys.platform", "linux")
         monkeypatch.delenv(env_name, raising=False)
-    monkeypatch.setattr("erpclaw_email.smtp.company_password", lambda cid: company_password(cid, _runner=runner))
+        with engine.connect() as _conn:
+            _owner = _principals.owner(_conn)["id"]
+        _secrets.save_secret(engine, _owner, "smtp_password", msg.company_id, secret)
+    else:
+        monkeypatch.setattr("erpclaw_email.smtp.sys.platform", "darwin")
+        if source == "env":
+            monkeypatch.setenv(env_name, secret)
+        else:
+            monkeypatch.delenv(env_name, raising=False)
+        monkeypatch.setattr("erpclaw_email.smtp.company_password", lambda cid: company_password(cid, _runner=runner))
+        # the binding lives in the store, so it gets a working memory store (no subprocess).
+        bindings = _MemoryStore()
+        monkeypatch.setattr("erpclaw_email.smtp._usable_store", lambda: bindings)
     aid = outbox.claim(engine, oid)
     assert aid is not None
     reflected = f"response {secret} {encoded} {plain}"
@@ -658,6 +695,17 @@ def test_real_mark_and_result_keep_rows_and_attempts_free_of_secrets(
                  + captured.out + captured.err + outbox.owner_text(row))
     for value in (secret, encoded, plain):
         assert value not in persisted
+    if source == "store":
+        # no store file's content (password, key, binding) reaches the rows or logs.
+        from pathlib import Path as _Path
+
+        folder = _Path(tmp_path) / "secrets"
+        assert any(folder.iterdir()), "the store holds the password, the key and the binding"
+        for path in folder.iterdir():
+            if path.is_file() and not path.is_symlink():
+                content = path.read_bytes().decode("utf-8", errors="replace")
+                leaked = bool(content) and content in persisted
+                assert not leaked
     assert "[redacted]" in attempt["text"] or command == "drop"
     assert "Delivery to the inbox is not confirmed" in outbox.owner_text(row) or status != "accepted"
     subprocess_call.assert_not_called()

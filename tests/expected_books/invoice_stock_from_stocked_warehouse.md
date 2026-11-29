@@ -1,7 +1,7 @@
 # Invoice a stocked item kept outside the default warehouse
 
 Provenance: adapted from the ERPClaw v2 demo books (Stark Manufacturing Inc.), with one request
-from its write pilot. Figures worked out from scratch under `CONVENTIONS.md`.
+from its write pilot. Figures worked out from scratch under `conventions.md`.
 
 ## Starting books
 

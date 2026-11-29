@@ -100,7 +100,7 @@ def refused(co, fn) -> Refusal:
     return caught.value
 
 
-# ---------------------------------------------------------------- 2.4, the rules the fixtures do not pin
+# ---------------------------------------------------------------- the rules the fixtures do not pin
 
 def test_rule_1_a_warehouse_of_another_company_is_refused_and_its_own_is_taken(co, engine):
     s = stocked(co, "moving_average")
@@ -161,7 +161,7 @@ def test_a_quantity_is_refused_with_its_field_and_value_floats_included(co):
     verify(co)
 
 
-# ---------------------------------------------------------------- 2.6, the warehouse a line takes from
+# ---------------------------------------------------------------- the warehouse a line takes from
 
 def test_the_items_own_default_warehouse_comes_first_when_it_holds_enough(co):
     with co["engine"].begin() as conn:

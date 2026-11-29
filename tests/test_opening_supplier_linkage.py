@@ -182,6 +182,8 @@ def payment_contract(monkeypatch):
         bank_account_id: str
         amount: str
         date: date
+        currency: str | None = None
+        rate: str | None = None
 
         @property
         def posting_date(self):
@@ -292,8 +294,8 @@ def test_two_suppliers_in_one_batch_pay_and_reverse(engine, payment_contract):
     assert not changes(before, after)['supplier_payable']['added']
     assert not changes(before, after)['supplier_payable']['removed']
     for old, new in zip(original, restored):
-        assert {k: v for k, v in old.items() if k not in ('status', 'outstanding')} == {
-            k: v for k, v in new.items() if k not in ('status', 'outstanding')}
+        assert {k: v for k, v in old.items() if k not in ('status', 'outstanding', 'functional_outstanding')} == {
+            k: v for k, v in new.items() if k not in ('status', 'outstanding', 'functional_outstanding')}
     with engine.connect() as conn:
         stored = conn.execute(select(allocations).where(allocations.c.payment_id == first.data['id'])).mappings().one()
         assert stored['payable_id'] == original[0]['id'] and stored['amount'] == Decimal('500.00')
@@ -318,7 +320,8 @@ def test_delivery_and_opening_items_settle_oldest_first(engine, payment_contract
         conn.execute(items.insert().values(id=item_id, company_id=ctx.company_id, supplier_id=suppliers[0],
             source_type='stock_goods_received', source_id=delivery_id, source_number='GR-2026-00001',
             posting_date=later, currency=ctx.currency, amount=Decimal('300.00'), outstanding=Decimal('300.00'),
-            status='open', created_at=now()))
+            status='open', created_at=now(), functional_currency=ctx.currency,
+            functional_amount=Decimal('300.00'), functional_outstanding=Decimal('300.00')))
     committed(engine, propose(engine))
     with engine.connect() as conn:
         ctx = company_ctx(conn)

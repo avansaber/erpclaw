@@ -329,22 +329,6 @@ def test_sweeper_records_pass_errors_and_keeps_running(mail, monkeypatch, caplog
         sweeper.stop()
 
 
-def test_released_sweeper_never_runs_a_pass(mail, as_released, monkeypatch):
-    oid = queue(mail.engine)
-
-    def forbidden(engine):
-        pytest.fail("A planned sweeper ran a pass")
-
-    monkeypatch.setattr(outbox, "deliver_pending", forbidden)
-    sweeper = outbox.OutboxSweeper(mail.engine)
-    sweeper.start()
-    try:
-        assert not [t for t in threading.enumerate() if t.name == "erpclaw-outbox"]
-        assert row(mail.engine, oid)["status"] == "queued"
-    finally:
-        sweeper.stop()
-
-
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "-inf", "1e100", "not-seconds"])
 def test_invalid_host_interval_is_refused_before_delivery(monkeypatch, value):
     monkeypatch.setenv("ERPCLAW_OUTBOX_SWEEP_SECONDS", value)

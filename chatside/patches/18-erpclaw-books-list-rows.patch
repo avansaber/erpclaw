@@ -1,0 +1,609 @@
+diff --git a/packages/session-ui/src/tools/erpclaw-books-list-rows-preload.ts b/packages/session-ui/src/tools/erpclaw-books-list-rows-preload.ts
+new file mode 100644
+index 0000000000..ef4d0bed63
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-list-rows-preload.ts
+@@ -0,0 +1,41 @@
++import { plugin } from "bun"
++import { createRequire } from "node:module"
++
++// ERPClaw: compile the list-rows suite's TSX with Solid's own
++// compiler, as the inbox preload does. The shared solid-jsx preload
++// emits the automatic runtime's helper without its import, so a suite that
++// draws a .tsx view cannot run through it; babel-preset-solid is the
++// compiler the web build uses (through vite-plugin-solid). Only the
++// list-rows suite uses this preload.
++// Only the one call this preload makes: session-ui has no @babel/core types.
++type Babel = {
++  transformSync(source: string, options: Record<string, unknown>): { code?: string | null } | null
++}
++
++const anchor = require.resolve("vite-plugin-solid/package.json")
++const req = createRequire(anchor)
++const babel = req("@babel/core") as Babel
++const presetTypescript = req("@babel/preset-typescript")
++const presetSolid = req("babel-preset-solid")
++
++plugin({
++  name: "list-rows-tsx",
++  setup(build) {
++    build.onLoad({ filter: /\.tsx$/ }, async (args) => {
++      const source = await Bun.file(args.path).text()
++      const compiled = babel.transformSync(source, {
++        filename: args.path,
++        presets: [
++          [presetTypescript, { isTSX: true, allExtensions: true }],
++          [presetSolid, { generate: "dom", hydratable: false }],
++        ],
++        babelrc: false,
++        configFile: false,
++      })
++      if (!compiled || typeof compiled.code !== "string") {
++        throw new Error(`list-rows-tsx: could not compile ${args.path}`)
++      }
++      return { contents: compiled.code, loader: "js" }
++    })
++  },
++})
+diff --git a/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts b/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts
+new file mode 100644
+index 0000000000..d604a577b2
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts
+@@ -0,0 +1,293 @@
++// ERPClaw: a list read shows each row's own fields in a table, not
++// "— —" lines. The columns are the keys that the rows hold, in the order the
++// books server's JSON gives them, never words of the model's text; a long
++// list shows its first rows and folds the rest under "Show details"; reads
++// whose rows hold `name` and `value` keep their two-column lines; money
++// shows exactly as the engine gave it.
++//
++// The draw checks render the card with Solid's client build and Solid's own
++// compiler, from this folder (so the package's shared JSX preload, which
++// cannot run a .tsx view, is not loaded):
++//   cd packages/session-ui/src/tools
++//   bun test --conditions=browser --preload ./erpclaw-books-list-rows-preload.ts ./erpclaw-books-list-rows.test.ts
++// Under the package's plain `bun test src` the draw checks skip.
++import { GlobalRegistrator } from "@happy-dom/global-registrator"
++import { afterAll, afterEach, describe, expect, test } from "bun:test"
++import { BOOKS_LIST_ROWS_SHOWN, parseBooksResult, splitListRows } from "./erpclaw-books-results"
++
++// The view registers its click handler on the document when it loads, so the
++// page comes first and the view after it.
++GlobalRegistrator.register()
++afterAll(() => GlobalRegistrator.unregister())
++
++const drawing = await (async () => {
++  try {
++    const web = await import("solid-js/web")
++    const view = await import("./erpclaw-books-results-view")
++    const probe = document.createElement("div")
++
++    web.render(() => view.BooksResultsTool({ tool: "books_list_transactions", input: {}, metadata: {} }), probe)()
++
++    return { render: web.render, BooksResultsTool: view.BooksResultsTool }
++  } catch {
++    return null
++  }
++})()
++const drawTest = drawing === null ? test.skip : test
++
++// Today's lines of made-up books, as list_transactions answers them: rows
++// with their own fields, the money as text at the books' own scale.
++function line(voucher: string, debit: string, credit: string, party: string | null, balance: string) {
++  return { date: "2026-11-15", seq: 2, voucher, memo: null, debit, credit, party, balance }
++}
++
++const COLUMNS = ["date", "seq", "voucher", "memo", "debit", "credit", "party", "balance"]
++
++function listRead(rows: unknown[]) {
++  return {
++    kind: "read",
++    action: "list_transactions",
++    fields: { period: { kind: "from_to", start: "2026-11-15", end: "2026-11-15" } },
++    text: "All accounts, 15 Nov 2026 to 15 Nov 2026. Opening 0.00. Closing 0.00.",
++    data: { rows, opening: "0.00", closing: "0.00", count: rows.length, page: 1 },
++    amounts: [
++      { what: "value", of: "opening", value: "0.00", currency: "USD" },
++      { what: "value", of: "closing", value: "0.00", currency: "USD" },
++    ],
++    source: null,
++  }
++}
++
++const SHORT = listRead([
++  line("INV-2026-00001", "56.00", "0.00", "Acme Corporation", "56.00"),
++  line("INV-2026-00001", "0.00", "56.00", null, "0.00"),
++  line("EXP-2026-00001", "45.00", "0.00", null, "45.00"),
++])
++
++const SHORT_CELLS = [
++  ["2026-11-15", "2", "INV-2026-00001", "—", "56.00", "0.00", "Acme Corporation", "56.00"],
++  ["2026-11-15", "2", "INV-2026-00001", "—", "0.00", "56.00", "—", "0.00"],
++  ["2026-11-15", "2", "EXP-2026-00001", "—", "45.00", "0.00", "—", "45.00"],
++]
++
++// Rows whose keys come in another order than the text's words, and a key
++// that only the second row holds.
++const RECURRING = {
++  kind: "read",
++  action: "list_recurring_invoices",
++  fields: {},
++  text: "Recurring invoices: 2. customer total number",
++  data: {
++    rows: [
++      { number: "REC-0001", customer: "Acme Corporation", total: "56.00", end_date: null },
++      { number: "REC-0002", customer: "Hooli", total: "120.50", next_run: "2026-12-01" },
++    ],
++  },
++  amounts: [],
++  source: null,
++}
++
++const METRIC = {
++  kind: "read",
++  action: "get_metric",
++  fields: { metric: "receivables" },
++  text: "Owed to us as of 15 Nov 2026: 585.00 USD",
++  data: {
++    metric: "receivables",
++    value: "585.00",
++    rows: [
++      { name: "Wayne Enterprises", value: "330.00" },
++      { name: "Hooli", value: "135.00" },
++    ],
++  },
++  amounts: [{ what: "value", of: null, value: "585.00", currency: "USD" }],
++  source: null,
++}
++
++const MONEY = ["1234567.89", "0.10", "-45.00", "12.500", "0.00"]
++const MONEY_READ = listRead(MONEY.map((value, index) => line(`JE-${index + 1}`, value, "0.00", null, value)))
++
++function longRows(count: number) {
++  return Array.from({ length: count }, (_, index) => {
++    const number = `INV-2026-${String(index + 1).padStart(5, "0")}`
++
++    return line(number, `${index + 1}.00`, "0.00", `Customer ${index + 1}`, `${index + 1}.00`)
++  })
++}
++
++function readOf(result: unknown) {
++  const view = parseBooksResult(JSON.stringify(result))
++
++  if (view.kind !== "read") throw new Error(`not a read: ${view.kind}`)
++
++  return view
++}
++
++const mounted: (() => void)[] = []
++
++afterEach(() => {
++  for (const dispose of mounted.splice(0)) dispose()
++  document.body.innerHTML = ""
++})
++
++// The card as the timeline draws it for a completed books tool.
++function draw(result: unknown): Element {
++  const host = document.createElement("div")
++  const { render, BooksResultsTool } = drawing!
++
++  document.body.appendChild(host)
++  mounted.push(
++    render(
++      () =>
++        BooksResultsTool({
++          tool: "books_list_transactions",
++          input: {},
++          metadata: {},
++          status: "completed",
++          output: JSON.stringify(result),
++        }),
++      host,
++    ),
++  )
++  const card = host.querySelector('[data-component="erpclaw-books-result"]')
++
++  if (card === null) throw new Error("no card drawn")
++
++  return card
++}
++
++function cells(row: Element): string[] {
++  return Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent ?? "")
++}
++
++function head(root: Element): string[] {
++  const row = root.querySelector("thead tr")
++
++  if (row === null) throw new Error("no table head")
++
++  return cells(row)
++}
++
++function bodyRows(root: Element): string[][] {
++  return Array.from(root.querySelectorAll("tbody tr")).map(cells)
++}
++
++// Every two-column line of the card's boxes, as "key value".
++function boxLines(card: Element): string[] {
++  return Array.from(card.querySelectorAll('[data-slot="books-rows"] > div')).map((row) =>
++    Array.from(row.querySelectorAll("span"))
++      .map((span) => span.textContent ?? "")
++      .join(" "),
++  )
++}
++
++describe("a list read", () => {
++  test("rows of several fields become a table with those fields, and no — — row", () => {
++    const view = readOf(SHORT)
++
++    expect(view.rows).toEqual([])
++    expect(view.table).toEqual({ columns: COLUMNS, rows: SHORT_CELLS })
++    expect(view.amounts).toHaveLength(2)
++  })
++
++  drawTest("rows of several fields draw as a table with those fields, and no — — row", () => {
++    const card = draw(SHORT)
++
++    expect(card.getAttribute("data-kind")).toBe("read")
++    const tables = card.querySelectorAll('[data-slot="books-table"] table')
++    expect(tables).toHaveLength(1)
++    expect(head(tables[0])).toEqual(COLUMNS)
++    expect(bodyRows(tables[0])).toEqual(SHORT_CELLS)
++    // No row drew as "— —": the two-column lines are what was asked and the
++    // amounts, as before.
++    expect(boxLines(card)).toEqual([
++      'period {"kind":"from_to","start":"2026-11-15","end":"2026-11-15"}',
++      "value (opening) 0.00 USD",
++      "value (closing) 0.00 USD",
++    ])
++    expect(boxLines(card)).not.toContain("— —")
++    for (const row of bodyRows(card)) expect(row.every((cell) => cell === "—")).toBe(false)
++    // A short list folds nothing; the Details fold stays as it was.
++    expect(card.querySelector('[data-slot="books-list-more"]')).toBeNull()
++    expect(card.querySelectorAll("details")).toHaveLength(1)
++    expect(card.querySelector('[data-slot="books-details"]')).not.toBeNull()
++  })
++
++  test("the columns are the rows' own keys in the JSON's order, first seen first", () => {
++    expect(readOf(RECURRING).table).toEqual({
++      columns: ["number", "customer", "total", "end_date", "next_run"],
++      rows: [
++        ["REC-0001", "Acme Corporation", "56.00", "—", "—"],
++        ["REC-0002", "Hooli", "120.50", "—", "2026-12-01"],
++      ],
++    })
++  })
++
++  test("a list longer than the limit keeps its first rows and leaves the rest", () => {
++    const rows = longRows(BOOKS_LIST_ROWS_SHOWN + 3)
++    const split = splitListRows(readOf(listRead(rows)).table!.rows)
++
++    expect(BOOKS_LIST_ROWS_SHOWN).toBe(10)
++    expect(split.shown.map((row) => row[2])).toEqual(rows.slice(0, 10).map((row) => row.voucher))
++    expect(split.rest.map((row) => row[2])).toEqual(rows.slice(10).map((row) => row.voucher))
++    expect(splitListRows(readOf(listRead(longRows(10))).table!.rows).rest).toEqual([])
++  })
++
++  drawTest("a list longer than the limit shows its first rows and the rest under Show details", () => {
++    const rows = longRows(BOOKS_LIST_ROWS_SHOWN + 3)
++    const card = draw(listRead(rows))
++    const list = card.querySelector('[data-slot="books-list"]')!
++    const open = list.querySelector(':scope > [data-slot="books-table"]')!
++
++    expect(head(open)).toEqual(COLUMNS)
++    expect(bodyRows(open).map((row) => row[2])).toEqual(rows.slice(0, BOOKS_LIST_ROWS_SHOWN).map((row) => row.voucher))
++    const more = list.querySelector('[data-slot="books-list-more"]') as HTMLDetailsElement
++    expect(more.tagName.toLowerCase()).toBe("details")
++    expect(more.open).toBe(false)
++    expect(more.querySelector("summary")?.textContent).toBe("Show details")
++    expect(head(more)).toEqual(COLUMNS)
++    expect(bodyRows(more)).toEqual(
++      rows
++        .slice(BOOKS_LIST_ROWS_SHOWN)
++        .map((row) => [row.date, String(row.seq), row.voucher, "—", row.debit, row.credit, row.party!, row.balance]),
++    )
++    // Exactly the limit folds nothing.
++    const exact = draw(listRead(longRows(BOOKS_LIST_ROWS_SHOWN)))
++    expect(bodyRows(exact)).toHaveLength(BOOKS_LIST_ROWS_SHOWN)
++    expect(exact.querySelector('[data-slot="books-list-more"]')).toBeNull()
++  })
++
++  test("a money value stays exactly as the engine gave it", () => {
++    const table = readOf(MONEY_READ).table!
++
++    expect(table.rows.map((row) => row[4])).toEqual(MONEY)
++    expect(table.rows.map((row) => row[7])).toEqual(MONEY)
++  })
++
++  drawTest("a money value shows exactly as the engine gave it", () => {
++    const shown = bodyRows(draw(MONEY_READ))
++
++    expect(shown.map((row) => row[4])).toEqual(MONEY)
++    expect(shown.map((row) => row[7])).toEqual(MONEY)
++  })
++})
++
++describe("a read whose rows hold name and value", () => {
++  test("keeps its two-column rows and gives no table", () => {
++    const view = readOf(METRIC)
++
++    expect(view.table).toBeNull()
++    expect(view.rows).toEqual([
++      { name: "Wayne Enterprises", value: "330.00" },
++      { name: "Hooli", value: "135.00" },
++    ])
++  })
++
++  drawTest("draws as today: two-column lines, then the amounts, and no table", () => {
++    const card = draw(METRIC)
++
++    expect(card.querySelector('[data-slot="books-table"]')).toBeNull()
++    expect(card.querySelector('[data-slot="books-list"]')).toBeNull()
++    expect(boxLines(card)).toEqual(["metric receivables", "Wayne Enterprises 330.00", "Hooli 135.00", "value 585.00 USD"])
++  })
++})
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+index ab5113f2ed..fe26211e56 100644
+--- a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
++++ b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+@@ -9,7 +9,9 @@ import {
+   booksActionTitle,
+   dispatchBooksChoice,
+   parseBooksResult,
++  splitListRows,
+   type BooksResultView,
++  type BooksTable,
+ } from "./erpclaw-books-results"
+ 
+ // The card's look: a white surface with round corners, an
+@@ -95,6 +97,81 @@ function RowsBox(props: { rows: { key: string; value: string }[] }) {
+   )
+ }
+ 
++// ERPClaw: the rows of a list read as a table, one column per key the
++// rows hold, in the RowsBox frame. The session UI has no table component of
++// its own (its tables are Markdown's, styled only inside a Markdown block),
++// so this is a plain table like the books card's rows (books-card-panel.tsx),
++// with Markdown's tabular figures; a wide table scrolls inside its frame.
++const cellStyle: JSX.CSSProperties = {
++  "text-align": "start",
++  "vertical-align": "top",
++  "white-space": "nowrap",
++  padding: "3px 14px 3px 0",
++}
++
++function ListTable(props: { columns: string[]; rows: string[][] }) {
++  return (
++    <div
++      data-slot="books-table"
++      style={{
++        background: "#f6f4ef",
++        border: "1px solid #e3ded2",
++        "border-radius": "8px",
++        padding: "8px 10px",
++        "overflow-x": "auto",
++      }}
++    >
++      <table
++        style={{
++          "border-collapse": "collapse",
++          "font-size": "13px",
++          "font-variant-numeric": "tabular-nums",
++        }}
++      >
++        <thead>
++          <tr>
++            <For each={props.columns}>
++              {(column) => (
++                <th scope="col" style={{ ...cellStyle, color: "#6b675c", "font-weight": 600 }}>
++                  {column}
++                </th>
++              )}
++            </For>
++          </tr>
++        </thead>
++        <tbody>
++          <For each={props.rows}>
++            {(row) => (
++              <tr data-slot="books-table-row">
++                <For each={row}>{(cell) => <td style={{ ...cellStyle, color: "#1a1814" }}>{cell}</td>}</For>
++              </tr>
++            )}
++          </For>
++        </tbody>
++      </table>
++    </div>
++  )
++}
++
++// A long list shows its first rows; the rest stay folded under "Show details".
++function ListRows(props: { table: BooksTable }) {
++  const split = () => splitListRows(props.table.rows)
++
++  return (
++    <div data-slot="books-list" style={{ margin: "8px 0 0" }}>
++      <ListTable columns={props.table.columns} rows={split().shown} />
++      <Show when={split().rest.length > 0}>
++        <details data-slot="books-list-more" style={{ margin: "8px 0 0", "font-size": "12px" }}>
++          <summary style={{ color: "#3a5a4e", cursor: "pointer" }}>Show details</summary>
++          <div style={{ margin: "6px 0 0" }}>
++            <ListTable columns={props.table.columns} rows={split().rest} />
++          </div>
++        </details>
++      </Show>
++    </div>
++  )
++}
++
+ function DetailsFold(props: { details: string }) {
+   return (
+     <details data-slot="books-details" style={{ margin: "10px 0 0", "font-size": "12px" }}>
+@@ -147,13 +224,17 @@ function ReadCard(props: { view: Extract<BooksResultView, { kind: "read" }> }) {
+             {view().text}
+           </p>
+         </Show>
++        <Show when={view().table}>{(table) => <ListRows table={table()} />}</Show>
+         <Show when={returned().length > 0}>
+           <div style={{ margin: "8px 0 0" }}>
+             <RowsBox rows={returned()} />
+           </div>
+         </Show>
+       </div>
+-      <DetailsFold details={view().details} />
++      {/* ERPClaw: the technical block stays folded and shows only when it holds more than the rows. */}
++      <Show when={view().detailsMore}>
++        <DetailsFold details={view().details} />
++      </Show>
+     </div>
+   )
+ }
+@@ -282,6 +363,14 @@ export function BooksResultsTool(props: ToolProps) {
+       <Match when={onlyKind(view(), "posted")}>{(found) => <PostedCard view={found()} />}</Match>
+       <Match when={onlyKind(view(), "refusal")}>{(found) => <RefusalCard view={found()} />}</Match>
+       <Match when={onlyKind(view(), "card_waits")}>{(found) => <WaitsCard view={found()} />}</Match>
++      {/* ERPClaw: the loader's answer is no books answer: only its card's Details part, folded. */}
++      <Match when={onlyKind(view(), "loaded")}>
++        {(found) => (
++          <div data-component="erpclaw-books-result" data-kind="loaded">
++            <DetailsFold details={found().details} />
++          </div>
++        )}
++      </Match>
+       <Match when={onlyKind(view(), "raw")}>
+         {(found) => (
+           <pre
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results.ts b/packages/session-ui/src/tools/erpclaw-books-results.ts
+index 570fa583ba..7aa4af4b2f 100644
+--- a/packages/session-ui/src/tools/erpclaw-books-results.ts
++++ b/packages/session-ui/src/tools/erpclaw-books-results.ts
+@@ -14,6 +14,10 @@
+ // - card_waits: {kind, action, waits_for, text, link?} (the link only when
+ //   the chat side cannot show a link request; it is never drawn here,
+ //   trust rule 1)
++// - loaded: {kind, area, tools, text} (ERPClaw: the
++//   loader's answer). It is no books
++//   answer for the owner: it folds into its card's Details part and shows no
++//   row of its own.
+ 
+ export const BOOKS_TOOL_PREFIX = "books_"
+ 
+@@ -42,6 +46,10 @@ export function booksActionTitle(action: string): string {
+ 
+ export type BooksField = { key: string; value: string }
+ export type BooksRow = { name: string; value: string }
++// ERPClaw: the rows of a list read, as a table. `columns` are the keys
++// that the rows hold, in the order the JSON gives them; each row has one
++// cell per column, the value exactly as the engine gave it.
++export type BooksTable = { columns: string[]; rows: string[][] }
+ export type BooksAmount = { what: string; of: string; value: string; currency: string }
+ export type BooksChoice = { label: string }
+ 
+@@ -53,12 +61,17 @@ export type BooksResultView =
+       fields: BooksField[]
+       text: string
+       rows: BooksRow[]
++      table: BooksTable | null
+       amounts: BooksAmount[]
+       details: string
++      // ERPClaw: the Details fold shows only when it holds
++      // something that the card's rows above do not show.
++      detailsMore: boolean
+     }
+   | { kind: "posted"; action: string; text: string; number: string | null; data: BooksField[] }
+   | { kind: "refusal"; action: string; text: string; choices: BooksChoice[] }
+   | { kind: "card_waits"; action: string; waitsFor: string; text: string }
++  | { kind: "loaded"; details: string }
+   | { kind: "raw"; text: string }
+ 
+ function isRecord(value: unknown): value is Record<string, unknown> {
+@@ -95,6 +108,35 @@ function rowsOf(data: unknown): BooksRow[] {
+   return rows
+ }
+ 
++// ERPClaw: a list read's rows hold their own fields (number, date,
++// party, amount ...), not `name` and `value`; `rowsOf` keeps only those two,
++// so each such row drew as "— —". Rows that hold any other key draw as a
++// table: one column for each key that the rows hold, first seen first, so in
++// the order the engine gives them. The columns come from the JSON's keys
++// only, never from the model's text. Rows that hold only `name` and `value`
++// give no table and keep their two-column lines (`rowsOf`).
++function tableOf(data: unknown): BooksTable | null {
++  if (!isRecord(data) || !Array.isArray(data.rows)) return null
++  const records = data.rows.filter(isRecord)
++  const columns: string[] = []
++
++  for (const row of records) {
++    for (const key of Object.keys(row)) {
++      if (!columns.includes(key)) columns.push(key)
++    }
++  }
++  if (columns.every((key) => key === "name" || key === "value")) return null
++
++  return { columns, rows: records.map((row) => columns.map((key) => textOf(row[key]))) }
++}
++
++// A long list shows its first rows; the rest wait under "Show details".
++export const BOOKS_LIST_ROWS_SHOWN = 10
++
++export function splitListRows<Row>(rows: Row[]): { shown: Row[]; rest: Row[] } {
++  return { shown: rows.slice(0, BOOKS_LIST_ROWS_SHOWN), rest: rows.slice(BOOKS_LIST_ROWS_SHOWN) }
++}
++
+ function amountsOf(value: unknown): BooksAmount[] {
+   if (!Array.isArray(value)) return []
+   const amounts: BooksAmount[] = []
+@@ -112,18 +154,43 @@ function amountsOf(value: unknown): BooksAmount[] {
+   return amounts
+ }
+ 
++// ERPClaw: whether the technical block holds something
++// that the card's rows above do not show. The card shows every record of
++// `data.rows` (each key as a table column, or its name and value) and each
++// amount's what, of, value and text currency. Anything else is more: another
++// key of `data`, rows that are no list or a row that is no record, an amount
++// that is no record or holds another key, a currency that is no text, and a
++// `source`. By the JSON's keys only, never by its words.
++const AMOUNT_KEYS = ["what", "of", "value", "currency"]
++
++function detailsHoldMore(data: Record<string, unknown>, amounts: unknown[], source: unknown): boolean {
++  if (source !== null && source !== undefined) return true
++  if (Object.keys(data).some((key) => key !== "rows")) return true
++  if ("rows" in data && !(Array.isArray(data.rows) && data.rows.every(isRecord))) return true
++
++  return amounts.some(
++    (amount) =>
++      !isRecord(amount) ||
++      Object.keys(amount).some((key) => !AMOUNT_KEYS.includes(key)) ||
++      (amount.currency !== null && amount.currency !== undefined && typeof amount.currency !== "string"),
++  )
++}
++
+ function readView(parsed: Record<string, unknown>): BooksResultView {
+   const data = isRecord(parsed.data) ? parsed.data : {}
+   const amounts = Array.isArray(parsed.amounts) ? parsed.amounts : []
++  const table = tableOf(data)
+ 
+   return {
+     kind: "read",
+     action: asString(parsed.action) ?? "",
+     fields: fieldsOf(parsed.fields),
+     text: asString(parsed.text) ?? "",
+-    rows: rowsOf(data),
++    rows: table === null ? rowsOf(data) : [],
++    table,
+     amounts: amountsOf(amounts),
+     details: JSON.stringify({ data, amounts, source: parsed.source ?? null }, null, 2),
++    detailsMore: detailsHoldMore(data, amounts, parsed.source),
+   }
+ }
+ 
+@@ -180,6 +247,7 @@ export function parseBooksResult(output: string | undefined): BooksResultView {
+   if (parsed.kind === "posted") return postedView(parsed, output)
+   if (parsed.kind === "refusal") return refusalView(parsed, output)
+   if (parsed.kind === "card_waits") return waitsView(parsed, output)
++  if (parsed.kind === "loaded") return { kind: "loaded", details: JSON.stringify(parsed, null, 2) }
+   const text = asString(parsed.text)
+ 
+   return { kind: "raw", text: text ?? output }

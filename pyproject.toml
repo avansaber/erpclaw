@@ -6,13 +6,29 @@ license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "erpclaw-core",
-  "erpclaw-assistant",
-  "erpclaw-api",
-  "erpclaw-cli",
   "erpclaw-sales",
   "erpclaw-email-folder",
   "erpclaw-stock",
+  "erpclaw-manufacturing",
   "erpclaw-email",
+  "erpclaw-exchange-rates",
+  "erpclaw-books-server",
+  "erpclaw-sales-quotes",
+  "erpclaw-sales-documents",
+  "erpclaw-purchases",
+  "erpclaw-expenses",
+  "erpclaw-chart",
+  "erpclaw-journal",
+  "erpclaw-transfer",
+  "erpclaw-transactions",
+  "erpclaw-year-end",
+  "erpclaw-export",
+  "erpclaw-bank",
+  "erpclaw-tax",
+  "erpclaw-usa",
+  "erpclaw-currency",
+  "erpclaw-reports",
+  "fpdf2==2.9.0",
 ]
 
 [dependency-groups]
@@ -26,13 +42,28 @@ members = ["packages/*", "plugins/*"]
 
 [tool.uv.sources]
 erpclaw-core = { workspace = true }
-erpclaw-assistant = { workspace = true }
-erpclaw-api = { workspace = true }
-erpclaw-cli = { workspace = true }
 erpclaw-sales = { workspace = true }
 erpclaw-email-folder = { workspace = true }
 erpclaw-stock = { workspace = true }
+erpclaw-manufacturing = { workspace = true }
 erpclaw-email = { workspace = true }
+erpclaw-exchange-rates = { workspace = true }
+erpclaw-books-server = { workspace = true }
+erpclaw-sales-quotes = { workspace = true }
+erpclaw-sales-documents = { workspace = true }
+erpclaw-purchases = { workspace = true }
+erpclaw-expenses = { workspace = true }
+erpclaw-chart = { workspace = true }
+erpclaw-journal = { workspace = true }
+erpclaw-transfer = { workspace = true }
+erpclaw-transactions = { workspace = true }
+erpclaw-year-end = { workspace = true }
+erpclaw-export = { workspace = true }
+erpclaw-bank = { workspace = true }
+erpclaw-tax = { workspace = true }
+erpclaw-usa = { workspace = true }
+erpclaw-currency = { workspace = true }
+erpclaw-reports = { workspace = true }
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "tools/tests"]
+testpaths = ["tests"]

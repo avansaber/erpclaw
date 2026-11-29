@@ -192,15 +192,16 @@ def test_registered_future_writer_orders_header_allocations_cas_posting_and_audi
     assert [(l.account_id,l.debit,l.credit,l.party_id) for l in posting[4]] == [("ap",D(600),D(0),"supplier"),("bank",D(0),D(600),None)]
     assert posting[5] == {"operation_key":"operation"}
     assert result.data["posting_id"] == "payment-posting"
-    assert result.data["id"] == payment["id"] and result.data["operation_key"] == "operation"
+    assert result.data["id"] == payment["id"] and "operation_key" not in result.data
     assert len(w.plan_calls) == 1
     check_amount_names(w.contract, result.amounts)
     assert {a.what:a.value for a in result.amounts} == {"amount":"600.00","outstanding":"300.00"}
     assert approvals.committing(w.ctx) is None
 
 
-def test_production_manifest_has_reversal_and_no_forward_payment_contract():
-    assert "pay_supplier" not in core_contracts.MANIFEST.contracts
+def test_production_manifest_has_guarded_forward_and_reversal_contracts():
+    assert core_contracts.MANIFEST.contracts["pay_supplier"] == "write"
+    assert core_contracts.REGISTRY.contracts["pay_supplier"].effect == "write"
     assert core_contracts.MANIFEST.contracts["reverse_supplier_payment"] == "write"
     assert p.PAYMENT in core_contracts.MANIFEST.voucher_types
 

@@ -8,10 +8,13 @@
   4. every account is this company's, not a group, not frozen; a receivable
      line names a customer and a payable line a supplier of this company;
      other lines name no party
-  5. every amount parses at the functional currency's scale, is not negative,
-     and exactly one side of each line is positive
-  6. debits equal credits exactly (a rounding residue is a line of its own,
-     added by `balance_with_rounding`, never absorbed here)
+  5. every amount parses at its line currency's scale, is not negative,
+     and exactly one side of each line is positive; a foreign line's rate is
+     positive with at most 8 decimals and its books amounts equal the
+     converted transaction amounts
+  6. debits equal credits exactly on the books amounts (a rounding residue is a line of its own,
+     added by `balance_with_rounding` for a home posting or by the caller as an
+     exchange line for a foreign one, never absorbed here)
   7. the voucher is new for the company
   8. opening entries: balance sheet accounts only, in the first fiscal year, and
      never dated after an ordinary posting; an ordinary posting is never dated
@@ -26,10 +29,10 @@ hash chain; `verify_chain` recomputes it.
 
 A ledger line carries its transaction amount (debit, credit, currency), the
 rate to the functional currency, the functional debit and credit, its kind
-(measured, clearing or adjustment) and a reference to a dimension set. In this
-release every line is measured in the functional currency at rate 1 with no
-dimension set (database checks hold it so), so the posting service takes no
-rate, currency, kind or dimension. The line hash is versioned (`HASH_FORMAT`):
+(measured, clearing or adjustment) and a reference to a dimension set. Every
+line is measured, a home line at rate 1 and a foreign line at its own rate
+with its converted books amounts; a tagged line names its set and an untagged
+line stores NULL. The line hash is versioned (`HASH_FORMAT`):
 a later field appends to the field order under a new format, and books from
 before format 2 are not carried forward.
 """
@@ -37,15 +40,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import and_, select, update
 
 from . import models as m
 from .common import Ctx, Refusal, new_id, now
-from .money import MINOR_UNITS, MoneyError, to_amount
+from .money import MINOR_UNITS, MoneyError, quantize, to_amount
 
 GENESIS = "0" * 64
 ZERO = Decimal("0")
@@ -66,10 +70,18 @@ LINE_FIELDS = ("line_no", "account_id", "party_id", "debit", "credit", "currency
 
 @dataclass
 class Line:
+    """A posting line: the transaction amount, and, for a line in another currency, that currency, the rate to the
+    books currency and the books amounts (`_check_lines` computes what is left out and refuses what does not fit).
+    `dimensions` names the line's tags, kind name to value name, or nothing when the line is untagged."""
     account_id: str
     debit: Decimal = ZERO
     credit: Decimal = ZERO
     party_id: str | None = None
+    currency: str | None = None
+    rate: Decimal | None = None
+    functional_debit: Decimal | None = None
+    functional_credit: Decimal | None = None
+    dimensions: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -172,7 +184,11 @@ def find_period(ctx: Ctx, posting_date: date, *, lock: bool = False) -> dict:
                          fp.c.end_date >= posting_date)
     row = ctx.conn.execute(_for_update(ctx, q) if lock else q).mappings().first()
     if row is None:
-        raise Refusal(f"There is no accounting period for {posting_date.isoformat()}.", "no_period")
+        # a day after the last fiscal year is fixed by opening the next year; a day before the books is not
+        last_end = ctx.conn.execute(select(m.fiscal_year.c.end_date).where(
+            m.fiscal_year.c.company_id == ctx.company_id).order_by(m.fiscal_year.c.end_date.desc()).limit(1)).scalar()
+        after = {"next_action": "open_fiscal_year"} if last_end is not None and posting_date > last_end else {}
+        raise Refusal(f"There is no accounting period for {posting_date.isoformat()}.", "no_period", **after)
     return dict(row)
 
 
@@ -242,13 +258,38 @@ def lock_through(ctx: Ctx, through: date) -> int:
 
 
 def _parse(ctx: Ctx, value) -> Decimal:
+    return _parse_at(value, ctx.currency)
+
+
+def _parse_at(value, currency: str) -> Decimal:
     try:
-        return to_amount(value, ctx.currency)
+        return to_amount(value, currency)
     except MoneyError as exc:
         raise Refusal(f"An amount is not valid: {exc}.", "bad_amount") from None
 
 
+_RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
+
+
+def _parse_rate(value) -> Decimal:
+    """A conversion rate: positive, at most 8 decimals, Decimal-normalized (no trailing zeros), as stored."""
+    if isinstance(value, (bool, float)):
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate")
+    try:
+        number = value if isinstance(value, Decimal) else Decimal(value.strip() if isinstance(value, str) else value)
+    except (InvalidOperation, ValueError, AttributeError, TypeError):
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate") from None
+    if not number.is_finite():
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate")
+    spelling = format(number.normalize(), "f")
+    if not _RATE_SHAPE.match(spelling) or not re.search(r"[1-9]", spelling):
+        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate")
+    return Decimal(spelling)
+
+
 def _check_lines(ctx: Ctx, lines: list[Line]) -> list[Line]:
+    from . import dimensions
+
     if len(lines) < 2:
         raise Refusal("A posting needs at least two lines.", "too_few_lines")
     clean: list[Line] = []
@@ -272,13 +313,35 @@ def _check_lines(ctx: Ctx, lines: list[Line]) -> list[Line]:
                 raise Refusal(f"A {acc['account_type']} line must name a {need} of this company.", "bad_party")
         elif ln.party_id is not None:
             raise Refusal(f"{acc['number']} {acc['name']} takes no party.", "party_not_allowed")
-        clean.append(Line(ln.account_id, _parse(ctx, ln.debit), _parse(ctx, ln.credit), ln.party_id))
-    for ln in clean:
-        if (ln.debit > 0) == (ln.credit > 0):
+        dimensions.validate(ctx, ln.dimensions)
+        cur = ln.currency or ctx.currency
+        debit, credit = _parse_at(ln.debit, cur), _parse_at(ln.credit, cur)
+        if (debit > 0) == (credit > 0):
             raise Refusal("Each ledger line is a debit or a credit: one side positive, the other zero.",
                           "one_side_per_line")
-    total_d = sum((ln.debit for ln in clean), ZERO)
-    total_c = sum((ln.credit for ln in clean), ZERO)
+        if cur == ctx.currency:
+            rate = ONE if ln.rate is None else _parse_rate(ln.rate)
+            if rate != ONE:
+                raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate")
+            fd = _parse(ctx, ln.functional_debit) if ln.functional_debit is not None else debit
+            fc = _parse(ctx, ln.functional_credit) if ln.functional_credit is not None else credit
+            if fd != debit or fc != credit:
+                raise Refusal("The books amount does not match the rate.", "bad_functional")
+        else:
+            if ln.rate is None:
+                raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate")
+            rate = _parse_rate(ln.rate)
+            want_d, want_c = quantize(debit * rate, ctx.currency), quantize(credit * rate, ctx.currency)
+            fd = _parse(ctx, ln.functional_debit) if ln.functional_debit is not None else want_d
+            fc = _parse(ctx, ln.functional_credit) if ln.functional_credit is not None else want_c
+            if fd != want_d or fc != want_c:
+                raise Refusal("The books amount does not match the rate.", "bad_functional")
+            if (fd > 0) != (debit > 0) or (fc > 0) != (credit > 0):
+                raise Refusal("The books amount does not match the rate.", "bad_functional")
+        clean.append(Line(ln.account_id, debit, credit, ln.party_id, currency=cur, rate=rate,
+                          functional_debit=fd, functional_credit=fc, dimensions=ln.dimensions))
+    total_d = sum((ln.functional_debit for ln in clean), ZERO)
+    total_c = sum((ln.functional_credit for ln in clean), ZERO)
     if total_d != total_c:
         raise Refusal(f"Debits ({total_d}) and credits ({total_c}) do not match.", "unbalanced")
     return clean
@@ -287,7 +350,11 @@ def _check_lines(ctx: Ctx, lines: list[Line]) -> list[Line]:
 def balance_with_rounding(ctx: Ctx, lines: list[Line]) -> list[Line]:
     """A document's rounded lines may leave a residue of at most half a unit
     per line; it becomes an explicit line on the rounding account. A larger
-    residue is an error in the document, so it is refused."""
+    residue is an error in the document, so it is refused. Home lines only: a
+    foreign posting balances with its own exchange line."""
+    for ln in lines:
+        if (ln.currency or ctx.currency) != ctx.currency:
+            raise Refusal("A foreign posting balances with its own exchange line.", "foreign_rounding")
     total = sum((_parse(ctx, ln.debit) - _parse(ctx, ln.credit) for ln in lines), ZERO)
     if total == 0:
         return list(lines)
@@ -330,15 +397,18 @@ def _entry_dict(row, dimset: str) -> dict:
             "functional_credit": _amount_text(row["functional_credit"]), "kind": row["kind"], "dimset": dimset}
 
 
-def _entries(lines: list[Line], currency: str) -> list[dict]:
-    """The rows `post` writes: each line measured in the functional currency at rate 1, with no dimension set."""
+def _entries(ctx: Ctx, lines: list[Line], currency: str) -> list[dict]:
+    """The rows `post` writes: each cleaned line with its currency, rate and functional amounts, measured, naming its
+    dimension set (NULL when the line is untagged)."""
+    from . import dimensions
+
     return [{"line_no": i, "account_id": ln.account_id, "party_id": ln.party_id, "debit": ln.debit,
-             "credit": ln.credit, "currency": currency, "rate": ONE, "functional_currency": currency,
-             "functional_debit": ln.debit, "functional_credit": ln.credit, "kind": MEASURED,
-             "dimension_set_id": None} for i, ln in enumerate(lines, 1)]
+             "credit": ln.credit, "currency": ln.currency, "rate": ln.rate, "functional_currency": currency,
+             "functional_debit": ln.functional_debit, "functional_credit": ln.functional_credit, "kind": MEASURED,
+             "dimension_set_id": dimensions.set_for(ctx, ln.dimensions)} for i, ln in enumerate(lines, 1)]
 
 
-# --- dimension sets: insert-only, content-addressed; no line names one in this release ---------------------------
+# --- dimension sets: insert-only, content-addressed; a tagged line names one by its digest -----------------------
 
 def dimension_content(values: dict[str, str]) -> str:
     """A set's canonical content: the {dimension type: value id} map, sorted, in compact JSON."""
@@ -420,6 +490,9 @@ def check_post(ctx: Ctx, posting_date: date, voucher_type: str, voucher_id: str 
         check_payable_source(ctx, voucher_type, clean, preview=True)
     else:
         check_payable_source(ctx, voucher_type, clean)
+    from .receivables import check_receivable_source
+
+    check_receivable_source(ctx, voucher_type, clean, preview=_opening_preview and voucher_type == OPENING)
     _check_opening_order(ctx, posting_date, voucher_type, clean)
     from .integration import account_codes, system_of_record
 
@@ -453,6 +526,9 @@ def _post(ctx: Ctx, posting_date: date, voucher_type: str, voucher_id: str, line
     from .payables import check_payable_source
 
     check_payable_source(ctx, voucher_type, clean)
+    from .receivables import check_receivable_source
+
+    check_receivable_source(ctx, voucher_type, clean)
     _check_opening_order(ctx, posting_date, voucher_type, clean)
     # The ledger kind comes only from the system of record, read under the head lock.
     from .integration import account_codes, stage_outbound_posting, system_of_record
@@ -467,8 +543,15 @@ def _post(ctx: Ctx, posting_date: date, voucher_type: str, voucher_id: str, line
     seq = head["last_seq"] + 1
     header = _header(ctx.company_id, seq, posting_date, voucher_type, voucher_id, memo, reverses,
                      operation_key, ctx.actor, kind)
-    entries = _entries(clean, ctx.currency)
-    digest = _hash(head["last_hash"], header, [_entry_dict(e, "") for e in entries])
+    entries = _entries(ctx, clean, ctx.currency)
+    named = {e["dimension_set_id"] for e in entries if e["dimension_set_id"] is not None}
+    digests: dict[str, str] = {}
+    if named:
+        ds = m.dimension_set
+        digests = dict(ctx.conn.execute(select(ds.c.id, ds.c.digest).where(
+            ds.c.company_id == ctx.company_id, ds.c.id.in_(named))).all())
+    digest = _hash(head["last_hash"], header,
+                   [_entry_dict(e, digests.get(e["dimension_set_id"], "")) for e in entries])
     pid = new_id()
     ctx.conn.execute(p.insert().values(
         id=pid, company_id=ctx.company_id, seq=seq, posting_date=posting_date, voucher_type=voucher_type,
@@ -520,7 +603,24 @@ def _reversal_of(ctx: Ctx, posting_id: str, reversal_date: date) -> tuple[dict, 
         raise Refusal("That document has already been reversed.", "already_reversed")
     le = m.ledger_entry
     rows = ctx.conn.execute(select(le).where(le.c.posting_id == posting_id).order_by(le.c.line_no)).mappings().all()
-    return orig, [Line(r["account_id"], debit=r["credit"], credit=r["debit"], party_id=r["party_id"]) for r in rows]
+    named = {r["dimension_set_id"] for r in rows if r["dimension_set_id"] is not None}
+    tags: dict[str, dict[str, str]] = {}
+    if named:
+        ds = m.dimension_set
+        contents = dict(ctx.conn.execute(select(ds.c.id, ds.c.content).where(
+            ds.c.company_id == ctx.company_id, ds.c.id.in_(named))).all())
+        want = {vid for content in contents.values() for vid in json.loads(content).values()}
+        names: dict[str, str] = {}
+        if want:
+            names = dict(ctx.conn.execute(select(m.dimension_value.c.id, m.dimension_value.c.name).where(
+                m.dimension_value.c.company_id == ctx.company_id, m.dimension_value.c.id.in_(want))).all())
+        tags = {sid: {kind: names[vid] for kind, vid in json.loads(content).items()}
+                for sid, content in contents.items()}
+    return orig, [Line(r["account_id"], debit=r["credit"], credit=r["debit"], party_id=r["party_id"],
+                       currency=r["currency"], rate=r["rate"], functional_debit=r["functional_credit"],
+                       functional_credit=r["functional_debit"],
+                       dimensions=tags[r["dimension_set_id"]] if r["dimension_set_id"] is not None else None)
+                for r in rows]
 
 
 def reverse(ctx: Ctx, posting_id: str, reversal_date: date) -> PostingResult:
@@ -572,18 +672,19 @@ def verify_chain(conn, company_id: str) -> int | None:
 
 
 def trial_balance_difference(ctx: Ctx) -> Decimal:
-    rows = ctx.conn.execute(select(m.ledger_entry.c.debit, m.ledger_entry.c.credit).where(
+    rows = ctx.conn.execute(select(m.ledger_entry.c.functional_debit, m.ledger_entry.c.functional_credit).where(
         m.ledger_entry.c.company_id == ctx.company_id)).all()
-    return sum((r.debit - r.credit for r in rows), ZERO)
+    return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
 
 
 def balance(ctx: Ctx, account_id: str, as_of: date) -> Decimal:
-    """Debit minus credit on an account, from postings dated on or before
+    """Debit minus credit on an account, in books amounts, from postings dated on or before
     `as_of` (a later reversal does not change an earlier as-of balance)."""
     le, p = m.ledger_entry, m.posting
-    rows = ctx.conn.execute(select(le.c.debit, le.c.credit).join(p, and_(p.c.id == le.c.posting_id)).where(
+    rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit).join(
+        p, and_(p.c.id == le.c.posting_id)).where(
         le.c.company_id == ctx.company_id, le.c.account_id == account_id, p.c.posting_date <= as_of)).all()
-    return sum((r.debit - r.credit for r in rows), ZERO)
+    return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
 
 
 def close_year(ctx: Ctx, fiscal_year_id: str) -> PostingResult | None:
@@ -612,7 +713,8 @@ def close_year(ctx: Ctx, fiscal_year_id: str) -> PostingResult | None:
                       f"is {r['status']}.", "periods_not_locked")
     if not ctx.conn.execute(select(fy_t.c.id).where(fy_t.c.company_id == ctx.company_id,
                                                     fy_t.c.start_date > fy["end_date"]).limit(1)).first():
-        raise Refusal("Create the next fiscal year first; it is where the year carries forward.", "no_next_year")
+        raise Refusal("Create the next fiscal year first; it is where the year carries forward.", "no_next_year",
+                      next_action="open_fiscal_year")
     re_rows = ctx.conn.execute(select(m.account).where(m.account.c.company_id == ctx.company_id,
                                                        m.account.c.account_type == "retained_earnings")).mappings().all()
     if len(re_rows) != 1:
@@ -627,14 +729,15 @@ def close_year(ctx: Ctx, fiscal_year_id: str) -> PostingResult | None:
     if trial_balance_difference(ctx) != 0:
         raise Refusal("The trial balance does not balance; a year is not closed on it.", "trial_balance")
     le, p, acc = m.ledger_entry, m.posting, m.account
-    rows = ctx.conn.execute(select(acc.c.id, acc.c.number, acc.c.name, acc.c.frozen, le.c.debit, le.c.credit)
+    rows = ctx.conn.execute(select(acc.c.id, acc.c.number, acc.c.name, acc.c.frozen, le.c.functional_debit,
+                                   le.c.functional_credit)
                             .join(le, le.c.account_id == acc.c.id).join(p, p.c.id == le.c.posting_id)
                             .where(acc.c.company_id == ctx.company_id, acc.c.root_type.in_(("income", "expense")),
                                    p.c.posting_date <= fy["end_date"])).all()
     balances: dict[str, Decimal] = {}
     names: dict[str, tuple] = {}
     for r in rows:
-        balances[r.id] = balances.get(r.id, ZERO) + r.debit - r.credit
+        balances[r.id] = balances.get(r.id, ZERO) + r.functional_debit - r.functional_credit
         names[r.id] = (r.number, r.name, r.frozen)
     lines: list[Line] = []
     for aid in sorted(balances, key=lambda a: names[a][0]):

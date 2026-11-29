@@ -86,9 +86,9 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 def _shared_database_allowed() -> bool:
-    """The test database is shared by every lane of the workspace, and a run drops its tables: the suite opens it only
+    """The test database is shared across the workspace, and a run drops its tables: the suite opens it only
     while the workspace's suite lock is held (ERPCLAW_LOCKS_HELD names its .lock-suite file), in CI, or when the run
-    says its database is its own (ERPCLAW_TEST_DB_PRIVATE=1, a review clone's container database), or creates one
+    says its database is its own (ERPCLAW_TEST_DB_PRIVATE=1, a separate clone's container database), or creates one
     for this run (ERPCLAW_TEST_DB_PER_RUN=1)."""
     held = [p for p in os.environ.get("ERPCLAW_LOCKS_HELD", "").split(os.pathsep) if p]
     return (any(os.path.basename(p) == ".lock-suite" for p in held) or os.environ.get("GITHUB_ACTIONS") == "true"
@@ -153,15 +153,9 @@ def _set_planned(monkeypatch, state) -> None:
 @pytest.fixture(autouse=True)
 def every_feature(monkeypatch):
     """The suite tests every operation's code, those this release switches off included (they come back on in a
-    later release); tests of the release as shipped use `as_released`."""
+    later release)."""
     contracts, metrics, _ = RELEASED
     _set_planned(monkeypatch, ({n: None for n in contracts}, {n: None for n in metrics}, (None, None)))
-
-
-@pytest.fixture
-def as_released(monkeypatch):
-    """The engine as this release ships it: the planned operations off."""
-    _set_planned(monkeypatch, RELEASED)
 
 
 @pytest.fixture(autouse=True)
@@ -171,7 +165,7 @@ def pinned(monkeypatch, tmp_path):
     monkeypatch.delenv("ERPCLAW_DATABASE_URL", raising=False)
     monkeypatch.delenv("ERPCLAW_MIGRATION_URL", raising=False)
     # The suite connects as the test database's owner; the runtime role tests
-    # unset this and connect as a genuine runtime login (runtime role spec).
+    # unset this and connect as a genuine runtime login.
     monkeypatch.setenv("ERPCLAW_ALLOW_OWNER_RUNTIME", "1")
     # Any default path a test reaches lands in its own temp dir, never in real books.
     monkeypatch.setenv("ERPCLAW_HOME", str(tmp_path / "home"))
@@ -203,8 +197,7 @@ def engine():
 @pytest.fixture
 def runtime_login(engine, monkeypatch):
     """A genuine runtime login role, created by the test database's owner, with
-    the books' grants applied; yields its URL, and the owner checks are on
-    (runtime role spec)."""
+    the books' grants applied; yields its URL, and the owner checks are on."""
     from sqlalchemy.engine import make_url
 
     from erpclaw_core.grants import apply_grants
@@ -246,3 +239,22 @@ def cli_urls(monkeypatch, engine, runtime_login) -> None:
     database's owner for migration."""
     monkeypatch.setenv("ERPCLAW_DATABASE_URL", runtime_login)
     monkeypatch.setenv("ERPCLAW_MIGRATION_URL", engine.url.render_as_string(hide_password=False))
+
+
+@pytest.fixture(autouse=True)
+def _box_credit_closed(monkeypatch):
+    """No test reaches the real OpenRouter service.
+
+    Every test gets a closed loopback BOX_CREDIT_URL, so a run
+    with no extra_env fails its credit read locally ("credit check
+    failed") instead of calling the real credit address. Tests that
+    pass their own stub URL keep working as they are.
+    """
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    monkeypatch.setenv(
+        "BOX_CREDIT_URL", f"http://127.0.0.1:{port}/api/v1/credits")

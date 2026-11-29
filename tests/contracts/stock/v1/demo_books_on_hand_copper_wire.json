@@ -86,6 +86,7 @@
   "item": "@item:copper_wire"
  },
  "output": {
+  "read_set": [["stock_item", "@stock_item:copper_wire"], ["stock_head", "@head:copper_wire/raw"]],
   "warehouses": [
    {
     "warehouse": "@wh:main",

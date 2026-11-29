@@ -88,6 +88,8 @@ def test_the_catalog_gives_every_table_its_format_column_order(books):
             "id", "company_id", "supplier_id", "source_type", "source_id", "source_number",
             "posting_date", "currency", "amount", "outstanding", "status", "created_at",
             "posting_id", "control_line_no", "source_voucher_id", "opening_sequence", "old_reference", "due_date",
+            # Migration 0030 appends the rate and functional amounts; the model appends them too.
+            "rate", "functional_currency", "functional_amount", "functional_outstanding",
         ]
         for name, table in reflected.tables.items():
             if name == bk.VERSION_TABLE:

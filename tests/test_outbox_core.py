@@ -25,7 +25,6 @@ SENDER = SenderSnapshot(from_address="books@acme.example", from_name="Acme Books
                         read_entry=None)
 
 
-
 # --- a fake connector: records what it did, in order, and answers as told -------------------------------------------
 
 class FakeServer:
@@ -490,7 +489,6 @@ def test_the_folder_connector_sends_only_in_demo_or_eval_books(engine, clock):
     assert attempts(engine, oid)[0]["data_at"] is not None
 
 
-
 def test_a_crash_after_the_folder_result_still_says_written_to_the_folder(engine, clock, monkeypatch):
     """The folder adapter's marker commits with the accepted result, in one transaction: a crash just after the result
     never leaves an accepted folder message reading as handed to a mail server."""
@@ -507,13 +505,6 @@ def test_a_crash_after_the_folder_result_still_says_written_to_the_folder(engine
     r = row(engine, oid)
     assert r["status"] == "accepted" and owner_text(r).startswith("Written to the mail folder at "), owner_text(r)
     assert attempts(engine, oid)[0]["text"]  # the file it was written to, on the attempt
-
-def test_while_planned_nothing_is_sent(engine, as_released):
-    oid = queue(engine)
-    assert deliver_pending(engine) == [] and row(engine, oid)["status"] == "queued"
-    with pytest.raises(Refusal):
-        with engine.begin() as conn:
-            send_again(company_ctx(conn), oid)
 
 
 def test_the_steps_run_as_the_runtime_role(engine, runtime_login, smtp, clock):

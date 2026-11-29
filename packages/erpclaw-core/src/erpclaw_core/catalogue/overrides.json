@@ -26,7 +26,9 @@
       "quote",
       "request",
       "bill the customer",
-      "invoice the customer"
+      "invoice the customer",
+      "reverse",
+      "undo"
     ],
     "exclude_customer_billing": true,
     "protect_from": [
@@ -76,6 +78,15 @@
       "receive stock",
       "goods received",
       "stock receipt"
+    ],
+    "exclude": [
+      "pay",
+      "paid",
+      "payment",
+      "settle",
+      "owe",
+      "reverse",
+      "undo"
     ],
     "protect_from": [
       "op.record_payment"

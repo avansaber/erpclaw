@@ -26,11 +26,47 @@ COLUMNS = {
 }
 
 
-def consent(company_id, key="consent", status="live"):
-    return dict(company_id=company_id, profile_name="hosted", provider="provider",
-                model_id="model", endpoint_host="models.example.invalid", route_digest="a" * 64,
-                route_version="1", retention_version="1", wording_version="1", consented_at=AT,
-                consented_by="owner", status=status, approval_id=f"approval-{key}", operation_key=key)
+@pytest.fixture(autouse=True)
+def privileged_consent_engine(engine):
+    global _consent_engine
+    _consent_engine = engine
+
+
+def consent(company_id, key="consent", status="live", conn=None):
+    from datetime import timedelta
+    from erpclaw_core import approvals
+    from erpclaw_core.hosted_consent import TEXT
+
+    row = dict(company_id=company_id, profile_name="muse", provider="muse",
+               model_id="muse-spark-1.3-contributor", endpoint_host="muse.test", route_digest="a" * 64,
+               route_version="1", retention_version="1", wording_version="1", consented_at=AT,
+               consented_by="owner", status=status, approval_id=f"approval-{key}", operation_key=key)
+
+    def grant(c):
+        if c.execute(select(m.approval.c.id).where(m.approval.c.id == row["approval_id"])).first():
+            return
+        principal = c.execute(select(m.principal.c.id).limit(1)).scalar_one()
+        args = {name: row[name] for name in ("profile_name", "provider", "model_id", "endpoint_host",
+                "route_digest", "route_version", "retention_version", "wording_version")}
+        card = dict(id=row["approval_id"], principal_id=principal, company_id=company_id, conversation_id=None,
+                    contract="consent_hosted_model", contract_version="1", policy_version=1, impl_version="1",
+                    nonce="nonce", operation_key=key, expires_at=AT + timedelta(days=1))
+        words = {"books": [TEXT[k] for k in ("recipient", "sharing", "contributor_training", "third_party",
+                                               "guard", "undo", "private", "unknown_retention")]}
+        d = approvals.digest(approvals._fields(card, args, [], words))
+        c.execute(m.approval.insert().values(**card, args_json=approvals.canonical(args), read_set_json=approvals.canonical([]),
+                  card_json=approvals.canonical(words), digest=d, status="consumed", created_at=AT, decided_at=AT,
+                  approved_by=principal))
+        c.execute(m.operation_outcome.insert().values(key=key, company_id=company_id,
+                  approval_id=row["approval_id"], card_digest=d, status="committed", result_json="{}",
+                  committed_at=AT))
+
+    if conn is None:
+        with _consent_engine.begin() as c:
+            grant(c)
+    else:
+        grant(conn)
+    return row
 
 
 @pytest.fixture
@@ -55,8 +91,8 @@ def target():
 def test_migration_chains_on_current_predecessor_and_plugin_install_preserves_one_core_head(engine):
     """Mutation: branch from an older revision or introduce a second core head."""
     scripts = ScriptDirectory.from_config(migrate.config(plugins=False))
-    assert scripts.get_heads() == ["0018"]
-    assert scripts.get_revision("0018").down_revision == "0017"
+    assert scripts.get_heads() == [migrate.core_head()]
+    assert scripts.get_revision(migrate.core_head()).down_revision == migrate.core_revisions()[1]
     assert "0009" in {r.revision for r in scripts.walk_revisions()}
     drop_everything(engine)
     with engine.begin() as conn:
@@ -64,11 +100,13 @@ def test_migration_chains_on_current_predecessor_and_plugin_install_preserves_on
         assert not inspect(conn).has_table("hosted_books_consent")
         migrate.upgrade(conn)
         assert inspect(conn).has_table("hosted_books_consent")
-        assert migrate.applied_revisions(conn) == {"0018"}
+        assert migrate.applied_revisions(conn) == {migrate.core_head()}
+        # sales needs sales_quotes installed and enabled first
+        install_into(conn, REGISTRY.plugins["sales_quotes"])
         install_into(conn, REGISTRY.plugins["sales"])
         core_rows = migrate.applied_revisions(conn) & set(migrate.core_revisions())
-        assert core_rows == {"0018"}
-        assert ScriptDirectory.from_config(migrate.config(plugins=False)).get_heads() == ["0018"]
+        assert core_rows == {migrate.core_head()}
+        assert ScriptDirectory.from_config(migrate.config(plugins=False)).get_heads() == [migrate.core_head()]
 
 
 def test_schema_keeps_required_types_company_foreign_key_and_core_owner(engine):
@@ -122,18 +160,24 @@ def test_lookup_ignores_withdrawn_rows_returns_live_row_and_writes_nothing(engin
     """Mutation: fabricate absent consent, treat withdrawn history as live, omit fields, or write during lookup."""
     with engine.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        assert live_consent(conn, company_id) is None
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
     with engine.begin() as conn:
         conn.execute(m.hosted_books_consent.insert().values(**consent(company_id, "old", "withdrawn")))
     with engine.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        assert live_consent(conn, company_id) is None
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
+    with engine.begin() as conn:
+        unverified = consent(company_id, "unverified", conn=conn)
+        conn.execute(m.approval.update().where(m.approval.c.id == unverified["approval_id"]).values(status="pending"))
+        conn.execute(m.hosted_books_consent.insert().values(**unverified))
+        assert live_consent(conn, company_id, unverified) is None
+        conn.execute(m.hosted_books_consent.delete().where(m.hosted_books_consent.c.operation_key == "unverified"))
     row = consent(company_id)
     with engine.begin() as conn:
         conn.execute(m.hosted_books_consent.insert().values(**row))
     with engine.begin() as conn:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-        assert dict(live_consent(conn, company_id)) == row
+        assert dict(live_consent(conn, company_id, row)) == row
 
 
 def test_lookup_never_returns_another_companys_live_row(engine, company_id):
@@ -141,11 +185,11 @@ def test_lookup_never_returns_another_companys_live_row(engine, company_id):
     with engine.begin() as conn:
         conn.execute(m.company.insert().values(id="other", name="Other consent books", functional_currency="USD",
                                               fiscal_year_start_month=1, created_at=AT))
-        conn.execute(m.hosted_books_consent.insert().values(**consent("other", "other-consent")))
-        assert live_consent(conn, company_id) is None
+        conn.execute(m.hosted_books_consent.insert().values(**consent("other", "other-consent", conn=conn)))
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
         conn.execute(m.hosted_books_consent.insert().values(**consent(company_id)))
-        assert live_consent(conn, company_id)["company_id"] == company_id
-        assert live_consent(conn, "other")["operation_key"] == "other-consent"
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"})["company_id"] == company_id
+        assert live_consent(conn, "other", {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"})["operation_key"] == "other-consent"
 
 
 def test_runtime_grants_allow_only_select_through_the_books_policy(engine, company_id, runtime_login):
@@ -167,7 +211,7 @@ def test_runtime_grants_allow_only_select_through_the_books_policy(engine, compa
     runtime = create_engine(runtime_login)
     try:
         with runtime.begin() as conn:
-            assert dict(live_consent(conn, company_id)) == row
+            assert dict(live_consent(conn, company_id, row)) == row
             for statement in (m.hosted_books_consent.insert().values(**consent(company_id, "new")),
                               m.hosted_books_consent.update().values(status="withdrawn"),
                               m.hosted_books_consent.delete(), text("TRUNCATE hosted_books_consent")):
@@ -195,11 +239,18 @@ def test_backup_restore_preserves_live_and_withdrawn_rows(engine, company_id, ta
     restored = create_engine(make_url(target.server_url).set(database=target.name))
     try:
         with restored.connect() as conn:
-            found = live_consent(conn, company_id)
-            assert (dict(found) if found is not None else None) == (rows[0] if live else None)
+            found = live_consent(conn, company_id, rows[0])
+            assert found is None
             actual = list(conn.execute(select(m.hosted_books_consent).order_by(
                 m.hosted_books_consent.c.operation_key)).mappings())
-            assert [dict(r) for r in actual] == rows
+            assert [dict(r) for r in actual] == [row | {"status": "withdrawn"} for row in rows]
+            audits = conn.execute(select(m.audit_log).where(m.audit_log.c.action == "hosted_consent_withdrawn")).mappings().all()
+            assert len(audits) == int(live)
+            if live:
+                assert audits[0]["document_id"] == rows[0]["operation_key"]
+                assert audits[0]["actor"] == "restore"
+                assert audits[0]["approval_id"] is None
+                assert __import__("json").loads(audits[0]["detail"]) == {"reason": "restore"}
         assert bk.verify(path, target) == []
     finally:
         restored.dispose()
@@ -215,7 +266,7 @@ def test_restore_of_predecessor_without_table_never_fabricates_consent(engine, t
         conn.execute(m.company.insert().values(id="older", name="Older books", functional_currency="USD",
                                               fiscal_year_start_month=1, created_at=AT))
         conn.execute(m.posting_chain_head.insert().values(company_id="older", last_seq=0, last_hash="0" * 64))
-        assert live_consent(conn, "older") is None
+        assert live_consent(conn, "older", {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
         assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1
     path = tmp_path / "older"
     manifest = backup_reflect.backup(engine, path)
@@ -225,7 +276,7 @@ def test_restore_of_predecessor_without_table_never_fabricates_consent(engine, t
     try:
         with restored.connect() as conn:
             assert inspect(conn).has_table("hosted_books_consent")
-            assert live_consent(conn, "older") is None
+            assert live_consent(conn, "older", {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
             assert not conn.execute(select(m.hosted_books_consent)).first()
     finally:
         restored.dispose()
@@ -235,9 +286,9 @@ def test_restored_books_with_table_or_live_row_removed_have_no_consent(engine, c
     """Mutation: cache live consent after its row or table disappears."""
     with engine.begin() as conn:
         conn.execute(m.hosted_books_consent.insert().values(**consent(company_id)))
-        assert live_consent(conn, company_id) is not None
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is not None
         conn.execute(m.hosted_books_consent.delete())
-        assert live_consent(conn, company_id) is None
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
         conn.exec_driver_sql("DROP TABLE hosted_books_consent")
-        assert live_consent(conn, company_id) is None
+        assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
         assert conn.exec_driver_sql("SELECT 1").scalar_one() == 1

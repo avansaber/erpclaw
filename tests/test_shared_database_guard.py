@@ -1,5 +1,5 @@
-"""The test database is shared by every lane of the workspace: the suite opens it only while the workspace's suite
-lock is held, in CI, or when the run's database is its own (a review clone's)."""
+"""The test database is shared across the workspace: the suite opens it only while the workspace's suite
+lock is held, in CI, or when the run's database is its own (a separate clone's)."""
 from __future__ import annotations
 
 import os

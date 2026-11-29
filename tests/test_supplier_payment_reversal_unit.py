@@ -107,7 +107,8 @@ def world(monkeypatch):
                ("inventory",None,amount,D(0)),("ap","supplier",D(0),amount)]
         for n,(account,party,debit,credit) in enumerate(pairs,1):
             c.data["ledger_entry"].append(dict(id=f"{key}-{n}",company_id="co",posting_id=key,line_no=n,account_id=account,
-                party_id=party,currency="USD",debit=debit,credit=credit))
+                party_id=party,currency="USD",debit=debit,credit=credit,rate=D(1),
+                functional_debit=debit,functional_credit=credit,dimension_set_id=None))
     for key,amount,outstanding,allocated in [("one",1450,0,1450),("two",300,150,150)]:
         c.data["supplier_payable"].append(dict(id=key,company_id="co",supplier_id="supplier",currency="USD",
             source_type=r.payment.payables.DELIVERY,source_id="receipt-"+key,source_number="GR-"+key,
@@ -320,7 +321,7 @@ def test_real_mirror_then_header_then_item_cas_audit_immutable_history(world,mon
     assert all(x["status"]=="open" for x in world.conn.data["supplier_payable"])
     assert originals==world.conn.data["ledger_entry"] and allocations==world.conn.data["supplier_payment_allocation"]
     check_answer(world.contract,result)
-    assert result.data["posting_id"]=="reversal" and result.data["operation_key"]=="reverse-key"
+    assert result.data["posting_id"]=="reversal" and "operation_key" not in result.data
     assert result.figures==["1,600.00","1,450.00","150.00"]
     assert world.conn.events[0][5]["_reverses"]=="original"
     assert not world.conn.data["operation_outcome"]

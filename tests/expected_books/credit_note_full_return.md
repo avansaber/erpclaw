@@ -2,7 +2,7 @@
 
 Provenance: adapted from the ERPClaw v2 demo books (Stark Manufacturing Inc.), with one request
 from its write pilot. The demo books posted finished goods to the Raw Materials account; here the
-Finished Goods Store posts to Finished Goods (1133). Worked out from scratch under `CONVENTIONS.md`.
+Finished Goods Store posts to Finished Goods (1133). Worked out from scratch under `conventions.md`.
 
 ## Starting books
 

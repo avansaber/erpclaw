@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 from sqlalchemy import inspect, text
 
-from backup_support import databases, nothing_published, older_books, open_target, pg_new, snapshot, upgradeable_books  # noqa: F401  (a fixture)
+from backup_support import (PLUGIN_MINIMUM_CORE, databases, nothing_published, older_books, open_target, pg_new,
+                            snapshot, upgradeable_books)  # noqa: F401  (a fixture)
 from erpclaw_core import backup as bk, backup_reflect as br, files, restore_upgrade as ru
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import make_engine
@@ -55,6 +56,61 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
         if step == at:
             raise Died(f"injected at {step}")
     monkeypatch.setattr(ru, "_HOOK", hook)
+
+
+# Later plugin revisions were added after backup_support's minima were written. Each
+# new minimum inherits its branch's earlier requirement: sales_0005,
+# sales_0006, sales_0007 and sales_0008 extend sales_0004,
+# which needs core 0019's customer_opening_receivable (none references a newer
+# core table: sales_0008 only adds a foreign key to core 0001's currency);
+# sales_0009 only tightens the payment trigger, so it keeps
+# sales_0008's core 0019; sales_0010 only redefines the invoice
+# trigger's cancel guard, so it keeps sales_0009's core 0019;
+# sales_0011 only redefines the order trigger to allow completed
+# back to delivered with a cancel in the same transaction, so it keeps
+# sales_0010's core 0019;
+# sales_0012 adds the recurring tables with keys to core 0001's
+# company and currency and the early party and item tables, so it keeps
+# sales_0011's core 0019;
+# sales_0013 adds the reminder tables with keys to core 0001's
+# company and currency and the early party and outbox tables, so it keeps
+# sales_0012's core 0019;
+# sales_0014 adds the billing address table with keys to core 0001's
+# company and the early party table, so it keeps sales_0013's core 0019;
+# stock_0004 only rebuilds checks, so it keeps stock_0003's core 0004.
+# Kept here because backup_support.py is not changed here; the
+# coverage test below proves the union is complete.
+PLUGIN_MINIMUM_CORE_EXTRA = {
+    "sales_0005": "0019",
+    "sales_0006": "0019",
+    "sales_0007": "0019",
+    "sales_0008": "0019",
+    "sales_0009": "0019",
+    "sales_0010": "0019",
+    "sales_0011": "0019",
+    "sales_0012": "0019",
+    "sales_0013": "0019",
+    "sales_0014": "0019",
+    "stock_0004": "0004",
+}
+
+
+def _skip_incompatible(core: str, *revisions: str) -> None:
+    minima = {**PLUGIN_MINIMUM_CORE, **PLUGIN_MINIMUM_CORE_EXTRA}
+    for revision in revisions:
+        minimum = minima[revision]
+        if core < minimum:
+            pytest.skip(f"{revision} requires core {minimum}; requested {core}")
+
+
+def _assert_subset_preserved(after_rows: list[dict], before_rows: list[dict], key: str, name: str) -> None:
+    """Every row of `before_rows` is present in `after_rows` with identical values, matched by `key`.
+    For tables a migration intentionally grows (the currency seed): row order changes, so a positional
+    comparison cannot prove preservation, while this proves every original row survives byte for byte."""
+    after_by_key = {row[key]: row for row in after_rows}
+    assert len(after_rows) >= len(before_rows), name
+    for row in before_rows:
+        assert after_by_key.get(row[key]) == row, name
 
 
 # --- an older backup ------------------------------------------------------------------------------------------------
@@ -115,7 +171,8 @@ def test_an_empty_older_backup_is_proven_at_its_revision_and_upgraded(engine, tm
         with restored.connect() as conn:
             assert applied_revisions(conn) == {core_head(), br.chains()[1]["sales"][0]}
         after = snapshot(restored)
-        assert after["currency"] == before["currency"]
+        # Migration 0028 seeds the full ISO list on the way to head; the old seed's rows survive among them.
+        _assert_subset_preserved(after["currency"], before["currency"], "code", "currency")
         from erpclaw_core.db import OWNER_MARK
 
         assert after["erpclaw_books"] == [{"mark": OWNER_MARK}]
@@ -265,7 +322,9 @@ def test_a_failure_during_the_migration_publishes_nothing(engine, tmp_path, pg_n
     target = pg_new()
     with pytest.raises(Died):
         ru.restore(tmp_path / "b", target)
-    assert seen["migrating"]["revisions"] == {core_head(), br.chains()[1]["sales"][0]}
+    # upgradeable_books keeps the sales_quotes branch sales needs beside sales.
+    assert seen["migrating"]["revisions"] == {core_head(), br.chains()[1]["sales"][0],
+                                              br.chains()[1]["sales_quotes"][0]}
     nothing_published(target)
 
 
@@ -332,12 +391,22 @@ def test_upgrade_refreshes_install_records_as_owner_without_runtime_privileges(
     runtime = create_engine(make_url(runtime_login).set(database=target.name))
     try:
         check_installed(restored)
+        from erpclaw_core.backup_reflect import chains as _chains
+        from erpclaw_core.books_update import _missing_plugins as _missing
+
+        missing = _missing({r["name"]: r for r in before["plugin_install"]})
         rows = snapshot(restored)["plugin_install"]
         assert rows
+        by_name = {r["name"]: r for r in rows}
+        assert sorted(by_name) == sorted([r["name"] for r in before["plugin_install"]] + missing)
         for row in rows:
             plugin = REGISTRY.plugins[row["name"]]
             assert (row["version"], row["manifest_digest"], row["artifact_digest"]) == (
                 plugin.version, plugin.manifest.digest(), plugin.artifact_digest)
+            assert row["status"] == ("disabled" if row["name"] in missing else "installed"), row["name"]
+        versions = {r["version_num"] for r in snapshot(restored)["alembic_version"]}
+        heads = [_chains()[1][n][0] for n in missing if REGISTRY.plugins[n].migrations is not None]
+        assert all(h in versions for h in heads), sorted(heads)
         with restored.connect() as conn:
             assert privilege_differences(conn, role) == []
         for column in ("version", "manifest_digest", "artifact_digest"):
@@ -352,9 +421,18 @@ def test_upgrade_refreshes_install_records_as_owner_without_runtime_privileges(
     assert snapshot(engine) == before
 
 
+def test_every_sales_and_stock_revision_has_a_minimum_core():
+    core_chain, plugins = br.chains()
+    known = set(PLUGIN_MINIMUM_CORE) | set(PLUGIN_MINIMUM_CORE_EXTRA)
+    assert known == set(plugins["sales"]) | set(plugins["stock"])
+    values = set(PLUGIN_MINIMUM_CORE.values()) | set(PLUGIN_MINIMUM_CORE_EXTRA.values())
+    assert values <= set(core_chain)
+
+
 @pytest.mark.parametrize("core", list(reversed(br.chains()[0][:br.chains()[0].index("0011") + 1])))
 @pytest.mark.parametrize("sales", br.chains()[1]["sales"])
 def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_new, monkeypatch, core, sales):
+    _skip_incompatible(core, sales)
     upgradeable_books(books, core, sales)
     before = snapshot(books)
     assert before["posting"] and before["ledger_entry"] and before["sales_invoice_line"]
@@ -375,9 +453,28 @@ def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_n
         check_installed(restored)
         after = snapshot(restored)
         for name, rows in before.items():
-            assert len(after[name]) == len(rows), name
-            if name in ("alembic_version", "plugin_install"):
+            if name == "currency":
+                # Migration 0028 seeds the full ISO list on the way to head; every old row survives.
+                _assert_subset_preserved(after[name], rows, "code", name)
                 continue
+            if name in ("alembic_version", "plugin_install"):
+                from erpclaw_core.backup_reflect import chains as _chains
+                from erpclaw_core.books_update import _missing_plugins as _missing
+                from erpclaw_core.plugins import REGISTRY as _REG
+
+                _miss = _missing({r["name"]: r for r in before["plugin_install"]})
+                if name == "alembic_version":
+                    _heads = {_REG.plugins[n].name: _chains()[1][n][0] for n in _miss
+                              if _REG.plugins[n].migrations is not None}
+                    assert len(after[name]) == len(rows) + len(_heads), (name, sorted(_heads))
+                    _have = {r["version_num"] for r in after[name]}
+                    assert all(h in _have for h in _heads.values()), (name, sorted(_heads.values()))
+                else:
+                    assert len(after[name]) == len(rows) + len(_miss), (name, sorted(_miss))
+                    _by = {r["name"]: r for r in after[name]}
+                    assert all(_by[n]["status"] == "disabled" for n in _miss), (name, sorted(_miss))
+                continue
+            assert len(after[name]) == len(rows), name
             # Compare every original column, including every amount, rate and quantity, without totals/rounding.
             assert [{k: row[k] for k in old} for old, row in zip(rows, after[name])] == rows, name
         for name in set(after) - set(before):
@@ -534,8 +631,22 @@ def test_all_money_scales_survive_an_upgrade(books, tmp_path, pg_new):
         for name in ("posting", "ledger_entry", "sales_invoice", "sales_invoice_line", "sales_payment",
                      "sales_payment_allocation", "item", "file_object"):
             expected = before[name]
+            if name == "sales_invoice":
+                # sales_0005 adds creation-path discount columns; old invoices carry none.
+                # sales_0008 adds the rate and functional amounts; old rows are home-only.
+                # sales_0012 adds the recurring run link; old invoices have none.
+                expected = [dict(row, discount_percent=None, discount_amount=None, rate=None,
+                                 functional_currency=row["currency"], functional_total=row["total"],
+                                 functional_outstanding=row["outstanding"],
+                                 recurring_run_id=None) for row in expected]
             if name == "sales_invoice_line":
                 expected = [dict(row, line_no=None, named_warehouse_id=None, item_kind=None) for row in expected]
+            if name == "sales_payment":
+                # sales_0008 adds the rate; old rows are home-only, so it stays null.
+                expected = [dict(row, rate=None) for row in expected]
+            if name == "sales_payment_allocation":
+                # sales_0008 adds the functional amount; old rows are home-only.
+                expected = [dict(row, functional_amount=row["amount"]) for row in expected]
             assert after[name] == expected, name
     finally:
         restored.dispose()
@@ -563,6 +674,10 @@ def test_even_a_mark_or_identity_without_companies_refuses_the_format_boundary(e
 
 @pytest.mark.parametrize("stock_revision", br.chains()[1]["stock"])
 def test_stock_history_and_amounts_survive_each_plugin_upgrade(engine, tmp_path, pg_new, stock_revision):
+    # Sales stays at head so only the stock revision varies; the core must satisfy the sales head's
+    # minimum (0019 since sales_0004, inherited by sales_0005/0006/0007), so 0015 no longer qualifies.
+    core, sales = "0019", br.chains()[1]["sales"][0]
+    _skip_incompatible(core, sales, stock_revision)
     from datetime import date
     from erpclaw_core import models as m
     from erpclaw_core.common import new_id
@@ -578,7 +693,7 @@ def test_stock_history_and_amounts_survive_each_plugin_upgrade(engine, tmp_path,
         trusted = stock.Trusted("backup fixture")
         stock.receive(ctx, new_id(), item, warehouse, "3.125", "12.3456", date(2026, 10, 1), trusted=trusted)
         trusted.verify(ctx)
-    upgradeable_books(engine, sales=br.chains()[1]["sales"][0], stock=stock_revision)
+    upgradeable_books(engine, core=core, sales=sales, stock=stock_revision)
     before = snapshot(engine)
     assert before["stock_ledger_entry"] and before["stock_layer"]
     br.backup(engine, tmp_path / "b")
@@ -588,53 +703,19 @@ def test_stock_history_and_amounts_survive_each_plugin_upgrade(engine, tmp_path,
     try:
         after = snapshot(restored)
         for name, rows in before.items():
-            if name not in ("plugin_install", "alembic_version"):
-                assert after[name] == rows, name
+            if name in ("plugin_install", "alembic_version"):
+                continue
+            if name == "currency":
+                # Migration 0028 seeds the full ISO list on the way to head; every old row survives.
+                _assert_subset_preserved(after[name], rows, "code", name)
+                continue
+            assert len(after[name]) == len(rows), name
+            # Added columns (company time_zone, payable functional amounts) bring no rows here;
+            # every original column survives byte for byte.
+            assert [{k: row[k] for k in old} for old, row in zip(rows, after[name])] == rows, name
         with restored.connect() as conn:
             assert stock.verify_stock(company_ctx(conn, company_name="Stark Manufacturing")) == []
     finally:
-        restored.dispose()
-
-
-def test_copied_code_and_session_fail_on_the_first_host_calls(engine, runtime_login, tmp_path, pg_new):
-    from fastapi.testclient import TestClient
-    from sqlalchemy import create_engine
-    from sqlalchemy.engine import make_url
-    from erpclaw_api.app import create_app
-    from erpclaw_api.pipe import ListenerApp
-    from erpclaw_assistant.model import ScriptedModel
-    from erpclaw_core import administration
-
-    with engine.begin() as conn:
-        code = administration.mint_sign_in_code(conn, "owner", "owner")
-    source_runtime = create_engine(runtime_login)
-    try:
-        client = TestClient(ListenerApp(create_app(source_runtime, ScriptedModel([])), "host", port=8740),
-                            base_url="http://127.0.0.1:8740")
-        response = client.post("/v1/session", json={"sign_in_code": code})
-        assert response.status_code == 200, response.text
-        secret = response.json()["session_secret"]
-    finally:
-        source_runtime.dispose()
-    with engine.begin() as conn:
-        unused = administration.mint_sign_in_code(conn, "owner", "owner")
-    br.backup(engine, tmp_path / "b")
-    target = pg_new(make_url(runtime_login).username)
-    ru.restore(tmp_path / "b", target)
-    runtime = create_engine(make_url(runtime_login).set(database=target.name))
-    restored = open_target(target)
-    try:
-        client = TestClient(ListenerApp(create_app(runtime, ScriptedModel([])), "host", port=8740),
-                            base_url="http://127.0.0.1:8740")
-        response = client.post("/v1/session", json={"sign_in_code": unused})
-        assert response.status_code == 401 and response.json()["code"] == "sign_in_code_invalid"
-        response = client.get("/v1/me", headers={"Authorization": f"Session {secret}"})
-        assert response.status_code == 401 and response.json()["code"] == "unauthenticated"
-        with restored.begin() as conn:
-            new = administration.mint_sign_in_code(conn, "owner", "owner")
-        assert client.post("/v1/session", json={"sign_in_code": new}).status_code == 200
-    finally:
-        runtime.dispose()
         restored.dispose()
 
 
@@ -649,3 +730,45 @@ def test_unicode_line_separators_are_content_not_records(tmp_path):
         manifest["tables"][name] = {"rows": len(rows), "sha256": _sha(rows)}
     (tmp_path / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
     assert ru.read(tmp_path) == (manifest, lines)
+
+
+def test_restore_of_a_pre_time_zone_backup_migrates_with_null_zone_and_identical_amounts_and_dates(
+        books, tmp_path, pg_new):
+    upgradeable_books(books, '0021', 'sales_0004')
+    before = snapshot(books)
+    assert before['posting'] and before['ledger_entry'] and before['sales_invoice_line']
+    br.backup(books, tmp_path / 'b')
+    target = pg_new()
+    ru.restore(tmp_path / 'b', target)
+    restored = open_target(target)
+    try:
+        after = snapshot(restored)
+        assert all(row['time_zone'] is None for row in after['company'])
+        for name, rows in before.items():
+            if name in ('alembic_version', 'plugin_install'):
+                continue
+            if name == 'currency':
+                # Migration 0028 seeds the full ISO list on the way to head; every old row survives.
+                _assert_subset_preserved(after[name], rows, 'code', name)
+                continue
+            assert [{k: row[k] for k in old} for old, row in zip(rows, after[name])] == rows, name
+    finally:
+        restored.dispose()
+
+
+@pytest.mark.parametrize('zone', [None, 'America/Chicago'])
+def test_restore_of_same_revision_backups_with_null_and_confirmed_zone_round_trips(books, tmp_path, pg_new, zone):
+    with books.begin() as conn:
+        conn.execute(text('UPDATE company SET time_zone = :zone'), {'zone': zone})
+    before = snapshot(books)
+    br.backup(books, tmp_path / 'b')
+    target = pg_new()
+    ru.restore(tmp_path / 'b', target)
+    restored = open_target(target)
+    try:
+        after = snapshot(restored)
+        for name in before:
+            if name not in ('alembic_version', 'plugin_install'):
+                assert after[name] == before[name], name
+    finally:
+        restored.dispose()

@@ -1,26 +1,43 @@
-"""Principals and grants, and the company's settings, changed as the owner only.
+"""Principals and grants, and the company's settings: mostly the owner only.
 
-These run under the owner's credential (`init`, `erpclaw users`), never from
-the long-running process: the runtime role may read principals and grants and
-lock a principal's row, but not change either, so under its credential each
-of these fails with permission denied. A grant change takes only the
-principal's row FOR UPDATE and bumps its grants_version; cards are
-invalidated lazily by their grants version, so no card row is taken here.
+`add_person` runs from an approved card: the runtime role may insert a
+principal row and its grant rows, and lock a principal's row, but holds no
+UPDATE and no DELETE on either. All other functions here run under the
+owner's credential (`init`, `erpclaw users`), never from the long-running
+process, so under the runtime credential each of those fails with permission
+denied. A grant change takes only the principal's row FOR UPDATE and bumps
+its grants_version; cards are invalidated lazily by their grants version, so
+no card row is taken here.
 """
 from __future__ import annotations
 
 import base64
+import hashlib
+import json
 import secrets
 from datetime import timedelta
 
 from sqlalchemy import select, update
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 from . import models as m
-from .common import Refusal, audit, company_ctx, new_id, now
+from .common import Ctx, Refusal, audit, company_ctx, new_id, now
+from .contracts import Input, Preview, Result, Shown, WriteContract
 from .principals import OWNER, code_digest, token_digest
 
+from typing import Literal
+
+from pydantic import Field, field_validator
+
 OWNER_ONLY = True  # the runtime-policy scanner skips this module (tests/test_runtime_role.py)
+
+ROLES: dict[str, tuple[str, ...]] = {
+    "viewer": ("view",),
+    "bookkeeper": ("view", "draft"),
+    "manager": ("view", "draft", "approve", "post", "reverse", "close_period", "export"),
+    "owner": tuple(m.PERMISSIONS),  # all 10 rights, in PERMISSIONS order
+}
+ROLE_DISPLAY = {"owner": "Owner", "viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager"}
 
 
 def _locked(conn, name: str) -> dict:
@@ -207,3 +224,108 @@ def set_date_order(conn, company_id: str, date_order: str, actor: str = OWNER) -
         conn.execute(update(m.company).where(m.company.c.id == ctx.company_id).values(date_order=date_order))
         audit(ctx, "set_date_order", "company", ctx.company_id, detail={"from": old, "to": date_order})
     return old
+
+
+def _have_name(conn: Connection, name: str) -> bool:
+    """A name a person already has, compared in Python without letter case: SQL never folds case."""
+    want = name.strip().lower()
+    return any(have.lower() == want for have in conn.execute(select(m.principal.c.name)).scalars())
+
+
+def add_person(conn: Connection, name: str, role: str, company_id: str) -> str:
+    """Insert one person and its rights on this company only; returns the new person's id.
+
+    Only inserts: one `principal` row (`kind` "person", not disabled, `grants_version` 1, no token)
+    and one `principal_grant` row for each right of the role. A name a person already has,
+    compared without letter case, is refused with `principal_exists`."""
+    name = name.strip()
+    if not name:
+        raise Refusal("A name of 1 to 100 characters is needed.", "invalid_field", field="name")
+    if role not in ROLES:
+        raise Refusal(f"The role is viewer, bookkeeper, manager or owner, not {role}.", "invalid_field", field="role")
+    if _have_name(conn, name):
+        raise Refusal(f"A person called {name} already exists.", "principal_exists")
+    pid = new_id()
+    conn.execute(m.principal.insert().values(id=pid, name=name, kind="person", disabled=False,
+                                             grants_version=1, token_sha256=None, created_at=now()))
+    for permission in ROLES[role]:
+        conn.execute(m.principal_grant.insert().values(principal_id=pid, company_id=company_id,
+                                                       permission=permission))
+    return pid
+
+
+_ROLE_MAY: dict[str, tuple[str, str]] = {
+    "viewer": ("Look things up", "Prepare or approve cards, undo, add people, change settings"),
+    "bookkeeper": ("Prepare cards, and look things up", "Approve, undo, add people, change settings"),
+    "manager": ("Prepare and approve cards, undo, close periods, export, and look things up",
+                "Add people, change settings"),
+    "owner": ("Everything: prepare and approve cards, undo, add people, change settings",
+              "Nothing is blocked"),
+}
+
+
+def _person_token(*parts) -> str:
+    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+
+
+def _person_exists(ctx: Ctx, name: str) -> bool:
+    return _have_name(ctx.conn, name)
+
+
+class AddPerson(Input):
+    name: str = Field(min_length=1, max_length=100,
+                      description="The person's name exactly as the owner wrote it.")
+    role: Literal["viewer", "bookkeeper", "manager", "owner"] = Field(
+        description="The person's role: viewer, bookkeeper, manager or owner.")
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _trim(cls, v):
+        return v.strip() if isinstance(v, str) else v
+
+    def takes_no_date(self, ctx: Ctx) -> bool:
+        """Adding a person posts nothing, so it takes no date."""
+        return True
+
+
+def preview_add_person(ctx: Ctx, inp: AddPerson) -> Preview:
+    if _person_exists(ctx, inp.name):
+        raise Refusal(f"A person called {inp.name} already exists.", "principal_exists")
+    may, may_not = _ROLE_MAY[inp.role]
+    sh = Shown(ctx.currency)
+    sh.line("Name", inp.name)
+    sh.line("Role", ROLE_DISPLAY[inp.role])
+    sh.line("May", may)
+    sh.line("May not", may_not)
+    sh.book("Nothing is posted.")
+    sh.title("Add a person")
+    return Preview(sh.card(), _person_token(inp.name, inp.role))
+
+
+def read_set_add_person(ctx: Ctx, inp: AddPerson) -> list[tuple[str, str]]:
+    return [("company", ctx.company_id)]
+
+
+def find_add_person(ctx: Ctx, key: str) -> Result | None:
+    row = ctx.conn.execute(select(m.operation_outcome).where(
+        m.operation_outcome.c.key == key, m.operation_outcome.c.company_id == ctx.company_id,
+        m.operation_outcome.c.status == "committed")).mappings().first()
+    if row is None:
+        return None
+    result = json.loads(row["result_json"])
+    return Result(result.get("text") or "", result.get("data") or {})
+
+
+def commit_add_person(ctx: Ctx, inp: AddPerson, key: str) -> Result:
+    if _person_exists(ctx, inp.name):
+        raise Refusal(f"A person called {inp.name} already exists.", "principal_exists")
+    pid = add_person(ctx.conn, inp.name, inp.role, ctx.company_id)
+    audit(ctx, "add_person", "principal", pid, detail={"name": inp.name, "role": inp.role})
+    return Result(f"Added {inp.name} as a {inp.role}.", {"name": inp.name, "role": inp.role})
+
+
+ADD_PERSON = WriteContract("add_person", "core", "write",
+                           "Add a person with one of four roles: viewer, bookkeeper, manager or owner.",
+                           AddPerson, preview=preview_add_person, commit=commit_add_person,
+                           find_by_operation_key=find_add_person, read_set=read_set_add_person,
+                           moves_money=False, no_date_reason={"en": "adding a person posts nothing."})

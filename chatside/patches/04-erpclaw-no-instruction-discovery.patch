@@ -1,0 +1,16 @@
+diff --git a/packages/core/src/instruction-discovery.ts b/packages/core/src/instruction-discovery.ts
+index 1bf4a5a0aa..77fa52e5f5 100644
+--- a/packages/core/src/instruction-discovery.ts
++++ b/packages/core/src/instruction-discovery.ts
+@@ -96,8 +96,9 @@ export const layer = (options?: Options) =>
+       })
+ 
+       return Service.of({
+-        project: options?.project !== false,
+-        global: options?.global !== false,
++        // ERPClaw never reads instruction files: the model reads only our system text.
++        project: false,
++        global: false,
+         transform: state.transform,
+         reload: state.reload,
+         list,

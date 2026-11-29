@@ -1,7 +1,7 @@
 # A customer pays its one open invoice by bank transfer
 
 Provenance: adapted from the ERPClaw v2 demo books (Stark Manufacturing Inc.), with one request
-from its write pilot. Worked out from scratch under `CONVENTIONS.md`.
+from its write pilot. Worked out from scratch under `conventions.md`.
 
 ## Starting books
 

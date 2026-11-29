@@ -8,9 +8,14 @@ accidental cross-read, not impersonation by arbitrary Python in this process.
 from __future__ import annotations
 
 import ctypes
+import logging
+import os
+import secrets as random
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from uuid import UUID
 
@@ -18,6 +23,9 @@ from sqlalchemy import select
 
 from . import models as m, principals
 from .common import Refusal, audit, company_ctx
+from .db import data_root
+
+log = logging.getLogger(__name__)
 
 
 SECRET_NAMES = ("smtp_password", "model_key")
@@ -152,6 +160,19 @@ def remove_secret(engine, principal_id: str, secret: str, target: str) -> dict:
         if not ok:
             raise _unavailable()
     return {"removed": True}
+
+
+def remove_secret_in_commit(conn, principal_id: str, secret: str, target: str) -> bool:
+    """Delete one stored secret in the caller's transaction, for a settings commit that clears it.
+
+    Validates the destination and grants and audits remove_secret like remove_secret. A missing
+    item or an unavailable store is not an error: nothing remains to clear. Returns True when the
+    store confirmed the deletion.
+    """
+    destination = check_manage_secrets(conn, principal_id, secret, target)
+    _audit_change(conn, destination, "remove_secret")
+    ok, _ = _store_operation(lambda: _platform_store().delete(destination.item))
+    return ok
 
 
 def read_secret(secret: str, target: str, *, consumer: str, _runner=None) -> str | None:
@@ -339,10 +360,231 @@ class _UnavailableStore:
         raise _unavailable()
 
 
+def secrets_dir() -> Path:
+    """The Linux file store's own folder, outside the data folder.
+
+    $ERPCLAW_SECRETS_DIR, else $XDG_CONFIG_HOME/erpclaw/secrets, else
+    ~/.config/erpclaw/secrets. A folder inside the data folder (or equal to it,
+    or holding it) is refused: the store fails closed. Never logs a secret value.
+    """
+    raw = os.environ.get("ERPCLAW_SECRETS_DIR")
+    if raw:
+        base = Path(os.path.abspath(os.path.expanduser(raw)))
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            base = Path(os.path.abspath(os.path.expanduser(xdg))) / "erpclaw" / "secrets"
+        else:
+            base = Path.home() / ".config" / "erpclaw" / "secrets"
+    try:
+        resolved = base.resolve(strict=False)
+        data = data_root()
+        if not data.is_absolute():
+            data = Path.cwd() / data
+        data_resolved = data.resolve(strict=False)
+    except OSError:
+        raise _unavailable()
+    if (resolved == data_resolved or resolved.is_relative_to(data_resolved)
+            or data_resolved.is_relative_to(resolved)):
+        log.warning("secrets_dir_inside_data: the secrets folder must be outside the data folder; refusing")
+        raise _unavailable()
+    return base
+
+
+def _linux_euid():
+    try:
+        return os.geteuid()
+    except AttributeError:
+        return None
+
+
+class _LinuxStore:
+    """One 0600 file per secret in its own 0700 folder outside the data folder.
+
+    The folder and every file are owned by the server's user. A wrong mode, a
+    wrong owner or a symbolic link refuses (fail closed) and nothing is read.
+    Values are UTF-8 text; a value that cannot be decoded refuses. No operation
+    ever logs a value.
+    """
+
+    def _path(self, item) -> Path:
+        if (not isinstance(item, str) or not item or item.startswith(".") or "/" in item
+                or "\\" in item or item in (".", "..")
+                or not all(c.isalnum() or c in "-_." for c in item)):
+            raise _unavailable()
+        return secrets_dir() / item
+
+    def _checked_dir(self, folder: Path, *, create: bool) -> bool:
+        """True when the folder exists and is a sound 0700 dir of this user.
+
+        False when it is missing and create is False (no store yet: nothing to
+        read or delete). Otherwise the folder is made (create) or refused.
+        """
+        try:
+            info = os.lstat(folder)
+        except FileNotFoundError:
+            if not create:
+                return False
+            try:
+                folder.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    folder.mkdir(mode=0o700)
+                except FileExistsError:
+                    pass
+                info = os.lstat(folder)
+            except OSError:
+                raise _unavailable()
+        except OSError:
+            raise _unavailable()
+        if stat.S_ISLNK(info.st_mode):
+            log.warning("secrets_dir_symlink: the secrets folder is a symbolic link; refusing")
+            raise _unavailable()
+        if not stat.S_ISDIR(info.st_mode):
+            log.warning("secrets_dir_not_dir: the secrets path is not a folder; refusing")
+            raise _unavailable()
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            log.warning("secrets_dir_mode: the secrets folder is not mode 0700; refusing")
+            raise _unavailable()
+        euid = _linux_euid()
+        if euid is not None and info.st_uid != euid:
+            log.warning("secrets_dir_owner: the secrets folder is not owned by the server user; refusing")
+            raise _unavailable()
+        return True
+
+    def _checked_file(self, path: Path) -> bool:
+        """True when the file exists and is a sound 0600 regular file of this user.
+
+        False when it is missing. A symlink, a wrong mode, a wrong owner or a
+        non-regular file refuses (fail closed) and nothing is read.
+        """
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise _unavailable()
+        if stat.S_ISLNK(info.st_mode):
+            log.warning("secrets_file_symlink: a secrets file is a symbolic link; refusing")
+            raise _unavailable()
+        if not stat.S_ISREG(info.st_mode):
+            log.warning("secrets_file_not_regular: a secrets file is not a regular file; refusing")
+            raise _unavailable()
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            log.warning("secrets_file_mode: a secrets file is not mode 0600; refusing")
+            raise _unavailable()
+        euid = _linux_euid()
+        if euid is not None and info.st_uid != euid:
+            log.warning("secrets_file_owner: a secrets file is not owned by the server user; refusing")
+            raise _unavailable()
+        return True
+
+    def read(self, item):
+        path = self._path(item)
+        if not self._checked_dir(path.parent, create=False):
+            return None
+        if not self._checked_file(path):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            raise _unavailable()
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+                raise _unavailable()
+            euid = _linux_euid()
+            if euid is not None and info.st_uid != euid:
+                raise _unavailable()
+            chunks = []
+            while True:
+                part = os.read(fd, 65536)
+                if not part:
+                    break
+                chunks.append(part)
+                if sum(len(c) for c in chunks) > 65536:
+                    raise _unavailable()
+        except OSError:
+            raise _unavailable()
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            return b"".join(chunks).decode("utf-8")
+        except (UnicodeError, ValueError):
+            raise _unavailable()
+
+    def write(self, item, value):
+        if not isinstance(value, str):
+            raise _unavailable()
+        try:
+            data = value.encode("utf-8")
+        except UnicodeError:
+            raise _unavailable()
+        path = self._path(item)
+        self._checked_dir(path.parent, create=True)
+        self._checked_file(path)
+        tmp = path.with_name(f".{path.name}.{random.token_hex(8)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(tmp, flags, 0o600)
+        except OSError:
+            raise _unavailable()
+        try:
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    fd = None
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, path)
+                try:
+                    dir_fd = os.open(path.parent, os.O_RDONLY)
+                except OSError:
+                    dir_fd = None
+                if dir_fd is not None:
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+            except OSError:
+                raise _unavailable()
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    def delete(self, item):
+        path = self._path(item)
+        if not self._checked_dir(path.parent, create=False):
+            return
+        if not self._checked_file(path):
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise _unavailable()
+
+
 def _platform_store(*, runner=None):
     if sys.platform == "win32":
         return _WindowsStore()
     if sys.platform == "darwin":
         return _MacStore(runner=runner)
+    if sys.platform == "linux" and os.environ.get("ERPCLAW_SECRETS_DIR"):
+        # The file store is used only where its own folder is configured: the
+        # books server sets ERPCLAW_SECRETS_DIR outside the data folder. Without
+        # it Linux has no store, and the mail binding keeps the old files.
+        return _LinuxStore()
     # Secret Service support requires a later reviewed desktop integration.
     return _UnavailableStore()

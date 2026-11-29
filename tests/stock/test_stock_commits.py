@@ -91,7 +91,7 @@ def test_a_valid_stock_backed_sale_passes_the_comparison(books):
     out = sale(books, "4", voucher="inv-ok")
     assert out.status == "committed", out.text
     lines = posting_lines(books, "inv-ok")
-    assert len(lines) == 4 and sum(d for _, d, _ in lines) == Decimal("140.00")  # 100.00 receivable + 40.00 cost
+    assert len(lines) == 4 and sum(d for _, d, _ in lines) == Decimal("140.00")  # 100.00 bank + 40.00 cost
     verify(books)
 
 
@@ -115,7 +115,7 @@ def test_a_zero_cost_issue_stores_zero_posts_no_stock_line_and_the_last_units_ca
     assert ["Cost of goods sold", "0.00 USD (less than 0.01 USD)"] in [list(x) for x in card.card["lines"]]
     out = approvals.approve(books["engine"], card.approval_id, card.digest)
     assert out.status == "committed", out.text
-    assert len(posting_lines(books, "inv-z1")) == 2  # receivable and sales only
+    assert len(posting_lines(books, "inv-z1")) == 2  # bank and sales only
     with books["engine"].connect() as conn:
         assert conn.execute(select(t.entry.c.value).where(t.entry.c.voucher_id == "inv-z1")).scalar_one() == 0
     out = sale(books, "0.875", voucher="inv-z2")

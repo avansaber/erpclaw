@@ -7,6 +7,6 @@ __pycache__/
 *.db
 *.sqlite3
 
-# an empty Swift Package Manager cache something on this machine recreates (seen 28 Oct)
+# an empty Swift Package Manager cache something on this machine recreates
 .build/
 var/

@@ -15,7 +15,7 @@ from __future__ import annotations
 from sqlalchemy import CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, Table, \
     UniqueConstraint
 
-from .db import APPEND, MoneyText, Runtime, metadata, scale_check, sign_check
+from .db import APPEND, Money, MoneyText, Runtime, metadata, rate8_check, scale_check, sign_check
 
 ITEM_STATUS = ("open", "paid", "reversed")
 PAYMENT_STATUS = ("posted", "reversed")
@@ -24,6 +24,18 @@ PAYMENT_STATUS = ("posted", "reversed")
 def _amount(table: str, column: str, sign: str) -> list:
     return [CheckConstraint(scale_check(column, "currency"), name=f"ck_{table}_{column}_scale"),
             CheckConstraint(sign_check(column, sign), name=f"ck_{table}_{column}_sign")]
+
+
+def _functional_amount(table: str, column: str, sign: str) -> list:
+    return [CheckConstraint(scale_check(column, "functional_currency"), name=f"ck_{table}_{column}_scale"),
+            CheckConstraint(sign_check(column, sign), name=f"ck_{table}_{column}_sign")]
+
+
+def _rate_home(table: str) -> CheckConstraint:
+    return CheckConstraint(
+        "(currency = functional_currency AND rate IS NULL) OR "
+        "(currency <> functional_currency AND rate IS NOT NULL)",
+        name=f"ck_{table}_rate_home")
 
 
 def _quoted(values) -> str:
@@ -50,6 +62,11 @@ supplier_payable = Table(
     Column("opening_sequence", Integer),
     Column("old_reference", String(200)),
     Column("due_date", Date),
+    Column("rate", Money, nullable=True),
+    Column("functional_currency", String(3), ForeignKey("currency.code", name="fk_supplier_payable_functional"),
+           nullable=False),
+    Column("functional_amount", MoneyText, nullable=False),
+    Column("functional_outstanding", MoneyText, nullable=False),
     ForeignKeyConstraint(["company_id", "posting_id"], ["posting.company_id", "posting.id"],
                          name="fk_supplier_payable_posting"),
     ForeignKeyConstraint(["posting_id", "control_line_no"], ["ledger_entry.posting_id", "ledger_entry.line_no"],
@@ -66,7 +83,15 @@ supplier_payable = Table(
     *_amount("supplier_payable", "outstanding", "not_negative"),
     CheckConstraint("outstanding::numeric <= amount::numeric", name="ck_supplier_payable_within_amount"),
     CheckConstraint("(status = 'open') = (outstanding::numeric > 0)", name="ck_supplier_payable_open_owes"),
-    info={"owner": "core", "runtime": Runtime(insert=True, update=("outstanding", "status"))},
+    CheckConstraint(rate8_check("rate"), name="ck_supplier_payable_rate"),
+    _rate_home("supplier_payable"),
+    *_functional_amount("supplier_payable", "functional_amount", "positive"),
+    *_functional_amount("supplier_payable", "functional_outstanding", "not_negative"),
+    CheckConstraint("functional_outstanding::numeric <= functional_amount::numeric",
+                    name="ck_supplier_payable_functional_within_amount"),
+    CheckConstraint("(status = 'open') = (functional_outstanding::numeric > 0)",
+                    name="ck_supplier_payable_functional_open_owes"),
+    info={"owner": "core", "runtime": Runtime(insert=True, update=("outstanding", "functional_outstanding", "status"))},
 )
 
 supplier_payment = Table(
@@ -84,6 +109,11 @@ supplier_payment = Table(
     Column("operation_key", String(36), nullable=True),
     Column("reverse_operation_key", String(36), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("rate", Money, nullable=True),
+    Column("functional_currency", String(3), ForeignKey("currency.code", name="fk_supplier_payment_functional"),
+           nullable=False),
+    Column("functional_amount", MoneyText, nullable=False),
+    Column("functional_outstanding", MoneyText, nullable=False),
     ForeignKeyConstraint(["company_id", "supplier_id"], ["party.company_id", "party.id"],
                          name="fk_supplier_payment_supplier"),
     ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
@@ -96,6 +126,10 @@ supplier_payment = Table(
     *_amount("supplier_payment", "amount", "positive"),
     CheckConstraint(scale_check("unallocated", "currency"), name="ck_supplier_payment_unallocated_scale"),
     CheckConstraint(sign_check("unallocated", "zero"), name="ck_supplier_payment_unallocated_zero"),  # v3.0
+    CheckConstraint(rate8_check("rate"), name="ck_supplier_payment_rate"),
+    _rate_home("supplier_payment"),
+    *_functional_amount("supplier_payment", "functional_amount", "positive"),
+    *_functional_amount("supplier_payment", "functional_outstanding", "zero"),
     info={"owner": "core", "runtime": Runtime(insert=True, update=("status", "reverse_operation_key"))},
 )
 
@@ -107,6 +141,7 @@ supplier_payment_allocation = Table(
     Column("payable_id", String(36), nullable=False),
     Column("currency", String(3), nullable=False),
     Column("amount", MoneyText, nullable=False),
+    Column("functional_amount", MoneyText, nullable=False),
     ForeignKeyConstraint(["company_id", "payment_id", "currency"],
                          ["supplier_payment.company_id", "supplier_payment.id", "supplier_payment.currency"],
                          name="fk_supplier_allocation_payment"),
@@ -115,6 +150,8 @@ supplier_payment_allocation = Table(
                          name="fk_supplier_allocation_payable"),
     UniqueConstraint("payment_id", "payable_id", name="uq_supplier_allocation_item"),
     *_amount("supplier_payment_allocation", "amount", "positive"),
+    CheckConstraint(sign_check("functional_amount", "positive"),
+                    name="ck_supplier_payment_allocation_functional_amount_sign"),
     info={"owner": "core", "runtime": APPEND},
 )
 

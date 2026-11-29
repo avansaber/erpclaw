@@ -196,6 +196,49 @@ def _matches_backup(name: str, lines: list[str], restored: list[str]) -> bool:
     return True
 
 
+def _matches_restored_consent(files: dict, conn: Connection) -> bool:
+    """Match only restore withdrawals and their corresponding new audit rows."""
+    from collections import Counter
+
+    before = _rows(files["hosted_books_consent"])
+    after = _rows(_dump(conn, metadata.tables["hosted_books_consent"]))
+    if len(before) != len(after):
+        return False
+    withdrawals = []
+    for old, new in zip(before, after):
+        if old == new and old.get("status") != "live":
+            continue
+        if old.get("status") != "live" or new != (old | {"status": "withdrawn"}):
+            return False
+        withdrawals.append((old["company_id"], old["operation_key"]))
+    original = Counter(files["audit_log"])
+    actual = Counter(_dump(conn, metadata.tables["audit_log"]))
+    if original - actual:
+        return False
+    additions = list((actual - original).elements())
+    if len(additions) != len(withdrawals):
+        return False
+    found = []
+    for line in additions:
+        row = json.loads(line)
+        try:
+            detail = json.loads(row["detail"])
+        except (TypeError, ValueError):
+            return False
+        if (row["actor"] != "restore" or row["action"] != "hosted_consent_withdrawn"
+                or row["approval_id"] is not None or row["document_type"] is not None
+                or detail != {"reason": "restore"}):
+            return False
+        found.append((row["company_id"], row["document_id"]))
+    return Counter(found) == Counter(withdrawals)
+
+
+def _matches_proof(name: str, files: dict, conn: Connection, restored: list[str]) -> bool:
+    if name in ("hosted_books_consent", "audit_log") and "hosted_books_consent" in files:
+        return _matches_restored_consent(files, conn)
+    return _matches_backup(name, files[name], restored)
+
+
 def _sha(lines: list[str]) -> str:
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
@@ -308,6 +351,15 @@ def _integrity(conn: Connection) -> None:
     """Re-prove every posting in the target (a backup is untrusted input)."""
     from . import ledger, models as m
     from .money import MoneyError, to_amount
+
+    table_names = {table.name for table in books_tables(conn)}
+    if {"mfg_bom_rev", "stock_warehouse"} <= table_names:
+        invalid = conn.execute(text("""SELECT 1 FROM mfg_bom_rev AS rev
+            WHERE NOT EXISTS (SELECT 1 FROM stock_warehouse AS warehouse
+                WHERE warehouse.id = rev.warehouse_id AND warehouse.company_id = rev.company_id)
+            LIMIT 1""")).first()
+        if invalid:
+            raise BackupRefused("BOM revision has a missing or another company's warehouse")
 
     currency = dict(conn.execute(select(m.company.c.id, m.company.c.functional_currency)).all())
     accounts = {r["id"]: dict(r) for r in conn.execute(select(m.account)).mappings()}
@@ -484,8 +536,10 @@ class _PostgresStage:
             raise BackupRefused(f"the server URL carries connection parameters restore does not accept: "
                                 f"{', '.join(sorted(unsafe))}")
         self.url = url
-        self.admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool)
-        self.tx = create_engine(url.set(database="postgres"), poolclass=NullPool)  # publication's transaction
+        self.admin = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT", poolclass=NullPool,
+                                       hide_parameters=True)
+        self.tx = create_engine(url.set(database="postgres"), poolclass=NullPool,
+                               hide_parameters=True)  # publication's transaction
         self.owner = url.username
         with self.admin.connect() as c:
             if c.exec_driver_sql("SELECT 1 FROM pg_database WHERE datname = %(n)s", {"n": target.name}).first():
@@ -537,7 +591,7 @@ class _PostgresStage:
                                 "objects made by another role); nothing was published and nothing was removed")
 
     def engine(self) -> Engine:
-        return create_engine(self.url.set(database=self.name), poolclass=NullPool)
+        return create_engine(self.url.set(database=self.name), poolclass=NullPool, hide_parameters=True)
 
     def _on_staging(self, conn: Connection) -> None:
         """The connection really is on the staging database (its oid), not wherever a URL led."""
@@ -648,9 +702,9 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
     """Restore the backup at `path` into new books, then publish them.
     Takes no engine and reads no books URL: it never opens books in use."""
     from . import models as m
-    from .grants import apply_grants
-    from .migrate import upgrade
-    from .plugins import BooksRefused, check_books, load_plugins
+    from .grants import apply_grants, revoke_consent_executors
+    from .migrate import applied_revisions, branch_scripts, upgrade
+    from .plugins import REGISTRY, BooksRefused, check_books, load_plugins
 
     load_plugins()
     manifest, files = _read(Path(path))
@@ -703,11 +757,18 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
             conn.execute(m.principal_sign_in.update().where(m.principal_sign_in.c.used_at.is_(None)).values(
                 used_at=func.now()))
             _hook("inserted", stage=stage)
+            if {"mfg_bom_rev", "stock_warehouse"} <= {t.name for t in books_tables(conn)}:
+                scripts = branch_scripts(REGISTRY.plugins["manufacturing"].migrations)
+                head = next(script.revision for script in scripts if script.is_head)
+                if head not in applied_revisions(conn):
+                    raise BackupRefused("These books need a manufacturing update; restore with upgrade to open them.")
             _integrity(conn)
             try:
                 check_books(conn)  # the restored install records open with this engine
             except BooksRefused as e:
                 raise BackupRefused(f"the restored plugin install records do not open with this engine: {e}") from None
+            conn.execute(text("SELECT erpclaw_hosted_consent_restore_withdraw()"))
+            revoke_consent_executors(conn)
             if target.runtime_role:
                 apply_grants(conn, target.runtime_role)
             stage.check(conn)
@@ -717,7 +778,7 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
             stage.check(conn)
             for t in [VERSION_TABLE, *tables]:
                 name = t if isinstance(t, str) else t.name
-                if not _matches_backup(name, files[name], _dump(conn, t)):
+                if not _matches_proof(name, files, conn, _dump(conn, t)):
                     raise BackupRefused(f"the committed {name} differs from the backup")
         _hook("proved", stage=stage)
         engine.dispose()
@@ -755,7 +816,7 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
 
 def verify(path: Path, target: NewPostgresDatabase) -> list[str]:
     """Whether the books at `target` equal the backup and pass the integrity
-    checks, read-only; empty when they do (for an uncertain outcome, section 4a)."""
+    checks, read-only; empty when they do (for an uncertain outcome)."""
     from .plugins import load_plugins
 
     load_plugins()
@@ -769,7 +830,7 @@ def verify(path: Path, target: NewPostgresDatabase) -> list[str]:
     url = make_url(target.server_url)
     if set(url.query) - SAFE_QUERY:
         return out + ["the server URL carries connection parameters verify does not accept"]
-    engine = create_engine(url.set(database=target.name), poolclass=NullPool)
+    engine = create_engine(url.set(database=target.name), poolclass=NullPool, hide_parameters=True)
     try:
         with engine.connect() as conn:
             conn.exec_driver_sql("SET TRANSACTION READ ONLY")
@@ -782,7 +843,7 @@ def verify(path: Path, target: NewPostgresDatabase) -> list[str]:
                 out.append("the books do not carry this engine's ownership mark")
             for t in [VERSION_TABLE, *_tables(_versions(files[VERSION_TABLE]))]:
                 name = t if isinstance(t, str) else t.name
-                if not _matches_backup(name, files[name], _dump(conn, t)):
+                if not _matches_proof(name, files, conn, _dump(conn, t)):
                     out.append(f"{name} differs from the backup")
             if not out:
                 try:
@@ -800,7 +861,8 @@ def verify(path: Path, target: NewPostgresDatabase) -> list[str]:
 def clean_restored_files(server_url: str) -> dict:
     """Remove what this server's own crashed restores marked in the files folder, never a root they did not mark."""
     admin = create_engine(make_url(server_url).set(database="postgres"), poolclass=NullPool,
-                          isolation_level="AUTOCOMMIT")  # each question sees the server as it is at that moment
+                          isolation_level="AUTOCOMMIT",
+                          hide_parameters=True)  # each question sees the server as it is at that moment
     try:
         with admin.connect() as c:
             server = files_mod.server_identity(c)
@@ -812,10 +874,11 @@ def clean_restored_files(server_url: str) -> dict:
 
 
 def stale_stagings(server_url: str) -> list[str]:
-    """Marked staging databases whose restore is no longer running (section 4a):
+    """Marked staging databases whose restore is no longer running:
     only these may be cleaned. Unmarked databases are never listed."""
     out: list[str] = []
-    admin = create_engine(make_url(server_url).set(database="postgres"), poolclass=NullPool)
+    admin = create_engine(make_url(server_url).set(database="postgres"), poolclass=NullPool,
+                          hide_parameters=True)
     try:
         with admin.connect() as c:
             for name, comment in c.exec_driver_sql(
@@ -840,7 +903,7 @@ def clean_staging(item: str, server_url: str) -> None:
         raise BackupRefused(f"{item} is not a restore staging database")
     in_use = f"{item} has a session connected; it is not removed"
     admin = create_engine(make_url(server_url).set(database="postgres"), isolation_level="AUTOCOMMIT",
-                          poolclass=NullPool)
+                          poolclass=NullPool, hide_parameters=True)
     try:
         with admin.connect() as c:
             oid = c.exec_driver_sql("SELECT oid FROM pg_database WHERE datname = %(n)s", {"n": item}).scalar()

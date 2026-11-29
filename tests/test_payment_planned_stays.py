@@ -90,16 +90,3 @@ def test_card_made_while_on_ends_when_off(engine, monkeypatch):
 def test_current_card_commits(engine):
     card = approvals.propose(engine, REGISTRY.contracts['record_payment'], {'customer': 'Hooli', 'amount': '100'})
     assert approvals.approve(engine, card.approval_id, card.digest).status == 'committed'
-
-
-def test_released_tools_include_the_three_payment_operations(engine, as_released):
-    from erpclaw_assistant.graph import Assistant
-    from erpclaw_assistant.model import Reply, ScriptedModel
-    model = ScriptedModel([Reply('Hello.')])
-    Assistant(engine, model).turn('offered-payment-tools', 'hello')
-    assert set(model.tools_seen[0]) == {
-        'set_up_company', 'add_customer', 'add_supplier', 'add_cash_account', 'add_item', 'list_items',
-        'list_customers', 'list_suppliers',
-        'create_invoice', 'submit_invoice', 'record_payment', 'cancel_invoice', 'reverse_payment',
-        'find_capability', 'choose_capability',
-    }

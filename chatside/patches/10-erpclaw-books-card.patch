@@ -1,0 +1,1950 @@
+diff --git a/packages/app/src/session/requests/books-card.test.ts b/packages/app/src/session/requests/books-card.test.ts
+new file mode 100644
+index 0000000000..3ab9e9c1d7
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card.test.ts
+@@ -0,0 +1,747 @@
++// ERPClaw: the card inside the chat. One behaviour each: the
++// token parse, the version and csrf of each answer, the note length, the
++// Company row first, the fresh card and the 409, the poll's interval and
++// ends, the 401 sign-in, and the 404/403/400 lines (never with a token).
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { createRoot } from "solid-js"
++import type { FormInfo } from "@opencode/client/promise"
++import {
++  BOOKS_CARD_CHAIN_MS,
++  BOOKS_CARD_CHANGED_LINE,
++  BOOKS_CARD_GRACE_SEC,
++  BOOKS_CARD_NOTE_RULE,
++  BOOKS_CARD_POLL_MS,
++  BOOKS_CARD_REFUSED_LINE,
++  BOOKS_CARD_SIGN_IN_LINE,
++  BOOKS_CARD_UNKNOWN_LINE,
++  booksCardPath,
++  booksCardToken,
++  booksCountdownText,
++  booksCsrf,
++  booksFetch,
++  booksIsWholeVersion,
++  booksNoteError,
++  booksPill,
++  booksRowsFirstCompany,
++  booksStateLine,
++  createBooksCard,
++  type BooksCardData,
++  type BooksCardStore,
++} from "./books-card"
++import type { BooksFetch } from "./books-sign-in"
++
++const ORIGIN = "http://127.0.0.1:8001"
++const TOKEN = "t401-made-up-card-token-for-unit-tests-only"
++const BOOKS_URL = `${ORIGIN}/a/${TOKEN}`
++const CSRF = "t401-made-up-csrf-value"
++
++function booksForm(url: string = BOOKS_URL): FormInfo {
++  return {
++    id: "frm_books_card",
++    sessionID: "ses_books_card",
++    title: "books is requesting input",
++    metadata: {
++      kind: "mcp-elicitation",
++      server: "books",
++      elicitationID: "elig-books-1",
++      message: "Create a sales invoice. Open the page to answer.",
++    },
++    fields: [{ key: "elicitation", type: "external", url }],
++  }
++}
++
++function waitsCard(overrides: Record<string, unknown> = {}): BooksCardData {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title: "Create a sales invoice",
++    rows: [
++      { label: "Customer", value: "Acme Corporation" },
++      { label: "Company", value: "Stark Manufacturing" },
++      { label: "Total", value: "56.00 USD" },
++    ],
++    books: [{ text: "Accounts Receivable (Acme Corporation) +56.00", amount: "56.00" }],
++    warnings: [],
++    filled_in: [],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++    ...overrides,
++  }
++}
++
++type Call = { path: string; init: RequestInit | undefined }
++
++function mockBooks(handler: (path: string, init?: RequestInit) => Response | Promise<Response>) {
++  const calls: Call[] = []
++  const fetchBooks: BooksFetch = async (path, init) => {
++    calls.push({ path, init })
++    return handler(path, init)
++  }
++  return { calls, fetchBooks }
++}
++
++const settled = async (rounds = 30) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++function setup(
++  fetchBooks: BooksFetch,
++  card: BooksCardData = waitsCard(),
++  opts: { signIn?: (fetchBooks: BooksFetch) => Promise<boolean>; pollMs?: number; countMs?: number } = {},
++) {
++  void card
++  return createRoot((dispose) => ({
++    store: createBooksCard({
++      token: TOKEN,
++      fetchBooks,
++      signIn: opts.signIn ? { show: opts.signIn, signOut: async () => {} } : undefined,
++      pollMs: opts.pollMs,
++      countMs: opts.countMs,
++    }),
++    dispose,
++  }))
++}
++
++function bodyOf(call: Call): Record<string, unknown> {
++  return JSON.parse((call.init?.body as string) ?? "{}") as Record<string, unknown>
++}
++
++function headersOf(call: Call): Record<string, string> {
++  const headers = call.init?.headers as Record<string, string> | undefined
++  return { ...(headers ?? {}) }
++}
++
++beforeEach(() => {
++  jest.useFakeTimers()
++  document.cookie = `erpclaw_csrf=${CSRF}`
++})
++
++afterEach(() => {
++  document.cookie = "erpclaw_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT"
++  jest.clearAllTimers()
++  jest.useRealTimers()
++})
++
++describe("booksCardToken", () => {
++  test("reads the token only for the books card's exact shape", () => {
++    expect(booksCardToken(booksForm())).toBe(TOKEN)
++    expect(booksCardPath(TOKEN)).toBe(`/books/api/cards/${TOKEN}`)
++  })
++
++  test("undefined for every other shape (fail closed)", () => {
++    const cases: Array<() => unknown> = [
++      () => ({ ...booksForm(), metadata: { ...booksForm().metadata, kind: "question" } }),
++      () => ({ ...booksForm(), metadata: { ...booksForm().metadata, server: "other" } }),
++      () => {
++        const form = booksForm()
++        const { elicitationID: _, ...rest } = form.metadata ?? {}
++        return { ...form, metadata: rest }
++      },
++      () => ({ ...booksForm(), fields: [...booksForm().fields, ...booksForm().fields] }),
++      () => ({ ...booksForm(), fields: [{ key: "elicitation", type: "string" }] }),
++      () => ({ ...booksForm(), fields: [{ key: "other", type: "external", url: BOOKS_URL }] }),
++      () => booksForm(`${ORIGIN}/waiting`),
++      () => booksForm(`${BOOKS_URL}/extra`),
++      () => booksForm(`${BOOKS_URL}/`),
++      () => booksForm("::::"),
++      () => ({ ...booksForm(), fields: [{ key: "elicitation", type: "external" }] }),
++      () => null,
++      () => undefined,
++    ]
++    for (const make of cases) expect(booksCardToken(make())).toBeUndefined()
++  })
++})
++
++describe("booksFetch", () => {
++  test("sends same-origin cookies to /books/ and refuses other paths", async () => {
++    const seen: Array<{ path: string; init: RequestInit | undefined }> = []
++    const real = globalThis.fetch
++    globalThis.fetch = (async (path, init) => {
++      seen.push({ path: path as string, init: init as RequestInit })
++      return new Response("{}", { status: 200 })
++    }) as typeof fetch
++    try {
++      await booksFetch("/books/api/me", { method: "GET" })
++      expect(seen).toHaveLength(1)
++      expect(seen[0]?.path).toBe("/books/api/me")
++      expect((seen[0]?.init as RequestInit)?.credentials).toBe("same-origin")
++      await expect(booksFetch("/api/me")).rejects.toThrow()
++      expect(seen).toHaveLength(1)
++    } finally {
++      globalThis.fetch = real
++    }
++  })
++
++  test("reads the csrf value from the erpclaw_csrf cookie", () => {
++    expect(booksCsrf()).toBe(CSRF)
++    document.cookie = "erpclaw_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT"
++    expect(booksCsrf()).toBe("")
++  })
++})
++
++describe("booksRowsFirstCompany", () => {
++  test("moves the Company row first and never mutates", () => {
++    const rows = [
++      { label: "Customer", value: "Acme" },
++      { label: "Company", value: "Stark" },
++      { label: "Total", value: "56.00 USD" },
++    ]
++    const first = booksRowsFirstCompany(rows)
++    expect(first.map((row) => row.label)).toEqual(["Company", "Customer", "Total"])
++    expect(rows[0]?.label).toBe("Customer")
++    expect(booksRowsFirstCompany([{ label: "Company", value: "S" }])[0]?.label).toBe("Company")
++    expect(booksRowsFirstCompany([{ label: "Total", value: "1" }])).toHaveLength(1)
++    expect(booksRowsFirstCompany(undefined)).toEqual([])
++    expect(booksRowsFirstCompany("nope")).toEqual([])
++  })
++})
++
++describe("booksNoteError", () => {
++  test("1 to 500 characters may be sent, nothing else", () => {
++    expect(booksNoteError("")).toBe(BOOKS_CARD_NOTE_RULE)
++    expect(booksNoteError("x".repeat(501))).toBe(BOOKS_CARD_NOTE_RULE)
++    expect(booksNoteError("a")).toBeUndefined()
++    expect(booksNoteError("x".repeat(500))).toBeUndefined()
++  })
++})
++
++describe("booksCountdownText, booksPill, booksStateLine", () => {
++  test("the foot, the pills and the state lines match the card page", () => {
++    expect(booksCountdownText(581)).toBe("Valid 9:41. Rechecked before saving.")
++    expect(booksCountdownText(5)).toBe("Valid 0:05. Rechecked before saving.")
++    expect(booksCountdownText(-3)).toBe("Valid 0:00. Rechecked before saving.")
++    expect(booksPill("waits")).toEqual({ text: "Needs your OK", tone: "waits" })
++    expect(booksPill("posted")).toEqual({ text: "Done", tone: "done" })
++    expect(booksPill("too_old").text).toBe("Too old")
++    expect(booksPill("replaced").text).toBe("Replaced")
++    expect(booksPill("declined").text).toBe("Not done")
++    expect(booksPill("change_asked").text).toBe("Not done")
++    expect(booksPill("refused").text).toBe("Not done")
++    expect(booksStateLine(waitsCard())).toBe("")
++    expect(booksStateLine(waitsCard({ approvable: false }))).toContain("another person must approve")
++    expect(booksStateLine({ state: "posted" })).toBe("You said yes.")
++    expect(booksStateLine({ state: "declined" })).toContain("You said no")
++    expect(booksStateLine({ state: "change_asked" })).toContain("asked for a change")
++    expect(booksStateLine({ state: "too_old" })).toContain("too old")
++    expect(booksStateLine({ state: "replaced" })).toContain("replaced this one")
++    expect(booksStateLine({ state: "refused", text: "No stock." })).toBe("No stock.")
++    expect(booksIsWholeVersion(3)).toBe(true)
++    expect(booksIsWholeVersion(true)).toBe(false)
++    expect(booksIsWholeVersion(1.5)).toBe(false)
++    expect(booksIsWholeVersion("3")).toBe(false)
++    expect(booksIsWholeVersion(undefined)).toBe(false)
++  })
++})
++
++describe("answers carry the version and the csrf header", () => {
++  async function answered(kind: "yes" | "no" | "change", note = "make it 3") {
++    const card = waitsCard({ version: 7 })
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method === "GET") return Response.json(card)
++      return Response.json({ ...card, state: kind === "yes" ? "posted" : kind === "no" ? "declined" : "change_asked", note: kind === "change" ? note : undefined })
++    })
++    const owner = setup(fetchBooks)
++    await settled()
++    expect(owner.store.card()?.state).toBe("waits")
++    if (kind === "yes") owner.store.answerYes()
++    else if (kind === "no") owner.store.answerNo()
++    else {
++      owner.store.openChange()
++      owner.store.setNote(note)
++      owner.store.sendChange()
++    }
++    await settled()
++    return { owner, calls }
++  }
++
++  test("Yes sends the version and the csrf header as JSON", async () => {
++    const { owner, calls } = await answered("yes")
++    try {
++      expect(owner.store.card()?.state).toBe("posted")
++      const posts = calls.filter((call) => call.init?.method === "POST")
++      expect(posts).toHaveLength(1)
++      expect(posts[0]?.path).toBe(`/books/api/cards/${TOKEN}/yes`)
++      expect(bodyOf(posts[0] as Call)).toEqual({ version: 7 })
++      const headers = headersOf(posts[0] as Call)
++      expect(headers["x-csrf"]).toBe(CSRF)
++      expect(headers["Content-Type"]).toBe("application/json")
++      expect(headers["Accept"]).toBe("application/json")
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("No sends the version and the csrf header", async () => {
++    const { owner, calls } = await answered("no")
++    try {
++      expect(owner.store.card()?.state).toBe("declined")
++      const posts = calls.filter((call) => call.init?.method === "POST")
++      expect(posts).toHaveLength(1)
++      expect(posts[0]?.path).toBe(`/books/api/cards/${TOKEN}/no`)
++      expect(bodyOf(posts[0] as Call)).toEqual({ version: 7 })
++      expect(headersOf(posts[0] as Call)["x-csrf"]).toBe(CSRF)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("Change sends the version, the note and the csrf header", async () => {
++    const { owner, calls } = await answered("change")
++    try {
++      expect(owner.store.card()?.state).toBe("change_asked")
++      const posts = calls.filter((call) => call.init?.method === "POST")
++      expect(posts).toHaveLength(1)
++      expect(posts[0]?.path).toBe(`/books/api/cards/${TOKEN}/change`)
++      expect(bodyOf(posts[0] as Call)).toEqual({ version: 7, note: "make it 3" })
++      expect(headersOf(posts[0] as Call)["x-csrf"]).toBe(CSRF)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("the note length", () => {
++  async function changeWith(note: string) {
++    const card = waitsCard({ version: 1 })
++    const { calls, fetchBooks } = mockBooks((path, init) =>
++      init?.method === "GET" ? Response.json(card) : Response.json({ ...card, state: "change_asked", note }),
++    )
++    const owner = setup(fetchBooks)
++    await settled()
++    owner.store.openChange()
++    owner.store.setNote(note)
++    owner.store.sendChange()
++    await settled()
++    return { owner, calls }
++  }
++
++  test("0 and 501 characters are refused in the page and never sent", async () => {
++    for (const note of ["", "x".repeat(501)]) {
++      const { owner, calls } = await changeWith(note)
++      try {
++        expect(owner.store.noteError()).toBe(BOOKS_CARD_NOTE_RULE)
++        expect(owner.store.card()?.state).toBe("waits")
++        expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(0)
++      } finally {
++        owner.dispose()
++      }
++    }
++  })
++
++  test("1 and 500 characters are sent", async () => {
++    for (const note of ["a", "x".repeat(500)]) {
++      const { owner, calls } = await changeWith(note)
++      try {
++        expect(owner.store.noteError()).toBeUndefined()
++        expect(owner.store.card()?.state).toBe("change_asked")
++        const posts = calls.filter((call) => call.init?.method === "POST")
++        expect(posts).toHaveLength(1)
++        expect(bodyOf(posts[0] as Call)).toMatchObject({ note, version: 1 })
++      } finally {
++        owner.dispose()
++      }
++    }
++  })
++})
++
++describe("an old version and the 409", () => {
++  test("a 200 with the fresh card draws it with its line and never resends", async () => {
++    const shown = waitsCard({ version: 1, title: "Old title" })
++    const fresh = waitsCard({ version: 2, title: "New title" })
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method === "GET") return Response.json(shown)
++      return Response.json(fresh)
++    })
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.title).toBe("Old title")
++      owner.store.answerYes()
++      await settled()
++      expect(owner.store.card()?.title).toBe("New title")
++      expect(owner.store.card()?.version).toBe(2)
++      expect(owner.store.notice()).toBe(BOOKS_CARD_CHANGED_LINE)
++      const posts = calls.filter((call) => call.init?.method === "POST")
++      expect(posts).toHaveLength(1)
++      expect(bodyOf(posts[0] as Call)).toEqual({ version: 1 })
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a 409 shows the out-of-date line and fetches the card again", async () => {
++    const outdated = "This page is out of date. Open the card again."
++    const shown = waitsCard({ version: undefined, title: "Old title" })
++    const fresh = waitsCard({ version: 2, title: "New title" })
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method === "GET") return Response.json(calls.some((call) => call.init?.method === "POST") ? fresh : shown)
++      return Response.json({ error: outdated }, { status: 409 })
++    })
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.title).toBe("Old title")
++      owner.store.answerYes()
++      await settled()
++      expect(owner.store.notice()).toBe(outdated)
++      expect(owner.store.card()?.title).toBe("New title")
++      const gets = calls.filter((call) => call.init?.method === "GET")
++      expect(gets.length).toBeGreaterThanOrEqual(2)
++      const posts = calls.filter((call) => call.init?.method === "POST")
++      expect(posts).toHaveLength(1)
++      expect(bodyOf(posts[0] as Call)).toEqual({})
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("the poll", () => {
++  test("the interval is 5 seconds", async () => {
++    expect(BOOKS_CARD_POLL_MS).toBe(5000)
++    expect(BOOKS_CARD_GRACE_SEC).toBe(30)
++    const { calls, fetchBooks } = mockBooks(() => Response.json(waitsCard()))
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(1)
++      jest.advanceTimersByTime(4999); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(1)
++      jest.advanceTimersByTime(1); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(2)
++      jest.advanceTimersByTime(10000); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(4)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("the poll ends when the card leaves waits", async () => {
++    const card = waitsCard({ version: 1 })
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method === "GET") return Response.json(card)
++      return Response.json({ ...card, state: "posted", data: { number: "INV-2026-00001" }, ledger: [] })
++    })
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.answerYes()
++      await settled()
++      expect(owner.store.card()?.state).toBe("posted")
++      const gets = calls.filter((call) => call.init?.method === "GET").length
++      jest.advanceTimersByTime(60000); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(gets)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("the poll ends 30 seconds after the countdown with one last fetch", async () => {
++    const waiting = waitsCard({ expires_in_sec: 2 })
++    const old = { ...waitsCard({ expires_in_sec: 0 }), state: "too_old" }
++    let polls = 0
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method !== "GET") return Response.json(waiting)
++      polls += 1
++      return Response.json(polls < 4 ? waiting : old)
++    })
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      // Past the countdown but inside the grace: the poll goes on.
++      jest.advanceTimersByTime(20000); await settled()
++      await settled()
++      const mid = calls.filter((call) => call.init?.method === "GET").length
++      expect(mid).toBeGreaterThan(1)
++      // Past the grace: one last fetch shows the server's state, then ends.
++      jest.advanceTimersByTime(60000); await settled()
++      await settled()
++      expect(owner.store.card()?.state).toBe("too_old")
++      const gets = calls.filter((call) => call.init?.method === "GET").length
++      jest.advanceTimersByTime(60000); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(gets)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("the poll ends when the dock closes", async () => {
++    const { calls, fetchBooks } = mockBooks(() => Response.json(waitsCard()))
++    const owner = setup(fetchBooks)
++    await settled()
++    expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(1)
++    owner.dispose()
++    jest.advanceTimersByTime(60000); await settled()
++    await settled()
++    expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(1)
++  })
++
++  test("the countdown hitting zero fetches at once, ahead of the 5s tick", async () => {
++    const waiting = waitsCard({ expires_in_sec: 2 })
++    const old = { ...waitsCard({ expires_in_sec: 0 }), state: "too_old" }
++    let polls = 0
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method !== "GET") return Response.json(waiting)
++      polls += 1
++      return Response.json(polls < 2 ? waiting : old)
++    })
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      // Two seconds in the countdown hits zero: one fetch at once, before
++      // the 5s poll tick, and it shows the server's state.
++      jest.advanceTimersByTime(2000); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(2)
++      expect(owner.store.card()?.state).toBe("too_old")
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("the expiry chain", () => {
++  test("a waits card at zero seconds refetches on the chain pace, ahead of the 5s tick", async () => {
++    expect(BOOKS_CARD_CHAIN_MS).toBe(150)
++    const waiting = waitsCard({ expires_in_sec: 0 })
++    const old = { ...waitsCard({ expires_in_sec: 0 }), state: "too_old" }
++    let polls = 0
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method !== "GET") return Response.json(waiting)
++      polls += 1
++      return Response.json(polls < 2 ? waiting : old)
++    })
++    const owner = setup(fetchBooks)
++    try {
++      const gets = () => calls.filter((call) => call.init?.method === "GET").length
++      await settled()
++      expect(gets()).toBe(1)
++      jest.advanceTimersByTime(BOOKS_CARD_CHAIN_MS - 1)
++      await settled()
++      expect(gets()).toBe(1)
++      jest.advanceTimersByTime(1)
++      await settled()
++      expect(gets()).toBe(2)
++      expect(owner.store.card()?.state).toBe("too_old")
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("no chain while seconds remain", async () => {
++    const { calls, fetchBooks } = mockBooks(() => Response.json(waitsCard({ expires_in_sec: 9 })))
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(1)
++      expect(owner.store.card()?.state).toBe("waits")
++      jest.advanceTimersByTime(BOOKS_CARD_CHAIN_MS)
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(1)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("past the grace the chain ends, even when the server never settles", async () => {
++    const stuck = waitsCard({ expires_in_sec: 0 })
++    const chained = mockBooks(() => Response.json(stuck))
++    const owner = setup(chained.fetchBooks)
++    try {
++      const gets = () => chained.calls.filter((call) => call.init?.method === "GET").length
++      await settled()
++      expect(gets()).toBe(1)
++      jest.advanceTimersByTime(BOOKS_CARD_CHAIN_MS)
++      await settled()
++      await settled()
++      expect(gets()).toBeGreaterThan(1)
++      // Jump past the grace without firing a timer: the chain's pending
++      // pace never runs again, and microtasks alone fetch nothing more.
++      jest.setSystemTime(Date.now() + 35000)
++      for (let i = 0; i < 20; i++) await settled()
++      const done = gets()
++      for (let i = 0; i < 20; i++) await settled()
++      expect(gets()).toBe(done)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("the 401 sign-in", () => {
++  test("a 401 shows the sign-in card and runs once more when it resolves true", async () => {
++    const card = waitsCard()
++    let gets = 0
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        return gets === 1 ? Response.json({ error: "sign_in_needed" }, { status: 401 }) : Response.json(card)
++      }
++      return Response.json(card)
++    })
++    let shown = 0
++    const owner = setup(fetchBooks, waitsCard(), {
++      signIn: async () => {
++        shown += 1
++        return true
++      },
++    })
++    try {
++      await settled()
++      expect(shown).toBe(1)
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBeUndefined()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(2)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a declined sign-in leaves one line that says to sign in", async () => {
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ error: "sign_in_needed" }, { status: 401 }))
++    let shown = 0
++    const owner = setup(fetchBooks, waitsCard(), {
++      signIn: async () => {
++        shown += 1
++        return false
++      },
++    })
++    try {
++      await settled()
++      expect(shown).toBe(1)
++      expect(owner.store.card()).toBeUndefined()
++      expect(owner.store.error()).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      expect(owner.store.error()).not.toContain(TOKEN)
++      const gets = calls.filter((call) => call.init?.method === "GET").length
++      jest.advanceTimersByTime(60000); await settled()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(gets)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a 401 on an answer signs in and sends once more", async () => {
++    const card = waitsCard({ version: 1 })
++    let posts = 0
++    const { calls, fetchBooks } = mockBooks((path, init) => {
++      if (init?.method === "GET") return Response.json(card)
++      posts += 1
++      return posts === 1
++        ? Response.json({ error: "sign_in_needed" }, { status: 401 })
++        : Response.json({ ...card, state: "posted", data: { number: "INV-1" }, ledger: [] })
++    })
++    let shown = 0
++    const owner = setup(fetchBooks, waitsCard(), {
++      signIn: async () => {
++        shown += 1
++        return true
++      },
++    })
++    try {
++      await settled()
++      owner.store.answerYes()
++      await settled()
++      expect(shown).toBe(1)
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(2)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("the 404, 403 and 400 lines", () => {
++  test("a 404 says the card is no longer known, with no token", async () => {
++    const { fetchBooks } = mockBooks(() => new Response("Not found", { status: 404 }))
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()).toBeUndefined()
++      expect(owner.store.error()).toBe(BOOKS_CARD_UNKNOWN_LINE)
++      expect(owner.store.error()).not.toContain(TOKEN)
++      expect(owner.store.error()).not.toContain("/a/")
++      expect(owner.store.error()).not.toContain("/books/")
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a 403 forged_request says the answer was refused and nothing changed", async () => {
++    const card = waitsCard({ version: 1 })
++    const { fetchBooks } = mockBooks((path, init) =>
++      init?.method === "GET" ? Response.json(card) : Response.json({ error: "forged_request" }, { status: 403 }),
++    )
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.answerYes()
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBe(BOOKS_CARD_REFUSED_LINE)
++      expect(owner.store.error()).not.toContain(TOKEN)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a 400 shows the books server's note rule", async () => {
++    const card = waitsCard({ version: 1 })
++    const { fetchBooks } = mockBooks((path, init) =>
++      init?.method === "GET"
++        ? Response.json(card)
++        : Response.json({ error: BOOKS_CARD_NOTE_RULE }, { status: 400 }),
++    )
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.openChange()
++      owner.store.setNote("ok")
++      owner.store.sendChange()
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.noteError()).toBe(BOOKS_CARD_NOTE_RULE)
++      expect(owner.store.noteError()).not.toContain(TOKEN)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
++
++describe("the store", () => {
++  function unusedStoreShape(store: BooksCardStore) {
++    void store
++  }
++
++  test("every books request of one card goes through the one fetch layer", async () => {
++    const card = waitsCard({ version: 1 })
++    const paths: string[] = []
++    const { fetchBooks } = mockBooks((path, init) => {
++      paths.push(path)
++      if (init?.method === "GET") return Response.json(card)
++      return Response.json({ ...card, state: "declined" })
++    })
++    const owner = setup(fetchBooks)
++    try {
++      unusedStoreShape(owner.store)
++      await settled()
++      owner.store.answerNo()
++      await settled()
++      expect(paths).toEqual([`/books/api/cards/${TOKEN}`, `/books/api/cards/${TOKEN}/no`])
++      for (const path of paths) expect(path.startsWith("/books/")).toBe(true)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+new file mode 100644
+index 0000000000..5906b905f0
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -0,0 +1,652 @@
++// ERPClaw: the card inside the chat.
++//
++// For a books card, the dock reads the token from the form's URL
++// in memory only and talks to the books server through the one-origin proxy:
++// GET /books/api/cards/{token} draws the card from the server's JSON only,
++// and Yes, No and Change go by direct POST with the card's version and the
++// csrf header. Never through a tool call. The token never reaches a log, an
++// error text, the chat input or any export: it lives in this module's
++// closures and in fetch paths only.
++import { createSignal, onCleanup } from "solid-js"
++import { isBooksApproval } from "./books-approval"
++import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++
++export type { BooksFetch } from "./books-sign-in"
++
++// ---------------------------------------------------------------------------
++// Shapes: the books server's card JSON as it is (page.py card_json).
++// ---------------------------------------------------------------------------
++
++export type BooksCardRow = {
++  label?: unknown
++  value?: unknown
++  amounts?: unknown
++}
++
++export type BooksCardLedgerLine = {
++  account?: unknown
++  name?: unknown
++  side?: unknown
++  amount?: unknown
++  party?: unknown
++}
++
++export type BooksCardLedgerPosting = {
++  seq?: unknown
++  date?: unknown
++  voucher_type?: unknown
++  lines?: unknown
++}
++
++export type BooksCardData = {
++  state?: unknown
++  action?: unknown
++  title?: unknown
++  rows?: unknown
++  books?: unknown
++  warnings?: unknown
++  filled_in?: unknown
++  footer?: unknown
++  prepared_by?: unknown
++  prepared_at?: unknown
++  approvable?: unknown
++  replaces?: unknown
++  expires_in_sec?: unknown
++  version?: unknown
++  text?: unknown
++  data?: unknown
++  amounts?: unknown
++  ledger?: unknown
++  note?: unknown
++  business_date?: unknown
++  currency?: unknown
++}
++
++// ---------------------------------------------------------------------------
++// Constants.
++// ---------------------------------------------------------------------------
++
++// While the card waits, fetch it again this often. Each fetch moves the
++// books session's idle time on, so a card that is not on the screen is
++// never polled: the poll lives in the dock and ends when the dock closes.
++export const BOOKS_CARD_POLL_MS = 5000
++
++// The countdown only shows; the server decides "too old". When the
++// countdown has passed by this long, one last fetch shows the server's
++// state and the poll ends.
++export const BOOKS_CARD_GRACE_SEC = 30
++
++// Once the countdown reaches zero while the card still waits, fetch again
++// this often until the server settles the card: the server settles the
++// form at once after expiry, so the dock must learn the state within a
++// fraction of a second, but the card stays a polite poller, not a hammer.
++export const BOOKS_CARD_CHAIN_MS = 150
++
++export const BOOKS_CARD_NOTE_MAX = 500
++
++// An answer for an older card gets 200 with the fresh card: draw it with
++// this line, and never resend the answer by itself.
++export const BOOKS_CARD_CHANGED_LINE = "this card changed; here is the new one"
++
++// A 404 (an unknown token: the card store is in memory, so every token is
++// unknown after a books server restart).
++export const BOOKS_CARD_UNKNOWN_LINE = "This card is no longer known to the books server."
++
++// A 403 forged_request: the answer reached no door and nothing changed.
++export const BOOKS_CARD_REFUSED_LINE = "That answer was refused. Nothing was changed."
++
++// A 401 sign_in_needed whose sign-in card resolves false.
++export const BOOKS_CARD_SIGN_IN_LINE = "Sign in to the books to answer this card."
++
++// A fetch that fails without an answer from the server.
++export const BOOKS_CARD_LOAD_FAILED_LINE = "The card could not be loaded. Try again."
++
++// An answer that fails without an answer from the server.
++export const BOOKS_CARD_NOT_SAVED_LINE = "Not saved. Try again."
++
++// The books server's note rule (page.py), shown for a 400 and for a note
++// the page refuses before sending.
++export const BOOKS_CARD_NOTE_RULE = "The note holds 1 to 500 characters."
++
++export const BOOKS_CARD_QUESTION = "Do you want to go ahead?"
++export const BOOKS_CARD_FRESH_LINE = "The books changed. This is the new card."
++export const BOOKS_CARD_NO_APPROVE_LINE = "You can prepare this, but another person must approve it."
++export const BOOKS_CARD_SAID_YES_LINE = "You said yes."
++export const BOOKS_CARD_SAID_NO_LINE = "You said no. Nothing was saved."
++export const BOOKS_CARD_CHANGE_LINE = "You asked for a change. Nothing was saved."
++export const BOOKS_CARD_TOO_OLD_LINE = "This card is too old. Ask again in the chat."
++export const BOOKS_CARD_REPLACED_LINE = "A newer card replaced this one."
++export const BOOKS_CARD_STOPPED_LINE = "The chat stopped this card. Nothing was saved."
++
++// ---------------------------------------------------------------------------
++// Small helpers. Every one is pure and covered by the bun suite.
++// ---------------------------------------------------------------------------
++
++// The token of a books card, in memory only. Only the books card's exact shape gives a
++// token; anything else gives undefined (fail closed, like the detect).
++export function booksCardToken(request: unknown): string | undefined {
++  if (!isBooksApproval(request as Parameters<typeof isBooksApproval>[0])) return undefined
++  const fields = (request as { fields?: unknown }).fields as Array<{ url?: unknown }> | undefined
++  const url = fields?.[0]?.url
++  if (typeof url !== "string") return undefined
++  let parsed: URL
++  try {
++    parsed = new URL(url)
++  } catch {
++    return undefined
++  }
++  const parts = parsed.pathname.split("/")
++  if (parts.length !== 3) return undefined
++  if (parts[0] !== "" || parts[1] !== "a") return undefined
++  if ((parts[2] ?? "").length === 0) return undefined
++  return parts[2]
++}
++
++// The proxy path of one card call. The token stays in the path only.
++export function booksCardPath(token: string): string {
++  return `/books/api/cards/${encodeURIComponent(token)}`
++}
++
++// The one fetch layer for books calls (the chat card, the inbox and the sign-in use it): every books
++// request goes through it. Same-origin cookies carry the books session;
++// the app never reads or sends that session itself. Fail closed on paths
++// outside /books/.
++export function booksFetch(path: string, init?: RequestInit): Promise<Response> {
++  if (!path.startsWith("/books/")) return Promise.reject(new Error("books requests start with /books/"))
++  return fetch(path, { credentials: "same-origin", ...init })
++}
++
++// The csrf value from the erpclaw_csrf cookie, as the card page's script
++// sends it (in the x-csrf header). Empty when the cookie is missing.
++export function booksCsrf(): string {
++  if (typeof document === "undefined") return ""
++  const cookie = document.cookie
++  if (!cookie) return ""
++  for (const part of cookie.split(";")) {
++    const trimmed = part.trimStart()
++    if (!trimmed.startsWith("erpclaw_csrf=")) continue
++    try {
++      return decodeURIComponent(trimmed.slice("erpclaw_csrf=".length))
++    } catch {
++      return ""
++    }
++  }
++  return ""
++}
++
++// The rows with the Company row first, like the card page
++// (views/card.py _rows_first_company). Never mutates its input.
++export function booksRowsFirstCompany(rows: unknown): BooksCardRow[] {
++  if (!Array.isArray(rows)) return []
++  const items = (rows as unknown[]).filter(
++    (row): row is BooksCardRow => typeof row === "object" && row !== null,
++  )
++  const at = items.findIndex((row) => row.label === "Company")
++  if (at <= 0) return [...items]
++  const company = items[at] as BooksCardRow
++  return [company, ...items.slice(0, at), ...items.slice(at + 1)]
++}
++
++// The note error, or undefined when the note may be sent: 1 to 500
++// characters. A bad note never reaches the server.
++export function booksNoteError(note: string): string | undefined {
++  if (note.length < 1 || note.length > BOOKS_CARD_NOTE_MAX) return BOOKS_CARD_NOTE_RULE
++  return undefined
++}
++
++// Whether a version from card JSON is a whole number, as the server reads
++// what a page sends (page.py _is_version_number for JSON): a number that
++// is whole, never a boolean.
++export function booksIsWholeVersion(sent: unknown): sent is number {
++  return typeof sent === "number" && Number.isInteger(sent)
++}
++
++// The foot line from seconds left, as the card page counts it down.
++export function booksCountdownText(secs: number): string {
++  const clamped = Number.isFinite(secs) ? Math.max(0, Math.floor(secs)) : 600
++  return `Valid ${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, "0")}. Rechecked before saving.`
++}
++
++// The pill of one card state, as the card page names it.
++export function booksPill(state: unknown): { text: string; tone: "waits" | "done" | "grey" } {
++  if (state === "waits") return { text: "Needs your OK", tone: "waits" }
++  if (state === "posted") return { text: "Done", tone: "done" }
++  if (state === "too_old") return { text: "Too old", tone: "grey" }
++  if (state === "replaced") return { text: "Replaced", tone: "grey" }
++  return { text: "Not done", tone: "grey" }
++}
++
++// The state line under the question, as the card page draws it. Empty for
++// a waiting card this person may approve (it shows the buttons instead).
++export function booksStateLine(card: BooksCardData): string {
++  const state = card.state
++  if (state === "waits") {
++    return card.approvable === false ? BOOKS_CARD_NO_APPROVE_LINE : ""
++  }
++  if (state === "posted") return BOOKS_CARD_SAID_YES_LINE
++  if (state === "declined") return BOOKS_CARD_SAID_NO_LINE
++  if (state === "change_asked") return BOOKS_CARD_CHANGE_LINE
++  if (state === "too_old") return BOOKS_CARD_TOO_OLD_LINE
++  if (state === "replaced") return BOOKS_CARD_REPLACED_LINE
++  if (state === "stopped") return BOOKS_CARD_STOPPED_LINE
++  return typeof card.text === "string" ? card.text : ""
++}
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
++}
++
++function errorText(body: unknown): string | undefined {
++  const text = asRecord(body)?.["error"]
++  return typeof text === "string" && text !== "" ? text : undefined
++}
++
++async function readJson(response: Response): Promise<unknown> {
++  try {
++    return (await response.json()) as unknown
++  } catch {
++    return undefined
++  }
++}
++
++function cardStateOf(body: unknown): string | undefined {
++  const state = asRecord(body)?.["state"]
++  return typeof state === "string" ? state : undefined
++}
++
++function expiresSecOf(body: unknown): number {
++  const secs = asRecord(body)?.["expires_in_sec"]
++  return typeof secs === "number" && Number.isFinite(secs) ? Math.floor(secs) : 600
++}
++
++// ---------------------------------------------------------------------------
++// The card in the dock: fetch, poll, answer. No JSX here (this is a .ts
++// file); the dock renders from these signals. Every network call goes
++// through fetchBooks (booksFetch); every 401 goes through signIn.
++// ---------------------------------------------------------------------------
++
++export type BooksCardStore = {
++  card: () => BooksCardData | undefined
++  notice: () => string | undefined
++  error: () => string | undefined
++  busy: () => boolean
++  loading: () => boolean
++  secsLeft: () => number | undefined
++  changeOpen: () => boolean
++  note: () => string
++  noteError: () => string | undefined
++  setNote: (value: string) => void
++  openChange: () => void
++  closeChange: () => void
++  answerYes: () => void
++  answerNo: () => void
++  sendChange: () => void
++  refresh: () => void
++  dispose: () => void
++}
++
++export function createBooksCard(input: {
++  token: string
++  fetchBooks?: BooksFetch
++  signIn?: BooksSignIn
++  pollMs?: number
++  countMs?: number
++}): BooksCardStore {
++  const fetchBooks = input.fetchBooks ?? booksFetch
++  const signIn = input.signIn ?? booksSignIn
++  const pollMs = input.pollMs ?? BOOKS_CARD_POLL_MS
++  const countMs = input.countMs ?? 1000
++  const base = booksCardPath(input.token)
++
++  const [card, setCard] = createSignal<BooksCardData | undefined>(undefined)
++  const [notice, setNotice] = createSignal<string | undefined>(undefined)
++  const [error, setError] = createSignal<string | undefined>(undefined)
++  const [busy, setBusy] = createSignal(false)
++  const [loading, setLoading] = createSignal(true)
++  const [secsLeft, setSecsLeft] = createSignal<number | undefined>(undefined)
++  const [changeOpen, setChangeOpen] = createSignal(false)
++  const [note, setNoteSignal] = createSignal("")
++  const [noteError, setNoteError] = createSignal<string | undefined>(undefined)
++
++  let expiresAt = 0
++  let hasCard = false
++  let stopped = false
++  let disposed = false
++  let zeroFetchDone = false
++  // When the server first answered waits with zero seconds left (0 when
++  // the countdown still has seconds, or the card left waits). The expiry
++  // chain below runs only inside the grace after this time.
++  let zeroSince = 0
++  let seq = 0
++  let pollTimer: ReturnType<typeof setInterval> | undefined
++  let countTimer: ReturnType<typeof setInterval> | undefined
++  let chainTimer: ReturnType<typeof setTimeout> | undefined
++
++  const stop = () => {
++    stopped = true
++    if (pollTimer !== undefined) clearInterval(pollTimer)
++    if (countTimer !== undefined) clearInterval(countTimer)
++    if (chainTimer !== undefined) clearTimeout(chainTimer)
++    pollTimer = undefined
++    countTimer = undefined
++    chainTimer = undefined
++  }
++
++  const dispose = () => {
++    if (disposed) return
++    disposed = true
++    stop()
++  }
++  onCleanup(dispose)
++
++  const tickCount = () => {
++    if (disposed || stopped || !hasCard) return
++    const left = Math.floor((expiresAt - Date.now()) / 1000)
++    setSecsLeft(left)
++    // The server settles the form soon after expiry; fetch at once when
++    // the countdown hits zero so the dock shows the server's state
++    // instead of closing on a stale waits card.
++    const shown = card()
++    if (!zeroFetchDone && left <= 0 && shown && shown.state === "waits" && !busy()) {
++      zeroFetchDone = true
++      void load("poll")
++    }
++  }
++
++  const applyCard = (body: unknown): boolean => {
++    const record = asRecord(body)
++    if (!record || typeof record["state"] !== "string") return false
++    setCard(body as BooksCardData)
++    hasCard = true
++    expiresAt = Date.now() + expiresSecOf(body) * 1000
++    setSecsLeft(Math.floor((expiresAt - Date.now()) / 1000))
++    zeroFetchDone = false
++    if (record["state"] === "waits" && expiresSecOf(body) <= 0) {
++      if (zeroSince === 0) zeroSince = Date.now()
++    } else {
++      zeroSince = 0
++    }
++    setError(undefined)
++    if (record["state"] !== "waits") stop()
++    return true
++  }
++
++  // One GET, with the sign-in retry. Terminal failures (unknown card, a
++  // declined sign-in) end the poll; anything else keeps polling while the
++  // card waits.
++  const load = async (reason: "initial" | "poll" | "after409" | "final"): Promise<void> => {
++    if (disposed || stopped) return
++    if (reason === "poll") {
++      if (busy()) return
++      const shown = card()
++      if (shown !== undefined && shown.state !== "waits") return
++    }
++    const attempt = ++seq
++    const fresh = () => !disposed && attempt === seq
++    let response: Response
++    try {
++      response = await fetchBooks(base, { method: "GET", headers: { Accept: "application/json" } })
++    } catch {
++      if (!fresh()) return
++      if (!hasCard) {
++        setError(BOOKS_CARD_LOAD_FAILED_LINE)
++        setLoading(false)
++      }
++      if (reason === "final") stop()
++      return
++    }
++    if (!fresh() || disposed || stopped) return
++    if (response.status === 401) {
++      // Pause the poll and show the sign-in line at once: no tick sends
++      // another GET while the sign-in card is open. A sign-in clears the
++      // line, restarts the poll and loads the card again; a declined
++      // sign-in keeps the line and stops.
++      if (pollTimer !== undefined) clearInterval(pollTimer)
++      pollTimer = undefined
++      setError(BOOKS_CARD_SIGN_IN_LINE)
++      setLoading(false)
++      const restart = () => {
++        if (!disposed && !stopped && pollTimer === undefined) pollTimer = setInterval(pollTick, pollMs)
++      }
++      let again: Response | undefined
++      try {
++        const ok = await signIn.show(fetchBooks)
++        if (ok) restart()
++        if (!fresh() || disposed || stopped) return
++        if (ok) {
++          setError(undefined)
++          setLoading(!hasCard)
++          again = await fetchBooks(base, { method: "GET", headers: { Accept: "application/json" } })
++        } else {
++          setError(BOOKS_CARD_SIGN_IN_LINE)
++          setLoading(false)
++          stop()
++          return
++        }
++      } catch {
++        restart()
++        if (!fresh()) return
++        if (!hasCard) {
++          setError(BOOKS_CARD_LOAD_FAILED_LINE)
++          setLoading(false)
++        }
++        if (reason === "final") stop()
++        return
++      }
++      if (!fresh() || disposed || stopped || !again) return
++      response = again
++      if (response.status === 401) {
++        setError(BOOKS_CARD_SIGN_IN_LINE)
++        setLoading(false)
++        stop()
++        return
++      }
++    }
++    if (response.status === 404) {
++      setCard(undefined)
++      hasCard = false
++      setError(BOOKS_CARD_UNKNOWN_LINE)
++      setLoading(false)
++      stop()
++      return
++    }
++    const body = await readJson(response)
++    if (!fresh() || disposed || stopped) return
++    if (response.ok && applyCard(body)) {
++      setLoading(false)
++      if (reason === "final") stop()
++      else if (
++        cardStateOf(body) === "waits" &&
++        expiresSecOf(body) <= 0 &&
++        zeroSince !== 0 &&
++        Date.now() - zeroSince < BOOKS_CARD_GRACE_SEC * 1000
++      ) {
++        // The countdown reached zero while the card still waits: the
++        // server settles the form at once after expiry, so keep one
++        // fetch on the pace below — not the 5s tick — to draw the
++        // server's state before the dock closes. Inside the grace only;
++        // past it the poll's final fetch ends the wait as usual.
++        if (chainTimer === undefined) {
++          chainTimer = setTimeout(() => {
++            chainTimer = undefined
++            void load("poll")
++          }, BOOKS_CARD_CHAIN_MS)
++        }
++      }
++      return
++    }
++    if (!hasCard) {
++      setError(BOOKS_CARD_LOAD_FAILED_LINE)
++      setLoading(false)
++    }
++    if (reason === "final") stop()
++  }
++
++  // One answer (yes, no, change) by direct POST, with the card's version
++  // and the csrf header. Never through a tool call.
++  const answer = async (kind: "yes" | "no" | "change", changeNote?: string): Promise<void> => {
++    if (disposed || stopped || busy()) return
++    const shown = card()
++    if (!shown || shown.state !== "waits" || shown.approvable === false) return
++    if (kind === "change") {
++      const bad = booksNoteError(changeNote ?? "")
++      if (bad !== undefined) {
++        setNoteError(bad)
++        return
++      }
++    }
++    const sentVersion: unknown = (shown as BooksCardData).version
++    const withVersion = booksIsWholeVersion(sentVersion)
++    setBusy(true)
++    setNotice(undefined)
++    setError(undefined)
++    setNoteError(undefined)
++    const attempt = ++seq
++    const fresh = () => !disposed && attempt === seq
++
++    const post = (): Promise<Response> => {
++      const payload: Record<string, unknown> = {}
++      if (withVersion) payload["version"] = sentVersion
++      if (kind === "change") payload["note"] = changeNote ?? ""
++      return fetchBooks(`${base}/${kind}`, {
++        method: "POST",
++        headers: { "Content-Type": "application/json", Accept: "application/json", "x-csrf": booksCsrf() },
++        body: JSON.stringify(payload),
++      })
++    }
++
++    let response: Response
++    try {
++      response = await post()
++    } catch {
++      if (!fresh()) return
++      setError(BOOKS_CARD_NOT_SAVED_LINE)
++      setBusy(false)
++      return
++    }
++    if (!fresh() || disposed) {
++      return
++    }
++    // A signed-out answer signs in and runs once more; a declined
++    // sign-in leaves one line that says to sign in.
++    if (response.status === 401) {
++      try {
++        const ok = await signIn.show(fetchBooks)
++        if (!fresh() || disposed || stopped) return
++        if (!ok) {
++          setError(BOOKS_CARD_SIGN_IN_LINE)
++          setBusy(false)
++          stop()
++          return
++        }
++        response = await post()
++      } catch {
++        if (!fresh()) return
++        setError(BOOKS_CARD_NOT_SAVED_LINE)
++        setBusy(false)
++        return
++      }
++      if (!fresh() || disposed) return
++      if (response.status === 401) {
++        setError(BOOKS_CARD_SIGN_IN_LINE)
++        setBusy(false)
++        stop()
++        return
++      }
++    }
++    if (response.status === 404) {
++      setCard(undefined)
++      hasCard = false
++      setError(BOOKS_CARD_UNKNOWN_LINE)
++      setBusy(false)
++      stop()
++      return
++    }
++    if (response.status === 403) {
++      setError(BOOKS_CARD_REFUSED_LINE)
++      setBusy(false)
++      return
++    }
++    if (response.status === 400) {
++      const body = await readJson(response)
++      if (!fresh() || disposed) return
++      const text = errorText(body) ?? BOOKS_CARD_NOTE_RULE
++      if (kind === "change") setNoteError(text)
++      else setError(text)
++      setBusy(false)
++      return
++    }
++    // A 409 comes only for a Yes with no whole-number version: show the
++    // out-of-date line and fetch the card again.
++    if (response.status === 409) {
++      const body = await readJson(response)
++      if (!fresh() || disposed) return
++      setNotice(errorText(body) ?? "This page is out of date. Open the card again.")
++      setBusy(false)
++      void load("after409")
++      return
++    }
++    const body = await readJson(response)
++    if (!fresh() || disposed) return
++    if (!response.ok || !asRecord(body) || cardStateOf(body) === undefined) {
++      setError(BOOKS_CARD_NOT_SAVED_LINE)
++      setBusy(false)
++      return
++    }
++    // An answer for an older card gets 200 with the fresh card: draw it
++    // with its line, and never resend the answer by itself.
++    if (withVersion && cardStateOf(body) === "waits" && asRecord(body)?.["version"] !== sentVersion) {
++      setNotice(BOOKS_CARD_CHANGED_LINE)
++    }
++    setChangeOpen(false)
++    setBusy(false)
++    applyCard(body)
++  }
++
++  const pollTick = () => {
++    if (disposed || stopped || busy()) return
++    const shown = card()
++    if (shown !== undefined && (shown as BooksCardData).state !== "waits") {
++      stop()
++      return
++    }
++    const left = secsLeft()
++    if (left !== undefined && left <= -BOOKS_CARD_GRACE_SEC) {
++      // The countdown passed by 30 seconds: one last fetch shows the
++      // server's state, then the poll ends.
++      void load("final")
++      return
++    }
++    void load("poll")
++  }
++
++  pollTimer = setInterval(pollTick, pollMs)
++  countTimer = setInterval(tickCount, countMs)
++  void load("initial")
++
++  return {
++    card,
++    notice,
++    error,
++    busy,
++    loading,
++    secsLeft,
++    changeOpen,
++    note,
++    noteError,
++    setNote: (value: string) => {
++      setNoteSignal(value)
++      if (noteError() !== undefined && booksNoteError(value) === undefined) setNoteError(undefined)
++    },
++    openChange: () => {
++      setNoteError(undefined)
++      setChangeOpen(true)
++    },
++    closeChange: () => setChangeOpen(false),
++    answerYes: () => void answer("yes"),
++    answerNo: () => void answer("no"),
++    sendChange: () => void answer("change", note()),
++    refresh: () => void load("poll"),
++    dispose,
++  }
++}
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+new file mode 100644
+index 0000000000..a11808a3f7
+--- /dev/null
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -0,0 +1,4 @@
++// The books sign-in card. The card change writes this file exactly as it is here; the sign-in change replaces its body.
++export type BooksFetch = (path: string, init?: RequestInit) => Promise<Response>
++export type BooksSignIn = { show(fetchBooks: BooksFetch): Promise<boolean>; signOut(fetchBooks: BooksFetch): Promise<void> }
++export const booksSignIn: BooksSignIn = { show: async () => false, signOut: async () => {} }
+diff --git a/packages/app/src/session/requests/elicitation-controller.ts b/packages/app/src/session/requests/elicitation-controller.ts
+index 1320a99559..59ab4c9726 100644
+--- a/packages/app/src/session/requests/elicitation-controller.ts
++++ b/packages/app/src/session/requests/elicitation-controller.ts
+@@ -114,14 +114,23 @@ export function createElicitationDock(input: {
+   // A reply already sent keeps going without the dock, with its timeout, so a failure still reports and keeps the draft.
+   onCleanup(() => dispatch({ type: "disposed" }))
+ 
++  // ERPClaw: a books card has its own inputs in the dock panel;
++  // the generic draft never builds for it, so no generic answer can form.
++  const guarded = (apply: () => void) => {
++    if (isBooksApproval(untrack(input.request))) return
++    apply()
++  }
++
+   return {
+     fields,
+     busy: () => isElicitationBusy(dockState()),
+     draft: () => selectElicitationDraft(dockState()),
+-    setText: (key: string, value: string) => dispatch({ type: "text.set", key, value }),
+-    setNumber: (key: string, value: string) => dispatch({ type: "number.set", key, value }),
+-    setFlag: (key: string, value: boolean) => dispatch({ type: "flag.set", key, value }),
+-    toggle: (key: string, value: string, checked: boolean) => dispatch({ type: "list.toggle", key, value, checked }),
++    setText: (key: string, value: string) => guarded(() => dispatch({ type: "text.set", key, value })),
++    setNumber: (key: string, value: string) =>
++      guarded(() => dispatch({ type: "number.set", key, value })),
++    setFlag: (key: string, value: boolean) => guarded(() => dispatch({ type: "flag.set", key, value })),
++    toggle: (key: string, value: string, checked: boolean) =>
++      guarded(() => dispatch({ type: "list.toggle", key, value, checked })),
+     reply() {
+       const current = untrack(dockState)
+ 
+diff --git a/packages/app/src/session/requests/session-elicitation-dock.tsx b/packages/app/src/session/requests/session-elicitation-dock.tsx
+index 0b8b071f80..d63df3dbfb 100644
+--- a/packages/app/src/session/requests/session-elicitation-dock.tsx
++++ b/packages/app/src/session/requests/session-elicitation-dock.tsx
+@@ -1,4 +1,4 @@
+-import { For, Match, Show, Switch as Branch } from "solid-js"
++import { For, Match, Show, Switch as Branch, createEffect, createSignal, onCleanup } from "solid-js"
+ import { Option, Schema } from "effect"
+ import type { FormInfo, FormStringField, LocationRef } from "@opencode/client/promise"
+ import { Button } from "@opencode/ui/button"
+@@ -13,6 +13,18 @@ import { usePlatform } from "@/runtime/platform/platform"
+ import { useServerSDK } from "@/runtime/server/client"
+ import { useData } from "@/runtime/server/current"
+ import { booksApprovalLine, displayExternalUrl, isBooksApproval } from "./books-approval"
++import {
++  BOOKS_CARD_FRESH_LINE,
++  BOOKS_CARD_QUESTION,
++  BOOKS_CARD_UNKNOWN_LINE,
++  booksCardToken,
++  booksCountdownText,
++  booksPill,
++  booksRowsFirstCompany,
++  booksStateLine,
++  createBooksCard,
++  type BooksCardData,
++} from "./books-card"
+ import { createElicitationDock } from "./elicitation-controller"
+ import "./session-elicitation-dock.css"
+ 
+@@ -49,6 +61,10 @@ export function SessionElicitationDock(props: {
+   const submit = () => {
+     if (!isBooksCard()) dock.reply()
+   }
++  // ERPClaw: the origin line stays while the card loads or
++  // waits; once the card settles or is gone, only
++  // the card shows.
++  const [booksSettled, setBooksSettled] = createSignal(false)
+ 
+   return (
+     <div data-component="session-elicitation-dock">
+@@ -200,9 +216,12 @@ export function SessionElicitationDock(props: {
+                             </div>
+                           }
+                         >
+-                          <div data-slot="elicitation-external">
+-                            <span data-slot="elicitation-url">{booksApprovalLine(external().url)}</span>
+-                          </div>
++                          <Show when={!booksSettled()}>
++                            <div data-slot="elicitation-external">
++                              <span data-slot="elicitation-url">{booksApprovalLine(external().url)}</span>
++                            </div>
++                          </Show>
++                          <BooksCardPanel request={props.request} onSettled={() => setBooksSettled(true)} />
+                         </Show>
+                       </>
+                     )}
+@@ -239,3 +258,440 @@ function Label(props: { field: Field }) {
+ function inputType(format: FormStringField["format"]) {
+   return format ? inputTypes[format] : "text"
+ }
++
++// ERPClaw: the books card inside the chat, drawn from the books
++// server's JSON only. Yes, No and Change go by direct
++// request to the books server, never through a tool call. The token never
++// renders: it stays in the store's closures and in fetch paths only.
++function BooksCardPanel(props: { request: FormInfo; onSettled: () => void }) {
++  const token = booksCardToken(props.request)
++  if (!token) return null
++  const store = createBooksCard({ token })
++  // The server settles the form at once after expiry, and on cancel: fetch
++  // the final state right away, while this panel still mounts, so the dock
++  // draws it before it closes. A card that already settled fetches nothing.
++  const sdk = useServerSDK()
++  const formId = props.request.id
++  const offSettled = [
++    sdk.event.on("form.replied", (event: { data: { id: string } }) => {
++      if (event.data.id === formId) store.refresh()
++    }),
++    sdk.event.on("form.cancelled", (event: { data: { id: string } }) => {
++      if (event.data.id === formId) store.refresh()
++    }),
++  ]
++  onCleanup(() => offSettled.forEach((off) => off()))
++
++  createEffect(() => {
++    const shown = store.card()
++    if (shown && shown.state !== "waits") props.onSettled()
++    else if (!shown && store.error() === BOOKS_CARD_UNKNOWN_LINE) props.onSettled()
++  })
++
++  const pill = () => booksPill(store.card()?.state)
++  const rows = () => booksRowsFirstCompany(store.card()?.rows)
++  const foot = () => {
++    const left = store.secsLeft()
++    return left === undefined ? undefined : booksCountdownText(left)
++  }
++  const frame = () => {
++    const state = store.card()?.state
++    if (state === "waits" || state === undefined)
++      return { border: "#d8b875", glow: "#fef3c7" }
++    if (state === "posted") return { border: "#3a5a4e", glow: "#dcfce7" }
++    return { border: "#d6d3cb", glow: "#f5f4f0" }
++  }
++
++  return (
++    <div
++      data-component="erpclaw-books-card"
++      data-state={typeof store.card()?.state === "string" ? (store.card()?.state as string) : ""}
++      style={{
++        background: "#ffffff",
++        border: `1px solid ${frame().border}`,
++        "border-radius": "14px",
++        "box-shadow": `0 0 0 3px ${frame().glow}`,
++        padding: "12px 14px",
++        display: "flex",
++        "flex-direction": "column",
++        gap: "10px",
++        "min-inline-size": "0",
++      }}
++    >
++      <Show when={store.loading() && !store.card() && !store.error()}>
++        <p data-slot="books-card-loading" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++          Loading the card…
++        </p>
++      </Show>
++      <Show when={store.notice()}>
++        {(line) => (
++          <p
++            data-slot="books-card-notice"
++            style={{ "font-size": "13px", color: "#92400e", margin: "0" }}
++          >
++            {line()}
++          </p>
++        )}
++      </Show>
++      <Show when={store.card()}>
++        {(shown) => (
++          <>
++            <div
++              data-slot="books-card-head"
++              style={{ display: "flex", "align-items": "flex-start", gap: "8px" }}
++            >
++              <span aria-hidden="true" style={{ color: "#d97706", "font-size": "16px" }}>
++                ⚠
++              </span>
++              <div style={{ flex: "1", "min-inline-size": "0" }}>
++                <p
++                  style={{
++                    "font-size": "11px",
++                    "letter-spacing": "0.08em",
++                    "font-weight": "700",
++                    color: "#92400e",
++                    margin: "0",
++                  }}
++                >
++                  CONFIRM
++                </p>
++                <p data-slot="books-card-title" style={{ "font-weight": "700", "font-size": "15px", color: "#1a1814", margin: "2px 0 0" }}>
++                  {typeof shown().title === "string" ? (shown().title as string) : typeof shown().action === "string" ? (shown().action as string) : ""}
++                </p>
++              </div>
++              <span
++                data-slot="books-card-pill"
++                style={{
++                  background: pill().tone === "waits" ? "#fef3c7" : pill().tone === "done" ? "#dcfce7" : "#f3f4f6",
++                  color: pill().tone === "waits" ? "#92400e" : pill().tone === "done" ? "#166534" : "#57534e",
++                  "border-radius": "999px",
++                  padding: "2px 10px",
++                  "font-size": "12px",
++                  "font-weight": "600",
++                  "white-space": "nowrap",
++                }}
++              >
++                {pill().text}
++              </span>
++            </div>
++            <div
++              data-slot="books-card-rows"
++              style={{ background: "#f5f4f0", border: "1px solid #e7e5e0", "border-radius": "8px", padding: "8px 10px" }}
++            >
++              <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
++                <tbody>
++                  <For each={rows()}>
++                    {(row) => (
++                      <tr>
++                        <td style={{ color: "#6b675c", "padding-right": "12px", "vertical-align": "top", "white-space": "nowrap" }}>
++                          {typeof row.label === "string" ? row.label : ""}
++                        </td>
++                        <td style={{ color: "#1a1814", "white-space": "pre-wrap" }}>
++                          {typeof row.value === "string" ? row.value : ""}
++                        </td>
++                      </tr>
++                    )}
++                  </For>
++                </tbody>
++              </table>
++            </div>
++            <Show when={booksWarnings(shown()).length > 0}>
++              <ul data-slot="books-card-warnings" style={{ margin: "0", padding: "0", "list-style": "none", display: "flex", "flex-direction": "column", gap: "4px" }}>
++                <For each={booksWarnings(shown())}>
++                  {(warning) => (
++                    <li style={{ "font-size": "13px", color: "#1a1814" }}>
++                      <span aria-hidden="true" style={{ color: "#d97706", "margin-right": "6px" }}>
++                        !
++                      </span>
++                      {warning}
++                    </li>
++                  )}
++                </For>
++              </ul>
++            </Show>
++            <details data-slot="books-card-details">
++              <summary style={{ "font-size": "13px", color: "#166534", cursor: "pointer" }}>Show details</summary>
++              <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
++                <div>
++                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
++                    What the books get
++                  </p>
++                  <Show
++                    when={booksBookLines(shown()).length > 0}
++                    fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing is posted.</p>}
++                  >
++                    <ul style={{ margin: "0", "padding-left": "18px", "font-size": "13px", color: "#1a1814" }}>
++                      <For each={booksBookLines(shown())}>{(line) => <li>{line}</li>}</For>
++                    </ul>
++                  </Show>
++                </div>
++                <div>
++                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
++                    Filled in for you
++                  </p>
++                  <Show
++                    when={booksFilledLines(shown()).length > 0}
++                    fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing was filled in.</p>}
++                  >
++                    <ul style={{ margin: "0", "padding-left": "18px", "font-size": "13px", color: "#1a1814" }}>
++                      <For each={booksFilledLines(shown())}>{(line) => <li>{line}</li>}</For>
++                    </ul>
++                  </Show>
++                </div>
++                <div>
++                  <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0 0 4px" }}>
++                    Prepared by {typeof shown().prepared_by === "string" ? (shown().prepared_by as string) : ""}
++                  </p>
++                  <p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++                    {typeof shown().prepared_at === "string" ? (shown().prepared_at as string) : ""}
++                  </p>
++                </div>
++              </div>
++            </details>
++            <Show when={shown().state === "waits" && shown().replaces === true}>
++              <p data-slot="books-card-fresh" style={{ "font-size": "13px", color: "#92400e", margin: "0" }}>
++                {BOOKS_CARD_FRESH_LINE}
++              </p>
++            </Show>
++            <Show when={shown().state === "waits"}>
++              <p data-slot="books-card-question" style={{ "font-size": "14px", color: "#1a1814", margin: "0" }}>
++                {BOOKS_CARD_QUESTION}
++              </p>
++            </Show>
++            <Show when={booksStateLine(shown()) !== ""}>
++              <p data-slot="books-card-state" style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>
++                {booksStateLine(shown())}
++              </p>
++            </Show>
++            <Show when={shown().state === "change_asked" && typeof shown().note === "string"}>
++              <p data-slot="books-card-note-text" style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>
++                {shown().note as string}
++              </p>
++            </Show>
++            <Show when={shown().state === "posted"}>
++              <BooksResultBlock card={shown()} />
++            </Show>
++            <Show when={shown().state === "waits" && shown().approvable !== false}>
++              <div data-slot="books-card-buttons" style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
++                <button
++                  data-slot="books-card-no"
++                  type="button"
++                  disabled={store.busy()}
++                  onClick={store.answerNo}
++                  style={{
++                    background: "#ffffff",
++                    border: "1px solid #d6d3cb",
++                    "border-radius": "8px",
++                    padding: "6px 14px",
++                    "font-size": "13px",
++                    color: "#1a1814",
++                    cursor: "pointer",
++                  }}
++                >
++                  No
++                </button>
++                <button
++                  data-slot="books-card-change-open"
++                  type="button"
++                  disabled={store.busy()}
++                  onClick={store.openChange}
++                  style={{
++                    background: "#ffffff",
++                    border: "1px solid #d6d3cb",
++                    "border-radius": "8px",
++                    padding: "6px 14px",
++                    "font-size": "13px",
++                    color: "#1a1814",
++                    cursor: "pointer",
++                  }}
++                >
++                  Change something
++                </button>
++                <button
++                  data-slot="books-card-yes"
++                  type="button"
++                  disabled={store.busy()}
++                  onClick={store.answerYes}
++                  style={{
++                    background: "#3a5a4e",
++                    border: "1px solid #3a5a4e",
++                    "border-radius": "8px",
++                    padding: "6px 14px",
++                    "font-size": "13px",
++                    color: "#ffffff",
++                    cursor: "pointer",
++                  }}
++                >
++                  Yes, go ahead
++                </button>
++              </div>
++              <Show when={store.changeOpen()}>
++                <div data-slot="books-card-change-box" style={{ display: "flex", gap: "8px", "align-items": "center" }}>
++                  <input
++                    data-slot="books-card-note"
++                    type="text"
++                    maxlength="500"
++                    placeholder="What should change?"
++                    value={store.note()}
++                    disabled={store.busy()}
++                    aria-label="What should change?"
++                    onInput={(event) => store.setNote(event.currentTarget.value)}
++                    style={{
++                      flex: "1",
++                      "min-inline-size": "0",
++                      border: "1px solid #d6d3cb",
++                      "border-radius": "8px",
++                      padding: "6px 10px",
++                      "font-size": "13px",
++                    }}
++                  />
++                  <button
++                    data-slot="books-card-change-send"
++                    type="button"
++                    disabled={store.busy()}
++                    onClick={store.sendChange}
++                    style={{
++                      background: "#ffffff",
++                      border: "1px solid #d6d3cb",
++                      "border-radius": "8px",
++                      padding: "6px 14px",
++                      "font-size": "13px",
++                      color: "#1a1814",
++                      cursor: "pointer",
++                    }}
++                  >
++                    Send
++                  </button>
++                </div>
++              </Show>
++              <Show when={store.noteError()}>
++                {(line) => (
++                  <p data-slot="books-card-note-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
++                    {line()}
++                  </p>
++                )}
++              </Show>
++            </Show>
++            <Show when={shown().state === "waits" && foot() !== undefined}>
++              <p data-slot="books-card-foot" style={{ "font-size": "12px", color: "#6b675c", margin: "0" }}>
++                {foot()}
++              </p>
++            </Show>
++          </>
++        )}
++      </Show>
++      <Show when={store.error()}>
++        {(line) => (
++          <p data-slot="books-card-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
++            {line()}
++          </p>
++        )}
++      </Show>
++    </div>
++  )
++}
++
++// The receipt under a posted card: the door text, the document number when
++// present, then the ledger lines as Account, Debit, Credit.
++function BooksResultBlock(props: { card: BooksCardData }) {
++  const data = () => (typeof props.card.data === "object" && props.card.data !== null ? (props.card.data as Record<string, unknown>) : {}) as Record<string, unknown>
++  const postings = () => (Array.isArray(props.card.ledger) ? (props.card.ledger as unknown[]) : [])
++  const lines = () =>
++    postings().flatMap((posting) => {
++      const rows = typeof posting === "object" && posting !== null ? (posting as Record<string, unknown>)["lines"] : undefined
++      return Array.isArray(rows) ? (rows as unknown[]) : []
++    })
++
++  return (
++    <div data-slot="books-card-result" style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
++      <Show when={typeof props.card.text === "string"}>
++        <p style={{ "font-size": "13px", color: "#1a1814", margin: "0" }}>{props.card.text as string}</p>
++      </Show>
++      <Show when={typeof data()["number"] === "string"}>
++        <p data-slot="books-card-number" style={{ "font-size": "13px", "font-weight": "700", color: "#1a1814", margin: "0" }}>
++          {data()["number"] as string}
++        </p>
++      </Show>
++      <Show
++        when={lines().length > 0}
++        fallback={<p style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>Nothing was posted.</p>}
++      >
++        <p style={{ "font-weight": "700", "font-size": "13px", color: "#1a1814", margin: "0" }}>New ledger rows</p>
++        <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
++          <thead>
++            <tr>
++              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Account</th>
++              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Debit</th>
++              <th style={{ "text-align": "left", color: "#6b675c", "font-weight": "600" }}>Credit</th>
++            </tr>
++          </thead>
++          <tbody>
++            <For each={lines()}>
++              {(line) => {
++                const entry = (typeof line === "object" && line !== null ? line : {}) as Record<string, unknown>
++                const account = typeof entry["account"] === "string" ? (entry["account"] as string) : ""
++                const name = typeof entry["name"] === "string" ? (entry["name"] as string) : ""
++                const party = typeof entry["party"] === "string" ? (entry["party"] as string) : ""
++                const label = party ? `${`${account} ${name}`.trim()} (${party})` : `${account} ${name}`.trim()
++                const amount = typeof entry["amount"] === "string" ? (entry["amount"] as string) : ""
++                const debit = entry["side"] === "debit" ? amount : ""
++                const credit = entry["side"] === "debit" ? "" : amount
++                return (
++                  <tr>
++                    <td style={{ color: "#1a1814" }}>{label}</td>
++                    <td style={{ color: "#1a1814" }}>{debit}</td>
++                    <td style={{ color: "#1a1814" }}>{credit}</td>
++                  </tr>
++                )
++              }}
++            </For>
++          </tbody>
++        </table>
++      </Show>
++    </div>
++  )
++}
++
++function booksWarnings(card: BooksCardData): string[] {
++  if (!Array.isArray(card.warnings)) return []
++  const out: string[] = []
++  for (const warning of card.warnings as unknown[]) {
++    if (typeof warning === "string") out.push(warning)
++    else if (typeof warning === "object" && warning !== null && typeof (warning as Record<string, unknown>)["text"] === "string")
++      out.push((warning as Record<string, unknown>)["text"] as string)
++  }
++  return out
++}
++
++function booksBookLines(card: BooksCardData): string[] {
++  if (!Array.isArray(card.books)) return []
++  const out: string[] = []
++  for (const entry of card.books as unknown[]) {
++    if (typeof entry === "string") out.push(entry)
++    else if (typeof entry === "object" && entry !== null && typeof (entry as Record<string, unknown>)["text"] === "string")
++      out.push((entry as Record<string, unknown>)["text"] as string)
++  }
++  return out
++}
++
++function booksFilledLines(card: BooksCardData): string[] {
++  if (!Array.isArray(card.filled_in)) return []
++  const out: string[] = []
++  for (const entry of card.filled_in as unknown[]) {
++    if (typeof entry === "string") {
++      out.push(entry)
++      continue
++    }
++    if (typeof entry !== "object" || entry === null) continue
++    const record = entry as Record<string, unknown>
++    const field = typeof record["field"] === "string" ? (record["field"] as string) : ""
++    const value = typeof record["value"] === "string" ? (record["value"] as string) : ""
++    const why = typeof record["why"] === "string" ? (record["why"] as string) : ""
++    const text = typeof record["text"] === "string" ? (record["text"] as string) : ""
++    let line = field || value ? (field && value ? `${field}: ${value}` : `${field}${value}`) : ""
++    if (why) line = line ? `${line} (${why})` : `(${why})`
++    if (text) line = line ? `${line} — ${text}` : text
++    out.push(line)
++  }
++  return out
++}

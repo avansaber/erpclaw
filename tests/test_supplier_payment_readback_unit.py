@@ -64,7 +64,9 @@ def test_exact_stored_result_and_amounts_return_without_recomputation(monkeypatc
     for name in ("plan_payment","preview_payment","payment_read_set","commit_payment","_payment_approval"):
         monkeypatch.setattr(payments,name,forbidden)
     result=payments.find_payment_by_key(w.ctx,"payment-key")
-    assert result==Result(w.payload["text"],w.payload["data"],w.payload["figures"],[Amount(**a) for a in w.payload["amounts"]])
+    expected_data={k:v for k,v in w.payload["data"].items() if k!="operation_key"}
+    assert result==Result(w.payload["text"],expected_data,w.payload["figures"],[Amount(**a) for a in w.payload["amounts"]])
+    assert "operation_key" not in result.data
     assert len(w.conn.queries)==1
     assert payments.find_payment_by_key(w.ctx,"payment-key")==result
 
@@ -95,5 +97,6 @@ def test_corrupt_stored_payload_is_not_relabelled_no_outcome():
     with pytest.raises(json.JSONDecodeError): payments.find_payment_by_key(w.ctx,"payment-key")
 
 
-def test_no_public_payment_registration_is_added():
-    assert "pay_supplier" not in core_contracts.MANIFEST.contracts
+def test_public_payment_registration_is_guarded():
+    assert core_contracts.MANIFEST.contracts["pay_supplier"] == "write"
+    assert core_contracts.REGISTRY.contracts["pay_supplier"].effect == "write"

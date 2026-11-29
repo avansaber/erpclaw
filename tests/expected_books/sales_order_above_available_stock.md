@@ -1,7 +1,7 @@
 # A sales order for more than the stock on hand
 
 Provenance: adapted from the ERPClaw v2 demo books (Stark Manufacturing Inc.), with one request
-from its write pilot. Worked out from scratch under `CONVENTIONS.md`.
+from its write pilot. Worked out from scratch under `conventions.md`.
 
 ## Starting books
 

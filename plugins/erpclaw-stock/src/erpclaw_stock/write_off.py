@@ -184,5 +184,4 @@ def find_write_off(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Write off damaged, expired or lost stock at its actual book cost.",
     WriteOffStock, preview=preview_write_off, commit=commit_write_off, find_by_operation_key=find_write_off,
-    read_set=write_off_read_set, planned="Core", planned_name="writing off stock", plain="write off stock",
-    synonyms=("write off stock", "damaged stock", "expired stock", "lost stock"), amounts=("value",), moves_money=True)
+    read_set=write_off_read_set, planned=None, amounts=("value",), moves_money=True)
