@@ -346,27 +346,64 @@ def test_frozen_migration_matches_declared_tables_without_database():
     ddl = [str(CreateTable(table).compile(dialect=postgresql.dialect())).strip() for table in (t.voucher, t.voucher_line)]
     declared = ["\n".join(line.rstrip() for line in sql.splitlines()) for sql in ddl]
     # The currency list was widened on purpose and the one scale check below is rebuilt in stock_0004 under
-    # the same name, so the frozen stock_0002 DDL differs from the declared tables in that constraint only.
+    # the same name; stock_0005 adds the plan link and the move kind to the voucher and lot and unit to its line.
+    # The frozen stock_0002 DDL differs from the declared tables in those named lines only.
     frozen = list(rev.DDL)
     assert len(frozen) == len(declared) == 2
-    assert frozen[0] == declared[0]
+    # stock_0005: each differing voucher line with its reason.
+    KIND = "ck_stock_voucher_kind"
+    STOCK_0005_VOUCHER = [
+        "\tcount_plan_id VARCHAR(36),",  # the count plan this voucher closes, if any
+        "\tCONSTRAINT fk_stock_voucher_count_plan FOREIGN KEY(company_id, count_plan_id) "
+        "REFERENCES stock_count_plan (company_id, id),",  # its company key
+        "\tCONSTRAINT uq_stock_voucher_count_plan UNIQUE (company_id, count_plan_id),",  # one entry closes a plan
+        "\tCONSTRAINT ck_stock_voucher_kind CHECK (kind in "
+        "('opening','count','write_off','goods_received','move')),",  # the kind gains move
+    ]
+    frozen_lines, declared_lines = frozen[0].splitlines(), declared[0].splitlines()
+    # frozen == declared, except the named lines: the rest equal line for line.
+    assert [line for line in declared_lines if line not in STOCK_0005_VOUCHER] == [
+        line for line in frozen_lines if KIND not in line]
+    # each named line appears exactly where expected.
+    assert [line for line in declared_lines if line in STOCK_0005_VOUCHER] == STOCK_0005_VOUCHER
+    assert (declared_lines[8], declared_lines[10], declared_lines[13], declared_lines[14]) == tuple(
+        STOCK_0005_VOUCHER)
+    assert sum(KIND in line for line in frozen_lines) == 1
+    assert frozen_lines[11] == ("\tCONSTRAINT ck_stock_voucher_kind CHECK (kind in "
+                                "('opening','count','write_off','goods_received')),")
     SCALE = "ck_stock_voucher_line_value_scale"
+    # stock_0005: each differing voucher line with its reason.
+    PAIR = "uq_stock_voucher_line_pair"
+    STOCK_0005_LINE = [
+        "\tlot_id VARCHAR(36),",  # the lot this line counts, if any
+        "\tunit VARCHAR(20),",  # the named unit the quantity below is in, if any
+        "\tunit_qty VARCHAR(40),",  # the quantity in that unit
+        "\tCONSTRAINT fk_stock_voucher_line_lot FOREIGN KEY(company_id, lot_id) "
+        "REFERENCES stock_lot (company_id, id),",  # its company key
+        "\tCONSTRAINT uq_stock_voucher_line_pair UNIQUE NULLS NOT DISTINCT "
+        "(voucher_id, item_id, warehouse_id, lot_id),",  # one line for each lot
+    ]
     frozen_lines, declared_lines = frozen[1].splitlines(), declared[1].splitlines()
-    assert len(frozen_lines) == len(declared_lines)
+    assert [line for line in declared_lines if line not in STOCK_0005_LINE and SCALE not in line] == [
+        line for line in frozen_lines if PAIR not in line and SCALE not in line]
+    assert [line for line in declared_lines if line in STOCK_0005_LINE] == STOCK_0005_LINE
+    assert (declared_lines[14], declared_lines[15], declared_lines[16], declared_lines[21],
+            declared_lines[24]) == tuple(STOCK_0005_LINE)
+    assert sum(PAIR in line for line in frozen_lines) == 1
+    assert frozen_lines[20] == ("\tCONSTRAINT uq_stock_voucher_line_pair "
+                                "UNIQUE (voucher_id, item_id, warehouse_id),")
     assert sum(SCALE in line for line in frozen_lines) == sum(SCALE in line for line in declared_lines) == 1
-    for frozen_line, declared_line in zip(frozen_lines, declared_lines):
-        if SCALE in declared_line:
-            assert SCALE in frozen_line
-            assert declared_line == f"\tCONSTRAINT {SCALE} CHECK ({scale_check('value', 'currency')}),"
-            assert re.findall(r"WHEN '([A-Z]{3})' THEN", frozen_line) == ["EUR", "GBP", "INR", "JPY", "KWD", "USD"]
-        else:
-            assert frozen_line == declared_line
+    frozen_scale = next(line for line in frozen_lines if SCALE in line)
+    declared_scale = next(line for line in declared_lines if SCALE in line)
+    assert declared_scale == f"\tCONSTRAINT {SCALE} CHECK ({scale_check('value', 'currency')}),"
+    assert re.findall(r"WHEN '([A-Z]{3})' THEN", frozen_scale) == ["EUR", "GBP", "INR", "JPY", "KWD", "USD"]
+    assert frozen_lines[28] == frozen_scale and declared_lines[32] == declared_scale
     assert {table.name for table in t.TABLES} == set(MANIFEST.owned_tables)
     for table in (t.voucher, t.voucher_line):
         assert table.info["owner"] == "stock" and table.info["runtime"].insert
         assert not table.info["runtime"].update and not table.info["runtime"].delete
     references = [tuple(f.parent.name for f in fk.elements) for fk in t.voucher_line.foreign_key_constraints if len(fk.elements) > 1]
-    assert all(columns[0] == "company_id" for columns in references) and len(references) == 3
+    assert all(columns[0] == "company_id" for columns in references) and len(references) == 4
 
 
 def test_migration_triggers_are_append_only_and_schema_qualified(monkeypatch):

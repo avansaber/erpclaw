@@ -1,8 +1,8 @@
 """Switching on a recorded-but-off plugin by approved card, and listing which plugins are on and off.
 
-New books start with the first-party plugins of the switch-on list in `setup._record_all_plugins` switched on; every
-other loaded plugin is recorded switched off. The owner never
-runs an install command: a card says what the plugin adds and where it connects, and one approval switches it on.
+New books start with the default-tier plugins switched on; every other loaded plugin is recorded switched off. The
+owner never runs an install command: a card says what the plugin adds and where it connects, and one approval
+switches it on.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import json
 from pydantic import Field
 from sqlalchemy import select
 
+from . import connector_keys
 from . import models as m
 from .common import Ctx, Refusal, audit
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
@@ -53,6 +54,14 @@ def _off_choices(conn) -> list[dict]:
 
 def _title(name: str) -> str:
     return REGISTRY.plugins[name].title or name
+
+
+def _keys_line(name: str, key_names: list[str]) -> str:
+    """Each key name in words, with whether the app gave it. Names only, never any part of a value."""
+    have = connector_keys.given(name)
+    return ", ".join(f"{key.replace('_', ' ')} (given by the ERPClaw app)" if key in have else
+                     f"{key.replace('_', ' ')} (not given yet: add it in the ERPClaw app)"
+                     for key in key_names)
 
 
 def _check_can_enable(conn, name: str) -> None:
@@ -99,7 +108,11 @@ def preview_switch_on(ctx: Ctx, inp: SwitchOnPlugin) -> Preview:
     sh = Shown(ctx.currency)
     sh.title(f"Switch on the {title} plugin")
     sh.line("Adds", p.adds)
+    if p.manifest.setup_action is not None:
+        sh.line("Set-up", p.manifest.setup_action)
     sh.line("Connects to", ", ".join(p.manifest.capabilities.network) or "Nothing outside this computer.")
+    if p.manifest.key_names:
+        sh.line("Keys", _keys_line(name, list(p.manifest.key_names)))
     sh.line("What is sent", p.sends or "Nothing.")
     sh.line("From", f"{p.manifest.publisher} {p.version}")
     sh.line("Your books", "Nothing that is already there changes.")

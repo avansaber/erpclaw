@@ -30,6 +30,8 @@ log = logging.getLogger(__name__)
 
 MEDIA_TYPES = ("application/pdf", "image/png", "image/jpeg")
 PDF_TYPE, PNG_TYPE, JPEG_TYPE = MEDIA_TYPES
+# A held upload only, never a stored file: bytes a plugin reads from the hold stay there, outside the books.
+CSV_TYPE = "text/csv"
 MAX_SIZE = 10 * 1024 * 1024
 ROOT_MARKER = "ROOT.json"
 ROOT_FORMAT = 1
@@ -281,6 +283,33 @@ JPEG_SOI = bytes((0xFF, 0xD8))
 # Only plain tokens are found: JavaScript hidden inside a compressed stream is out of this check's reach, as in Frappe.
 PDF_ACTIVE = re.compile(rb"/(JavaScript|JS|AA|Launch|XFA|EmbeddedFiles|RichMedia)(?=[\s/<>\[\]()%{\x00]|$)")
 TYPE_REFUSED_TEXT = "Only PDF, PNG or JPEG files can be saved. Please choose one of those; nothing was changed."
+CSV_REFUSED_TEXT = ("Only PDF, PNG, JPEG or CSV files can be saved. Please choose one of those; "
+                    "nothing was changed.")
+
+
+def _first_line(text: str) -> str:
+    """The text up to its first line break, or the whole text."""
+    return text.split("\n", 1)[0].split("\r", 1)[0]
+
+
+def csv_text(data: bytes) -> tuple[str, str]:
+    """The decoded text of CSV bytes, without a leading byte-order mark, and its delimiter: a tab when the first
+    line (up to the first line break, or the whole file) holds a tab and no comma, else a comma. Raises
+    `UnicodeDecodeError` when the bytes are not UTF-8."""
+    text = bytes(data).decode("utf-8").removeprefix("\ufeff")
+    first = _first_line(text)
+    return text, "\t" if "\t" in first and "," not in first else ","
+
+
+def is_csv(data: bytes | bytearray) -> bool:
+    """Whether the bytes read as CSV text: UTF-8 (one leading byte-order mark allowed) whose first line, up to
+    the first line break or the whole file, holds a comma or a tab."""
+    try:
+        text, _ = csv_text(data)
+    except UnicodeDecodeError:
+        return False
+    first = _first_line(text)
+    return "," in first or "\t" in first
 
 
 def sniff_media_type(data: bytes | bytearray) -> str:
@@ -351,9 +380,11 @@ def strip_jpeg_metadata(data: bytes | bytearray) -> bytes:
     raise _jpeg_refused()  # ended with no image data
 
 
-def prepare_file(data: bytes | bytearray) -> tuple[str, bytes]:
+def prepare_file(data: bytes | bytearray, *, csv: bool = False) -> tuple[str, bytes]:
     """Bytes from outside, made storable: the type its first bytes name, EXIF gone from a JPEG, a PDF with active
-    content refused. The store's size rule applies (the upload route already capped the body while reading it)."""
+    content refused. The store's size rule applies (the upload route already capped the body while reading it).
+    With `csv`, bytes whose first bytes name no PDF, PNG or JPEG but that read as CSV text are held as `text/csv`,
+    unchanged; any other such bytes are refused naming all four types."""
     if not isinstance(data, (bytes, bytearray)):
         log.warning("file_not_bytes: data must be bytes, not %s", type(data).__name__)
         raise Refusal(say("file_not_bytes"), "file_not_bytes")
@@ -361,7 +392,16 @@ def prepare_file(data: bytes | bytearray) -> tuple[str, bytes]:
     if not 0 < len(raw) <= MAX_SIZE:
         log.warning("file_size_refused: size=%d; allowed=1..%d bytes", len(raw), MAX_SIZE)
         raise Refusal(say("file_size_refused"), "file_size_refused")
-    media = sniff_media_type(raw)
+    if csv:
+        try:
+            media = sniff_media_type(raw)
+        except Refusal:
+            if is_csv(raw):
+                return CSV_TYPE, raw
+            log.warning("file_type_refused: the bytes name no held type")
+            raise Refusal(CSV_REFUSED_TEXT, "file_type_refused") from None
+    else:
+        media = sniff_media_type(raw)
     if media == PDF_TYPE:
         check_pdf(raw)
         return media, raw

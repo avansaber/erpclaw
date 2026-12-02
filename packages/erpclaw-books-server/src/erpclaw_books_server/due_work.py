@@ -1,12 +1,15 @@
 """The shared daily due-work run.
 
 At the hour the owner sets (company time zone, ``ERPCLAW_BOOKS_DUE_HOUR``),
-the books server calls every registered due-work read service -- today
-``sales.due_work`` (recurring runs and payment reminders,
-under the one service name they share) -- and, when there is due work,
-puts one line on the owner's waiting page and hands one line to the
-owner's chat. The run makes no card and writes nothing to the books: due
-work is computed, never stored, so a skipped day loses nothing.
+the books server runs every declared poll, then calls every declared
+due-work read service -- today ``sales.due_work`` (recurring runs and
+payment reminders, under the one service name they share) -- and, when
+there is due work, puts one line on the owner's waiting page and hands
+one line to the owner's chat. The run makes no card and writes nothing to
+the books: due work is computed, never stored, so a skipped day loses
+nothing. Each plugin declares its due-work kinds and their batch cards in
+its manifest; a connector's poll stages its findings in its own state
+tables first, so the line counts what the poll staged.
 
 ``prepare`` is the books-server action behind the waiting page's fixed
 "Prepare" button (and, later, a card in the chat): it makes the batch
@@ -25,25 +28,11 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from erpclaw_core import db, door, plugins
+from erpclaw_core import db, door, outside, outside_runs, plugins
 from erpclaw_core.common import Refusal, company_ctx, company_now, company_today
 from erpclaw_core.plugins import REGISTRY
 
 log = logging.getLogger(__name__)
-
-#: The short service name every due-work read service shares. The registry
-#: holds each as "<plugin>.due_work".
-SERVICE_NAME = "due_work"
-
-#: The batch actions "Prepare" makes a card of, in line order: recurring
-#: invoices first, payment reminders second.
-BATCH_ACTIONS = ("make_due_invoices", "send_due_reminders")
-
-#: The read that gates each batch action: only a kind with due work gets a
-#: card. A read that answers nothing (or nothing due) skips its action
-#: silently; the line did not name it either.
-DUE_READS = {"make_due_invoices": "list_due_invoices",
-             "send_due_reminders": "list_due_reminders"}
 
 #: The chat line ends where the page line ends, plus one sentence.
 CHAT_SUFFIX = " Open them to prepare the card."
@@ -55,15 +44,20 @@ CONVERSATION_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "erpclaw:daily-due-work"
 
 
 def due_work_services() -> list[tuple[str, object]]:
-    """Every registered due-work read service, in name order.
+    """Every declared due-work read service, in name order.
 
-    ``[(full name, service)]`` for each ``<plugin>.due_work`` whose effect
-    is ``read``. A service registered with another effect is not the
-    timer's read and is left out.
+    ``[(full name, service)]`` for each service the loaded plugins declare
+    in their manifests. A declared service that is not registered as a read
+    is not the timer's read and is left out.
     """
-    found = [(name, REGISTRY.services[name]) for name in sorted(REGISTRY.services)
-             if name.partition(".")[2] == SERVICE_NAME]
-    return [(name, svc) for name, svc in found if svc.effect == "read"]
+    found = []
+    for plugin_name in sorted(REGISTRY.plugins):
+        for decl in REGISTRY.plugins[plugin_name].manifest.due_work:
+            full = f"{plugin_name}.{decl.service}"
+            svc = REGISTRY.services.get(full)
+            if svc is not None and svc.effect == "read":
+                found.append((full, svc))
+    return sorted(found, key=lambda item: item[0])
 
 
 def company_zone(engine) -> str | None:
@@ -103,14 +97,17 @@ def past_hour(engine, settings, *, now: datetime | None = None) -> bool:
 
 
 def collect(engine, as_of: date | None = None) -> dict:
-    """Call every registered due-work read service for a date.
+    """Call every declared due-work read service for a date.
 
     ``{"total": <int>, "services": [{"service", "count", "summary"}]}`` in
     name order. Each service runs on a read-only connection with the
     company's context, through its own registered input and output models,
-    so the server never imports a plugin. A service whose plugin is off in
-    these books is skipped. A read service writes nothing and makes no
-    card; only the approval-free read runs here.
+    so the server never imports a plugin, and with outside calls closed: a
+    read that calls out is refused and left out of the line. A service
+    whose plugin is off in these books is skipped. A read service writes
+    nothing and makes no card; only the approval-free read runs here. One
+    service that fails is left out, so the others' line stays; a missing
+    company still ends the run.
     """
     with db.read_only(engine) as conn:
         ctx = company_ctx(conn)
@@ -121,8 +118,15 @@ def collect(engine, as_of: date | None = None) -> dict:
                 plugins.ensure_enabled(conn, full.partition(".")[0])
             except Refusal:
                 continue
-            inp = svc.input_model.model_validate({"date": day})
-            out = svc.output_model.model_validate(svc.fn(ctx, inp))
+            try:
+                with outside_runs.closed():
+                    inp = svc.input_model.model_validate({"date": day})
+                    out = svc.output_model.model_validate(svc.fn(ctx, inp))
+            except Refusal as exc:
+                if exc.code == "no_company":
+                    raise
+                log.warning("due-work read %s failed (%s)", full, exc.code)
+                continue
             parts.append({"service": full, "count": out.count,
                           "summary": out.summary})
     return {"total": sum(part["count"] for part in parts), "services": parts}
@@ -186,46 +190,62 @@ def prepare_base(engine, person: dict) -> str:
     return f"due-work:{person['id']}:{company_day(engine).isoformat()}"
 
 
+def _declared_batches(full: str) -> list:
+    """The batch cards one declared due-work service offers, in the order of its declaration."""
+    plugin_name, _, service = full.partition(".")
+    plugin = REGISTRY.plugins.get(plugin_name)
+    if plugin is None:
+        return []
+    for decl in plugin.manifest.due_work:
+        if decl.service == service:
+            return list(decl.batches)
+    return []
+
+
 def prepare(engine, person: dict, *, conversation_id: str | None = None) -> dict:
     """Make the batch cards for today's due work, through the door.
 
-    One door card for each batch action with due work, as the model would
-    make it: first the ``list_due_*`` read, then the batch write with the
+    One door card for each declared batch action with due work, as the
+    model would make it: first the gate read, then the batch write with the
     fields the owner gave (none here), each kind in its own conversation
-    so the two cards wait side by side. ``{action: door result}`` in
-    ``BATCH_ACTIONS`` order: a card when the kind is due, the door's
-    refusal when the kind went away (or needs setup) between the read and
-    the card. A kind with nothing due is left out silently.
+    so the cards wait side by side. ``{action: door result}`` in service
+    order, then in the order of each declaration: a card when the kind is
+    due, the door's refusal when the kind went away (or needs setup)
+    between the read and the card. A kind with nothing due, and a read-only
+    kind with no batch, are left out silently.
     """
     results: dict = {}
-    for action in BATCH_ACTIONS:
-        read = door.act(engine, DUE_READS[action], {}, person)
-        if read.get("kind") != "read":
-            results[action] = read
-            continue
-        try:
-            due = int((read.get("data") or {}).get("count") or 0)
-        except (TypeError, ValueError):
-            due = 0
-        if due <= 0:
-            continue
-        conv = conversation_for(conversation_id, action) if conversation_id else None
-        results[action] = door.act(engine, action, {}, person, conv)
+    for full, _svc in due_work_services():
+        for batch in _declared_batches(full):
+            read = door.act(engine, batch.gate, {}, person)
+            if read.get("kind") != "read":
+                results[batch.action] = read
+                continue
+            try:
+                due = int((read.get("data") or {}).get("count") or 0)
+            except (TypeError, ValueError):
+                due = 0
+            if due <= 0:
+                continue
+            conv = conversation_for(conversation_id, batch.action) if conversation_id else None
+            results[batch.action] = door.act(engine, batch.action, {}, person, conv)
     return results
 
 
 @dataclass
 class DueWorkState:
-    """What the daily timer remembers: the last chat line it sent, per day.
+    """What the daily timer remembers: the last chat line it sent, per day, and the company day of the last
+    tick.
 
-    The page needs none of it (it computes its line live); the timer uses
-    it to send the chat line once a day and to keep the last sent line
-    where a later surface can read it.
+    The page needs none of it (it computes its line live); the timer uses it to send the chat line once a
+    day, to keep the last sent line where a later surface can read it, and to run the tick at once when the
+    loop starts past the set hour on a day without a tick yet.
     """
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     notified_date: date | None = None
     last_chat: dict | None = None
+    ran_on: date | None = None
 
 
 async def log_chat_sender(message: str, url: str) -> None:
@@ -238,26 +258,64 @@ async def log_chat_sender(message: str, url: str) -> None:
     log.info("due work for the owner's chat: %s (%s)", message, url)
 
 
+def _run_poll(engine, plugin_name: str, poll) -> None:
+    """Run one declared poll in the tick: one writable transaction with the run's budget, the read's run, then
+    the proof that only its state tables changed, then the commit. With no person, as `collect` runs."""
+    contract = REGISTRY.contracts[poll.read]
+    with engine.begin() as conn:
+        baseline = outside_runs.poll_baseline(conn)
+        ctx = company_ctx(conn)
+        inp = contract.input_model.model_validate({})
+        with outside_runs.budget(plugin_name, "tick", poll.calls, poll.seconds):
+            with outside.for_books(conn):
+                contract.run(ctx, inp)
+        outside_runs.state_only(conn, plugin_name, baseline)
+
+
+def _run_polls(engine) -> None:
+    """Run every declared poll, in plugin-name order. A failed poll is logged, and the tick goes on with the
+    next poll and the reads, so the line counts what the polls staged."""
+    for plugin_name, poll in plugins.polls():
+        try:
+            with db.read_only(engine) as conn:
+                plugins.ensure_enabled(conn, plugin_name)
+        except Refusal as exc:
+            if exc.code == "no_company":
+                raise
+            continue
+        try:
+            _run_poll(engine, plugin_name, poll)
+        except Refusal as exc:
+            if exc.code == "no_company":
+                raise
+            log.warning("due-work poll %s failed (%s)", plugin_name, exc.code)
+
+
 async def run_tick(engine, settings, state: DueWorkState, *,
                    notify=None, today: date | None = None) -> dict | None:
-    """Run the daily tick: compute due work, record and send the chat line.
+    """Run the daily tick: run the polls, compute due work, record and send the chat line.
 
     ``{"date", "line", "chat", "total", "url"}`` when work is due today,
     else None. The chat line goes to ``notify`` (an async
     ``(message, url)`` callable) at most once a day; whatever the sender
-    is, the tick makes no card and writes nothing to the books. The
-    database reads run in a worker thread, never on the event loop.
+    is, the tick makes no card and writes nothing to the books (a poll
+    writes only its own state tables). The database work runs in a worker
+    thread, never on the event loop. Each tick records its company day,
+    with or without due work.
     """
     if today is not None:
         day = today
     else:
         day = await asyncio.to_thread(company_day, engine)
     try:
+        await asyncio.to_thread(_run_polls, engine)
         collected = await asyncio.to_thread(collect, engine, day)
     except Refusal as exc:
         if exc.code == "no_company":
             return None
         raise
+    with state.lock:
+        state.ran_on = day
     line, chat = page_line(collected), chat_line(collected)
     if line is None or chat is None:
         return None
@@ -287,12 +345,25 @@ async def run_daily_loop(engine, settings, state: DueWorkState, *,
                          once: bool = False) -> None:
     """Sleep until each set hour, then run the tick. One loop per server.
 
-    A failed tick is logged and the loop goes on with the next day; the
+    When the loop starts past the set hour on a company day without a tick
+    yet, it runs the tick at once, then sleeps until the next set hour. A
+    failed tick is logged and the loop goes on with the next day; the
     waiting page computes its own line live, so it never depends on this
     loop. ``sleep``, ``now_fn`` and ``once`` are the tests' seams.
     """
     do_sleep = sleep if sleep is not None else asyncio.sleep
     moment = now_fn if now_fn is not None else lambda: company_moment(engine)
+    started = moment()
+    if started.hour >= settings.due_hour:
+        with state.lock:
+            ran = state.ran_on
+        if ran != started.date():
+            try:
+                await run_tick(engine, settings, state, notify=notify)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("the daily due-work tick failed")
     while True:
         await do_sleep(seconds_until_due(moment(), settings.due_hour))
         try:

@@ -296,7 +296,7 @@ def test_direct_call_of_a_tool_not_loaded_runs_and_loads_its_area(engine):
 
 
 def test_loader_off_and_allow_list_keep_todays_list_and_text(engine, monkeypatch):
-    """With the loader off (the default) and with an allow list,
+    """With the loader off (as the dataclass default) and with an allow list,
     the list and the server text are today's, tool for tool and word for word."""
     for name in ("ERPCLAW_BOOKS_LOADER", "ERPCLAW_BOOKS_START_AREAS", "ERPCLAW_BOOKS_KEPT_FILE"):
         monkeypatch.delenv(name, raising=False)
@@ -307,7 +307,7 @@ def test_loader_off_and_allow_list_keep_todays_list_and_text(engine, monkeypatch
         todays_text = (f"Books of {info['company']}. Currency: {info['currency']}. "
                        f"Books date: {info['today']}. " + TODAYS_TOOLS)
         default = load()
-        assert (default.loader, default.start_areas, default.kept_file) == (False, (), None)
+        assert (default.loader, default.start_areas, default.kept_file) == (True, (), None)
         assert (make_settings().loader, make_settings().start_areas,
                 make_settings().kept_file) == (False, (), None)
         off = build_open(engine, owner, schema="full")
@@ -430,11 +430,11 @@ def test_start_areas_are_in_the_first_list(engine, monkeypatch):
 
 
 def test_loader_setting_takes_on_or_off_and_refuses_anything_else(monkeypatch):
-    for raw, expected in (("on", True), ("off", False), (" on ", True), ("", False)):
+    for raw, expected in (("on", True), ("off", False), (" on ", True), ("", True)):
         monkeypatch.setenv("ERPCLAW_BOOKS_LOADER", raw)
         assert load().loader is expected, raw
     monkeypatch.delenv("ERPCLAW_BOOKS_LOADER")
-    assert load().loader is False
+    assert load().loader is True
     monkeypatch.setenv("ERPCLAW_BOOKS_LOADER", "yes")
     with pytest.raises(StartupRefused, match="ERPCLAW_BOOKS_LOADER"):
         load()

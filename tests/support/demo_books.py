@@ -1,4 +1,10 @@
-"""Demo books for one company, built through the engine's own services."""
+"""The seeds for the test books.
+
+``seed_base`` gives one company, Stark Manufacturing, with five customers
+and three items and no documents: the books every core test starts from.
+``seed_demo`` gives the same company with a short sales history on top:
+twelve invoices, one cancelled and one a draft, and six payments.
+"""
 from __future__ import annotations
 
 from datetime import date
@@ -13,8 +19,6 @@ from erpclaw_core.db import mark_demo
 from erpclaw_core.masters import create_item, create_party
 from erpclaw_core.setup import create_company
 
-from . import service as s
-
 CUSTOMERS = [("Acme Corporation", "billing@acme.example", "Pune"),
              ("Wayne Enterprises", "ap@wayne.example", "Gotham"),
              ("Pied Piper", "finance@piedpiper.example", "Palo Alto"),
@@ -23,8 +27,8 @@ CUSTOMERS = [("Acme Corporation", "billing@acme.example", "Pune"),
 ITEMS = [("Copper Wire", "28.00"), ("Circuit Board", "45.00"), ("Motor Housing Unit", "120.00")]
 
 
-def seed_demo(engine: Engine) -> None:
-    """Stark Manufacturing with a short, realistic history."""
+def seed_base(engine: Engine) -> str:
+    """Stark Manufacturing with its customers and items, and no documents."""
     cid = create_company(engine, "Stark Manufacturing")
     mark_demo(engine)
     with engine.begin() as conn:
@@ -33,6 +37,16 @@ def seed_demo(engine: Engine) -> None:
             create_party(ctx, "customer", name, email, city)
         for name, rate in ITEMS:
             create_item(ctx, name, Decimal(rate))
+    return cid
+
+
+def seed_demo(engine: Engine) -> None:
+    """Stark Manufacturing with a short, realistic history."""
+    from erpclaw_sales import service as s
+
+    cid = seed_base(engine)
+    with engine.begin() as conn:
+        ctx = Ctx(conn, cid, "Stark Manufacturing", "USD", date(2026, 10, 26), actor="seed")
         cust = {r["name"]: dict(r) for r in conn.execute(select(m.party)).mappings()}
         item = {r["name"]: dict(r) for r in conn.execute(select(m.item)).mappings()}
         cw, cb, mh = item["Copper Wire"], item["Circuit Board"], item["Motor Housing Unit"]

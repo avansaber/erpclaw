@@ -31,7 +31,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -48,6 +47,8 @@ sys.path.insert(0, str(REPO / "tests" / "chatside"))
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 from test_books_display import (  # noqa: E402
     INVOICE_FIELDS,
     LIVE_TODAY,
@@ -138,22 +139,17 @@ def _code(text: str) -> str:
 
 
 def _copy_pin(tmp_path_factory, name: str) -> Path:
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp(name) / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     return dst
 
 
 @pytest.fixture(scope="module")
 def clean_tree(tmp_path_factory):
-    return _copy_pin(tmp_path_factory, "opencode-confirm-clean")
+    dst = _copy_pin(tmp_path_factory, "opencode-confirm-clean")
+    yield dst
+    remove_tree(dst)
 
 
 @pytest.fixture(scope="module")
@@ -164,7 +160,8 @@ def patched_tree(tmp_path_factory):
     assert patches.index(PATCH_19) > patches.index(PATCH_17)
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def _link_modules(tree: Path) -> None:

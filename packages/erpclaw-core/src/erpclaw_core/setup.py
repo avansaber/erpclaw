@@ -22,8 +22,11 @@ CHART = [  # number, name, root, type, is_group, parent; the normal side is the 
     ("1100", "Bank", "asset", "bank", False, "1000"),
     ("1200", "Accounts Receivable", "asset", "receivable", False, "1000"),
     ("1300", "Inventory", "asset", "stock", False, "1000"),
+    ("1910", "Temporary Opening", "asset", "opening_clearing", False, "1000"),
+    ("1920", "Suspense", "asset", "suspense", False, "1000"),
     ("2000", "Liabilities", "liability", None, True, None),
     ("2100", "Accounts Payable", "liability", "payable", False, "2000"),
+    ("2180", "Credit Card Payable", "liability", "credit_card", False, "2000"),
     ("2300", "Stock Received Not Billed", "liability", "stock_received_not_billed", False, "2000"),
     ("2310", "Asset Received Not Billed", "liability", None, False, "2000"),
     ("3000", "Equity", "equity", None, True, None),
@@ -37,6 +40,8 @@ CHART = [  # number, name, root, type, is_group, parent; the normal side is the 
     ("5100", "Cost of Goods Sold", "expense", "cost_of_goods_sold", False, "5000"),
     ("5200", "Stock Adjustment", "expense", "stock_adjustment", False, "5000"),
     ("5210", "Inventory Write-offs", "expense", "stock_write_off", False, "5000"),
+    ("5220", "Purchase Price Variance", "expense", "purchase_price_variance", False, "5000"),
+    ("5240", "Standard Cost Variance", "expense", "standard_cost_variance", False, "5000"),
     ("6000", "Expenses", "expense", None, True, None),
     ("6810", "Realized Exchange Gain/Loss", "expense", "exchange_gain_loss_realised", False, "6000"),
     ("6820", "Unrealized Exchange Gain/Loss", "expense", "exchange_gain_loss_unrealised", False, "6000"),
@@ -182,18 +187,16 @@ def open_year(conn: Connection, cid: str, fy: int, fy_start_month: int) -> None:
 
 
 def _record_all_plugins(conn: Connection) -> None:
-    """Every loaded plugin except core, in dependency order: its tables, then its record. Sales, stock and the
-    ground plugins except usa are switched on, as the company install leaves them; every other plugin is recorded
-    switched off, without the dependency and mail-connector checks. The grants that follow cover every plugin's tables,
-    so a card can switch one on later."""
+    """Every loaded plugin except core, in dependency order: its tables, then its record. A default plugin is
+    switched on, as the company install leaves it; every other plugin is recorded switched off, without the
+    dependency and mail-connector checks. The grants that follow cover every plugin's tables, so a card can switch
+    one on later."""
     recorded = set(conn.execute(select(m.plugin_install.c.name)).scalars())  # per books, not per company
     for name in REGISTRY.order:  # dependencies first; core is not an installable plugin
         if name == "core" or name in recorded:
             continue
         p = REGISTRY.plugins[name]
-        if name in ("sales", "stock", "sales_quotes", "sales_documents", "purchases", "expenses", "chart",
-                    "journal", "transfer", "transactions", "year_end", "export", "bank", "tax", "currency",
-                    "reports"):
+        if p.manifest.tier == "default":
             install_into(conn, p)  # its branch, its record and the checks, as the company install does
         else:
             if p.migrations is not None:
@@ -212,8 +215,8 @@ def _install_plugins(conn: Connection) -> None:
         sends = "send_message" in p.slots
         if name == "core" or name in installed or sends or (connector and MESSAGE_SLOTS & set(p.slots)):
             continue
-        if name == "usa":  # a country pack is the owner's choice: recorded off, switched on by the US setup
-            record_disabled(conn, p)
+        if p.kind == "country-pack":  # a country pack is the owner's choice: recorded off, switched on
+            record_disabled(conn, p)  # by its own setup
             continue
         install_into(conn, p)  # its branch, then its record
         connector = connector or bool(MESSAGE_SLOTS & set(p.slots))

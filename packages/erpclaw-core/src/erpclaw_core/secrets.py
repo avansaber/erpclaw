@@ -28,13 +28,8 @@ from .db import data_root
 log = logging.getLogger(__name__)
 
 
-SECRET_NAMES = ("smtp_password", "model_key")
 # Reviewed, shipped profiles only; callers and plugins cannot supply store names.
-MODEL_ITEMS = MappingProxyType({
-    "muse": "erpclaw-v3-muse",
-    "qwen3_5_9b_openrouter_primeintellect": "erpclaw-v3-openrouter",
-    "qwen3_5_9b_openrouter_deepinfra": "erpclaw-v3-openrouter",
-})
+MODEL_ITEMS = MappingProxyType({})
 
 
 class SecretValue:

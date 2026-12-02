@@ -14,9 +14,10 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from erpclaw_core import ledger
+from erpclaw_core import dimensions, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
+from erpclaw_core.contracts import Shown
 from erpclaw_core.masters import _norm
 from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.numbering import next_number
@@ -72,6 +73,72 @@ def summed(lines: list[ledger.Line]) -> list[ledger.Line]:
     return [ledger.Line(a, debit=v if v > 0 else ZERO, credit=-v if v < 0 else ZERO) for a, v in net.items() if v]
 
 
+# ---------------------------------------------------------------- the lot, serial, tick and reservation a line names
+
+_FIELD_ORDER = ("lot", "serial", "use_expired_lot", "reservation")
+
+_FIELD_WORDS = {"lot": "a lot number", "serial": "a serial number", "use_expired_lot": "the expired-lot tick",
+                "reservation": "a reservation"}
+
+
+def named_fields(lot: str | None = None, serial: str | None = None, use_expired_lot: bool = False,
+                 reservation: str | None = None) -> dict:
+    """The pass-through fields a line set, and only those: a text that is not empty, the tick when true."""
+    out = {}
+    if lot:
+        out["lot"] = lot
+    if serial:
+        out["serial"] = serial
+    if use_expired_lot:
+        out["use_expired_lot"] = True
+    if reservation:
+        out["reservation"] = reservation
+    return out
+
+
+def not_named(value: object) -> bool:
+    """A pass-through field the line did not set, read as `named_fields` reads it: no text, an empty text, the tick
+    false. A line input leaves such a field out of its dump, so the card's fields carry only what was named."""
+    return not value
+
+
+def _first_named(fields: dict) -> str:
+    return next(name for name in _FIELD_ORDER if name in fields)
+
+
+def refuse_non_stock_fields(item: dict, fields: dict, index: int) -> None:
+    """A field on a line whose item is not a stock item: `item_not_stock`, naming the line's field. Runs before
+    any stock call, so a field on a service line is refused and never silently left out."""
+    if fields and not is_stock(item):
+        name = _first_named(fields)
+        raise Refusal(f"{item['name']} is not a stock item: its line cannot carry {_FIELD_WORDS[name]}.",
+                      "item_not_stock", field=f"items.{index}.{name}")
+
+
+def refuse_unstocked_credit_fields(inv_number: str, line_no: int, ln: dict, fields: dict, index: int) -> None:
+    """A field on a credit-note line not sold from stock: `item_not_stock`, naming the line's field."""
+    if fields and not sold_from_stock(ln):
+        name = _first_named(fields)
+        raise Refusal(f"Line {line_no} of {inv_number} was not sold from stock: it cannot carry "
+                      f"{_FIELD_WORDS[name]}.", "item_not_stock", field=f"items.{index}.{name}")
+
+
+def show_card_rows(sh: Shown, rows: list[dict] | None) -> None:
+    """Each stock output row as a card line: its figures recorded on the line first, then its label and value.
+    No rows, no line."""
+    for row in rows or []:
+        for fig in row.get("figures") or []:
+            if fig["kind"] == "quantity":
+                sh.quantity(fig["text"])
+            elif fig["kind"] == "amount":
+                sh.amount(fig["text"])
+            elif fig["kind"] == "unit_price":
+                sh.unit_price(fig["text"])
+            else:
+                raise ValueError(f"a card row figure is quantity, amount or unit_price, not {fig['kind']!r}")
+        sh.line(row["label"], row["value"])
+
+
 # ---------------------------------------------------------------- where a stock line is taken from
 
 @dataclass
@@ -112,9 +179,10 @@ def named_warehouse(ctx: Ctx, item: dict, said: str) -> dict:
 
 
 def source(ctx: Ctx, item: dict, qty: Decimal, *, said: str | None = None, warehouse_id: str | None = None,
-           needs: str = "the invoice") -> Source:
+           needs: str = "the invoice", lot: str | None = None, serial: str | None = None) -> Source:
     """A stock line's warehouse: the one named (by the owner's words, or as stored on a draft), else the stock
-    plugin's choice, which may ask which one; short stock is refused with each warehouse's figure."""
+    plugin's choice, which may ask which one; short stock is refused with each warehouse's figure. The line's lot
+    and serial go to the choice with it."""
     whs = holdings(ctx, item)
     if warehouse_id is not None:
         w = next((x for x in whs if x["warehouse"] == warehouse_id), None)
@@ -123,7 +191,8 @@ def source(ctx: Ctx, item: dict, qty: Decimal, *, said: str | None = None, wareh
     elif said:
         w = named_warehouse(ctx, item, said)
     else:
-        out = stock(ctx, "choose_warehouse", item=item["id"], qty=fmt_qty(qty))
+        out = stock(ctx, "choose_warehouse", item=item["id"], qty=fmt_qty(qty),
+                    **named_fields(lot=lot, serial=serial))
         if "chosen" not in out:
             raise short(item, whs, qty, needs)
         w = next(x for x in whs if x["warehouse"] == out["chosen"]["warehouse"])
@@ -136,7 +205,8 @@ def source(ctx: Ctx, item: dict, qty: Decimal, *, said: str | None = None, wareh
 
 @dataclass
 class Issued:
-    """One stock line of a document, as previewed or issued: where from, and at what cost."""
+    """One stock line of a document, as previewed or issued: where from, at what cost, the fields its line named,
+    and the stock output's card rows."""
     key: object  # the document line it belongs to
     item: dict
     qty: Decimal
@@ -145,6 +215,11 @@ class Issued:
     note: str | None = None
     entry_id: str | None = None
     stock_line: int | None = None
+    lot: str | None = None
+    serial: str | None = None
+    use_expired_lot: bool = False
+    reservation: str | None = None
+    card_rows: list[dict] | None = None
 
 
 @dataclass
@@ -155,7 +230,9 @@ class StockPlan:
 
 
 def _wanted(issued: list[Issued]) -> list[dict]:
-    return [{"item": i.item["id"], "warehouse": i.source.warehouse, "qty": fmt_qty(i.qty)} for i in issued]
+    return [{"item": i.item["id"], "warehouse": i.source.warehouse, "qty": fmt_qty(i.qty),
+             **named_fields(lot=i.lot, serial=i.serial, use_expired_lot=i.use_expired_lot,
+                            reservation=i.reservation)} for i in issued]
 
 
 def preview_issue(ctx: Ctx, voucher_type: str, posting_date: date, wanted: list[Issued]) -> StockPlan:
@@ -165,6 +242,7 @@ def preview_issue(ctx: Ctx, voucher_type: str, posting_date: date, wanted: list[
                 posting_date=posting_date.isoformat(), lines=_wanted(wanted))
     for i, c in zip(wanted, out["lines"]):
         i.cost, i.note = to_decimal(c["cost"]), c.get("card_note")
+        i.card_rows = c.get("card_rows")
     return StockPlan(wanted, lines_of(out["ledger_lines"]), [tuple(r) for r in out["read_set"]])
 
 
@@ -176,6 +254,7 @@ def issue(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, want
                 lines=_wanted(wanted))
     for n, (i, c, eid) in enumerate(zip(wanted, out["lines"], out["entry_ids"]), 1):
         i.cost, i.note, i.entry_id, i.stock_line = to_decimal(c["cost"]), c.get("card_note"), eid, n
+        i.card_rows = c.get("card_rows")
     return StockPlan(wanted, lines_of(out["ledger_lines"]))
 
 
@@ -368,34 +447,37 @@ class DeliveryPlan:
     stock: StockPlan  # its issues keyed by the part's place in `lines`: one order line may ship from two warehouses
 
 
-def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | None]] | None,
+def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | None, dict]] | None,
                   when: date) -> DeliveryPlan:
-    """What a delivery ships: each line asked, or by default what is left of every line; never more than is left."""
+    """What a delivery ships: each line asked, or by default what is left of every line; never more than is left.
+    Each asked line carries the fields it named, or none."""
     if when > ctx.today:
         raise Refusal("A delivery can't be dated in the future.", "future_date")
     state = order_state(ctx, order)
     items = items_by_id(ctx, {ln["item_id"] for ln in state.lines})
     left = {ln["id"]: to_decimal(ln["quantity"]) - state.delivered[ln["id"]] for ln in state.lines}
-    picked: list[tuple[dict, dict, Decimal, str | None]] = []
+    picked: list[tuple[dict, dict, Decimal, str | None, dict]] = []
     if asked is None:
-        picked = [(ln, items[ln["item_id"]], left[ln["id"]], None) for ln in state.lines if left[ln["id"]] > 0]
+        picked = [(ln, items[ln["item_id"]], left[ln["id"]], None, {}) for ln in state.lines if left[ln["id"]] > 0]
     else:
-        for item, qty, said in asked:
+        for k, (item, qty, said, fields) in enumerate(asked):
             on = [ln for ln in state.lines if ln["item_id"] == item["id"]]
             if not on:
                 raise Refusal(f"{order['number']} has no {item['name']} on it.", "item_not_on_order")
             ln = next((x for x in on if left[x["id"]] > 0), on[0])
+            refuse_non_stock_fields(item, fields, k)
             if qty > left[ln["id"]]:
                 raise Refusal(f"{order['number']} has {fmt_qty(left[ln['id']])} of {item['name']} left to deliver, "
                               f"less than {fmt_qty(qty)}.", "over_delivery")
             left[ln["id"]] -= qty
-            picked.append((ln, item, qty, said))
+            picked.append((ln, item, qty, said, fields))
     if not picked:
         raise Refusal(f"Everything on {order['number']} has been delivered.", "nothing_to_deliver")
-    guard(ctx, [it for _, it, _, _ in picked])
-    wanted = [Issued(n, it, q, source(ctx, it, q, said=said, needs="the delivery"), ZERO)
-              for n, (ln, it, q, said) in enumerate(picked) if is_stock(it)]
-    return DeliveryPlan(order, when, [(ln, it, q) for ln, it, q, _ in picked],
+    guard(ctx, [it for _, it, _, _, _ in picked])
+    wanted = [Issued(n, it, q, source(ctx, it, q, said=said, needs="the delivery", lot=fields.get("lot"),
+                                      serial=fields.get("serial")), ZERO, **fields)
+              for n, (ln, it, q, said, fields) in enumerate(picked) if is_stock(it)]
+    return DeliveryPlan(order, when, [(ln, it, q) for ln, it, q, _, _ in picked],
                         preview_issue(ctx, "sales_delivery", when, wanted))
 
 
@@ -410,7 +492,9 @@ def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
                                                 posting_date=plan.when, operation_key=operation_key,
                                                 created_at=now()))
     issued = issue(ctx, "sales_delivery", did, plan.when,
-                   [Issued(i.key, i.item, i.qty, i.source, ZERO) for i in plan.stock.issued])
+                   [Issued(i.key, i.item, i.qty, i.source, ZERO, lot=i.lot, serial=i.serial,
+                           use_expired_lot=i.use_expired_lot, reservation=i.reservation)
+                    for i in plan.stock.issued])
     done = {i.key: i for i in issued.issued}
     lines = summed(issued.lines)
     for n, (oline, item, qty) in enumerate(plan.lines):
@@ -481,7 +565,8 @@ def record_order_cover(ctx: Ctx, plan: OrderInvoice, line_ids: list[str]) -> Non
 
 @dataclass
 class Part:
-    """A quantity coming back against one issue: an invoice's own, or a delivery's."""
+    """A quantity coming back against one issue: an invoice's own, or a delivery's. It carries the credit line's
+    lot and serial, and the stock output's card rows."""
     voucher_type: str
     voucher_id: str
     stock_line: int
@@ -491,6 +576,9 @@ class Part:
     qty: Decimal
     cost: Decimal = ZERO
     entry_id: str | None = None
+    lot: str | None = None
+    serial: str | None = None
+    card_rows: list[dict] | None = None
 
 
 @dataclass
@@ -517,10 +605,50 @@ class CreditPlan:
     stock_lines: list[ledger.Line]
     read_set: list[tuple[str, str]]
 
+    def income_lines(self, ctx: Ctx, figure, total) -> list[ledger.Line]:
+        """The note's own legs: the returns debits, one per tag group of the credited lines, then the
+        receivable credit for the note's total. `figure` is the returns figure (the net credit untaxed,
+        the untaxed credit taxed)."""
+        return [*returns_legs(ctx, self, figure),
+                ledger.Line(ledger.account_by_number(ctx, AR)["id"], credit=total,
+                            party_id=self.customer["id"])]
+
     def posting_lines(self, ctx: Ctx) -> list[ledger.Line]:
-        return [ledger.Line(self.returns_account["id"], debit=self.total),
-                ledger.Line(ledger.account_by_number(ctx, AR)["id"], credit=self.total,
-                            party_id=self.customer["id"]), *self.stock_lines]
+        return [*self.income_lines(ctx, self.total, self.total), *self.stock_lines]
+
+
+def credit_tag_maps(ctx: Ctx, plan: CreditPlan) -> list[dict | None]:
+    """Each credited line's tags, in pick order, read back from the invoice line's stored set: a credit
+    note copies the tags of the invoice line it credits, so a credited tagged invoice nets to its true
+    figure by tag."""
+    sids = [cl.invoice_line.get("dimension_set_id") for cl in plan.lines]
+    named = dimensions.names_of(ctx, sids)
+    return [named[sid] if sid else None for sid in sids]
+
+
+def returns_legs(ctx: Ctx, plan: CreditPlan, figure) -> list[ledger.Line]:
+    """The note's returns debits: one per tag group of the credited lines in pick order, each its lines'
+    credited amounts, the last taking the difference when the amounts' sum differs from the figure. One
+    group keeps the figure, so an untagged credit stays today's single debit."""
+    maps = credit_tag_maps(ctx, plan)
+    if not any(maps):
+        return [ledger.Line(plan.returns_account["id"], debit=figure)]
+    keys = [tuple(sorted(m.items())) if m else () for m in maps]
+    order: list = []
+    sums: dict = {}
+    firsts: dict = {}
+    for n, (cl, key) in enumerate(zip(plan.lines, keys)):
+        if key not in sums:
+            order.append(key)
+            sums[key] = Decimal(0)
+            firsts[key] = n
+        sums[key] += to_decimal(cl.amount)
+    if len(order) == 1:
+        return [ledger.Line(plan.returns_account["id"], debit=figure, dimensions=maps[firsts[order[0]]])]
+    diff = to_decimal(figure) - sum(sums.values(), Decimal(0))
+    return [ledger.Line(plan.returns_account["id"],
+                        debit=sums[key] + (diff if k == len(order) - 1 else Decimal(0)),
+                        dimensions=maps[firsts[key]]) for k, key in enumerate(order)]
 
 
 def returns_account(ctx: Ctx) -> dict:
@@ -601,11 +729,12 @@ def _line_label(ctx: Ctx, n: int, ln: dict, item: dict, left: Decimal, sh_rate: 
             f"{fmt_qty(left)} still returnable")
 
 
-def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None]] | None,
+def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None, dict]] | None,
                 when: date) -> CreditPlan:
     """What a credit note takes back: each line against one invoice line (asked when the item is on several), at
     that line's rate, its amount allocated cumulatively; its stock back against the issues it left by, at their
-    cost; never more than the invoice still owes (no refund, no credit balance)."""
+    cost; never more than the invoice still owes (no refund, no credit balance). Each asked line carries the lot
+    and serial it named, or none."""
     if inv["status"] not in ("submitted", "partly_paid", "paid"):
         what = {"draft": "a draft, so nothing is owed on it", "cancelled": "cancelled",
                 "credited": "already credited in full"}.get(inv["status"], inv["status"])
@@ -619,13 +748,13 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
     items = items_by_id(ctx, {ln["item_id"] for _, ln in numbered})
     so_far = credited(ctx, [ln["id"] for _, ln in numbered])
     left = {ln["id"]: to_decimal(ln["quantity"]) - so_far[ln["id"]][0] for _, ln in numbered}
-    picked: list[tuple[int, dict, Decimal]] = []
+    picked: list[tuple[int, dict, Decimal, dict]] = []
     if asked is None:  # everything: every line in full, each against itself
-        picked = [(n, ln, left[ln["id"]]) for n, ln in numbered if left[ln["id"]] > 0]
+        picked = [(n, ln, left[ln["id"]], {}) for n, ln in numbered if left[ln["id"]] > 0]
         if not picked:
             raise Refusal(f"Everything on {inv['number']} has already been credited.", "nothing_to_credit")
     else:
-        for item, qty, line_no in asked:
+        for k, (item, qty, line_no, fields) in enumerate(asked):
             on = [(n, ln) for n, ln in numbered if ln["item_id"] == item["id"]]
             if not on:
                 raise Refusal(f"{inv['number']} has no {item['name']} on it.", "item_not_on_invoice")
@@ -640,20 +769,21 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
                               "Which line?", "invoice_line_ambiguous", options=labels, field="invoice_line",
                               choices=[{"label": lb, "ref": n} for lb, (n, _) in zip(labels, on)])
             n, ln = on[0]
+            refuse_unstocked_credit_fields(inv["number"], n, ln, fields, k)
             if qty > left[ln["id"]]:
                 raise Refusal(f"Line {n} of {inv['number']} has {fmt_qty(left[ln['id']])} of {item['name']} still "
                               f"to credit (of {fmt_qty(to_decimal(ln['quantity']))} invoiced), less than "
                               f"{fmt_qty(qty)}.", "over_credit")
             left[ln["id"]] -= qty
-            picked.append((n, ln, qty))
-    guard(ctx, [items[ln["item_id"]] for _, ln, _ in picked if sold_from_stock(ln)])
+            picked.append((n, ln, qty, fields))
+    guard(ctx, [items[ln["item_id"]] for _, ln, _, _ in picked if sold_from_stock(ln)])
     lines, read_set = [], []
     taken: dict[str, Decimal] = {}  # quantity this credit note already takes per invoice line (several asks)
     # per issue: the quantity this credit note takes back against it so far, their cost together, and the stock
     # service's preview of that whole quantity. Returns against one issue cost cumulatively, so a later part costs
     # the cumulative cost less the earlier parts', exactly as return_in will allocate them in order.
     against: dict[tuple[str, int], tuple[Decimal, Decimal, dict]] = {}
-    for n, ln, qty in picked:
+    for n, ln, qty, fields in picked:
         q_inv, l_amt = to_decimal(ln["quantity"]), to_decimal(ln["amount"])
         before_q = so_far[ln["id"]][0] + taken.get(ln["id"], ZERO)
         before_a = so_far[ln["id"]][1] + sum((c.amount for c in lines if c.invoice_line["id"] == ln["id"]), ZERO)
@@ -670,10 +800,12 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
                 if take <= 0:
                     continue
                 p.qty, need = take, need - take
+                p.lot, p.serial = fields.get("lot"), fields.get("serial")
                 out = stock(ctx, "preview_return", voucher_type="sales_credit_note", voucher="preview",
                             posting_date=when.isoformat(), original={"voucher": p.voucher_id, "line": p.stock_line},
-                            qty=fmt_qty(used + take))
+                            qty=fmt_qty(used + take), **named_fields(lot=p.lot, serial=p.serial))
                 p.cost = to_decimal(out["cost"]) - used_cost
+                p.card_rows = out.get("card_rows")
                 against[key] = (used + take, to_decimal(out["cost"]), out)
                 read_set += [tuple(r) for r in out["read_set"]]
                 parts.append(p)
@@ -737,13 +869,13 @@ def credit(ctx: Ctx, plan: CreditPlan, operation_key: str | None) -> dict:
         for p in cl.parts:
             out = stock(ctx, "return_in", voucher_type="sales_credit_note", voucher=cid,
                         posting_date=plan.when.isoformat(), original={"voucher": p.voucher_id, "line": p.stock_line},
-                        qty=fmt_qty(p.qty))
+                        qty=fmt_qty(p.qty), **named_fields(lot=p.lot, serial=p.serial))
             stock_lines += lines_of(out["ledger_lines"])
             ctx.conn.execute(t.credit_note_return.insert().values(
                 id=new_id(), company_id=ctx.company_id, credit_note_line_id=lid, currency=ctx.currency,
                 original_voucher_type=p.voucher_type, original_voucher_id=p.voucher_id, original_line=p.stock_line,
                 warehouse_id=p.warehouse, quantity=p.qty, cost=to_decimal(out["cost"]), stock_entry_id=out["entry_id"]))
-    lines = [*plan.posting_lines(ctx)[:2], *summed(stock_lines)]
+    lines = [*plan.income_lines(ctx, plan.total, plan.total), *summed(stock_lines)]
     ledger.post(ctx, plan.when, "sales_credit_note", cid, lines)
     res = ctx.conn.execute(t.invoice.update().where(
         t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],

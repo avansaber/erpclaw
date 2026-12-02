@@ -17,6 +17,7 @@ from pydantic import BeforeValidator, Field, WithJsonSchema, StringConstraints, 
 from sqlalchemy import exists, func, select
 
 from . import administration, models as m, opening_position, outbox, supplier_payments, supplier_payment_reversals as supplier_reversal
+from . import supplier_payment_service
 from .payables import paying_account
 from .catalogue import stock_item_creation_on
 from .common import Ctx, Refusal, audit, new_id, company_today, validate_time_zone
@@ -26,13 +27,32 @@ from .masters import (_core_words, _distance, _near, _norm, _same_name, create_i
                       find_supplier, master_page, suppliers)
 from .metrics import Metric, MetricResult, MetricRow, render
 from .periods import Period, fiscal_year_bounds, fiscal_year_of, period_for
-from .manifest import PUBLISHER, Capabilities, Events, Manifest, Source
+from .manifest import PUBLISHER, Capabilities, Manifest, Source
+from .core_declarations import ACCOUNT_ROLES, AREAS, OWED_SOURCES, POSTING_TYPES, RIGHTS, SERIES, SERVICES, TOOL_AREAS
 from .plugin_switch import LIST_PLUGINS, SWITCH_ON_PLUGIN, _check_can_enable
 from .plugins import REGISTRY, Plugin, call_service, enable_plugin, enabled_plugins
 from .textkey import text_key
 from .profit import PROFIT
 from .dimension_contracts import (ADD_DIMENSION_KIND, ADD_DIMENSION_VALUE, FREEZE_DIMENSION_VALUE, LIST_DIMENSIONS,
                                   LIST_TAGGED_LINES)
+from .units import ADD_UNIT, SET_ITEM_UNITS
+# The company, item and party actions live in their own modules; core re-exports every moved
+# name here, so no import elsewhere changes.
+from .company_contracts import (SET_UP_COMPANY, SET_COMPANY_PROFILE, SETUP, SET_UP_ALREADY, READY,
+                                DATE_ORDER_CHOICES, DATE_ORDER_LINE, SetUpCompany, _default_time_zone,
+                                _setup_currencies, _setup_plan, _year_text, preview_set_up, read_set_set_up,
+                                commit_set_up, SetCompanyProfile, PROFILE_COLUMNS, _profile_plan,
+                                preview_company_profile, read_set_company_profile, commit_company_profile)
+from .item_contracts import (ADD_ITEM, LIST_ITEMS, CHANGE_ITEM, Price, _no_float, _price_question, AddItem,
+                             _item_kind_unit, _item_plan, _stock_setup_call, _item_stock_plan, preview_add_item,
+                             read_set_add_item, commit_add_item, ChangeItem, list_items)
+from .party_contracts import (ADD_CUSTOMER, ADD_SUPPLIER, LIST_CUSTOMERS, LIST_SUPPLIERS, CHANGE_CUSTOMER,
+                              CHANGE_SUPPLIER, MASTER_PAGE_SIZE, ListMasters, _list_masters, list_customers,
+                              list_suppliers, AddCustomer, _customer_plan, preview_add_customer,
+                              read_set_add_customer, commit_add_customer, AddSupplier, _supplier_plan,
+                              preview_add_supplier, read_set_add_supplier, commit_add_supplier, ChangeParty,
+                              ChangeCustomer, ChangeSupplier, _change_plan, _preview_change, _read_set_change,
+                              _commit_change, _change_contract)
 from .unpaid_bills import UNPAID_BILLS
 from .setup import insert_standard_leaves, open_year
 
@@ -342,7 +362,6 @@ def _run_metric(ctx: Ctx, inp: GetMetric) -> Result:
 
 # ---------- the owner's own books: setup and masters ----------
 
-SETUP = "set_up_company"
 # The owner-facing wording that core says itself. Core keeps it here, by key, and reads no other
 # package's table.
 INTENT_PATTERNS = {
@@ -402,74 +421,13 @@ TEXT = {"en": {
     "service_item_not_stock": "{name} is a service item; nothing goes into stock.",
 }}
 LANGUAGE = "en"
-SET_UP_ALREADY = "These books are already set up."
 NOTHING_POSTED = "Nothing is posted."
-READY = ("Your books are ready. You can add your first customer, like 'add a customer called Acme Corp, "
-         "accounts@acme.example'. If your business already has money in the bank or customers who owe you, you can "
-         "record your opening balances next.")
-DATE_ORDER_CHOICES = (("03/04 is 3 April (day first)", "DMY"), ("03/04 is 4 March (month first)", "MDY"))
-DATE_ORDER_LINE = {"DMY": "Day first: 03/04 is 3 April", "MDY": "Month first: 03/04 is 4 March"}
 EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 QUOTES = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019"}
 
 
 def say(key: str, **kw) -> str:
     return TEXT[LANGUAGE][key].format(**kw)
-
-
-MASTER_PAGE_SIZE = 25
-
-
-class ListMasters(Input):
-    name_filter: str | None = Field(default=None, min_length=1, max_length=200,
-                                    description="Name or part of a name to filter the list.")
-    page: int = Field(default=1, ge=1, le=1000000,
-                      description="Page number requested by the owner; the first page is 1.")
-
-
-def _list_masters(ctx: Ctx, inp: ListMasters, what: str) -> Result:
-    plural = {"customer": "customers", "supplier": "suppliers", "item": "items"}[what]
-    total, rows = master_page(ctx, what, (inp.page - 1) * MASTER_PAGE_SIZE, MASTER_PAGE_SIZE, inp.name_filter)
-    lines = []
-    all_total = total
-    if total == 0 and inp.name_filter is not None:
-        all_total, _ = master_page(ctx, what, 0, 0)
-    if total == 0 and all_total:
-        lines.append(say("master_no_match", plural=plural, name_filter=inp.name_filter))
-        lines.append(say("master_all_one", what=what) if all_total == 1 else
-                     say("master_all", count=all_total, plural=plural))
-    elif total == 0:
-        lines.append(say("no_records", what=what))
-    elif not rows:
-        lines.append(say("master_empty_page", plural=plural))
-    else:
-        lines.append(say("master_page", plural_capitalised=plural.capitalize(), page=inp.page))
-    lines.append(say("master_total", plural=plural, count=total))
-    amounts = []
-    for row in rows:
-        if what == "item":
-            price = format(row["standard_rate"], "f")
-            lines.append(say("master_item", name=row["name"], price=price, currency=ctx.currency, unit=row["unit"]))
-            amounts.append(Amount("rate", row["name"], price, ctx.currency, kind="unit_price"))
-        else:
-            lines.append(say("master_name", name=row["name"]))
-    if not all_total:
-        lines.append(say("master_add", article="an" if what[0] in "aeiou" else "a", what=what))
-    elif inp.page * MASTER_PAGE_SIZE < total:
-        lines.append(say("master_more", next_page=inp.page + 1, what=what))
-    return Result("\n".join(lines), {"count": total, "page": inp.page}, amounts=amounts)
-
-
-def list_customers(ctx: Ctx, inp: ListMasters) -> Result:
-    return _list_masters(ctx, inp, "customer")
-
-
-def list_suppliers(ctx: Ctx, inp: ListMasters) -> Result:
-    return _list_masters(ctx, inp, "supplier")
-
-
-def list_items(ctx: Ctx, inp: ListMasters) -> Result:
-    return _list_masters(ctx, inp, "item")
 
 
 def resolution_field(kind: str, **how) -> dict:
@@ -490,16 +448,6 @@ def _unquoted(v: str | None) -> str | None:
     return v
 
 
-def _no_float(v):
-    if isinstance(v, (float, bool)):
-        raise ValueError("a price must be exact (text or integer), never floating point")
-    return v
-
-
-Price = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
-                  WithJsonSchema({"type": "string"})]
-
-
 def _token(*parts) -> str:
     return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
@@ -515,565 +463,8 @@ def _committed(ctx: Ctx, key: str) -> Result | None:
     return Result(r.get("text") or "", r.get("data") or {})
 
 
-class SetUpCompany(Input):
-    name: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=120, description="The business name.")
-    currency: Annotated[str | None, _mark("text")] = Field(
-        default=None, max_length=40, description="The 3-letter currency code for the books, e.g. EUR.")
-    country: Annotated[str | None, _mark("text")] = Field(
-        default=None, description="The 2-letter country code, only if the owner said it, e.g. US.")
-    fiscal_year_start_month: int | None = Field(
-        default=None, ge=1, le=12, description="The month the financial year starts, 1 to 12.")
-    date_order: Literal["DMY", "MDY"] | None = Field(
-        default=None, description="How dates are written: MDY or DMY.")
-    time_zone: str | None = Field(
-        default=None, max_length=64, description="The IANA time zone name for the books, e.g. UTC.")
-    books_start: dt.date | None = Field(
-        default=None, description="The first date the books cover, YYYY-MM-DD.")
-
-    @field_validator("name")
-    @classmethod
-    def _unquote(cls, v: str | None) -> str | None:
-        return _unquoted(v)
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        """Setting up the books posts nothing, so it takes no date."""
-        return True
-
-
-def _default_time_zone() -> str:
-    """The computer's zone when it can be read, else UTC. No new dependency."""
-    tz = (os.environ.get("TZ") or "").strip()
-    if tz:
-        try:
-            return validate_time_zone(tz)
-        except Refusal:
-            pass
-    try:
-        target = os.readlink("/etc/localtime")
-        marker = "zoneinfo/"
-        if marker in target:
-            try:
-                return validate_time_zone(target.split(marker, 1)[1])
-            except Refusal:
-                pass
-    except OSError:
-        pass
-    return "UTC"
-
-
-def _setup_currencies(ctx: Ctx) -> list[str]:
-    """Every supported book currency, sorted A to Z, from the currency table."""
-    return sorted(ctx.conn.execute(select(m.currency.c.code)).scalars())
-
-
-def _setup_plan(ctx: Ctx, inp: SetUpCompany) -> tuple[str, str, int, str, str, dt.date, list[int], str | None]:
-    """Resolve the set-up choices: missing values become defaults, then checks run. A field that was not sent
-    stays None on the input; the resolved values, the years to open and the country (uppercased, or None) come
-    back here for preview and commit."""
-    status = ctx.conn.execute(select(m.company.c.status).where(m.company.c.id == ctx.company_id)).scalar_one()
-    if status != "pending":
-        raise Refusal(SET_UP_ALREADY, "books_ready")
-    if not inp.name:
-        raise Refusal(say("setup_name_missing"), "setup_name_missing", field="name")
-    if not inp.currency:
-        codes = _setup_currencies(ctx)
-        currency_choices = [{"label": code, "ref": code} for code in codes]
-        raise Refusal(say("setup_currency_missing"), "setup_currency_missing", field="currency",
-                      options=codes, choices=currency_choices)
-    code = inp.currency.strip().upper()
-    known = ctx.conn.execute(select(m.currency.c.code).where(m.currency.c.code == code)).first()
-    if known is None:
-        codes = _setup_currencies(ctx)
-        currency_choices = [{"label": c, "ref": c} for c in codes]
-        raise Refusal(say("currency_not_supported", currency=code), "currency_not_supported",
-                      field="currency", options=codes, choices=currency_choices)
-    country = None
-    if inp.country is not None and inp.country.strip():
-        country = inp.country.strip().upper()
-        if len(country) != 2 or not country.isascii() or not country.isalpha():
-            raise Refusal("Give the country as a 2-letter code, e.g. US.", "country_bad", field="country")
-    month = inp.fiscal_year_start_month if inp.fiscal_year_start_month is not None else 1
-    order = inp.date_order if inp.date_order is not None else "MDY"
-    zone = inp.time_zone if inp.time_zone is not None else _default_time_zone()
-    zone = validate_time_zone(zone)
-    setup_dates = ctx.extra.setdefault("setup_dates", {})
-    if zone not in setup_dates:
-        setup_dates[zone] = company_today(zone)
-    today = setup_dates[zone]
-    books_start = inp.books_start if inp.books_start is not None else today
-    if books_start > today:
-        raise Refusal("The books cannot start in the future.", "future_date", field="books_start")
-    first = fiscal_year_of(books_start, month)
-    last = fiscal_year_of(today, month) + 1
-    years = list(range(first, last + 1))
-    return inp.name, code, month, order, zone, books_start, years, country
-
-
-def _year_text(start_month: int) -> str:
-    """"1 April to 31 March": the year's first and last day, by month (February's last day changes with the year)."""
-    last = start_month - 1 or 12
-    end = "the end of February" if last == 2 else f"{calendar.monthrange(2001, last)[1]} {calendar.month_name[last]}"
-    return f"1 {calendar.month_name[start_month]} to {end}"
-
-
-def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
-    name, code, month, order, zone, books_start, years, country = _setup_plan(ctx, inp)
-    if country == "US":
-        _check_can_enable(ctx.conn, "usa")
-    account_count = ctx.conn.execute(select(func.count()).select_from(m.account).where(
-        m.account.c.company_id == ctx.company_id)).scalar_one()
-    # the card's Company line and currency are the books being set up (approvals._preview reads them from ctx)
-    ctx.company_name, ctx.currency = name, code
-    opened = " and ".join(f"FY {fy} ({s.day} {s:%b %Y} to {e.day} {e:%b %Y})"
-                          for fy, (s, e) in ((fy, fiscal_year_bounds(fy, month)) for fy in years))
-    sh = Shown(code)
-    currency_name = ctx.conn.execute(select(m.currency.c.name).where(m.currency.c.code == code)).scalar_one()
-    sh.line("Currency", f"{currency_name} ({code}). This can't be changed after your first posting.")
-    sh.line("Country", country or "not given")
-    if country == "US":
-        sh.line("Chart", "US chart: about 60 accounts")
-        sh.line("Tax", "Checked state rates are seeded; unchecked rates wait for a hand check")
-    sh.line("Financial year", _year_text(month))
-    sh.line("Years opened", f"{opened}, twelve monthly periods each. Earlier years open only when you add opening "
-                            "balances.")
-    sh.line("Dates", DATE_ORDER_LINE[order])
-    sh.line("Time zone", zone)
-    # the chart the commit will lay, not the 6 pending groups: 28 for the standard chart, about 60 for the US one
-    chart_count = "about 60" if country == "US" else "28"
-    sh.book(f"Your chart of accounts: {chart_count} accounts for a small business (bank, receivables, sales, cost of "
-            "goods, and the rest); more are added when you need them.")
-    sh.book(NOTHING_POSTED)
-    if inp.fiscal_year_start_month is None:
-        sh.filled("fiscal_year_start_month", str(month), "standard",
-                  f"{month}: you did not send fiscal_year_start_month, and the standard value is {month}.")
-    if inp.date_order is None:
-        sh.filled("date_order", order, "standard",
-                  f"{order}: you did not send date_order, and the standard value is {order}.")
-    if inp.time_zone is None:
-        sh.filled("time_zone", zone, "computer",
-                  f"{zone}: you did not send time_zone, so {zone} is used.")
-    if inp.books_start is None:
-        sh.filled("books_start", books_start.isoformat(), "today",
-                  f"{books_start.isoformat()}: you did not send books_start, so today is used.")
-    sh.title("Set up your books")
-    return Preview(sh.card(), _token(ctx.company_id, name, code, month, order, zone, books_start.isoformat(),
-                                     *years, "account_count", account_count, "country", country or "none"))
-
-
-def read_set_set_up(ctx: Ctx, inp: SetUpCompany) -> list[tuple[str, str]]:
-    return [("company", ctx.company_id)]
-
-
-def commit_set_up(ctx: Ctx, inp: SetUpCompany, key: str) -> Result:
-    """A compare-and-set on `pending`: one setup commits, a second finds the books ready and changes nothing."""
-    name, code, month, order, zone, books_start, years, country = _setup_plan(ctx, inp)
-    c = m.company
-    done = ctx.conn.execute(c.update().where(c.c.id == ctx.company_id, c.c.status == "pending").values(
-        name=name, functional_currency=code, fiscal_year_start_month=month, date_order=order, time_zone=zone, status="ready"))
-    if done.rowcount != 1:
-        raise Refusal(SET_UP_ALREADY, "books_ready")
-    for fy in years:
-        open_year(ctx.conn, ctx.company_id, fy, month)
-    if country == "US":
-        enable_plugin(ctx.conn, "usa")
-        call_service(ctx, "core", "usa.seed_us_books", {})
-    else:
-        insert_standard_leaves(ctx.conn, ctx.company_id)
-    audit(ctx, SETUP, "company", ctx.company_id, detail={"name": name, "currency": code, "fiscal_year_start_month": month,
-                                                          "date_order": order, "time_zone": zone, "fiscal_years": years,
-                                                          "books_start": books_start.isoformat(),
-                                                          "country": country})
-    return Result(READY, {"name": name})
-
-
-class AddCustomer(Input):
-    name: Annotated[str, _mark("text")] = Field(
-        min_length=1, max_length=200, description="The customer's name.")
-    email: Annotated[str | None, _mark("text")] = Field(
-        default=None, max_length=200, description="The customer's email address.")
-    city: Annotated[str | None, _mark("text")] = Field(
-        default=None, max_length=100, description="The customer's city.")
-    new_customer: bool | None = Field(
-        default=None, description="True adds as a new customer when a similar name exists; false refuses if one exists.")
-
-    @field_validator("name")
-    @classmethod
-    def _unquote(cls, v: str | None) -> str | None:
-        return _unquoted(v)
-
-    @field_validator("email")
-    @classmethod
-    def _address(cls, v: str | None) -> str | None:
-        if v is not None and not EMAIL.match(v):
-            raise ValueError("an email address is like name@example.com")
-        return v
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        """Adding a customer posts nothing, so it takes no date."""
-        return True
-
-
-def _customer_plan(ctx: Ctx, inp: AddCustomer) -> dict | None:
-    """An exact duplicate (the same name once normalised) refused; a near one is shown on the card. Returns the near
-    customer, if any."""
-    rows = customers(ctx)
-    same = [r for r in rows if _same_name(inp.name, r["name"], False)]
-    if same:
-        raise Refusal(say("customer_exists", name=same[0]["name"]), "customer_exists")
-    near = _near(rows, inp.name)
-    if not near:
-        return None
-    r = near[0]
-    if inp.new_customer is False:
-        raise Refusal(say("customer_exists", name=r["name"]), "customer_exists")
-    return r
-
-
-def preview_add_customer(ctx: Ctx, inp: AddCustomer) -> Preview:
-    near = _customer_plan(ctx, inp)
-    sh = Shown(ctx.currency)
-    sh.line("Name", inp.name)
-    sh.line("Email", inp.email or "none given")
-    sh.line("City", inp.city or "none given")
-    if near is not None:
-        sh.warning(f"{near['name']} is already a customer; this adds {inp.name} as another one.")
-    sh.book(NOTHING_POSTED)
-    sh.title("Add a customer")
-    return Preview(sh.card(), _token(inp.name, inp.email, inp.city, near and near["id"]))
-
-
-def read_set_add_customer(ctx: Ctx, inp: AddCustomer) -> list[tuple[str, str]]:
-    return [("company", ctx.company_id)]
-
-
-def commit_add_customer(ctx: Ctx, inp: AddCustomer, key: str) -> Result:
-    _customer_plan(ctx, inp)
-    pid = create_party(ctx, "customer", inp.name, inp.email, inp.city)
-    audit(ctx, "add_customer", "party", pid, detail={"name": inp.name, "email": inp.email, "city": inp.city})
-    return Result(f"Added {inp.name} as a customer.", {"name": inp.name})
-
-
-class AddSupplier(Input):
-    name: Annotated[str, _mark("text")] = Field(
-        min_length=1, max_length=200, description="The supplier's name.")
-    email: Annotated[str | None, _mark("text")] = Field(
-        default=None, max_length=200, description="The supplier's email address.")
-    city: Annotated[str | None, _mark("text")] = Field(
-        default=None, max_length=100, description="The supplier's city.")
-    new_supplier: bool | None = Field(
-        default=None, description="True adds as a new supplier when a similar name exists; false refuses if one exists.")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _required_name(cls, data):
-        if isinstance(data, dict):
-            name = data.get("name")
-            if isinstance(name, str):
-                name = name.strip()
-                if len(name) >= 2 and QUOTES.get(name[0]) == name[-1]:
-                    name = name[1:-1].strip()
-            if name is None or name == "":
-                raise Refusal("Which supplier?", "supplier_missing")
-        return data
-
-    @field_validator("name")
-    @classmethod
-    def _unquote(cls, v: str) -> str:
-        return _unquoted(v)
-
-    @field_validator("email")
-    @classmethod
-    def _address(cls, v: str | None) -> str | None:
-        return AddCustomer._address(v)
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        """Adding a supplier posts nothing, so it takes no date."""
-        return True
-
-
-def _supplier_plan(ctx: Ctx, inp: AddSupplier) -> dict | None:
-    """Refuse an exact duplicate; a near name is shown on the card."""
-    rows = suppliers(ctx)
-    same = [r for r in rows if _same_name(inp.name, r["name"], False)]
-    if same:
-        raise Refusal(say("supplier_exists", name=same[0]["name"]), "supplier_exists")
-    near = _near(rows, inp.name)
-    if not near:
-        return None
-    r = near[0]
-    if inp.new_supplier is False:
-        raise Refusal(say("supplier_exists", name=r["name"]), "supplier_exists")
-    return r
-
-
-def preview_add_supplier(ctx: Ctx, inp: AddSupplier) -> Preview:
-    near = _supplier_plan(ctx, inp)
-    sh = Shown(ctx.currency)
-    sh.line("Name", inp.name)
-    sh.line("Email", inp.email or "none given")
-    sh.line("City", inp.city or "none given")
-    if near is not None:
-        sh.warning(f"{near['name']} is already a supplier; this adds {inp.name} as another one.")
-    sh.book("Nothing in the books changes.")
-    sh.title("Add a supplier")
-    return Preview(sh.card(), _token(inp.name, inp.email, inp.city, near and near["id"]))
-
-
-def read_set_add_supplier(ctx: Ctx, inp: AddSupplier) -> list[tuple[str, str]]:
-    return [("company", ctx.company_id)]
-
-
-def commit_add_supplier(ctx: Ctx, inp: AddSupplier, key: str) -> Result:
-    _supplier_plan(ctx, inp)
-    pid = create_party(ctx, "supplier", inp.name, inp.email, inp.city)
-    audit(ctx, "add_supplier", "party", pid, detail={"name": inp.name, "email": inp.email, "city": inp.city})
-    return Result(f"Added {inp.name} as a supplier.", {"name": inp.name})
-
-
-class SetCompanyProfile(Input):
-    """The company's own address and contact for the documents: every
-    field left out keeps its stored value, so the card shows the profile the
-    books will hold."""
-    address_line1: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=200, description="The first line of the company's address.")
-    address_line2: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=200, description="The second line of the company's address.")
-    city: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=100, description="The company's city.")
-    postcode: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=20, description="The company's postcode.")
-    country: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1,
-        description="The 2-letter country code, e.g. US. The invoice PDF is US Letter for US, A4 elsewhere.")
-    email: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=200, description="The company's email address.")
-    phone: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=40, description="The company's phone number.")
-    tax_number: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=60, description="The company's tax number.")
-
-    @field_validator("email")
-    @classmethod
-    def _address(cls, v: str | None) -> str | None:
-        if v is not None and not EMAIL.match(v):
-            raise ValueError("an email address is like name@example.com")
-        return v
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        """Setting the company profile posts nothing, so it takes no date."""
-        return True
-
-
-PROFILE_COLUMNS = ("address_line1", "address_line2", "city", "postcode", "country", "email", "phone",
-                   "tax_number")
-
-
-def _profile_plan(ctx: Ctx, inp: SetCompanyProfile) -> dict:
-    """The profile the books will hold: each sent field stripped (the country
-    uppercased to its 2-letter code, as at setup), each missing field kept."""
-    current = dict(ctx.conn.execute(select(m.company).where(
-        m.company.c.id == ctx.company_id)).mappings().one())
-    resolved = {column: current[column] for column in PROFILE_COLUMNS}
-    for column in PROFILE_COLUMNS:
-        sent = getattr(inp, column)
-        if sent is None:
-            continue
-        sent = sent.strip()
-        if not sent:
-            raise Refusal(f"The company {column.replace('_', ' ')} must not be blank.",
-                          "invalid_field", field=column)
-        resolved[column] = sent
-    if resolved["country"] is not None:
-        country = resolved["country"].strip().upper()
-        if len(country) != 2 or not country.isascii() or not country.isalpha():
-            raise Refusal("Give the country as a 2-letter code, e.g. US.", "country_bad", field="country")
-        resolved["country"] = country
-    return resolved
-
-
-def preview_company_profile(ctx: Ctx, inp: SetCompanyProfile) -> Preview:
-    resolved = _profile_plan(ctx, inp)
-    sh = Shown(ctx.currency)
-    address = "; ".join(part for part in (resolved["address_line1"], resolved["address_line2"]) if part)
-    sh.line("Address", address or "not given")
-    sh.line("City", resolved["city"] or "not given")
-    sh.line("Postcode", resolved["postcode"] or "not given")
-    sh.line("Country", resolved["country"] or "not given")
-    sh.line("Email", resolved["email"] or "not given")
-    sh.line("Phone", resolved["phone"] or "not given")
-    sh.line("Tax number", resolved["tax_number"] or "not given")
-    sh.book(NOTHING_POSTED)
-    sh.title("Set the company profile")
-    return Preview(sh.card(), _token(ctx.company_id, *(resolved[column] for column in PROFILE_COLUMNS)))
-
-
-def read_set_company_profile(ctx: Ctx, inp: SetCompanyProfile) -> list[tuple[str, str]]:
-    return [("company", ctx.company_id)]
-
-
-def commit_company_profile(ctx: Ctx, inp: SetCompanyProfile, key: str) -> Result:
-    resolved = _profile_plan(ctx, inp)
-    c = m.company
-    ctx.conn.execute(c.update().where(c.c.id == ctx.company_id).values(
-        address_line1=resolved["address_line1"], address_line2=resolved["address_line2"],
-        city=resolved["city"], postcode=resolved["postcode"], country=resolved["country"],
-        email=resolved["email"], phone=resolved["phone"], tax_number=resolved["tax_number"]))
-    audit(ctx, "set_company_profile", "company", ctx.company_id, detail=dict(resolved))
-    return Result(f"Saved the company profile of {ctx.company_name}.", {"name": ctx.company_name})
-
-
-
-class ChangeParty(Input):
-    name: Annotated[str | None, _mark("text")] = Field(default=None, min_length=1, max_length=200,
-        description="The new name, if changed.")
-    email: Annotated[str | None, _mark("text")] = Field(default=None, min_length=1, max_length=200,
-        description="The new email, if changed.")
-    city: Annotated[str | None, _mark("text")] = Field(default=None, min_length=1, max_length=100,
-        description="The new city, if changed.")
-
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value):
-        return _unquoted(value) if value is not None else None
-
-    @field_validator("email")
-    @classmethod
-    def _email(cls, value):
-        return AddCustomer._address(value)
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        return True
-
-
-class ChangeCustomer(ChangeParty):
-    customer: Annotated[str, _mark("text")] = Field(min_length=1, max_length=200,
-        description="The name of the customer to change.")
-    new_customer: bool | None = Field(
-        default=None, description="True renames to a new customer when a similar name exists; false refuses if one exists.")
-
-
-class ChangeSupplier(ChangeParty):
-    supplier: Annotated[str, _mark("text")] = Field(min_length=1, max_length=200,
-        description="The name of the supplier to change.")
-    new_supplier: bool | None = Field(
-        default=None, description="True renames to a new supplier when a similar name exists; false refuses if one exists.")
-
-
-class ChangeItem(Input):
-    item: Annotated[str, _mark("text")] = Field(min_length=1, max_length=200,
-        description="The name of the item to change.")
-    name: Annotated[str, _mark("text")] = Field(min_length=1, max_length=200,
-        description="The new name.")
-    new_item: bool | None = Field(
-        default=None, description="True renames to a new item when a similar name exists; false refuses if one exists.")
-
-    @field_validator("name")
-    @classmethod
-    def _name(cls, value):
-        return _unquoted(value)
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        return True
-
-
-def _change_plan(ctx, inp, what):
-    row = {"customer": find_customer, "supplier": find_supplier, "item": find_item}[what](ctx, getattr(inp, what))
-    fields = ("name",) if what == "item" else ("name", "email", "city")
-    changes = {field: getattr(inp, field) for field in fields
-               if getattr(inp, field) is not None and getattr(inp, field) != row[field]}
-    if not any(getattr(inp, field) is not None for field in fields):
-        raise Refusal(say("change_missing"), "change_missing")
-    near_record = None
-    if "name" in changes:
-        rows = (customers(ctx) if what == "customer" else suppliers(ctx) if what == "supplier" else
-                [dict(r) for r in ctx.conn.execute(select(m.item).where(
-                    m.item.c.company_id == ctx.company_id)).mappings()])
-        rows = [r for r in rows if r["id"] != row["id"]]
-        plural = what == "item"
-        same = [r for r in rows if _same_name(inp.name, r["name"], plural)]
-        if same:
-            raise Refusal(say(what + "_exists", name=same[0]["name"]), what + "_exists")
-        near = _near(rows, inp.name, plural=plural)
-        if near:
-            r = near[0]
-            answer = getattr(inp, "new_" + what)
-            if answer is False:
-                raise Refusal(say(what + "_exists", name=r["name"]), what + "_exists")
-            near_record = r
-    return row, changes, near_record
-
-
-def _preview_change(ctx, inp, what):
-    row, changes, near = _change_plan(ctx, inp, what)
-    sh = Shown(ctx.currency)
-    sh.title(say("change_title", what=what))
-    label = row["name"]
-    if what == "customer":
-        label = customer_label(ctx, row)
-    elif what == "supplier":
-        words, name = _core_words(row["name"]), _norm(row["name"])
-        if any(other["id"] != row["id"] and
-               (words & _core_words(other["name"]) or _distance(name, _norm(other["name"])) <= 2)
-               for other in suppliers(ctx)):
-            location = row.get("city") or row.get("email") or say("change_no_location")
-            label = f"{label} ({location})"
-    sh.line(say("change_" + what + "_label"), label)
-    for field, value in changes.items():
-        sh.line(field.title(), f"{row[field] or say('change_none')} → {value}")
-    if "name" in changes and what != "item":
-        sh.warning(say("change_name_warning"))
-    if "email" in changes:
-        sh.warning(say("change_email_warning"))
-    if near is not None:
-        article = "an" if what == "item" else "a"
-        sh.warning(f"{near['name']} is already {article} {what}; this renames {row['name']} to {inp.name} as another one.")
-    sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(row["id"], json.dumps(changes, sort_keys=True),
-                                     *(row[field] for field in changes)))
-
-
-def _read_set_change(ctx, inp, what):
-    row, _, _ = _change_plan(ctx, inp, what)
-    return [("item" if what == "item" else "party", row["id"])]
-
-
-def _commit_change(ctx, inp, key, what):
-    row, changes, _ = _change_plan(ctx, inp, what)
-    if what == "item":
-        if changes:
-            ctx.conn.execute(m.item.update().where(m.item.c.company_id == ctx.company_id,
-                m.item.c.id == row["id"]).values(name=changes["name"]))
-        table = "item"
-    else:
-        values = dict(changes)
-        if "city" in values:
-            values["city_key"] = text_key(values["city"])
-        if values:
-            ctx.conn.execute(m.party.update().where(m.party.c.company_id == ctx.company_id,
-                m.party.c.id == row["id"]).values(name=values.get("name", row["name"]), email=values.get("email", row["email"]),
-                         city=values.get("city", row["city"]), city_key=values.get("city_key", row["city_key"])))
-        table = "party"
-    detail = {field: {"old": row[field], "new": value} for field, value in changes.items()}
-    if "city" in changes:
-        detail["city_key"] = {"old": row["city_key"], "new": text_key(changes["city"])}
-    audit(ctx, "change_" + what, table, row["id"], detail=detail)
-    return Result(say("change_done", what=what), {"name": changes.get("name", row["name"])})
-
-
 # These three are offered to the model only when the owner's words name a change.
 OFFERED_WHEN_NAMED = frozenset({"change_customer", "change_supplier", "change_item"})
-
-
-def _change_contract(what, model):
-    return WriteContract("change_" + what, "core", "write",
-        f"Change the {what}.", model,
-        preview=lambda ctx, inp: _preview_change(ctx, inp, what),
-        commit=lambda ctx, inp, key: _commit_change(ctx, inp, key, what),
-        read_set=lambda ctx, inp: _read_set_change(ctx, inp, what), find_by_operation_key=_committed,
-        plain=f"change {what}s",
-        planned_name=f"changing a {what}", moves_money=False,
-        no_date_reason={"en": f"changing a {what} posts nothing."})
 
 
 class AddCashAccount(Input):
@@ -1123,200 +514,6 @@ def commit_add_cash_account(ctx: Ctx, inp: AddCashAccount, key: str) -> Result:
     detail = {"name": "Cash on Hand", "number": number}
     audit(ctx, "add_cash_account", "account", aid, detail=detail)
     return Result(f"Added {number} Cash on Hand.", detail)
-
-
-def _price_question(ctx: Ctx, args: dict) -> tuple[str, list[str]]:
-    return say("item_price_missing", name=args.get("name") or "it"), []
-
-
-class AddItem(Input):
-    name: Annotated[str, _mark("text")] = Field(
-        min_length=1, max_length=200, description="The item's name.")
-    unit: Annotated[str | None, _mark("text")] = Field(
-        default=None, min_length=1, max_length=20,
-        description="The unit it is sold in, e.g. each, hour, meter.")
-    price: Annotated[Price | None, _mark("figure", ask=_price_question)] = Field(
-        default=None, description="The selling price as exact decimal text, e.g. 25.00.")
-    kind: Literal["service", "stock"] | None = Field(
-        default=None, description="service or stock.")
-    valuation_method: Literal["fifo", "moving_average"] | None = Field(
-        default=None, description="fifo or moving_average, required for stock.")
-    warehouse: str | None = Field(
-        default=None, max_length=200, description="The warehouse name as stored.")
-    inventory_account: str | None = Field(
-        default=None, max_length=20, description="The inventory account number.")
-    new_item: bool | None = Field(
-        default=None, description="True adds as a new item when a similar name exists; false refuses if one exists.")
-
-    @field_validator("name")
-    @classmethod
-    def _unquote(cls, v: str | None) -> str | None:
-        return _unquoted(v)
-
-    def takes_no_date(self, ctx: Ctx) -> bool:
-        """Adding an item posts nothing, so it takes no date."""
-        return True
-
-
-def _item_kind_unit(inp: AddItem) -> tuple[str, str]:
-    """The resolved kind and unit: missing values become their standard defaults. The input stays None when not
-    sent; the preview and the commit both call this."""
-    kind = inp.kind if inp.kind is not None else "service"
-    unit = inp.unit if inp.unit is not None else "each"
-    return kind, unit
-
-
-def _item_plan(ctx: Ctx, inp: AddItem) -> dict | None:
-    """An exact duplicate refused; a near name is shown on the card. Missing kind and unit default."""
-    rows = [dict(r) for r in ctx.conn.execute(select(m.item).where(m.item.c.company_id == ctx.company_id)).mappings()]
-    same = [r for r in rows if _same_name(inp.name, r["name"], True)]
-    if same:
-        raise Refusal(say("item_exists", name=same[0]["name"]), "item_exists")
-    near = (_near(rows, inp.name, plural=True) or [None])[0]
-    if near is not None and inp.new_item is False:
-        raise Refusal(say("item_exists", name=near["name"]), "item_exists")
-    kind, _unit = _item_kind_unit(inp)
-    if kind == "service" and any(v is not None for v in
-                                 (inp.valuation_method, inp.warehouse, inp.inventory_account)):
-        raise Refusal("A valuation method and warehouse apply only to goods kept in stock.",
-                      "stock_fields_for_service")
-    if inp.price is None:
-        raise Refusal(say("item_price_missing", name=inp.name), "item_price_missing", field="price")
-    return near
-
-
-def _stock_setup_call(ctx: Ctx, name: str, args: dict) -> dict:
-    """Stock owns its tables and authority; core consumes only its declared setup services."""
-    try:
-        return call_service(ctx, "core", "stock." + name, args)
-    except Refusal as rf:
-        if rf.code == "plugin_not_enabled":
-            raise Refusal("Keeping stock isn't switched on in these books.", rf.code) from None
-        if name == "preview_create_warehouse" and rf.code == "account_ambiguous":
-            # Stock's refs are account numbers. Bind the consumer field, then
-            # resolve its number to a company-scoped core id before the next call.
-            data = {**rf.data, "field": "inventory_account"}
-            raise Refusal(rf.message, rf.code, rf.options, rf.capability, **data) from None
-        raise
-
-
-def _item_stock_plan(ctx: Ctx, inp: AddItem) -> dict | None:
-    kind, _unit = _item_kind_unit(inp)
-    if kind != "stock":
-        return None
-    warehouses = _stock_setup_call(ctx, "list_warehouses", {})["warehouses"]
-    if inp.valuation_method is None:
-        raise Refusal("How should these goods be valued? FIFO uses the oldest stock's cost first; moving average "
-                      "uses the average cost of the stock on hand.", "valuation_method_missing",
-                      options=["FIFO", "Moving average"], field="valuation_method",
-                      choices=[{"label": "FIFO", "ref": "fifo"},
-                               {"label": "Moving average", "ref": "moving_average"}])
-    chosen = None
-    if inp.warehouse is not None:
-        chosen = next((row for row in warehouses if _norm(row["name"]) == _norm(inp.warehouse)), None)
-        if chosen is None and (warehouses or _norm(inp.warehouse) != _norm("Main Warehouse")):
-            choices = [{"label": row["name"], "ref": row["name"]} for row in warehouses] or [
-                {"label": "Create Main Warehouse", "ref": "Main Warehouse"}]
-            raise Refusal("Which warehouse should this item use?", "warehouse_unknown",
-                          options=[c["label"] for c in choices], field="warehouse", choices=choices)
-    elif len(warehouses) == 1:
-        chosen = warehouses[0]
-    elif len(warehouses) > 1:
-        choices = [{"label": row["name"], "ref": row["name"]} for row in warehouses]
-        raise Refusal("Which warehouse should this item use?", "warehouse_ambiguous",
-                      options=[c["label"] for c in choices], field="warehouse", choices=choices)
-    create = None
-    read_set = []
-    if chosen is None:
-        args = {"name": "Main Warehouse", "company_default": True}
-        if inp.inventory_account is not None:
-            account = ctx.conn.execute(select(m.account).where(
-                m.account.c.company_id == ctx.company_id,
-                m.account.c.number == inp.inventory_account)).mappings().first()
-            if account is None:
-                # Reuse the producer's current account choices. Even if just one
-                # remains, ask it explicitly rather than replacing the stale choice.
-                available = _stock_setup_call(ctx, "preview_create_warehouse", args)["account"]
-                label = f"{available['number']} {available['name']}"
-                raise Refusal("Choose an inventory account from these books.", "account_unknown",
-                              options=[label], field="inventory_account",
-                              choices=[{"label": label, "ref": available["number"]}])
-            args["account"] = account["id"]
-        create = _stock_setup_call(ctx, "preview_create_warehouse", args)
-        read_set.extend(create["read_set"])
-    elif inp.inventory_account is not None:
-        raise Refusal("An existing warehouse already has its inventory account.", "warehouse_account_fixed")
-    stock_args = {"method": inp.valuation_method}
-    if chosen is not None:
-        stock_args["default_warehouse"] = chosen["warehouse"]
-    checked = _stock_setup_call(ctx, "preview_make_stock_item", stock_args)
-    read_set.extend(checked["read_set"])
-    return {"warehouse": chosen, "create": create, "method": checked["method"], "read_set": read_set}
-
-
-def preview_add_item(ctx: Ctx, inp: AddItem) -> Preview:
-    near = _item_plan(ctx, inp)
-    stock = _item_stock_plan(ctx, inp)
-    kind, unit = _item_kind_unit(inp)
-    sh = Shown(ctx.currency)
-    sh.line("Item", inp.name)
-    sh.line("Kind", "goods kept in stock" if stock else "a service, not kept in stock")
-    sh.line("Unit", unit)
-    sh.line("Selling price", f"{sh.unit_price(inp.price)} {ctx.currency} per {unit}")
-    if stock:
-        sh.line("Valuation method", "FIFO" if stock["method"] == "fifo" else "Moving average")
-        if stock["create"]:
-            new = stock["create"]
-            sh.line("Warehouse", f"Create {new['name']} as the company's default warehouse")
-            sh.line("Inventory account", f"{new['account']['number']} {new['account']['name']}")
-        else:
-            sh.line("Warehouse", stock["warehouse"]["name"])
-        sh.book("Stock: none yet. Receive or count stock to add some.")
-    if near is not None:
-        sh.warning(f"{near['name']} is already an item; this adds {inp.name} as another one.")
-    if inp.unit is None:
-        sh.filled("unit", unit, "standard",
-                  f"{unit}: you did not send unit, and the standard value is {unit}.")
-    if inp.kind is None:
-        sh.filled("kind", kind, "standard",
-                  f"{kind}: you did not send kind, and the standard value is {kind}.")
-    if stock is not None and inp.warehouse is None:
-        name = stock["create"]["name"] if stock["create"] else stock["warehouse"]["name"]
-        sh.filled("warehouse", name, "only_one",
-                  f"{name}: you did not name a warehouse, and it is the only one.")
-    sh.book(NOTHING_POSTED)
-    sh.title("Add an item")
-    return Preview(sh.card(), _token(inp.name, unit, inp.price, near and near["id"], kind,
-                                    json.dumps(stock, sort_keys=True)))
-
-
-def read_set_add_item(ctx: Ctx, inp: AddItem) -> list[tuple[str, str]]:
-    stock = _item_stock_plan(ctx, inp)
-    return [("company", ctx.company_id)] + ([tuple(row) for row in stock["read_set"]] if stock else [])
-
-
-def commit_add_item(ctx: Ctx, inp: AddItem, key: str) -> Result:
-    _item_plan(ctx, inp)
-    stock = _item_stock_plan(ctx, inp)  # approval already recomputed the same plan/token under the company lock
-    kind, unit = _item_kind_unit(inp)
-    iid = create_item(ctx, inp.name, inp.price, unit)
-    if stock:
-        if stock["create"]:
-            new = stock["create"]
-            warehouse = _stock_setup_call(ctx, "create_warehouse", {
-                "name": new["name"], "account": new["account"]["account"],
-                "company_default": new["company_default"]})["warehouse"]
-        else:
-            warehouse = stock["warehouse"]["warehouse"]
-        _stock_setup_call(ctx, "make_stock_item", {
-            "item": iid, "method": stock["method"], "default_warehouse": warehouse})
-    audit(ctx, "add_item", "item", iid, detail={"name": inp.name, "unit": unit, "price": str(inp.price),
-                                              "kind": kind})
-    suffix = " Stock: none yet. Receive or count stock to add some." if stock else ""
-    sh = Shown(ctx.currency)
-    price = sh.unit_price(inp.price, "rate", inp.name)
-    return Result(f"I added {inp.name} at {price} {ctx.currency} per {unit}." + suffix,
-                  {"name": inp.name}, figures=[price], amounts=sh.amounts)
 
 
 def _supplier_payment_number(ctx: Ctx, said: str) -> str:
@@ -1600,20 +797,23 @@ MANIFEST = Manifest(
                supplier_reversal.NAME: "write", opening_position.NAME: "write", "pay_supplier": "write",
                "switch_on_plugin": "write", "list_plugins": "read", "add_dimension_kind": "write",
                "add_dimension_value": "write", "freeze_dimension_value": "write", "list_dimensions": "read",
-               "list_tagged_lines": "read"},
-    calls=[], events=Events(emits=[], consumes=[]), slots={},
+               "list_tagged_lines": "read", "add_unit": "write", "set_item_units": "write"},
+    calls=[], slots={},
     voucher_types=["journal", "opening", "year_end_close", "supplier_payment"], capabilities=Capabilities(network=[], files=[]),
     metrics=["receivables", "payables", "profit", "unpaid_bill_count"],
     uses=["stock.plan_position_stock?", "stock.write_position_stock?", "stock.list_warehouses?", "stock.preview_create_warehouse?", "stock.create_warehouse?",
           "stock.preview_make_stock_item?", "stock.make_stock_item?",
           "currency.lookup_rate?", "currency.convert?", "usa.seed_us_books?", "bank.default_account?",
           "bank.unlink_voucher?"],
+    plugin_contract="plugin/5", areas=AREAS, tool_areas=TOOL_AREAS, series=SERIES,
+    posting_types=POSTING_TYPES, rights=RIGHTS, account_roles=ACCOUNT_ROLES,
+    owed_sources=OWED_SOURCES, services=SERVICES,
 )
 
 PLUGIN = Plugin(
     manifest=MANIFEST, kind="core",
-    contracts=[_change_contract("customer", ChangeCustomer), _change_contract("supplier", ChangeSupplier),
-               _change_contract("item", ChangeItem), Contract("get_metric", "core", "read",
+    contracts=[CHANGE_CUSTOMER, CHANGE_SUPPLIER,
+               CHANGE_ITEM, Contract("get_metric", "core", "read",
                         "Get a business figure (money owed, sales, top customers, invoice counts) for a period. "
                         "Use this for every figure; never calculate figures yourself.",
                         GetMetric, run=_run_metric, schema_hook=_metric_hook, amounts=("value", "row"), planned=None,
@@ -1623,33 +823,10 @@ PLUGIN = Plugin(
                              find_by_operation_key=_committed, read_set=lambda ctx, inp: [],
                              plain="choose a hosted model", moves_money=False,
                              no_date_reason={"en": "Choosing a hosted model posts nothing."}),
-               WriteContract(SETUP, "core", "write",
-                             "Set up the owner's new books: the business name and the 3-letter currency code. "
-                             "Missing values use standard defaults shown on the card.",
-                             SetUpCompany, preview=preview_set_up, commit=commit_set_up,
-                             find_by_operation_key=_committed, read_set=read_set_set_up,
-                             plain="set up your books", planned_name="setting up your books", moves_money=False,
-                             no_date_reason={"en": "setting up your books posts nothing."}),
-               WriteContract("set_company_profile", "core", "write",
-                             "Set the company's own address, contact and tax number for the documents. "
-                             "A field left out keeps its stored value.",
-                             SetCompanyProfile, preview=preview_company_profile, commit=commit_company_profile,
-                             find_by_operation_key=_committed, read_set=read_set_company_profile,
-                             plain="set the company profile", planned_name="setting the company profile",
-                             moves_money=False,
-                             no_date_reason={"en": "setting the company profile posts nothing."}),
-               WriteContract("add_customer", "core", "write",
-                             "Add a new customer with a name, email and city.",
-                             AddCustomer, preview=preview_add_customer, commit=commit_add_customer,
-                             find_by_operation_key=_committed, read_set=read_set_add_customer,
-                             plain="add customers", planned_name="adding a customer", moves_money=False,
-                             no_date_reason={"en": "adding a customer posts nothing."}),
-               WriteContract("add_supplier", "core", "write",
-                             "Add a new supplier with a name, email and city.",
-                             AddSupplier, preview=preview_add_supplier, commit=commit_add_supplier,
-                             find_by_operation_key=_committed, read_set=read_set_add_supplier,
-                             plain="add suppliers", planned_name="adding a supplier", moves_money=False,
-                             no_date_reason={"en": "adding a supplier posts nothing."}),
+               SET_UP_COMPANY,
+               SET_COMPANY_PROFILE,
+               ADD_CUSTOMER,
+               ADD_SUPPLIER,
                WriteContract("add_cash_account", "core", "write",
                              "Add Cash on Hand for cash you hold. The engine chooses its account number.",
                              AddCashAccount, preview=preview_add_cash_account, commit=commit_add_cash_account,
@@ -1657,22 +834,10 @@ PLUGIN = Plugin(
                              plain="add cash accounts", planned_name="adding a cash account", moves_money=False,
                              no_date_reason={"en": "adding an account posts nothing."}),
                # its selling price is a money figure the books keep, shown on its card
-               WriteContract("add_item", "core", "write",
-                             "Add a new item with a name, unit and selling price.",
-                             AddItem, preview=preview_add_item, commit=commit_add_item,
-                             find_by_operation_key=_committed, read_set=read_set_add_item,
-                             plain="add items", planned_name="adding an item", moves_money=True,
-                             amounts=("rate",),
-                             no_date_reason={"en": "adding an item posts nothing."}),
-               Contract("list_customers", "core", "read", "List customers, or find one by name. Request a page to see more.",
-                        ListMasters, run=list_customers,
-                        plain="list customers", planned_name="listing customers"),
-               Contract("list_suppliers", "core", "read", "List suppliers, or find one by name. Request a page to see more.",
-                        ListMasters, run=list_suppliers,
-                        plain="list suppliers", planned_name="listing suppliers"),
-               Contract("list_items", "core", "read", "List items and their stored prices, or find one by name. Request a page to see more.",
-                        ListMasters, run=list_items, amounts=("rate",),
-                        plain="list items", planned_name="listing items"),
+               ADD_ITEM,
+               LIST_CUSTOMERS,
+               LIST_SUPPLIERS,
+               LIST_ITEMS,
                WriteContract("resend_message", "core", "write",
                              "Queue the same failed or uncertain message again, only after the owner's approval.",
                              ResendMessage, preview=preview_resend_message, commit=commit_resend_message,
@@ -1696,6 +861,7 @@ PLUGIN = Plugin(
                              plain="pay suppliers", planned_name="paying a supplier", moves_money=True,
                              amounts=("amount", "outstanding")),
                ADD_DIMENSION_KIND, ADD_DIMENSION_VALUE, FREEZE_DIMENSION_VALUE, LIST_DIMENSIONS,
-               LIST_TAGGED_LINES],
+               LIST_TAGGED_LINES, ADD_UNIT, SET_ITEM_UNITS],
     metrics=[RECEIVABLES, PAYABLES, PROFIT, UNPAID_BILLS],
+    services=list(supplier_payment_service.SERVICES),
 )

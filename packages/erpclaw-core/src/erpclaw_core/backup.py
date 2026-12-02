@@ -38,12 +38,14 @@ from sqlalchemy.pool import NullPool
 from sqlalchemy.engine import Connection, Engine
 
 from . import files as files_mod  # the module; `files` names a backup's table lines below
-from .db import Money, MoneyText, metadata
+from .db import Money, MoneyText, Qty, metadata
 from .migrate import core_head, core_revisions
 
 FORMAT = 1
 VERSION_TABLE = "alembic_version"
-SEEDED = (VERSION_TABLE, "currency")  # rows the core migration writes itself
+SEEDED = (VERSION_TABLE, "currency", "account_role")  # rows the core migration writes itself
+# account_role needs more here once manifests declare roles: a backup then holds the seed plus declared rows,
+# so compare-only refuses it; restore must then compare the seed and insert the declared rows.
 NOTE = "Not encrypted: this backup holds the whole business. Keep it where the books are kept."
 
 
@@ -56,7 +58,7 @@ class BackupRefused(RuntimeError):
 def _encode(value, coltype):
     if value is None:
         return None
-    if isinstance(coltype, (Money, MoneyText)):
+    if isinstance(coltype, (Money, MoneyText, Qty)):
         return format(Decimal(value), "f")
     if isinstance(coltype, DateTime):
         return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -74,7 +76,7 @@ def _encode(value, coltype):
 def _decode(value, coltype):
     if value is None:
         return None
-    if isinstance(coltype, (Money, MoneyText)):
+    if isinstance(coltype, (Money, MoneyText, Qty)):
         return Decimal(value)
     if isinstance(coltype, DateTime):
         return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)

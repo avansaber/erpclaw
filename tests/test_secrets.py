@@ -49,6 +49,12 @@ def memory(monkeypatch):
     return store
 
 
+@pytest.fixture(autouse=True)
+def _sample_model_key(monkeypatch):
+    from types import MappingProxyType
+    monkeypatch.setattr(secrets, "MODEL_ITEMS", MappingProxyType({"sample": "erpclaw-v3-sample"}))
+
+
 @pytest.fixture
 def books(engine):
     second = create_company(engine, "Other Books", "USD", 1)
@@ -78,7 +84,7 @@ def assert_clean(value, *outputs):
 @pytest.mark.parametrize("operation", ["save", "remove"])
 @pytest.mark.parametrize("secret,target,allowed", [
     ("smtp_password", "first", True), ("smtp_password", "second", False),
-    ("model_key", "muse", False),
+    ("model_key", "sample", False),
 ])
 def test_company_permission_boundary(books, memory, sentinel, operation, secret, target, allowed):
     engine, first, second, _, admin = books
@@ -176,11 +182,11 @@ def test_email_uses_store_and_environment_stays_first(books, memory, monkeypatch
 
 
 def test_consumer_cannot_read_other_secret(memory, sentinel):
-    memory.items["erpclaw-v3-muse"] = sentinel
+    memory.items["erpclaw-v3-sample"] = sentinel
     with pytest.raises(Refusal) as exc:
-        secrets.read_secret("model_key", "muse", consumer="email")
+        secrets.read_secret("model_key", "sample", consumer="email")
     assert exc.value.code == "forbidden"
-    assert secrets.read_secret("model_key", "muse", consumer="assistant") == sentinel
+    assert secrets.read_secret("model_key", "sample", consumer="assistant") == sentinel
 
 
 @pytest.mark.parametrize("outcome", [True, False, "exception"])
@@ -206,7 +212,7 @@ def test_missing_check_does_not_call_probe_or_write(books, memory):
     result = secrets.check_secret(engine, owner, "smtp_password", cid, probe)
     assert result == {"works": False, "text": "The mail account's password is not set up."}
     with pytest.raises(Refusal):
-        secrets.check_secret(engine, admin, "model_key", "muse", probe)
+        secrets.check_secret(engine, admin, "model_key", "sample", probe)
     probe.assert_not_called()
     assert dump_books(engine) == before
 
@@ -214,9 +220,9 @@ def test_missing_check_does_not_call_probe_or_write(books, memory):
 def test_macos_existing_read_command(monkeypatch, sentinel):
     runner = Mock(return_value=subprocess.CompletedProcess([], 0, sentinel + "\r\n"))
     store = secrets._MacStore(runner=runner)
-    assert store.read("erpclaw-v3-muse") == sentinel
+    assert store.read("erpclaw-v3-sample") == sentinel
     args, kwargs = runner.call_args
-    assert args[0] == ["security", "find-generic-password", "-s", "erpclaw-v3-muse", "-w"]
+    assert args[0] == ["security", "find-generic-password", "-s", "erpclaw-v3-sample", "-w"]
     assert kwargs["stderr"] == subprocess.DEVNULL and kwargs["timeout"] == 20
     assert_clean(sentinel, args, kwargs, repr(store))
 
@@ -225,9 +231,9 @@ def test_linux_write_refused_plainly(monkeypatch, sentinel):
     monkeypatch.setattr(sys, "platform", "linux")
     store = secrets._platform_store()
     with pytest.raises(Refusal, match="credential store") as exc:
-        store.write("erpclaw-v3-muse", sentinel)
+        store.write("erpclaw-v3-sample", sentinel)
     assert_clean(sentinel, exc.value)
-    assert store.read("erpclaw-v3-muse") is None
+    assert store.read("erpclaw-v3-sample") is None
 
 
 class FakeWin:
@@ -264,11 +270,11 @@ def test_windows_generic_native_adapter(monkeypatch, sentinel):
     api = FakeWin()
     monkeypatch.setattr(secrets, "_win_library", lambda: api)
     store = secrets._WindowsStore()
-    store.write("erpclaw-v3-muse", sentinel)
+    store.write("erpclaw-v3-sample", sentinel)
     assert api.data == sentinel.encode("utf-8")
-    assert store.read("erpclaw-v3-muse") == sentinel
+    assert store.read("erpclaw-v3-sample") == sentinel
     assert api.freed == 1
-    store.delete("erpclaw-v3-muse")
+    store.delete("erpclaw-v3-sample")
     assert api.data is None
     assert_clean(sentinel, repr(store))
 
@@ -278,7 +284,7 @@ def test_windows_native_byte_limit_refused_before_write(monkeypatch, sentinel):
     monkeypatch.setattr(secrets, "_win_library", lambda: api)
     store = secrets._WindowsStore()
     with pytest.raises(Refusal) as exc:
-        store.write("erpclaw-v3-muse", sentinel * 100)
+        store.write("erpclaw-v3-sample", sentinel * 100)
     api.CredWriteW.assert_not_called()
     assert_clean(sentinel, exc.value)
 
@@ -298,13 +304,13 @@ def test_windows_read_delete_error_codes(monkeypatch, status):
     monkeypatch.setattr(ctypes, "get_last_error", lambda: status, raising=False)
     store = secrets._WindowsStore()
     if status == 1168:
-        assert store.read("erpclaw-v3-muse") is None
-        store.delete("erpclaw-v3-muse")
+        assert store.read("erpclaw-v3-sample") is None
+        store.delete("erpclaw-v3-sample")
     else:
         with pytest.raises(Refusal):
-            store.read("erpclaw-v3-muse")
+            store.read("erpclaw-v3-sample")
         with pytest.raises(Refusal):
-            store.delete("erpclaw-v3-muse")
+            store.delete("erpclaw-v3-sample")
     api.CredFree.assert_not_called()
 
 
@@ -320,7 +326,7 @@ def test_macos_native_add_replace_delete_without_secret_arguments(monkeypatch, s
     security.SecKeychainItemDelete.return_value = 0
     seen = []
     def add(keychain, size, service, account_size, account, length, blob, reference):
-        assert service == b"erpclaw-v3-muse" and account_size == 0
+        assert service == b"erpclaw-v3-sample" and account_size == 0
         seen.append(ctypes.string_at(blob, length))
         return 0
     def modify(reference, attributes, length, blob):
@@ -331,8 +337,8 @@ def test_macos_native_add_replace_delete_without_secret_arguments(monkeypatch, s
     monkeypatch.setattr(secrets, "_mac_libraries", lambda: (security, foundation))
     process = Mock(side_effect=AssertionError("writes must not spawn processes"))
     store = secrets._MacStore(runner=process)
-    store.write("erpclaw-v3-muse", sentinel)
-    store.delete("erpclaw-v3-muse")
+    store.write("erpclaw-v3-sample", sentinel)
+    store.delete("erpclaw-v3-sample")
     assert seen == [sentinel.encode("utf-8")]
     assert security.SecKeychainItemDelete.call_count == int(exists)
     assert foundation.CFRelease.call_count == 2 * int(exists)
@@ -356,10 +362,10 @@ def test_audit_insert_failure_never_writes_store(books, memory, sentinel):
 def test_next_read_observes_replacement_and_removal(books, memory, sentinel):
     engine, _, _, owner, _ = books
     for value in (sentinel, sentinel[::-1]):
-        secrets.save_secret(engine, owner, "model_key", "muse", value)
-        assert secrets.read_secret("model_key", "muse", consumer="assistant") == value
-    secrets.remove_secret(engine, owner, "model_key", "muse")
-    assert secrets.read_secret("model_key", "muse", consumer="assistant") is None
+        secrets.save_secret(engine, owner, "model_key", "sample", value)
+        assert secrets.read_secret("model_key", "sample", consumer="assistant") == value
+    secrets.remove_secret(engine, owner, "model_key", "sample")
+    assert secrets.read_secret("model_key", "sample", consumer="assistant") is None
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows Credential Manager")

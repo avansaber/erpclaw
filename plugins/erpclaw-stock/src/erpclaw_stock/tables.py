@@ -4,8 +4,10 @@ Created by the plugin's own migration branch (`migrations/versions/`), to the co
 company-owned row is a composite key with `company_id`; values are `MoneyText` at the company currency's scale, zero
 or positive; quantities are canonical decimals of at most four places, never rounded to money scale. The stock ledger,
 its FIFO layers and their takes are append only (the branch's triggers refuse an update or a delete, as for
-`ledger_entry`); warehouses and stock items are insert only. A head is the one row that changes: the latest sequence,
+`ledger_entry`); every other table is insert only. A head is the row the service rewrites: the latest sequence,
 quantity, value and date of an item in a warehouse, rewritten by the stock service under the chain head's lock.
+Where a serial is and what it did come from its entries, never from a status column; a move's lines are its stock
+ledger entries, an `out` at the source and an `in` at the target with the same `line_no`.
 """
 from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index,
                         Integer, String, Table, UniqueConstraint)
@@ -107,6 +109,10 @@ entry = Table(
     Column("against_entry_id", String(36), nullable=True),  # a return: the issue it comes back against
     Column("reverses_entry_id", String(36), nullable=True),  # a reversal's mirror: the entry it mirrors
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("lot_id", String(36), nullable=True),
+    Column("serial_id", String(36), nullable=True),
+    Column("unit", String(20), nullable=True),  # the named unit the quantity below is in, if any
+    Column("unit_qty", Qty, nullable=True),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_stock_entry_item"),
     ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
                          name="fk_stock_entry_warehouse"),
@@ -114,12 +120,19 @@ entry = Table(
                          name="fk_stock_entry_against"),
     ForeignKeyConstraint(["company_id", "reverses_entry_id"],
                          ["stock_ledger_entry.company_id", "stock_ledger_entry.id"], name="fk_stock_entry_reverses"),
+    ForeignKeyConstraint(["company_id", "lot_id"], ["stock_lot.company_id", "stock_lot.id"],
+                         name="fk_stock_entry_lot"),
+    ForeignKeyConstraint(["company_id", "serial_id"], ["stock_serial.company_id", "stock_serial.id"],
+                         name="fk_stock_entry_serial"),
     UniqueConstraint("company_id", "id", name="uq_stock_entry_company_id"),
     UniqueConstraint("company_id", "item_id", "warehouse_id", "seq", name="uq_stock_entry_seq"),
     UniqueConstraint("reverses_entry_id", name="uq_stock_entry_reversed_once"),
     CheckConstraint("seq > 0", name="ck_stock_entry_seq"),
     CheckConstraint("line_no > 0", name="ck_stock_entry_line"),
     CheckConstraint("direction in ('in','out')", name="ck_stock_entry_direction"),
+    CheckConstraint("(unit is null) = (unit_qty is null)", name="ck_stock_entry_unit"),
+    CheckConstraint(qty_check("unit_qty"), name="ck_stock_entry_unit_qty"),
+    CheckConstraint("(serial_id is null or qty = '1')", name="ck_stock_entry_serial"),
     *_qty("stock_ledger_entry", "qty"),
     CheckConstraint(qty_check("qty_after"), name="ck_stock_ledger_entry_qty_after"),
     *_value("stock_ledger_entry", "value"),
@@ -137,10 +150,13 @@ layer = Table(  # FIFO only: one per incoming entry
     Column("qty", Qty, nullable=False),
     Column("value", MoneyText, nullable=False),
     Column("group_id", String(36), nullable=False),  # the layer it merged into, or its own id
+    Column("lot_id", String(36), nullable=True),
     ForeignKeyConstraint(["company_id", "entry_id"], ["stock_ledger_entry.company_id", "stock_ledger_entry.id"],
                          name="fk_stock_layer_entry"),
     ForeignKeyConstraint(["company_id", "group_id"], ["stock_layer.company_id", "stock_layer.id"],
                          name="fk_stock_layer_group"),
+    ForeignKeyConstraint(["company_id", "lot_id"], ["stock_lot.company_id", "stock_lot.id"],
+                         name="fk_stock_layer_lot"),
     UniqueConstraint("company_id", "id", name="uq_stock_layer_company_id"),
     UniqueConstraint("entry_id", name="uq_stock_layer_entry"),
     *_qty("stock_layer", "qty"),
@@ -181,9 +197,13 @@ voucher = Table(
     Column("posting_date", Date, nullable=False),
     Column("reason", String(140), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("count_plan_id", String(36), nullable=True),  # the count plan this voucher closes, if any
+    ForeignKeyConstraint(["company_id", "count_plan_id"], ["stock_count_plan.company_id", "stock_count_plan.id"],
+                         name="fk_stock_voucher_count_plan"),
     UniqueConstraint("company_id", "id", name="uq_stock_voucher_company_id"),
     UniqueConstraint("company_id", "number", name="uq_stock_voucher_number"),
-    CheckConstraint("kind in ('opening','count','write_off','goods_received')", name="ck_stock_voucher_kind"),
+    UniqueConstraint("company_id", "count_plan_id", name="uq_stock_voucher_count_plan"),
+    CheckConstraint("kind in ('opening','count','write_off','goods_received','move')", name="ck_stock_voucher_kind"),
 )
 
 voucher_line = Table(
@@ -201,15 +221,21 @@ voucher_line = Table(
     Column("rate", Qty, nullable=True),
     Column("direction", String(3), nullable=False),
     Column("value", MoneyText, nullable=False),
+    Column("lot_id", String(36), nullable=True),
+    Column("unit", String(20), nullable=True),
+    Column("unit_qty", Qty, nullable=True),
     ForeignKeyConstraint(["company_id", "voucher_id"], ["stock_voucher.company_id", "stock_voucher.id"],
                          name="fk_stock_voucher_line_voucher"),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
                          name="fk_stock_voucher_line_item"),
     ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
                          name="fk_stock_voucher_line_warehouse"),
+    ForeignKeyConstraint(["company_id", "lot_id"], ["stock_lot.company_id", "stock_lot.id"],
+                         name="fk_stock_voucher_line_lot"),
     UniqueConstraint("company_id", "id", name="uq_stock_voucher_line_company_id"),
     UniqueConstraint("voucher_id", "line_no", name="uq_stock_voucher_line_number"),
-    UniqueConstraint("voucher_id", "item_id", "warehouse_id", name="uq_stock_voucher_line_pair"),
+    UniqueConstraint("voucher_id", "item_id", "warehouse_id", "lot_id", name="uq_stock_voucher_line_pair",
+                     postgresql_nulls_not_distinct=True),
     CheckConstraint("line_no > 0", name="ck_stock_voucher_line_number"),
     CheckConstraint("direction in ('in','out')", name="ck_stock_voucher_line_direction"),
     CheckConstraint(qty_check("qty_moved"), name="ck_stock_voucher_line_qty"),
@@ -241,9 +267,190 @@ goods_received = Table(
     CheckConstraint("settlement in ('paid_now','still_owed')", name="ck_stock_goods_received_settlement"),
 )
 
-TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received)
+# Lots and serials. One lot belongs to one item; the same number may name lots of two items.
+lot = Table(
+    "stock_lot", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("number", String(60), nullable=False),
+    Column("expiry_date", Date, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_stock_lot_item"),
+    UniqueConstraint("company_id", "id", name="uq_stock_lot_company_id"),
+    UniqueConstraint("company_id", "item_id", "number", name="uq_stock_lot_number"),
+    CheckConstraint("number <> ''", name="ck_stock_lot_number"),
+)
+
+serial = Table(
+    "stock_serial", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("number", String(60), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_stock_serial_item"),
+    UniqueConstraint("company_id", "id", name="uq_stock_serial_company_id"),
+    UniqueConstraint("company_id", "item_id", "number", name="uq_stock_serial_number"),
+    CheckConstraint("number <> ''", name="ck_stock_serial_number"),
+)
+
+# Store requests and their lines. What was sent comes from live moves, so no sent column.
+request = Table(
+    "stock_request", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("number", String(40), nullable=False),
+    Column("request_date", Date, nullable=False),
+    Column("source_warehouse_id", String(36), nullable=False),
+    Column("target_warehouse_id", String(36), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "source_warehouse_id"],
+                         ["stock_warehouse.company_id", "stock_warehouse.id"], name="fk_stock_request_source"),
+    ForeignKeyConstraint(["company_id", "target_warehouse_id"],
+                         ["stock_warehouse.company_id", "stock_warehouse.id"], name="fk_stock_request_target"),
+    UniqueConstraint("company_id", "id", name="uq_stock_request_company_id"),
+    UniqueConstraint("company_id", "number", name="uq_stock_request_number"),
+    CheckConstraint("source_warehouse_id <> target_warehouse_id", name="ck_stock_request_warehouses"),
+)
+
+request_line = Table(
+    "stock_request_line", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("request_id", String(36), nullable=False),
+    Column("line_no", Integer, nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    ForeignKeyConstraint(["company_id", "request_id"], ["stock_request.company_id", "stock_request.id"],
+                         name="fk_stock_request_line_request"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_request_line_item"),
+    UniqueConstraint("company_id", "id", name="uq_stock_request_line_company_id"),
+    UniqueConstraint("request_id", "line_no", name="uq_stock_request_line_number"),
+    UniqueConstraint("request_id", "item_id", name="uq_stock_request_line_item"),
+    CheckConstraint("line_no > 0", name="ck_stock_request_line_number"),
+    *_qty("stock_request_line", "qty"),
+)
+
+# Moves between warehouses. A move's lines are its stock ledger entries, an `out` at the source and an `in`
+# at the target with the same `line_no`.
+move = Table(
+    "stock_move", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("voucher_id", String(36), nullable=False),
+    Column("source_warehouse_id", String(36), nullable=False),
+    Column("target_warehouse_id", String(36), nullable=False),
+    Column("request_id", String(36), nullable=True),
+    ForeignKeyConstraint(["company_id", "voucher_id"], ["stock_voucher.company_id", "stock_voucher.id"],
+                         name="fk_stock_move_voucher"),
+    ForeignKeyConstraint(["company_id", "source_warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_move_source"),
+    ForeignKeyConstraint(["company_id", "target_warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_move_target"),
+    ForeignKeyConstraint(["company_id", "request_id"], ["stock_request.company_id", "stock_request.id"],
+                         name="fk_stock_move_request"),
+    UniqueConstraint("company_id", "id", name="uq_stock_move_company_id"),
+    UniqueConstraint("company_id", "voucher_id", name="uq_stock_move_voucher"),
+    CheckConstraint("source_warehouse_id <> target_warehouse_id", name="ck_stock_move_warehouses"),
+)
+
+# Count plans and their frozen lines. "Entered" is the count voucher that names the plan, so no status column.
+# `head_seq` is the pair's `last_seq` when the plan froze it.
+count_plan = Table(
+    "stock_count_plan", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("number", String(40), nullable=False),
+    Column("warehouse_id", String(36), nullable=False),
+    Column("plan_date", Date, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_count_plan_warehouse"),
+    UniqueConstraint("company_id", "id", name="uq_stock_count_plan_company_id"),
+    UniqueConstraint("company_id", "number", name="uq_stock_count_plan_number"),
+)
+
+count_line = Table(
+    "stock_count_line", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("plan_id", String(36), nullable=False),
+    Column("line_no", Integer, nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("lot_id", String(36), nullable=True),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("expected_qty", Qty, nullable=False),
+    Column("expected_value", MoneyText, nullable=False),
+    Column("head_seq", Integer, nullable=False),
+    ForeignKeyConstraint(["company_id", "plan_id"], ["stock_count_plan.company_id", "stock_count_plan.id"],
+                         name="fk_stock_count_line_plan"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_count_line_item"),
+    ForeignKeyConstraint(["company_id", "lot_id"], ["stock_lot.company_id", "stock_lot.id"],
+                         name="fk_stock_count_line_lot"),
+    UniqueConstraint("company_id", "id", name="uq_stock_count_line_company_id"),
+    UniqueConstraint("plan_id", "line_no", name="uq_stock_count_line_number"),
+    UniqueConstraint("plan_id", "item_id", "lot_id", name="uq_stock_count_line_item",
+                     postgresql_nulls_not_distinct=True),
+    CheckConstraint("line_no > 0", name="ck_stock_count_line_number"),
+    CheckConstraint("head_seq > 0", name="ck_stock_count_line_head_seq"),
+    *_qty("stock_count_line", "expected_qty"),
+    *_value("stock_count_line", "expected_value"),
+)
+
+# Barcodes: several rows per item, one row per unit.
+barcode = Table(
+    "stock_barcode", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("code", String(64), nullable=False),
+    Column("kind", String(10), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("unit", String(20), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_stock_barcode_item"),
+    UniqueConstraint("company_id", "id", name="uq_stock_barcode_company_id"),
+    UniqueConstraint("company_id", "code", name="uq_stock_barcode_code"),
+    CheckConstraint("kind in ('EAN-13','EAN-8','UPC-A','CODE-39','plain')", name="ck_stock_barcode_kind"),
+)
+
+# Item categories: a tree, and an item's places in it. One item may sit in several categories.
+category = Table(
+    "stock_category", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("name", String(140), nullable=False),
+    Column("parent_id", String(36), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "parent_id"], ["stock_category.company_id", "stock_category.id"],
+                         name="fk_stock_category_parent"),
+    UniqueConstraint("company_id", "id", name="uq_stock_category_company_id"),
+    UniqueConstraint("company_id", "parent_id", "name", name="uq_stock_category_name",
+                     postgresql_nulls_not_distinct=True),
+)
+
+category_item = Table(
+    "stock_category_item", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("category_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    ForeignKeyConstraint(["company_id", "category_id"], ["stock_category.company_id", "stock_category.id"],
+                         name="fk_stock_category_item_category"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_category_item_item"),
+    UniqueConstraint("company_id", "id", name="uq_stock_category_item_company_id"),
+    UniqueConstraint("category_id", "item_id", name="uq_stock_category_item_pair"),
+)
+
+TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received, lot, serial,
+          request, request_line, move, count_plan, count_line, barcode, category, category_item)
 for _table in TABLES:
     _table.info["owner"] = "stock"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges
 # the one row that changes; listed in a card's read set, so approval locks it (the runtime UPDATE mark)
 head.info["runtime"] = Runtime(insert=True, update=("last_seq", "qty", "value", "last_date"))
+# a warehouse keeps its name and its default flag changeable, nothing else
+warehouse.info["runtime"] = Runtime(insert=True, update=("name", "is_default"))

@@ -1,6 +1,7 @@
 """Expenses plugin: record a spend that is already paid."""
 from erpclaw_core.contracts import WriteContract
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.declarations import PostingType, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
 from . import numbers
@@ -14,9 +15,12 @@ MANIFEST = Manifest(
     engine=">=0.0.2", after_core_revision="0026", depends={}, conflicts=[],
     owned_tables=[t.expense.name],
     contracts={NAME: "write"}, calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=["supplier_expense"],
+    slots={}, voucher_types=["supplier_expense"],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect)],
+    plugin_contract="plugin/5", tier="default", series=["EXP"],
+    tool_areas={NAME: ToolPlace(area="purchases", place=60)},
+    posting_types={"supplier_expense": PostingType(moves="movable")},
 )
 PLUGIN = Plugin(
     manifest=MANIFEST, kind="business-module",

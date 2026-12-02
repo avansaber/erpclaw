@@ -1633,7 +1633,7 @@ def preview_make(ctx: Ctx, inp: MakeDue) -> Preview:
                                    f"on {r.run_day:%d %b %Y}: {plan.cannot}")
             continue
         assert plan.priced is not None and plan.tax is not None
-        due_day = (r.post_day or r.run_day) + timedelta(days=s.PAYMENT_TERMS_DAYS)
+        due_day = s.invoice_due_date(r.customer, r.post_day or r.run_day)
         if home:
             total_text = _money(sh, plan.total)
         else:

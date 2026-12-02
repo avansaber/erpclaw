@@ -14,6 +14,7 @@ import logging
 import types
 import typing
 from dataclasses import dataclass, field
+from datetime import date
 from functools import lru_cache
 from importlib.metadata import entry_points, version
 from decimal import Decimal
@@ -30,20 +31,20 @@ from sqlalchemy.engine import Connection, Engine
 
 from . import approval_scope
 from .common import Ctx
-from .contracts import Contract, Money, Service, WriteContract, no_date_reason_problem
+from .contracts import Contract, Money, Service, WriteContract, moves_money, no_date_reason_problem
+from .declarations import OwedSource, Poll
 from .manifest import (EFFECTS, FIRST_PARTY_DISTRIBUTIONS, PUBLISHER, SERVICE_EFFECTS, Manifest, artifact_digest,
                        parse_use)
 from .plugin_text import say
 
 log = logging.getLogger(__name__)
 
-# The plugin interface this engine offers: the manifest schema (with services and uses), the loader's refusals,
-# Contract's fields, the service declaration and registration, call_service and Ctx.register_check. The names it
-# freezes are in tests/contracts/plugin/v1/contract_interface.json; a change that breaks a plugin is a new version.
-PLUGIN_CONTRACT = "plugin/1"
+# The plugin interface this engine offers: the manifest schema (with services, uses and the declarations), the
+# loader's refusals, Contract's fields, the service declaration and registration, call_service and
+# Ctx.register_check. The names it freezes are in tests/contracts/plugin/v1/contract_interface.json; a change that
+# breaks a plugin is a new version.
+PLUGIN_CONTRACT = "plugin/5"
 GROUP = "erpclaw.plugins"
-# Code-defined service consumers have no plugin installation lifecycle.
-SERVICE_CONSUMERS = {"assistant": ("stock.list_warehouses?",)}
 MESSAGE_SLOTS = {"deliver_message", "send_message"}
 # Core's slots and their cardinality; a plugin fills only these.
 SLOTS = {"deliver_message": "one",
@@ -52,12 +53,18 @@ SLOTS = {"deliver_message": "one",
          # connector slots of the integration kernel: one accounting and one
          # payroll system per set of books; masters and journals may come from several
          "post_journal": "one", "import_journal": "many", "sync_parties": "many", "sync_items": "many",
-         "import_payroll": "one", "fetch_balances": "one"}
+         "import_payroll": "one", "fetch_balances": "one",
+         # the approver group for an approval amount, by amount and preparer
+         "approval_rules": "one",
+         # an invoice's pay link from a payment provider
+         "payment_link": "one"}
 SLOT_WORDS = {"deliver_message": "delivers messages", "send_message": "sends email",
               "message_sender": "gives the company's email sender", "post_journal": "posts journals to an external system",
               "import_journal": "imports journals", "sync_parties": "syncs customers and suppliers",
               "sync_items": "syncs items", "import_payroll": "imports payroll",
-              "fetch_balances": "fetches balances from an external system"}
+              "fetch_balances": "fetches balances from an external system",
+              "approval_rules": "names the approver group for an approval amount",
+              "payment_link": "gives an invoice's pay link"}
 
 
 class PluginRefused(RuntimeError):
@@ -82,6 +89,8 @@ class Plugin:
     artifact_digest: str | None = None  # set by the loader from the files on disk
     migrations: Path | None = None  # its branch's versions folder, set by the loader
     services: list[Service] = field(default_factory=list)  # registered for the manifest's `services`
+    reports: list = field(default_factory=list)  # Report objects, named by the manifest's `reports`
+    exports: list = field(default_factory=list)  # ExportFile objects, named by the manifest's `export_files`
     title: str = ""  # the owner's name for it, on the switch-on card and the plugin list
     adds: str = ""  # what switching it on adds, in the owner's words
     sends: str = ""  # what leaves these books through it, in the owner's words; empty when nothing does
@@ -104,7 +113,11 @@ class Registry:
         self.slots: dict[str, dict[str, Callable]] = {}  # slot -> {plugin name: callback}
         self.contract_plugin: dict[str, str] = {}
         self.metric_plugin: dict[str, str] = {}
+        self.report_plugin: dict[str, str] = {}
+        self.export_plugin: dict[str, str] = {}
         self.services: dict[str, Service] = {}  # "<plugin>.<service>" -> its registration
+        self.reports: dict = {}
+        self.exports: dict = {}
 
     def fill(self, plugins: list[Plugin]) -> None:
         """Validate each plugin and the whole set, then register it in dependency order."""
@@ -129,6 +142,12 @@ class Registry:
                 mt.run = approval_scope._wrap_metric(mt.run, name)
                 self.metrics[mt.name] = mt
                 self.metric_plugin[mt.name] = name
+            for rp in getattr(p, "reports", []):
+                self.reports[rp.name] = rp
+                self.report_plugin[rp.name] = name
+            for ex in getattr(p, "exports", []):
+                self.exports[ex.file] = ex
+                self.export_plugin[ex.file] = name
             for slot, fn in p.slots.items():
                 self.slots.setdefault(slot, {})[name] = fn
             for sv in p.services:
@@ -142,6 +161,9 @@ class Registry:
 
 
 REGISTRY = Registry()
+# The object `load_plugins` fills, kept apart from the name REGISTRY: what changes an amount owed is the loaded
+# plugins' declaration for the whole engine, also where a caller binds REGISTRY to a registry of its own.
+_ENGINE_REGISTRY = REGISTRY
 _loaded = False
 
 
@@ -149,9 +171,9 @@ def _refuse(plugin: str, rule: str, fix: str) -> PluginRefused:
     return PluginRefused(f"plugin {plugin}: {rule}. {fix}")
 
 
-def _check_consumer_name(name: str) -> None:
-    if name in SERVICE_CONSUMERS:
-        raise _refuse(name, "its name is reserved for a built-in service consumer", "Rename the plugin.")
+def _contract_version(value: str) -> int:
+    """The N of a "plugin/N" contract version."""
+    return int(value.partition("/")[2])
 
 
 def _engine_version() -> Version:
@@ -213,6 +235,9 @@ def _check_plugin(p: Plugin) -> None:
     if m.after_core_revision not in _core_revisions():
         raise _refuse(name, f"needs core revision {m.after_core_revision}, which this engine does not have",
                       "Install a matching engine.")
+    if _contract_version(m.plugin_contract) > _contract_version(PLUGIN_CONTRACT):
+        raise _refuse(name, f"needs plugin contract {m.plugin_contract}, this engine offers {PLUGIN_CONTRACT}",
+                      "Install a newer engine.")
     declared = {c.name: c.effect for c in p.contracts}
     for c in p.contracts:
         if c.effect not in EFFECTS:
@@ -238,7 +263,18 @@ def _check_plugin(p: Plugin) -> None:
     if len(set(metric_names)) != len(metric_names) or set(metric_names) != set(m.metrics) \
             or len(set(m.metrics)) != len(m.metrics):
         raise _refuse(name, "its metrics differ from its manifest", "Make the manifest list exactly its metrics.")
+    report_names = [rp.name for rp in getattr(p, "reports", [])]
+    if len(set(report_names)) != len(report_names) or set(report_names) != set(m.reports) \
+            or len(set(m.reports)) != len(m.reports):
+        raise _refuse(name, "its reports differ from its manifest", "Make the manifest list exactly its reports.")
+    export_names = [ex.file for ex in getattr(p, "exports", [])]
+    if len(set(export_names)) != len(export_names) or set(export_names) != set(m.export_files) \
+            or len(set(m.export_files)) != len(m.export_files):
+        raise _refuse(name, "its export files differ from its manifest",
+                      "Make the manifest list exactly its export files.")
     _check_services(p)
+    _check_due_work(p)
+    _check_poll(p)
     if set(p.slots) != set(m.slots):
         raise _refuse(name, "its slot callbacks differ from its manifest", "Make the manifest list exactly its slots.")
     for slot, decl in m.slots.items():
@@ -247,6 +283,11 @@ def _check_plugin(p: Plugin) -> None:
         if decl.cardinality != SLOTS[slot]:
             raise _refuse(name, f"declares slot {slot} as {decl.cardinality!r}, core defines it as {SLOTS[slot]!r}",
                           "Use core's cardinality.")
+    _check_declarations(p)
+    _check_approval_amounts(p)
+    _check_key_names(p)
+    _check_owed_sources(p)
+    _check_cancel_check(p)
 
 
 def _models_in(annotation) -> list[type[BaseModel]]:
@@ -301,23 +342,282 @@ def _check_services(p: Plugin) -> None:
                               "Base it on ServiceModel, or set extra='forbid'.")
         if not callable(sv.fn):
             raise _refuse(name, f"service {sv.name} has no function", "Register its function.")
+    left_out = _stand_in_core_services(p)
     for svc in declared:
-        if svc not in registered:
+        if svc not in registered and svc not in left_out:
             raise _refuse(name, f"declares service {svc}, which it does not register",
                           "Register it in the plugin's services, or remove it from the manifest.")
+
+
+def _stand_in_core_services(p: Plugin) -> set[str]:
+    """The shipped core's services, for a stand-in core: one that keeps core's declarations with only some of its
+    contracts may leave core's services out, as it leaves out the contracts. Empty for any other plugin and for the
+    shipped core itself, which registers every service it declares."""
+    if p.name != "core":
+        return set()
+    try:
+        from .core_contracts import MANIFEST as _shipped
+    except Exception:  # noqa: BLE001 (shipped manifest unavailable: every declared service must be registered)
+        return set()
+    if dict(p.manifest.contracts) == dict(_shipped.contracts):
+        return set()
+    return {d.name for d in _shipped.services}
+
+
+def _check_declarations(p: Plugin) -> None:
+    """Every declaration names the plugin's own contracts, services and voucher types: a set-up action is one of its
+    write contracts, an open-work read and a document model one of its read services, a tool place and a right one
+    of its contracts, a posting type one of its voucher types with an undo action that is one of its contracts, and
+    a right one of the engine's permissions. A connector is never a default plugin."""
+    from .models import PERMISSIONS
+
+    m, name = p.manifest, p.manifest.name
+    if p.kind == "connector" and m.tier == "default":
+        raise _refuse(name, 'declares tier "default", but it is a connector',
+                      'A connector is never a default plugin; declare tier "optional".')
+    contracts: dict[str, str] = dict(m.contracts)
+    reads = {d.name for d in m.services if d.effect == "read"}
+    vouchers = set(m.voucher_types)
+    relaxed_core = False
+    if name == "core":
+        # A stand-in core keeps the full declarations with only some contracts; read core's entries against its
+        # shipped contracts as well, so only a truly foreign name refuses.
+        try:
+            from .core_contracts import MANIFEST as _shipped
+        except Exception:  # noqa: BLE001 (shipped manifest unavailable: read only the loaded entries)
+            _shipped = None  # type: ignore[assignment]
+        if _shipped is None:
+            relaxed_core = True
+        else:
+            for key, effect in _shipped.contracts.items():
+                contracts.setdefault(key, effect)
+            reads |= {d.name for d in _shipped.services if d.effect == "read"}
+            vouchers |= set(_shipped.voucher_types)
+    if m.setup_action is not None and contracts.get(m.setup_action) != "write" and not relaxed_core:
+        raise _refuse(name, f"setup action {m.setup_action} is not one of its write contracts",
+                      "Declare one of its write contracts, or none.")
+    if m.open_work is not None and m.open_work not in reads and not relaxed_core:
+        raise _refuse(name, f"open work {m.open_work} is not one of its read services",
+                      "Declare one of its read services, or none.")
+    for contract in m.tool_areas:
+        if contract not in contracts and not relaxed_core:
+            raise _refuse(name, f"places contract {contract}, which is not one of its contracts",
+                          "Place only its own contracts.")
+    for vtype, decl in m.posting_types.items():
+        if vtype not in vouchers and not relaxed_core:
+            raise _refuse(name, f"posting type {vtype} is not one of its voucher types",
+                          "Declare only its own voucher types.")
+        if decl.undo_action is not None and decl.undo_action not in contracts and not relaxed_core:
+            raise _refuse(name, f"undo action {decl.undo_action} is not one of its contracts",
+                          "Declare one of its contracts, or none.")
+    for contract, right in m.rights.items():
+        if contract not in contracts and not relaxed_core:
+            raise _refuse(name, f"declares a right for {contract}, which is not one of its contracts",
+                          "Declare rights only for its own contracts.")
+        if right not in PERMISSIONS:
+            raise _refuse(name, f"declares right {right} for {contract}, which is not a permission",
+                          f"Declare one of {', '.join(PERMISSIONS)}.")
+    for doc in m.documents:
+        if doc.model not in reads and not relaxed_core:
+            raise _refuse(name, f"document {doc.kind} reads {doc.model}, which is not one of its read services",
+                          "Declare one of its read services.")
+
+
+def _check_approval_amounts(p: Plugin) -> None:
+    """Each contract listed in approval_amounts is one of the plugin's own write contracts, and one that moves
+    money."""
+    m, name = p.manifest, p.manifest.name
+    by_name = {c.name: c for c in p.contracts}
+    for listed in m.approval_amounts:
+        target = by_name.get(listed)
+        if target is None or target.effect not in ("write", "destructive"):
+            raise _refuse(name, f"approval_amounts lists {listed!r}, which is not one of its write contracts",
+                          "List only its own write contracts.")
+        if not moves_money(target):
+            raise _refuse(name, f"approval_amounts lists {listed!r}, which states moves_money=False",
+                          "List only contracts that move money.")
+
+
+def _check_key_names(p: Plugin) -> None:
+    """A plugin that declares key names is a connector and names the hosts it connects to."""
+    m, name = p.manifest, p.manifest.name
+    if not m.key_names:
+        return
+    if p.kind != "connector":
+        raise _refuse(name, "declares key names but is not a connector", "Declare key names on a connector only.")
+    if not m.capabilities.network:
+        raise _refuse(name, "declares key names but names no network host",
+                      "Name the hosts it connects to in capabilities.network.")
+
+
+REVERSAL = ":reversal"
+
+
+def _own_voucher_types(p: Plugin) -> set[str] | None:
+    """The plugin's voucher types; for a stand-in core, also the shipped core's. None when a stand-in core cannot
+    read the shipped manifest (its entries are then not checked against its types)."""
+    vouchers = set(p.manifest.voucher_types)
+    if p.name == "core":
+        try:
+            from .core_contracts import MANIFEST as _shipped
+        except Exception:  # noqa: BLE001 (shipped manifest unavailable: read only the loaded entries)
+            return None
+        vouchers |= set(_shipped.voucher_types)
+    return vouchers
+
+
+def _check_owed_sources(p: Plugin) -> None:
+    """Each owed source is one of the plugin's voucher types, or one of them with ":reversal", declared once for
+    its side; only a payable type that is not a reversal opens an item."""
+    name = p.name
+    vouchers = _own_voucher_types(p)
+    seen: set[tuple[str, str]] = set()
+    for decl in p.manifest.owed_sources:
+        vtype = decl.voucher_type
+        base = vtype[:-len(REVERSAL)] if vtype.endswith(REVERSAL) else vtype
+        if vouchers is not None and base not in vouchers:
+            raise _refuse(name, f"owed source {vtype} is not one of its voucher types",
+                          'Declare one of its voucher types, or one of them with ":reversal".')
+        if decl.item and (decl.side != "payable" or vtype.endswith(REVERSAL)):
+            raise _refuse(name, f"owed source {vtype} ({decl.side}) opens an item",
+                          "Only a payable type that is not a reversal opens an item.")
+        if (vtype, decl.side) in seen:
+            raise _refuse(name, f"declares owed source {vtype} ({decl.side}) twice", "Declare each once.")
+        seen.add((vtype, decl.side))
+
+
+CANCEL_CHECK_INPUT = {"kind": "supplier_bill", "document_id": "0" * 36, "number": "BILL-2026-00001"}
+
+
+def _check_cancel_check(p: Plugin) -> None:
+    """A cancel check is one of the plugin's own read services, whose input takes the document's kind, id and
+    number and whose output answers `allow`, a yes or no, and `text`."""
+    m, name = p.manifest, p.manifest.name
+    if m.cancel_check is None:
+        return
+    reads = {sv.name: sv for sv in p.services if sv.effect == "read"}
+    sv = reads.get(m.cancel_check)
+    if sv is None or m.cancel_check not in {d.name for d in m.services if d.effect == "read"}:
+        raise _refuse(name, f"cancel check {m.cancel_check} is not one of its read services",
+                      "Declare one of its read services, or none.")
+    try:
+        sv.input_model.model_validate(CANCEL_CHECK_INPUT)
+    except ValidationError:
+        raise _refuse(name, f"cancel check {m.cancel_check} does not take a document's kind, id and number",
+                      "Take kind, document_id and number in its input.") from None
+    fields = sv.output_model.model_fields
+    allow, text = fields.get("allow"), fields.get("text")
+    if allow is None or allow.annotation is not bool or text is None or text.annotation is not str:
+        raise _refuse(name, f"cancel check {m.cancel_check} answers no allow and text",
+                      "Answer allow, a yes or no, and text, in its output.")
+
+
+def _takes_date_alone(model: type[BaseModel]) -> bool:
+    """Whether the model takes a date alone: exactly the field `date`, a date or an optional date."""
+    fields = model.model_fields
+    if set(fields) != {"date"}:
+        return False
+    annotation = fields["date"].annotation
+    if annotation is date:
+        return True
+    args = typing.get_args(annotation)
+    return len(args) == 2 and date in args and type(None) in args
+
+
+def _has_count_summary(model: type[BaseModel]) -> bool:
+    """Whether the model answers a count and a summary: `count`, an integer, and `summary`, text."""
+    fields = model.model_fields
+    count, summary = fields.get("count"), fields.get("summary")
+    return (count is not None and count.annotation is int
+            and summary is not None and summary.annotation is str)
+
+
+def _check_due_work(p: Plugin) -> None:
+    """Every due-work kind names one of the plugin's own read services, once, whose input takes a date alone and
+    whose output answers a count and a summary; every batch names one of its own write contracts, gated by one of
+    its own read contracts."""
+    name = p.name
+    reads = {sv.name: sv for sv in p.services if sv.effect == "read"}
+    seen: set[str] = set()
+    for decl in p.manifest.due_work:
+        if decl.service in seen:
+            raise _refuse(name, f"declares due work for service {decl.service} twice", "Declare each service once.")
+        seen.add(decl.service)
+        sv = reads.get(decl.service)
+        if sv is None:
+            raise _refuse(name, f"declares due work for service {decl.service}, which is not one of its read "
+                                "services", "Declare one of its read services.")
+        if not _takes_date_alone(sv.input_model):
+            raise _refuse(name, f"due-work service {decl.service} does not take a date alone",
+                          "Take a date alone in its input.")
+        if not _has_count_summary(sv.output_model):
+            raise _refuse(name, f"due-work service {decl.service} answers no count and summary",
+                          "Answer count, an integer, and summary, text, in its output.")
+        for batch in decl.batches:
+            if p.manifest.contracts.get(batch.action) != "write":
+                raise _refuse(name, f"due-work batch action {batch.action} is not one of its write contracts",
+                              "Declare one of its write contracts.")
+            if p.manifest.contracts.get(batch.gate) != "read":
+                raise _refuse(name, f"due-work gate {batch.gate} is not one of its read contracts",
+                              "Declare one of its read contracts.")
+
+
+def _check_poll(p: Plugin) -> None:
+    """A poll and state tables belong to a connector that names a network host; the poll names one of its own read
+    contracts whose input takes an empty call, and a poll needs a state table from its own owned tables."""
+    m, name = p.manifest, p.manifest.name
+    if m.poll is None and not m.state_tables:
+        return
+    if p.kind != "connector":
+        raise _refuse(name, "declares a poll or state tables, but it is not a connector",
+                      "Only a connector declares a poll or state tables.")
+    if not m.capabilities.network:
+        raise _refuse(name, "declares a poll or state tables, but it names no network host",
+                      "Name each host it reaches in its capabilities.")
+    owned = set(m.owned_tables)
+    for table in m.state_tables:
+        if table not in owned:
+            raise _refuse(name, f"state table {table} is not one of its owned tables",
+                          "Declare tables it owns.")
+    if m.poll is None:
+        return
+    if not m.state_tables:
+        raise _refuse(name, "declares a poll with no state table", "Declare at least one state table.")
+    if m.contracts.get(m.poll.read) != "read":
+        raise _refuse(name, f"poll read {m.poll.read} is not one of its read contracts",
+                      "Declare one of its read contracts.")
+    contract = next((c for c in p.contracts if c.name == m.poll.read), None)
+    if contract is None:
+        raise _refuse(name, f"poll read {m.poll.read} is not one of its read contracts",
+                      "Declare one of its read contracts.")
+    try:
+        contract.input_model.model_validate({})
+    except ValidationError:
+        raise _refuse(name, f"poll read {m.poll.read} takes more than an empty call",
+                      "Give its input no required field.") from None
 
 
 def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
     by_name: dict[str, Plugin] = {}
     for p in plugins:
-        _check_consumer_name(p.name)
         if p.name in by_name:
             raise _refuse(p.name, "is loaded twice", "Remove the duplicate entry point.")
         by_name[p.name] = p
     _check_unique(plugins, lambda p: [c.name for c in p.contracts], "contract")
     _check_unique(plugins, lambda p: [mt.name for mt in p.metrics], "metric")
+    _check_unique(plugins, lambda p: [rp.name for rp in getattr(p, "reports", [])], "report")
+    _check_unique(plugins, lambda p: [ex.file for ex in getattr(p, "exports", [])], "export file")
     _check_unique(plugins, lambda p: p.manifest.voucher_types, "voucher type")
+    _check_unique(plugins, lambda p: p.manifest.attachment_types, "attachment type")
+    _check_unique(plugins, lambda p: [f"{d.voucher_type} ({d.side})" for d in p.manifest.owed_sources],
+                  "owed source")
     _check_unique(plugins, lambda p: p.manifest.owned_tables, "table")
+    _check_unique(plugins, lambda p: list(p.manifest.series), "series")
+    _check_unique(plugins, lambda p: [a.key for a in p.manifest.areas], "area")
+    _check_unique(plugins, lambda p: [r.name for r in p.manifest.account_roles], "account role")
+    _check_unique(plugins, lambda p: [d.kind for d in p.manifest.documents], "document kind")
+    _check_unique(plugins, lambda p: [d.series for d in p.manifest.documents], "document series")
+    declared_series = {s for p in plugins for s in p.manifest.series}
     for p in plugins:
         m = p.manifest
         for dep, spec in m.depends.items():
@@ -352,12 +652,10 @@ def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
             if event not in emitted:
                 raise _refuse(p.name, f"consumes event {event}, which no declared dependency emits",
                               "Declare the dependency.")
-    for consumer, uses in SERVICE_CONSUMERS.items():
-        for use, optional in map(parse_use, uses):
-            dep, _, svc = use.partition(".")
-            if optional and dep in by_name and svc not in {d.name for d in by_name[dep].manifest.services}:
-                raise _refuse(consumer, f"optionally uses {use}, which {dep} does not declare",
-                              f"Use a service {dep} declares.")
+        for doc in m.documents:
+            if doc.series not in declared_series:
+                raise _refuse(p.name, f"document {doc.kind} is on series {doc.series}, which no loaded plugin declares",
+                              "Declare the series in a loaded plugin.")
     for slot, card in SLOTS.items():
         fillers = [p.name for p in plugins if slot in p.slots]
         if card == "one" and len(fillers) > 1:
@@ -486,6 +784,17 @@ def enabled_plugins(conn: Connection) -> set[str]:
     """Core plus every plugin installed and enabled in these books and loaded here."""
     rows = _install_rows(conn)
     return {"core"} | {n for n, r in rows.items() if r["status"] == "installed" and n in REGISTRY.plugins}
+
+
+def attachment_types() -> set[str]:
+    """Every document type the loaded plugins declare may carry files."""
+    return {t for p in REGISTRY.plugins.values() for t in p.manifest.attachment_types}
+
+
+def enabled_upload_types(conn: Connection) -> set[str]:
+    """The held-upload types the plugins enabled in these books declare they read, beyond PDF, PNG and JPEG."""
+    loaded = REGISTRY.plugins
+    return {t for n in enabled_plugins(conn) if n in loaded for t in loaded[n].manifest.upload_types}
 
 
 def check_installed(engine: Engine) -> None:
@@ -778,11 +1087,15 @@ def _known_currencies(ctx: Ctx, model: BaseModel, what: str) -> None:
 
 
 def _service_uses(caller: str) -> list[tuple[str, bool]]:
-    """Parsed uses for a code-defined consumer or a loaded plugin."""
-    if caller in SERVICE_CONSUMERS:
-        return [parse_use(u) for u in SERVICE_CONSUMERS[caller]]
+    """The parsed uses of a loaded plugin; nothing for any other caller, but the core: a service that a loaded plugin
+    declares as a document model counts as an optional use of the core."""
     p = REGISTRY.plugins.get(caller)
-    return [parse_use(u) for u in p.manifest.uses] if p is not None else []
+    out = [parse_use(u) for u in p.manifest.uses] if p is not None else []
+    if caller == "core":
+        for plugin in REGISTRY.plugins.values():
+            for doc in plugin.manifest.documents:
+                out.append((f"{plugin.name}.{doc.model}", True))
+    return out
 
 
 def declares_service(plugin: str, name: str) -> bool:
@@ -836,9 +1149,26 @@ def call_service(ctx: Ctx, caller: str, name: str, input: dict) -> dict:
     return result
 
 
+def owed_sources(side: str) -> list[tuple[str, OwedSource]]:
+    """Every declared owed source of one side ("payable" or "receivable") of the loaded plugins, as (owner,
+    declaration), in registry order (core first), then any plugin added to the registry after it was filled, by
+    name. The loaded set holds for all books, as the fixed lists did, and it is the engine's: a registry a caller
+    binds to REGISTRY for its own contracts (a core-only one, say) neither narrows nor widens it."""
+    loaded = _ENGINE_REGISTRY
+    names = [n for n in loaded.order if n in loaded.plugins]
+    names += sorted(set(loaded.plugins) - set(names))
+    return [(name, decl) for name in names for decl in loaded.plugins[name].manifest.owed_sources
+            if decl.side == side]
+
+
+def polls() -> list[tuple[str, Poll]]:
+    """Every declared poll of the loaded plugins, in plugin-name order: [(plugin, poll)]."""
+    return [(name, REGISTRY.plugins[name].manifest.poll) for name in sorted(REGISTRY.plugins)
+            if REGISTRY.plugins[name].manifest.poll is not None]
+
+
 def install_preview(p: Plugin) -> dict:
     """What installing the plugin adds to a set of books, shown before it does."""
-    _check_consumer_name(p.name)
     return {"plugin": p.name, "version": p.version, "tables": sorted(p.manifest.owned_tables),
             "operations": sorted(p.manifest.contracts.items()), "metrics": sorted(p.manifest.metrics),
             "slots": sorted(p.manifest.slots)}
@@ -848,7 +1178,6 @@ def _install_checks(conn: Connection, p: Plugin) -> None:
     from .common import Refusal
     from .migrate import applied_core_revision, core_at_or_after
 
-    _check_consumer_name(p.name)
     rows = _install_rows(conn)
     if p.name in rows:
         if rows[p.name]["status"] == "disabled":
@@ -918,6 +1247,29 @@ def _record(conn: Connection, p: Plugin, status: str = "installed") -> None:
     conn.execute(m.plugin_install.insert().values(
         name=p.name, version=p.version, kind=p.kind, installed_at=now(), manifest_digest=p.manifest.digest(),
         artifact_digest=p.artifact_digest, after_core_revision=p.manifest.after_core_revision, status=status))
+    _record_roles(conn, p)
+
+
+def _record_roles(conn: Connection, p: Plugin) -> None:
+    """The recorded plugin's account roles into account_role, with the plugin as owner. A role the table already
+    holds under another owner refuses; under the same owner it is left alone."""
+    from .common import Refusal
+    from .db import metadata
+
+    if not p.manifest.account_roles:
+        return
+    table = metadata.tables.get("account_role")
+    if table is None:  # the role table is not in this schema: nothing to record
+        return
+    have = {r["name"]: r["owner"] for r in conn.execute(select(table.c.name, table.c.owner)).mappings()}
+    for decl in p.manifest.account_roles:
+        if decl.name in have:
+            if have[decl.name] != p.name:
+                raise Refusal(f"Account role {decl.name} is already owned by the {have[decl.name]} plugin.",
+                              "account_role_owned")
+            continue
+        conn.execute(table.insert().values(name=decl.name, root_type=decl.root, normal_side=decl.side,
+                                           owner=p.name))
 
 
 def record_disabled(conn: Connection, p: Plugin) -> None:

@@ -224,7 +224,10 @@ def test_get_estimate_document_text_html_and_pdf(engine):
     assert number in text_out["text"] and "Total 56.00." in text_out["text"]
     assert "valid until" in text_out["text"]
     assert text_out["data"] == {"number": number, "total": "56.00",
-                               "valid_till": text_out["data"]["valid_till"]}
+                               "valid_till": text_out["data"]["valid_till"],
+                               "parties": [{"label": "Bill to", "name": "Hooli",
+                                            "email": "payables@hooli.example",
+                                            "city": "Mountain View", "address": None}]}
     html_out = _read(engine, owner, "get_estimate_document",
                      {"estimate": number, "format": "html"})
     assert "<h1>Quote</h1>" in html_out["data"]["html"]

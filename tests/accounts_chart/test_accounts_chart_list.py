@@ -26,7 +26,7 @@ def test_list_accounts_fresh_chart_counts_orders_and_indents(engine):
     owner = _owner(engine)
     read = door.act(engine, "list_accounts", {}, owner)
     assert read["kind"] == "read"
-    assert read["data"] == {"count": 28, "page": 1}
+    assert read["data"] == {"count": 33, "page": 1}
     assert read["amounts"] == []
     assert read["source"] is None
     lines = read["text"].splitlines()
@@ -40,13 +40,14 @@ def test_list_accounts_fresh_chart_counts_orders_and_indents(engine):
     assert "  1200 Accounts Receivable" in lines
     assert lines.index("1000 Assets") < lines.index("  1100 Bank")
     assert "6000 Expenses" in lines
-    assert "  6100 Rent" in lines
-    # Page 2 holds the last three rows in the same order.
+    assert lines[-1] == "6000 Expenses"  # page 1 ends at the group; its first child opens page 2
+    # Page 2 holds the last eight rows in the same order.
     second = door.act(engine, "list_accounts", {"page": 2}, owner)
-    assert second["data"] == {"count": 28, "page": 2}
+    assert second["data"] == {"count": 33, "page": 2}
     second_lines = second["text"].splitlines()
     assert second_lines[0] == "Accounts, page 2."
-    assert len(second_lines) == 4
+    assert len(second_lines) == 9
+    assert second_lines[1] == "  6100 Rent"
     assert _numbers(read["text"]) + _numbers(second["text"]) == sorted(
         _numbers(read["text"]) + _numbers(second["text"]))
 

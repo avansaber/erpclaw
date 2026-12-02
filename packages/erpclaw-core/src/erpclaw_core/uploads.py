@@ -21,6 +21,7 @@ from sqlalchemy import select
 from . import files, models as m
 from .common import Ctx, Refusal, new_id, now
 from .files import COMPANY_NAME
+from .plugins import enabled_upload_types
 
 log = logging.getLogger(__name__)
 
@@ -81,9 +82,10 @@ def prune_expired(ctx: Ctx) -> int:
 
 def hold(ctx: Ctx, person: str, name: str, data: bytes | bytearray) -> dict:
     """Hold bytes from outside for 24 hours: checked (`files.prepare_file`), written under the holding folder, one
-    row. Returns the row's id, name, type, size and expiry. Expired uploads of the company are pruned first."""
+    row. Returns the row's id, name, type, size and expiry. Expired uploads of the company are pruned first. CSV
+    text is held only while a plugin enabled in these books declares it reads held CSV."""
     check_name(name)
-    media_type, clean = files.prepare_file(data)
+    media_type, clean = files.prepare_file(data, csv=files.CSV_TYPE in enabled_upload_types(ctx.conn))
     prune_expired(ctx)
     sha, at = hashlib.sha256(clean).hexdigest(), now()
     uid = new_id()

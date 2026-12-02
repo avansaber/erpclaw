@@ -19,7 +19,7 @@ from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, Source
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, Source
 from erpclaw_core.plugins import REGISTRY, Plugin, Registry, call_service, install_record
 from erpclaw_tax import tables_lines as lt
 from erpclaw_tax import tables_rates as rt
@@ -81,7 +81,7 @@ def _consumer_plugin() -> Plugin:
             licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
             engine=">=0.0.1", after_core_revision="0004", depends={"tax": ">=0.0.1"}, conflicts=[],
             owned_tables=[], contracts={c.name: c.effect for c in contracts}, calls=[],
-            events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+            slots={}, voucher_types=[],
             capabilities=Capabilities(network=[], files=[]), metrics=[],
             uses=["tax.compute", "tax.store"]),
         kind="business-module", contracts=contracts, artifact_digest="0" * 64)

@@ -34,7 +34,7 @@ CONSUMER = "currencytest"
 
 def _consumer(monkeypatch):
     """A caller that declares both currency services, registered for one test."""
-    from erpclaw_core.manifest import Capabilities, Events, Manifest, PUBLISHER, Source
+    from erpclaw_core.manifest import Capabilities, Manifest, PUBLISHER, Source
     from erpclaw_core.plugins import Plugin
     from service_plugins import register
 
@@ -42,7 +42,7 @@ def _consumer(monkeypatch):
                         distribution=f"erpclaw-{CONSUMER}", licence="GPL-3.0-only",
                         source=Source(repository="workspace", commit="workspace"), engine=">=0.0.1",
                         after_core_revision="0004", depends={"currency": ">=0.0.1"}, conflicts=[],
-                        owned_tables=[], contracts={}, calls=[], events=Events(emits=[], consumes=[]), slots={},
+                        owned_tables=[], contracts={}, calls=[], slots={},
                         voucher_types=[], capabilities=Capabilities(network=[], files=[]), metrics=[],
                         uses=["currency.lookup_rate", "currency.convert"])
     register(monkeypatch, Plugin(manifest=manifest, kind="business-module", artifact_digest="0" * 64))

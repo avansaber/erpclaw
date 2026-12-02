@@ -13,7 +13,6 @@ model. After the fix it passes, and our own system text still reaches it.
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -25,9 +24,12 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
 PATCH = REPO / "chatside" / "patches" / "05-erpclaw-only-our-instructions.patch"
 PIN = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
@@ -53,45 +55,22 @@ def test_patch_exists_and_names_the_instruction_plugin():
     assert PLUGIN in r.stdout, r.stdout
 
 
-def _resolve_source_dir():
-    raw = os.environ.get("OPENCODE_SRC_DIR") or str(Path.home() / "v3" / "opencode-src")
-    src = Path(raw).expanduser()
-    if not src.is_dir():
-        pytest.skip(f"opencode source folder is missing: {src}")
-    if not (src / ".git").exists():
-        pytest.skip(f"opencode source folder is not a git checkout: {src}")
-    r = subprocess.run(["git", "-C", str(src), "cat-file", "-t", PIN], capture_output=True, text=True)
-    if r.returncode != 0 or r.stdout.strip() != "commit":
-        pytest.skip(f"pin {PIN} is absent from opencode source folder: {src}")
-    return src
-
-
 @pytest.fixture(scope="module")
 def clean_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-onlyours-clean") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"), ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    return dst
+    make_tree(dst, PIN)
+    yield dst
+    remove_tree(dst)
 
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-onlyours-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"), ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, PIN)
     if PATCH.is_file():
         _run(["git", "-C", str(dst), "apply", str(PATCH)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_pin_reads_configured_instructions_and_fetches_urls(clean_tree):

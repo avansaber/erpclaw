@@ -46,6 +46,8 @@ from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
 
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
+
 PATCH = REPO / "chatside" / "patches" / "10-erpclaw-books-card.patch"
 PATCHES_README = REPO / "chatside" / "patches" / "README.md"
 
@@ -114,37 +116,25 @@ def test_patches_readme_names_the_new_patch_in_order():
 
 @pytest.fixture(scope="module")
 def clean_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-card-clean") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    return dst
+    make_tree(dst, pin)
+    yield dst
+    remove_tree(dst)
 
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-card-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     patches = sorted((REPO / "chatside" / "patches").glob("*.patch"),
                      key=lambda p: p.name)
     assert PATCH in patches
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_pin_knows_no_books_card(clean_tree):
@@ -160,23 +150,17 @@ def test_pin_knows_no_books_card(clean_tree):
 @pytest.fixture(scope="module")
 def patched_tree_through_10(tmp_path_factory):
     """Tree at patches 01 to 10: patch 14 replaces the sign-in stub later."""
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-card-patched-10") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     patches = sorted((REPO / "chatside" / "patches").glob("*.patch"),
                      key=lambda p: p.name)
     patches = [p for p in patches if p.name <= PATCH.name]
     assert PATCH in patches
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_sign_in_file_is_exact_character_for_character(patched_tree_through_10):
@@ -272,17 +256,11 @@ def test_bun_token_version_csrf_note_company_fresh_409_poll_401_errors(patched_t
     assert "0 fail" in out, out
 
 
-def test_patch_applies_after_the_other_patches(tmp_path):
-    src = _resolve_source_dir()
+def test_patch_applies_after_the_other_patches(tmp_path, request):
     dst = tmp_path / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
+    request.addfinalizer(lambda: remove_tree(dst))
     patches = sorted((REPO / "chatside" / "patches").glob("*.patch"),
                      key=lambda p: p.name)
     assert PATCH in patches
@@ -723,10 +701,13 @@ async function main() {
       result.noteText = await first.locator('[data-slot="books-card-note-text"]').innerText().catch(() => "")
       result.cards = await cardTexts(page)
     } else if (mode === "expire") {
+      await first.locator('[data-slot="books-card-yes"]').waitFor({ timeout: 30000 })
+      await first.locator('[data-slot="books-card-yes"]').click({ timeout: 10000 })
       const settled = first.locator('[data-slot="books-card-state"]', { hasText: "This card expired" })
-      await settled.waitFor({ timeout: 150000 })
-      // The form settles at once after expiry and the dock closes: record
-      // the sighting itself, then capture what is still there.
+      await settled.waitFor({ timeout: 30000 })
+      // The Yes meets a card the test already ended: the panel draws the
+      // expiry from the answer itself, before the dock closes. Record the
+      // sighting itself, then capture what is still there.
       result.sawTooOld = true
       result.stateText = await settled.innerText().catch(() => "")
       result.cards = await cardTexts(page)
@@ -905,6 +886,8 @@ def test_live_change_returns_the_note_to_the_model(tmp_path, monkeypatch):
 def test_live_a_card_left_to_expire_shows_too_old(tmp_path, monkeypatch):
     from tests.support import pageclient
 
+    from erpclaw_core import door
+
     books, chat, sid, mock_server, _public_url, server_proc = _start_world(
         tmp_path, "expire", [
             {"call": {"name": "books_create_invoice", "arguments": dict(INVOICE_FIELDS)}},
@@ -927,6 +910,15 @@ def test_live_a_card_left_to_expire_shows_too_old(tmp_path, monkeypatch):
             card = json.loads(response.read().decode())
         assert card["state"] == "waits", card
         assert card["expires_in_sec"] <= 30, card
+        # The test ends the card itself instead of waiting out its life, so
+        # the browser meets an expired card and its wait is one round trip.
+        engine = books.engines[0]
+        owner = door.person(engine, "owner")
+        mine = [entry for entry in door.own_waiting(engine, owner)
+                if entry.get("action") == "create_invoice"]
+        assert len(mine) == 1, mine
+        ended = door.expire(engine, mine[0]["card_id"], owner)
+        assert ended.get("kind") == "expired", ended
         seen = _run_browser(_browser_dir(tmp_path), _session_url(chat, sid),
                             "expire", {}, cookies)
         assert seen["pageerrors"] == [], seen["pageerrors"]

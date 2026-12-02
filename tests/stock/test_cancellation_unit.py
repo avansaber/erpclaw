@@ -248,7 +248,9 @@ def test_writeoff_mirrors_original_accounts_not_current_roles(world):
     assert [(x.account_id,x.debit,x.credit) for x in plan.lines]==[("writeoff",D(0),D(8)),("inv",D(8),D(0))]
     mv=plan.moves[0]
     assert (mv.direction,mv.qty,mv.value,mv.qty_after,mv.value_after,mv.reverses)==("in",D(4),D(8),D(10),D(20),"entry")
-    assert mv.original==world.db.tables["stock_ledger_entry"][0]
+    fixture = world.db.tables["stock_ledger_entry"][0]
+    assert {k: mv.original[k] for k in fixture} == fixture
+    assert all(mv.original[k] is None for k in ("lot_id", "serial_id", "unit", "unit_qty"))
 
 
 def test_opening_fifo_removes_its_original_layer(world):

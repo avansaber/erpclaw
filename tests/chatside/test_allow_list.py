@@ -343,7 +343,7 @@ class _World:
         self.chat_path = _resolve_chat_binary()
         self.mock_server, mock_url = mock_model_mod.start(
             list(script or [{"text": "Hello from the stand-in."}] * 10))
-        self.token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        self.token = "made-up-books-token-" + secrets.token_hex(8)
         cfg = S.render(books_url=__import__("tests.books_standin", fromlist=["url"]).url(), model="mock/mock-small", mock_url=mock_url)
         self.trial = tmp_path / "trial"
         self.chat = chatdrive.Chat(
@@ -662,7 +662,7 @@ def test_live_more_refused_routes_and_the_paths_that_skip_the_password(world, tm
         ("GET", "/api/experimental/persistent-pty/pty_allow/connect?ticket=x", None),
         ("GET", "/api/experimental/client-mcp?ticket=x", None),
         ("GET", "/api/experimental/client-mcp?name=books&ticket=x", None),
-        ("GET", "/auth/connect/t497-made-up-code", None),
+        ("GET", "/auth/connect/made-up-code", None),
     ]
     for method, path, body in refused + skip_password:
         if isinstance(body, bytes):
@@ -680,7 +680,7 @@ def test_live_more_refused_routes_and_the_paths_that_skip_the_password(world, tm
     base = {"location": {"directory": world.work}}
     for extra in ({"agent": "erpclaw", "model": {"providerID": "mock", "id": "mock-large"}},
                   {"agent": "erpclaw", "model": {"providerID": "anthropic", "id": "claude-haiku-5-5"}},
-                  {"agent": "erpclaw", "model": {"providerID": "mock", "id": "mock-small", "variant": "t497-made-up"}},
+                  {"agent": "erpclaw", "model": {"providerID": "mock", "id": "mock-small", "variant": "made-up"}},
                   {"agent": "erpclaw", "model": {"providerID": "mock", "id": "mock-small", "settings": {}}},
                   {"agent": "build"}, {"agent": "plan"}, {"agent": "general"}):
         assert world.call("POST", "/api/session", {**base, **extra}) == (403, REFUSAL), extra

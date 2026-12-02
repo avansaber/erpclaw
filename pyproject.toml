@@ -28,7 +28,13 @@ dependencies = [
   "erpclaw-usa",
   "erpclaw-currency",
   "erpclaw-reports",
+  "erpclaw-payments",
+  "erpclaw-bank-feeds",
+  "erpclaw-move-in",
+  "erpclaw-warehouse",
   "fpdf2==2.9.0",
+  "python-stdnum==2.2",
+  "pillow==13.0.0",
 ]
 
 [dependency-groups]
@@ -64,6 +70,10 @@ erpclaw-tax = { workspace = true }
 erpclaw-usa = { workspace = true }
 erpclaw-currency = { workspace = true }
 erpclaw-reports = { workspace = true }
+erpclaw-payments = { workspace = true }
+erpclaw-bank-feeds = { workspace = true }
+erpclaw-move-in = { workspace = true }
+erpclaw-warehouse = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

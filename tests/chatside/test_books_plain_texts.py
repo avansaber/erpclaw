@@ -32,6 +32,8 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 from test_books_card import (  # noqa: E402
     INVOICE_FIELDS,
     _browser_dir,
@@ -106,37 +108,25 @@ def test_patches_readme_names_the_new_patch_in_order():
 
 @pytest.fixture(scope="module")
 def clean_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-texts-clean") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    return dst
+    make_tree(dst, pin)
+    yield dst
+    remove_tree(dst)
 
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-texts-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     patches = sorted((REPO / "chatside" / "patches").glob("*.patch"),
                      key=lambda p: p.name)
     assert PATCH in patches
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_pin_knows_no_plain_texts(clean_tree):
@@ -238,17 +228,11 @@ def test_bun_sign_in_and_card_suites_still_pass(patched_tree):
     assert "0 fail" in (r.stdout + r.stderr), r.stdout + r.stderr
 
 
-def test_patch_applies_after_the_other_patches(tmp_path):
-    src = _resolve_source_dir()
+def test_patch_applies_after_the_other_patches(tmp_path, request):
     dst = tmp_path / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
+    request.addfinalizer(lambda: remove_tree(dst))
     patches = sorted((REPO / "chatside" / "patches").glob("*.patch"),
                      key=lambda p: p.name)
     assert PATCH in patches

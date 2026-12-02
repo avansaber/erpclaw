@@ -14,7 +14,6 @@ import base64
 import json
 import os
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -30,8 +29,11 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import settings as S  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
 PATCHES = REPO / "chatside" / "patches"
 PATCH = PATCHES / "24-erpclaw-no-fallback.patch"
@@ -55,23 +57,6 @@ def _resolve_chat_binary() -> str:
     if not Path(path).is_file():
         pytest.skip(f"ERPCLAW_CHAT_PATH is not a file: {path}")
     return path
-
-
-def _resolve_source_dir():
-    raw = os.environ.get("OPENCODE_SRC_DIR") or str(Path.home() / "v3" / "opencode-src")
-    src = Path(raw).expanduser()
-    if not src.is_dir():
-        pytest.skip(f"opencode source folder is missing: {src}")
-    if not (src / ".git").exists():
-        pytest.skip(f"opencode source folder is not a git checkout: {src}")
-    r = subprocess.run(
-        ["git", "-C", str(src), "cat-file", "-t", PIN],
-        capture_output=True,
-        text=True,
-    )
-    if r.returncode != 0 or r.stdout.strip() != "commit":
-        pytest.skip(f"pin {PIN} is absent from opencode source folder: {src}")
-    return src
 
 
 def _run(argv, **kwargs):
@@ -277,7 +262,7 @@ def test_live_unknown_model_through_serve_sends_nothing_and_shows_the_plain_line
             providers=_unknown_providers(rec_a, rec_b),
             title_on=True,
         )
-        token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        token = "made-up-books-token-" + secrets.token_hex(8)
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=books_base,
@@ -336,7 +321,7 @@ def test_live_unknown_model_through_run_sends_nothing_and_shows_the_plain_line(
             providers=_unknown_providers(rec_a, rec_b),
             title_on=True,
         )
-        token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        token = "made-up-books-token-" + secrets.token_hex(8)
         env, work = _trial_env(tmp_path / "trial", token)
         _write_settings(work, cfg)
         proc = subprocess.run(
@@ -391,7 +376,7 @@ def test_live_known_model_without_a_key_reaches_only_its_own_provider(
             },
             title_on=True,
         )
-        token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        token = "made-up-books-token-" + secrets.token_hex(8)
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=books_base,
@@ -497,7 +482,7 @@ def test_live_serve_lists_no_free_provider_without_any_setting(tmp_path, _clean_
             providers=_alpha_providers(rec),
             title_on=True,
         )
-        token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        token = "made-up-books-token-" + secrets.token_hex(8)
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=books_base,
@@ -542,7 +527,7 @@ def test_live_command_lists_no_free_provider_without_any_setting(tmp_path, _clea
             providers=_alpha_providers(rec),
             title_on=True,
         )
-        token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        token = "made-up-books-token-" + secrets.token_hex(8)
         env, work = _trial_env(tmp_path / "trial", token)
         _write_settings(work, cfg)
         proc = subprocess.run(
@@ -685,7 +670,7 @@ def test_live_title_request_names_only_the_turn_model(tmp_path, _clean_flag):
             },
             title_on=True,
         )
-        token = "t497-made-up-books-token-" + secrets.token_hex(8)
+        token = "made-up-books-token-" + secrets.token_hex(8)
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=books_base,
@@ -753,17 +738,10 @@ def test_build_check_ok():
     assert r.returncode == 0, r.stderr
 
 
-def test_patch_applies_after_the_other_patches(tmp_path):
-    src = _resolve_source_dir()
+def test_patch_applies_after_the_other_patches(tmp_path, request):
     dst = tmp_path / "src"
-    shutil.copytree(
-        src, dst, ignore=shutil.ignore_patterns("node_modules"), ignore_dangling_symlinks=True
-    )
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, PIN)
+    request.addfinalizer(lambda: remove_tree(dst))
     patches = sorted(PATCHES.glob("*.patch"), key=lambda p: p.name)
     assert PATCH in patches
     for one in patches:

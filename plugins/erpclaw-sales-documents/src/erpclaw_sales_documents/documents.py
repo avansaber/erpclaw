@@ -13,18 +13,16 @@ document's own currency at that currency's scale, and the text and the html
 name that currency once ("Amounts in EUR."): a foreign document never
 reads as books money.
 
-One document model feeds the text, the html and the PDF: the read
-builds it from the books, and each renderer takes only it. The PDF layout
-fields are ported from ERPNext's "Sales Invoice Classic" and Odoo's
-`report_invoice_document`.
+One document model feeds the text, the html and the PDF: the read builds
+it from the books, maps it to the documents hub's model, and the hub renders
+each form with the company's branding. The PDF layout fields are ported from
+ERPNext's "Sales Invoice Classic" and Odoo's `report_invoice_document`.
 """
 from __future__ import annotations
 
 import base64
 import datetime as dt
 import hashlib
-import html
-import os
 from decimal import Decimal
 from typing import Literal
 
@@ -35,20 +33,22 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel, Shown
 from erpclaw_core.db import metadata
-from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.documents import (Address, DocumentModel, MoneyBlock, Party, PricedLine, TaxRow, branding,
+                                    branding_from_dict, party_data, pdf_url)
+from erpclaw_core.documents import render_html as hub_render_html
+from erpclaw_core.documents import render_pdf as hub_render_pdf
+from erpclaw_core.documents import render_text as hub_render_text
+from erpclaw_core.money import quantize, to_decimal
 from erpclaw_core.plugins import call_service
 
 from . import pdf as pdf_render
+from .document_models import CREDIT_NOTE_MODEL, ESTIMATE_MODEL, INVOICE_MODEL
 
 ZERO = Decimal("0")
 
 # The sales plugin's no-tax notice, word for word (`NO_TAX_NOTICE` in sales'
 # `__init__.py`, read only): a plugin never imports another plugin's package.
 NO_TAX_NOTICE = "No tax calculated: no tax template is set. That is not a statement that no tax is owed."
-
-PUBLIC_URL_ENV = "ERPCLAW_BOOKS_PUBLIC_URL"
-PUBLIC_URL_DEFAULT = "http://127.0.0.1:8001"
-
 
 def _table(name: str):
     """A sales table through core's shared metadata: a plugin never imports
@@ -76,28 +76,68 @@ def _q(currency: str, value) -> Decimal:
     return quantize(ZERO, currency) if out == 0 else out
 
 
-def _rate_text(stored: str | None) -> str | None:
-    """A stored percent without trailing zeros ("20.00" -> "20", "6.50" -> "6.5"). None stays None."""
-    if stored is None:
-        return None
-    s = stored.strip()
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return s or "0"
-
-
-def pdf_url(number: str) -> str:
-    """The page link of a document's PDF: the books server renders it for a
-    signed-in person with the read right. The model gets this link, never the
-    bytes."""
-    base = (os.environ.get(PUBLIC_URL_ENV) or PUBLIC_URL_DEFAULT).rstrip("/")
-    return f"{base}/documents/{number}.pdf"
+# The word each kind's PDF file name starts with.
+_FILE_WORDS = {"invoice": "Invoice", "credit_note": "Credit-Note", "estimate": "Quote"}
 
 
 def pdf_name(kind: str, number: str) -> str:
     """The PDF's file name as the card shows it and the mail carries it."""
-    word = {"invoice": "Invoice", "credit_note": "Credit-Note", "estimate": "Quote"}[kind]
-    return f"{word}-{number}.pdf"
+    return f"{_FILE_WORDS[kind]}-{number}.pdf"
+
+
+def _hub_lines(lines: list[dict]) -> list[PricedLine]:
+    out = []
+    for ln in lines:
+        out.append(PricedLine(item=ln["item"], quantity=format(to_decimal(ln["quantity"]), "f"),
+                              unit=ln.get("unit") or "unit", rate=format(to_decimal(ln["rate"]), "f"),
+                              amount=format(to_decimal(ln["amount"]), "f")))
+    return out
+
+
+def _hub_taxes(taxes: list[dict]) -> list[TaxRow]:
+    return [TaxRow(name=item["name"], base=format(to_decimal(item["base"]), "f"),
+                   amount=format(to_decimal(item["amount"]), "f"),
+                   included=bool(item.get("included")), rate=item.get("rate"))
+            for item in taxes]
+
+
+def _set(value: str | None) -> str | None:
+    """A stored text as the hub takes it: an empty one is not set."""
+    return value or None
+
+
+def _invoice_reference(number: str, posting_date: dt.date, due_date: dt.date | None,
+                       original_invoice: str | None) -> str:
+    if original_invoice is not None:
+        return f"{number} against {original_invoice}, dated {posting_date:%d %b %Y}."
+    if due_date is not None:
+        return f"{number}, dated {posting_date:%d %b %Y}, due {due_date:%d %b %Y}."
+    return f"{number}, dated {posting_date:%d %b %Y}."
+
+
+def terms_line(posting_date: dt.date, due_date: dt.date | None, opening: bool = False) -> str | None:
+    """An invoice's payment terms from its own dates: the days are the due
+    date less the posting date. Zero days are due on the invoice date; one
+    day reads in the singular. An opening invoice carries no terms line (its
+    due date may be before its date), nor does an invoice with no due date
+    or a due date before its date."""
+    if opening or due_date is None:
+        return None
+    days = (due_date - posting_date).days
+    if days < 0:
+        return None
+    if days == 0:
+        return "Payment due on the invoice date."
+    if days == 1:
+        return "Payment terms: 1 day from the invoice date."
+    return f"Payment terms: {days} days from the invoice date."
+
+
+def _keyword_model(kind: str, customer_name: str, **fields) -> DocumentModel:
+    """The hub model of the renderers' keyword arguments: the customer by name
+    only, with no billing address."""
+    return to_document_model({"kind": kind, "customer": {"name": customer_name}, "billing": None,
+                              **fields})
 
 
 def render_invoice(*, title: str, company_name: str, customer_name: str, number: str,
@@ -106,47 +146,14 @@ def render_invoice(*, title: str, company_name: str, customer_name: str, number:
                    discount: Decimal | None, taxes: list[dict], tax_currency: str,
                    total: Decimal, paid: Decimal,
                    outstanding: Decimal, currency: str) -> str:
-    """The document as text, pure of its stored rows: the same rows always give
-    the same bytes. Sections: title, company block, customer block, number and
-    dates, the currency every figure is in ("Amounts in {currency}."), lines,
-    subtotal, discount when set, one row for each stored tax rate in the
-    invoice currency (none when there is no tax), total, paid to date,
-    outstanding, footer. An added tax reads "Tax {name} on {base} = {amount}.";
-    an included one reads "Includes {name} {rate} % on {base}: {amount}."
-    (without a percent for a fixed amount). Notes are omitted: invoices carry none."""
-    parts = [f"{title}.", f"{company_name}.", f"Bill to: {customer_name}."]
-    if original_invoice is not None:
-        parts.append(f"{number} against {original_invoice}, dated {posting_date:%d %b %Y}.")
-    elif due_date is not None:
-        parts.append(f"{number}, dated {posting_date:%d %b %Y}, due {due_date:%d %b %Y}.")
-    else:
-        parts.append(f"{number}, dated {posting_date:%d %b %Y}.")
-    parts.append(f"Amounts in {currency}.")
-    for ln in lines:
-        qty = fmt_qty(ln["quantity"])
-        rate = fmt_rate(ln["rate"], currency)
-        amount = fmt(ln["amount"], currency)
-        parts.append(f"{qty} x {ln['item']} @ {rate} = {amount}.")
-    parts.append(f"Subtotal {fmt(subtotal, currency)}.")
-    if discount is not None:
-        parts.append(f"Discount {fmt(discount, currency)}.")
-    for item in taxes:
-        if item.get("included"):
-            shown = _rate_text(item.get("rate"))
-            base = fmt(item["base"], tax_currency)
-            amount = fmt(item["amount"], tax_currency)
-            if shown is None:
-                parts.append(f"Includes {item['name']} on {base}: {amount}.")
-            else:
-                parts.append(f"Includes {item['name']} {shown} % on {base}: {amount}.")
-        else:
-            parts.append(f"Tax {item['name']} on {fmt(item['base'], tax_currency)} = "
-                         f"{fmt(item['amount'], tax_currency)}.")
-    parts.append(f"Total {fmt(total, currency)}.")
-    parts.append(f"Paid {fmt(paid, currency)}.")
-    parts.append(f"Outstanding {fmt(outstanding, currency)}.")
-    parts.append(f"Thank you, {company_name}.")
-    return " ".join(parts)
+    """The invoice or credit note as text through the hub: the same rows
+    always give the same bytes."""
+    model = _keyword_model("invoice" if original_invoice is None else "credit_note", customer_name,
+                           title=title, number=number, posting_date=posting_date, due_date=due_date,
+                           original_invoice=original_invoice, lines=lines, subtotal=subtotal,
+                           discount=discount, taxes=taxes, tax_currency=tax_currency, total=total,
+                           paid=paid, outstanding=outstanding, currency=currency)
+    return hub_render_text(model, branding_from_dict(company_name, {}))
 
 
 def render_invoice_html(*, title: str, company_name: str, customer_name: str, number: str,
@@ -155,112 +162,35 @@ def render_invoice_html(*, title: str, company_name: str, customer_name: str, nu
                         discount: Decimal | None, taxes: list[dict], tax_currency: str,
                         total: Decimal, paid: Decimal,
                         outstanding: Decimal, currency: str) -> str:
-    """The document as one self-contained html string, pure of its stored rows:
-    the same rows always give the same bytes. No external file, no logo, no
-    template choice. The currency every figure is in, named once ("Amounts in
-    {currency}."). One row for each stored tax rate, none when there is no
-    tax: an added tax as "Tax {name} on {base} = {amount}.", an included one
-    as "Includes {name} {rate} % on {base}: {amount}." (without a percent for
-    a fixed amount), one <p> per row."""
-    esc = html.escape
-
-    def _tax_row(item: dict) -> str:
-        if item.get("included"):
-            shown = _rate_text(item.get("rate"))
-            base = esc(fmt(item["base"], tax_currency))
-            amount = esc(fmt(item["amount"], tax_currency))
-            name = esc(item["name"])
-            if shown is None:
-                return f"<p>Includes {name} on {base}: {amount}.</p>"
-            return f"<p>Includes {name} {esc(shown)} % on {base}: {amount}.</p>"
-        return (f"<p>Tax {esc(item['name'])} on {esc(fmt(item['base'], tax_currency))} = "
-                f"{esc(fmt(item['amount'], tax_currency))}.</p>")
-
-    if original_invoice is not None:
-        ref = f"{esc(number)} against {esc(original_invoice)}, dated {posting_date:%d %b %Y}."
-    elif due_date is not None:
-        ref = f"{esc(number)}, dated {posting_date:%d %b %Y}, due {due_date:%d %b %Y}."
-    else:
-        ref = f"{esc(number)}, dated {posting_date:%d %b %Y}."
-    rows = []
-    for ln in lines:
-        rows.append(f"<tr><td>{esc(fmt_qty(ln['quantity']))}</td><td>{esc(ln['item'])}</td>"
-                    f"<td class=\"n\">{esc(fmt_rate(ln['rate'], currency))}</td>"
-                    f"<td class=\"n\">{esc(fmt(ln['amount'], currency))}</td></tr>")
-    body_rows = "".join(rows)
-    discount_row = (f"<p>Discount {esc(fmt(discount, currency))}.</p>"
-                    if discount is not None else "")
-    tax_rows = "".join(_tax_row(item) for item in taxes)
-    return (
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-        f"<title>{esc(title)} {esc(number)}</title>"
-        "<style>body{font-family:sans-serif;max-width:40em;margin:2em}"
-        "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.25em .5em}"
-        "td.n,th.n{text-align:right}</style></head><body>"
-        f"<h1>{esc(title)}</h1><p>{esc(company_name)}</p><p>Bill to: {esc(customer_name)}</p>"
-        f"<p>{ref}</p><p>Amounts in {esc(currency)}.</p>"
-        "<table><tr><th>Qty</th><th>Item</th><th class=\"n\">Rate</th>"
-        "<th class=\"n\">Amount</th></tr>"
-        f"{body_rows}</table>"
-        f"<p>Subtotal {esc(fmt(subtotal, currency))}.</p>{discount_row}{tax_rows}"
-        f"<p>Total {esc(fmt(total, currency))}.</p>"
-        f"<p>Paid {esc(fmt(paid, currency))}.</p>"
-        f"<p>Outstanding {esc(fmt(outstanding, currency))}.</p>"
-        f"<p>Thank you, {esc(company_name)}.</p></body></html>"
-    )
+    """The invoice or credit note as one self-contained page through the hub."""
+    model = _keyword_model("invoice" if original_invoice is None else "credit_note", customer_name,
+                           title=title, number=number, posting_date=posting_date, due_date=due_date,
+                           original_invoice=original_invoice, lines=lines, subtotal=subtotal,
+                           discount=discount, taxes=taxes, tax_currency=tax_currency, total=total,
+                           paid=paid, outstanding=outstanding, currency=currency)
+    return hub_render_html(model, branding_from_dict(company_name, {}))
 
 
 def render_estimate(*, title: str, company_name: str, customer_name: str, number: str,
                     posting_date: dt.date, valid_till: dt.date,
                     lines: list[dict], subtotal: Decimal,
                     total: Decimal, currency: str) -> str:
-    """A quote as text, pure of its stored rows: the same rows always give the
-    same bytes. Sections: title, company block, customer block, number with
-    its date and last valid date, lines, subtotal, total, footer. A quote
-    carries no tax and no payments, so it shows neither."""
-    parts = [f"{title}.", f"{company_name}.", f"Bill to: {customer_name}.",
-             f"{number}, dated {posting_date:%d %b %Y}, valid until {valid_till:%d %b %Y}."]
-    for ln in lines:
-        qty = fmt_qty(ln["quantity"])
-        rate = fmt_rate(ln["rate"], currency)
-        amount = fmt(ln["amount"], currency)
-        parts.append(f"{qty} x {ln['item']} @ {rate} = {amount}.")
-    parts.append(f"Subtotal {fmt(subtotal, currency)}.")
-    parts.append(f"Total {fmt(total, currency)}.")
-    parts.append(f"Thank you, {company_name}.")
-    return " ".join(parts)
+    """A quote as text through the hub."""
+    model = _keyword_model("estimate", customer_name, title=title, number=number,
+                           posting_date=posting_date, valid_till=valid_till, lines=lines,
+                           subtotal=subtotal, tax_currency=currency, total=total, currency=currency)
+    return hub_render_text(model, branding_from_dict(company_name, {}))
 
 
 def render_estimate_html(*, title: str, company_name: str, customer_name: str, number: str,
                          posting_date: dt.date, valid_till: dt.date,
                          lines: list[dict], subtotal: Decimal,
                          total: Decimal, currency: str) -> str:
-    """A quote as one self-contained html string, pure of its stored rows:
-    the same rows always give the same bytes. No external file, no logo, no
-    template choice."""
-    esc = html.escape
-    rows = []
-    for ln in lines:
-        rows.append(f"<tr><td>{esc(fmt_qty(ln['quantity']))}</td><td>{esc(ln['item'])}</td>"
-                    f"<td class=\"n\">{esc(fmt_rate(ln['rate'], currency))}</td>"
-                    f"<td class=\"n\">{esc(fmt(ln['amount'], currency))}</td></tr>")
-    body_rows = "".join(rows)
-    return (
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
-        f"<title>{esc(title)} {esc(number)}</title>"
-        "<style>body{font-family:sans-serif;max-width:40em;margin:2em}"
-        "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.25em .5em}"
-        "td.n,th.n{text-align:right}</style></head><body>"
-        f"<h1>{esc(title)}</h1><p>{esc(company_name)}</p><p>Bill to: {esc(customer_name)}</p>"
-        f"<p>{esc(number)}, dated {posting_date:%d %b %Y}, "
-        f"valid until {valid_till:%d %b %Y}.</p>"
-        "<table><tr><th>Qty</th><th>Item</th><th class=\"n\">Rate</th>"
-        "<th class=\"n\">Amount</th></tr>"
-        f"{body_rows}</table>"
-        f"<p>Subtotal {esc(fmt(subtotal, currency))}.</p>"
-        f"<p>Total {esc(fmt(total, currency))}.</p>"
-        f"<p>Thank you, {esc(company_name)}.</p></body></html>"
-    )
+    """A quote as one self-contained page through the hub."""
+    model = _keyword_model("estimate", customer_name, title=title, number=number,
+                           posting_date=posting_date, valid_till=valid_till, lines=lines,
+                           subtotal=subtotal, tax_currency=currency, total=total, currency=currency)
+    return hub_render_html(model, branding_from_dict(company_name, {}))
 
 
 def _invoice_lines(ctx: Ctx, invoice_id: str) -> list[dict]:
@@ -402,7 +332,7 @@ def get_invoice_model(ctx: Ctx, said: str) -> dict:
                 "billing": billing_address(ctx, inv["customer_id"]),
                 "number": inv["number"], "posting_date": inv["posting_date"],
                 "due_date": inv["due_date"], "valid_till": None, "original_invoice": None,
-                "lines": lines, "subtotal": subtotal, "discount": discount, "taxes": taxes,
+                "opening": bool(inv.get("opening", False)), "lines": lines, "subtotal": subtotal, "discount": discount, "taxes": taxes,
                 "tax_currency": tax_currency, "total": total, "paid": paid,
                 "outstanding": outstanding, "currency": currency}
     assert note is not None
@@ -455,6 +385,48 @@ def get_estimate_model(ctx: Ctx, said: str) -> dict:
             "outstanding": None, "currency": currency}
 
 
+def to_document_model(data: dict) -> DocumentModel:
+    """The stored dict as the hub model: its kind, title, number, date, parties,
+    references, lines and money. The company stays out; the branding carries it."""
+    kind = data["kind"]
+    template = pdf_render.ESTIMATE_TEMPLATE if kind == "estimate" else pdf_render.INVOICE_TEMPLATE
+    customer = data["customer"]
+    billing = data.get("billing")
+    if billing is None:
+        address = None
+    else:
+        address = Address(line1=_set(billing.get("address_line1")),
+                          line2=_set(billing.get("address_line2")), city=_set(billing.get("city")),
+                          postcode=_set(billing.get("postcode")), country=_set(billing.get("country")))
+    party = Party(label="Bill to", name=customer["name"], email=_set(customer.get("email")),
+                  city=_set(customer.get("city")), address=address)
+    if kind == "estimate":
+        references = [f"{data['number']}, dated {data['posting_date']:%d %b %Y}, "
+                      f"valid until {data['valid_till']:%d %b %Y}."]
+    else:
+        references = [_invoice_reference(data["number"], data["posting_date"], data["due_date"],
+                                         data["original_invoice"])]
+    terms = (terms_line(data["posting_date"], data["due_date"], bool(data.get("opening", False)))
+             if kind == "invoice" else None)
+    lines = _hub_lines(data["lines"])
+    if kind == "estimate":
+        money = MoneyBlock(subtotal=format(to_decimal(data["subtotal"]), "f"), taxes=[],
+                           tax_currency=data["tax_currency"], total=format(to_decimal(data["total"]), "f"))
+    else:
+        money = MoneyBlock(subtotal=format(to_decimal(data["subtotal"]), "f"),
+                           discount=(format(to_decimal(data["discount"]), "f")
+                                     if data["discount"] is not None else None),
+                           taxes=_hub_taxes(data["taxes"]), tax_currency=data["tax_currency"],
+                           total=format(to_decimal(data["total"]), "f"),
+                           paid=format(to_decimal(data["paid"]), "f"),
+                           due=format(to_decimal(data["outstanding"]), "f"))
+    return DocumentModel(kind=kind, template=template, title=data["title"], number=data["number"],
+                         date=data["posting_date"], currency=data["currency"], file_word=_FILE_WORDS[kind],
+                         parties=[party], references=references, terms=terms,
+                         currency_line=kind in ("invoice", "credit_note"), lines=lines,
+                         money=money, closing=True)
+
+
 def get_document_model(ctx: Ctx, said: str) -> dict:
     """One invoice's, credit note's or estimate's model by its number: the
     page route and the mail render through this. An invoice or credit note
@@ -484,52 +456,57 @@ _ESTIMATE_KEYS = ("title", "company_name", "customer_name", "number", "posting_d
 
 
 def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
-    model = get_invoice_model(ctx, inp.invoice)
-    params = {key: model[key] for key in _INVOICE_KEYS}
-    sh = Shown(model["currency"])
+    stored = get_invoice_model(ctx, inp.invoice)
+    model = to_document_model(stored)
+    brand = branding(ctx)
+    sh = Shown(stored["currency"])
+    parties = party_data(model)
     if inp.format == "html":
-        body = render_invoice_html(**params)
-        total_text = sh.amount(params["total"], "total", params["number"])
-        outstanding_text = sh.amount(params["outstanding"], "outstanding", params["number"])
+        body = hub_render_html(model, brand)
+        total_text = sh.amount(stored["total"], "total", stored["number"])
+        outstanding_text = sh.amount(stored["outstanding"], "outstanding", stored["number"])
         figures = [total_text, outstanding_text]
-        text = (f"{params['title']} {params['number']} as HTML. Total {total_text} {sh.currency}, "
+        text = (f"{stored['title']} {stored['number']} as HTML. Total {total_text} {sh.currency}, "
                 f"outstanding {outstanding_text} {sh.currency}.")
-        data = {"number": params["number"], "total": format(params["total"], "f"),
-                "outstanding": format(params["outstanding"], "f"), "html": body}
+        data = {"number": stored["number"], "total": format(stored["total"], "f"),
+                "outstanding": format(stored["outstanding"], "f"), "parties": parties,
+                "html": body}
         return Result(text, data, figures, sh.amounts)
-    text = render_invoice(**params)
-    total_text = sh.amount(params["total"], "total", params["number"])
-    outstanding_text = sh.amount(params["outstanding"], "outstanding", params["number"])
+    text = hub_render_text(model, brand)
+    total_text = sh.amount(stored["total"], "total", stored["number"])
+    outstanding_text = sh.amount(stored["outstanding"], "outstanding", stored["number"])
     figures = [total_text, outstanding_text]
-    data = {"number": params["number"], "total": format(params["total"], "f"),
-            "outstanding": format(params["outstanding"], "f")}
+    data = {"number": stored["number"], "total": format(stored["total"], "f"),
+            "outstanding": format(stored["outstanding"], "f"), "parties": parties}
     if inp.format == "pdf":
-        link = pdf_url(params["number"])
+        link = pdf_url(stored["number"])
         text = f"{text} PDF: {link}."
         data["pdf_url"] = link
     return Result(text, data, figures, sh.amounts)
 
 
 def get_estimate_document(ctx: Ctx, inp: EstimateDocument) -> Result:
-    model = get_estimate_model(ctx, inp.estimate)
-    params = {key: model[key] for key in _ESTIMATE_KEYS}
-    sh = Shown(model["currency"])
+    stored = get_estimate_model(ctx, inp.estimate)
+    model = to_document_model(stored)
+    brand = branding(ctx)
+    sh = Shown(stored["currency"])
+    parties = party_data(model)
     if inp.format == "html":
-        body = render_estimate_html(**params)
-        total_text = sh.amount(params["total"], "total", params["number"])
+        body = hub_render_html(model, brand)
+        total_text = sh.amount(stored["total"], "total", stored["number"])
         figures = [total_text]
-        text = (f"{params['title']} {params['number']} as HTML. Total {total_text}, "
-                f"valid until {params['valid_till']:%d %b %Y}.")
-        data = {"number": params["number"], "total": format(params["total"], "f"),
-                "valid_till": params["valid_till"].isoformat(), "html": body}
+        text = (f"{stored['title']} {stored['number']} as HTML. Total {total_text}, "
+                f"valid until {stored['valid_till']:%d %b %Y}.")
+        data = {"number": stored["number"], "total": format(stored["total"], "f"),
+                "valid_till": stored["valid_till"].isoformat(), "parties": parties, "html": body}
         return Result(text, data, figures, sh.amounts)
-    text = render_estimate(**params)
-    total_text = sh.amount(params["total"], "total", params["number"])
+    text = hub_render_text(model, brand)
+    total_text = sh.amount(stored["total"], "total", stored["number"])
     figures = [total_text]
-    data = {"number": params["number"], "total": format(params["total"], "f"),
-            "valid_till": params["valid_till"].isoformat()}
+    data = {"number": stored["number"], "total": format(stored["total"], "f"),
+            "valid_till": stored["valid_till"].isoformat(), "parties": parties}
     if inp.format == "pdf":
-        link = pdf_url(params["number"])
+        link = pdf_url(stored["number"])
         text = f"{text} PDF: {link}."
         data["pdf_url"] = link
     return Result(text, data, figures, sh.amounts)
@@ -569,13 +546,11 @@ def render_pdf_fn(ctx: Ctx, inp: RenderPdfIn) -> dict:
     bytes as base64 text (only plain data crosses a service), with the name,
     size and sha256 the card shows and the render inputs the store keeps. An
     fpdf2 error refuses `pdf_render_failed`, with no owner text in it."""
-    model = get_document_model(ctx, inp.number)
-    if model["kind"] == "estimate":
-        out, inputs = pdf_render.render_estimate_pdf(model)
-    else:
-        out, inputs = pdf_render.render_invoice_pdf(model)
-    name = pdf_name(model["kind"], model["number"])
-    return {"kind": model["kind"], "number": model["number"], "name": name,
+    stored = get_document_model(ctx, inp.number)
+    model = to_document_model(stored)
+    out, inputs = hub_render_pdf(model, branding(ctx))
+    name = pdf_name(model.kind, model.number)
+    return {"kind": model.kind, "number": model.number, "name": name,
             "media_type": "application/pdf", "size": len(out),
             "sha256": hashlib.sha256(out).hexdigest(), "pdf": base64.b64encode(out).decode("ascii"),
             "template": inputs["template"], "fpdf2": inputs["fpdf2"], "font": inputs["font"],
@@ -583,4 +558,4 @@ def render_pdf_fn(ctx: Ctx, inp: RenderPdfIn) -> dict:
 
 
 RENDER_PDF = Service("render_pdf", "read", RenderPdfIn, RenderPdfOut, render_pdf_fn)
-SERVICES = [RENDER_PDF]
+SERVICES = [RENDER_PDF, INVOICE_MODEL, CREDIT_NOTE_MODEL, ESTIMATE_MODEL]

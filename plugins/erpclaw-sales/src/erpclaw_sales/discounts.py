@@ -37,17 +37,6 @@ DISCOUNT_ACCOUNT = "4120"  # Discounts Given, debit-normal income
 RECEIVABLE = "1200"
 VOUCHER = "sales_discount"
 
-# The receivable-source guard (`core/receivables.py`) allows only the voucher
-# types it names. The after-submit discount posts to the receivable, so its
-# voucher type must be allowed. No core file changes here, so the allowlist
-# is extended here at import time (the sales plugin loads before any card).
-# The two later sales voucher types that also post to the receivable are
-# included now, so no further allowlist change is needed.
-from erpclaw_core import receivables as _receivables  # noqa: E402
-
-_receivables.SOURCES = _receivables.SOURCES | frozenset(
-    ("sales_discount", "sales_write_off", "sales_refund"))
-
 
 def _no_float(v):
     """Refuse floats and bools before Pydantic could coerce them to Decimal."""

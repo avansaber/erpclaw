@@ -654,8 +654,8 @@ index 0000000000..2cc6de4d83
 +import { BooksInboxRoute } from "./books-inbox-route"
 +import type { BooksFetch, BooksSignIn } from "./books-sign-in"
 +
-+const TOKEN_ONE = "t472-made-up-inbox-token-one"
-+const TOKEN_TWO = "t472-made-up-inbox-token-two"
++const TOKEN_ONE = "made-up-inbox-token-one"
++const TOKEN_TWO = "made-up-inbox-token-two"
 +
 +function mine(title: string, token: string = TOKEN_ONE): BooksInboxEntry {
 +  return {

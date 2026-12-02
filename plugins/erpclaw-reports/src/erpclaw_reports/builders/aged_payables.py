@@ -86,7 +86,7 @@ def build(ctx: Ctx, inp) -> Result:
     party = m.party
     cols = (sp.c.id, sp.c.source_id, sp.c.posting_id, sp.c.posting_date, sp.c.due_date,
             sp.c.amount, sp.c.functional_amount, sp.c.currency,
-            sp.c.source_type, sp.c.source_number, party.c.name.label("supplier_name"))
+            sp.c.source_type, sp.c.source_number, sp.c.old_reference, party.c.name.label("supplier_name"))
     # No join to the bills table: a "supplier_bill" payable item opens only when
     # its bill is submitted, so drafts never appear here. The item carries the
     # bill number, dates and totals; core tables are all this reads.
@@ -165,9 +165,13 @@ def build(ctx: Ctx, inp) -> Result:
         if currency != ctx.currency:
             foreign = {"transaction_currency": currency, "transaction_outstanding": _money(own, currency),
                        "_own_shown": f"{fmt(own, currency)} {currency}"}
+        # A bill brought in from earlier books keeps its old number beside its own.
+        old = ({"old_number": row["old_reference"]}
+               if row["source_type"] == "supplier_bill" and row["old_reference"] else {})
         detail.append({
             "supplier": row["supplier_name"],
             "bill": row["source_number"],
+            **old,
             "source_type": row["source_type"],
             "due_date": row["due_date"].isoformat() if row["due_date"] else None,
             "posting_date": row["posting_date"].isoformat(),
@@ -229,7 +233,8 @@ def build(ctx: Ctx, inp) -> Result:
             date_phrase = f"due {d['_due']:%d %b %Y}"
         else:
             date_phrase = f"dated {d['_posting']:%d %b %Y}"
-        lines.append(f"  {d['bill']} {d['supplier']}  {shown} {age_phrase} ({date_phrase})")
+        number = f"{d['bill']} (old {d['old_number']})" if "old_number" in d else d["bill"]
+        lines.append(f"  {number} {d['supplier']}  {shown} {age_phrase} ({date_phrase})")
     tail_line = shared.tail(len(detail), len(visible))
     if tail_line:
         lines.append(tail_line)
@@ -237,7 +242,7 @@ def build(ctx: Ctx, inp) -> Result:
     sub: dict[str, Decimal] = {}
     for d in detail:
         sub[d["supplier"]] = sub.get(d["supplier"], ZERO) + d["_out"]
-    rows = [{k: d[k] for k in ("supplier", "bill", "source_type", "due_date", "posting_date", "age_days",
+    rows = [{k: d[k] for k in ("supplier", "bill", "old_number", "source_type", "due_date", "posting_date", "age_days",
                                "outstanding", "bucket", "transaction_currency", "transaction_outstanding")
              if k in d} for d in detail]
     data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,

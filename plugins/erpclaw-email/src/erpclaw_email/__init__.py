@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Callable
 
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, SlotDecl, Source
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, SlotDecl, Source
 from erpclaw_core.outbox import OutboundMessage, ReadCtx, SendOutcome
 from erpclaw_core.plugins import Plugin
 
@@ -24,10 +24,11 @@ MANIFEST = Manifest(
     name="email", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-email", licence="GPL-3.0-only",
     source=Source(repository="workspace", commit="workspace"), engine=">=0.0.1", after_core_revision="0009",
     depends={}, conflicts=[], owned_tables=[tables.email_sender.name],
-    contracts={UPDATE_EMAIL_SENDER.name: UPDATE_EMAIL_SENDER.effect}, calls=[], events=Events(emits=[], consumes=[]),
+    contracts={UPDATE_EMAIL_SENDER.name: UPDATE_EMAIL_SENDER.effect}, calls=[],
     slots={"send_message": SlotDecl(cardinality="one", selection="the company's own mail server, over SMTP"),
            "message_sender": SlotDecl(cardinality="one", selection="the company's email sender settings")},
     voucher_types=[], capabilities=Capabilities(network=["smtp"], files=[]), metrics=[],
+    plugin_contract="plugin/5", rights={UPDATE_EMAIL_SENDER.name: "manage_secrets"},
 )
 
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector",

@@ -7,6 +7,8 @@ normalised; a frozen value resolves (so it refuses as frozen) but never appears 
 """
 from __future__ import annotations
 
+import json
+
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -110,3 +112,23 @@ def set_for(ctx: Ctx, mapping: dict[str, str] | None) -> str | None:
 def card_tags(mapping: dict[str, str]) -> str:
     """Tags for a card row: `Department: Sales, Project: Harbor`, kinds sorted A to Z."""
     return ", ".join(f"{kind}: {mapping[kind]}" for kind in sorted(mapping))
+
+
+def names_of(ctx: Ctx, set_ids) -> dict[str, dict[str, str]]:
+    """Each stored set back as the mapping a posting line takes: kind name to value name, keyed by set id.
+    The reversal reads its lines' sets the same way. Writes nothing, so previews and read sets call it freely;
+    a set the books do not hold is a missing key, like the ledger's read."""
+    wanted = sorted({sid for sid in set_ids if sid is not None})
+    if not wanted:
+        return {}
+    ds = m.dimension_set
+    contents = dict(ctx.conn.execute(select(ds.c.id, ds.c.content).where(
+        ds.c.company_id == ctx.company_id, ds.c.id.in_(wanted))).all())
+    want = {vid for content in contents.values() for vid in json.loads(content).values()}
+    names: dict[str, str] = {}
+    if want:
+        names = dict(ctx.conn.execute(select(m.dimension_value.c.id, m.dimension_value.c.name).where(
+            m.dimension_value.c.company_id == ctx.company_id,
+            m.dimension_value.c.id.in_(sorted(want)))).all())
+    return {sid: {kind: names[vid] for kind, vid in json.loads(content).items()}
+            for sid, content in contents.items()}

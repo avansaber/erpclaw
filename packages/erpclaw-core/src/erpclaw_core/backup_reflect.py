@@ -56,10 +56,13 @@ FORMAT_KEY_ORDER: dict[str, tuple[str, ...]] = {
     # sales_0005 appended the discount columns and sales_0008 the rate and functional amounts at the physical
     # end; the model has the rate and functional amounts before the discount columns, both before `status`.
     # sales_0012 appends the recurring run link at the physical end; the model appends it too.
+    # sales_0015 appends the origin fields after the run link; the model has them before it (the run link is added
+    # to the model at import, after the table's own columns).
     "sales_invoice": ("id", "company_id", "number", "customer_id", "posting_date", "due_date", "currency", "total",
                       "outstanding", "rate", "functional_currency", "functional_total", "functional_outstanding",
                       "discount_percent", "discount_amount", "status", "operation_key",
-                      "submit_operation_key", "cancel_operation_key", "created_at", "recurring_run_id"),
+                      "submit_operation_key", "cancel_operation_key", "created_at",
+                      "original_date", "old_number", "opening", "made_by", "recurring_run_id"),
     # sales_0008 appended `rate` at the physical end; the model has it after `unallocated`
     "sales_payment": ("id", "company_id", "number", "customer_id", "posting_date", "currency", "amount",
                       "unallocated", "rate", "method", "reference", "status", "operation_key", "created_at",

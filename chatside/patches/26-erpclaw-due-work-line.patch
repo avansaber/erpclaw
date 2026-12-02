@@ -1,0 +1,630 @@
+diff --git a/packages/app/src/new-session/erpclaw-welcome.tsx b/packages/app/src/new-session/erpclaw-welcome.tsx
+index 2081796..631ce3d 100644
+--- a/packages/app/src/new-session/erpclaw-welcome.tsx
++++ b/packages/app/src/new-session/erpclaw-welcome.tsx
+@@ -1,5 +1,6 @@
+ import { For, Show } from "solid-js"
+ import { Button } from "@opencode/ui/button"
++import { BooksDueWorkLine } from "@/session/requests/books-due-work-line"
+ import {
+   ERPCLAW_EXAMPLES,
+   ERPCLAW_NAME,
+@@ -56,6 +57,8 @@ export function ErpclawWelcome() {
+           </For>
+         </div>
+       </Show>
++      {/* ERPClaw: the due-work line with Prepare, from the books server. */}
++      <BooksDueWorkLine />
+     </div>
+   )
+ }
+diff --git a/packages/app/src/session/requests/books-due-work-line.tsx b/packages/app/src/session/requests/books-due-work-line.tsx
+new file mode 100644
+index 0000000..2bda7d4
+--- /dev/null
++++ b/packages/app/src/session/requests/books-due-work-line.tsx
+@@ -0,0 +1,50 @@
++// ERPClaw: the due-work line on the view where a new conversation starts:
++// the server's text exactly, with one Prepare button. Nothing renders
++// without a line. Prepare opens the books inbox; the text of each kind
++// that was not prepared shows under the button.
++import { For, Show } from "solid-js"
++import { Button } from "@opencode/ui/button"
++import { createBooksDueWork } from "./books-due-work"
++import type { BooksFetch } from "./books-sign-in"
++
++export function BooksDueWorkLine(props: { fetchBooks?: BooksFetch; openInbox?: () => void } = {}) {
++  const store = createBooksDueWork({ fetchBooks: props.fetchBooks, openInbox: props.openInbox })
++  return (
++    <Show when={store.line()}>
++      {(line) => (
++        <div data-component="erpclaw-due-work-line" class="mt-3 flex w-full max-w-[560px] flex-col items-center gap-2">
++          <p
++            data-slot="erpclaw-due-work-text"
++            dir="auto"
++            class="text-[13px] font-[440] leading-5 text-v2-text-text-base"
++          >
++            {line()}
++          </p>
++          <Button
++            variant="outline"
++            data-slot="erpclaw-due-work-prepare"
++            disabled={store.busy()}
++            onClick={() => store.prepare()}
++          >
++            Prepare
++          </Button>
++          <Show when={store.notices().length > 0}>
++            <ul data-slot="erpclaw-due-work-notices" class="flex flex-col items-center gap-1">
++              <For each={store.notices()}>
++                {(notice) => (
++                  <li
++                    data-slot="erpclaw-due-work-notice"
++                    dir="auto"
++                    class="text-[12px] leading-4 text-v2-text-text-muted"
++                  >
++                    {notice}
++                  </li>
++                )}
++              </For>
++            </ul>
++          </Show>
++        </div>
++      )}
++    </Show>
++  )
++}
+diff --git a/packages/app/src/session/requests/books-due-work.test.ts b/packages/app/src/session/requests/books-due-work.test.ts
+new file mode 100644
+index 0000000..e77ca90
+--- /dev/null
++++ b/packages/app/src/session/requests/books-due-work.test.ts
+@@ -0,0 +1,399 @@
++// ERPClaw: the due-work line on the view where a new conversation starts.
++// One behaviour each: the line parse (the server's text exactly, else no
++// line); the notices parse (the text of each kind not prepared, in the
++// server's order); one GET when the view opens, only with the books
++// session's cookie; no line on null, on 401 and on failure; Prepare posts
++// once with the csrf header and opens the books inbox; a second press
++// while one runs is dropped; the texts of the kinds not prepared stay as
++// notices; a failed prepare keeps the line and says so; dispose; and the
++// draw (the text with Prepare, nothing without a line, the notices under
++// the button).
++import { afterEach, beforeEach, describe, expect, test } from "bun:test"
++import { createRoot } from "solid-js"
++import { render } from "solid-js/web"
++import {
++  BOOKS_DUE_WORK_PATH,
++  BOOKS_DUE_WORK_PREPARE_FAILED_LINE,
++  BOOKS_DUE_WORK_PREPARE_PATH,
++  booksDueWorkLine,
++  booksDueWorkNotices,
++  createBooksDueWork,
++} from "./books-due-work"
++import { BooksDueWorkLine } from "./books-due-work-line"
++import type { BooksFetch } from "./books-sign-in"
++
++// The page has an http address, so the books session's csrf cookie can be
++// set (happy-dom's about:blank keeps no cookie).
++;(window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://localhost/")
++
++const CSRF = "made-up-csrf-value"
++const LINE = "3 recurring invoices and 1 payment reminder are due today."
++
++type Call = { path: string; init: RequestInit | undefined }
++
++function mockBooks(handler: (path: string, init?: RequestInit) => Response | Promise<Response>) {
++  const calls: Call[] = []
++  const fetchBooks: BooksFetch = async (path, init) => {
++    calls.push({ path, init })
++    return handler(path, init)
++  }
++  return { calls, fetchBooks }
++}
++
++const settled = async (rounds = 30) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++async function until(check: () => boolean, ms = 10_000): Promise<void> {
++  const deadline = Date.now() + ms
++  while (!check()) {
++    if (Date.now() > deadline) throw new Error("timed out")
++    await new Promise((resolve) => setTimeout(resolve, 10))
++  }
++}
++
++function clearCookies() {
++  for (const part of document.cookie.split(";")) {
++    const name = part.split("=")[0]?.trim()
++    if (name) document.cookie = `${name}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`
++  }
++}
++
++beforeEach(() => {
++  clearCookies()
++  document.cookie = `erpclaw_csrf=${CSRF}; path=/`
++})
++
++afterEach(() => {
++  clearCookies()
++  document.body.innerHTML = ""
++})
++
++// The draw tests need Solid's client builds (`--conditions=browser` with
++// the tsx preload below); under the server builds `render` throws, so
++// they skip (the repo's own `test:unit` runs with `--conditions=solid`).
++const CAN_RENDER = (() => {
++  try {
++    const probe = document.createElement("div")
++    const dispose = render(() => null, probe)
++    dispose()
++    return true
++  } catch {
++    return false
++  }
++})()
++
++describe("booksDueWorkLine", () => {
++  test("the server's text exactly, else no line", () => {
++    expect(booksDueWorkLine({ line: LINE })).toBe(LINE)
++    for (const payload of [
++      { line: null },
++      {},
++      { line: "" },
++      { line: 42 },
++      undefined,
++      null,
++      42,
++      "nope",
++      [],
++    ]) {
++      expect(booksDueWorkLine(payload)).toBeUndefined()
++    }
++  })
++})
++
++describe("booksDueWorkNotices", () => {
++  test("the texts of the kinds not prepared, in the server's order", () => {
++    expect(
++      booksDueWorkNotices({
++        prepared: [],
++        not_prepared: [
++          { action: "make_due_invoices", kind: "refusal", text: "Recurring invoices need a customer." },
++          { action: "send_due_reminders", kind: "refusal", text: "Reminders need a plan." },
++        ],
++      }),
++    ).toEqual(["Recurring invoices need a customer.", "Reminders need a plan."])
++  })
++
++  test("anything without a usable text is left out, never thrown", () => {
++    expect(booksDueWorkNotices({ prepared: [], not_prepared: [] })).toEqual([])
++    expect(
++      booksDueWorkNotices({
++        not_prepared: [{ text: "Kept." }, { action: "make_due_invoices" }, { text: "" }, { text: 42 }, null, "nope"],
++      }),
++    ).toEqual(["Kept."])
++    for (const payload of [{}, { not_prepared: "nope" }, undefined, null, 42, []]) {
++      expect(booksDueWorkNotices(payload)).toEqual([])
++    }
++  })
++})
++
++describe("createBooksDueWork", () => {
++  test("one GET when the view opens, only with the books session's cookie", async () => {
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ line: LINE }))
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksDueWork({ fetchBooks }), dispose }))
++    try {
++      await settled()
++      expect(calls).toHaveLength(1)
++      expect(calls[0]?.path).toBe(BOOKS_DUE_WORK_PATH)
++      expect(calls[0]?.init?.method).toBe("GET")
++      expect((calls[0]?.init?.headers as Record<string, string>)["Accept"]).toBe("application/json")
++      expect(store.line()).toBe(LINE)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("without the cookie the view asks nothing", async () => {
++    clearCookies()
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ line: LINE }))
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksDueWork({ fetchBooks }), dispose }))
++    try {
++      await settled()
++      expect(calls).toEqual([])
++      expect(store.line()).toBeUndefined()
++    } finally {
++      dispose()
++    }
++  })
++
++  test("no line on null, on 401 and on failure", async () => {
++    for (const answer of [
++      () => Response.json({ line: null }),
++      () => Response.json({ error: "sign_in_needed" }, { status: 401 }),
++      () => Response.json({ error: "The server failed." }, { status: 500 }),
++      () => {
++        throw new Error("connection refused")
++      },
++      () => new Response("not json", { status: 200 }),
++    ]) {
++      const { fetchBooks } = mockBooks(answer)
++      const { store, dispose } = createRoot((dispose) => ({ store: createBooksDueWork({ fetchBooks }), dispose }))
++      try {
++        await settled()
++        expect(store.line()).toBeUndefined()
++      } finally {
++        dispose()
++      }
++    }
++  })
++
++  test("Prepare posts once with the csrf header and opens the inbox", async () => {
++    const { calls, fetchBooks } = mockBooks((path) =>
++      path === BOOKS_DUE_WORK_PREPARE_PATH
++        ? Response.json({ prepared: [{ action: "make_due_invoices" }], not_prepared: [] })
++        : Response.json({ line: LINE }),
++    )
++    let opened = 0
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksDueWork({ fetchBooks, openInbox: () => void (opened += 1) }),
++      dispose,
++    }))
++    try {
++      await settled()
++      expect(store.line()).toBe(LINE)
++      expect(store.busy()).toBe(false)
++      store.prepare()
++      expect(store.busy()).toBe(true)
++      await settled()
++      const posts = calls.filter((call) => call.init?.method === "POST")
++      expect(posts).toHaveLength(1)
++      expect(posts[0]?.path).toBe(BOOKS_DUE_WORK_PREPARE_PATH)
++      const headers = posts[0]?.init?.headers as Record<string, string>
++      expect(headers["x-csrf"]).toBe(CSRF)
++      expect(headers["Content-Type"]).toBe("application/json")
++      expect(headers["Accept"]).toBe("application/json")
++      expect(store.busy()).toBe(false)
++      expect(store.notices()).toEqual([])
++      expect(opened).toBe(1)
++      expect(store.line()).toBe(LINE)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a second press while one runs is dropped", async () => {
++    let release!: () => void
++    const gate = new Promise<Response>((resolve) => {
++      release = () => resolve(Response.json({ prepared: [], not_prepared: [] }))
++    })
++    const { calls, fetchBooks } = mockBooks((path) =>
++      path === BOOKS_DUE_WORK_PREPARE_PATH ? gate : Response.json({ line: LINE }),
++    )
++    let opened = 0
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksDueWork({ fetchBooks, openInbox: () => void (opened += 1) }),
++      dispose,
++    }))
++    try {
++      await settled()
++      store.prepare()
++      store.prepare()
++      release()
++      await settled()
++      expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(1)
++      expect(opened).toBe(1)
++      expect(store.busy()).toBe(false)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("the texts of the kinds not prepared stay as notices, and the inbox still opens", async () => {
++    const { fetchBooks } = mockBooks((path) =>
++      path === BOOKS_DUE_WORK_PREPARE_PATH
++        ? Response.json({
++            prepared: [{ action: "make_due_invoices" }],
++            not_prepared: [{ action: "send_due_reminders", kind: "refusal", text: "Reminders need a plan." }],
++          })
++        : Response.json({ line: LINE }),
++    )
++    let opened = 0
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksDueWork({ fetchBooks, openInbox: () => void (opened += 1) }),
++      dispose,
++    }))
++    try {
++      await settled()
++      store.prepare()
++      await settled()
++      expect(store.notices()).toEqual(["Reminders need a plan."])
++      expect(opened).toBe(1)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a failed prepare keeps the line and says so, and opens nothing", async () => {
++    for (const answer of [
++      () => {
++        throw new Error("connection refused")
++      },
++      () => Response.json({ error: "The server failed." }, { status: 500 }),
++      () => Response.json({ error: "sign_in_needed" }, { status: 401 }),
++    ]) {
++      const { fetchBooks } = mockBooks((path) =>
++        path === BOOKS_DUE_WORK_PREPARE_PATH ? answer() : Response.json({ line: LINE }),
++      )
++      let opened = 0
++      const { store, dispose } = createRoot((dispose) => ({
++        store: createBooksDueWork({ fetchBooks, openInbox: () => void (opened += 1) }),
++        dispose,
++      }))
++      try {
++        await settled()
++        expect(store.line()).toBe(LINE)
++        store.prepare()
++        await settled()
++        expect(store.line()).toBe(LINE)
++        expect(store.notices()).toEqual([BOOKS_DUE_WORK_PREPARE_FAILED_LINE])
++        expect(store.busy()).toBe(false)
++        expect(opened).toBe(0)
++      } finally {
++        dispose()
++      }
++    }
++  })
++
++  test("dispose ends the store: a late answer sets nothing", async () => {
++    let release!: () => void
++    const gate = new Promise<Response>((resolve) => {
++      release = () => resolve(Response.json({ line: LINE }))
++    })
++    const { fetchBooks } = mockBooks(() => gate)
++    const { store, dispose } = createRoot((dispose) => ({ store: createBooksDueWork({ fetchBooks }), dispose }))
++    dispose()
++    release()
++    await settled()
++    expect(store.line()).toBeUndefined()
++  })
++})
++
++describe.skipIf(!CAN_RENDER)("BooksDueWorkLine", () => {
++  test("the line draws the server's text with Prepare; a press posts and opens the inbox", async () => {
++    const { calls, fetchBooks } = mockBooks((path) =>
++      path === BOOKS_DUE_WORK_PREPARE_PATH
++        ? Response.json({ prepared: [{ action: "make_due_invoices" }], not_prepared: [] })
++        : Response.json({ line: LINE }),
++    )
++    let opened = 0
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(
++      () => BooksDueWorkLine({ fetchBooks, openInbox: () => void (opened += 1) }),
++      host,
++    )
++    try {
++      await until(() => host.querySelector('[data-slot="erpclaw-due-work-text"]') !== null)
++      expect(host.querySelector('[data-slot="erpclaw-due-work-text"]')?.textContent).toBe(LINE)
++      const button = host.querySelector('[data-slot="erpclaw-due-work-prepare"]') as HTMLButtonElement
++      expect(button.textContent).toBe("Prepare")
++      expect(button.getAttribute("type")).toBe("button")
++      expect(host.querySelector('[data-slot="erpclaw-due-work-notices"]')).toBeNull()
++      button.click()
++      await until(() => opened === 1)
++      expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(1)
++      expect(host.querySelector('[data-slot="erpclaw-due-work-notices"]')).toBeNull()
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++
++  test("nothing renders without a line, and nothing is asked without the cookie", async () => {
++    for (const answer of [() => Response.json({ line: null }), () => Response.json({}, { status: 401 })]) {
++      const { calls, fetchBooks } = mockBooks(answer)
++      const host = document.createElement("div")
++      document.body.appendChild(host)
++      const dispose = render(() => BooksDueWorkLine({ fetchBooks, openInbox: () => {} }), host)
++      try {
++        await settled()
++        expect(host.querySelector('[data-component="erpclaw-due-work-line"]')).toBeNull()
++        expect(calls).toHaveLength(1)
++      } finally {
++        dispose()
++        host.remove()
++      }
++    }
++    clearCookies()
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ line: LINE }))
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(() => BooksDueWorkLine({ fetchBooks, openInbox: () => {} }), host)
++    try {
++      await settled()
++      expect(host.querySelector('[data-component="erpclaw-due-work-line"]')).toBeNull()
++      expect(calls).toEqual([])
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++
++  test("the notices draw under the button after Prepare", async () => {
++    const { fetchBooks } = mockBooks((path) =>
++      path === BOOKS_DUE_WORK_PREPARE_PATH
++        ? Response.json({
++            prepared: [],
++            not_prepared: [
++              { action: "make_due_invoices", kind: "refusal", text: "Invoices need a customer." },
++              { action: "send_due_reminders", kind: "refusal", text: "Reminders need a plan." },
++            ],
++          })
++        : Response.json({ line: LINE }),
++    )
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(() => BooksDueWorkLine({ fetchBooks, openInbox: () => {} }), host)
++    try {
++      await until(() => host.querySelector('[data-slot="erpclaw-due-work-prepare"]') !== null)
++      ;(host.querySelector('[data-slot="erpclaw-due-work-prepare"]') as HTMLButtonElement).click()
++      await until(() => host.querySelectorAll('[data-slot="erpclaw-due-work-notice"]').length === 2)
++      const items = Array.from(host.querySelectorAll('[data-slot="erpclaw-due-work-notice"]'))
++      expect(items.map((item) => item.textContent)).toEqual(["Invoices need a customer.", "Reminders need a plan."])
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-due-work.ts b/packages/app/src/session/requests/books-due-work.ts
+new file mode 100644
+index 0000000..851c941
+--- /dev/null
++++ b/packages/app/src/session/requests/books-due-work.ts
+@@ -0,0 +1,143 @@
++// ERPClaw: the due-work line on the view where a new conversation starts.
++//
++// When this browser holds the books session's csrf cookie, the view asks
++// GET /books/api/due-work once and shows the server's line exactly, with
++// one Prepare button. No line when the answer holds null, when signed
++// out, or on any failure. Prepare posts to /books/api/due-work/prepare
++// with the csrf header, as the card answers send it, then opens the books
++// inbox, where the prepared cards wait under the person's own; the text
++// of each kind that was not prepared stays as a notice. No words read,
++// no model call, no tool: the model never sees the line or the button.
++import { createSignal, onCleanup } from "solid-js"
++import { booksCsrf, booksFetch } from "./books-card"
++import type { BooksFetch } from "./books-sign-in"
++
++export const BOOKS_DUE_WORK_PATH = "/books/api/due-work"
++export const BOOKS_DUE_WORK_PREPARE_PATH = "/books/api/due-work/prepare"
++
++// The books inbox route of the app (the inbox change): Prepare opens it,
++// so the person answers the prepared cards there.
++export const BOOKS_DUE_WORK_INBOX_LOCATION = "/inbox"
++
++// Prepare reached no usable answer from the server.
++export const BOOKS_DUE_WORK_PREPARE_FAILED_LINE = "Preparing did not go through. Try again."
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
++}
++
++// The line from the server's answer: its text exactly, else undefined.
++// Never throws: anything but a non-empty string gives no line.
++export function booksDueWorkLine(payload: unknown): string | undefined {
++  const line = asRecord(payload)?.["line"]
++  return typeof line === "string" && line !== "" ? line : undefined
++}
++
++// The texts of the kinds the server did not prepare, in the server's
++// order. Never throws: anything but non-empty strings is left out.
++export function booksDueWorkNotices(payload: unknown): readonly string[] {
++  const entries = asRecord(payload)?.["not_prepared"]
++  if (!Array.isArray(entries)) return []
++  const out: string[] = []
++  for (const entry of entries) {
++    const text = asRecord(entry)?.["text"]
++    if (typeof text === "string" && text !== "") out.push(text)
++  }
++  return out
++}
++
++export type BooksDueWorkStore = {
++  line: () => string | undefined
++  busy: () => boolean
++  notices: () => readonly string[]
++  prepare: () => void
++  dispose: () => void
++}
++
++export function createBooksDueWork(input: {
++  fetchBooks?: BooksFetch
++  openInbox?: () => void
++} = {}): BooksDueWorkStore {
++  const fetchBooks = input.fetchBooks ?? booksFetch
++  const openInbox = input.openInbox ?? (() => window.location.assign(BOOKS_DUE_WORK_INBOX_LOCATION))
++
++  const [line, setLine] = createSignal<string | undefined>(undefined)
++  const [busy, setBusy] = createSignal(false)
++  const [notices, setNotices] = createSignal<readonly string[]>([])
++
++  let disposed = false
++  const dispose = () => {
++    disposed = true
++  }
++  onCleanup(dispose)
++
++  // One GET when the view opens, only while this browser holds the books
++  // session's csrf cookie (the rule of the header's session read): with
++  // none there is no session, and the view makes no call that the books
++  // server must refuse. No line on null, on 401, or on any failure.
++  const load = async (): Promise<void> => {
++    if (booksCsrf() === "") return
++    let response: Response
++    try {
++      response = await fetchBooks(BOOKS_DUE_WORK_PATH, { method: "GET", headers: { Accept: "application/json" } })
++    } catch {
++      return
++    }
++    if (disposed) return
++    if (!response.ok) return
++    let payload: unknown
++    try {
++      payload = (await response.json()) as unknown
++    } catch {
++      return
++    }
++    if (disposed) return
++    const text = booksDueWorkLine(payload)
++    if (text !== undefined) setLine(text)
++  }
++
++  void load()
++
++  // One POST with the csrf header, as the card answers send it, then the
++  // books inbox opens, where the prepared cards wait under the person's
++  // own. A second press while one runs is dropped. The text of each kind
++  // that was not prepared stays as a notice; on a failure the line stays
++  // and one fixed line says so.
++  const prepare = (): void => {
++    if (busy() || disposed) return
++    setBusy(true)
++    void (async () => {
++      let response: Response
++      try {
++        response = await fetchBooks(BOOKS_DUE_WORK_PREPARE_PATH, {
++          method: "POST",
++          headers: { "Content-Type": "application/json", Accept: "application/json", "x-csrf": booksCsrf() },
++          body: "{}",
++        })
++      } catch {
++        if (disposed) return
++        setNotices([BOOKS_DUE_WORK_PREPARE_FAILED_LINE])
++        setBusy(false)
++        return
++      }
++      if (disposed) return
++      if (!response.ok) {
++        setNotices([BOOKS_DUE_WORK_PREPARE_FAILED_LINE])
++        setBusy(false)
++        return
++      }
++      let payload: unknown
++      try {
++        payload = (await response.json()) as unknown
++      } catch {
++        payload = undefined
++      }
++      if (disposed) return
++      setNotices(booksDueWorkNotices(payload))
++      setBusy(false)
++      openInbox()
++    })()
++  }
++
++  return { line, busy, notices, prepare, dispose }
++}

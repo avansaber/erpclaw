@@ -72,6 +72,22 @@ class JournalPlan:
     tags: list[dict[str, dict]]  # each line's tags, kind name to value row, in line order
 
 
+def checked_lines(ctx: Ctx, posting_date: dt.date, accounts: list[dict], raw: list[ledger.Line]) -> list[ledger.Line]:
+    """The checks every journal posting runs, for the card and the entry
+    service alike: the stock-account refusal, the engine's own texts for
+    control, group and frozen accounts, one-sided lines, the balance and the
+    period, and the future-date refusal."""
+    for acc in accounts:
+        if acc["account_type"] == "stock":
+            raise Refusal(f"{acc['number']} {acc['name']} can only be changed by stock actions: "
+                          "goods received, opening stock, a stock count.", "stock_account")
+    # The entry does not exist yet, so no id.
+    clean = ledger.check_post(ctx, posting_date, VOUCHER, None, raw)
+    if posting_date > ctx.today:
+        raise Refusal(FUTURE_TEXT, "future_date")
+    return clean
+
+
 def _resolve(ctx: Ctx, inp: RecordJournal) -> JournalPlan:
     """Everything the entry will write, worked out from the books: the card
     shows it, the read set names its rows and the commit writes it again under
@@ -87,10 +103,6 @@ def _resolve(ctx: Ctx, inp: RecordJournal) -> JournalPlan:
         except Refusal as refusal:
             refusal.data["field"] = f"lines.{i}.account"
             raise
-    for acc in accounts:
-        if acc["account_type"] == "stock":
-            raise Refusal(f"{acc['number']} {acc['name']} can only be changed by stock actions: "
-                          "goods received, opening stock, a stock count.", "stock_account")
     tags = []
     for i, line in enumerate(inp.lines):
         try:
@@ -102,43 +114,49 @@ def _resolve(ctx: Ctx, inp: RecordJournal) -> JournalPlan:
                        credit=line.credit if line.credit is not None else ledger.ZERO,
                        dimensions=line.dimensions)
            for acc, line in zip(accounts, inp.lines)]
-    # The engine's own texts for control, group and frozen accounts, one-sided
-    # lines, the balance and the period; the entry does not exist yet, so no id.
-    clean = ledger.check_post(ctx, posting_date, VOUCHER, None, raw)
-    if posting_date > ctx.today:
-        raise Refusal(FUTURE_TEXT, "future_date")
+    clean = checked_lines(ctx, posting_date, accounts, raw)
     total_debit = sum((ln.debit for ln in clean), ledger.ZERO)
     total_credit = sum((ln.credit for ln in clean), ledger.ZERO)
     return JournalPlan(posting_date, memo, accounts, clean, total_debit, total_credit, tags)
 
 
-def preview_journal(ctx: Ctx, inp: RecordJournal) -> Preview:
-    plan = _resolve(ctx, inp)
+def journal_card(ctx: Ctx, posting_date: dt.date, memo: str | None, accounts: list[dict],
+                 posting: list[ledger.Line], total_debit: Decimal, total_credit: Decimal,
+                 tags: list[dict[str, dict]], filled_date: bool) -> Preview:
+    """The journal card for a plan, for the record card and the entry service
+    alike: the same lines, books and token from the same date, memo,
+    accounts and amounts."""
     sh = Shown(ctx.currency)
-    sh.line("Date", f"{plan.posting_date:%d %b %Y}")
-    sh.line("Memo", plan.memo if plan.memo else "None")
-    for acc, ln, tag in zip(plan.accounts, plan.posting, plan.tags):
+    sh.line("Date", f"{posting_date:%d %b %Y}")
+    sh.line("Memo", memo if memo else "None")
+    for acc, ln, tag in zip(accounts, posting, tags):
         debit = ln.debit > 0
         text = (f"{'Debit' if debit else 'Credit'} {sh.amount(ln.debit if debit else ln.credit)} "
                 f"on {acc['number']} {acc['name']}")
         if tag:
             text += f"; tags {dimensions.card_tags({k: v['name'] for k, v in tag.items()})}"
         sh.line("Line", text)
-    sh.line("Total debit", f"{sh.amount(plan.total_debit)} {ctx.currency}")
-    sh.line("Total credit", f"{sh.amount(plan.total_credit)} {ctx.currency}")
-    for acc, ln in zip(plan.accounts, plan.posting):
+    sh.line("Total debit", f"{sh.amount(total_debit)} {ctx.currency}")
+    sh.line("Total credit", f"{sh.amount(total_credit)} {ctx.currency}")
+    for acc, ln in zip(accounts, posting):
         debit = ln.debit > 0
         sign = "+" if debit == (acc["normal_side"] == "debit") else "-"
         sh.book(f"{acc['name']} ({acc['number']}) {sign}{sh.amount(ln.debit if debit else ln.credit)}")
-    if inp.date is None:
-        iso = plan.posting_date.isoformat()
+    if filled_date:
+        iso = posting_date.isoformat()
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     sh.title("Record a journal entry")
-    parts: list = [plan.posting_date.isoformat(), plan.memo or ""]
-    for acc, ln, tag in zip(plan.accounts, plan.posting, plan.tags):
+    parts: list = [posting_date.isoformat(), memo or ""]
+    for acc, ln, tag in zip(accounts, posting, tags):
         parts += [acc["id"], format(ln.debit, "f"), format(ln.credit, "f")]
         parts += [f"{k}={tag[k]['id']}" for k in sorted(tag)]
     return Preview(sh.card(), _token(*parts))
+
+
+def preview_journal(ctx: Ctx, inp: RecordJournal) -> Preview:
+    plan = _resolve(ctx, inp)
+    return journal_card(ctx, plan.posting_date, plan.memo, plan.accounts, plan.posting,
+                        plan.total_debit, plan.total_credit, plan.tags, inp.date is None)
 
 
 def _result(ctx: Ctx, number: str, posting_date: dt.date, total: Decimal) -> Result:
@@ -148,13 +166,25 @@ def _result(ctx: Ctx, number: str, posting_date: dt.date, total: Decimal) -> Res
     return Result(text, {"number": number, "total": format(total, "f")}, [shown], sh.amounts)
 
 
+def write_journal(ctx: Ctx, posting_date: dt.date, memo: str | None, posting: list[ledger.Line], *,
+                  operation_key: str | None, audit_action: str = "record_journal",
+                  audit_extra: dict | None = None) -> tuple[str, str]:
+    """Number checked lines, post them as a journal and write the audit row: (posting id, number). The record
+    card (with its operation key) and the entry service (with none: one card may make many entries, and the
+    caller's card outcome is the replay guard) both write through here."""
+    number = next_journal_entry_number(ctx, posting_date)  # before the chain head, like every caller
+    posted = ledger.post(ctx, posting_date, VOUCHER, number, posting, memo=memo, operation_key=operation_key)
+    total = sum((ln.debit for ln in posting), ledger.ZERO)
+    detail = {"number": number, "total": format(total, "f")}
+    if audit_extra:
+        detail.update(audit_extra)
+    audit(ctx, audit_action, "posting", posted.posting_id, detail=detail)
+    return posted.posting_id, number
+
+
 def commit_journal(ctx: Ctx, inp: RecordJournal, key: str) -> Result:
     plan = _resolve(ctx, inp)
-    number = next_journal_entry_number(ctx, plan.posting_date)  # before the chain head, like every caller
-    posting = ledger.post(ctx, plan.posting_date, VOUCHER, number, plan.posting, memo=plan.memo,
-                          operation_key=key)
-    audit(ctx, "record_journal", "posting", posting.posting_id,
-          detail={"number": number, "total": format(plan.total_debit, "f")})
+    _, number = write_journal(ctx, plan.posting_date, plan.memo, plan.posting, operation_key=key)
     return _result(ctx, number, plan.posting_date, plan.total_debit)
 
 

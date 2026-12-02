@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 from sqlalchemy import inspect, text
 
-from backup_support import (PLUGIN_MINIMUM_CORE, databases, nothing_published, older_books, open_target, pg_new,
-                            snapshot, upgradeable_books)  # noqa: F401  (a fixture)
+from backup_support import (PLUGIN_MINIMUM_CORE, SEEDED_TABLES_SKIPPED, databases, nothing_published,
+                            older_books, open_target, pg_new, snapshot, upgradeable_books,
+                            with_server_defaults)  # noqa: F401  (a fixture)
 from erpclaw_core import backup as bk, backup_reflect as br, files, restore_upgrade as ru
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import make_engine
@@ -77,7 +78,13 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # sales_0012's core 0019;
 # sales_0014 adds the billing address table with keys to core 0001's
 # company and the early party table, so it keeps sales_0013's core 0019;
+# sales_0015 adds columns to the invoice and its lines with keys to core
+# 0001's account and core 0011's dimension set, so it keeps sales_0014's
+# core 0019;
 # stock_0004 only rebuilds checks, so it keeps stock_0003's core 0004.
+# stock_0005 only adds stock tables and columns with keys to core 0001's
+# company and currency, core 0004's item and the early stock tables, so it
+# keeps stock_0004's core 0004.
 # Kept here because backup_support.py is not changed here; the
 # coverage test below proves the union is complete.
 PLUGIN_MINIMUM_CORE_EXTRA = {
@@ -91,7 +98,9 @@ PLUGIN_MINIMUM_CORE_EXTRA = {
     "sales_0012": "0019",
     "sales_0013": "0019",
     "sales_0014": "0019",
+    "sales_0015": "0019",
     "stock_0004": "0004",
+    "stock_0005": "0004",
 }
 
 
@@ -178,7 +187,13 @@ def test_an_empty_older_backup_is_proven_at_its_revision_and_upgraded(engine, tm
         assert after["erpclaw_books"] == [{"mark": OWNER_MARK}]
         assert len(after["books_identity"]) == 1
         assert all(rows == [] for name, rows in after.items()
-                   if name not in ("alembic_version", "currency", "erpclaw_books", "books_identity"))
+                   if name not in ("alembic_version", "currency", "erpclaw_books", "books_identity",
+                                   "account_role"))
+        # The 3.x core-schema revision seeds the role registry even with no companies.
+        from erpclaw_core import models as _m
+
+        assert {r["name"] for r in after["account_role"]} == set(_m.ACCOUNT_TYPES)
+        assert all(r["owner"] == "core" for r in after["account_role"])
         again = bk.backup(restored, tmp_path / "after")
         assert again["core_revision"] == core_head()
         assert again["books_id"] == after["books_identity"][0]["books_id"]
@@ -478,6 +493,8 @@ def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_n
             # Compare every original column, including every amount, rate and quantity, without totals/rounding.
             assert [{k: row[k] for k in old} for old, row in zip(rows, after[name])] == rows, name
         for name in set(after) - set(before):
+            if name in SEEDED_TABLES_SKIPPED:
+                continue
             assert after[name] == [], name
         if core < "0012":
             assert all(row["city_key"] == (row["city"].strip().casefold() if row["city"] else None)
@@ -630,7 +647,8 @@ def test_all_money_scales_survive_an_upgrade(books, tmp_path, pg_new):
         after = snapshot(restored)
         for name in ("posting", "ledger_entry", "sales_invoice", "sales_invoice_line", "sales_payment",
                      "sales_payment_allocation", "item", "file_object"):
-            expected = before[name]
+            # Added columns carry their server defaults; the blocks below only name data-derived values.
+            expected = with_server_defaults(restored, name, before[name])
             if name == "sales_invoice":
                 # sales_0005 adds creation-path discount columns; old invoices carry none.
                 # sales_0008 adds the rate and functional amounts; old rows are home-only.

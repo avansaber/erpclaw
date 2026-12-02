@@ -15,6 +15,7 @@ from erpclaw_core.common import Ctx, new_id, now
 from erpclaw_core.migrate import applied_core_revision, upgrade
 
 NEW_NUMBERS = {"4120", "6830", "6100", "6200", "6210", "6300"}
+LATER_NUMBERS = {"1910", "1920", "2180", "5220", "5240"}  # chart rows of a later revision, not in books at 0025
 NEW_TYPES = {"cash": ("asset", "debit"), "fixed_asset": ("asset", "debit"), "depreciation": ("expense", "debit"),
              "accumulated_depreciation": ("asset", "credit")}
 SIDES = {"asset": "debit", "expense": "debit", "liability": "credit", "equity": "credit", "income": "credit"}
@@ -31,7 +32,7 @@ def _old_books(conn) -> str:
     conn.execute(m.posting_chain_head.insert().values(company_id=cid, last_seq=0, last_hash="0" * 64))
     ids: dict[str, str] = {}
     for number, aname, root, atype, grp, parent in setup.CHART:
-        if number in NEW_NUMBERS:
+        if number in NEW_NUMBERS or number in LATER_NUMBERS:
             continue
         ids[number] = new_id()
         side = setup.SIDES[number] if number in setup.SIDES else SIDES[root]

@@ -3,7 +3,8 @@
 
 - `supplier_payable`: one item per still-owed delivery (or, from `record_opening_balances`, per opening balance):
   insert only, except `outstanding` and `status`, which move only through core's own commits under the read set.
-  It names its source voucher by type, id and number, so core never reads a plugin's table.
+  It names its source voucher by type, id and number, so core never reads a plugin's table. `on_hold`
+  marks an item its bill holds: the posting stays, only payment waits.
 - `supplier_payment`: one row per payment, `unallocated` held at zero in v3.0; only
   `status` and `reverse_operation_key` change, once, when it is reversed.
 - `supplier_payment_allocation`: insert only; a reversal restores each item from these rows, never recomputed.
@@ -12,8 +13,8 @@ Kept apart from `payables.py` so `models.py` can register them without importing
 """
 from __future__ import annotations
 
-from sqlalchemy import CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, Table, \
-    UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer, \
+    String, Table, UniqueConstraint
 
 from .db import APPEND, Money, MoneyText, Runtime, metadata, rate8_check, scale_check, sign_check
 
@@ -67,6 +68,8 @@ supplier_payable = Table(
            nullable=False),
     Column("functional_amount", MoneyText, nullable=False),
     Column("functional_outstanding", MoneyText, nullable=False),
+    Column("on_hold", Boolean, nullable=False, server_default="false"),
+    Column("hold_until", Date, nullable=True),  # the bill hold's release date; nothing sets it yet
     ForeignKeyConstraint(["company_id", "posting_id"], ["posting.company_id", "posting.id"],
                          name="fk_supplier_payable_posting"),
     ForeignKeyConstraint(["posting_id", "control_line_no"], ["ledger_entry.posting_id", "ledger_entry.line_no"],

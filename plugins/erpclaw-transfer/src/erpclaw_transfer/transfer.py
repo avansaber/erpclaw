@@ -114,22 +114,30 @@ def _plan(ctx: Ctx, inp: RecordTransfer) -> TransferPlan:
     return TransferPlan(source, destination, amount, when, period["id"], lines)
 
 
-def preview_transfer(ctx: Ctx, inp: RecordTransfer) -> Preview:
-    plan = _plan(ctx, inp)
-    src = f"{plan.source['number']} {plan.source['name']}"
-    dst = f"{plan.destination['number']} {plan.destination['name']}"
+def transfer_card(ctx: Ctx, source: dict, destination: dict, amount: Decimal, when: dt.date,
+                  filled_date: bool) -> Preview:
+    """The transfer card for a plan, for the record card and the transfer
+    service alike: the same lines, books and token from the same accounts,
+    amount and date."""
+    src = f"{source['number']} {source['name']}"
+    dst = f"{destination['number']} {destination['name']}"
     sh = Shown(ctx.currency)
     sh.title("Record a transfer")
     sh.line("From", src)
     sh.line("To", dst)
-    sh.line("Date", f"{plan.when:%d %b %Y}")
-    sh.line("Amount", f"{sh.amount(plan.amount)} {ctx.currency}")
-    sh.book(f"{dst}: debit {sh.amount(plan.amount)} {ctx.currency}")
-    sh.book(f"{src}: credit {sh.amount(plan.amount)} {ctx.currency}")
-    if inp.date is None:
-        iso = plan.when.isoformat()
+    sh.line("Date", f"{when:%d %b %Y}")
+    sh.line("Amount", f"{sh.amount(amount)} {ctx.currency}")
+    sh.book(f"{dst}: debit {sh.amount(amount)} {ctx.currency}")
+    sh.book(f"{src}: credit {sh.amount(amount)} {ctx.currency}")
+    if filled_date:
+        iso = when.isoformat()
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
-    return Preview(sh.card(), _token(plan.source["id"], plan.destination["id"], plan.amount, plan.when))
+    return Preview(sh.card(), _token(source["id"], destination["id"], amount, when))
+
+
+def preview_transfer(ctx: Ctx, inp: RecordTransfer) -> Preview:
+    plan = _plan(ctx, inp)
+    return transfer_card(ctx, plan.source, plan.destination, plan.amount, plan.when, inp.date is None)
 
 
 def read_set_transfer(ctx: Ctx, inp: RecordTransfer) -> list[tuple[str, str]]:
@@ -147,12 +155,24 @@ def _transfer_result(ctx: Ctx, *, number: str, source: dict, destination: dict, 
     return Result(text, {"number": number, "amount": str(amount)}, [shown], sh.amounts)
 
 
+def write_transfer(ctx: Ctx, when: dt.date, amount: Decimal, lines: list[ledger.Line], *,
+                   operation_key: str | None, memo: str | None = None, audit_action: str = "record_transfer",
+                   audit_extra: dict | None = None) -> tuple[str, str]:
+    """Number checked lines, post them as a transfer and write the audit row: (posting id, number). The record
+    card (with its operation key and no memo) and the transfer service (with no key: one card may make many
+    transfers, and the caller's card outcome is the replay guard) both write through here."""
+    number = next_number(ctx, "TR", when)
+    posted = ledger.post(ctx, when, VOUCHER_TYPE, number, lines, memo=memo, operation_key=operation_key)
+    detail = {"number": number, "amount": str(amount)}
+    if audit_extra:
+        detail.update(audit_extra)
+    audit(ctx, audit_action, VOUCHER_TYPE, posted.posting_id, detail=detail)
+    return posted.posting_id, number
+
+
 def commit_transfer(ctx: Ctx, inp: RecordTransfer, key: str) -> Result:
     plan = _plan(ctx, inp)
-    number = next_number(ctx, "TR", plan.when)
-    posted = ledger.post(ctx, plan.when, VOUCHER_TYPE, number, plan.lines, operation_key=key)
-    audit(ctx, "record_transfer", VOUCHER_TYPE, posted.posting_id,
-          detail={"number": number, "amount": str(plan.amount)})
+    _, number = write_transfer(ctx, plan.when, plan.amount, plan.lines, operation_key=key)
     return _transfer_result(ctx, number=number, source=plan.source, destination=plan.destination,
                             amount=plan.amount, when=plan.when)
 

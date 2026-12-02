@@ -2,6 +2,31 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.1 (2026-12-02)
+
+### Added
+
+- A supplier now has a full record: a code (SUP-0001 onward, or one you type), phone, tax number, currency and payment days. A bill that names no due date or currency is due after the supplier's payment days (30 days when it has none) and is in the supplier's currency.
+- You can put a supplier on hold, until a date or until you lift the hold. While a supplier is on hold, no bill can be recorded for it.
+- An item can have a code: one you type, or the next free one (ITEM-0001 onward). The item list finds an item by its code and shows its code and status.
+- An item can be blocked for sale (refused on new invoices, sales orders and quotes), for buying (refused on goods received) or for both, or discontinued, which blocks both and names the item that replaces it. Orders made before still deliver and invoice, and credit notes still post.
+- A customer can have its own payment days (0 to 365). Its invoices are then due that many days after their date, also those made from a sales order, a quote or a recurring schedule; without them, invoices stay due in 30 days.
+- Each line of an invoice or a bill, and each expense, can carry up to five tags such as Department: North. The amounts post with their tags, so the tagged-lines list counts them; a cancel keeps the tags, and a credit note takes the tags of the lines it credits.
+- Your chart of accounts gains five accounts, each with its role: 1910 Temporary Opening, 1920 Suspense, 2180 Credit Card Payable, 5220 Purchase Price Variance and 5240 Standard Cost Variance. Books that already use one of these numbers keep their own account.
+- When you are signed in to the books, a new conversation's start screen shows the line of due work with its Prepare button. Prepare makes the cards and opens the Books inbox, where they wait for your OK.
+- `uv run erpclaw-books-create` makes your empty books in a new database in one step, in place of the Python lines in the guide. It runs once: on books that already hold a company it refuses and changes nothing.
+
+### Changed
+
+- The consent card for a hosted model no longer names one provider or points to a private option that does not exist. It says what is sent to the model's provider, and that if you decline, the assistant cannot use that model with your books.
+- Under the hood: the model now starts with a short index of the books' tools and loads the tools of one area (invoices, stock, tax and so on) when a request needs them, so each request to the model is smaller. `ERPCLAW_BOOKS_LOADER=off` gives the model the whole list, as before.
+
+### Fixed
+
+- When one attached file and the invoice's or quote's PDF together pass the 10 MB a mail holds, the refusal now names that file and its size, and a total just over the limit no longer reads as 10 MB.
+- When the runtime role's rights are not as they should be, the books server no longer tells you to run a command that does not exist; it points to "When something goes wrong" in the guide.
+- An invoice's PDF now states its payment terms from its own due date, so it never shows two different terms.
+
 ## 3.0.4 (2026-11-26)
 
 ### Fixed

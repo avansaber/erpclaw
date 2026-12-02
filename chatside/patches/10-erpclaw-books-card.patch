@@ -37,9 +37,9 @@ index 0000000000..3ab9e9c1d7
 +import type { BooksFetch } from "./books-sign-in"
 +
 +const ORIGIN = "http://127.0.0.1:8001"
-+const TOKEN = "t401-made-up-card-token-for-unit-tests-only"
++const TOKEN = "made-up-card-token-for-unit-tests-only"
 +const BOOKS_URL = `${ORIGIN}/a/${TOKEN}`
-+const CSRF = "t401-made-up-csrf-value"
++const CSRF = "made-up-csrf-value"
 +
 +function booksForm(url: string = BOOKS_URL): FormInfo {
 +  return {

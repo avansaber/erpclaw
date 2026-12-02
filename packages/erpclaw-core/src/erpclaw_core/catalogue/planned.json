@@ -38,7 +38,7 @@
  },
  {
   "id": "planned.connector.bank_statements",
-  "installed_as": [],
+  "installed_as": ["bank_feeds"],
   "kind": "area",
   "name": "bank statement import",
   "wave": "later"
@@ -94,7 +94,7 @@
  },
  {
   "id": "planned.connector.stripe",
-  "installed_as": [],
+  "installed_as": ["payments"],
   "kind": "area",
   "name": "Stripe connector",
   "wave": "later"

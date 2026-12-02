@@ -23,8 +23,8 @@ from .money import MINOR_UNITS, PLAIN, MoneyError, to_decimal
 metadata = MetaData()
 
 
-class Money(TypeDecorator):
-    """Exact Decimal stored as text. Refuses floats on the way in."""
+class _DecimalText(TypeDecorator):
+    """Exact Decimal stored as its plain text, read back as a Decimal. Refuses floats on the way in."""
 
     impl = String(40)
     cache_ok = True
@@ -40,7 +40,17 @@ class Money(TypeDecorator):
         return Decimal(value)
 
 
-Qty = Money  # quantities are exact decimals too, with their own precision
+class Money(_DecimalText):
+    """An amount of money: an exact Decimal stored as text."""
+
+    cache_ok = True  # SQLAlchemy reads it from each class's own attributes
+
+
+class Qty(_DecimalText):
+    """A quantity: an exact Decimal stored as text, with its own precision. It counts goods, never money, so the
+    money checks do not count it."""
+
+    cache_ok = True
 
 
 class MoneyText(TypeDecorator):

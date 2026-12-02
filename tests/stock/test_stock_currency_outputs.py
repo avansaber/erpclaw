@@ -51,6 +51,11 @@ SERVICE_MONEY = {
     "preview_make_stock_item": (),
     "make_stock_item": (),
     "voucher_numbers": (),
+    "preview_receive": ("lines[].value", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "receive_in": ("lines[].value", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "preview_return_out": ("cost", "receipt_cost", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "return_out": ("cost", "receipt_cost", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "goods_receipts": ("receipts[].total", "receipts[].lines[].value"),
 }
 CONTRACTS = {
     "record_opening_stock": opening_stock,
@@ -60,6 +65,16 @@ CONTRACTS = {
     # The contract declares value; its Result carries Shown's currency-bearing amount.
     "reverse_goods_received": reverse_goods_received,
     "record_goods_received": goods_received,
+    # Store requests carry quantities and no money; the test checks them by name.
+    "request_stock": None,
+    "get_stock_request": None,
+    # Categories post nothing; the catalog shows each item's stored price and its quantity on hand.
+    "set_item_category": None,
+    "list_catalog": None,
+    # Warehouses post nothing; the list shows each warehouse's value on hand.
+    "add_warehouse": None,
+    "change_warehouse": None,
+    "list_warehouses": None,
 }
 DELIVERIES = {
     "record_goods_received": goods_received,
@@ -76,7 +91,20 @@ def test_public_output_inventory_matches_manifest():
     assert goods_received.CONTRACT.effect == "write"
     assert (goods_received.CONTRACT.commit.__module__, goods_received.CONTRACT.commit.__name__) == (
         goods_received.commit_public_goods_received.__module__, goods_received.commit_public_goods_received.__name__)
-    assert {c.amounts for c in PLUGIN.contracts} == {("value",)}
+    quantity_only = {"request_stock": (), "get_stock_request": ("requested", "sent")}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in quantity_only} == quantity_only
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name == "request_stock"} == {
+        "request_stock": False}
+    catalog = {"set_item_category": (), "list_catalog": ("price", "on_hand")}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in catalog} == catalog
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name == "set_item_category"} == {
+        "set_item_category": False}
+    warehouses = {"add_warehouse": (), "change_warehouse": (), "list_warehouses": ("value",)}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in warehouses} == warehouses
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in warehouses
+            and c.name != "list_warehouses"} == {"add_warehouse": False, "change_warehouse": False}
+    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | {
+        "add_warehouse": (), "change_warehouse": ()}} == {("value",)}
 
 
 @pytest.fixture
@@ -151,7 +179,8 @@ def assert_money_fields(out, paths, currency):
     assert not errors, "\n".join(errors)
 
 
-@pytest.mark.parametrize("operation", [name for name, fields in SERVICE_MONEY.items() if fields and name != "plan_position_stock"])
+@pytest.mark.parametrize("operation", [name for name, fields in SERVICE_MONEY.items() if fields and name not in {
+    "plan_position_stock", "preview_receive", "receive_in", "preview_return_out", "return_out", "goods_receipts"}])
 def test_service_money_outputs(pg_engine, monkeypatch, currency, method, operation):
     install(monkeypatch, pg_engine, consumer())
     books = Books(pg_engine, books_case(currency, method))

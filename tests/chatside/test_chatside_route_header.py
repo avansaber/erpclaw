@@ -7,7 +7,6 @@ for that route. A request with no route counts as the unknown route.
 """
 import json
 import os
-import shutil
 import socket
 import subprocess
 import sys
@@ -19,9 +18,12 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
 PATCH = REPO / "chatside" / "patches" / "05-erpclaw-route-header.patch"
 PATCHES_README = REPO / "chatside" / "patches" / "README.md"
@@ -70,32 +72,20 @@ def _resolve_source_dir():
 
 @pytest.fixture(scope="module")
 def clean_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-route-clean") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    return dst
+    make_tree(dst, PIN)
+    yield dst
+    remove_tree(dst)
 
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-route-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, PIN)
     if PATCH.is_file():
         _run(["git", "-C", str(dst), "apply", str(PATCH)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_pin_sends_no_route(clean_tree):
@@ -116,16 +106,10 @@ def test_patched_source_sends_provider_and_model_id(patched_tree):
     assert '"ai.opencode/sessionID"' in client
 
 
-def test_patch_applies_after_the_other_patches(tmp_path):
-    src = _resolve_source_dir()
+def test_patch_applies_after_the_other_patches(tmp_path, request):
     dst = tmp_path / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, PIN)
+    request.addfinalizer(lambda: remove_tree(dst))
     patches = sorted((REPO / "chatside" / "patches").glob("*.patch"),
                      key=lambda p: p.name)
     assert PATCH in patches

@@ -153,18 +153,7 @@ This makes the books' tables as the owner, records the plugins, and gives the ru
 
 ```
 set -a; . ~/.erpclaw-db; set +a
-uv run python - <<'EOF'
-import os
-from erpclaw_core import db, setup
-
-# Connect as the owner role (the migration address of step 2).
-engine = db.make_engine(os.environ["ERPCLAW_MIGRATION_URL"])
-# Make the tables and the plugins' parts, one empty company waiting for its set-up card,
-# and the runtime role's rights, all in one transaction.
-company = setup.create_own_books(engine, runtime_role="erpclaw_rt")
-# The company's name, currency and year come later, on the set-up card you approve.
-print("books made, company", company)
-EOF
+uv run erpclaw-books-create
 ```
 
 ## 4. You, as the books' owner
@@ -327,7 +316,7 @@ To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2,
 - **A command says `command not found`.** Open a new terminal window and try again: a window finds a new tool only after it opens. In the new window, run `cd erpclaw` first for the commands that this guide runs in the `erpclaw` folder. If `erpclaw` is still not found, run this line once, then open a new window. On a Mac: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`. On Ubuntu: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`.
 - **The chat page says "The model in your settings cannot be used."** Check the model's name in step 7, and the key that you pasted in step 8. Then stop the chat (Ctrl and C in its window) and start it again (step 8).
 - **The chat says "The books are not reachable yet; try again in a moment."** Check that the books window (step 5) is open and shows no error. Then ask again.
-- **The books server does not start, and says the runtime role "does not hold exactly its policy" and to run `erpclaw grants`.** There is no `erpclaw grants` command in this version. Someone gave the runtime role rights by hand, or took some away. Set them back as the owner, then start the server again:
+- **The books server does not start, and says the runtime role "does not hold exactly its policy".** Someone gave the runtime role rights by hand, or took some away. Set them back as the owner, then start the server again:
 
   ```
   set -a; . ~/.erpclaw-db; set +a

@@ -36,29 +36,11 @@ from erpclaw_core.plugins import call_service
 
 from . import attachments as at
 from . import service as s
+from .addresses import customer_address
 
 
-# ---------------------------------------------------------------- billing address (the migration makes it)
-# One row per customer with a billing address, set by `set_billing_address`
-# (in `__init__.py`, through this module: the grants scanner re-imports an
-# `__init__` under its dotted name, which would define a table there twice).
-customer_address = Table(
-    "sales_customer_address", metadata,
-    Column("id", String(36), primary_key=True),
-    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
-    Column("customer_id", String(36), nullable=False),
-    Column("address_line1", String(200), nullable=True),
-    Column("address_line2", String(200), nullable=True),
-    Column("city", String(100), nullable=True),
-    Column("postcode", String(20), nullable=True),
-    Column("country", String(2), nullable=True),
-    ForeignKeyConstraint(["company_id", "customer_id"], ["party.company_id", "party.id"],
-                         name="fk_sales_customer_address_customer"),
-    UniqueConstraint("company_id", "id", name="uq_sales_customer_address_company_id"),
-    UniqueConstraint("company_id", "customer_id", name="uq_sales_customer_address_customer"),
-    info={"owner": "sales", "runtime": Runtime(
-        insert=True, update=("address_line1", "address_line2", "city", "postcode", "country"))},
-)
+# The billing-address table moved to `addresses.py` (a move only);
+# it is re-exported here so `send.customer_address` still resolves.
 
 
 def _token(*parts) -> str:

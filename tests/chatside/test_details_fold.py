@@ -38,6 +38,8 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 from test_books_card import (  # noqa: E402
     _browser_dir,
     _chromium_exe,
@@ -114,21 +116,15 @@ def test_items_6_and_8_are_in_patch_18_and_no_other_patch():
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-fold-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     patches = sorted(PATCHES.glob("*.patch"), key=lambda p: p.name)
     assert PATCH in patches
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def _function_body(source: str, signature: str) -> str:

@@ -20,9 +20,9 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
-from . import common, plugins
+from . import common, outside_runs, plugins
 from .db import DEMO_MARK, EVAL_MARK, owner
 
 _SIZE_LIMIT = 1_000_000
@@ -39,6 +39,7 @@ class Fetched:
 
 
 _books_marked: ContextVar[bool | None] = ContextVar("erpclaw_outside_books_marked", default=None)
+_books_db_id: ContextVar[int | None] = ContextVar("erpclaw_outside_books_db_id", default=None)
 
 
 @contextlib.contextmanager
@@ -47,13 +48,19 @@ def for_books(conn):
 
     `get_json` gets no database connection, so it cannot read the mark itself. When the
     replay directory is set, the mark decides whether a recorded reply is read (marked
-    books) or the network is used (unmarked books).
+    books) or the network is used (unmarked books). With the directory set, the books'
+    database id is read too, so the keyed call can count its recorded replies per books.
     """
     marked = bool(conn.execute(select(owner.c.mark).where(owner.c.mark.in_((DEMO_MARK, EVAL_MARK)))).first())
     token = _books_marked.set(marked)
+    db_id = None
+    if os.environ.get(_REPLAY_ENV):
+        db_id = conn.execute(text("SELECT oid FROM pg_database WHERE datname = current_database()")).scalar()
+    id_token = _books_db_id.set(db_id)
     try:
         yield
     finally:
+        _books_db_id.reset(id_token)
         _books_marked.reset(token)
 
 
@@ -153,13 +160,12 @@ def _parse(host: str, raw: bytes) -> object:
         raise _unavailable(host) from None
 
 
-def get_json(plugin: str, url: str, params: dict | None = None, *, replay_key: str) -> Fetched:
-    """Fetch JSON from one of the plugin's named hosts.
+def _allowed_host(plugin: str, url: str) -> str:
+    """The address's host when it passes the door's rule; else `host_not_allowed`.
 
     The address must be `https`, with no user name or password in it and with port 443 or
     no port, and its host must equal one entry of the plugin's `capabilities.network`.
-    Anything else is refused with `host_not_allowed` and nothing is sent. A failed call is
-    refused with `outside_unavailable`. Every number in the reply is a `Decimal`.
+    Anything else is refused and nothing is sent. `get_json` and the keyed call share it.
     """
     plugins.load_plugins()
     try:
@@ -184,7 +190,21 @@ def get_json(plugin: str, url: str, params: dict | None = None, *, replay_key: s
         or host not in names
     ):
         raise _deny(plugin, _shown_host(host, url))
+    return host
+
+
+def get_json(plugin: str, url: str, params: dict | None = None, *, replay_key: str) -> Fetched:
+    """Fetch JSON from one of the plugin's named hosts.
+
+    The address must be `https`, with no user name or password in it and with port 443 or
+    no port, and its host must equal one entry of the plugin's `capabilities.network`.
+    Anything else is refused with `host_not_allowed` and nothing is sent. A call past the
+    current run's budget is refused, before anything is sent or read back. A failed call is
+    refused with `outside_unavailable`. Every number in the reply is a `Decimal`.
+    """
+    host = _allowed_host(plugin, url)
     _check_key(replay_key)
+    outside_runs.take(plugin, host)
     replay_dir = os.environ.get(_REPLAY_ENV)
     if replay_dir:
         marked = _books_marked.get()

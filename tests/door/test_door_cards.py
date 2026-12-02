@@ -175,7 +175,7 @@ def test_waiting_shows_anothers_card_to_its_approver(engine):
     assert seen[0]["prepared_by"] == "maker"
     assert seen[0]["approvable"] is True
     assert seen[0]["fields"] == {"name": "Waiting Customer", "city": None,
-                                    "email": None, "new_customer": None}
+                                    "email": None, "new_customer": None, "payment_days": None}
     assert door.waiting(engine, maker) == []
     assert door.waiting(engine, _second(engine, "watcher", ("view",))) == []
 

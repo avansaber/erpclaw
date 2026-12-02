@@ -348,7 +348,7 @@ def test_a_message_queued_before_its_connector_is_disabled_stays_queued(engine):
 
 def test_two_books_deliver_through_their_own_connector_installs(engine, other_database):
     from erpclaw_core.db import make_engine
-    from erpclaw_sales.demo import seed_demo
+    from tests.support.demo_books import seed_demo
 
     other = make_engine(other_database)
     seed_demo(other)

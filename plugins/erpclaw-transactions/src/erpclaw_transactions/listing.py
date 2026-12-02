@@ -33,13 +33,6 @@ PAGE_SIZE = 25
 # source document changes it, never a journal and never a recategorize.
 CONTROL_TYPES = ("receivable", "payable")
 
-# A document-owned posting: its document has its own undo (reverse or cancel),
-# so none of its lines is recategorized; the owner undoes the document and
-# records it again. Journal lines stay movable. Sales kinds list here too;
-# recategorize.py refines them to real home documents only.
-PROTECTED_VOUCHER_TYPES = ("sales_payment", "sales_invoice", "supplier_payment", "tax_payment",
-                            "stock_goods_received", "stock_opening", "stock_count", "stock_write_off")
-
 
 class ListPeriod(Input):
     kind: str = Field(description="this_month, last_month, year or from_to.")

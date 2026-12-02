@@ -321,8 +321,8 @@ index 0000000000..d35067cfc5
 +  })
 +})
 +
-+const TOKEN = "t499-made-up-card-token-for-unit-tests-only"
-+const CSRF = "t499-made-up-csrf-value"
++const TOKEN = "made-up-card-token-for-unit-tests-only"
++const CSRF = "made-up-csrf-value"
 +
 +function waitsCard(overrides: Record<string, unknown> = {}): BooksCardData {
 +  return {

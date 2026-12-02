@@ -23,19 +23,36 @@ PAYMENT = "supplier_payment"
 REVERSAL = ":reversal"
 OPENING = "opening"
 BILL = "supplier_bill"
-PAYABLE_SOURCES = (OPENING, DELIVERY, DELIVERY + REVERSAL, PAYMENT, PAYMENT + REVERSAL, BILL,
-                  BILL + REVERSAL)
-ITEM_SOURCES = (DELIVERY, OPENING, BILL)
-WRITERS = ("core", "stock", "purchases")
 SOURCE_TEXT = ("Only an approved opening position, a delivery still owed or a supplier payment can change what a supplier "
                "is owed in these books. For a wrong supplier amount, pay or reverse against the actual items, or ask "
                "your accountant; do not journal the payable account.")
 
 
+def payable_sources() -> tuple[str, ...]:
+    """The voucher types the loaded plugins declare as payable sources, in registry order."""
+    from .plugins import owed_sources
+
+    return tuple(decl.voucher_type for _, decl in owed_sources("payable"))
+
+
+def item_sources() -> tuple[str, ...]:
+    """The payable sources that open a supplier's item, in registry order."""
+    from .plugins import owed_sources
+
+    return tuple(decl.voucher_type for _, decl in owed_sources("payable") if decl.item)
+
+
+def writers() -> tuple[str, ...]:
+    """The plugins that declare an item source: the ones whose approved commits open and close items."""
+    from .plugins import owed_sources
+
+    return tuple(dict.fromkeys(owner for owner, decl in owed_sources("payable") if decl.item))
+
+
 def check_payable_source(ctx: Ctx, voucher_type: str, lines: list, *, preview: bool = False) -> None:
     """The payable-source rule, by role: a line naming a party on an account of role `payable` is refused unless the
     voucher type is a payable source. The posting service calls it on its cleaned lines, before any write."""
-    if voucher_type in PAYABLE_SOURCES and voucher_type != OPENING:
+    if voucher_type != OPENING and voucher_type in payable_sources():
         return
     if voucher_type == OPENING and (preview or _opening_approved(ctx)):
         return
@@ -60,21 +77,20 @@ def _opening_approved(ctx: Ctx) -> bool:
 
 
 def _authorize(ctx: Ctx) -> None:
-    """Require this company's in-flight core/stock approval, not a completed outcome.
+    """Require this company's in-flight approval, not a completed outcome, whose card's plugin is a writer, or
+    whose plugin acting now is one: a card of another plugin that calls a writer's service opens that writer's
+    items, and a plugin that is no writer is refused when it calls here itself.
 
     Core has already locked the company chain before calling its contract commit.
     The supplied context is engine-owned; this helper is no independent request or
     supplier-identity authority, and offers no internal bypass.
     """
-    from .plugins import REGISTRY
+    from .approval_scope import _caller_owner
+    from .makers import card_plugin
 
-    from .approvals import committing
-    approval_id = committing(ctx)
-    card = ctx.conn.execute(select(m.approval.c.contract, m.approval.c.company_id).where(
-        m.approval.c.id == approval_id, m.approval.c.company_id == ctx.company_id
-    )).first() if approval_id else None
-    plugin = REGISTRY.contract_plugin.get(card.contract) if card is not None else None
-    if card is None or card.company_id != ctx.company_id or plugin not in WRITERS:
+    plugin = card_plugin(ctx)
+    allowed = writers()
+    if plugin is None or (plugin not in allowed and _caller_owner(ctx) not in allowed):
         raise Refusal("What a supplier is owed changes only inside the commit of an approved card that may change it.",
                       "not_approved")
 
@@ -191,7 +207,7 @@ def open_item(ctx: Ctx, *, supplier_id: str, source_type: str, source_id: str, s
         if _opening_item_commit.get() is not ctx or not _opening_approved(ctx):
             raise Refusal(SOURCE_TEXT, "payable_source_not_allowed")
     _authorize(ctx)
-    if source_type not in ITEM_SOURCES:
+    if source_type not in item_sources():
         raise Refusal(SOURCE_TEXT, "payable_source_not_allowed")
     bill_currency = currency or ctx.currency
     try:
@@ -239,6 +255,8 @@ def open_item(ctx: Ctx, *, supplier_id: str, source_type: str, source_id: str, s
             supplier_id, ap, set(), MAX_HISTORY, {}, set())
     elif source_type == BILL:
         linkage = dict(due_date=due_date)
+        if old_reference is not None:  # a bill brought in from earlier books keeps its old number
+            linkage["old_reference"] = old_reference
     ctx.conn.execute(supplier_payable.insert().values(
         id=new_id(), company_id=ctx.company_id, supplier_id=supplier_id, source_type=source_type, source_id=source_id,
         source_number=source_number, posting_date=posting_date, currency=bill_currency, amount=value,

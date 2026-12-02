@@ -1,9 +1,11 @@
 """Transfer plugin: move money between bank and cash accounts."""
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.declarations import PostingType, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
 from . import numbers
 from .transfer import CONTRACT
+from .transfer_service import SERVICES as TRANSFER_SERVICES
 
 
 MANIFEST = Manifest(
@@ -11,9 +13,13 @@ MANIFEST = Manifest(
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0026", depends={}, conflicts=[], owned_tables=[],
     contracts={"record_transfer": "write"}, calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=["transfer"],
+    slots={}, voucher_types=["transfer"],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
-    services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect)],
+    services=[ServiceDecl(name=s.name, effect=s.effect) for s in [numbers.SERVICE, *TRANSFER_SERVICES]],
+    plugin_contract="plugin/5", tier="default", series=["TR"],
+    tool_areas={"record_transfer": ToolPlace(area="bank", place=70)},
+    posting_types={"transfer": PostingType(moves="movable")},
 )
-PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[CONTRACT], services=[numbers.SERVICE],
+PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[CONTRACT],
+    services=[numbers.SERVICE, *TRANSFER_SERVICES],
     title="Transfers", adds="Moving money between bank and cash accounts.", sends="")

@@ -34,7 +34,7 @@ def test_new_company_seed_has_the_exact_role_parent_and_normal_side(seed):
 
 
 def test_seed_keeps_one_bank_no_cash_and_unique_account_numbers():
-    assert len(setup.CHART) == len({row[0] for row in setup.CHART}) == 28
+    assert len(setup.CHART) == len({row[0] for row in setup.CHART}) == 33
     assert [(r[0], r[1]) for r in setup.CHART if r[3] == "bank"] == [("1100", "Bank")]
     assert not any(r[0] == "1050" or r[1] == "Cash on Hand" for r in setup.CHART)
 

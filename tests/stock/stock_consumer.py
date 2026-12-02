@@ -11,7 +11,7 @@ from typing import Literal
 from erpclaw_core import ledger
 from erpclaw_core.common import Ctx, Refusal, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown
-from erpclaw_core.manifest import Capabilities, Events, Manifest, PUBLISHER, Source
+from erpclaw_core.manifest import Capabilities, Manifest, PUBLISHER, Source
 from erpclaw_core.plugins import Plugin, call_service
 
 NAME = "stocksale"
@@ -160,7 +160,7 @@ def plugin(declares: Literal["plain", "optional", "none"] = "plain") -> Plugin:
                         engine=">=0.0.1", after_core_revision="0004",
                         depends={"stock": ">=0.0.1"} if declares == "plain" else {}, conflicts=[],
                         owned_tables=[], contracts={c.name: c.effect for c in CONTRACTS}, calls=[],
-                        events=Events(emits=[], consumes=[]), slots={},
+                        slots={},
                         voucher_types=["planted_sale", "planted_sale_reversal"],
                         capabilities=Capabilities(network=[], files=[]), metrics=[],
                         uses=uses)

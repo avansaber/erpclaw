@@ -33,7 +33,7 @@ index 0000000000..7de8922f22
 +import { composerSubmitView } from "@/composer/machine"
 +import { createNewSessionWait } from "@/shell/titlebar/erpclaw-new-session-wait"
 +
-+const TOKEN = "t425-made-up-card-token"
++const TOKEN = "made-up-card-token"
 +const BOOKS_URL = `http://127.0.0.1:8765/a/${TOKEN}`
 +
 +const cancels: unknown[] = []
@@ -566,7 +566,7 @@ index 0000000000..17cc742d28
 +import { errorInfo } from "../timeline-next/errors"
 +
 +// A made-up provider text that names an account's limits; it must never show.
-+const RAW = "You have reached your specified API usage limits. t425-made-up-provider-text"
++const RAW = "You have reached your specified API usage limits. made-up-provider-text"
 +
 +const detailed = timelinePresets.find((preset) => preset.id === "detailed")!.value
 +
@@ -675,7 +675,7 @@ index 0000000000..17cc742d28
 +      expect(rows.length).toBe(1)
 +      const row = rows[0] as unknown as { text: string; kind?: string }
 +      expect(row.text).toBe(want)
-+      expect(row.text).not.toContain("t425-made-up-provider-text")
++      expect(row.text).not.toContain("made-up-provider-text")
 +      expect(row.kind).toBeUndefined()
 +    }
 +    // A free usage limit with a reset time draws no limit notice either.

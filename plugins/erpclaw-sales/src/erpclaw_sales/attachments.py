@@ -195,11 +195,13 @@ def _expired_names(ctx: Ctx, person: str, names: list[str] | None) -> list[str]:
 
 
 def resolve_uploads(ctx: Ctx, person: str, names: list[str] | None, number: str) -> tuple[list[dict], bool]:
-    """The person's held uploads for the names (or all, oldest first, when no name is given): an unknown name
-    refuses `upload_unknown` with the held names as choices; a named upload past its 24 hours, or nothing held
-    but expired uploads, refuses `upload_expired`. Returns the picks and whether more are held than the card's 5."""
+    """The person's held uploads for the names (or all a document can carry, oldest first, when no name is given):
+    an unknown name refuses `upload_unknown` with the held names as choices; a named upload past its 24 hours, or
+    nothing held but expired uploads, refuses `upload_expired`; a named file a document cannot carry refuses
+    `file_type_refused`. Returns the picks and whether more are held than the card's 5."""
     held = core_uploads.held(ctx, person)
     if not names:
+        held = [u for u in held if core_attachments.carriable(u["media_type"])]
         if not held:
             if _expired_names(ctx, person, None):
                 raise Refusal("The upload expired after 24 hours. Upload the file again; nothing was changed.",
@@ -222,10 +224,20 @@ def resolve_uploads(ctx: Ctx, person: str, names: list[str] | None, number: str)
     picked, seen = [], set()
     for n in dict.fromkeys(names):
         for row in by_name[n]:
+            core_attachments.check_carriable(row["name"], row["media_type"])
             if row["id"] not in seen:
                 seen.add(row["id"])
                 picked.append(row)
     return picked, False
+
+
+def _over_size(size: int) -> str:
+    """A size over the 10 MB a mail holds as the owner reads it: never "10 MB" when it is over (then the size in
+    MB to 7 places, trailing zeros taken off)."""
+    text = fmt_size(size)
+    if text == "10 MB" and size > MAX_MAIL_BYTES:
+        text = f"{size / (1024 * 1024):.7f}".rstrip("0").rstrip(".") + " MB"
+    return text
 
 
 def check_mail_size(files: list[dict], where: str, pdf: dict | None = None) -> int:
@@ -239,6 +251,13 @@ def check_mail_size(files: list[dict], where: str, pdf: dict | None = None) -> i
         if pdf is None:
             raise Refusal(f"{where}: the {len(files)} files are {fmt_size(total)} together, over the 10 MB a mail "
                           f"holds: {each}. Send without the files, or remove one first; nothing was changed.",
+                          "attachments_too_large")
+        if len(files) == 1:
+            only = files[0]
+            raise Refusal(f"{where}: the file is {fmt_size(total)}, {_over_size(with_pdf)} with the PDF, over the "
+                          f"10 MB a mail holds: {only['name']} ({fmt_size(only['size'])}), "
+                          f"{pdf['name']} ({fmt_size(pdf['size'])}). "
+                          f"Send without the file, or remove it first; nothing was changed.",
                           "attachments_too_large")
         raise Refusal(f"{where}: the {len(files)} files are {fmt_size(total)} together, "
                       f"{fmt_size(with_pdf)} with the PDF, over the 10 MB a mail holds: "

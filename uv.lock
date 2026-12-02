@@ -5,6 +5,7 @@ requires-python = "==3.12.*"
 [manifest]
 members = [
     "erpclaw-bank",
+    "erpclaw-bank-feeds",
     "erpclaw-books-server",
     "erpclaw-chart",
     "erpclaw-core",
@@ -16,6 +17,8 @@ members = [
     "erpclaw-export",
     "erpclaw-journal",
     "erpclaw-manufacturing",
+    "erpclaw-move-in",
+    "erpclaw-payments",
     "erpclaw-purchases",
     "erpclaw-reports",
     "erpclaw-sales",
@@ -26,6 +29,7 @@ members = [
     "erpclaw-transactions",
     "erpclaw-transfer",
     "erpclaw-usa",
+    "erpclaw-warehouse",
     "erpclaw-workspace",
     "erpclaw-year-end",
 ]
@@ -219,6 +223,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "erpclaw-bank-feeds"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-bank-feeds" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
 name = "erpclaw-books-server"
 version = "0.0.1"
 source = { editable = "packages/erpclaw-books-server" }
@@ -362,15 +377,41 @@ requires-dist = [
 ]
 
 [[package]]
-name = "erpclaw-purchases"
+name = "erpclaw-move-in"
 version = "0.0.1"
-source = { editable = "plugins/erpclaw-purchases" }
+source = { editable = "plugins/erpclaw-move-in" }
 dependencies = [
     { name = "erpclaw-core" },
 ]
 
 [package.metadata]
 requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
+name = "erpclaw-payments"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-payments" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
+name = "erpclaw-purchases"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-purchases" }
+dependencies = [
+    { name = "erpclaw-core" },
+    { name = "python-stdnum" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "erpclaw-core", editable = "packages/erpclaw-core" },
+    { name = "python-stdnum", specifier = "==2.2" },
+]
 
 [[package]]
 name = "erpclaw-reports"
@@ -472,11 +513,23 @@ dependencies = [
 requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
 
 [[package]]
+name = "erpclaw-warehouse"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-warehouse" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
 name = "erpclaw-workspace"
 version = "0.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "erpclaw-bank" },
+    { name = "erpclaw-bank-feeds" },
     { name = "erpclaw-books-server" },
     { name = "erpclaw-chart" },
     { name = "erpclaw-core" },
@@ -488,6 +541,8 @@ dependencies = [
     { name = "erpclaw-export" },
     { name = "erpclaw-journal" },
     { name = "erpclaw-manufacturing" },
+    { name = "erpclaw-move-in" },
+    { name = "erpclaw-payments" },
     { name = "erpclaw-purchases" },
     { name = "erpclaw-reports" },
     { name = "erpclaw-sales" },
@@ -498,8 +553,11 @@ dependencies = [
     { name = "erpclaw-transactions" },
     { name = "erpclaw-transfer" },
     { name = "erpclaw-usa" },
+    { name = "erpclaw-warehouse" },
     { name = "erpclaw-year-end" },
     { name = "fpdf2" },
+    { name = "pillow" },
+    { name = "python-stdnum" },
 ]
 
 [package.dev-dependencies]
@@ -513,6 +571,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "erpclaw-bank", editable = "plugins/erpclaw-bank" },
+    { name = "erpclaw-bank-feeds", editable = "plugins/erpclaw-bank-feeds" },
     { name = "erpclaw-books-server", editable = "packages/erpclaw-books-server" },
     { name = "erpclaw-chart", editable = "plugins/erpclaw-chart" },
     { name = "erpclaw-core", editable = "packages/erpclaw-core" },
@@ -524,6 +583,8 @@ requires-dist = [
     { name = "erpclaw-export", editable = "plugins/erpclaw-export" },
     { name = "erpclaw-journal", editable = "plugins/erpclaw-journal" },
     { name = "erpclaw-manufacturing", editable = "plugins/erpclaw-manufacturing" },
+    { name = "erpclaw-move-in", editable = "plugins/erpclaw-move-in" },
+    { name = "erpclaw-payments", editable = "plugins/erpclaw-payments" },
     { name = "erpclaw-purchases", editable = "plugins/erpclaw-purchases" },
     { name = "erpclaw-reports", editable = "plugins/erpclaw-reports" },
     { name = "erpclaw-sales", editable = "plugins/erpclaw-sales" },
@@ -534,8 +595,11 @@ requires-dist = [
     { name = "erpclaw-transactions", editable = "plugins/erpclaw-transactions" },
     { name = "erpclaw-transfer", editable = "plugins/erpclaw-transfer" },
     { name = "erpclaw-usa", editable = "plugins/erpclaw-usa" },
+    { name = "erpclaw-warehouse", editable = "plugins/erpclaw-warehouse" },
     { name = "erpclaw-year-end", editable = "plugins/erpclaw-year-end" },
     { name = "fpdf2", specifier = "==2.9.0" },
+    { name = "pillow", specifier = "==13.0.0" },
+    { name = "python-stdnum", specifier = "==2.2" },
 ]
 
 [package.metadata.requires-dev]

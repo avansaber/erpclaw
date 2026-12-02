@@ -23,7 +23,6 @@ import base64
 import json
 import os
 import re
-import shutil
 import socket
 import subprocess
 import sys
@@ -37,9 +36,12 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
 PATCH = REPO / "chatside" / "patches" / "07-erpclaw-web-parts.patch"
 PATCHES = REPO / "chatside" / "patches"
@@ -142,22 +144,16 @@ def test_patch_stat_lists_the_seven_files():
 @pytest.fixture(scope="module")
 def applied_tree(tmp_path_factory):
     """A copy of the pin with every patch applied in name order."""
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-webparts") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, PIN)
     patches = sorted(PATCHES.glob("*.patch"), key=lambda p: p.name)
     assert patches, "no patch files in chatside/patches"
     assert PATCH in patches
     for one in patches:
         _run(["git", "-C", str(dst), "apply", "--check", str(one)])
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_every_patch_applies_in_name_order(applied_tree):

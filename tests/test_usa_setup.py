@@ -17,7 +17,7 @@ from erpclaw_core import db, door
 from erpclaw_core import models as m
 from erpclaw_core import setup
 from erpclaw_core.common import company_ctx
-from erpclaw_core.db import APPEND, metadata
+from erpclaw_core.db import metadata
 from erpclaw_tax.compute import ComputeIn, compute_fn
 from erpclaw_usa import seed as usa_seed
 
@@ -97,7 +97,7 @@ def test_setup_us_seeds_chart_checked_rates_and_switches_usa_on(monkeypatch):
         assert posted["kind"] == "posted", posted
         assert _usa_status(eng) == "installed"
         accounts = _accounts(eng, cid)
-        assert len(accounts) == 6 + 54 + len(checked)
+        assert len(accounts) == 6 + 58 + len(checked)
         assert accounts["1100"] == "Bank"
         assert accounts["1200"] == "Accounts Receivable"
         assert accounts["2100"] == "Accounts Payable"
@@ -158,7 +158,7 @@ def test_setup_other_country_and_none_keep_standard_chart():
             rows = {r["label"]: r["value"] for r in card["rows"]}
             assert rows["Country"] == shown
             assert "Chart" not in rows and "Tax" not in rows
-            assert card["books"][0]["text"].startswith("Your chart of accounts: 28 accounts")
+            assert card["books"][0]["text"].startswith("Your chart of accounts: 33 accounts")
             assert card["books"][1]["text"] == "Nothing is posted."
             posted = door.approve(eng, card["card_id"], card["digest"], owner)
             assert posted["kind"] == "posted", posted
@@ -200,7 +200,7 @@ def test_second_setup_refuses_and_writes_nothing():
         assert card["kind"] == "card", card
         assert door.approve(eng, card["card_id"], card["digest"], owner)["kind"] == "posted"
         before = _accounts(eng, cid)
-        assert len(before) == 28
+        assert len(before) == 33
         out = door.act(eng, "set_up_company",
                        {"name": "Other", "currency": "EUR", "country": "US"}, owner)
         assert out["kind"] == "refusal", out
@@ -235,6 +235,6 @@ def test_owner_21_steps_1_and_2_unchanged(monkeypatch):
 
 
 def test_account_runtime_policy_still_append():
-    assert m.RUNTIME["account"] == APPEND
+    assert m.RUNTIME["account"].insert is True
     assert m.RUNTIME["account"].delete is False
-    assert m.RUNTIME["account"].update == ()
+    assert m.RUNTIME["account"].update == ("account_type",)

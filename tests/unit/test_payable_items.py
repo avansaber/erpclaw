@@ -163,7 +163,7 @@ def test_missing_role_is_not_created(world, monkeypatch):
     assert exc.value.code == "no_payable_account" and world.conn.writes == []
 
 
-@pytest.mark.parametrize("source", p.PAYABLE_SOURCES)
+@pytest.mark.parametrize("source", p.payable_sources())
 def test_matching_frozen_source_allowlist_needs_no_role_query(world, source, monkeypatch):
     if source == p.OPENING:
         with pytest.raises(Refusal) as exc:
@@ -191,8 +191,8 @@ def test_source_allowlist_matches_frozen0015_without_importing_migration():
                if isinstance(n, ast.Constant) and isinstance(n.value, str) and "voucher_type IN (" in n.value)
     latest = ast.literal_eval(sql.split("voucher_type IN (", 1)[1].split(")", 1)[0] + ",")
     assert latest[:len(frozen)] == frozen
-    assert (p.ITEM_SOURCES == ("stock_goods_received", "opening", "supplier_bill")
-            and p.PAYABLE_SOURCES == ("opening", *frozen, *latest[len(frozen):]))
+    assert (set(p.item_sources()) == {"stock_goods_received", "opening", "supplier_bill"}
+            and set(p.payable_sources()) == {"opening", *frozen, *latest[len(frozen):]})
 
 
 @pytest.mark.parametrize("source", ["journal", "opening", "stock_receipt"])

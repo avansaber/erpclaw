@@ -62,12 +62,20 @@ company = Table(
     Column("email", String(200), nullable=True),
     Column("phone", String(40), nullable=True),
     Column("tax_number", String(60), nullable=True),
+    # the logo for the documents (3.x): content hash plus media type, both null until set_company_logo sets them;
+    # the bytes live in the file store, content-addressed by the hash
+    Column("logo_sha256", String(64), nullable=True),
+    Column("logo_media_type", String(100), nullable=True),
     CheckConstraint("fiscal_year_start_month between 1 and 12", name="ck_company_fy_month"),
     CheckConstraint("date_order in ('MDY','DMY')", name="ck_company_date_order"),
     UniqueConstraint("id", "functional_currency", name="uq_company_functional_currency"),
     CheckConstraint("status in ('pending','ready')", name="ck_company_status"),
     CheckConstraint("status = 'pending' or (name is not null and functional_currency is not null "
                     "and fiscal_year_start_month is not null)", name="ck_company_ready"),
+    CheckConstraint("logo_sha256 is null or logo_sha256 ~ '^[0-9a-f]{64}$'", name="ck_company_logo_sha256"),
+    CheckConstraint("logo_media_type is null or logo_media_type in ('image/png','image/jpeg')",
+                    name="ck_company_logo_media_type"),
+    CheckConstraint("(logo_sha256 is null) = (logo_media_type is null)", name="ck_company_logo_pair"),
 )
 
 
@@ -127,6 +135,16 @@ ROLE_SIDES = {
     "fixed_asset": ("asset", "debit"),
     "depreciation": ("expense", "debit"),
     "accumulated_depreciation": ("asset", "credit"),  # a contra-asset account
+    # chart rows: the two variance accounts, one card account per card, opening clearing, suspense
+    "purchase_price_variance": ("expense", "debit"),
+    "standard_cost_variance": ("expense", "debit"),
+    "credit_card": ("liability", "credit"),
+    "opening_clearing": ("asset", "debit"),
+    "suspense": ("asset", "debit"),
+    # one clearing account per payment provider, the provider's fees, lost disputes
+    "provider_clearing": ("asset", "debit"),
+    "provider_fees": ("expense", "debit"),
+    "provider_chargebacks": ("expense", "debit"),
 }
 ACCOUNT_TYPES = ("receivable", "payable", "bank", "rounding", "retained_earnings", "income", *ROLE_SIDES)
 
@@ -164,6 +182,21 @@ account = Table(
                                   for role, (root, side) in ROLE_SIDES.items()), name="ck_account_role_side"),
 )
 
+# The account roles as data: each role has one owner, the plugin that declares it (`core` for
+# the built-ins, seeded by the 3.x core-schema revision). A null root and side mean the role takes any root
+# and side (the older six roles); every other role fixes both.
+account_role = Table(
+    "account_role",
+    metadata,
+    Column("name", String(40), primary_key=True),
+    Column("root_type", String(10), nullable=True),
+    Column("normal_side", String(6), nullable=True),
+    Column("owner", String(60), nullable=False),
+    CheckConstraint("root_type in ('asset','liability','equity','income','expense')", name="ck_account_role_root"),
+    CheckConstraint("normal_side in ('debit','credit')", name="ck_account_role_side"),
+    CheckConstraint("(root_type is null) = (normal_side is null)", name="ck_account_role_root_side_pair"),
+)
+
 party = Table(
     "party",
     metadata,
@@ -174,10 +207,21 @@ party = Table(
     Column("email", String(200), nullable=True),
     Column("city", String(100), nullable=True),
     Column("city_key", Text, nullable=True),  # textkey.text_key(city): a case-insensitive city match compares this
+    # the supplier record: identity and posting defaults, read by every plugin from this one table
+    Column("code", String(40), nullable=True),
+    Column("phone", String(40), nullable=True),
+    Column("tax_number", String(60), nullable=True),  # stored as typed, no format check
+    Column("currency", String(3), nullable=True),
+    Column("payment_days", Integer, nullable=True),  # net days; null means 30; on customers too
+    Column("on_hold", Boolean, nullable=False, default=False, server_default="false"),
+    Column("hold_until", Date, nullable=True),  # buying is blocked until this date passes
+    ForeignKeyConstraint(["currency"], ["currency.code"], name="fk_party_currency"),
     UniqueConstraint("company_id", "id", name="uq_party_company_id"),
     UniqueConstraint("company_id", "kind", "name", name="uq_party_name"),
+    UniqueConstraint("company_id", "kind", "code", name="uq_party_code"),
     CheckConstraint("kind in ('customer','supplier')", name="ck_party_kind"),
     CheckConstraint("(city is null) = (city_key is null)", name="ck_party_city_key"),
+    CheckConstraint("payment_days is null or payment_days between 0 and 365", name="ck_party_payment_days"),
 )
 
 item = Table(  # rebuilt in revision 0004: a company key, the name per company, a canonical rate
@@ -190,10 +234,44 @@ item = Table(  # rebuilt in revision 0004: a company key, the name per company, 
     Column("standard_rate", Money, nullable=False),
     # revision 0013: a service, or kept in stock; it moves only to stock (masters.mark_stock_item), never back
     Column("kind", String(8), nullable=False, default="service", server_default="service"),
+    # units: `unit` stays the stock unit; a null buy or sell unit means the stock unit
+    Column("purchase_unit", String(20), nullable=True),
+    Column("sales_unit", String(20), nullable=True),
+    Column("catch_weight", Boolean, nullable=False, default=False, server_default="false"),
+    # the item record: code, status with its replacement, lot tracking with its shelf life
+    Column("code", String(40), nullable=True),
+    Column("status", String(12), nullable=False, default="active", server_default="active"),
+    Column("replaced_by", String(36), nullable=True),
+    Column("lot_tracked", Boolean, nullable=False, default=False, server_default="false"),
+    Column("lot_required_on", String(8), nullable=False, default="none", server_default="none"),
+    Column("serial_tracked", Boolean, nullable=False, default=False, server_default="false"),
+    Column("shelf_life_days", Integer, nullable=True),
+    Column("min_shelf_life_days", Integer, nullable=True),
+    _company_fk(["replaced_by"], "item", "fk_item_replaced_by"),
     UniqueConstraint("company_id", "id", name="uq_item_company_id"),
     UniqueConstraint("company_id", "name", name="uq_item_name"),
+    UniqueConstraint("company_id", "code", name="uq_item_code"),
     CheckConstraint(rate_check("standard_rate"), name="ck_item_rate"),
     CheckConstraint("kind in ('service','stock')", name="ck_item_kind"),
+    CheckConstraint("status in ('active','blocked_buy','blocked_sale','blocked_all','discontinued')",
+                    name="ck_item_status"),
+    CheckConstraint("lot_required_on in ('receipt','issue','both','none')", name="ck_item_lot_required_on"),
+)
+
+# Units of measure: one master for sales, purchases and stock. Each row carries its factor to its
+# category's base unit, so no pair table is needed; the base row of a category has factor 1.
+uom = Table(
+    "uom",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("name", String(20), nullable=False),
+    Column("category", String(20), nullable=False),
+    Column("factor", String(40), nullable=False),
+    Column("rounding", Integer, nullable=False, default=2),
+    UniqueConstraint("company_id", "id", name="uq_uom_company_id"),
+    UniqueConstraint("company_id", "name", name="uq_uom_name"),
+    CheckConstraint("factor ~ '^(0|[1-9][0-9]*)(\\.[0-9]{1,6})?$' AND factor ~ '[1-9]'", name="ck_uom_factor"),
 )
 
 posting_chain_head = Table(
@@ -658,7 +736,8 @@ upload = Table(  # bytes from outside, held under the files root for 24 hours, o
     Column("expires_at", DateTime(timezone=True), nullable=False),
     CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_upload_sha256"),
     CheckConstraint("size > 0 AND size <= 10485760", name="ck_upload_size"),
-    CheckConstraint("media_type in ('application/pdf','image/png','image/jpeg')", name="ck_upload_media_type"),
+    CheckConstraint("media_type in ('application/pdf','image/png','image/jpeg','text/csv')",
+                    name="ck_upload_media_type"),
     CheckConstraint("expires_at > created_at", name="ck_upload_expiry"),
     Index("ix_upload_person", "company_id", "person"),
     Index("ix_upload_expires", "expires_at"),
@@ -680,8 +759,7 @@ attachment = Table(  # a stored file kept with a document (attachments.py); remo
     Column("removed_by", String(100), nullable=True),
     Column("operation_key", String(36), nullable=True),  # the attach card's key; one card attaches several files
     Column("removed_operation_key", String(36), nullable=True),  # the removal card's key; one card removes one file
-    CheckConstraint("voucher_type in ('sales_invoice','sales_estimate','sales_recurring')",
-                    name="ck_attachment_voucher"),
+    # no voucher check: every document a plugin declares may carry files, not three fixed sales types
     CheckConstraint("(removed_at is null) = (removed_by is null)", name="ck_attachment_removed_pair"),
     Index("ix_attachment_document", "company_id", "voucher_type", "voucher_id"),
     Index("ix_attachment_operation_key", "company_id", "operation_key"),
@@ -731,7 +809,8 @@ hosted_books_consent = Table(
 # Core's tables, a fixed set: the loader checks marks against it, so neither a
 # table registered early nor a changed mark can make a table core's or take
 # one away (plugin interface: ownership is a mark, not import order).
-CORE_TABLES = frozenset({"currency", "company", "fiscal_year", "fiscal_period", "account", "party", "item",
+CORE_TABLES = frozenset({"currency", "company", "fiscal_year", "fiscal_period", "account", "account_role",
+                         "party", "item", "uom",
                          "posting_chain_head", "posting", "ledger_entry", "dimension_set", "dimension_type",
                          "dimension_value", "number_series", "audit_log", "approval",
                          "principal", "principal_grant", "principal_sign_in", "principal_session",
@@ -758,10 +837,19 @@ RUNTIME = {
     "company": Runtime(insert=True, update=("name", "functional_currency", "fiscal_year_start_month", "date_order",
                                             "status", "time_zone", "address_line1", "address_line2", "city",
                                             "postcode", "country", "email", "phone", "tax_number")),
-    "account": APPEND, "party": Runtime(insert=True, update=("name", "email", "city", "city_key")),
-    "item": Runtime(insert=True, update=("kind", "name")),
+    # an account's role is set by the change_account card; nothing else of an account is updated
+    "account": Runtime(insert=True, update=("account_type",)),
+    "party": Runtime(insert=True, update=("name", "email", "city", "city_key", "code", "phone", "tax_number",
+                                          "currency", "payment_days", "on_hold", "hold_until")),
+    "item": Runtime(insert=True, update=("kind", "name", "unit", "purchase_unit", "sales_unit", "code", "status",
+                                         "replaced_by", "lot_tracked", "lot_required_on", "serial_tracked",
+                                         "shelf_life_days", "min_shelf_life_days")),
     "posting": APPEND, "ledger_entry": APPEND, "dimension_set": APPEND, "dimension_type": Runtime(insert=True),
     "dimension_value": Runtime(insert=True, update=("frozen",)),
+    # The role registry is read by cards and written by the owner-side loader; units are added by a card
+    # and never updated or deleted (a used unit's factor is locked). The item, party, company and payable
+    # UPDATE marks widen when a card needs them; grants apply from this dict, no migration.
+    "account_role": READ, "uom": APPEND,
     "fiscal_year_close": APPEND, "audit_log": APPEND,
     "external_ref": APPEND, "account_map": APPEND, "sync_payload": APPEND, "sync_journal": APPEND,
     "posting_chain_head": Runtime(insert=True, update=("last_seq", "last_hash")),

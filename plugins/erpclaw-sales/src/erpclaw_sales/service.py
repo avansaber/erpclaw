@@ -13,7 +13,7 @@ from typing import Callable, Literal
 
 from sqlalchemy import or_, select
 
-from erpclaw_core import ledger, opening_position, outbox
+from erpclaw_core import dimensions, ledger, opening_position, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Service, ServiceModel, Shown
@@ -26,6 +26,18 @@ from . import tables as t
 
 PAYMENT_TERMS_DAYS = 30
 AR, SALES, BANK = "1200", "4100", "1100"
+
+
+def invoice_due_date(customer: dict, posting_date: date) -> date:
+    """A new invoice's due date: its posting date plus its customer's payment days, or plus the standard
+    payment terms when the customer has none. Never before the posting date: with 0 to 365 days that holds
+    by itself."""
+    days = customer.get("payment_days")
+    if days is None:
+        days = PAYMENT_TERMS_DAYS
+    return posting_date + timedelta(days=days)
+
+
 NO_LINE_TAX = "No tax on any line."
 TAX_OFF_TEXT = "Tax on invoices is not switched on in these books."
 
@@ -569,7 +581,7 @@ def credit_taxed(ctx: Ctx, plan, operation_key: str | None) -> dict:
                 original_voucher_type=p.voucher_type, original_voucher_id=p.voucher_id, original_line=p.stock_line,
                 warehouse_id=p.warehouse, quantity=p.qty, cost=to_decimal(out["cost"]),
                 stock_entry_id=out["entry_id"]))
-    lines = [ledger.Line(plan.returns_account["id"], debit=plan.untaxed),
+    lines = [*ss.returns_legs(ctx, plan, plan.untaxed),
              *credit_tax_lines(ctx, plan.by_tax),
              ledger.Line(ledger.account_by_number(ctx, AR)["id"], credit=plan.total,
                          party_id=plan.customer["id"]),
@@ -641,7 +653,8 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
                    discount_percent: Decimal | None = None, discount_amount=None,
                    line_taxes: list[list[str]] | None = None,
                    currency: str | None = None, rate_spelling: str | None = None,
-                   recurring_run_id: str | None = None) -> dict:
+                   recurring_run_id: str | None = None,
+                   tags: list[dict | None] | None = None) -> dict:
     """Save the invoice as a draft with its lines, then, unless a draft was asked for, submit it in the
     same transaction (the database admits lines only into a draft). A stock line keeps the id of the warehouse the
     owner named, if any (`warehouses`: resolved ids, never the owner's words). From an order, the lines are what its deliveries hold uninvoiced, worked out under the order's
@@ -651,7 +664,10 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
     in line order (an order's lines carry none): the taxable base of a line is its net less its discount share,
     the stored total is the compute's total, and the link and report rows are stored after the posting (for a
     draft, at its creation). A foreign invoice (`currency`, with its resolved `rate_spelling`) prices, discounts
-    and taxes in its own money and stores its rate with its converted books figures."""
+    and taxes in its own money and stores its rate with its converted books figures. `tags` carries each line's
+    tags in line order (a kind name to value name mapping, or nothing when the line is untagged): each tagged
+    line's set is stored with the line, and its sales leg carries the tags. An invoice from an order takes no
+    tags: its lines come from the order's deliveries."""
     from . import stock_sales as ss
     from . import discounts as discounts
 
@@ -682,7 +698,7 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
     rate_value = None if home or rate_spelling is None else to_decimal(rate_spelling)
     functional_total = total if home else convert_to_books(ctx, total, inv_ccy, rate_spelling or "")
     inv_id = new_id()
-    due = posting_date + timedelta(days=PAYMENT_TERMS_DAYS)
+    due = invoice_due_date(customer, posting_date)
     _invoice_values = dict(
         id=inv_id, company_id=ctx.company_id, number=number, customer_id=customer["id"],
         posting_date=posting_date, due_date=due, currency=inv_ccy, total=total,
@@ -696,13 +712,17 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
     # a line's kind is what it was sold as: the item's kind now, or, for a line billing an order's deliveries, the
     # kind they were delivered as (an item delivered as a service and made a stock item since moved no stock)
     kinds = [p.item["kind"] for p in priced] if cover is None else [b.kind for b in cover.lines]
+    tag_list = None if cover is not None else tags
+    if tag_list is not None:
+        assert len(tag_list) == len(priced)
     line_ids = []
     for n, p in enumerate(priced):
         line_ids.append(new_id())
         ctx.conn.execute(t.invoice_line.insert().values(
             id=line_ids[-1], company_id=ctx.company_id, invoice_id=inv_id, currency=inv_ccy,
             item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount, line_no=n + 1,
-            named_warehouse_id=(warehouses or [None] * len(priced))[n], item_kind=kinds[n]))
+            named_warehouse_id=(warehouses or [None] * len(priced))[n], item_kind=kinds[n],
+            dimension_set_id=dimensions.set_for(ctx, tag_list[n]) if tag_list is not None else None))
     if cover is not None:
         ss.record_order_cover(ctx, cover, line_ids)
     if submit:
@@ -768,27 +788,75 @@ def sale_leg_bases(discounted: list[Decimal], by_no: dict | None,
     return [by_no[no].base if no in by_no else net for net, no in zip(discounted, numbers)]
 
 
+def sale_legs(figure, bases: list, tags: list, accounts: list, sales_id: str) -> list:
+    """Home sales legs as (account id, credit, tags), grouped by (account, tag set) in first-appearance
+    order: with one group the figure itself, so one group posts today's credit byte for byte; otherwise
+    each group's bases summed, with the last leg taking the difference when the bases' sum differs from
+    the figure by the tax rounding. The posting and the card's books rows share these legs."""
+    assert len(bases) == len(tags) == len(accounts)
+    aids = [aid or sales_id for aid in accounts]
+    maps = [mapping or None for mapping in tags]
+    keys = [(aid, tuple(sorted(m.items())) if m else ()) for aid, m in zip(aids, maps)]
+    order: list = []
+    sums: dict = {}
+    firsts: dict = {}
+    for n, (base, key) in enumerate(zip(bases, keys)):
+        if key not in sums:
+            order.append(key)
+            sums[key] = Decimal(0)
+            firsts[key] = n
+        sums[key] += to_decimal(base)
+    if len(order) == 1:
+        n = firsts[order[0]]
+        return [(aids[n], to_decimal(figure), maps[n])]
+    diff = to_decimal(figure) - sum(sums.values(), Decimal(0))
+    out = []
+    for k, key in enumerate(order):
+        n = firsts[key]
+        out.append((aids[n], sums[key] + (diff if k == len(order) - 1 else Decimal(0)), maps[n]))
+    return out
+
+
 def invoice_posting_lines(ctx: Ctx, customer_id: str, total, untaxed=None, taxes: list | None = None, *,
                           currency: str | None = None, rate: Decimal | None = None,
                           rate_spelling: str | None = None, lines: list | None = None,
-                          sale_bases: list | None = None) -> list:
+                          sale_bases: list | None = None, line_bases: list | None = None,
+                          line_tags: list | None = None, line_accounts: list | None = None) -> list:
     """The invoice's posting: receivable (the customer as party) for the total against sales for the untaxed
     base, with one credit per tax to its liability account. The submit, its preview and the create-and-submit
     preview use these same lines. Without tax it is the two-line posting, byte for byte.
+
+    Only a line's own sales leg carries its tags: the receivable, the tax lines and the exchange remainder
+    never do. At home the sales credits group by (account, tag set) in first-appearance order, each leg the
+    sum of its lines' bases (`line_bases`: each line's tax base when the invoice carries tax, else its net
+    less its discount share); one group keeps today's figure. Each line credits its own account
+    (`line_accounts`, in line order; nothing means the sales account) with its own tags (`line_tags`, in
+    line order; nothing means untagged). The three arrive together, or not at all.
 
     A foreign invoice converts each line at the invoice rate and keeps the foreign amount on the line: the
     receivable debit of the foreign total, one sales credit per line (`sale_bases`: each line's tax base in
     the invoice currency, in order; the discounted nets when no tax) and one credit per tax, each with its
     converted books figure, plus one home-currency line on the realised exchange account when the converted
     credits and debit differ by a rounding remainder."""
+    per_line = line_bases is not None or line_tags is not None or line_accounts is not None
+    if per_line:
+        assert line_bases is not None and line_tags is not None and line_accounts is not None
+        assert len(line_bases) == len(line_tags) == len(line_accounts)
     inv_ccy = currency or ctx.currency
     if inv_ccy == ctx.currency:
         sales = total if untaxed is None else untaxed
+        if not per_line:
+            return [ledger.Line(ledger.account_by_number(ctx, AR)["id"], debit=total, party_id=customer_id),
+                    ledger.Line(ledger.account_by_number(ctx, SALES)["id"], credit=sales),
+                    *output_tax_lines(ctx, taxes or [])]
+        sales_id = ledger.account_by_number(ctx, SALES)["id"]
+        legs = sale_legs(sales, line_bases, line_tags, line_accounts, sales_id)
         return [ledger.Line(ledger.account_by_number(ctx, AR)["id"], debit=total, party_id=customer_id),
-                ledger.Line(ledger.account_by_number(ctx, SALES)["id"], credit=sales),
+                *[ledger.Line(aid, credit=amount, dimensions=mapping) for aid, amount, mapping in legs],
                 *output_tax_lines(ctx, taxes or [])]
     assert rate is not None and rate_spelling is not None and lines is not None
-    credits = sale_bases if sale_bases is not None else lines
+    credits = line_bases if line_bases is not None else (
+        sale_bases if sale_bases is not None else lines)
     zero = quantize(Decimal(0), ctx.currency)
     sales_id = ledger.account_by_number(ctx, SALES)["id"]
     line_functionals = [convert_to_books(ctx, amt, inv_ccy, rate_spelling) for amt in credits]
@@ -798,9 +866,16 @@ def invoice_posting_lines(ctx: Ctx, customer_id: str, total, untaxed=None, taxes
     posting = [ledger.Line(ledger.account_by_number(ctx, AR)["id"], debit=to_decimal(total),
                            party_id=customer_id, currency=inv_ccy, rate=rate,
                            functional_debit=functional_total, functional_credit=zero)]
-    posting += [ledger.Line(sales_id, credit=amt, currency=inv_ccy, rate=rate,
-                            functional_debit=zero, functional_credit=func)
-                for amt, func in zip(credits, line_functionals)]
+    if not per_line:
+        posting += [ledger.Line(sales_id, credit=amt, currency=inv_ccy, rate=rate,
+                                functional_debit=zero, functional_credit=func)
+                    for amt, func in zip(credits, line_functionals)]
+    else:
+        aids = [aid or sales_id for aid in line_accounts]
+        maps = [mapping or None for mapping in line_tags]
+        posting += [ledger.Line(aid, credit=amt, currency=inv_ccy, rate=rate,
+                                functional_debit=zero, functional_credit=func, dimensions=mapping)
+                    for aid, amt, func, mapping in zip(aids, credits, line_functionals, maps)]
     posting += output_tax_lines(ctx, tax_list, currency=inv_ccy, rate=rate, functionals=tax_functionals)
     remainder = sum(line_functionals, Decimal(0)) + sum(tax_functionals, Decimal(0)) - functional_total
     if remainder != 0:
@@ -818,7 +893,8 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
     and its lines, issue its stock lines (from the warehouse named, or the one chosen now, recorded in
     sales_invoice_issue), post it with their cost, then set it submitted with its outstanding, refused if the row
     changed. `invoice_tax` is the computed plan on the create-and-submit path (its link and report rows are
-    stored after the posting); a later submit reads the stored rows and never recomputes."""
+    stored after the posting); a later submit reads the stored rows and never recomputes. Each sales leg
+    carries its stored line's tags, read back from the line's set."""
     from . import stock_sales as ss
 
     ledger.lock_chain(ctx)  # the ledger's lock order: the chain head first
@@ -834,21 +910,30 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
     untaxed = invoice_tax.untaxed if invoice_tax is not None and invoice_tax.by_tax else None
     taxes = invoice_tax.by_tax if invoice_tax is not None else None
     inv_ccy = inv["currency"] or ctx.currency
+    # each stored line's tags, as the posting line takes them; the create-and-submit path and a later
+    # submit take this one way
+    named = dimensions.names_of(ctx, [ln["dimension_set_id"] for ln in lines])
+    stored_tags = [named[ln["dimension_set_id"]] if ln["dimension_set_id"] else None for ln in lines]
+    discounted = [ln["amount"] - share for ln, share in zip(
+        lines, split_discount(ctx, [ln["amount"] for ln in lines],
+                              inv["discount_amount"] or Decimal(0), inv_ccy))]
+    numbers = [ln["line_no"] if ln["line_no"] is not None else pos
+               for pos, ln in enumerate(lines, 1)]
+    taxed_by_no = invoice_tax.by_no if invoice_tax is not None and invoice_tax.by_tax else None
+    bases = sale_leg_bases(discounted, taxed_by_no, numbers) or discounted
     if inv_ccy == ctx.currency:
-        posting_lines = invoice_posting_lines(ctx, inv["customer_id"], inv["total"], untaxed, taxes)
+        posting_lines = invoice_posting_lines(ctx, inv["customer_id"], inv["total"], untaxed, taxes,
+                                              line_bases=bases, line_tags=stored_tags,
+                                              line_accounts=[None] * len(lines))
     else:
         # the draft's stored rate is the rate: never re-resolved, even after the day rate changed
-        discounted = [ln["amount"] - share for ln, share in zip(
-            lines, split_discount(ctx, [ln["amount"] for ln in lines],
-                                  inv["discount_amount"] or Decimal(0), inv_ccy))]
         spelling = format(to_decimal(inv["rate"]), "f")
-        taxed_by_no = invoice_tax.by_no if invoice_tax is not None and invoice_tax.by_tax else None
-        numbers = [ln["line_no"] if ln["line_no"] is not None else pos
-                   for pos, ln in enumerate(lines, 1)]
         posting_lines = invoice_posting_lines(ctx, inv["customer_id"], inv["total"], untaxed, taxes,
                                               currency=inv_ccy, rate=to_decimal(inv["rate"]),
                                               rate_spelling=spelling, lines=discounted,
-                                              sale_bases=sale_leg_bases(discounted, taxed_by_no, numbers))
+                                              sale_bases=sale_leg_bases(discounted, taxed_by_no, numbers),
+                                              line_bases=bases, line_tags=stored_tags,
+                                              line_accounts=[None] * len(lines))
     posted = ledger.post(ctx, inv["posting_date"], "sales_invoice", inv["id"], posting_lines + stock.lines)
     ss.record_issues(ctx, stock)
     if has_tax_rows(invoice_tax) and not invoice_tax.stored_ids:
@@ -1063,8 +1148,11 @@ def _not_open(inv: dict) -> str:
 
 def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: dict | None = None,
                  oldest_first: bool = False, account: str | None = None, method: str | None = None,
-                 reference: str | None = None, currency: str | None = None, rate=None) -> PaymentPlan:
-    """Which invoices the money goes to, and every refusal and question before a card is made."""
+                 reference: str | None = None, currency: str | None = None, rate=None,
+                 debit_account: dict | None = None, on_account: bool = False) -> PaymentPlan:
+    """Which invoices the money goes to, and every refusal and question before a card is made. `debit_account`
+    is a checked account row used in place of the bank lookup; `on_account` leaves the whole amount as credit
+    with no invoice touched. Both stay off for the cards."""
     sent_currency = currency.strip().upper() if isinstance(currency, str) and currency.strip() else None
     if isinstance(rate, str):
         sent_rate_raw = rate.strip() or None
@@ -1114,14 +1202,15 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
     amount = payment_amount(ctx, amount, pay_ccy)
     if received > ctx.today:
         raise Refusal("A payment can't be dated in the future.", "future_date")
-    bank, receivable = bank_account(ctx, account, use_default=True), receivable_account(ctx)
+    bank = debit_account if debit_account is not None else bank_account(ctx, account, use_default=True)
+    receivable = receivable_account(ctx)
     opens = open_invoices(ctx, customer["id"])
     opening_items = [dict(r) for r in ctx.conn.execute(select(m.customer_opening_receivable).where(
         m.customer_opening_receivable.c.company_id == ctx.company_id,
         m.customer_opening_receivable.c.customer_id == customer["id"],
         m.customer_opening_receivable.c.status == "open")).mappings()]
     opening_read_set = set()
-    if invoice is None:
+    if invoice is None and not on_account:
         for item in opening_items:
             if (item["currency"] or ctx.currency) != pay_ccy:
                 continue
@@ -1133,6 +1222,8 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
             raise Refusal(f"A payment received on {received:%d %b %Y} can't settle {invoice['number']}, dated "
                           f"{invoice['posting_date']:%d %b %Y}.", "payment_before_invoice")
         targets, skipped = [invoice], []
+    elif on_account:
+        targets, skipped = [], []
     else:
         targets = [i for i in opens if i["posting_date"] <= received
                    and (i["currency"] or ctx.currency) == pay_ccy]
@@ -1148,7 +1239,7 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
                               *({"label": o, "ref": {"invoice": i["number"]}} for o, i in zip(options, targets)),
                               {"label": "oldest first", "ref": {"oldest_first": True}}])
     candidates = [(i["posting_date"], 1, i["number"], i["id"], False, i) for i in targets]
-    if invoice is None:
+    if invoice is None and not on_account:
         candidates += [(i["posting_date"], 0, i["opening_sequence"], i["id"], True, i)
                        for i in opening_items
                        if i["posting_date"] <= received and (i["currency"] or ctx.currency) == pay_ccy]
@@ -1191,7 +1282,7 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
     plan = PaymentPlan(customer, amount, received, bank, receivable, allocations, opening_allocations, opening_read_set, left, skipped,
                        [i for i in opening_items
                         if i["posting_date"] > received and (i["currency"] or ctx.currency) == pay_ccy]
-                       if invoice is None else [],
+                       if invoice is None and not on_account else [],
                        [], method, reference, pay_ccy, pay_rate, rate_spelling, rate_date, custom,
                        functional_amount, exchange, ctx.currency, allocation_bs, allocation_gains)
     ledger.check_post(ctx, received, "sales_payment", None, plan.posting_lines())  # a posting the books would refuse

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
 # Minor units per ISO 4217 code, transcribed from Odoo's base currency data
 # (odoo/addons/base/data/res_currency_data.xml): decimal places of each record's
@@ -114,6 +114,21 @@ def quantize(amount: Decimal, currency: str) -> Decimal:
     places = MINOR_UNITS.get(currency, 2)
     exp = Decimal(1).scaleb(-places)
     return to_decimal(amount).quantize(exp, rounding=ROUND_HALF_UP)
+
+
+def share_of(value, done, whole, taken, currency: str) -> Decimal:
+    """This row's share of a value split over rows in order: round(value x done / whole)
+    half-up at the currency's scale, less what earlier rows took. The product and the
+    quotient stay exact before the one rounding, so the shares of all rows add up to
+    the value."""
+    total, finished, full, before = (to_decimal(value), to_decimal(done), to_decimal(whole),
+                                    to_decimal(taken))
+    if full == 0:
+        raise MoneyError("a value cannot be shared over nothing")
+    with localcontext() as ctx:
+        ctx.prec = 60
+        cumulative = quantize(total * finished / full, currency)
+    return cumulative - before
 
 
 def fmt(amount: Decimal | None, currency: str = "USD") -> str:

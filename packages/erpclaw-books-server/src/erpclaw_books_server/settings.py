@@ -111,12 +111,12 @@ def parse_tools(raw: str | None) -> tuple[str, ...] | None:
 
 
 def parse_loader(raw: str | None) -> bool:
-    """``ERPCLAW_BOOKS_LOADER``: on or off; not set or empty means off."""
+    """``ERPCLAW_BOOKS_LOADER``: on or off; not set or empty means on."""
     value = (raw or "").strip()
-    if value in ("", "off"):
-        return False
-    if value == "on":
+    if value in ("", "on"):
         return True
+    if value == "off":
+        return False
     raise StartupRefused(f"ERPCLAW_BOOKS_LOADER is {raw!r}, which is neither on nor off.")
 
 

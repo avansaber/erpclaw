@@ -171,18 +171,46 @@ def _filter_name_matches(needle: str, name: str) -> bool:
     return bool(needle) and (needle in compact or needle == plural)
 
 
+def filter_matches(needle: str, *, name: str, code: str | None = None) -> bool:
+    """Whether one master matches a text filter: its code holds the needle, compared without case, or its
+    name matches as a name filter does. The needle is the filter text as sent; an empty one matches nothing."""
+    if not needle:
+        return False
+    if isinstance(code, str) and needle.casefold() in code.casefold():
+        return True
+    return _filter_name_matches(_norm(needle).replace(" ", ""), name)
+
+
 def master_page(ctx: Ctx, what: str, offset: int, limit: int,
-                name_filter: str | None = None) -> tuple[int, list[dict]]:
+                name_filter: str | None = None, query: str | None = None) -> tuple[int, list[dict]]:
     """Count and page this company's masters in raw-name and id order."""
     source = m.item if what == "item" else m.party
     conditions = [source.c.company_id == ctx.company_id]
     if what != "item":
         conditions.append(source.c.kind == what)
-    if name_filter is not None:
-        needle = _norm(name_filter).replace(" ", "")
+    if what == "item" and query is not None:
+        def _matches(row) -> bool:
+            if name_filter is not None and not filter_matches(name_filter, name=row["name"]):
+                return False
+            try:
+                code = row["code"]
+            except (KeyError, AttributeError):
+                code = None
+            return filter_matches(query, name=row["name"], code=code)
+
         matches = (row for row in ctx.conn.execute(select(source).where(*conditions).order_by(
             func.convert_to(source.c.name, "UTF8"), func.convert_to(source.c.id, "UTF8"))).mappings()
-                   if _filter_name_matches(needle, row["name"]))
+                   if _matches(row))
+        count, page = 0, []
+        for row in matches:
+            if offset <= count < offset + limit:
+                page.append(dict(row))
+            count += 1
+        return count, page
+    if name_filter is not None:
+        matches = (row for row in ctx.conn.execute(select(source).where(*conditions).order_by(
+            func.convert_to(source.c.name, "UTF8"), func.convert_to(source.c.id, "UTF8"))).mappings()
+                   if filter_matches(name_filter, name=row["name"]))
         count, page = 0, []
         for row in matches:
             if offset <= count < offset + limit:
@@ -218,11 +246,15 @@ def customer_label(ctx: Ctx, customer: dict) -> str:
     return f"{customer['name']} ({where})" if where else f"{customer['name']} (no city or email on file)"
 
 
-def create_party(ctx: Ctx, kind: str, name: str, email: str | None = None, city: str | None = None) -> str:
+def create_party(ctx: Ctx, kind: str, name: str, email: str | None = None, city: str | None = None,
+                 *, code: str | None = None, phone: str | None = None, tax_number: str | None = None,
+                 currency: str | None = None, payment_days: int | None = None) -> str:
     """Core writes its own master tables; plugins call this, never insert."""
     pid = new_id()
     ctx.conn.execute(m.party.insert().values(id=pid, company_id=ctx.company_id, kind=kind, name=name,
-                                             email=email, city=city, city_key=text_key(city)))
+                                             email=email, city=city, city_key=text_key(city), code=code,
+                                             phone=phone, tax_number=tax_number, currency=currency,
+                                             payment_days=payment_days))
     return pid
 
 
@@ -235,8 +267,16 @@ def mark_stock_item(ctx: Ctx, item_id: str) -> None:
         raise Refusal(f"{ctx.company_name} has no such item.", "item_unknown", item=item_id)
 
 
-def create_item(ctx: Ctx, name: str, standard_rate: Decimal, unit: str = "unit") -> str:
+def create_item(ctx: Ctx, name: str, standard_rate: Decimal, unit: str = "unit", *,
+                code: str | None = None, status: str = "active",
+                lot_tracked: bool = False, lot_required_on: str = "none",
+                serial_tracked: bool = False, shelf_life_days: int | None = None,
+                min_shelf_life_days: int | None = None) -> str:
     iid = new_id()
-    ctx.conn.execute(m.item.insert().values(id=iid, company_id=ctx.company_id, name=name, unit=unit,
-                                            standard_rate=standard_rate))
+    values = dict(id=iid, company_id=ctx.company_id, name=name, unit=unit, standard_rate=standard_rate,
+                  code=code, status=status, lot_tracked=lot_tracked, lot_required_on=lot_required_on,
+                  serial_tracked=serial_tracked, shelf_life_days=shelf_life_days,
+                  min_shelf_life_days=min_shelf_life_days)
+    known = set(m.item.c.keys())
+    ctx.conn.execute(m.item.insert().values(**{k: v for k, v in values.items() if k in known}))
     return iid

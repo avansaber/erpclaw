@@ -45,10 +45,10 @@ def _seed(engine, cid, **kw) -> dict:
 
 def test_apply_usa_chart_replaces_base_with_us(engine):
     cid = create_company(engine, "US Chart Co")
-    assert _account_count(engine, cid) == 28
+    assert _account_count(engine, cid) == 33
     out = _apply(engine, cid)
-    assert out == {"accounts": 54}
-    assert _account_count(engine, cid) == 60
+    assert out == {"accounts": 58}
+    assert _account_count(engine, cid) == 64
     assert _account_by_number(engine, cid, "1100")["name"] == "Bank"
     assert _account_by_number(engine, cid, "1200")["name"] == "Accounts Receivable"
     assert _account_by_number(engine, cid, "2100")["name"] == "Accounts Payable"
@@ -62,8 +62,8 @@ def test_apply_usa_chart_replaces_base_with_us(engine):
     for number in ("1000", "2000", "3000", "4000", "5000", "6000"):
         assert _account_by_number(engine, cid, number)["is_group"] is True
     # A second run replaces the same rows and returns the same count.
-    assert _apply(engine, cid) == {"accounts": 54}
-    assert _account_count(engine, cid) == 60
+    assert _apply(engine, cid) == {"accounts": 58}
+    assert _account_count(engine, cid) == 64
 
 
 def test_apply_usa_chart_refused_when_posting_exists(engine):
@@ -71,7 +71,7 @@ def test_apply_usa_chart_refused_when_posting_exists(engine):
         before = conn.execute(select(func.count()).select_from(m.account)).scalar_one()
         ctx = company_ctx(conn)
         demo_cid = ctx.company_id
-    assert _account_count(engine, demo_cid) == 28
+    assert _account_count(engine, demo_cid) == 33
     with engine.begin() as conn:
         with pytest.raises(Refusal) as exc:
             apply_usa_chart(company_ctx(conn))
@@ -79,7 +79,7 @@ def test_apply_usa_chart_refused_when_posting_exists(engine):
     with engine.connect() as conn:
         after = conn.execute(select(func.count()).select_from(m.account)).scalar_one()
     assert after == before
-    assert _account_count(engine, demo_cid) == 28
+    assert _account_count(engine, demo_cid) == 33
 
 
 def test_seed_usa_rates_creates_rates_with_accounts(engine):
@@ -90,7 +90,7 @@ def test_seed_usa_rates_creates_rates_with_accounts(engine):
     assert out["rates"][0] == "Ohio 5.75%"
     assert "US ST 0%" in out["rates"]
     assert _tax_count(engine, cid) == 10
-    assert _account_count(engine, cid) == 70
+    assert _account_count(engine, cid) == 74
     with engine.connect() as conn:
         rows = {row["name"]: dict(row) for row in conn.execute(
             select(t.tax_rate).where(t.tax_rate.c.company_id == cid)).mappings()}
@@ -110,7 +110,7 @@ def test_seed_usa_rates_creates_rates_with_accounts(engine):
     # Second run changes nothing.
     assert _seed(engine, cid) == {"rates": []}
     assert _tax_count(engine, cid) == 10
-    assert _account_count(engine, cid) == 70
+    assert _account_count(engine, cid) == 74
 
 
 def test_seed_usa_rates_checked_only_seeds_nothing_when_unchecked(engine):
@@ -118,7 +118,7 @@ def test_seed_usa_rates_checked_only_seeds_nothing_when_unchecked(engine):
     _apply(engine, cid)
     assert _seed(engine, cid, checked_only=True) == {"rates": []}
     assert _tax_count(engine, cid) == 0
-    assert _account_count(engine, cid) == 60
+    assert _account_count(engine, cid) == 64
 
 
 def test_tax_compute_with_ohio_rate(engine):

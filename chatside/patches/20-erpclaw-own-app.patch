@@ -591,7 +591,7 @@ index 0000000000..e753fe56ec
 +        return Response.json({ name: "Alex" })
 +      })
 +      expect(asked).toEqual([])
-+      document.cookie = "erpclaw_csrf=t427-made-up-csrf; path=/"
++      document.cookie = "erpclaw_csrf=made-up-csrf; path=/"
 +      await readBooksSession(async () => Response.json({ error: "sign_in_needed" }, { status: 401 }))
 +      expect(seen.at(-1)).not.toEqual(expect.objectContaining({ state: "in" }))
 +      const paths: string[] = []
@@ -680,7 +680,7 @@ index 0000000000..e753fe56ec
 +    "the chip: signed in as the name of GET /books/api/me with Sign out, then the sign-out line; no corner box",
 +    async () => {
 +      meAnswer = { status: 200, body: { name: "Alex" } }
-+      document.cookie = "erpclaw_csrf=t427-made-up-csrf; path=/"
++      document.cookie = "erpclaw_csrf=made-up-csrf; path=/"
 +      const host = mount(() => views.ErpclawBooksChip())
 +      await until(() => host.querySelector('[data-component="erpclaw-books-chip"][data-state="in"]') !== null)
 +      const chip = host.querySelector('[data-component="erpclaw-books-chip"]')!

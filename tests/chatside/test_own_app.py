@@ -49,6 +49,8 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 from test_books_card import (  # noqa: E402
     INVOICE_FIELDS,
     _browser_dir,
@@ -169,21 +171,15 @@ def test_patches_readme_names_patch_20_last():
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-own-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     patches = sorted(PATCHES.glob("*.patch"), key=lambda p: p.name)
     assert patches.index(PATCH) > patches.index(PATCHES / "19-erpclaw-confirm-path.patch"), [p.name for p in patches]
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def _read(tree: Path, name: str) -> str:
