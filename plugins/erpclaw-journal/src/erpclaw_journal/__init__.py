@@ -1,8 +1,10 @@
 """Journal plugin: manual journal entries."""
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.declarations import AreaDecl, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
 from . import numbers
+from .entry_service import SERVICES as ENTRY_SERVICES
 from .journal import CONTRACT
 
 
@@ -11,9 +13,14 @@ MANIFEST = Manifest(
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0026", depends={}, conflicts=[], owned_tables=[],
     contracts={"record_journal": "write"}, calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+    slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
-    services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect)],
+    services=[ServiceDecl(name=s.name, effect=s.effect) for s in [numbers.SERVICE, *ENTRY_SERVICES]],
+    plugin_contract="plugin/5", tier="default",
+    areas=[AreaDecl(key="ledger", words="journal entries, the chart of accounts, ledger lines, exchange rates",
+                    place=100)],
+    tool_areas={"record_journal": ToolPlace(area="ledger", place=10)},
 )
-PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[CONTRACT], services=[numbers.SERVICE],
+PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[CONTRACT],
+    services=[numbers.SERVICE, *ENTRY_SERVICES],
     title="Journal", adds="Booking non-cash amounts by hand, as balanced journal entries.", sends="")

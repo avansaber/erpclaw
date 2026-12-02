@@ -16,7 +16,7 @@ from decimal import Decimal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import ledger, payables
+from erpclaw_core import dimensions, ledger, payables
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Input as ContractInput, Preview, Result, Shown, WriteContract
@@ -212,6 +212,7 @@ class SubmitPlan:
     untaxed: Decimal | None = None
     tax_functionals: tuple = ()
     bases: tuple = ()  # per line: (the expense leg's base, its books figure or None at home)
+    tags: tuple = ()  # each line's tags, kind name to value row, in line order
 
 
 def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
@@ -258,6 +259,12 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
         planned.append((account, foreign, ln["note"], functional))
         rows.add(("account", account["id"]))
         rows.add(("purchase_bill_line", ln["id"]))
+    named = dimensions.names_of(ctx, [ln["dimension_set_id"] for ln in lines])
+    maps = [named[ln["dimension_set_id"]] if ln["dimension_set_id"] else None for ln in lines]
+    tags = tuple(dimensions.validate(ctx, mapping) for mapping in maps)
+    for tag in tags:
+        for value in tag.values():
+            rows.add(("dimension_value", value["id"]))
     bases = tuple((base, None if home else _convert(ctx, base, bill_currency, rate_spelling or ""))
                   for base in _line_bases(lines, taxed))
     total = bill["total"]
@@ -265,7 +272,8 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
     tax_functionals: list = []
     exchange = None
     if home:
-        posting = [ledger.Line(acct["id"], debit=base) for (acct, _, _, _), (base, _) in zip(planned, bases)]
+        posting = [ledger.Line(acct["id"], debit=base, dimensions=mapping)
+                   for (acct, _, _, _), (base, _), mapping in zip(planned, bases, maps)]
         posting += input_tax_lines(
             ctx, [(item["tax_id"], item["name"], item["amount"]) for item in by_tax])
         posting.append(ledger.Line(payable["id"], credit=total, party_id=supplier["id"]))
@@ -276,8 +284,8 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
         assert rate is not None and rate_spelling is not None and functional_total is not None
         zero = quantize(Decimal(0), ctx.currency)
         posting = [ledger.Line(acct["id"], debit=base, currency=bill_currency, rate=rate,
-                               functional_debit=func, functional_credit=zero)
-                   for (acct, _, _, _), (base, func) in zip(planned, bases)]
+                               functional_debit=func, functional_credit=zero, dimensions=mapping)
+                   for (acct, _, _, _), (base, func), mapping in zip(planned, bases, maps)]
         tax_functionals = [_convert(ctx, item["amount"], bill_currency, rate_spelling or "")
                            for item in by_tax]
         for tax_line, func in zip(input_tax_lines(
@@ -302,7 +310,7 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
                           for row in items), functional_total)
     return SubmitPlan(bill, supplier, period, payable, planned, total, owed_after, posting, sorted(rows),
                       bill_currency, rate, rate_spelling, functional_total, exchange,
-                      line_taxes if taxed else (), by_tax, untaxed, tuple(tax_functionals), bases)
+                      line_taxes if taxed else (), by_tax, untaxed, tuple(tax_functionals), bases, tags)
 
 
 def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
@@ -328,7 +336,11 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
             if plan.line_taxes:
                 for item in plan.line_taxes[num]:
                     shown += f" plus {item['name']} {sh.amount(item['amount'])}"
-            sh.line(account["name"], f"{shown}, {note}" if note else shown)
+            value = f"{shown}, {note}" if note else shown
+            tag = plan.tags[num]
+            if tag:
+                value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
+            sh.line(account["name"], value)
         if plan.by_tax:
             assert plan.untaxed is not None
             sh.line("Untaxed", f"{sh.amount(plan.untaxed)} {ctx.currency}")
@@ -345,7 +357,11 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
             if plan.line_taxes:
                 for item in plan.line_taxes[num]:
                     value += f" plus {item['name']} {fmt(item['amount'], plan.bill_currency)}"
-            sh.line(account["name"], f"{value}, {note}" if note else value)
+            value = f"{value}, {note}" if note else value
+            tag = plan.tags[num]
+            if tag:
+                value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
+            sh.line(account["name"], value)
         if plan.by_tax:
             assert plan.untaxed is not None
             func_untaxed = _convert(ctx, plan.untaxed, plan.bill_currency, plan.rate_spelling or "")
@@ -359,17 +375,25 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
         sh.line("Total", f"{foreign_total} {plan.bill_currency} = {functional_total} {ctx.currency}")
     sh.line("Owed to this supplier after this bill", f"{sh.amount(plan.owed_after)} {ctx.currency}")
     if home:
-        for (account, _, _, _), (base, _) in zip(plan.lines, plan.bases):
-            sh.book(f"{account['name']} ({account['number']}) +{sh.amount(base)}")
+        for num, ((account, _, _, _), (base, _)) in enumerate(zip(plan.lines, plan.bases)):
+            row = f"{account['name']} ({account['number']}) +{sh.amount(base)}"
+            tag = plan.tags[num]
+            if tag:
+                row += f"; tags {dimensions.card_tags({name: r['name'] for name, r in tag.items()})}"
+            sh.book(row)
         for item in plan.by_tax:
             sh.book(f"{item['name']} +{sh.amount(item['amount'])}")
         sh.book(f"{plan.payable['name']} ({plan.supplier['name']}) +{sh.amount(plan.total)}")
     else:
-        for (account, _, _, _), (base, functional) in zip(plan.lines, plan.bases):
+        for num, ((account, _, _, _), (base, functional)) in enumerate(zip(plan.lines, plan.bases)):
             foreign_text = fmt(base, plan.bill_currency)
             functional_text = sh.amount(functional or Decimal(0))
-            sh.book(f"{account['name']} ({account['number']}) "
-                    f"+{foreign_text} {plan.bill_currency} = {functional_text} {ctx.currency}")
+            row = (f"{account['name']} ({account['number']}) "
+                   f"+{foreign_text} {plan.bill_currency} = {functional_text} {ctx.currency}")
+            tag = plan.tags[num]
+            if tag:
+                row += f"; tags {dimensions.card_tags({name: r['name'] for name, r in tag.items()})}"
+            sh.book(row)
         for item, func in zip(plan.by_tax, plan.tax_functionals):
             foreign_text = fmt(item["amount"], plan.bill_currency)
             functional_text = sh.amount(func)

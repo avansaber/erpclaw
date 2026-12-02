@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "ERPClaw purchases plugin"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
-dependencies = ["erpclaw-core"]
+dependencies = ["erpclaw-core", "python-stdnum==2.2"]
 
 [project.entry-points."erpclaw.plugins"]
 purchases = "erpclaw_purchases:PLUGIN"

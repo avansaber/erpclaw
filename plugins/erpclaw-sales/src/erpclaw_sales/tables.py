@@ -9,8 +9,8 @@ branch's triggers keep a submitted document fixed: status only moves
 forward, lines go only into a draft, and nothing is replaced or deleted
 once submitted.
 """
-from sqlalchemy import (CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String,
-                        Table, Text, UniqueConstraint)
+from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint,
+                        Integer, String, Table, Text, UniqueConstraint, false)
 
 from erpclaw_core.db import (APPEND, Money, MoneyText, Qty, Runtime, metadata, rate8_check, rate_check, scale_check,
                            sign_check)
@@ -72,6 +72,14 @@ invoice = Table(
     Column("submit_operation_key", String(36), nullable=True),
     Column("cancel_operation_key", String(36), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    # An invoice brought in from earlier books keeps its own date, its old number and its origin here, after the
+    # table's other columns in the order the migration adds them (the backup format pins this order); the posting
+    # date stays the books' date. `opening` marks such a document; `made_by` names what made it. The due date is
+    # the document's own and may be before the posting date; no check forbids that.
+    Column("original_date", Date, nullable=True),
+    Column("old_number", Text, nullable=True),
+    Column("opening", Boolean, nullable=False, server_default=false()),
+    Column("made_by", Text, nullable=True),
     ForeignKeyConstraint(["company_id", "customer_id"], ["party.company_id", "party.id"],
                          name="fk_sales_invoice_customer"),
     UniqueConstraint("company_id", "id", name="uq_sales_invoice_company_id"),
@@ -110,21 +118,30 @@ invoice_line = Table(
     Column("company_id", String(36), nullable=False),
     Column("invoice_id", String(36), nullable=False),
     Column("currency", String(3), nullable=False),
-    Column("item_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=True),  # none on a line that names an account instead
     Column("quantity", Qty, nullable=False),
     Column("rate", Money, nullable=False),
     Column("amount", MoneyText, nullable=False),
     Column("line_no", Integer, nullable=True),  # its place on the invoice, from sales_0003 (older lines: none)
     Column("named_warehouse_id", String(36), nullable=True),  # a stock line's warehouse, as the owner named it
     Column("item_kind", String(8), nullable=True),  # the item's kind when the line was written (older lines: none)
+    Column("dimension_set_id", String(36), nullable=True),  # the line's tags, in the core tag store (else none)
+    Column("account_id", String(36), nullable=True),  # a line with no item posts here (else none)
+    Column("note", Text, nullable=True),  # a line with no item carries its text here (else none)
     ForeignKeyConstraint(["company_id", "invoice_id", "currency"],
                          ["sales_invoice.company_id", "sales_invoice.id", "sales_invoice.currency"],
                          name="fk_sales_invoice_line_invoice"),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_sales_invoice_line_item"),
+    ForeignKeyConstraint(["company_id", "dimension_set_id"], ["dimension_set.company_id", "dimension_set.id"],
+                         name="fk_sales_invoice_line_dimension_set"),
+    ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
+                         name="fk_sales_invoice_line_account"),
     UniqueConstraint("company_id", "id", name="uq_sales_invoice_line_company_id"),
     CheckConstraint(rate_check("quantity"), name="ck_sales_invoice_line_quantity"),
     CheckConstraint(rate_check("rate"), name="ck_sales_invoice_line_rate"),
     *_amount("sales_invoice_line", "amount", "positive"),
+    CheckConstraint("item_id IS NOT NULL OR account_id IS NOT NULL",
+                    name="ck_sales_invoice_line_item_or_account"),
 )
 
 payment = Table(

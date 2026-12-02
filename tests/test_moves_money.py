@@ -29,6 +29,9 @@ TESTS = Path(__file__).resolve().parent
 # the ledger tables that hold no money column of their own, named, never inferred: a posting's header (its amounts are in
 # ledger_entry) and each ledger head (a hash and a count)
 LEDGER_NAMED = ("posting", "posting_chain_head", "stock_head")
+# the tables that hold no amount but drive later postings, named, never inferred: the link of an invoice line to its
+# delivery line (the credit note's stock part and the undelivered lines read it), so a change to it moves money later
+VALUE_LINKS = ("sales_invoice_delivery",)
 # the tables a draft statement lives in, named, never inferred: storing a draft, its lines, a proposed link or a
 # reconcile checkpoint posts nothing, so the gate skips these for every action. No action is named as an exception.
 DRAFT_TABLES = ("bank_statement", "bank_statement_line", "bank_line_link", "bank_reconcile_run")
@@ -41,7 +44,8 @@ def money_snapshot(engine, leave_out=None) -> dict[str, list[str]]:
     """
     with engine.connect() as conn:
         tables = [t for t in bk.books_tables(conn)
-                  if t.name in LEDGER_NAMED or any(isinstance(c.type, (Money, MoneyText)) for c in t.columns)]
+                  if t.name in LEDGER_NAMED or t.name in VALUE_LINKS
+                  or any(isinstance(c.type, (Money, MoneyText)) for c in t.columns)]
         snapshot = {}
         for table in tables:
             excluded = (leave_out or {}).get(table.name, ()) if table.name not in LEDGER_NAMED else ()

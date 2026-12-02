@@ -4,12 +4,20 @@ from . import models as m
 from .common import Refusal
 from .payables import _opening_approved
 
-SOURCES = frozenset(('sales_invoice', 'sales_payment', 'sales_payment:reversal',
-                     'sales_credit_note', 'sales_invoice:reversal'))
+
+
+def sources() -> tuple[str, ...]:
+    """The voucher types the loaded plugins declare as receivable sources, in registry order."""
+    from .plugins import owed_sources
+
+    return tuple(decl.voucher_type for _, decl in owed_sources('receivable'))
 
 
 def check_receivable_source(ctx, voucher_type, lines, *, preview=False):
-    if voucher_type in SOURCES or (voucher_type == 'opening' and (preview or _opening_approved(ctx))):
+    if voucher_type == 'opening':
+        if preview or _opening_approved(ctx):
+            return
+    elif voucher_type in sources():
         return
     ids = {line.account_id for line in lines if line.party_id is not None}
     if ids and ctx.conn.execute(select(m.account.c.id).where(

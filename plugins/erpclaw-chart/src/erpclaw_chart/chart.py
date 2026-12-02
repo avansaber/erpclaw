@@ -1,7 +1,8 @@
-"""Chart plugin: list the chart and add accounts.
+"""Chart plugin: list the chart, add accounts and change an account's role.
 
 Nothing posts. `list_accounts` reads the chart page by page; `add_account`
-adds one leaf or group under a group, with a given or picked number.
+adds one leaf or group under a group, with a given or picked number;
+`change_account` sets one leaf's role.
 """
 from __future__ import annotations
 
@@ -16,7 +17,16 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
 
+from .roles import _role_words, check_role
+
 PAGE_SIZE = 25
+
+#: Roles many accounts may hold at once: one leaf per card beside 2180; a warehouse's own stock
+#: account beside 1300; each bank or cash account (adding one gives it the role); each fixed asset
+#: class (the US chart holds three); one clearing account per payment provider (Stripe, PayPal).
+#: No lookup asks for just one of them. Every other role has at most one live leaf per company, and
+#: setting it on a second account names the account that holds it.
+MULTI_ACCOUNT_ROLES = frozenset({"credit_card", "stock", "bank", "cash", "fixed_asset", "provider_clearing"})
 
 
 def _token(*parts) -> str:
@@ -24,7 +34,7 @@ def _token(*parts) -> str:
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
-    """A committed add by its operation key, from its outcome row."""
+    """A committed chart write by its operation key, from its outcome row."""
     out = ctx.conn.execute(select(m.operation_outcome).where(
         m.operation_outcome.c.key == key,
         m.operation_outcome.c.company_id == ctx.company_id,
@@ -229,4 +239,76 @@ ADD_ACCOUNT = WriteContract(
     AddAccount, preview=preview_add_account, commit=commit_add_account,
     find_by_operation_key=_committed, read_set=read_set_add_account,
     moves_money=False, no_date_reason={"en": "Adding an account posts nothing."},
+    amounts=())
+
+
+class ChangeAccount(Input):
+    """The narrow form sets the role only; later fields (name, number, parent, archived) join as
+    optionals beside `role`, and `_change_account_plan` reads each set field the same way."""
+
+    account: str = Field(
+        min_length=1, max_length=200,
+        description="The account to change, by its number or its name.")
+    role: str | None = Field(
+        default=None, max_length=40,
+        description="The role to set on the account, exactly as named, e.g. suspense.")
+
+    def takes_no_date(self, ctx: Ctx) -> bool:
+        """Changing an account's role posts nothing, so it takes no date."""
+        return True
+
+
+def _change_account_plan(ctx: Ctx, inp: ChangeAccount) -> tuple[dict, str, str, bool]:
+    """The account row, the role, its words, and whether the role differs from the row's.
+
+    Checks in order: the account resolves (its number first, else its name, and a question when
+    two match); a role is given; then the role checks of `check_role` (a leaf and not frozen, a
+    role the books know, its root and side fit, no other live leaf holds a role only one may hold).
+    """
+    row = accounts.find_account(ctx, inp.account)
+    if inp.role is None:
+        raise Refusal("Which role should the account hold?", "change_missing")
+    role = check_role(ctx, row, inp.role)
+    return row, role, _role_words(role), row["account_type"] != role
+
+
+def preview_change_account(ctx: Ctx, inp: ChangeAccount) -> Preview:
+    row, role, words, changed = _change_account_plan(ctx, inp)
+    shown = Shown(ctx.currency)
+    shown.line("Account", f"{row['number']} {row['name']}")
+    if changed:
+        old = _role_words(row["account_type"]) if row["account_type"] is not None else "none"
+        shown.line("Role", f"{old} → {words}")
+    else:
+        shown.line("Role", f"{words} (no change)")
+    shown.book("Nothing is posted.")
+    shown.title("Change an account's role")
+    return Preview(shown.card(), _token(row["id"], row["account_type"], role))
+
+
+def read_set_change_account(ctx: Ctx, inp: ChangeAccount) -> list[tuple[str, str]]:
+    """The whole chart: the single-holder check reads every account that could hold the role."""
+    return [("company", ctx.company_id)] + [("account", aid) for aid in ctx.conn.execute(
+        select(m.account.c.id).where(m.account.c.company_id == ctx.company_id)).scalars()]
+
+
+def commit_change_account(ctx: Ctx, inp: ChangeAccount, key: str) -> Result:
+    row, role, words, changed = _change_account_plan(ctx, inp)
+    ctx.conn.execute(m.account.update().where(m.account.c.company_id == ctx.company_id,
+                                             m.account.c.id == row["id"]).values(account_type=role))
+    audit(ctx, "change_account", "account", row["id"],
+          detail={"account_type": {"old": row["account_type"], "new": role}})
+    if changed:
+        return Result(f"{row['number']} {row['name']} now holds the {words} role.",
+                      {"number": row["number"], "name": row["name"], "role": role})
+    return Result(f"{row['number']} {row['name']} already holds the {words} role; nothing changed.",
+                  {"number": row["number"], "name": row["name"], "role": role})
+
+
+CHANGE_ACCOUNT = WriteContract(
+    "change_account", "chart", "write",
+    "Set the role of one account.",
+    ChangeAccount, preview=preview_change_account, commit=commit_change_account,
+    find_by_operation_key=_committed, read_set=read_set_change_account,
+    moves_money=False, no_date_reason={"en": "Changing an account's role posts nothing."},
     amounts=())

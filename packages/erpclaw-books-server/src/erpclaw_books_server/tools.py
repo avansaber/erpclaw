@@ -24,7 +24,7 @@ from mcp.shared.exceptions import MCPError
 from mcp.types import (CallToolResult, ListToolsResult, TextContent, Tool,
                        ToolAnnotations)
 
-from . import areas, cards, limits, text
+from . import areas, cards, held, limits, text
 from .cards import WAITS, Card, CardStore, utcnow
 from .kept import KeptSet, loader_on
 from .settings import Settings
@@ -501,6 +501,58 @@ def ok_result(payload: dict) -> CallToolResult:
                           is_error=False)
 
 
+def held_result() -> CallToolResult:
+    """The answer to a call of a tool this release holds: one plain line."""
+    return CallToolResult(content=[TextContent(type="text", text=held.HELD_LINE)],
+                          is_error=True)
+
+
+def held_field_result(words: str) -> CallToolResult:
+    """The answer to a call that names a setting this release holds: one
+    plain line."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=held.HELD_FIELD_LINE.format(words=words))],
+        is_error=True)
+
+
+def held_field_named(name: str, arguments) -> str | None:
+    """The words of the first held field of the tool that the call's
+    arguments name, in the list's order; None when it names none."""
+    fields = held.held_fields().get(name)
+    if not fields or not isinstance(arguments, dict):
+        return None
+    return next((words for field, words in fields.items() if field in arguments), None)
+
+
+def without_fields(entry: dict, fields) -> dict:
+    """A copy of a door's tool entry whose input offers none of ``fields``;
+    the entry itself when there is none to leave out. The door's entry is
+    never changed."""
+    if not fields:
+        return entry
+    function = entry["function"]
+    parameters = dict(function.get("parameters") or {})
+    parameters["properties"] = {key: value for key, value
+                                in (parameters.get("properties") or {}).items()
+                                if key not in fields}
+    if "required" in parameters:
+        required = [key for key in parameters["required"] if key not in fields]
+        if required:
+            parameters["required"] = required
+        else:
+            del parameters["required"]
+    return {**entry, "function": {**function, "parameters": parameters}}
+
+
+def not_held(entries: list[dict]) -> list[dict]:
+    """The door's tool entries less the tools this release holds, each
+    kept entry less the fields this release holds (a copy)."""
+    held_now = held.held_tools()
+    fields = held.held_fields()
+    return [without_fields(entry, fields.get(entry["function"]["name"]))
+            for entry in entries if entry["function"]["name"] not in held_now]
+
+
 def failure_result(action: str, exc: BaseException) -> CallToolResult:
     """The result when the server itself failed. The detail stays in the
     server's log; the model gets a fixed sentence."""
@@ -544,7 +596,7 @@ async def status_payload(engine, store: CardStore, conversation_id: str | None,
 
 async def nothing_fits_payload(engine, person: dict, name: str, allowed: tuple[str, ...]) -> dict:
     """The door's nothing-fits form for an action that is not offered."""
-    entries = await anyio.to_thread.run_sync(door.tools, engine, person)
+    entries = not_held(await anyio.to_thread.run_sync(door.tools, engine, person))
     offered = [entry["function"]["name"] for entry in entries if entry["function"]["name"] in allowed]
     return cards.nothing_fits_result(name, offered)
 
@@ -659,6 +711,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
     With the loader on: the core, the loaded areas, the status tool and the
     loader (``kept`` holds the loaded areas of each person)."""
     plugins.load_plugins()
+    held.held_tools()  # the hold list is read once, at start
+    held.held_fields()  # and the held fields
     validity = cards.normalize_valid_for(valid_for)
     resolve = person_resolver or default_person_resolver(engine)
     locks: dict[str, asyncio.Lock] = {}  # by conversation_key: one person's conversation
@@ -776,7 +830,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
 
     async def on_list_tools(ctx, params) -> ListToolsResult:
         person = resolve(ctx)
-        entries = await anyio.to_thread.run_sync(door.tools, engine, person)
+        entries = not_held(await anyio.to_thread.run_sync(door.tools, engine, person))
         person_id = str(person.get("id"))
         waiting = relisted.get(person_id)
         if waiting is not None:
@@ -814,7 +868,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         side). A name that is no area, or an area with no offered tool, gets
         ``not_loaded`` and changes nothing."""
         area = arguments.get("area")
-        entries = await anyio.to_thread.run_sync(door.tools, engine, person)
+        entries = not_held(await anyio.to_thread.run_sync(door.tools, engine, person))
         view = loader_view(person_id, [entry["function"]["name"] for entry in entries])
         kept.used(person_id)
         tools_of = view[0].get(area) if view is not None and isinstance(area, str) else None
@@ -837,7 +891,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         missing = [(tool, area) for tool, area in wanted if area is not None and area not in loaded]
         grew = False
         if missing:
-            entries = await anyio.to_thread.run_sync(door.tools, engine, person)
+            entries = not_held(await anyio.to_thread.run_sync(door.tools, engine, person))
             names = [entry["function"]["name"] for entry in entries]
             if names != ["set_up_company"]:
                 grew = kept.load(person_id, [area for tool, area in missing if tool in names])
@@ -995,6 +1049,11 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
 
     async def on_call_tool(ctx, params) -> CallToolResult:
         name = params.name
+        if name in held.held_tools():
+            return held_result()
+        words = held_field_named(name, params.arguments)
+        if words is not None:
+            return held_field_result(words)
         arguments = dict(params.arguments or {})
         conversation_id = conversation_id_from_meta(ctx.meta)
         try:

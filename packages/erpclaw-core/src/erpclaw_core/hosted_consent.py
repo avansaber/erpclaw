@@ -16,14 +16,14 @@ TEXT = {
     "unknown_route": "The chat program did not name its model, so no consent can be given for it.",
     "invalid_host": "This route does not have a valid host.",
     "recorded": "Hosted model consent recorded.",
-    "recipient": "Use Meta's Muse for the assistant.",
-    "sharing": "What you type, and what the assistant reads from your books to answer you, will be sent to Meta.",
-    "contributor_training": "Meta may use what is sent to improve its AI models.",
-    "standard_training": "Meta says it does not use this to train its models",
-    "third_party": "Your books include your customers' and suppliers' names and contact details. By continuing you confirm you may share them with Meta for this purpose.",
+    "recipient": "Use a hosted model for the assistant.",
+    "sharing": "What you type, and what the assistant reads from your books to answer you, will be sent to the model's provider.",
+    "contributor_training": "The provider may use what is sent to improve its AI models.",
+    "standard_training": "The provider says it does not use this to train its models",
+    "third_party": "Your books include your customers' and suppliers' names and contact details. By continuing you confirm you may share them with the model's provider for this purpose.",
     "guard": "Passwords and keys in the usual formats are blocked before sending; give a key only in the secure field, never in the chat.",
     "undo": "You can stop this at any time in setup. What was already sent can't be recalled.",
-    "private": "To keep everything on this computer, choose the private option instead.",
+    "private": "If you decline, the assistant cannot use this model with your books.",
     "unknown_retention": "Retention is unknown to the engine.",
 }
 
@@ -105,8 +105,8 @@ WORDING_VERSION = "2"
 #: name; "passes_on" marks a provider that forwards the request to the
 #: model's own provider. Models map to their display name. An id not listed
 #: here is shown as sent; Muse's model ids are not listed and show as sent.
-#: The company behind the Muse route, as Muse's own facts name it
-#: (TEXT["recipient"], TEXT["sharing"]), is PROVIDERS["muse"]["name"].
+#: The display name of the company behind the Muse route, used by the
+#: paragraph, is PROVIDERS["muse"]["name"]. The card's facts (TEXT) name no provider.
 PROVIDERS = {
     "anthropic": {"name": "Anthropic"},
     "openrouter": {"name": "OpenRouter", "passes_on": True},

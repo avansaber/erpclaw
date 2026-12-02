@@ -8,7 +8,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.plugins import REGISTRY, install_plugin
 from erpclaw_core.setup import create_company
-from erpclaw_sales.demo import seed_demo
+from tests.support.demo_books import seed_demo
 from erpclaw_stock import service as stock, tables as stock_tables
 
 

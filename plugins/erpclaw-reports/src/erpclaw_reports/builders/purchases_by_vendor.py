@@ -1,4 +1,7 @@
-"""Spend per supplier in a period, ranked highest first, submitted bills only."""
+"""Spend per supplier in a period, ranked highest first, submitted bills only.
+
+An opening bill (brought in from earlier books) is no spend of the period: its posting has a line on the account of
+role `opening_clearing`, which a recorded bill never posts to, and it is left out."""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -18,6 +21,7 @@ TITLE = "Purchases by vendor"
 ZERO = Decimal("0")
 
 SUPPLIER_BILL = "supplier_bill"
+OPENING_ROLE = "opening_clearing"
 
 
 def _when(period) -> str:
@@ -32,6 +36,12 @@ def build(ctx: Ctx, inp) -> Result:
     only = masters.find_supplier(ctx, inp.supplier) if inp.supplier is not None else None
 
     le, p = m.ledger_entry, m.posting
+    opening_line, opening_account = m.ledger_entry.alias("opening_line"), m.account.alias("opening_account")
+    opening = (select(opening_line.c.posting_id)
+               .join(opening_account, opening_account.c.id == opening_line.c.account_id)
+               .where(opening_line.c.company_id == ctx.company_id,
+                      opening_account.c.company_id == ctx.company_id,
+                      opening_account.c.account_type == OPENING_ROLE))
     bills = (select(le.c.party_id.label("supplier_id"), le.c.functional_credit.label("total"),
                     m.party.c.name)
              .join(p, p.c.id == le.c.posting_id)
@@ -43,6 +53,7 @@ def build(ctx: Ctx, inp) -> Result:
                     m.party.c.company_id == ctx.company_id,
                     m.account.c.account_type == "payable",
                     p.c.voucher_type == SUPPLIER_BILL,
+                    p.c.id.not_in(opening),
                     p.c.posting_date >= period.start,
                     p.c.posting_date <= period.end))
     if only is not None:

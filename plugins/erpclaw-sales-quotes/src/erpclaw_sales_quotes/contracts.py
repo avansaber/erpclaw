@@ -16,6 +16,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
 
@@ -90,7 +91,11 @@ def _resolve_create(ctx: Ctx, inp: CreateEstimate) -> CreatePlan:
     """Everything the quote will store, worked out from the books: the card shows it, the read set names
     its rows and the commit writes it again under its locks (so a change refuses or supersedes the card)."""
     cust = find_customer(ctx, inp.customer)
-    lines = [(find_item(ctx, li.item), li.quantity) for li in inp.items]
+    lines = []
+    for n, li in enumerate(inp.items):
+        item = find_item(ctx, li.item)
+        item_allows(ctx, item, "sell", field=f"items.{n}.item")
+        lines.append((item, li.quantity))
     priced, total = s.price_lines(ctx, lines, rates=[li.rate for li in inp.items])
     till = s.resolve_validity(ctx.today, ctx.today, inp.valid_days, inp.valid_till,
                               ctx.today + timedelta(days=s.DEFAULT_VALID_DAYS))
@@ -187,7 +192,11 @@ def _resolve_change(ctx: Ctx, inp: ChangeEstimate) -> ChangePlan:
                                                       m.party.c.id == est["customer_id"])).mappings().one())
     priced = None
     if inp.items is not None:
-        lines = [(find_item(ctx, li.item), li.quantity) for li in inp.items]
+        lines = []
+        for n, li in enumerate(inp.items):
+            item = find_item(ctx, li.item)
+            item_allows(ctx, item, "sell", field=f"items.{n}.item")
+            lines.append((item, li.quantity))
         priced, total = s.price_lines(ctx, lines, rates=[li.rate for li in inp.items])
     else:
         total = est["total"]

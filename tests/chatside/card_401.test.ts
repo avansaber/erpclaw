@@ -18,7 +18,7 @@ import {
 } from "./books-card"
 import type { BooksFetch } from "./books-sign-in"
 
-const TOKEN = "t450-made-up-card-token-for-unit-tests-only"
+const TOKEN = "made-up-card-token-for-unit-tests-only"
 
 function waitsCard(): BooksCardData {
   return {

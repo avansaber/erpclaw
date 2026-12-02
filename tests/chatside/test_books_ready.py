@@ -40,6 +40,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.ports import closed_port
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
@@ -562,15 +564,15 @@ def test_live_books_that_start_after_the_chat_server_are_asked_once_more(tmp_pat
         _stop(chat, mock, books)
 
 
-def test_live_no_books_server_ends_the_turn_with_the_plain_line(tmp_path):
-    """Nothing ever listens at the books address (port 9): the first turn
+def test_live_no_books_server_ends_the_turn_with_the_plain_line(tmp_path, request):
+    """Nothing ever listens at the books address (a closed port): the first turn
     asks once more, fails at once, and ends with the one plain line;
     the model gets no request."""
     _resolve_chat_binary()
     mock, mock_url = mock_model_mod.start([{"text": "first"}, {"text": "second"}])
     chat = None
     try:
-        chat = _chat(tmp_path, "none", "http://127.0.0.1:9", mock_url)
+        chat = _chat(tmp_path, "none", f"http://127.0.0.1:{closed_port(request)}", mock_url)
         trial = tmp_path / "none"
         asked_text = "How much do our customers owe us in total?"
         sid = chat.session("owner", MOCK)

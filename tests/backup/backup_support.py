@@ -6,7 +6,7 @@ import secrets
 import uuid
 
 import pytest
-from sqlalchemy import MetaData, create_engine, select, text
+from sqlalchemy import MetaData, create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
@@ -31,6 +31,24 @@ PLUGIN_MINIMUM_CORE = {
     "stock_0002": "0004",
     "stock_0003": "0004",
 }
+
+# Seeded tables the shared upgrade comparison skips, each with its one-line reason: their seed is proven
+# by the migration's own test file, not by the matrix.
+SEEDED_TABLES_SKIPPED = {
+    "account_role": "the role registry seed is proven by the migration's own test file",
+    "uom": "the base-unit seed is proven by the migration's own test file",
+}
+
+
+def core_schema_revision() -> str:
+    """The 3.x core-schema revision, from its migration file's own header (never a literal: the merge
+    renames the file to the next free number)."""
+    import re
+
+    from erpclaw_core.migrate import CORE_VERSIONS
+
+    [path] = sorted(CORE_VERSIONS.glob("*_3x_core_schema.py"))
+    return re.search(r"^revision = '([0-9a-z_]+)'", path.read_text(), re.M).group(1)
 
 
 def skip_incompatible(core: str, *plugins: str) -> None:
@@ -131,6 +149,62 @@ def snapshot(engine_or_conn) -> dict[str, list[dict]]:
             for t in schema.tables.values()}
 
 
+_MISSING = object()  # a default no old row is checked with; the row comparison names the column
+
+
+def _plain_default(default: str | None, nullable: bool):
+    """A column default as old rows hold it after the upgrade: None for a nullable column with no default,
+    each plain literal parsed, _MISSING for anything else (a call, a sequence, a volatile value)."""
+    if default is None:
+        return None if nullable else _MISSING
+    s = default.strip()
+    if s.startswith("'"):
+        out: list[str] = []
+        i = 1
+        while i < len(s):
+            if s[i] == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                else:
+                    return "".join(out)
+            else:
+                out.append(s[i])
+                i += 1
+        return _MISSING
+    word = s.split("::")[0].strip().lower()
+    if word == "true":
+        return True
+    if word == "false":
+        return False
+    if word == "null":
+        return None
+    try:
+        return int(word)
+    except ValueError:
+        return _MISSING
+
+
+def with_server_defaults(upgraded, table: str, rows: list[dict]) -> list[dict]:
+    """Each row with the columns `table` gained since the backup, as the migration leaves them on old rows:
+    each server default as the rows hold it, None for a nullable column with no default. A column with no
+    plain value is left out, so the row comparison names it as today."""
+    if not rows:
+        return rows
+    inspector = upgraded if hasattr(upgraded, "get_columns") else inspect(upgraded)
+    old = set(rows[0])
+    defaults = {}
+    for column in inspector.get_columns(table):
+        if column["name"] in old:
+            continue
+        value = _plain_default(column.get("default"), column["nullable"])
+        if value is not _MISSING:
+            defaults[column["name"]] = value
+    if not defaults:
+        return list(rows)
+    return [dict(row, **defaults) for row in rows]
+
+
 def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> None:
     """Real demo history in a schema made at a supported older revision, with its own column lists.
 
@@ -153,7 +227,9 @@ def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> No
         schema = MetaData()
         schema.reflect(conn)
         for t in schema.sorted_tables:
-            if t.name in ("alembic_version", "currency"):
+            if t.name in ("alembic_version", "currency", "account_role"):
+                # Version rows, the ISO list and the role registry: the migrations write them, so the
+                # copy leaves them (a same-revision copy would otherwise duplicate the seed).
                 continue
             rows = [{c.name: r[c.name] for c in t.columns} for r in source[t.name]]
             if t.name == "plugin_install":
@@ -163,6 +239,14 @@ def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> No
             if t.name == "account" and core < "0015":
                 rows = [r for r in rows if r["account_type"] not in
                         ("opening_balance", "stock_adjustment", "stock_write_off")]
+            if t.name == "account" and core < core_schema_revision():
+                # The 3.x core-schema revision's roles do not exist yet: copied chart rows that carry
+                # them keep their numbers with no role, as in books whose owner already holds those
+                # numbers. The upgrade then skips them, as it skips any taken number.
+                new_roles = {"purchase_price_variance", "standard_cost_variance", "credit_card",
+                             "opening_clearing", "suspense", "provider_clearing", "provider_fees",
+                             "provider_chargebacks"}
+                rows = [dict(r, account_type=None) if r["account_type"] in new_roles else r for r in rows]
             plugin = t.name.startswith(("sales_", "stock_"))
             if plugin:
                 conn.exec_driver_sql(f'ALTER TABLE "{t.name}" DISABLE TRIGGER USER')
@@ -173,3 +257,23 @@ def upgradeable_books(engine, core="0015", sales="sales_0002", stock=None) -> No
                 conn.execute(t.insert().values(**row))
             if plugin:
                 conn.exec_driver_sql(f'ALTER TABLE "{t.name}" ENABLE TRIGGER USER')
+        if core < core_schema_revision():
+            _hold_chart_numbers(conn)
+
+
+def _hold_chart_numbers(conn) -> None:
+    """The 3.x chart numbers as an owner's own taken rows (no roles): books at an older core cannot hold
+    the new roles, so every such number arrives taken and the upgrade skips it, keeping exact row counts.
+    The upgrade's own insert path (free numbers gain rows with roles) is covered by the revision's own
+    test file, not by the shared matrix."""
+    for number, name, root, parent, side in (("5220", "Purchase Price Variance", "expense", "5000", "debit"),
+                                             ("5240", "Standard Cost Variance", "expense", "5000", "debit"),
+                                             ("2180", "Credit Card Payable", "liability", "2000", "credit"),
+                                             ("1910", "Temporary Opening", "asset", "1000", "debit"),
+                                             ("1920", "Suspense", "asset", "1000", "debit")):
+        conn.execute(text("INSERT INTO account (id, company_id, number, name, root_type, account_type, "
+                           "is_group, parent_id, frozen, normal_side) SELECT gen_random_uuid()::text, c.id, "
+                           ":number, :name, :root, NULL, false, p.id, false, :side FROM company c JOIN account p "
+                           "ON p.company_id = c.id AND p.number = :parent WHERE NOT EXISTS (SELECT 1 FROM account a "
+                           "WHERE a.company_id = c.id AND a.number = :number)").bindparams(
+                               number=number, name=name, root=root, parent=parent, side=side))

@@ -90,6 +90,10 @@ def test_the_catalog_gives_every_table_its_format_column_order(books):
             "posting_id", "control_line_no", "source_voucher_id", "opening_sequence", "old_reference", "due_date",
             # Migration 0030 appends the rate and functional amounts; the model appends them too.
             "rate", "functional_currency", "functional_amount", "functional_outstanding",
+            # The 3.x core-schema revision appends the hold mark; the model appends it too.
+            "on_hold",
+            # Migration 0041 appends the date a hold ends; the model appends it too.
+            "hold_until",
         ]
         for name, table in reflected.tables.items():
             if name == bk.VERSION_TABLE:

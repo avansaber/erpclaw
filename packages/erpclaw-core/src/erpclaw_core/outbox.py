@@ -243,6 +243,22 @@ def sender(ctx: Ctx) -> SenderSnapshot:
     return fn(ctx)
 
 
+def mail_state(ctx: Ctx) -> tuple[bool, SenderSnapshot | None, bool]:
+    """The mail setup these books have: the SMTP path (the `send_message` slot
+    filled, the sender settings read) and the folder path (the
+    `deliver_message` slot filled). A missing sender switches off email, not
+    the caller."""
+    smtp_ok = slot_available(ctx.conn, "send_message")
+    try:
+        sender_now = sender(ctx)
+    except Refusal as refusal:
+        if refusal.code != "no_email_sender":
+            raise
+        sender_now = None
+    folder_ok = slot_available(ctx.conn, "deliver_message")
+    return smtp_ok, sender_now, folder_ok
+
+
 # --- the four locked steps -------------------------------------------------------------------------------------------
 
 def _locked(conn: Connection, oid: str) -> dict | None:

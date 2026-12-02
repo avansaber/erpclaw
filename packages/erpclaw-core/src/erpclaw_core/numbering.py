@@ -14,7 +14,16 @@ from .ledger import _for_update, open_period
 def next_number(ctx: Ctx, series: str, posting_date: date) -> str:
     """The next number of the series, gapless: the series row is created if absent (never twice, even at
     once) and locked for the transaction, so a concurrent caller waits and takes the next value; a
-    rolled-back transaction gives its value back. Taken before the chain head by every caller."""
+    rolled-back transaction gives its value back. Taken before the chain head by every caller. A series
+    that no loaded plugin declares is a fault in code and raises before any number is taken."""
+    from .plugins import REGISTRY, load_plugins
+
+    load_plugins()
+    declared = set()
+    for plugin in REGISTRY.plugins.values():
+        declared.update(getattr(plugin.manifest, "series", None) or [])
+    if series not in declared:
+        raise ValueError(f"number series {series!r} is not declared by any loaded plugin")
     period = open_period(ctx, posting_date)
     fy = ctx.conn.execute(select(m.fiscal_year.c.label).where(
         m.fiscal_year.c.id == period["fiscal_year_id"])).scalar_one()

@@ -11,8 +11,9 @@ from pydantic import BeforeValidator, Field
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result
 from erpclaw_core.core_contracts import MetricPeriod
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, Source
-from erpclaw_core.plugins import Plugin
+from erpclaw_core.declarations import Report
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, Source
+from erpclaw_core.plugins import REGISTRY, Plugin, enabled_plugins
 
 from . import builders
 from . import shared
@@ -60,24 +61,40 @@ REPORT_LABELS = {
 }
 
 
+def _registry_reports() -> dict:
+    """Each declared report as (its owner, its Report), from the registry."""
+    out = {}
+    for name, plugin in REGISTRY.plugins.items():
+        for report in getattr(plugin, "reports", None) or []:
+            out.setdefault(report.name, (name, report))
+    return out
+
+
 def _report_hook(schema: dict) -> dict:
-    names = sorted(REPORTS)
+    by_name = _registry_reports()
+    names = sorted(by_name)
     schema["properties"]["report"]["enum"] = names
     schema["properties"]["report"]["description"] = "Which report: " + "; ".join(
-        f"{n} = {REPORT_LABELS.get(n, REPORTS[n].TITLE)}" for n in names) + "."
+        f"{n} = {REPORT_LABELS.get(n, by_name[n][1].title)}" for n in names) + "."
     return schema
 
 
 def run_report(ctx: Ctx, inp: GetReport) -> Result:
     if inp.period is not None:
         shared.resolve_period(ctx, inp)
-    mod = REPORTS.get(inp.report)
-    if mod is None:
-        names = sorted(REPORTS)
+    reports = _registry_reports()
+    enabled = enabled_plugins(ctx.conn)
+    found = reports.get(inp.report)
+    if found is None:
+        names = sorted(name for name, (owner, _) in reports.items() if owner in enabled)
         raise Refusal(
             f"ERPClaw has no report called {inp.report}. The reports are: {', '.join(names)}. "
             "Nothing was changed.", "report_unknown")
-    return mod.build(ctx, inp)
+    owner, report = found
+    if owner not in enabled:
+        raise Refusal(f"The {owner} plugin is not enabled in these books.", "plugin_not_enabled",
+                      plugin=owner)
+    return report.build(ctx, inp)
 
 
 GET_REPORT = Contract(
@@ -100,14 +117,17 @@ MANIFEST = Manifest(
     engine=">=0.0.2", after_core_revision="0026",
     depends={"purchases": ">=0.0.1"},
     conflicts=[], owned_tables=[], contracts={"get_report": "read"}, calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+    slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     uses=["sales.open_invoices?", "sales.income_by_customer?",
           "sales.voucher_numbers?", "purchases.voucher_numbers", "stock.voucher_numbers?",
           "expenses.voucher_numbers?", "journal.voucher_numbers?", "tax.voucher_numbers?",
           "transfer.voucher_numbers?", "transactions.voucher_numbers?"],
+    plugin_contract="plugin/5", tier="default",
+    reports=sorted(REPORTS),
 )
 PLUGIN = Plugin(
     manifest=MANIFEST, kind="business-module", contracts=[GET_REPORT],
+    reports=[Report(name, REPORTS[name].TITLE, REPORTS[name].build) for name in sorted(REPORTS)],
     title="Reports", adds="Profit, balance sheet, cash flow and other reports over these books.", sends="",
 )

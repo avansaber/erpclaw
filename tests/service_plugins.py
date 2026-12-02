@@ -13,7 +13,7 @@ from pydantic import ConfigDict, Field, field_serializer
 from erpclaw_core import ledger
 from erpclaw_core.common import Ctx, Refusal, new_id
 from erpclaw_core.contracts import Card, Contract, Input, Money, Preview, Result, Service, ServiceModel
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import REGISTRY, Plugin, Registry, call_service
 
 PROVIDER, CONSUMER = "svc_provider", "svc_consumer"
@@ -35,7 +35,7 @@ def manifest(name: str, **over) -> Manifest:
     base = dict(name=name, version="1.0.0", publisher=PUBLISHER, distribution=f"erpclaw-{name}",
                 licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
                 engine=">=0.0.1", after_core_revision="0004", depends={}, conflicts=[], owned_tables=[],
-                contracts={}, calls=[], events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+                contracts={}, calls=[], slots={}, voucher_types=[],
                 capabilities=Capabilities(network=[], files=[]), metrics=[])
     base.update(over)
     return Manifest(**base)

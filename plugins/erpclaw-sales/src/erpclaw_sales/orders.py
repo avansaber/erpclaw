@@ -1,0 +1,219 @@
+"""Sales orders and deliveries.
+
+Moved out of `__init__.py`; a move only.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Literal
+
+from pydantic import BeforeValidator, Field, WithJsonSchema, field_validator, model_serializer, model_validator
+from sqlalchemy import select
+
+from erpclaw_core import ledger, outbox
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx, Refusal, audit, new_id
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
+from erpclaw_core.items import item_allows
+from erpclaw_core.masters import customer_label, find_customer, find_item
+from erpclaw_core.metrics import Metric, MetricResult, MetricRow
+from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.periods import Period
+from erpclaw_core.plugins import call_service
+from erpclaw_core.textkey import text_key
+
+from . import attachments as at
+from . import discounts as d
+from . import service as s
+from . import stock_sales as ss
+from . import tables as t
+
+from .invoices import (InvoiceItem, NO_TAX_NOTICE, Number, StockLineFields, _label, _money, _period,
+                       _stock_books, _stock_lines, _token)
+
+
+# ---------- create_sales_order ----------
+
+class CreateSalesOrder(Input):
+    customer: str = Field(description="Customer name exactly as the owner said it.",
+                          max_length=200)
+    items: list[InvoiceItem] = Field(min_length=1, max_length=20)
+    delivery_date: dt.date = Field(description="When the customer wants it (ISO).")
+
+
+def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
+    cust = find_customer(ctx, inp.customer)
+    lines = []
+    for n, li in enumerate(inp.items):
+        item = find_item(ctx, li.item)
+        item_allows(ctx, item, "sell", field=f"items.{n}.item")
+        lines.append((item, li.quantity))
+    ss.guard(ctx, [item for item, _ in lines])
+    priced, total = s.price_lines(ctx, lines)
+    return cust, priced, total, [ss.available(ctx, p.item) if ss.is_stock(p.item) else None for p in priced]
+
+
+def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
+    cust, priced, total, avail = _order_plan(ctx, inp)
+    sh = Shown(ctx.currency)
+    sh.line("Customer", customer_label(ctx, cust))
+    for p, a in zip(priced, avail):
+        sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}")
+        if a is not None:  # the shortfall is stated before approval; the order keeps the full quantity
+            gap = p.quantity - a
+            sh.line("Stock", f"{fmt_qty(a)} available, {fmt_qty(gap)} short" if gap > 0 else f"{fmt_qty(a)} available")
+    sh.line("Total", _money(sh, total))
+    sh.line("Delivery date", f"{inp.delivery_date:%d %b %Y}")
+    sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX_NOTICE)
+    sh.book("Nothing posts to the books: an order moves no stock and reserves none.")
+    sh.title("Create a sales order")
+    return Preview(sh.card(), _token(cust["id"], inp.delivery_date, s.tax_on(ctx),
+                                     *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]))
+
+
+def read_set_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> list[tuple[str, str]]:
+    cust, priced, _, _ = _order_plan(ctx, inp)
+    return [("company", ctx.company_id), ("party", cust["id"]), _period(ctx, ctx.today),
+            *[("item", p.item["id"]) for p in priced]]
+
+
+def _order_result(ctx: Ctx, order: dict) -> Result:
+    sh = Shown(ctx.currency)
+    shown = _money(sh, to_decimal(order["total"]), "total", order["number"])
+    return Result(f"Saved sales order {order['number']} for {s.customer_name(ctx, order['customer_id'])}: {shown}, "
+                  f"for delivery by {order['delivery_date']:%d %b %Y}.", {"number": order["number"],
+                                                                          "total": str(order["total"])},
+                  [shown], sh.amounts)
+
+
+def commit_sales_order(ctx: Ctx, inp: CreateSalesOrder, key: str) -> Result:
+    cust, priced, total, _ = _order_plan(ctx, inp)
+    r = ss.create_order(ctx, cust, priced, total, inp.delivery_date, key)
+    return _order_result(ctx, dict(ctx.conn.execute(select(t.order).where(t.order.c.id == r["id"])).mappings().one()))
+
+
+def sales_order_by_key(ctx: Ctx, key: str) -> Result | None:
+    r = ctx.conn.execute(select(t.order).where(t.order.c.operation_key == key)).mappings().first()
+    return None if r is None else _order_result(ctx, dict(r))
+
+
+# ---------- deliver_order ----------
+
+class DeliveryItemBase(Input):
+    item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
+    quantity: Number = Field(description="How many, exactly as the owner said.")
+    warehouse: str | None = Field(
+        default=None, max_length=140, description="The warehouse it ships from, in the owner's words.")
+
+
+# A delivery line: what ships from where, with the lot, serial, tick and reservation it names. No docstring:
+# it would become the schema's description.
+class DeliveryItem(StockLineFields, DeliveryItemBase):
+    pass
+
+
+class DeliverOrder(Input):
+    order: str = Field(
+        description="The sales order's number as the owner named it, e.g. SO-2026-00002.", max_length=30)
+    items: list[DeliveryItem] | None = Field(
+        default=None, max_length=20, description="Only if the owner named what to deliver; otherwise the rest.")
+    date: dt.date | None = Field(
+        default=None, description="The delivery date, only if the owner said one (ISO).")
+
+
+def _delivery_plan(ctx: Ctx, inp: DeliverOrder) -> ss.DeliveryPlan:
+    order = ss.find_order(ctx, inp.order)
+    asked = None if not inp.items else [(find_item(ctx, li.item), to_decimal(li.quantity), li.warehouse,
+                                              ss.named_fields(lot=li.lot, serial=li.serial,
+                                                              use_expired_lot=li.use_expired_lot,
+                                                              reservation=li.reservation))
+                                        for li in inp.items]
+    return ss.plan_delivery(ctx, order, asked, inp.date or ctx.today)
+
+
+def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
+    plan = _delivery_plan(ctx, inp)
+    sh = Shown(ctx.currency)
+    sh.line("Order", plan.order["number"])
+    sh.line("Customer", _label(ctx, plan.order["customer_id"]))
+    by_part = {i.key: i for i in plan.stock.issued}
+    for n, (oline, item, qty) in enumerate(plan.lines):
+        sh.line("Deliver", f"{fmt_qty(qty)} x {item['name']} (of {fmt_qty(to_decimal(oline['quantity']))} ordered)")
+        if n in by_part:
+            _stock_lines(sh, ss.StockPlan([by_part[n]]))
+    sh.line("Date", f"{plan.when:%d %b %Y}")
+    if inp.date is None:
+        iso = plan.when.isoformat()
+        sh.filled("date", iso, "today",
+                  f"{iso}: you did not send date, so today is used.")
+    if inp.items is not None:  # delivering the rest names no input line, so it lists no warehouse
+        for k, li in enumerate(inp.items):
+            if li.warehouse is None and k in by_part:
+                wh = by_part[k].source.name
+                sh.filled(f"items.{k}.warehouse", wh, "only_one",
+                          f"{wh}: you did not name a warehouse, and it is the only one.")
+    if plan.stock.lines:  # no card for a posting the books would refuse
+        ledger.check_post(ctx, plan.when, "sales_delivery", None, plan.stock.lines)
+    _stock_books(sh, ctx, plan.stock.lines)
+    if not plan.stock.lines:
+        sh.book("Nothing posts to the books: the goods delivered cost nothing.")
+    sh.title("Deliver a sales order")
+    return Preview(sh.card(), _token(plan.order["id"], plan.order["status"], plan.when,
+                                     *[(ol["id"], q) for ol, _, q in plan.lines],
+                                     *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued]))
+
+
+def read_set_delivery(ctx: Ctx, inp: DeliverOrder) -> list[tuple[str, str]]:
+    plan = _delivery_plan(ctx, inp)
+    return [("company", ctx.company_id), _period(ctx, plan.when), ("sales_order", plan.order["id"]),
+            *[("sales_order_line", ol["id"]) for ol, _, _ in plan.lines], *plan.stock.read_set]
+
+
+def _delivery_result(ctx: Ctx, delivery: dict) -> Result:
+    """A delivery's result from its stored rows: its goods at the cost they left at, and the order's status."""
+    order = ctx.conn.execute(select(t.order).where(t.order.c.id == delivery["order_id"])).mappings().one()
+    cost = sum((to_decimal(c) for c in ctx.conn.execute(select(t.delivery_line.c.cost).where(
+        t.delivery_line.c.delivery_id == delivery["id"])).scalars()), Decimal(0))
+    sh = Shown(ctx.currency)
+    shown = _money(sh, cost, "value", delivery["number"])
+    status = order["status"].replace("_", " ")
+    return Result(f"Delivered {delivery['number']} against {order['number']} on {delivery['posting_date']:%d %b %Y}: "
+                  f"goods at a cost of {shown}; the order is now {status}.",
+                  {"number": delivery["number"], "order": order["number"], "status": order["status"]}, [shown],
+                  sh.amounts)
+
+
+def commit_delivery(ctx: Ctx, inp: DeliverOrder, key: str) -> Result:
+    r = ss.deliver(ctx, _delivery_plan(ctx, inp), key)
+    return _delivery_result(ctx, dict(ctx.conn.execute(select(t.delivery).where(
+        t.delivery.c.id == r["id"])).mappings().one()))
+
+
+def delivery_by_key(ctx: Ctx, key: str) -> Result | None:
+    r = ctx.conn.execute(select(t.delivery).where(t.delivery.c.operation_key == key)).mappings().first()
+    return None if r is None else _delivery_result(ctx, dict(r))
+
+
+# ---------- contracts (moved with the actions; registration finds this module) ----------
+
+CREATE_SALES_ORDER = WriteContract(
+    "create_sales_order", "sales", "write",
+    "Take a customer's sales order for items, delivered later.",
+    CreateSalesOrder, preview=preview_sales_order, commit=commit_sales_order,
+    find_by_operation_key=sales_order_by_key, read_set=read_set_sales_order, amounts=("total",),
+    planned=None, moves_money=True)
+
+DELIVER_ORDER = WriteContract(
+    "deliver_order", "sales", "write",
+    "Deliver a sales order, in full or in part, from stock.",
+    DeliverOrder, preview=preview_delivery, commit=commit_delivery, find_by_operation_key=delivery_by_key,
+    read_set=read_set_delivery, amounts=("value",),
+    planned=None, moves_money=True)
+
+CONTRACTS = [CREATE_SALES_ORDER, DELIVER_ORDER]

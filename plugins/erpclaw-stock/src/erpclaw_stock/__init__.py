@@ -5,18 +5,29 @@ transactions (plugin contract v1). It never posts for another plugin's document:
 `reverse_movements` return the stock lines and the contribution the document's owner posts, and the comparison they
 register runs before the owner's commit ends. The services are never offered to the model. The fixtures in the
 engine's `tests/contracts/stock/v1/` are the contract's cases, for the producer and every consumer.
+
+Later seams are additive: stock/2 (warehouse and stock-item setup) and stock/3 (the goods-in pair `preview_receive`
+and `receive_in`, the return-out pair `preview_return_out` and `return_out`, the `goods_receipts` read, the
+pass-through lot, serial, expiry, unit, bin, scan, first-serial, serial-count, use-expired-lot and reservation
+fields refused while not in ERPClaw yet, and the `card_rows` on the outputs that carry them back to the owner's
+card).
 """
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 
 from pydantic import model_serializer
 
 from erpclaw_core.contracts import Service, ServiceModel
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.declarations import AreaDecl, ExportFile, OwedSource, PostingType, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
+from erpclaw_core.module_registry import join_modules
 from erpclaw_core.plugins import Plugin
 
 from . import numbers, service, opening_stock
+from .pass_through import refuse_unfilled
+from .export_files import _stock
 from .tables import TABLES
 from .opening_stock import CONTRACT as OPENING_STOCK
 from .write_off import CONTRACT as WRITE_OFF
@@ -63,6 +74,8 @@ class ChooseIn(ServiceModel):
     item: str
     qty: str
     warehouse: str | None = None
+    lot: str | None = None
+    serial: str | None = None
 
 
 class Held(ServiceModel):
@@ -79,6 +92,10 @@ class IssueLine(ServiceModel):
     item: str
     warehouse: str
     qty: str
+    lot: str | None = None
+    serial: str | None = None
+    use_expired_lot: bool = False
+    reservation: str | None = None
 
 
 class IssueIn(ServiceModel):
@@ -88,10 +105,28 @@ class IssueIn(ServiceModel):
     lines: list[IssueLine]
 
 
+class CardFigure(ServiceModel):
+    """One figure a card row shows: the exact decimal text and its kind (`quantity` for a count, the money kinds
+    for money)."""
+
+    text: str
+    kind: Literal["quantity", "amount", "unit_price"]
+
+
+class CardRow(Omitting):
+    """One row of an owner's card, as a stock service renders it: a label, its value, and its figures. Left out
+    when empty, as its figures are."""
+
+    label: str
+    value: str
+    figures: list[CardFigure] | None = None
+
+
 class Cost(Omitting):
     cost: str
     currency: str
     card_note: str | None = None  # a zero cost: "less than 0.01 USD", the currency's smallest unit, for the card
+    card_rows: list[CardRow] | None = None
 
 
 class LedgerLine(ServiceModel):
@@ -124,20 +159,24 @@ class ReturnIn(ServiceModel):
     posting_date: date
     original: OriginalLine
     qty: str
+    lot: str | None = None
+    serial: str | None = None
 
 
-class PreviewReturnOut(ServiceModel):
+class PreviewReturnOut(Omitting):
     cost: str
     currency: str
     ledger_lines: list[LedgerLine]
     read_set: list[list[str]]
+    card_rows: list[CardRow] | None = None
 
 
-class ReturnOut(ServiceModel):
+class ReturnOut(Omitting):
     cost: str
     currency: str
     ledger_lines: list[LedgerLine]
     entry_id: str
+    card_rows: list[CardRow] | None = None
 
 
 class Voucher(ServiceModel):
@@ -274,24 +313,31 @@ def stock_on_hand(ctx, inp: ItemIn) -> dict:
 
 
 def choose_warehouse(ctx, inp: ChooseIn) -> dict:
+    refuse_unfilled(inp.model_dump(), ())
     return {k: v for k, v in service.choose_warehouse(ctx, inp.item, inp.qty, inp.warehouse).items()}
 
 
 def preview_issue(ctx, inp: IssueIn) -> dict:
+    for n, ln in enumerate(inp.lines, 1):
+        refuse_unfilled(ln.model_dump(), (), line=n)
     out = service.preview_issue(ctx, inp.posting_date, [ln.model_dump() for ln in inp.lines])
     return {**out, "read_set": _rows(out["read_set"])}
 
 
 def issue(ctx, inp: IssueIn) -> dict:
+    for n, ln in enumerate(inp.lines, 1):
+        refuse_unfilled(ln.model_dump(), (), line=n)
     return service.issue(ctx, inp.voucher_type, inp.voucher, inp.posting_date, [ln.model_dump() for ln in inp.lines])
 
 
 def preview_return(ctx, inp: ReturnIn) -> dict:
+    refuse_unfilled(inp.model_dump(), ())
     out = service.preview_return(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty)
     return {**out, "read_set": _rows(out["read_set"])}
 
 
 def return_in(ctx, inp: ReturnIn) -> dict:
+    refuse_unfilled(inp.model_dump(), ())
     return service.return_in(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
                              inp.original.line, inp.qty)
 
@@ -387,7 +433,18 @@ def write_position_stock(ctx, inp: OpeningWriteInput) -> dict:
     return {"voucher_id": inp.voucher_id}
 
 
-SERVICES = [
+# After the shared models: the stock/3 service modules reuse the contract's output shapes (CardRow,
+# LedgerLine, Omitting, OriginalLine), so they import below, once those names exist.
+from . import goods_in, goods_receipts  # noqa: E402
+
+
+# ---------------------------------------------------------------- registration by module
+# Each module of this package that defines DECLARES joins its CONTRACTS (each name and effect into the manifest's
+# contracts, the objects into the plugin's), its SERVICES (into both service lists) and its declarations into the
+# manifest and the plugin below. Today's contracts, services and declarations stay as they are; a name given twice
+# is an import error. Later subjects arrive as new modules; this file does not change for them.
+
+_BASE_SERVICES = [
     Service("plan_position_stock", "read", OpeningInput, OpeningOutput, plan_position_stock),
     Service("write_position_stock", "write", OpeningWriteInput, OpeningWritten, write_position_stock),
     Service("stock_on_hand", "read", ItemIn, OnHandOut, stock_on_hand),
@@ -404,18 +461,131 @@ SERVICES = [
     Service("preview_make_stock_item", "read", PreviewStockItemIn, PreviewStockItemOut, preview_make_stock_item),
     Service("make_stock_item", "write", StockItemIn, StockItemOut, make_stock_item),
     numbers.SERVICE,
+    goods_in.PREVIEW_RECEIVE,
+    goods_in.RECEIVE_IN,
+    goods_in.PREVIEW_RETURN_OUT,
+    goods_in.RETURN_OUT,
+    goods_receipts.GOODS_RECEIPTS,
 ]
+
+_BASE_CONTRACTS = [OPENING_STOCK, WRITE_OFF, STOCK_COUNT, CANCEL_STOCK, REVERSE_GOODS_RECEIVED, GOODS_RECEIVED]
+_BASE_AREAS = [AreaDecl(key="stock", words="goods received, stock counts and write-offs", place=70)]
+_BASE_TOOL_AREAS = {
+    "record_goods_received": ToolPlace(area="stock", place=10),
+    "reverse_goods_received": ToolPlace(area="stock", place=20),
+    "record_opening_stock": ToolPlace(area="stock", place=30),
+    "record_stock_count": ToolPlace(area="stock", place=40),
+    "write_off_stock": ToolPlace(area="stock", place=50),
+    "cancel_stock_movement": ToolPlace(area="stock", place=60),
+}
+_BASE_SERIES = ["SC", "GR", "OS", "SW"]
+_BASE_VOUCHER_TYPES = ["stock_receipt", "stock_opening", "stock_write_off", "stock_count", "stock_goods_received"]
+_BASE_POSTING_TYPES = {
+    "stock_goods_received": PostingType(
+        moves="protected", label="a goods receipt", undo="reverse the goods receipt",
+        undo_action="reverse_goods_received", source="that delivery"),
+    "stock_opening": PostingType(moves="protected", label="a stock movement",
+                                 undo="cancel the stock movement", undo_action="cancel_stock_movement"),
+    "stock_count": PostingType(moves="protected", label="a stock movement",
+                               undo="cancel the stock movement", undo_action="cancel_stock_movement"),
+    "stock_write_off": PostingType(moves="protected", label="a stock movement",
+                                   undo="cancel the stock movement", undo_action="cancel_stock_movement"),
+    "stock_receipt": PostingType(moves="movable"),
+}
+_BASE_RIGHTS = {"cancel_stock_movement": "reverse", "reverse_goods_received": "reverse"}
+_BASE_USES: list[str] = []
+_BASE_APPROVAL_AMOUNTS: list[str] = []
+_BASE_DOCUMENTS: list = []
+
+
+def _extend(key, base, declares):
+    """The base list with the modules' entries; an entry given twice is an import error."""
+    joined = list(base)
+    for entry in declares.get(key, ()):
+        if entry in joined:
+            raise ImportError(f"{key} {entry} is declared a second time")
+        joined.append(entry)
+    return joined
+
+
+def _merge(key, base, declares):
+    """The base map with the modules' entries; a name given twice is an import error."""
+    joined = dict(base)
+    for name, value in declares.get(key, {}).items():
+        if name in joined:
+            raise ImportError(f"{key} {name} is declared a second time")
+        joined[name] = value
+    return joined
+
+
+def _collect(gathered=None):
+    """Today's contracts, services and declarations, joined with each declaring module's own.
+
+    The modules' CONTRACTS join the contracts, their SERVICES join both service lists, and their DECLARES join
+    key by key: areas, tool_areas, series, voucher_types, posting_types, rights, approval_amounts, uses,
+    documents and due_work. The manifest takes the keys it offers; every other joined key stays readable in the
+    returned declares.
+    """
+    joined = gathered if gathered is not None else join_modules("erpclaw_stock")
+    contracts = list(_BASE_CONTRACTS)
+    known = {c.name for c in contracts}
+    for contract in joined.contracts:
+        if contract.name in known:
+            raise ImportError(f"contract {contract.name} is registered a second time")
+        known.add(contract.name)
+        contracts.append(contract)
+    services = list(_BASE_SERVICES)
+    offered = {s.name for s in services}
+    for candidate in joined.services:
+        if candidate.name in offered:
+            raise ImportError(f"service {candidate.name} is registered a second time")
+        offered.add(candidate.name)
+        services.append(candidate)
+    declares = joined.declares
+    areas = list(_BASE_AREAS)
+    placed = {a.key for a in areas}
+    for area in declares.get("areas", ()):
+        if area.key in placed:
+            raise ImportError(f"area {area.key} is declared a second time")
+        placed.add(area.key)
+        areas.append(area)
+    documents = list(_BASE_DOCUMENTS)
+    kinds = {d.kind for d in documents}
+    for document in declares.get("documents", ()):
+        if document.kind in kinds:
+            raise ImportError(f"document kind {document.kind} is declared a second time")
+        kinds.add(document.kind)
+        documents.append(document)
+    return {"contracts": contracts, "services": services, "areas": areas,
+            "tool_areas": _merge("tool_areas", _BASE_TOOL_AREAS, declares),
+            "series": _extend("series", _BASE_SERIES, declares),
+            "voucher_types": _extend("voucher_types", _BASE_VOUCHER_TYPES, declares),
+            "posting_types": _merge("posting_types", _BASE_POSTING_TYPES, declares),
+            "rights": _merge("rights", _BASE_RIGHTS, declares),
+            "uses": _extend("uses", _BASE_USES, declares),
+            "approval_amounts": _extend("approval_amounts", _BASE_APPROVAL_AMOUNTS, declares),
+            "documents": documents, "declares": declares}
+
+
+_COLLECTED = _collect()
+SERVICES = _COLLECTED["services"]
 
 MANIFEST = Manifest(
     name="stock", version="0.1.5", publisher=PUBLISHER, distribution="erpclaw-stock", licence="GPL-3.0-only",
     source=Source(repository="workspace", commit="workspace"), engine=">=0.0.2", after_core_revision="0015",
-    depends={}, conflicts=[], owned_tables=[tbl.name for tbl in TABLES], contracts={OPENING_STOCK.name: OPENING_STOCK.effect, WRITE_OFF.name: WRITE_OFF.effect,
-        STOCK_COUNT.name: STOCK_COUNT.effect, CANCEL_STOCK.name: CANCEL_STOCK.effect, REVERSE_GOODS_RECEIVED.name: REVERSE_GOODS_RECEIVED.effect,
-        GOODS_RECEIVED.name: GOODS_RECEIVED.effect}, calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=["stock_receipt", "stock_opening", "stock_write_off", "stock_count", "stock_goods_received"],
+    depends={}, conflicts=[], owned_tables=[tbl.name for tbl in TABLES],
+    contracts={c.name: c.effect for c in _COLLECTED["contracts"]}, calls=[],
+    slots={}, voucher_types=_COLLECTED["voucher_types"],
     capabilities=Capabilities(network=[], files=[]), metrics=["stock_on_hand"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
+    plugin_contract="plugin/5", tier="default", series=_COLLECTED["series"],
+    areas=_COLLECTED["areas"], tool_areas=_COLLECTED["tool_areas"],
+    posting_types=_COLLECTED["posting_types"], rights=_COLLECTED["rights"],
+    uses=_COLLECTED["uses"], approval_amounts=_COLLECTED["approval_amounts"],
+    documents=_COLLECTED["documents"], export_files=["stock.csv"],
+    owed_sources=[OwedSource("stock_goods_received", "payable", item=True),
+                  OwedSource("stock_goods_received:reversal", "payable")],
 )
 
-PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[OPENING_STOCK, WRITE_OFF, STOCK_COUNT, CANCEL_STOCK, REVERSE_GOODS_RECEIVED, GOODS_RECEIVED], metrics=[STOCK_ON_HAND], services=SERVICES)
+PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=_COLLECTED["contracts"], metrics=[STOCK_ON_HAND], services=SERVICES, exports=[ExportFile("stock", "stock.csv", 90, _stock)])
 PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Stock", "Goods in stock: receipts, counts, write-offs and what each item cost.", ""

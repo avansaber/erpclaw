@@ -49,7 +49,9 @@ CORE_TABLES = ("currency", "company", "fiscal_year", "fiscal_period", "account",
                # revision 0031: tag kinds and values
                "dimension_type", "dimension_value",
                # revision 0036: held uploads and document attachments
-               "upload", "attachment")
+               "upload", "attachment",
+               # the 3.x core-schema revision: account roles as data, units of measure
+               "account_role", "uom")
 
 
 def config(connection: Connection | None = None, *, plugins: bool = True,

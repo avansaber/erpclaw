@@ -383,9 +383,12 @@ def _merge_target(p: Pair, qty: Decimal, value: Decimal) -> str | None:
 
 # ---------------------------------------------------------------- ledger lines and the pre-commit comparison
 
-def ledger_lines(ctx: Ctx, moves: list[Move], *, srnb: bool = False) -> list[dict]:
+def ledger_lines(ctx: Ctx, moves: list[Move], *, srnb: bool = False,
+                 inventory_only: bool = False) -> list[dict]:
     """One line per account: cost of goods sold first, then the inventory accounts, then (a receipt) stock received
-    not billed; a zero amount gives no line. Amounts at the company currency's scale."""
+    not billed; a zero amount gives no line. Amounts at the company currency's scale. `inventory_only`: the
+    inventory accounts alone (a receipt's debits, a return out's credit); the document's owner posts its own
+    counter line."""
     cogs = inv = None
     net: dict[str, Decimal] = {}
     for mv in moves:
@@ -393,6 +396,8 @@ def ledger_lines(ctx: Ctx, moves: list[Move], *, srnb: bool = False) -> list[dic
             continue
         sign = 1 if mv.direction == "in" else -1
         net[mv.pair.account] = net.get(mv.pair.account, ZERO) + sign * mv.value
+        if inventory_only:
+            continue
         if srnb:
             inv = inv or role_account(ctx, "stock_received_not_billed")
             net[inv] = net.get(inv, ZERO) - sign * mv.value
@@ -642,6 +647,57 @@ def issue(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, line
     return {"lines": [_cost_line(ctx, mv) for mv in moves], "ledger_lines": out, "entry_ids": ids}
 
 
+# ---------------------------------------------------------------- receipts for another plugin's document (the goods-in pair)
+
+def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
+                   first_line: int = 1) -> list[Move]:
+    """Receipt lines as `_receipt_move` values them, over all the lines with one shared map of pairs (as
+    `_issue_moves`), so a second line of one pair sees the first. A line with no warehouse goes where the
+    goods-received destination sends it."""
+    from .goods_received import _destination
+    pairs: dict = {}
+    moves = []
+    for n, line in enumerate(lines, first_line):
+        qty, rate = parse_qty(line.get("qty")), parse_qty(line.get("rate"), "rate")  # validate the rate like a quantity
+        wh = _destination(ctx, stock_item(ctx, line["item"]), line.get("warehouse"))
+        p = _pair(ctx, pairs, line["item"], wh["id"], posting_date, lock=lock)
+        value = receipt_value(qty, rate, ctx.currency)
+        if value == 0:
+            raise Refusal(f"That receipt is worth less than {smallest_unit(ctx.currency)} at that rate.",
+                          "receipt_below_minor_unit", unit=smallest_unit(ctx.currency))
+        mv = Move(p, "in", qty, value, n, layer=p.item["method"] == "fifo")
+        if mv.layer:
+            mv.merge_into = _merge_target(p, qty, value)
+        _apply(p, mv)
+        moves.append(mv)
+    return moves
+
+
+def _receive_line(ctx: Ctx, mv: Move) -> dict:
+    """A received line as its owner shows it: where the goods went, and what they are worth."""
+    return {"warehouse": mv.pair.wh["id"], "name": mv.pair.wh["name"],
+            "value": money_text(mv.value, ctx.currency), "currency": ctx.currency}
+
+
+def preview_receive(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
+    moves = _receive_moves(ctx, lines, posting_date, lock=False)
+    pairs = {id(mv.pair): mv.pair for mv in moves}.values()
+    return {"lines": [_receive_line(ctx, mv) for mv in moves],
+            "ledger_lines": ledger_lines(ctx, moves, inventory_only=True),
+            "read_set": sorted({("stock_head", p.head["id"]) for p in pairs if p.head is not None})}
+
+
+def receive_in(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, lines: list[dict], *,
+               trusted: Trusted | None = None) -> dict:
+    authorize(ctx, trusted, "receive_in")
+    moves = _receive_moves(ctx, lines, posting_date, lock=True, first_line=next_line(ctx, voucher_type, voucher_id))
+    check_fresh(ctx, list({id(mv.pair): mv.pair for mv in moves}.values()), trusted=trusted)
+    out = ledger_lines(ctx, moves, inventory_only=True)
+    ids = [_entry_id(ctx, mv, posting_date, voucher_type, voucher_id) for mv in moves]
+    contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
+    return {"lines": [_receive_line(ctx, mv) for mv in moves], "ledger_lines": out, "entry_ids": ids}
+
+
 # ---------------------------------------------------------------- returns
 
 def original_issue(ctx: Ctx, voucher_id: str, line_no: int) -> dict:
@@ -701,6 +757,97 @@ def return_in(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, 
     contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
     return {"cost": money_text(mv.value, ctx.currency), "currency": ctx.currency,
             "ledger_lines": out, "entry_id": eid}
+
+
+# ---------------------------------------------------------------- returns out (goods sent back against a receipt)
+
+def original_receipt(ctx: Ctx, voucher_id: str, line_no: int) -> dict:
+    """The receipt entry a return out goes back against: direction `in`, no `against_entry_id`, not a reversal's
+    mirror, and not an opening, count or write-off entry (those never come back through a document). What is left
+    is a goods-received line, an internal receipt line, or a line the goods-in pair wrote under its owner's voucher."""
+    e = t.entry
+    row = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.voucher_id == voucher_id,
+                                           e.c.line_no == line_no, e.c.direction == "in",
+                                           e.c.against_entry_id.is_(None), e.c.reverses_entry_id.is_(None),
+                                           e.c.voucher_type.notin_(("stock_opening", "stock_count",
+                                                                     "stock_write_off")))).mappings().first()
+    if row is None:
+        raise Refusal("There is no stock receipt for that document line to return goods against.",
+                      "no_original_receipt", voucher=voucher_id, line=line_no)
+    return dict(row)
+
+
+def _return_out_groups(ctx: Ctx, original_id: str, groups: list[Group]) -> list[Group]:
+    """The pair's FIFO groups with the receipt's own layer group first, the rest oldest first; a return out takes
+    from its own receipt before it takes from older groups."""
+    own = ctx.conn.execute(select(t.layer.c.group_id).where(
+        t.layer.c.entry_id == original_id)).scalar_one_or_none()
+    if own is None:
+        return groups
+    return [g for g in groups if g.id == own] + [g for g in groups if g.id != own]
+
+
+def _receipt_cost(ctx: Ctx, original: dict, qty: Decimal) -> Decimal:
+    """The receipt's pro-rata cost for this return, replayed from quantities alone: each live return out against
+    the receipt in sequence, then this one, through `return_cost`. Earlier costs (capped, or taken from other
+    groups under FIFO) never feed it, so part returns always add up to the receipt's value."""
+    e = t.entry
+    rows = ctx.conn.execute(select(e.c.id, e.c.qty).where(
+        e.c.against_entry_id == original["id"]).order_by(e.c.seq)).all()
+    mirrored = set(ctx.conn.execute(select(e.c.reverses_entry_id).where(
+        e.c.reverses_entry_id.in_([r.id for r in rows]))).scalars()) if rows else set()
+    chain_qty, chain_value = ZERO, ZERO
+    for step_qty in [r.qty for r in rows if r.id not in mirrored]:
+        chain_value += return_cost(original["qty"], original["value"], chain_qty, chain_value, step_qty,
+                                   ctx.currency)
+        chain_qty += step_qty
+    return return_cost(original["qty"], original["value"], chain_qty, chain_value, qty, ctx.currency)
+
+
+def _return_out_move(ctx: Ctx, original: dict, posting_date: date, qty_value: object, *,
+                     lock: bool) -> tuple[Move, Decimal]:
+    qty = parse_qty(qty_value)  # validate the positive quantity
+    if original["reverses_entry_id"] is not None or ctx.conn.execute(select(t.entry.c.id).where(
+            t.entry.c.reverses_entry_id == original["id"])).first():
+        raise Refusal("That receipt has been reversed; nothing can go back against it.", "receipt_reversed")
+    p = _pair(ctx, {}, original["item_id"], original["warehouse_id"], posting_date, lock=lock)
+    back_qty, _ = returned_against(ctx, original["id"])
+    if back_qty + qty > original["qty"]:  # never send back more than the receipt brought in
+        raise Refusal(f"Only {qty_text(original['qty'] - back_qty)} of the {qty_text(original['qty'])} received can "
+                      f"still go back.", "return_exceeds_receipt", received=qty_text(original["qty"]),
+                      returned=qty_text(back_qty))
+    if qty > p.qty:  # never negative stock
+        raise _short(ctx, original["item_id"], original["warehouse_id"], qty, p.qty)
+    receipt_cost = _receipt_cost(ctx, original, qty)
+    if p.item["method"] == "fifo":
+        takes = fifo_take(_return_out_groups(ctx, original["id"], p.groups), qty, ctx.currency)
+        mv = Move(p, "out", qty, sum((v for _, _, v in takes), ZERO), 1, takes=takes, against=original["id"])
+    else:
+        cost = p.value if qty == p.qty else min(receipt_cost, p.value)
+        mv = Move(p, "out", qty, cost, 1, against=original["id"])
+    _apply(p, mv)
+    return mv, receipt_cost
+
+
+def preview_return_out(ctx: Ctx, posting_date: date, voucher_id: str, line_no: int, qty: object) -> dict:
+    original = original_receipt(ctx, voucher_id, line_no)
+    mv, receipt_cost = _return_out_move(ctx, original, posting_date, qty, lock=False)
+    return {"cost": money_text(mv.value, ctx.currency), "receipt_cost": money_text(receipt_cost, ctx.currency),
+            "ledger_lines": ledger_lines(ctx, [mv], inventory_only=True), "currency": ctx.currency,
+            "read_set": sorted({("stock_head", mv.pair.head["id"]), ("stock_ledger_entry", original["id"])})}
+
+
+def return_out(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, original_voucher: str,
+               line_no: int, qty: object, *, trusted: Trusted | None = None) -> dict:
+    authorize(ctx, trusted, "return_out")
+    original = original_receipt(ctx, original_voucher, line_no)
+    mv, receipt_cost = _return_out_move(ctx, original, posting_date, qty, lock=True)
+    check_fresh(ctx, [mv.pair], [("stock_ledger_entry", original["id"])], trusted=trusted)
+    out = ledger_lines(ctx, [mv], inventory_only=True)
+    eid = _entry_id(ctx, mv, posting_date, voucher_type, voucher_id)
+    contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
+    return {"cost": money_text(mv.value, ctx.currency), "receipt_cost": money_text(receipt_cost, ctx.currency),
+            "currency": ctx.currency, "ledger_lines": out, "entry_id": eid}
 
 
 # ---------------------------------------------------------------- receipts (the stock plugin's own voucher)
@@ -788,7 +935,8 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
 
 
 def _contribution(ctx: Ctx, moves: list[Move]) -> list[dict]:
-    """Negate each original stock contribution: receipts have inventory only; issues/returns also have COGS."""
+    """Negate each original stock contribution: receipts and returns out have inventory only; issues and returns
+    in also have COGS."""
     net: dict[str, Decimal] = {}
     cogs = None
     for move in moves:
@@ -800,7 +948,8 @@ def _contribution(ctx: Ctx, moves: list[Move]) -> list[dict]:
         value = move.value if move.direction == "in" else -move.value
         account = move.pair.account
         net[account] = net.get(account, ZERO) + value
-        if original["direction"] == "out" or original["against_entry_id"] is not None:
+        if (original["direction"] == "out" and original["against_entry_id"] is None) or \
+                (original["direction"] == "in" and original["against_entry_id"] is not None):
             cogs = cogs or role_account(ctx, "cost_of_goods_sold")
             net[cogs] = net.get(cogs, ZERO) - value
     order = ([cogs] if cogs else []) + [account for account in net if account != cogs]

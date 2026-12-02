@@ -643,6 +643,7 @@ def start_books_server(env: dict, timeout: float = 60):
         run_env["ERPCLAW_BOOKS_LISTEN"] = f"127.0.0.1:{port}"
         run_env["ERPCLAW_BOOKS_PUBLIC_URL"] = public_url
         run_env["TZ"] = "UTC"
+        run_env.setdefault("ERPCLAW_BOOKS_LOADER", "off")
         proc = subprocess.Popen(
             [binary], env=run_env, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -763,6 +764,8 @@ def _server_env(database_url: str) -> dict:
     for name in ("ERPCLAW_BOOKS_LOADER", "ERPCLAW_BOOKS_START_AREAS",
                  "ERPCLAW_BOOKS_KEPT_FILE"):
         env.pop(name, None)
+    # The loader-on live set, the loader-on tool-server play and live acceptance run prove the on path.
+    env["ERPCLAW_BOOKS_LOADER"] = "off"
     return env
 
 

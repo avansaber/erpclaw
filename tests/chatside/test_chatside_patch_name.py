@@ -1,6 +1,4 @@
-import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +10,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / "chatside" / "patches" / "02-erpclaw-name.patch"
 PIN = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
+sys.path.insert(0, str(REPO / "tests" / "chatside"))
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
 EXPECTED_FILES = [
     "packages/cli/src/commands/commands.ts",
@@ -62,28 +63,13 @@ def test_patch_stat_lists_six_files_with_seven_changed_lines():
     assert (m.group(1), m.group(2), m.group(3)) == ("6", "7", "7"), r.stdout
 
 
-def _resolve_source_dir():
-    raw = os.environ.get("OPENCODE_SRC_DIR") or str(Path.home() / "v3" / "opencode-src")
-    src = Path(raw).expanduser()
-    if not src.is_dir():
-        pytest.skip(f"opencode source folder is missing: {src}")
-    if not (src / ".git").exists():
-        pytest.skip(f"opencode source folder is not a git checkout: {src}")
-    r = subprocess.run(["git", "-C", str(src), "cat-file", "-t", PIN], capture_output=True, text=True)
-    if r.returncode != 0 or r.stdout.strip() != "commit":
-        pytest.skip(f"pin {PIN} is absent from opencode source folder: {src}")
-    return src
-
-
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-name") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"), ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard"])
-    _run(["git", "-C", str(dst), "checkout", "--detach", PIN])
+    make_tree(dst, PIN)
     _run(["git", "-C", str(dst), "apply", str(PATCH)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_patch_applies_and_renames_seven_lines(patched_tree):

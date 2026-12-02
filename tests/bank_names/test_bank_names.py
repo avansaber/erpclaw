@@ -208,7 +208,7 @@ def test_cash_fits_bank_type_cash_on_hand(fresh):
 def _usa_books(engine, cid):
     with engine.begin() as conn:
         out = apply_usa_chart(company_ctx(conn, company_id=cid))
-    assert out == {"accounts": 54}, out
+    assert out == {"accounts": 58}, out
     with engine.connect() as conn:
         row = conn.execute(select(m.account).where(
             m.account.c.company_id == cid, m.account.c.number == "1110")).mappings().one()

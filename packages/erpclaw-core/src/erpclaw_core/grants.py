@@ -233,7 +233,8 @@ def verify_grants(conn: Connection, role: str) -> None:
     if diffs:
         raise GrantsRefused(
             f"the runtime role {role} does not hold exactly its policy: {'; '.join(diffs[:10])}"
-            f"{f' (and {len(diffs) - 10} more)' if len(diffs) > 10 else ''}. Run `erpclaw grants` as the owner; "
+            f"{f' (and {len(diffs) - 10} more)' if len(diffs) > 10 else ''}. As the owner, set its rights back "
+            "to exactly the policy (see 'When something goes wrong' in the README); "
             "privileges granted to PUBLIC or to roles it belongs to must be removed by their grantor.")
 
 

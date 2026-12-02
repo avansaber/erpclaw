@@ -1,0 +1,361 @@
+diff --git a/packages/core/src/mcp/connection.ts b/packages/core/src/mcp/connection.ts
+index d9d0861..88727d6 100644
+--- a/packages/core/src/mcp/connection.ts
++++ b/packages/core/src/mcp/connection.ts
+@@ -7,6 +7,7 @@ import { FetchHttpClient } from "effect/http"
+ import { Environment } from "../environment/index.js"
+ import { KeyedMutex } from "../effect/keyed-mutex.js"
+ import type { McpClient } from "./client.js"
++import { ErpclawToolListRefresh } from "./erpclaw-tool-list-refresh.js"
+ 
+ export type Failure = Extract<Mcp.Status, { readonly status: "failed" | "needs_auth" }>
+ 
+@@ -94,6 +95,12 @@ export interface Connection {
+     run: (client: McpClient.Connection) => Effect.Effect<A, E>,
+   ) => Effect.Effect<A, E>
+   readonly catalog: (client: McpClient.Connection) => Effect.Effect<Catalog, Error>
++  /**
++   * ERPClaw: waits, at most `waitMs`, until every announced tools refresh has settled, so a model
++   * request built next carries the refreshed list. "failed" and "late" still go with the list the
++   * connection has.
++   */
++  readonly awaitToolsRefresh: (waitMs?: number) => Effect.Effect<ErpclawToolListRefresh.Outcome>
+ }
+ 
+ export function make(input: Input): Connection {
+@@ -104,6 +111,10 @@ export function make(input: Input): Connection {
+     prompts?: ReadonlyArray<McpClient.Prompt>
+   } = {}
+ 
++  // ERPClaw: announced tools refreshes (list_changed) not yet settled. flush (tool/mcp.ts) waits
++  // on these before it reconciles the registry for a model request.
++  const toolsRefresh = ErpclawToolListRefresh.makeTracker()
++
+   // Runs a connection callback under the lock, dropping it if the connection is no longer the live
+   // client, so late SDK callbacks cannot commit obsolete state.
+   const whenLive =
+@@ -156,7 +167,22 @@ export function make(input: Input): Connection {
+     // Background refreshes (list-changed) can observe the expiry too; they do not retry, so
+     // reconnect here for them. Foreground calls reconnect through `recovering`.
+     client.onSessionExpired(() => input.fork(recover(client)))
+-    client.onToolsChanged(() => live(refreshTools(client).pipe(Effect.andThen(input.events.changed("tools")))))
++    client.onToolsChanged(() => {
++      // ERPClaw: count the announced refresh before it runs (the callback runs outside any fiber,
++      // so the count is set before the refresh fiber starts), and drop it when the refresh settles
++      // or at once when the connection is no longer live and no refresh runs.
++      toolsRefresh.announce()
++      input.callbacks(
++        Effect.suspend(() =>
++          state.client === client
++            ? refreshTools(client).pipe(
++                Effect.andThen(input.events.changed("tools")),
++                Effect.onExit((exit) => toolsRefresh.settle(!Exit.isSuccess(exit))),
++              )
++            : toolsRefresh.settle(false),
++        ).pipe(input.lock, Effect.ignore),
++      )
++    })
+     client.onPromptsChanged(() => live(refreshPrompts(client)))
+     client.onResourcesChanged(() => live(input.events.changed("resources")))
+   }
+@@ -266,5 +292,6 @@ export function make(input: Input): Connection {
+           { concurrency: "unbounded" },
+         ),
+       ),
++    awaitToolsRefresh: (waitMs) => toolsRefresh.awaitSettled(waitMs),
+   }
+ }
+diff --git a/packages/core/src/mcp/erpclaw-tool-list-refresh.ts b/packages/core/src/mcp/erpclaw-tool-list-refresh.ts
+new file mode 100644
+index 0000000..fe51b4a
+--- /dev/null
++++ b/packages/core/src/mcp/erpclaw-tool-list-refresh.ts
+@@ -0,0 +1,77 @@
++export * as ErpclawToolListRefresh from "./erpclaw-tool-list-refresh.js"
++
++// ERPClaw: after a tool call of an MCP server during which that server announced a tool list
++// change, the next model request waits until the refreshed list is in the chat's tool set.
++//
++// The books loader sends `notifications/tools/list_changed` inside the `load_tools` call and waits
++// for the chat's `tools/list` read before it answers. The chat refreshes that server's list in the
++// background (connection.ts), so the next step's flush (tool/mcp.ts) compared the still-stale list
++// with the registry, found no difference, and went to the model with it: the request lacked the
++// new tools and the area call was refused on the chat's own side ("No tool named ... is currently
++// available").
++//
++// The connection counts each announced refresh (announce, in the notification callback, before the
++// refresh runs) and drops the count when the refresh settles (settle); flush waits here before it
++// reconciles the registry. The wait is bounded by TOOL_LIST_REFRESH_WAIT_MS and returns at once
++// when no refresh is in flight:
++//
++// - "ready": no refresh was in flight, or every announced one settled with a fresh list.
++// - "failed": an announced refresh ended without a fresh list; the request goes with the list it
++//   has, as today. Only refreshes that settle while waited for count, so an old failure is not
++//   reported on every later request.
++// - "late": a refresh was still in flight when the wait ended; the request goes with the list it
++//   has, as today, and the refresh still settles in the background.
++
++import { Clock, Deferred, Effect, Option } from "effect"
++
++/** How long a model request waits for an announced tool list refresh. */
++export const TOOL_LIST_REFRESH_WAIT_MS = 30_000
++
++export type Outcome = "ready" | "failed" | "late"
++
++export interface Tracker {
++  /** Counts one announced tools refresh. Runs in the notification callback, before the refresh. */
++  readonly announce: () => void
++  /** Drops one announced refresh; `failed` when it ended without a fresh list. */
++  readonly settle: (failed: boolean) => Effect.Effect<void>
++  /** Waits, at most `waitMs`, until no announced refresh is still in flight. */
++  readonly awaitSettled: (waitMs?: number) => Effect.Effect<Outcome>
++}
++
++export const makeTracker = (): Tracker => {
++  let pending = 0
++  let failures = 0
++  let gate: Deferred.Deferred<void> | undefined
++
++  const announce = () => {
++    pending++
++    gate ??= Deferred.makeUnsafe<void>()
++  }
++
++  const settle = (failed: boolean) =>
++    Effect.suspend(() => {
++      if (pending > 0) pending--
++      if (failed) failures++
++      if (pending > 0 || !gate) return Effect.void
++      const done = gate
++      gate = undefined
++      return Deferred.succeed(done, undefined).pipe(Effect.asVoid)
++    })
++
++  const awaitSettled = (waitMs: number = TOOL_LIST_REFRESH_WAIT_MS) =>
++    Effect.gen(function* () {
++      const seen = failures
++      const deadline = (yield* Clock.currentTimeMillis) + waitMs
++      while (true) {
++        if (pending === 0) return (failures > seen ? "failed" : "ready") satisfies Outcome
++        const now = yield* Clock.currentTimeMillis
++        if (now >= deadline) return "late" satisfies Outcome
++        if (!gate) gate = Deferred.makeUnsafe<void>()
++        const waiting = gate
++        const done = yield* Deferred.await(waiting).pipe(Effect.timeoutOption(deadline - now))
++        if (Option.isNone(done)) return "late" satisfies Outcome
++      }
++    })
++
++  return { announce, settle, awaitSettled }
++}
+diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
+index 9b6ed51..bdc8282 100644
+--- a/packages/core/src/mcp/index.ts
++++ b/packages/core/src/mcp/index.ts
+@@ -43,6 +43,7 @@ import { EventStreamRejectedError, EventStreamTerminatedError } from "./event-er
+ import { canonicalJson } from "../util/canonical-json.js"
+ import { McpConnection } from "./connection.js"
+ import { McpPool } from "./pool.js"
++import type { ErpclawToolListRefresh } from "./erpclaw-tool-list-refresh.js"
+ 
+ export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
+ export type ServerName = typeof ServerName.Type
+@@ -175,6 +176,11 @@ export interface Interface extends State.Transformable<Editor> {
+    * window ends. Servers past their window never wait.
+    */
+   readonly awaitStartup: () => Effect.Effect<void>
++  /**
++   * ERPClaw: waits until every announced tools refresh has settled, so the next model request
++   * carries the refreshed list. "failed" and "late" still go with the lists the servers have.
++   */
++  readonly awaitToolsRefresh: (waitMs?: number) => Effect.Effect<ErpclawToolListRefresh.Outcome>
+   readonly callTool: (input: {
+     readonly server: ServerName | string
+     readonly name: string
+@@ -979,6 +985,16 @@ export const layer = (options?: Options) =>
+             { concurrency: "unbounded", discard: true },
+           )
+         }),
++        awaitToolsRefresh: Effect.fn("MCP.awaitToolsRefresh")(function* (waitMs?: number) {
++          const outcomes = yield* Effect.forEach(
++            Array.from(entries),
++            ([, entry]) => entry.connection.awaitToolsRefresh(waitMs),
++            { concurrency: "unbounded" },
++          )
++          if (outcomes.includes("failed")) return "failed" satisfies ErpclawToolListRefresh.Outcome
++          if (outcomes.includes("late")) return "late" satisfies ErpclawToolListRefresh.Outcome
++          return "ready" satisfies ErpclawToolListRefresh.Outcome
++        }),
+         callTool: Effect.fn("MCP.callTool")(function* (input) {
+           const server = ServerName.make(input.server)
+           const call = (connection: McpClient.Connection) =>
+diff --git a/packages/core/src/mcp/pool.ts b/packages/core/src/mcp/pool.ts
+index c3afdac..10d0c38 100644
+--- a/packages/core/src/mcp/pool.ts
++++ b/packages/core/src/mcp/pool.ts
+@@ -375,6 +375,8 @@ export const layer = Layer.effect(
+             ? state.shared.recovering(client, (client) => request(bind(client)))
+             : (state.own ?? configured).recovering(client, request),
+         catalog: (client) => live().catalog(client),
++        // ERPClaw: the announced tools refreshes live on the underlying connection.
++        awaitToolsRefresh: (waitMs) => live().awaitToolsRefresh(waitMs),
+       }
+     }
+ 
+diff --git a/packages/core/src/tool/mcp.ts b/packages/core/src/tool/mcp.ts
+index 17f419c..116ecfc 100644
+--- a/packages/core/src/tool/mcp.ts
++++ b/packages/core/src/tool/mcp.ts
+@@ -183,6 +183,15 @@ export const layer = Layer.effect(
+       flush: Effect.gen(function* () {
+         yield* Fiber.await(initial)
+         yield* mcp.awaitStartup()
++        // ERPClaw: after a tool call during which a server announced a tool list change (the books
++        // loader announces inside the load call), the next model request waits for the refreshed list
++        // instead of going with the stale one. A refresh that fails, or is still late, goes with the
++        // list it has, as today.
++        const refreshed = yield* mcp.awaitToolsRefresh()
++        if (refreshed !== "ready")
++          yield* Effect.logWarning("mcp tools refresh did not settle; the model request goes with the known tools", {
++            outcome: refreshed,
++          })
+         // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
+         const current = yield* mcp.tools()
+         if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))
+diff --git a/packages/core/test/erpclaw-tool-list-refresh.test.ts b/packages/core/test/erpclaw-tool-list-refresh.test.ts
+new file mode 100644
+index 0000000..c270078
+--- /dev/null
++++ b/packages/core/test/erpclaw-tool-list-refresh.test.ts
+@@ -0,0 +1,91 @@
++// ERPClaw: the wait of a model request for an announced tool list refresh, alone, with a
++// stand-in refresh the test announces and settles.
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import { ErpclawToolListRefresh } from "../src/mcp/erpclaw-tool-list-refresh"
++
++const run = <A>(effect: Effect.Effect<A>) => Effect.runPromise(effect)
++
++const after = (ms: number, effect: () => void) => setTimeout(effect, ms)
++
++describe("ERPClaw tool list refresh", () => {
++  test("the wait is 30 s", () => {
++    expect(ErpclawToolListRefresh.TOOL_LIST_REFRESH_WAIT_MS).toBe(30_000)
++  })
++
++  test("no announced refresh adds no wait", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    const started = performance.now()
++    expect(await run(tracker.awaitSettled())).toBe("ready")
++    expect(performance.now() - started).toBeLessThan(50)
++  })
++
++  test("an announced refresh that settles is waited for", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    after(300, () => run(tracker.settle(false)))
++    const started = performance.now()
++    expect(await run(tracker.awaitSettled(5_000))).toBe("ready")
++    const waited = performance.now() - started
++    expect(waited).toBeGreaterThanOrEqual(250)
++    expect(waited).toBeLessThan(2_000)
++  })
++
++  test("a refresh announced while waiting is waited for too", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    after(200, () => {
++      tracker.announce()
++      run(tracker.settle(false))
++    })
++    after(500, () => run(tracker.settle(false)))
++    const started = performance.now()
++    expect(await run(tracker.awaitSettled(5_000))).toBe("ready")
++    expect(performance.now() - started).toBeGreaterThanOrEqual(450)
++  })
++
++  test("a refresh that settles failed makes the wait failed", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    after(100, () => run(tracker.settle(true)))
++    expect(await run(tracker.awaitSettled(5_000))).toBe("failed")
++  })
++
++  test("a failure that settled before the wait is not reported again", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    await run(tracker.settle(true))
++    expect(await run(tracker.awaitSettled(300))).toBe("ready")
++  })
++
++  test("a refresh still in flight when the wait ends makes the wait late", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    const started = performance.now()
++    expect(await run(tracker.awaitSettled(300))).toBe("late")
++    const waited = performance.now() - started
++    expect(waited).toBeGreaterThanOrEqual(250)
++    expect(waited).toBeLessThan(2_000)
++    await run(tracker.settle(false))
++  })
++
++  test("a late refresh still settles, and the next wait is ready", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    expect(await run(tracker.awaitSettled(200))).toBe("late")
++    after(100, () => run(tracker.settle(false)))
++    expect(await run(tracker.awaitSettled(5_000))).toBe("ready")
++  })
++
++  test("two waits share one announced refresh", async () => {
++    const tracker = ErpclawToolListRefresh.makeTracker()
++    tracker.announce()
++    after(200, () => run(tracker.settle(false)))
++    const [first, second] = await Promise.all([
++      run(tracker.awaitSettled(5_000)),
++      run(tracker.awaitSettled(5_000)),
++    ])
++    expect(first).toBe("ready")
++    expect(second).toBe("ready")
++  })
++})
+diff --git a/packages/core/test/fixture/mcp.ts b/packages/core/test/fixture/mcp.ts
+index 2802598..0fef7a4 100644
+--- a/packages/core/test/fixture/mcp.ts
++++ b/packages/core/test/fixture/mcp.ts
+@@ -17,6 +17,7 @@ export const emptyMcp = Mcp.Service.of({
+   attach: () => Effect.die("unused mcp.attach"),
+   tools: () => Effect.succeed([]),
+   awaitStartup: () => Effect.void,
++  awaitToolsRefresh: () => Effect.succeed("ready" as const),
+   callTool: () => Effect.die("unused mcp.callTool"),
+   instructions: () => Effect.succeed([]),
+   prompts: () => Effect.succeed([]),
+diff --git a/packages/core/test/mcp.test.ts b/packages/core/test/mcp.test.ts
+index 8718c66..dde3ecd 100644
+--- a/packages/core/test/mcp.test.ts
++++ b/packages/core/test/mcp.test.ts
+@@ -488,6 +488,7 @@ const settled = (service: Mcp.Interface, name = "resources") =>
+ 
+ const mcp = Layer.mock(Mcp.Service, {
+   awaitStartup: () => Effect.void,
++  awaitToolsRefresh: () => Effect.succeed("ready" as const),
+   tools: () =>
+     Effect.succeed([
+       {
+@@ -2687,6 +2688,7 @@ testEffect(Layer.empty).live("preserves plugin transforms through MCP catalog up
+             Mcp.node.replace(
+               Layer.mock(Mcp.Service, {
+                 awaitStartup: () => Effect.void,
++                awaitToolsRefresh: () => Effect.succeed("ready" as const),
+                 tools: () => Ref.get(catalog),
+                 callTool: (input) =>
+                   Effect.succeed({
+@@ -2738,6 +2740,7 @@ testEffect(Layer.empty).effect("coalesces queued MCP tool notifications after in
+         Mcp.node.replace(
+           Layer.mock(Mcp.Service, {
+             awaitStartup: () => Effect.void,
++            awaitToolsRefresh: () => Effect.succeed("ready" as const),
+             tools: () =>
+               Effect.sync(() => {
+                 reads++

@@ -1,5 +1,6 @@
 """Year end plugin: the year-end checklist, locking periods, closing the year and opening the next."""
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, Source
+from erpclaw_core.declarations import AreaDecl, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, Source
 from erpclaw_core.plugins import Plugin
 
 from .checklist import CONTRACT as CHECKLIST
@@ -14,10 +15,17 @@ MANIFEST = Manifest(
     contracts={"run_year_end_checklist": "read", "lock_periods": "write", "close_year": "write",
                "open_fiscal_year": "write"},
     calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+    slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     # optional: the checklist and the close value stock through it, and say so when stock is off
     uses=["stock.stock_on_hand?"],
+    plugin_contract="plugin/5", tier="default",
+    areas=[AreaDecl(key="year_end", words="year end, locked periods, the export for the tax preparer", place=110)],
+    tool_areas={"close_year": ToolPlace(area="year_end", place=10),
+                "lock_periods": ToolPlace(area="year_end", place=20),
+                "open_fiscal_year": ToolPlace(area="year_end", place=30),
+                "run_year_end_checklist": ToolPlace(area="year_end", place=40)},
+    rights={"close_year": "close_period", "lock_periods": "close_period", "open_fiscal_year": "close_period"},
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module",
                 contracts=[CHECKLIST, LOCK_PERIODS, CLOSE, OPEN_FISCAL_YEAR], title="Year End",

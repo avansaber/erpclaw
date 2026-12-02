@@ -19,7 +19,7 @@ from typing import Annotated
 from pydantic import BeforeValidator, Field, WithJsonSchema
 from sqlalchemy import select
 
-from erpclaw_core import accounts, ledger, masters, models as m, payables
+from erpclaw_core import accounts, dimensions, ledger, masters, models as m, payables
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import MoneyError, canonical, fmt, quantize, to_amount, to_decimal
@@ -28,6 +28,7 @@ from erpclaw_core.plugins import call_service, enabled_plugins
 
 from . import tables as t
 from .bill_tax import input_tax_lines
+from .suppliers import refuse_if_blocked
 
 NAME = "record_bill"
 VOUCHER = "supplier_bill"
@@ -92,6 +93,8 @@ class BillLineInput(ContractInput):
     taxes: list[str] = Field(default_factory=list, max_length=5,
                              description=("The taxes on this line, each exactly as the owner said it. "
                                           "Leave out when the owner named no tax."))
+    dimensions: dict[str, str] | None = Field(
+        default=None, description="The tags for this line, kind name to value name, at most 5.")
 
 
 class RecordBillInput(ContractInput):
@@ -104,7 +107,7 @@ class RecordBillInput(ContractInput):
     submit: bool = Field(default=True, description="False only if the owner asked for a draft.")
     currency: Annotated[str | None, BeforeValidator(_upper)] = Field(
         default=None, max_length=16,
-        description="The bill currency, e.g. EUR. Leave empty for books currency.")
+        description="The bill currency, e.g. EUR. Leave empty for the supplier's currency, else the books currency.")
     rate: str | None = Field(default=None, max_length=40,
                              description="Custom rate for this bill only. Leave empty for the stored rate.")
     goods_received: str | None = Field(
@@ -120,6 +123,7 @@ class ResolvedLine:
     amount: object
     note: str | None = None
     taxes: tuple[str, ...] = ()
+    dimensions: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +141,12 @@ class BillRequest:
     rate_date: date | None = None
     custom_rate: bool = False
     receipt: dict | None = None
+    # A bill another plugin makes names its maker; an opening bill (brought in from earlier books) posts against
+    # the temporary opening account and keeps its own date and old number.
+    maker: str | None = None
+    opening: bool = False
+    original_date: date | None = None
+    old_number: str | None = None
 
 
 @dataclass
@@ -171,6 +181,7 @@ class BillPlan:
     untaxed: Decimal | None = None
     tax_on: bool = False
     tax_functionals: tuple = ()
+    tags: tuple = ()  # each line's tags, kind name to value row, in line order
 
 
 def _check_expense(account: dict) -> None:
@@ -180,9 +191,11 @@ def _check_expense(account: dict) -> None:
                       "account_not_expense")
 
 
-def _resolve_currency(ctx: Ctx, inp: RecordBillInput) -> str:
+def _resolve_currency(ctx: Ctx, inp: RecordBillInput, supplier: dict | None = None) -> str:
     sent = inp.currency.strip().upper() if isinstance(inp.currency, str) and inp.currency.strip() else ""
     if not sent:
+        if supplier is not None and supplier.get("currency"):
+            return supplier["currency"]
         return ctx.currency
     known = ctx.conn.execute(select(m.currency.c.code).where(m.currency.c.code == sent)).first()
     if known is None:
@@ -242,6 +255,7 @@ def _takeover_differs_text(receipt: dict, bill_untaxed: Decimal, taxed: bool) ->
 
 def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
     supplier = masters.find_supplier(ctx, inp.supplier)
+    refuse_if_blocked(supplier, ctx.today, "no bill can be recorded")
     said = inp.goods_received.strip() if isinstance(inp.goods_received, str) else None
     receipt = _resolve_receipt(ctx, supplier, said, inp.submit) if said else None
     checked = []
@@ -249,11 +263,12 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
         account = accounts.find_account(ctx, line.account)
         _check_expense(account)
         checked.append(account)
-    bill_currency = _resolve_currency(ctx, inp)
+    bill_currency = _resolve_currency(ctx, inp, supplier if receipt is None else None)
     bill_date = inp.date or ctx.today
     if bill_date > ctx.today:
         raise Refusal("A bill can't be dated in the future.", "future_date")
-    due_date = inp.due_date or (bill_date + timedelta(days=30))
+    supplier_days = supplier.get("payment_days")
+    due_date = inp.due_date or (bill_date + timedelta(days=supplier_days if supplier_days is not None else 30))
     if due_date < bill_date:
         raise Refusal("The due date can't be before the bill date.", "due_before_bill")
     ledger.open_period(ctx, bill_date)
@@ -286,7 +301,7 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
         rate = Decimal(rate_spelling)
         rate_date = date.fromisoformat(found["rate_date"])
     resolved = []
-    for line, account in zip(inp.lines, checked):
+    for num, (line, account) in enumerate(zip(inp.lines, checked)):
         try:
             amount = to_amount(line.amount, bill_currency)
         except MoneyError:
@@ -295,15 +310,32 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
             raise Refusal("The amount must be a plain amount above zero.", "bad_amount")
         note = line.note.strip() if line.note else None
         taxes = tuple(name.strip() for name in line.taxes if name.strip())
-        resolved.append(ResolvedLine(account["id"], amount, note or None, taxes))
+        try:
+            dimensions.validate(ctx, line.dimensions)
+        except Refusal as refusal:
+            refusal.data["field"] = f"lines.{num}.dimensions"
+            raise
+        resolved.append(ResolvedLine(account["id"], amount, note or None, taxes,
+                                     dict(line.dimensions) if line.dimensions else None))
     reference = inp.reference.strip() if inp.reference else None
-    filled = ()
+    filled = []
     if inp.due_date is None:
         iso = due_date.isoformat()
-        filled = ({"field": "due_date", "value": iso, "why": "bill_plus_30",
-                   "text": f"{iso}: you did not send due_date, so bill date plus 30 days is used."},)
-    return BillRequest(supplier["id"], tuple(resolved), bill_date, due_date, reference or None, inp.submit, filled,
-                       bill_currency, rate, rate_spelling, rate_date, custom, receipt)
+        if supplier_days is not None:
+            filled.append({"field": "due_date", "value": iso, "why": "supplier_payment_days",
+                           "text": f"{iso}: you did not send due_date, so bill date plus {supplier['name']}'s "
+                                   f"{supplier_days} payment days is used."})
+        else:
+            filled.append({"field": "due_date", "value": iso, "why": "bill_plus_30",
+                           "text": f"{iso}: you did not send due_date, so bill date plus 30 days is used."})
+    sent_currency = inp.currency.strip().upper() if isinstance(inp.currency, str) and inp.currency.strip() else ""
+    if not sent_currency and receipt is None and supplier.get("currency") \
+            and supplier["currency"] != ctx.currency:
+        filled.append({"field": "currency", "value": supplier["currency"], "why": "supplier_currency",
+                       "text": f"{supplier['currency']}: you did not send currency, "
+                               f"so {supplier['name']}'s currency is used."})
+    return BillRequest(supplier["id"], tuple(resolved), bill_date, due_date, reference or None, inp.submit,
+                       tuple(filled), bill_currency, rate, rate_spelling, rate_date, custom, receipt)
 
 
 def _usa_on(ctx: Ctx) -> bool:
@@ -359,13 +391,19 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
         if row is None:
             raise Refusal(f"I can't find an account called '{line.account_id}'.", "account_unknown")
         account = dict(row)
-        _check_expense(account)
+        if not (request.opening and account["account_type"] == "opening_clearing"):
+            _check_expense(account)
         foreign = to_amount(line.amount, bill_currency)
         functional = None
         if not home:
             functional = _convert(ctx, foreign, bill_currency, request.rate_spelling or "")
         planned.append(PlannedLine(account, foreign, line.note, functional))
         rows.add(("account", account["id"]))
+    tags = tuple(dimensions.validate(ctx, line.dimensions) for line in request.lines)
+    for tag in tags:
+        for value in tag.values():
+            rows.add(("dimension_value", value["id"]))
+    maps = [{name: row["name"] for name, row in tag.items()} or None for tag in tags]
     tax_out = _compute_bill_tax(ctx, request)
     line_taxes: list = []
     by_tax: list = []
@@ -408,13 +446,14 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
     exchange = None
     if home:
         if by_tax:
-            posting = [ledger.Line(ln.account["id"], debit=slot["base"])
-                       for ln, slot in zip(planned, line_taxes)]
+            posting = [ledger.Line(ln.account["id"], debit=slot["base"], dimensions=mapping)
+                       for ln, slot, mapping in zip(planned, line_taxes, maps)]
             posting += input_tax_lines(
                 ctx, [(item["tax_id"], item["name"], item["amount"]) for item in by_tax])
             posting.append(ledger.Line(payable["id"], credit=total, party_id=supplier["id"]))
         else:
-            posting = [ledger.Line(ln.account["id"], debit=ln.amount) for ln in planned]
+            posting = [ledger.Line(ln.account["id"], debit=ln.amount, dimensions=mapping)
+                       for ln, mapping in zip(planned, maps)]
             posting.append(ledger.Line(payable["id"], credit=total, party_id=supplier["id"]))
         functional_total = total
     else:
@@ -425,8 +464,8 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                 ln.functional_amount = _convert(ctx, slot["base"], bill_currency, request.rate_spelling or "")
             posting = [ledger.Line(ln.account["id"], debit=slot["base"], currency=bill_currency,
                                    rate=request.rate, functional_debit=ln.functional_amount,
-                                   functional_credit=quantize(Decimal(0), ctx.currency))
-                       for ln, slot in zip(planned, line_taxes)]
+                                   functional_credit=quantize(Decimal(0), ctx.currency), dimensions=mapping)
+                       for ln, slot, mapping in zip(planned, line_taxes, maps)]
             tax_functionals = [_convert(ctx, item["amount"], bill_currency, request.rate_spelling)
                                for item in by_tax]
             for tax_line, func in zip(input_tax_lines(
@@ -443,7 +482,8 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
         else:
             posting = [ledger.Line(ln.account["id"], debit=ln.amount, currency=bill_currency,
                                    rate=request.rate, functional_debit=ln.functional_amount,
-                                   functional_credit=quantize(Decimal(0), ctx.currency)) for ln in planned]
+                                   functional_credit=quantize(Decimal(0), ctx.currency), dimensions=mapping)
+                       for ln, mapping in zip(planned, maps)]
             posting.append(ledger.Line(payable["id"], credit=total, party_id=supplier["id"],
                                        currency=bill_currency, rate=request.rate,
                                        functional_debit=quantize(Decimal(0), ctx.currency),
@@ -498,7 +538,7 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                     sorted(rows), bill_currency, request.rate, request.rate_spelling,
                     request.rate_date, request.custom_rate, functional_total, exchange,
                     tuple(line_taxes), tuple(by_tax), untaxed, tax_out is not None,
-                    tuple(tax_functionals))
+                    tuple(tax_functionals), tags)
 
 
 def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
@@ -524,7 +564,11 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
             if plan.line_taxes:
                 for item in plan.line_taxes[num]["taxes"]:
                     shown += f" plus {item['name']} {sh.amount(item['amount'])}"
-            sh.line(line.account["name"], f"{shown}, {line.note}" if line.note else shown)
+            value = f"{shown}, {line.note}" if line.note else shown
+            tag = plan.tags[num]
+            if tag:
+                value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
+            sh.line(line.account["name"], value)
         if plan.by_tax:
             assert plan.untaxed is not None
             sh.line("Untaxed", f"{sh.amount(plan.untaxed)} {ctx.currency}")
@@ -541,7 +585,11 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
             if plan.line_taxes:
                 for item in plan.line_taxes[num]["taxes"]:
                     value += f" plus {item['name']} {fmt(item['amount'], plan.currency)}"
-            sh.line(line.account["name"], f"{value}, {line.note}" if line.note else value)
+            value = f"{value}, {line.note}" if line.note else value
+            tag = plan.tags[num]
+            if tag:
+                value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
+            sh.line(line.account["name"], value)
         if plan.by_tax:
             assert plan.untaxed is not None
             func_untaxed = _convert(ctx, plan.untaxed, plan.currency, plan.rate_spelling or "")
@@ -585,7 +633,11 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
         elif home:
             for num, line in enumerate(plan.lines):
                 base = plan.line_taxes[num]["base"] if plan.line_taxes else line.amount
-                sh.book(f"{line.account['name']} ({line.account['number']}) +{sh.amount(base)}")
+                row = f"{line.account['name']} ({line.account['number']}) +{sh.amount(base)}"
+                tag = plan.tags[num]
+                if tag:
+                    row += f"; tags {dimensions.card_tags({name: r['name'] for name, r in tag.items()})}"
+                sh.book(row)
             for item in plan.by_tax:
                 sh.book(f"{item['name']} +{sh.amount(item['amount'])}")
             sh.book(f"{plan.payable['name']} ({plan.supplier['name']}) +{sh.amount(plan.total)}")
@@ -594,8 +646,12 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
                 base = plan.line_taxes[num]["base"] if plan.line_taxes else line.amount
                 foreign_text = fmt(base, plan.currency)
                 functional_text = sh.amount(line.functional_amount or Decimal(0))
-                sh.book(f"{line.account['name']} ({line.account['number']}) "
-                        f"+{foreign_text} {plan.currency} = {functional_text} {ctx.currency}")
+                row = (f"{line.account['name']} ({line.account['number']}) "
+                       f"+{foreign_text} {plan.currency} = {functional_text} {ctx.currency}")
+                tag = plan.tags[num]
+                if tag:
+                    row += f"; tags {dimensions.card_tags({name: r['name'] for name, r in tag.items()})}"
+                sh.book(row)
             for item, func in zip(plan.by_tax, plan.tax_functionals):
                 foreign_text = fmt(item["amount"], plan.currency)
                 functional_text = sh.amount(func)
@@ -683,17 +739,23 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
     number = next_number(ctx, "BILL", request.bill_date)
     home = plan.currency == ctx.currency
     rate_value = Decimal(plan.rate_spelling) if plan.rate_spelling is not None else None
+    origin: dict = {}
+    if request.maker is not None:
+        origin["made_by"] = request.maker
+    if request.opening:
+        origin.update(opening=True, original_date=request.original_date, old_number=request.old_number)
     ctx.conn.execute(t.purchase_bill.insert().values(
         id=bill_id, company_id=ctx.company_id, number=number, supplier_id=request.supplier_id,
         bill_date=request.bill_date, due_date=request.due_date, reference=request.reference,
         currency=plan.currency, total=plan.total, status="draft", operation_key=operation_key,
         created_at=now(), rate=rate_value, functional_currency=ctx.currency,
-        functional_total=plan.functional_total))
+        functional_total=plan.functional_total, **origin))
     line_ids = [new_id() for _ in plan.lines]
     for n, (line, lid) in enumerate(zip(plan.lines, line_ids), 1):
         ctx.conn.execute(t.purchase_bill_line.insert().values(
             id=lid, company_id=ctx.company_id, bill_id=bill_id, currency=plan.currency,
-            account_id=line.account["id"], amount=line.amount, note=line.note, line_no=n))
+            account_id=line.account["id"], amount=line.amount, note=line.note, line_no=n,
+            dimension_set_id=dimensions.set_for(ctx, plan.request.lines[n - 1].dimensions)))
     if request.submit:
         ledger.lock_chain(ctx)
         if request.receipt is not None:
@@ -718,9 +780,10 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
                 ledger.post(ctx, request.bill_date, VOUCHER, bill_id, plan.posting, operation_key=operation_key)
         else:
             if home:
+                old = {"old_reference": request.old_number} if request.opening else {}
                 actual = payables.open_item(ctx, supplier_id=request.supplier_id, source_type=VOUCHER,
                                             source_id=bill_id, source_number=number, posting_date=request.bill_date,
-                                            amount=plan.total, due_date=request.due_date)
+                                            amount=plan.total, due_date=request.due_date, **old)
             else:
                 actual = payables.open_item(ctx, supplier_id=request.supplier_id, source_type=VOUCHER,
                                             source_id=bill_id, source_number=number, posting_date=request.bill_date,
@@ -751,8 +814,12 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
         _store_bill_tax(ctx, plan, bill_id, line_ids)
         outstanding = plan.total
         functional_outstanding = plan.functional_total
-        audit(ctx, "record_bill", "purchase_bill", bill_id,
-              detail={"number": number, "total": str(plan.total)})
+        if request.maker is not None:
+            audit(ctx, "make_bill", "purchase_bill", bill_id,
+                  detail={"number": number, "total": str(plan.total), "maker": request.maker})
+        else:
+            audit(ctx, "record_bill", "purchase_bill", bill_id,
+                  detail={"number": number, "total": str(plan.total)})
     else:
         _store_bill_tax(ctx, plan, bill_id, line_ids)
         outstanding = quantize(Decimal(0), plan.currency)

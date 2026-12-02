@@ -242,7 +242,7 @@ def _payment_membership(ctx: Ctx, payment: dict, supplier_id: str,
                                                      t.c.id == row["payable_id"])).mappings().first()
         if (target is None or target["id"] != row["payable_id"] or target["company_id"] != ctx.company_id
                 or target["supplier_id"] != supplier_id or target["currency"] != pay_currency
-                or target["source_type"] not in payables.ITEM_SOURCES
+                or target["source_type"] not in payables.item_sources()
                 or (target["source_type"] == payables.OPENING and not _opening_link(target))
                 or target["status"] not in ("open", "paid", "reversed")
                 or (payment["status"] == "posted" and target["status"] == "reversed")
@@ -272,7 +272,7 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
     item_currency = row.get("currency", ctx.currency) or ctx.currency
     is_bill = row.get("source_type") == payables.BILL
     if (row["company_id"] != ctx.company_id or row["supplier_id"] != supplier_id
-            or row["status"] != "open" or row["source_type"] not in payables.ITEM_SOURCES
+            or row["status"] != "open" or row["source_type"] not in payables.item_sources()
             or (not is_bill and item_currency != ctx.currency)):
         raise Refusal("A payment can settle only this supplier's supported delivery debts in these books.",
                       "payment_source")
@@ -762,17 +762,18 @@ def _approved_plan(ctx: Ctx, request: PaySupplier, operation_key: str) -> Paymen
     return plan
 
 
-def commit_supplier_payment_card_effect(ctx: Ctx, request: PaySupplier, operation_key: str) -> Result:
-    """Write one approved plan inside Core's existing transaction/savepoint.
-
-    No begin/commit/rollback, scope issuance, operation-outcome write, registration
-    or Trusted escape lives here. Core handles replay using its durable outcome.
-    A conditional update failure must propagate so Core rolls back all effects.
-    """
-    plan = _approved_plan(ctx, request, operation_key)
+def write_planned_payment(ctx: Ctx, plan: PaymentPlan, *, operation_key: str | None,
+                          reference: str | None = None, audit_action: str = "pay_supplier",
+                          audit_extra: dict | None = None) -> tuple[str, str, ledger.PostingResult]:
+    """Write a planned supplier payment: its number, its rows, its posting and
+    its audit row, inside the caller's transaction. Both the pay_supplier card
+    (with its operation key) and the supplier-payment service (with none: one
+    card may make many documents, and the caller's card outcome is the replay
+    guard) call this one function. The service's reference, when given, is the
+    posting's memo; the card passes none, as today."""
     payment_id = new_id()
     # Every read/check above precedes the first number-series or business write.
-    number = next_number(ctx, "SPAY", request.posting_date)
+    number = next_number(ctx, "SPAY", plan.request.posting_date)
     home = plan.rate is None
     pay_currency = plan.currency or ctx.currency
     if not pay_currency:
@@ -783,9 +784,9 @@ def commit_supplier_payment_card_effect(ctx: Ctx, request: PaySupplier, operatio
     functional_amount = plan.functional_amount if plan.functional_amount is not None else plan.amount
     ctx.conn.execute(supplier_payment.insert().values(
         id=payment_id, company_id=ctx.company_id, number=number, supplier_id=plan.supplier["id"],
-        posting_date=request.posting_date, currency=pay_currency, amount=plan.amount, unallocated=zero_foreign,
-        account_id=plan.bank["id"], status="posted", operation_key=operation_key, created_at=now(),
-        rate=rate_value, functional_currency=ctx.currency, functional_amount=functional_amount,
+        posting_date=plan.request.posting_date, currency=pay_currency, amount=plan.amount,
+        unallocated=zero_foreign, account_id=plan.bank["id"], status="posted", operation_key=operation_key,
+        created_at=now(), rate=rate_value, functional_currency=ctx.currency, functional_amount=functional_amount,
         functional_outstanding=zero))
     for allocation in plan.allocations:
         item = allocation.item
@@ -812,10 +813,31 @@ def commit_supplier_payment_card_effect(ctx: Ctx, request: PaySupplier, operatio
         if changed.rowcount != 1:
             raise Refusal("A delivery changed while the supplier payment was being saved; nothing was saved.",
                           "conflict")
-    posted = ledger.post(ctx, request.posting_date, PAYMENT, payment_id, plan.posting_lines(),
-                         operation_key=operation_key)
-    audit(ctx, "pay_supplier", PAYMENT, payment_id,
-          detail={"number": number, "amount": str(plan.amount), "posting_id": posted.posting_id})
+    # The card's posting stays as it was, with no memo; only a given reference adds one.
+    memo = {} if reference is None else {"memo": reference}
+    posted = ledger.post(ctx, plan.request.posting_date, PAYMENT, payment_id, plan.posting_lines(),
+                         operation_key=operation_key, **memo)
+    detail = {"number": number, "amount": str(plan.amount), "posting_id": posted.posting_id}
+    if audit_extra:
+        detail.update(audit_extra)
+    audit(ctx, audit_action, PAYMENT, payment_id, detail=detail)
+    return payment_id, number, posted
+
+
+def commit_supplier_payment_card_effect(ctx: Ctx, request: PaySupplier, operation_key: str) -> Result:
+    """Write one approved plan inside Core's existing transaction/savepoint.
+
+    No begin/commit/rollback, scope issuance, operation-outcome write, registration
+    or Trusted escape lives here. Core handles replay using its durable outcome.
+    A conditional update failure must propagate so Core rolls back all effects.
+    """
+    plan = _approved_plan(ctx, request, operation_key)
+    payment_id, number, posted = write_planned_payment(ctx, plan, operation_key=operation_key)
+    home = plan.rate is None
+    pay_currency = plan.currency or ctx.currency
+    if not pay_currency:
+        pay_currency = ctx.currency
+    functional_amount = plan.functional_amount if plan.functional_amount is not None else plan.amount
     shown = Shown(ctx.currency)
     if home:
         amount = shown.amount(plan.amount, "amount", number)

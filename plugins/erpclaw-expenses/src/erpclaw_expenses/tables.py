@@ -29,10 +29,13 @@ expense = Table(
     Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
     Column("operation_key", String(36), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("dimension_set_id", String(36), nullable=True),  # the expense's tags, in the core tag store (else none)
     ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
                          name="fk_purchase_expense_account"),
     ForeignKeyConstraint(["company_id", "paid_from_id"], ["account.company_id", "account.id"],
                          name="fk_purchase_expense_paid_from"),
+    ForeignKeyConstraint(["company_id", "dimension_set_id"], ["dimension_set.company_id", "dimension_set.id"],
+                         name="fk_purchase_expense_dimension_set"),
     UniqueConstraint("company_id", "id", name="uq_purchase_expense_company_id"),
     UniqueConstraint("company_id", "id", "currency", name="uq_purchase_expense_currency_key"),
     UniqueConstraint("company_id", "number", name="uq_purchase_expense_number"),

@@ -21,6 +21,7 @@ from erpclaw_core import integration, ledger, masters, models as m, payables
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import Amount, Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.core_contracts import say
+from erpclaw_core.items import item_allows
 from erpclaw_core.money import MoneyError, fmt_qty, to_amount
 from erpclaw_core.numbering import next_number
 
@@ -333,8 +334,9 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
     warehouse = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
     bank = payables.paying_account(ctx, inp.paid_from)["id"] if inp.paid_from or inp.settlement == "paid_now" else None
     lines = []
-    for line in inp.lines:
+    for n, line in enumerate(inp.lines):
         item = masters.find_item(ctx, line.item)
+        item_allows(ctx, item, "buy", field=f"lines.{n}.item")
         if item["kind"] != "stock":
             raise Refusal(say("service_item_not_stock", name=item["name"]), "item_not_stock")
         lines.append(ReceiptLine(item["id"], line.quantity, line.rate, warehouse))

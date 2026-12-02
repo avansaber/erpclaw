@@ -21,7 +21,7 @@ from conftest import drop_everything
 from erpclaw_core import backup_reflect, models as m, restore_upgrade
 from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.plugins import REGISTRY, install_plugin
-from erpclaw_sales.demo import seed_demo
+from tests.support.demo_books import seed_demo
 from erpclaw_stock import service as stock
 
 # Computed by erpclaw_stock MANIFEST.digest() and

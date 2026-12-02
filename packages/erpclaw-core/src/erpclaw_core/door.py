@@ -13,7 +13,7 @@ from datetime import timezone
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from . import approvals, common, contracts, db, models as m, plugins, principals
+from . import approval_needs, approvals, common, contracts, db, models as m, outside, outside_runs, plugins, principals
 from .common import Refusal
 from .core_contracts import say as _say
 from .db import DEMO_MARK, EVAL_MARK
@@ -171,7 +171,8 @@ def _card_result(engine, approval_id: str, digest: str, action: str, card: dict,
     with db.read_only(engine) as conn:
         row = dict(conn.execute(
             select(m.approval).where(m.approval.c.id == approval_id)).mappings().one())
-        approvable = principals.holds(conn, viewer["id"], row["company_id"], *principals.rights_to_approve(row["contract"]))
+        approvable = approval_needs.may_approve(conn, viewer["id"], row["company_id"], row["contract"],
+                                                 card.get(approval_needs.CARD_KEY))
         try:
             prepared_by = principals.by_id(conn, row["principal_id"])["name"]
         except Refusal:
@@ -197,7 +198,42 @@ def _card_result(engine, approval_id: str, digest: str, action: str, card: dict,
     return out
 
 
+def _poll_for(action: str):
+    """The (plugin, poll) whose read is `action`, or None when no declared poll reads it."""
+    for plugin_name, poll in plugins.polls():
+        if poll.read == action:
+            return plugin_name, poll
+    return None
+
+
+def _do_poll(engine, contract, inp, action: str, fields: dict, principal) -> dict:
+    """Run a declared poll the person asked for: one writable transaction with the run's budget, the read's run,
+    then the proof that only its state tables changed, then the commit. The answer is a read answer."""
+    plugin_name, poll = _poll_for(action)
+    try:
+        with engine.begin() as conn:
+            baseline = outside_runs.poll_baseline(conn)
+            ctx = common.company_ctx(conn, actor=principal.get("name") or "owner")
+            status = conn.execute(
+                select(m.company.c.status).where(m.company.c.id == ctx.company_id)).scalar_one()
+            if status == "pending":
+                raise Refusal(_say("books_not_set_up"), "books_not_set_up")
+            who = principals.by_id(conn, principal["id"])
+            principals.require(conn, who, ctx.company_id, "view")
+            with outside_runs.budget(plugin_name, "asked", poll.calls, poll.seconds):
+                with outside.for_books(conn):
+                    result = contract.run(ctx, inp)
+            outside_runs.state_only(conn, plugin_name, baseline)
+            amounts = contracts.check_answer(contract, result)
+    except Refusal as error:
+        return _refusal_from_raised(engine, action, error, principal, contract)
+    return {"kind": "read", "action": action, "fields": fields, "text": result.text,
+            "data": result.data, "amounts": amounts, "source": result.source}
+
+
 def _do_read(engine, contract, inp, action: str, fields: dict, principal) -> dict:
+    if _poll_for(action) is not None:
+        return _do_poll(engine, contract, inp, action, fields, principal)
     try:
         with db.read_only(engine) as conn:
             ctx = common.company_ctx(conn, actor=principal.get("name") or "owner")
@@ -573,10 +609,10 @@ def _waiting_cards(engine, principal, *, own: bool) -> list[dict]:
             expires = row["expires_at"]
             if (expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)) <= common.now():
                 continue
-            if not own and not principals.holds(
-                    conn, me["id"], row["company_id"],
-                    *principals.rights_to_approve(row["contract"])):
-                continue
+            if not own:
+                wanted = json.loads(row["card_json"]).get(approval_needs.CARD_KEY)
+                if not approval_needs.may_approve(conn, me["id"], row["company_id"], row["contract"], wanted):
+                    continue
             # An owner-only card is never on the others' list: the commit refuses it
             # unless the owner both prepared and approved it, which no
             # rights check expresses (it stays off the page).

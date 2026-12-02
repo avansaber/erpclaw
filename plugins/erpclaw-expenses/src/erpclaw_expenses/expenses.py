@@ -15,7 +15,7 @@ from typing import Annotated
 from pydantic import BeforeValidator, Field, WithJsonSchema
 from sqlalchemy import select
 
-from erpclaw_core import accounts, ledger, payables
+from erpclaw_core import accounts, dimensions, ledger, payables
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Input, Preview, Result, Shown
@@ -49,6 +49,8 @@ class RecordExpenseInput(Input):
         default=None, description="The date paid, only if the owner said one.")
     note: str | None = Field(
         default=None, max_length=500, description="What it was for, in the owner's words.")
+    dimensions: dict[str, str] | None = Field(
+        default=None, description="The tags for this expense, kind name to value name, at most 5.")
 
 
 @dataclass
@@ -60,6 +62,7 @@ class ExpensePlan:
     period: dict
     note: str | None
     defaulted: bool
+    tags: dict | None = None  # the expense's tags, kind name to value row
 
 
 def _token(*parts) -> str:
@@ -92,10 +95,17 @@ def _plan(ctx: Ctx, inp: RecordExpenseInput) -> ExpensePlan:
     spent_on = inp.date or ctx.today
     if spent_on > ctx.today:
         raise Refusal("An expense can't be dated in the future.", "future_date")
+    try:
+        tags = dimensions.validate(ctx, inp.dimensions)
+    except Refusal as refusal:
+        refusal.data["field"] = "dimensions"
+        raise
+    mapping = {name: row["name"] for name, row in tags.items()} or None
     period = dict(ledger.open_period(ctx, spent_on))
-    lines = [ledger.Line(expense["id"], debit=amount), ledger.Line(paid_from["id"], credit=amount)]
+    lines = [ledger.Line(expense["id"], debit=amount, dimensions=mapping),
+             ledger.Line(paid_from["id"], credit=amount)]
     ledger.check_post(ctx, spent_on, VOUCHER, None, lines)
-    return ExpensePlan(amount, expense, paid_from, spent_on, period, inp.note or None, defaulted)
+    return ExpensePlan(amount, expense, paid_from, spent_on, period, inp.note or None, defaulted, tags)
 
 
 def preview_expense(ctx: Ctx, inp: RecordExpenseInput) -> Preview:
@@ -108,21 +118,28 @@ def preview_expense(ctx: Ctx, inp: RecordExpenseInput) -> Preview:
     sh.line("Date", f"{plan.spent_on:%d %b %Y}")
     if plan.note:
         sh.line("Note", plan.note)
+    if plan.tags:
+        sh.line("Tags", dimensions.card_tags({name: row["name"] for name, row in plan.tags.items()}))
     sh.line("Supplier", "No supplier owes anything: this was paid at once.")
-    sh.book(f"{plan.expense['name']} +{sh.amount(plan.amount)}")
+    expense_row = f"{plan.expense['name']} +{sh.amount(plan.amount)}"
+    if plan.tags:
+        expense_row += f"; tags {dimensions.card_tags({name: row['name'] for name, row in plan.tags.items()})}"
+    sh.book(expense_row)
     sh.book(f"{plan.paid_from['name']} -{sh.amount(plan.amount)}")
     if plan.defaulted:
         label = f"{plan.paid_from['number']} {plan.paid_from['name']}"
         sh.filled("paid_from", label, "only_one",
                   f"{label}: you did not name an account, and it is the only bank account.")
-    return Preview(sh.card(), _token(plan.amount, plan.expense["id"], plan.paid_from["id"], plan.spent_on,
-                                     plan.note or ""))
+    parts: list = [plan.amount, plan.expense["id"], plan.paid_from["id"], plan.spent_on, plan.note or ""]
+    parts += [f"{name}={row['id']}" for name, row in sorted((plan.tags or {}).items())]
+    return Preview(sh.card(), _token(*parts))
 
 
 def read_set_expense(ctx: Ctx, inp: RecordExpenseInput) -> list[tuple[str, str]]:
     plan = _plan(ctx, inp)
     return [("company", ctx.company_id), ("fiscal_period", plan.period["id"]),
-            ("account", plan.expense["id"]), ("account", plan.paid_from["id"])]
+            ("account", plan.expense["id"]), ("account", plan.paid_from["id"]),
+            *[("dimension_value", row["id"]) for row in (plan.tags or {}).values()]]
 
 
 def _expense_result(ctx: Ctx, exp: dict) -> Result:
@@ -145,8 +162,10 @@ def commit_expense(ctx: Ctx, inp: RecordExpenseInput, key: str) -> Result:
     ctx.conn.execute(t.expense.insert().values(
         id=voucher_id, company_id=ctx.company_id, number=number, spent_on=plan.spent_on,
         account_id=plan.expense["id"], amount=plan.amount, paid_from_id=plan.paid_from["id"],
-        note=plan.note, currency=ctx.currency, operation_key=key, created_at=now()))
-    lines = [ledger.Line(plan.expense["id"], debit=plan.amount),
+        note=plan.note, currency=ctx.currency, operation_key=key, created_at=now(),
+        dimension_set_id=dimensions.set_for(ctx, inp.dimensions)))
+    mapping = {name: row["name"] for name, row in (plan.tags or {}).items()} or None
+    lines = [ledger.Line(plan.expense["id"], debit=plan.amount, dimensions=mapping),
              ledger.Line(plan.paid_from["id"], credit=plan.amount)]
     posted = ledger.post(ctx, plan.spent_on, VOUCHER, voucher_id, lines, operation_key=key)
     audit(ctx, "record_expense", "purchase_expense", voucher_id,

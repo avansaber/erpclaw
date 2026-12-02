@@ -452,7 +452,7 @@ def test_a_put_into_a_root_marked_for_other_books_is_refused(engine):
 @pytest.fixture
 def case_twins():
     """Two new books on the test server, named only by case apart (`..._Case_test` and `..._case_test`)."""
-    from erpclaw_sales.demo import seed_demo
+    from tests.support.demo_books import seed_demo
 
     from conftest import PG_URL
 

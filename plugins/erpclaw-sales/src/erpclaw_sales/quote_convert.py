@@ -19,7 +19,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 from dataclasses import dataclass
-from datetime import timedelta
 from decimal import Decimal
 
 from pydantic import Field
@@ -30,6 +29,7 @@ from erpclaw_core import models as m
 from erpclaw_core import attachments as core_attachments
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import fmt_qty, to_decimal
 from erpclaw_core.plugins import call_service
@@ -119,6 +119,7 @@ def _resolve_convert(ctx: Ctx, inp: ConvertEstimate) -> ConvertPlan:
         if item is None:
             raise Refusal(f"I can't find an item called '{ln['item']}'.",
                           "item_unknown")
+        item_allows(ctx, item, "sell")
         items.append(item)
     qtys = [to_decimal(ln["quantity"]) for ln in quote["lines"]]
     rates = [to_decimal(ln["rate"]) for ln in quote["lines"]]
@@ -148,6 +149,7 @@ def _stock_lines(sh: Shown, plan: ss.StockPlan) -> None:
         sh.line("From", f"{i.source.name} ({fmt_qty(i.source.held)} on hand)")
         cost = f"Cost of goods sold {_money(sh, i.cost)}"
         sh.line("Cost", f"{cost} ({i.note})" if i.note else cost)
+        ss.show_card_rows(sh, i.card_rows)
 
 
 def _followed_files(ctx: Ctx, estimate_id: str) -> list[dict]:
@@ -171,7 +173,7 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
             _stock_lines(sh, ss.StockPlan([by_line[k]]))
     sh.line("Total", _money(sh, total))
     sh.line("Date", f"{ctx.today:%d %b %Y}")
-    sh.line("Due", f"{ctx.today + timedelta(days=s.PAYMENT_TERMS_DAYS):%d %b %Y}")
+    sh.line("Due", f"{s.invoice_due_date(cust, ctx.today):%d %b %Y}")
     for f in follows:
         sh.line("File follows", at.file_text(f["name"], f["size"], f["media_type"]))
     if inp.submit:

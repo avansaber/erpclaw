@@ -1,7 +1,8 @@
 """Tax plugin: tax rates and customer tax exemptions."""
 from __future__ import annotations
 
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.declarations import AreaDecl, PostingType, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
 from . import compute as compute
@@ -21,9 +22,21 @@ MANIFEST = Manifest(
                "set_customer_tax_exempt": "write", "record_tax_payment": "write",
                "record_tax_refund": "write", "reverse_tax_payment": "write"},
     calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=["tax_payment"],
+    slots={}, voucher_types=["tax_payment"],
     capabilities=Capabilities(network=[], files=[]), metrics=["tax_owed"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in (*compute.SERVICES, numbers.SERVICE)],
+    plugin_contract="plugin/5", tier="default", series=["TPAY", "TREF"],
+    areas=[AreaDecl(key="tax", words="tax rates, tax-exempt customers, payments to the tax office", place=90)],
+    tool_areas={"add_tax_rate": ToolPlace(area="tax", place=10),
+                "change_tax_rate": ToolPlace(area="tax", place=20),
+                "list_tax_rates": ToolPlace(area="tax", place=30),
+                "record_tax_payment": ToolPlace(area="tax", place=40),
+                "record_tax_refund": ToolPlace(area="tax", place=50),
+                "reverse_tax_payment": ToolPlace(area="tax", place=60),
+                "set_customer_tax_exempt": ToolPlace(area="tax", place=70)},
+    posting_types={"tax_payment": PostingType(moves="protected", label="a tax payment",
+                                              undo="reverse the tax payment", undo_action="reverse_tax_payment")},
+    rights={"reverse_tax_payment": "reverse"},
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[*rates.CONTRACTS, *payments.CONTRACTS],
                 metrics=[report.TAX_OWED],

@@ -18,7 +18,7 @@ from erpclaw_core import approvals, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, company_ctx, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown
-from erpclaw_core.manifest import Capabilities, Events, Manifest, PUBLISHER, Source
+from erpclaw_core.manifest import Capabilities, Manifest, PUBLISHER, Source
 from erpclaw_core.plugins import REGISTRY, Plugin, call_service
 from erpclaw_core.setup import create_company
 from erpclaw_stock import service as stock
@@ -133,7 +133,7 @@ def consumer() -> Plugin:
                         licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
                         engine=">=0.0.1", after_core_revision="0004", depends={"stock": ">=0.0.1"}, conflicts=[],
                         owned_tables=[], contracts={FIXTURE_WRITE.name: "write"}, calls=[],
-                        events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+                        slots={}, voucher_types=[],
                         capabilities=Capabilities(network=[], files=[]), metrics=[],
                         uses=[f"stock.{s}" for s in SERVICES])
     return Plugin(manifest=manifest, kind="business-module", contracts=[FIXTURE_WRITE], artifact_digest="0" * 64)

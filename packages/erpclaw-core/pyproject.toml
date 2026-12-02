@@ -13,6 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
+erpclaw-books-create = "erpclaw_core.books_create:main"
 erpclaw-books-update = "erpclaw_core.books_update:main"
 
 [build-system]

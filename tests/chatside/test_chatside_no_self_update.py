@@ -14,8 +14,6 @@ and it uses the pinned model list (no fetch, for customers too). An update
 of ERPClaw comes only from our own build.
 """
 
-import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -27,6 +25,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from chatside import settings as S
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tests" / "chatside"))
+
+from _opencode_tree import make_tree, remove_tree
+
 PATCH = REPO / "chatside" / "patches" / "03-erpclaw-no-self-update.patch"
 PIN = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
 BUILD = REPO / "chatside" / "build.sh"
@@ -79,45 +81,22 @@ def test_install_mentions_no_self_update():
     assert OWN_BUILD in lowered, "INSTALL.md names no own build"
 
 
-def _resolve_source_dir():
-    raw = os.environ.get("OPENCODE_SRC_DIR") or str(Path.home() / "v3" / "opencode-src")
-    src = Path(raw).expanduser()
-    if not src.is_dir():
-        pytest.skip(f"opencode source folder is missing: {src}")
-    if not (src / ".git").exists():
-        pytest.skip(f"opencode source folder is not a git checkout: {src}")
-    r = subprocess.run(["git", "-C", str(src), "cat-file", "-t", PIN], capture_output=True, text=True)
-    if r.returncode != 0 or r.stdout.strip() != "commit":
-        pytest.skip(f"pin {PIN} is absent from opencode source folder: {src}")
-    return src
-
-
 @pytest.fixture(scope="module")
 def clean_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-noupdate-clean") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"), ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    return dst
+    make_tree(dst, PIN)
+    yield dst
+    remove_tree(dst)
 
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-noupdate-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"), ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", PIN])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, PIN)
     if PATCH.is_file():
         _run(["git", "-C", str(dst), "apply", str(PATCH)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_pin_shows_update_check_and_model_fetch(clean_tree):

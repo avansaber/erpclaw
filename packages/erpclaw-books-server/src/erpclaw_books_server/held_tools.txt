@@ -1,0 +1,94 @@
+# The tools this release holds back: one tool name a line. Empty: every tool ships.
+# 3.1 holds the parts that are not whole yet; each comes in a later release.
+
+# account roles, units of measure and supplier details
+change_account
+add_unit
+set_item_units
+get_supplier
+set_supplier_bank
+set_company_logo
+
+# online payments and bank feeds
+set_up_payments
+test_payment_keys
+make_pay_link
+list_pay_links
+check_payments
+list_provider_results
+post_provider_results
+post_line_entry
+add_bank_rule
+change_bank_rule
+list_bank_rules
+fetch_bank_lines
+list_feed_lines
+test_bank_feed_key
+bind_feed_account
+import_feed_lines
+
+# moving in from other books
+movein_file_header
+movein_status
+import_movein_customers
+import_movein_suppliers
+import_movein_items
+import_movein_open_invoices
+import_movein_open_bills
+import_movein_stock
+import_movein_balances
+movein_verify
+movein_sign_off
+export_chart
+import_chart
+
+# buying in depth: purchase orders, receipts, returns and matching
+create_purchase_order
+change_purchase_order
+cancel_purchase_order
+close_purchase_orders
+get_purchase_order_document
+email_purchase_order
+receive_purchase_order
+cancel_purchase_receipt
+get_goods_receipt
+list_goods_receipts
+return_to_supplier
+list_supplier_returns
+hold_bill
+release_bill
+get_purchase_order
+list_purchase_orders
+list_open_purchase_lines
+list_unconfirmed_orders
+record_order_confirmation
+set_match_tolerances
+cover_bill_with_order
+get_discrepancy_report
+record_supplier_credit
+
+# stock in depth: warehouses, barcodes, categories, counts and requests
+request_stock
+get_stock_request
+set_item_category
+list_catalog
+add_barcode
+remove_barcode
+add_warehouse
+change_warehouse
+list_warehouses
+move_stock
+plan_stock_count
+record_count_sheet
+list_stock
+stock_vs_books
+trace_lot
+get_serial
+
+# selling in depth: sales orders and their documents
+list_sales_orders
+change_sales_order
+cancel_sales_order
+set_ship_to_address
+get_sales_order_document
+get_delivery_note_document

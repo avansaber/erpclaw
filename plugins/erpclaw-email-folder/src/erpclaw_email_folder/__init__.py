@@ -8,7 +8,7 @@ from email.message import EmailMessage
 from pathlib import Path
 
 from erpclaw_core.db import data_root
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, SlotDecl, Source
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, SlotDecl, Source
 from erpclaw_core.plugins import Plugin
 
 
@@ -39,9 +39,9 @@ MANIFEST = Manifest(
     name="email_folder", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-email-folder",
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"), engine=">=0.0.1",
     after_core_revision="0001", depends={}, conflicts=[], owned_tables=[], contracts={}, calls=[],
-    events=Events(emits=[], consumes=[]),
     slots={"deliver_message": SlotDecl(cardinality="one", selection="the only message connector in the books")},
     voucher_types=[], capabilities=Capabilities(network=[], files=["mail"]), metrics=[],
+    plugin_contract="plugin/5",
 )
 
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector", slots={"deliver_message": deliver_message})

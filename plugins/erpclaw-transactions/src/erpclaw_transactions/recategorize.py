@@ -18,6 +18,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from pydantic import Field
 from sqlalchemy import select
@@ -29,8 +30,9 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.numbering import next_journal_entry_number
+from erpclaw_core.plugins import REGISTRY
 
-from .listing import CONTROL_TYPES, PROTECTED_VOUCHER_TYPES, display_voucher, resolve_line, resolve_posting
+from .listing import CONTROL_TYPES, display_voucher, resolve_line, resolve_posting
 
 NAME = "recategorize_transaction"
 
@@ -47,37 +49,23 @@ class RecategorizeTransaction(Input):
         return True
 
 
-# What the owner fixes instead of a control line, by source document.
-_DOCUMENTS = {
-    "sales_invoice": "that invoice",
-    "sales_payment": "that payment",
-    "sales_credit_note": "that credit note",
-    "stock_goods_received": "that delivery",
-    "supplier_payment": "that payment",
-    "opening": "the opening position",
-}
+def _posting_decl(voucher_type: str) -> tuple[str | None, Any]:
+    """The voucher type's owner and the posting type it declares for it.
 
-# A protected posting, by voucher type: what it is and how its undo reads.
-# The owner undoes the document and records it again; no line moves.
-_PROTECTED = {
-    "sales_payment": ("a payment", "reverse the payment"),
-    "sales_invoice": ("an invoice", "cancel the invoice"),
-    "supplier_payment": ("a supplier payment", "reverse the payment"),
-    "tax_payment": ("a tax payment", "reverse the tax payment"),
-    "stock_goods_received": ("a goods receipt", "reverse the goods receipt"),
-    "stock_opening": ("a stock movement", "cancel the stock movement"),
-    "stock_count": ("a stock movement", "cancel the stock movement"),
-    "stock_write_off": ("a stock movement", "cancel the stock movement"),
-}
-
-# Sales lines move only when they are not a real document: direct test
-# postings (number-like voucher ids) keep the default-line card, and
-# direct foreign lines keep the foreign-row mirror. Real sales documents all carry
-# UUID voucher ids, so the shape tells real from direct with no sales tables.
-_SALES = ("sales_payment", "sales_invoice")
+    The owner is the plugin that lists the type in its voucher types; the
+    declaration is what that plugin says about the type, or None when it
+    declares nothing. A type no plugin lists has no owner.
+    """
+    for name, plugin in REGISTRY.plugins.items():
+        if voucher_type in (plugin.manifest.voucher_types or []):
+            decl = (getattr(plugin.manifest, "posting_types", None) or {}).get(voucher_type)
+            return name, decl
+    return None, None
 
 
 def _is_real_sales(posting: dict) -> bool:
+    """A posting with a document id: real documents carry UUID voucher ids,
+    so the shape tells real from direct with no document tables."""
     try:
         uuid.UUID(posting["voucher_id"], version=4)
     except ValueError:
@@ -170,25 +158,30 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
                       "already_recategorized")
     src = dict(ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id, m.account.c.id == entry["account_id"])).mappings().one())
+    owner, decl = _posting_decl(posting["voucher_type"])
     if src["account_type"] in CONTROL_TYPES:
-        doc = _DOCUMENTS.get(posting["voucher_type"], "that document")
+        doc = decl.source if decl is not None and decl.source else "that document"
         who = _party_name(ctx, entry["party_id"])
         if src["account_type"] == "receivable":
             raise Refusal(f"What {who} owes changes only through {doc}; ask to fix that document.",
                           "control_account")
         raise Refusal(f"What is owed to {who} changes only through {doc}; ask to fix that document.",
                       "control_account")
-    if posting["voucher_type"] in PROTECTED_VOUCHER_TYPES:
-        if posting["voucher_type"] in _SALES:
-            if not _is_real_sales(posting):
-                pass  # direct sales lines stay movable
-            else:
-                label, undo = _PROTECTED[posting["voucher_type"]]
+    is_reversal = (posting["voucher_type"].endswith(":reversal")
+                   or posting["reverses_posting_id"] is not None)
+    if not is_reversal and (decl is None or decl.moves == "protected"):
+        if decl is not None and decl.direct_lines_move and not _is_real_sales(posting):
+            pass  # a posting with no document id stays movable
+        else:
+            if decl is not None:
+                label, undo = decl.label, decl.undo
                 raise Refusal(f"{inp.voucher} is {label}; to fix it, {undo} and record it again.",
                               "document_has_undo")
-        else:
-            label, undo = _PROTECTED[posting["voucher_type"]]
-            raise Refusal(f"{inp.voucher} is {label}; to fix it, {undo} and record it again.",
+            if owner is not None:
+                title = REGISTRY.plugins[owner].title or owner
+                raise Refusal(f"{inp.voucher} is a document of {title}; to fix it, undo that document "
+                              "and record it again.", "document_has_undo")
+            raise Refusal(f"{inp.voucher} is a document; to fix it, undo that document and record it again.",
                           "document_has_undo")
     if src["account_type"] == "stock":
         raise Refusal(f"{src['number']} {src['name']} can only be changed by stock actions: "

@@ -113,6 +113,7 @@ ROLE_WORDS = {
     "retained_earnings": "retained earnings",
     "exchange_gain_loss_realised": "realized exchange gain or loss",
     "exchange_gain_loss_unrealised": "unrealized exchange gain or loss",
+    "opening_clearing": "temporary opening",
 }
 
 

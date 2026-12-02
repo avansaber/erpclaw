@@ -40,7 +40,7 @@ new file mode 100644
 index 0000000000..cc3ea68b56
 --- /dev/null
 +++ b/packages/cli/src/services/books-proxy.test.ts
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,404 @@
 +// Unit tests for the one-origin books proxy.
 +import { describe, expect, test } from "bun:test"
 +import { Effect } from "effect"
@@ -72,6 +72,8 @@ index 0000000000..cc3ea68b56
 +      { method: "POST", pattern: "/api/sign-out" },
 +      { method: "GET", pattern: "/api/me" },
 +      { method: "GET", pattern: "/api/waiting" },
++      { method: "GET", pattern: "/api/due-work" },
++      { method: "POST", pattern: "/api/due-work/prepare" },
 +      { method: "GET", pattern: "/api/cards/{token}" },
 +      { method: "POST", pattern: "/api/cards/{token}/yes" },
 +      { method: "POST", pattern: "/api/cards/{token}/no" },
@@ -91,6 +93,8 @@ index 0000000000..cc3ea68b56
 +    expect(checkAllowList("/api/sign-out", "GET")).toBe("method-not-allowed")
 +    expect(checkAllowList("/api/me", "POST")).toBe("method-not-allowed")
 +    expect(checkAllowList("/api/waiting", "POST")).toBe("method-not-allowed")
++    expect(checkAllowList("/api/due-work", "POST")).toBe("method-not-allowed")
++    expect(checkAllowList("/api/due-work/prepare", "GET")).toBe("method-not-allowed")
 +    expect(checkAllowList(`/api/cards/${TOKEN}`, "POST")).toBe("method-not-allowed")
 +    expect(checkAllowList(`/api/cards/${TOKEN}/yes`, "GET")).toBe("method-not-allowed")
 +    expect(checkAllowList(`/api/cards/${TOKEN}/no`, "GET")).toBe("method-not-allowed")
@@ -446,7 +450,7 @@ new file mode 100644
 index 0000000000..271f2a90c7
 --- /dev/null
 +++ b/packages/cli/src/services/books-proxy.ts
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,410 @@
 +// The one-origin proxy from the chat server to the books server's JSON
 +// routes (trust rule 4).
 +//
@@ -485,6 +489,8 @@ index 0000000000..271f2a90c7
 +  { method: "POST", pattern: "/api/sign-out" },
 +  { method: "GET", pattern: "/api/me" },
 +  { method: "GET", pattern: "/api/waiting" },
++  { method: "GET", pattern: "/api/due-work" },
++  { method: "POST", pattern: "/api/due-work/prepare" },
 +  { method: "GET", pattern: "/api/cards/{token}" },
 +  { method: "POST", pattern: "/api/cards/{token}/yes" },
 +  { method: "POST", pattern: "/api/cards/{token}/no" },

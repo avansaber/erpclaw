@@ -31,7 +31,7 @@ the conversation fence, the card, then the rest.
 """
 from __future__ import annotations
 
-from . import approval_scope, credentials, repeat_note
+from . import approval_needs, approval_scope, credentials, repeat_note
 
 import hashlib
 import hmac
@@ -200,8 +200,10 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
              principal_id: str | None = None) -> dict:
     """The card the owner sees: the contract's preview, with the company first and the validity footer last,
     and its date's source last among its lines when the assistant drafted it. With a preparer, a repeat of a
-    change that posted for them in the last 30 minutes is noted as a warning, inside the digest."""
-    card = contract.preview(ctx, inp).card.as_dict()
+    change that posted for them in the last 30 minutes is noted as a warning, inside the digest. When the preview
+    states what its approver needs, the card keeps it under `needs`, inside the digest."""
+    preview = contract.preview(ctx, inp)
+    card = preview.card.as_dict()
     card["lines"] = [["Company", ctx.company_name], *[list(x) for x in card["lines"]]]
     card["footer"] = (card["footer"] + " " if card["footer"] else "") + FOOTER
     card["currency"] = ctx.currency  # the books' functional currency; each amount names its own
@@ -221,6 +223,17 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     if not takes_no_date(ctx, inp):
         card["business_date"] = ctx.today.isoformat()
         card["time_zone"] = ctx.extra.get("time_zone")
+    needs = getattr(preview, "needs", None)
+    if not approval_needs.is_empty(needs):
+        stated = approval_needs.to_card(needs, ctx.currency)
+        preparer_id = ctx.extra.get("preparer_id")
+        if preparer_id is not None and stated is not None and "amount" in stated and "approvers" not in stated:
+            filled = approval_needs.ask_slot(ctx, contract.name, stated["amount"], ctx.currency, preparer_id)
+            if filled is not None:
+                approvers, waits_for = filled
+                stated = {**stated, "approvers": sorted(approvers), "waits_for": waits_for}
+        if stated is not None:
+            card[approval_needs.CARD_KEY] = stated
     return card
 
 
@@ -440,6 +453,7 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         who = principal or _owner(conn)
         ctx = company_ctx(conn, company_id=company_id, business_date=business_date)
         who = pr.by_id(conn, who["id"])
+        ctx.extra["preparer_id"] = who["id"]
         pr.require(conn, who, ctx.company_id, "draft")
         ensure_enabled(conn, REGISTRY.contract_plugin[contract.name], contract.name)
         pred_id = replaces or (stale_of or {}).get("id")
@@ -480,6 +494,7 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         elif date_source is not None:
             check_date_source(ctx, contract, inp, date_source, owner_words)
         preview = _preview(ctx, contract, inp, date_source, principal_id=who["id"])
+        approval_needs.check_at_propose(conn, contract.name, preview.get(approval_needs.CARD_KEY))
         credentials.refuse(preview)
         rs = read_set(conn, contract, ctx, inp)
         new = new_id()
@@ -763,12 +778,8 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
             drafter, approver = rows[a["principal_id"]], rows[seen["id"]]
             if approver["grants_version"] != seen["grants_version"] or approver["disabled"]:
                 raise Refusal("Your permissions changed since you signed in; nothing was saved.", "forbidden")
-            if not pr.holds(conn, approver["id"], a["company_id"], "approve", "post"):
-                raise Refusal("You may not approve and post in this company; nothing was saved.", "forbidden")
-            missing = [r for r in pr.rights_to_approve(contract.name)
-                       if not pr.holds(conn, approver["id"], a["company_id"], r)]
-            if missing:
-                raise Refusal(f"You may not {' and '.join(missing)} in this company; nothing was saved.", "forbidden")
+            stored_needs = json.loads(a["card_json"]).get(approval_needs.CARD_KEY)
+            approval_needs.check_may_approve(conn, approver["id"], a["company_id"], contract.name, stored_needs)
             if contract.name == "consent_hosted_model":
                 pr.require(conn, approver, a["company_id"], "manage_secrets")
             if drafter["grants_version"] != a["policy_version"] or drafter["disabled"] \
@@ -790,6 +801,7 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                 raise _NotClaimed()
             ctx = company_ctx(conn, actor=approver["name"], company_id=a["company_id"],
                                   business_date=business_date)
+            ctx.extra["preparer_id"] = a["principal_id"]
             # 3 and 4. the posting locks, then the document locks; then recompute under them. A refusal here (the
             # plugin no longer enabled, the request no longer allowed or now ambiguous) ends the card inside this
             # transaction, the claim still held, so no other approval can claim it in between: no outcome, no

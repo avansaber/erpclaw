@@ -178,7 +178,9 @@ def test_sender_change_supersedes_with_digest_only_runtime_entry(mail, runtime_l
         assert result.status == "superseded" and result.card is not None
         assert counts(mail.engine) == before
         assert "party" in locked and "plugin_install" in locked
-        assert m.party.info["runtime"].update == ("name", "email", "city", "city_key")
+        assert m.party.info["runtime"].update == ("name", "email", "city", "city_key", "code", "phone",
+                                                        "tax_number", "currency", "payment_days", "on_hold",
+                                                        "hold_until")
         with runtime.connect() as conn:
             for column in ("name", "email", "city", "city_key", "kind", "id", "company_id"):
                 granted = conn.execute(text("SELECT has_column_privilege(current_user, 'party', :column, 'UPDATE')"),

@@ -20,6 +20,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.db import Runtime
+from erpclaw_core.makers import ask_before_cancel
 from erpclaw_core.money import fmt, quantize, to_decimal
 
 from . import bills, submit
@@ -56,6 +57,11 @@ class DeleteDraftBillInput(Input):
 
 def _cancel_plan(ctx: Ctx, inp: CancelBillInput) -> bills.BillCancelPlan:
     return bills.plan_bill_cancel(ctx, submit.find_bill(ctx, inp.bill, ("submitted",)), inp.date or ctx.today)
+
+
+def _maker_lines(ctx: Ctx, bill: dict) -> list[str]:
+    """What the plugin that made the bill says before it is cancelled: nothing for a bill this plugin recorded."""
+    return ask_before_cancel(ctx, "purchases", bill.get("made_by"), bills.VOUCHER, bill["id"], bill["number"])
 
 
 def _mirror_books(sh: Shown, ctx: Ctx, plan: bills.BillCancelPlan) -> None:
@@ -117,6 +123,8 @@ def preview_cancel(ctx: Ctx, inp: CancelBillInput) -> Preview:
         sh.warning(f"{bill['number']} stays in the figures of {plan.original['posting_date']:%B %Y}; "
                    f"the reversal is dated {plan.when:%d %b %Y}. To take it out of "
                    f"{plan.original['posting_date']:%B %Y} instead, give a date in that month.")
+    for line in _maker_lines(ctx, bill):
+        sh.warning(line)
     sh.title("Cancel a supplier bill")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
@@ -130,6 +138,7 @@ def read_set_cancel(ctx: Ctx, inp: CancelBillInput) -> list[tuple[str, str]]:
 
 def commit_cancel(ctx: Ctx, inp: CancelBillInput, key: str) -> Result:
     bill = submit.find_bill(ctx, inp.bill, ("submitted",))
+    _maker_lines(ctx, bill)
     return bills.commit_bill_cancel(ctx, bill["id"], inp.date or ctx.today, key)
 
 

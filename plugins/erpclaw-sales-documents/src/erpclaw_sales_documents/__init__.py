@@ -1,5 +1,6 @@
 """Sales documents plugin: customer statements and invoice documents."""
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Events, Manifest, ServiceDecl, Source
+from erpclaw_core.declarations import DocumentDecl, ToolPlace
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
 from .documents import CONTRACT as INVOICE_DOCUMENT
@@ -15,10 +16,17 @@ MANIFEST = Manifest(
     conflicts=[], owned_tables=[],
     contracts={"get_customer_statement": "read", "get_invoice_document": "read",
                "get_estimate_document": "read"}, calls=[],
-    events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
+    slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     uses=["sales.invoice_tax", "sales_quotes.get_estimate"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
+    plugin_contract="plugin/5", tier="default",
+    tool_areas={"get_invoice_document": ToolPlace(area="invoices", place=90),
+                "get_customer_statement": ToolPlace(area="customers_items", place=50),
+                "get_estimate_document": ToolPlace(area="quotes_orders", place=70)},
+    documents=[DocumentDecl(kind="invoice", series="INV", model="invoice_model"),
+               DocumentDecl(kind="credit_note", series="CN", model="credit_note_model"),
+               DocumentDecl(kind="estimate", series="EST", model="estimate_model")],
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module",
                 contracts=[CUSTOMER_STATEMENT, INVOICE_DOCUMENT, ESTIMATE_DOCUMENT],

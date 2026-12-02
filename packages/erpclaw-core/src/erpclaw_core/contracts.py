@@ -85,9 +85,15 @@ class Money(ServiceModel):
         return format(v if places is None else v.quantize(Decimal(1).scaleb(-places)), "f")
 
 
-# Every name a result's or an answer's amount may carry; a contract declares the ones it returns.
+# Core's own amount names; each contract declares the ones it returns in `amounts`, which need not be these.
 AMOUNT_WHAT = ("total", "amount", "applied", "credit", "outstanding", "invoice_total", "invoice_outstanding", "value",
                "row", "reopened", "credit_removed", "rate")
+
+# An amount name is lowercase letters, digits and underscores, starts with a letter, at most 40 characters.
+AMOUNT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+
+# A quantity figure is the exact decimal text with its sign, shown as typed: no money scale, no currency.
+QUANTITY_TEXT = re.compile(r"^-?(0|[1-9][0-9]*)(\.[0-9]+)?$")
 CARD_STRINGS = ("title", "lines", "books", "warnings", "footer")
 CARD_TITLE_MAX = 200
 CARD_LINES_MAX, CARD_LABEL_MAX, CARD_VALUE_MAX = 100, 120, 500
@@ -99,18 +105,18 @@ CARD_BYTES_MAX = 65_536
 
 @dataclass(frozen=True)
 class CardAmount:
-    """One money figure a card string shows: the string it is in, the figure's kind and its exact value."""
+    """One figure a card string shows: the string it is in, the figure's kind and its exact value."""
     where: str
     index: int
     label: str
-    kind: str  # "amount" at the currency's scale, or "unit_price" as stored
+    kind: str  # "amount" at the currency's scale, "unit_price" as stored, or "quantity" as typed
     value: str
     currency: str
 
 
 @dataclass(frozen=True)
 class Amount:
-    """One money figure a result's or an answer's text shows, named by its contract."""
+    """One figure a result's or an answer's text shows, named by its contract."""
     what: str
     of: str | None
     value: str
@@ -119,10 +125,10 @@ class Amount:
 
 
 class Shown:
-    """The one place a card's or a result's money is formatted. `amount` and `unit_price` return exactly the text
-    `money.fmt` and `money.fmt_rate` return and record the figure; each string the card is built from takes the
-    figures recorded since the string before it, in order. A result's figures are recorded with their name, so the
-    strings and the amounts come from the same call."""
+    """The one place a card's or a result's figures are formatted. `amount` and `unit_price` return exactly the
+    text `money.fmt` and `money.fmt_rate` return, `quantity` the exact decimal text as typed; each records the
+    figure. Each string the card is built from takes the figures recorded since the string before it, in order.
+    A result's figures are recorded with their name, so the strings and the amounts come from the same call."""
 
     def __init__(self, currency: str):
         self.currency = currency
@@ -160,6 +166,16 @@ class Shown:
             self._pending.append(("unit_price", shown.replace(",", "")))
         return shown
 
+    def quantity(self, value, what: str | None = None, of: str | None = None) -> str:
+        """A quantity figure: the exact decimal text with its sign, shown as typed, with no money scale and no
+        currency. An account number is never a figure: it crosses in text or data, not as an amount."""
+        text = format(to_decimal(value), "f")
+        if what is not None:
+            self.amounts.append(Amount(what, of, text, self.currency, kind="quantity"))
+        else:
+            self._pending.append(("quantity", text))
+        return text
+
     def _attach(self, where: str, index: int, label: str = "") -> None:
         self._card += [CardAmount(where, index, label, k, v, self.currency) for k, v in self._pending]
         self._pending = []
@@ -187,14 +203,14 @@ class Shown:
 
     def card(self) -> Card:
         if self._pending:  # a figure formatted and never shown: a programming error, never a card
-            raise RuntimeError(f"{len(self._pending)} money figure(s) recorded without a card string")
+            raise RuntimeError(f"{len(self._pending)} figure(s) recorded without a card string")
         return Card(self._title, list(self._lines), list(self._books), list(self._warnings), self._footer,
                     self.currency, list(self._card), list(self._filled))
 
 
 @dataclass
 class Card:
-    """What the owner approves. Every value comes from the engine. `amounts` names each money figure its strings
+    """What the owner approves. Every value comes from the engine. `amounts` names each figure its strings
     show; `currency` is the books' functional currency."""
     title: str
     lines: list[tuple[str, str]]
@@ -221,6 +237,8 @@ def _figure(text: str) -> re.Pattern:
 
 def _shown(kind: str, value: str, currency: str) -> str | None:
     """How a recorded figure reads in its string, or None when the figure is not one a string can show."""
+    if kind == "quantity":
+        return value if isinstance(value, str) and QUANTITY_TEXT.match(value) else None
     if currency not in MINOR_UNITS:
         return None
     try:
@@ -284,10 +302,10 @@ def check_card_amounts(card: dict) -> None:
 
 
 def check_amount_names(contract: "Contract", amounts: list[Amount]) -> None:
-    """A result or an answer names only amounts its contract declares, from the core list."""
+    """A result or an answer names only amounts its contract declares."""
     from .common import Refusal
 
-    if any(a.what not in AMOUNT_WHAT or a.what not in contract.amounts for a in amounts):
+    if any(a.what not in contract.amounts for a in amounts):
         raise Refusal("That answer named an amount it does not declare; nothing was shown.", "amount_name")
 
 
@@ -317,10 +335,22 @@ def amount_dicts(amounts: list[Amount]) -> list[dict]:
     return [{k: v for k, v in asdict(a).items() if k != "kind" or v != "amount"} for a in amounts]
 
 
+@dataclass(frozen=True)
+class ApprovalNeeds:
+    """What a card needs beyond rights_to_approve: one approval amount in the books currency, extra rights and one
+    named approver group. Empty means nothing beyond today. `waits_for` names the group and is required with
+    `approvers`."""
+    amount: Decimal | None = None
+    rights: tuple[str, ...] = ()
+    approvers: tuple[str, ...] = ()
+    waits_for: str = ""
+
+
 @dataclass
 class Preview:
     card: Card
     state_token: str  # changes when anything the write depends on changes
+    needs: ApprovalNeeds | None = None
 
 
 @dataclass
@@ -328,7 +358,7 @@ class Result:
     text: str                     # owner-facing answer, rendered by code
     data: dict = field(default_factory=dict)
     figures: list[str] = field(default_factory=list)  # every figure shown, for the number check
-    amounts: list[Amount] = field(default_factory=list)  # every money figure the text shows, named
+    amounts: list[Amount] = field(default_factory=list)  # every figure the text shows, named
     source: dict | None = None
 
 
@@ -355,7 +385,13 @@ class Contract:
     # its name in a planned reply, as the owner understands it ("recording a payment"; FIGURES for an operation that
     # gives figures or reports); empty: its name in words
     planned_name: str = ""
-    amounts: tuple[str, ...] = ()  # the names (AMOUNT_WHAT) its results' or answers' amounts may carry
+    amounts: tuple[str, ...] = ()  # the names its results' or answers' amounts may carry; each matches AMOUNT_NAME
+
+    def __post_init__(self) -> None:
+        for name in self.amounts:
+            if not AMOUNT_NAME.match(name):
+                raise ValueError(f"contract {self.name} declares amount name {name!r}: a name is lowercase "
+                                 f"letters, digits and underscores, starts with a letter, at most 40 characters")
 
     def tool_schema(self) -> dict:
         schema = _inline_refs(self.input_model.model_json_schema())

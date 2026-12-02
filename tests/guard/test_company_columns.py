@@ -32,6 +32,10 @@ GLOBAL_TABLES = frozenset({
     "erpclaw_books",
     # the one-row books id (core/db.py:204-215)
     "books_identity",
+    # the account roles as data: the role catalogue is per installation, one owner for
+    # each role; the link from an account to its role stays on the company's own account row, so each
+    # company still picks its own account for a role
+    "account_role",
 })
 
 

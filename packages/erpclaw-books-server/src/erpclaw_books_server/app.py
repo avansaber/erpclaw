@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import re
 import sys
@@ -20,7 +21,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 import uvicorn
-from erpclaw_core import approvals, db, door, files, grants, plugins, principals
+from erpclaw_core import approvals, connector_keys, db, door, files, grants, plugins, principals
 from erpclaw_core.common import Refusal
 from erpclaw_core.plugins import REGISTRY
 from mcp.server.auth.provider import AccessToken
@@ -274,18 +275,31 @@ def build_app(engine, *, settings: Settings | None = None,
                     engine=engine, due_state=due_state)
 
 
-def prepare(*, for_start: bool = False) -> BuiltApp:
+def prepare(*, for_start: bool = False, connector_keys_fd: int | None = None) -> BuiltApp:
     """Run the start checks in order, then build the server.
 
     For a real start (``for_start``) in the open mode, mint the open-mode
     token of the start and write it to its 0600 file before the server
     listens. A check (``--check``) mints nothing and writes nothing.
+
+    For a real start with ``connector_keys_fd``, read the one connector-keys
+    document from the descriptor right after the plugins load, close it, and
+    keep the keys in memory only. A check takes no connector keys.
     """
+    if connector_keys_fd is not None and not for_start:
+        raise StartupRefused("A check takes no connector keys.")
     resolved = settings_mod.load()
     try:
         plugins.load_plugins()
     except Exception as exc:
         raise StartupRefused(one_line(exc)) from None
+    if connector_keys_fd is not None:
+        try:
+            connector_keys.install(connector_keys.read_keys_from_fd(connector_keys_fd))
+        except connector_keys.KeysUnreadable as exc:
+            raise StartupRefused(str(exc)) from None
+        except connector_keys.KeysInvalid as exc:
+            raise StartupRefused(str(exc)) from None
     try:
         engine = db.make_engine()
     except (db.RoleRefused, db.ForeignBooks) as exc:
@@ -328,17 +342,47 @@ def print_check(built: BuiltApp) -> None:
     print(f"database={db.safe_url(db.database_url())}")
 
 
+USAGE = "usage: erpclaw-books-server [--check] [--connector-keys-fd N] | --print-connectors"
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Start the server, or check the start and print the settings."""
+    """Start the server, check the start and print the settings, or print the connectors."""
     args = list(sys.argv[1:] if argv is None else argv)
+    if "--print-connectors" in args:
+        if args != ["--print-connectors"]:
+            print(USAGE, file=sys.stderr)
+            return 2
+        try:
+            plugins.load_plugins()
+            document = connector_keys.connector_list()
+        except Exception as exc:
+            print(one_line(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(document))
+        return 0
     check = False
-    if args == ["--check"]:
-        check = True
-    elif args:
-        print("usage: erpclaw-books-server [--check]", file=sys.stderr)
+    keys_fd: int | None = None
+    seen_keys = False
+    i, ok = 0, True
+    while ok and i < len(args):
+        arg = args[i]
+        i += 1
+        if arg == "--check" and not check:
+            check = True
+        elif arg == "--connector-keys-fd" and not seen_keys and i < len(args):
+            seen_keys = True
+            try:
+                keys_fd = int(args[i], 10)
+            except ValueError:
+                ok = False
+            i += 1
+        else:
+            ok = False
+    if not ok:
+        print(USAGE, file=sys.stderr)
         return 2
     try:
-        built = prepare(for_start=not check)
+        built = prepare(for_start=not check, connector_keys_fd=keys_fd)
     except StartupRefused as exc:
         print(one_line(exc))
         return 2

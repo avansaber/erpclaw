@@ -34,6 +34,8 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
+
+from _opencode_tree import make_tree, remove_tree  # noqa: E402
 from test_books_results import (  # noqa: E402
     LIVE_TODAY,
     _assistant_texts,
@@ -98,21 +100,15 @@ def test_only_patch_11_and_patch_18_touch_the_read_card():
 
 @pytest.fixture(scope="module")
 def patched_tree(tmp_path_factory):
-    src = _resolve_source_dir()
     dst = tmp_path_factory.mktemp("opencode-rows-patched") / "src"
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules"),
-                    ignore_dangling_symlinks=True)
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
     pin = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
-    _run(["git", "-C", str(dst), "checkout", "--quiet", "--detach", pin])
-    _run(["git", "-C", str(dst), "reset", "--hard", "--quiet"])
-    _run(["git", "-C", str(dst), "clean", "-fdq"])
+    make_tree(dst, pin)
     patches = sorted(PATCHES.glob("*.patch"), key=lambda p: p.name)
     assert PATCH in patches
     for one in patches:
         _run(["git", "-C", str(dst), "apply", str(one)])
-    return dst
+    yield dst
+    remove_tree(dst)
 
 
 def test_columns_come_from_the_rows_keys_only(patched_tree):

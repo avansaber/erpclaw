@@ -398,6 +398,23 @@ def page_routes(engine, settings: Settings, store: CardStore,
             return JSONResponse({"error": "The server failed."}, status_code=500)
         return JSONResponse(payload)
 
+    async def api_due_work(request: Request) -> Response:
+        if not settings.open_page:
+            try:
+                person = await _who(request)
+            except Exception:
+                log.exception("who failed")
+                return JSONResponse({"error": "The server failed."}, status_code=500)
+            if person is None:
+                return JSONResponse({"error": "sign_in_needed"}, status_code=401)
+        try:
+            line = await anyio.to_thread.run_sync(
+                due_work.current_page_line, engine, settings)
+        except Exception:
+            log.exception("due-work read failed")
+            line = None
+        return JSONResponse({"line": line})
+
     async def show_waiting(request: Request) -> Response:
         if settings.open_page:
             try:
@@ -742,6 +759,7 @@ def page_routes(engine, settings: Settings, store: CardStore,
             Route("/api/me", gate(api_me), methods=["GET"]),
             Route("/waiting", gate(show_waiting), methods=["GET"]),
             Route("/api/waiting", gate(api_waiting), methods=["GET"]),
+            Route("/api/due-work", gate(api_due_work), methods=["GET"]),
             Route("/a/{token}", gate(show_page), methods=["GET"]),
             Route("/api/cards/{token}", gate(get_json), methods=["GET"]),
             Route("/api/cards/{token}/yes", gate(answer_yes), methods=["POST"]),
@@ -833,19 +851,13 @@ def exports_routes(engine, settings: Settings) -> list[Route]:
 
 
 def _render_document_pdf(engine, number: str) -> tuple[bytes, str]:
-    """One invoice's, credit note's or estimate's current PDF bytes and file
-    name, in a worker thread: rendered in memory on a read-only connection,
-    nothing stored. An unknown number refuses `invoice_unknown` or
-    `estimate_unknown`; an fpdf2 error refuses `pdf_render_failed`."""
-    import erpclaw_sales_documents.documents as documents
+    """One numbered document's current PDF bytes and file name, in a worker
+    thread: rendered in memory on a read-only connection, nothing stored. An
+    unknown series or number refuses `document_unknown`."""
+    from erpclaw_core.documents.registry import render_number
 
     with db.read_only(engine) as conn:
-        model = documents.get_document_model(company_ctx(conn), number)
-        if model["kind"] == "estimate":
-            out, _ = documents.pdf_render.render_estimate_pdf(model)
-        else:
-            out, _ = documents.pdf_render.render_invoice_pdf(model)
-        return out, documents.pdf_name(model["kind"], model["number"])
+        return render_number(company_ctx(conn), number)
 
 
 def documents_routes(engine, settings: Settings) -> list[Route]:
@@ -883,7 +895,7 @@ def documents_routes(engine, settings: Settings) -> list[Route]:
         try:
             payload, name = await anyio.to_thread.run_sync(_render_document_pdf, engine, number)
         except Refusal as refusal:
-            if refusal.code in ("invoice_unknown", "estimate_unknown"):
+            if refusal.code == "document_unknown":
                 return Response("Not found", status_code=404, media_type="text/plain")
             log.warning("document pdf refused: %s", refusal.code)
             return JSONResponse({"error": "The server failed."}, status_code=500)
