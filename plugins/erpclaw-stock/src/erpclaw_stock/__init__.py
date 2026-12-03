@@ -30,6 +30,8 @@ from .pass_through import refuse_unfilled
 from .export_files import _stock
 from .tables import TABLES
 from .opening_stock import CONTRACT as OPENING_STOCK
+from .opening_stock import (OpeningFileInput, OpeningFileOutput, make_opening_stock as make_opening_stock_fn,
+                            preview_opening_stock as preview_opening_stock_fn)
 from .write_off import CONTRACT as WRITE_OFF
 from .count_stock import CONTRACT as STOCK_COUNT
 from .cancellation import CONTRACT as CANCEL_STOCK
@@ -447,6 +449,8 @@ from . import goods_in, goods_receipts  # noqa: E402
 _BASE_SERVICES = [
     Service("plan_position_stock", "read", OpeningInput, OpeningOutput, plan_position_stock),
     Service("write_position_stock", "write", OpeningWriteInput, OpeningWritten, write_position_stock),
+    Service("preview_opening_stock", "read", OpeningFileInput, OpeningFileOutput, preview_opening_stock_fn),
+    Service("make_opening_stock", "write", OpeningFileInput, OpeningFileOutput, make_opening_stock_fn),
     Service("stock_on_hand", "read", ItemIn, OnHandOut, stock_on_hand),
     Service("choose_warehouse", "read", ChooseIn, ChooseOut, choose_warehouse),
     Service("preview_issue", "read", IssueIn, PreviewIssueOut, preview_issue),

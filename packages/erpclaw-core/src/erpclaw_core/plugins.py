@@ -41,8 +41,8 @@ log = logging.getLogger(__name__)
 
 # The plugin interface this engine offers: the manifest schema (with services, uses and the declarations), the
 # loader's refusals, Contract's fields, the service declaration and registration, call_service and
-# Ctx.register_check. The names it freezes are in tests/contracts/plugin/v1/contract_interface.json; a change that
-# breaks a plugin is a new version.
+# Ctx.register_check. The names it freezes are on the contract page (core/plugin_contract.md) and in
+# tests/contracts/plugin/v5/; a change that breaks a plugin is a new version.
 PLUGIN_CONTRACT = "plugin/5"
 GROUP = "erpclaw.plugins"
 MESSAGE_SLOTS = {"deliver_message", "send_message"}
@@ -765,6 +765,21 @@ def load_plugins() -> Registry:
     for ep in sorted(entry_points(group=GROUP), key=lambda e: e.name):
         found.append(_load_entry_point(ep))
     REGISTRY.fill(found)
+    _loaded = True
+    return REGISTRY
+
+
+def load_only(found: list[Plugin]) -> Registry:
+    """Fill the registry with the core's plugin and exactly `found`, for a process that tests one plugin.
+
+    The engine's own starts never call it.
+    """
+    global _loaded
+    if _loaded:
+        raise PluginRefused("the registry is already loaded")
+    from . import core_contracts  # core's own contracts and metrics, from code
+
+    REGISTRY.fill([core_contracts.PLUGIN, *found])
     _loaded = True
     return REGISTRY
 

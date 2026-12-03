@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import datetime as dt
-import importlib
 import json
 import re
 from dataclasses import dataclass
@@ -18,9 +17,10 @@ from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
-from erpclaw_core.declarations import ExportFile
+from erpclaw_core.declarations import AreaDecl, DocumentDecl, DueWork, ExportFile, PostingType, ToolPlace
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
+from erpclaw_core.module_registry import Joined, join_modules
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.periods import Period
 from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
@@ -32,6 +32,7 @@ from . import discounts as d
 from .declarations import (AREAS, ATTACHMENT_TYPES, DUE_WORK, OWED_SOURCES, POSTING_TYPES, RIGHTS, SERIES,
                            TOOL_AREAS)
 from . import export_files as ef
+from . import make_invoice as mi
 from . import payment_services as ps
 from . import quote_convert as qc
 from . import recurring as rec
@@ -181,110 +182,208 @@ from .payments import (
 )
 
 
-# The registration finds the split modules, as `erpclaw_reports` finds its
-# builders (`erpclaw_reports/__init__.py:51-55`): each split module defines
-# CONTRACTS (and invoices defines METRICS); the dicts below collect them by
-# name, and PLUGIN below picks them in the original registration order.
-_SPLIT_MODULES = ("invoices", "payments", "orders", "credit_notes", "addresses")
-_FOUND: dict = {}
-for _mod_name in _SPLIT_MODULES:
-    _FOUND[_mod_name] = importlib.import_module("erpclaw_sales." + _mod_name)
+# ---------------------------------------------------------------- registration by module
+# The core's join imports each module of this package in name order, as `erpclaw_reports` finds its builders
+# (`erpclaw_reports/__init__.py`), and hands over the CONTRACTS, SERVICES and METRICS each module gives and its
+# DECLARES dict. Today's contracts, metrics and services keep their place and order below, picked by name; what a
+# module gives beyond them joins after them, so a new module registers without a change here. The recurring runs
+# and the reminders give one due-work service under one name, registered once (`rem.SERVICES`), so the join
+# leaves that name out.
+_PARTS = ("CONTRACTS", "SERVICES", "METRICS")
+_SHARED_SERVICES = frozenset({rem.DUE_WORK.name})
 
-_CONTRACTS_BY_NAME: dict = {}
-_METRICS_BY_NAME: dict = {}
-for _mod_name in _SPLIT_MODULES:
-    _mod = _FOUND[_mod_name]
-    for _c in getattr(_mod, "CONTRACTS", []):
-        _CONTRACTS_BY_NAME[_c.name] = _c
-    for _m in getattr(_mod, "METRICS", []):
-        _METRICS_BY_NAME[_m.name] = _m
+# Today's manifest declarations; the modules' DECLARES join them key by key.
+_BASE_USES = (["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_quotes.invoice_estimate",
+               "sales_quotes.reopen_estimate", "sales_documents.render_pdf?"]
+              # optional: sales loads, and sells services, without the stock plugin (a stock item then gets the
+              # planned reply)
+              + [f"stock.{name}?" for name in ("stock_on_hand", "choose_warehouse", "preview_issue", "issue",
+                                                "preview_return", "return_in", "preview_reverse",
+                                                "reverse_movements")]
+              + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "currency.lookup_rate?", "currency.convert?",
+                 "bank.default_account?", "bank.unlink_voucher?"])
+_BASE_VOUCHER_TYPES = ["sales_invoice", "sales_payment", "sales_delivery", "sales_credit_note", "sales_discount",
+                       "sales_write_off", "sales_refund"]
+_BASE_CONTRACT_EFFECTS = {
+    "create_invoice": "write", "submit_invoice": "write", "record_payment": "write",
+    "cancel_invoice": "write", "reverse_payment": "write", "create_sales_order": "write",
+    "deliver_order": "write", "create_credit_note": "write", "apply_invoice_discount": "write",
+    "write_off_invoice": "write", "refund_customer": "write", "email_invoice": "write",
+    "convert_estimate": "write", "list_invoices": "read",
+    "attach_files": "write", "remove_attachment": "write", "list_attachments": "read",
+    "email_estimate": "write", "set_billing_address": "write",
+    "create_recurring_invoice": "write", "change_recurring_invoice": "write",
+    "pause_recurring_invoice": "write", "resume_recurring_invoice": "write",
+    "end_recurring_invoice": "write", "skip_recurring_run": "write",
+    "list_recurring_invoices": "read", "list_due_invoices": "read",
+    "make_due_invoices": "write",
+    "set_reminder_plan": "write", "stop_reminders": "write", "resume_reminders": "write",
+    "list_due_reminders": "read", "send_due_reminders": "write",
+    "send_payment_reminder": "write"}
 
-
-MANIFEST = Manifest(
-    name="sales", version="0.0.6", publisher=PUBLISHER, distribution="erpclaw-sales", licence="GPL-3.0-only",
-    source=Source(repository="workspace", commit="workspace"), engine=">=0.0.2", after_core_revision="0019",
-    depends={"sales_quotes": ">=0.0.1"}, conflicts=[],
-    owned_tables=["customer_opening_allocation", "sales_invoice", "sales_invoice_line", "sales_payment", "sales_payment_allocation",
-                  "sales_invoice_discount", "sales_write_off", "sales_refund", "sales_refund_allocation",
-                  "sales_recurring", "sales_recurring_line", "sales_recurring_run",
-                  "sales_reminder_plan", "sales_reminder_stop", "sales_reminder",
-                  "sales_customer_address",
-                  *[tbl.name for tbl in t.STOCK_TABLES]],
-    contracts={"create_invoice": "write", "submit_invoice": "write", "record_payment": "write",
-               "cancel_invoice": "write", "reverse_payment": "write", "create_sales_order": "write",
-               "deliver_order": "write", "create_credit_note": "write", "apply_invoice_discount": "write",
-               "write_off_invoice": "write", "refund_customer": "write", "email_invoice": "write",
-               "convert_estimate": "write", "list_invoices": "read",
-               "attach_files": "write", "remove_attachment": "write", "list_attachments": "read",
-               "email_estimate": "write", "set_billing_address": "write",
-               "create_recurring_invoice": "write", "change_recurring_invoice": "write",
-               "pause_recurring_invoice": "write", "resume_recurring_invoice": "write",
-               "end_recurring_invoice": "write", "skip_recurring_run": "write",
-               "list_recurring_invoices": "read", "list_due_invoices": "read",
-               "make_due_invoices": "write",
-               "set_reminder_plan": "write", "stop_reminders": "write", "resume_reminders": "write",
-               "list_due_reminders": "read", "send_due_reminders": "write",
-               "send_payment_reminder": "write"},
-    calls=[], slots={},
-    voucher_types=["sales_invoice", "sales_payment", "sales_delivery", "sales_credit_note", "sales_discount",
-                   "sales_write_off", "sales_refund"],
-    attachment_types=ATTACHMENT_TYPES,
-    owed_sources=OWED_SOURCES,
-    capabilities=Capabilities(network=[], files=[]),
-    metrics=["sales", "top_customers", "invoice_count", "open_invoice_count"],
-    # optional: sales loads, and sells services, without the stock plugin (a stock item then gets the planned reply)
-    uses=["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_quotes.invoice_estimate",
-          "sales_quotes.reopen_estimate", "sales_documents.render_pdf?"]
-    + [f"stock.{name}?" for name in ("stock_on_hand", "choose_warehouse", "preview_issue", "issue", "preview_return",
-                                      "return_in", "preview_reverse", "reverse_movements")]
-    + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "currency.lookup_rate?", "currency.convert?",
-       "bank.default_account?", "bank.unlink_voucher?"],
-    services=[ServiceDecl(name=s.name, effect=s.effect) for s in REPORT_SERVICES]
-    + [ServiceDecl(name=s.INVOICE_TAX.name, effect=s.INVOICE_TAX.effect)]
-    # the daily timer's one read: recurring runs and payment reminders under the same name (the
-    # combined due_work service; with no reminder due it answers exactly the recurring runs)
-    + [ServiceDecl(name=sv.name, effect=sv.effect) for sv in rem.SERVICES]
-    + [ServiceDecl(name=VOUCHER_NUMBERS.name, effect=VOUCHER_NUMBERS.effect)]
-    + [ServiceDecl(name=sv.name, effect=sv.effect) for sv in ps.SERVICES],
-    plugin_contract="plugin/5", tier="default", areas=AREAS, tool_areas=TOOL_AREAS, series=SERIES,
-    posting_types=POSTING_TYPES, rights=RIGHTS, due_work=DUE_WORK,
-    export_files=["invoices.csv", "invoice_lines.csv", "payments.csv", "allocations.csv"],
-)
+# The declarations keys a module's DECLARES may give: the lists are joined, each entry once (an area by its key, a
+# document by its kind, a due-work kind by its service); the maps are merged, each name once.
+_LISTS = {"uses": None, "areas": "key", "documents": "kind", "due_work": "service", "attachment_types": None,
+          "approval_amounts": None, "series": None, "voucher_types": None}
+_MAPS = ("tool_areas", "rights", "posting_types")
+_BASE_DECLARED = {"uses": _BASE_USES, "areas": AREAS, "documents": [], "due_work": DUE_WORK,
+                  "attachment_types": ATTACHMENT_TYPES, "approval_amounts": [], "series": SERIES,
+                  "voucher_types": _BASE_VOUCHER_TYPES, "tool_areas": TOOL_AREAS, "rights": RIGHTS,
+                  "posting_types": POSTING_TYPES}
+# The manifest's own type of each declared entry: a module may give it as any object with the same fields.
+_ENTRY_TYPES = {"areas": AreaDecl, "documents": DocumentDecl, "due_work": DueWork, "tool_areas": ToolPlace,
+                "posting_types": PostingType}
 
 
-PLUGIN = Plugin(
-    manifest=MANIFEST, kind="business-module",
-    contracts=[
-        _CONTRACTS_BY_NAME["create_invoice"],
-        _CONTRACTS_BY_NAME["submit_invoice"],
-        _CONTRACTS_BY_NAME["record_payment"],
-        _CONTRACTS_BY_NAME["cancel_invoice"],
-        _CONTRACTS_BY_NAME["reverse_payment"],
-        _CONTRACTS_BY_NAME["create_sales_order"],
-        _CONTRACTS_BY_NAME["deliver_order"],
-        _CONTRACTS_BY_NAME["create_credit_note"],
+def _entry(key: str, value):
+    """A declared entry in the manifest's own type for its key."""
+    kind = _ENTRY_TYPES.get(key)
+    if kind is None or isinstance(value, kind):
+        return value
+    return kind.model_validate(value, from_attributes=True)
+
+
+def _joined_list(key: str, base: list, declares: dict) -> list:
+    """The base list with the modules' entries of the key; an entry given twice is an import error."""
+    joined = list(base)
+    ident = _LISTS[key]
+    seen = {getattr(entry, ident) if ident else entry for entry in joined}
+    for entry in declares.get(key, ()):
+        entry = _entry(key, entry)
+        name = getattr(entry, ident) if ident else entry
+        if name in seen:
+            raise ImportError(f"sales: {key} {name!r} is declared a second time")
+        seen.add(name)
+        joined.append(entry)
+    return joined
+
+
+def _joined_map(key: str, base: dict, declares: dict) -> dict:
+    """The base map with the modules' entries of the key; a name given twice is an import error."""
+    joined = dict(base)
+    for name, value in declares.get(key, {}).items():
+        if name in joined:
+            raise ImportError(f"sales: {key} {name!r} is declared a second time")
+        joined[name] = _entry(key, value)
+    return joined
+
+
+def _joined_parts(base: list, found: list, part: str) -> list:
+    """Today's entries of a part, then each other entry the modules give. An entry today's list holds keeps its
+    place; another entry under a name already registered is an import error."""
+    joined = list(base)
+    placed: dict = {}
+    for entry in joined:
+        if entry.name in placed:
+            raise ImportError(f"sales: {part} {entry.name!r} is registered a second time")
+        placed[entry.name] = entry
+    for entry in found:
+        if entry.name in placed:
+            if placed[entry.name] is not entry:
+                raise ImportError(f"sales: {part} {entry.name!r} is registered a second time")
+            continue
+        placed[entry.name] = entry
+        joined.append(entry)
+    return joined
+
+
+def _collect(gathered: Joined | None = None) -> dict:
+    """Today's contracts, metrics, services and declarations, joined with what each module of the package gives.
+
+    A module's contract or service that today's registration already names keeps today's place; each other one
+    follows today's, in module name order. The DECLARES keys that are manifest fields join today's values; a key
+    given twice for one name is an import error.
+    """
+    joined = gathered if gathered is not None else join_modules(
+        "erpclaw_sales", registered=_SHARED_SERVICES, parts=_PARTS)
+    by_name = {c.name: c for c in joined.contracts}
+    metrics_by_name = {mt.name: mt for mt in joined.parts.get("METRICS", ())}
+    contracts = _joined_parts([
+        by_name["create_invoice"],
+        by_name["submit_invoice"],
+        by_name["record_payment"],
+        by_name["cancel_invoice"],
+        by_name["reverse_payment"],
+        by_name["create_sales_order"],
+        by_name["deliver_order"],
+        by_name["create_credit_note"],
         d.CONTRACT,
         wo.CONTRACT,
         rf.CONTRACT,
         em.CONTRACT,
         em.ESTIMATE_CONTRACT,
-        _CONTRACTS_BY_NAME["set_billing_address"],
+        by_name["set_billing_address"],
         qc.CONTRACT,
         *at.CONTRACTS,
-        _CONTRACTS_BY_NAME["list_invoices"],
+        by_name["list_invoices"],
         *rec.CONTRACTS,
         *rem.CONTRACTS,
-    ],
-    metrics=[
-        _METRICS_BY_NAME["sales"],
-        _METRICS_BY_NAME["top_customers"],
-        _METRICS_BY_NAME["invoice_count"],
+    ], joined.contracts, "contract")
+    metrics = _joined_parts([
+        metrics_by_name["sales"],
+        metrics_by_name["top_customers"],
+        metrics_by_name["invoice_count"],
         OPEN_INVOICE_COUNT,
-    ],
-    services=[*REPORT_SERVICES, s.INVOICE_TAX, *rem.SERVICES, VOUCHER_NUMBERS, *ps.SERVICES],
-    exports=[ExportFile("invoices", "invoices.csv", 60, ef._invoices),
-             ExportFile("invoices", "invoice_lines.csv", 61, ef._invoice_lines),
-             ExportFile("payments", "payments.csv", 70, ef._payments),
-             ExportFile("payments", "allocations.csv", 71, ef._allocations)],
-)
+    ], list(metrics_by_name.values()), "metric")
+    services = _joined_parts([*REPORT_SERVICES, s.INVOICE_TAX, *rem.SERVICES, VOUCHER_NUMBERS,
+                              mi.PREVIEW_MAKE_INVOICE, mi.MAKE_INVOICE, mi.INVOICE_STATE, *ps.SERVICES],
+                             joined.services, "service")
+    effects = dict(_BASE_CONTRACT_EFFECTS)
+    for contract in contracts:
+        effects.setdefault(contract.name, contract.effect)
+    declared = {key: _joined_list(key, _BASE_DECLARED[key], joined.declares) for key in _LISTS}
+    declared.update({key: _joined_map(key, _BASE_DECLARED[key], joined.declares) for key in _MAPS})
+    return {"contracts": contracts, "metrics": metrics, "services": services, "contract_effects": effects,
+            **declared}
+
+
+_COLLECTED = _collect()
+
+
+def _manifest(collected: dict) -> Manifest:
+    return Manifest(
+        name="sales", version="0.0.6", publisher=PUBLISHER, distribution="erpclaw-sales", licence="GPL-3.0-only",
+        source=Source(repository="workspace", commit="workspace"), engine=">=0.0.2", after_core_revision="0019",
+        depends={"sales_quotes": ">=0.0.1"}, conflicts=[],
+        owned_tables=["customer_opening_allocation", "sales_invoice", "sales_invoice_line", "sales_payment",
+                      "sales_payment_allocation",
+                      "sales_invoice_discount", "sales_write_off", "sales_refund", "sales_refund_allocation",
+                      "sales_recurring", "sales_recurring_line", "sales_recurring_run",
+                      "sales_reminder_plan", "sales_reminder_stop", "sales_reminder",
+                      "sales_customer_address",
+                      *[tbl.name for tbl in t.STOCK_TABLES]],
+        contracts=collected["contract_effects"],
+        calls=[], slots={},
+        voucher_types=collected["voucher_types"],
+        attachment_types=collected["attachment_types"],
+        owed_sources=OWED_SOURCES,
+        capabilities=Capabilities(network=[], files=[]),
+        metrics=[mt.name for mt in collected["metrics"]],
+        uses=collected["uses"],
+        # the daily timer's one read: recurring runs and payment reminders under the same name (the combined
+        # due_work service; with no reminder due it answers exactly the recurring runs)
+        services=[ServiceDecl(name=sv.name, effect=sv.effect) for sv in collected["services"]],
+        plugin_contract="plugin/5", tier="default", areas=collected["areas"], tool_areas=collected["tool_areas"],
+        series=collected["series"], posting_types=collected["posting_types"], rights=collected["rights"],
+        due_work=collected["due_work"], documents=collected["documents"],
+        approval_amounts=collected["approval_amounts"],
+        export_files=["invoices.csv", "invoice_lines.csv", "payments.csv", "allocations.csv"],
+    )
+
+
+def _plugin(manifest: Manifest, collected: dict) -> Plugin:
+    return Plugin(
+        manifest=manifest, kind="business-module",
+        contracts=collected["contracts"],
+        metrics=collected["metrics"],
+        services=collected["services"],
+        exports=[ExportFile("invoices", "invoices.csv", 60, ef._invoices),
+                 ExportFile("invoices", "invoice_lines.csv", 61, ef._invoice_lines),
+                 ExportFile("payments", "payments.csv", 70, ef._payments),
+                 ExportFile("payments", "allocations.csv", 71, ef._allocations)],
+    )
+
+
+MANIFEST = _manifest(_COLLECTED)
+PLUGIN = _plugin(MANIFEST, _COLLECTED)
 PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Sales", "Invoices, payments, sales orders, deliveries and credit notes.", ""

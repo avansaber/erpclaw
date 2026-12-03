@@ -42,6 +42,8 @@ class OpenInvoiceRow(ServiceModel):
     currency: str  # the invoice's own currency: `outstanding` is in it
     outstanding: str
     functional_outstanding: str  # the same open amount in books money
+    original_date: dt.date | None = None  # an opening invoice's own date
+    old_number: str | None = None  # its number in the old books
 
 
 class OpenCreditRow(ServiceModel):
@@ -196,6 +198,8 @@ def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
                 "currency": row["currency"] or ctx.currency,
                 "outstanding": format(outstanding, "f"),
                 "functional_outstanding": format(functional_outstanding, "f"),
+                "original_date": row["original_date"].isoformat() if row.get("original_date") else None,
+                "old_number": row.get("old_number"),
             }
         )
 
@@ -258,7 +262,8 @@ def income_by_customer_fn(ctx: Ctx, inp: IncomeIn) -> dict:
 
     Invoiced counts submitted, partly paid and paid invoices in the period at
     their books totals (a foreign invoice at its functional total); a credited
-    invoice stays out of invoiced. Credit notes in the period count in full
+    invoice stays out of invoiced, and an opening invoice is no income of the
+    period. Credit notes in the period count in full
     (they are in books money). Customers with neither stay out.
     """
     inv = (
@@ -267,6 +272,7 @@ def income_by_customer_fn(ctx: Ctx, inp: IncomeIn) -> dict:
         .where(
             t.invoice.c.company_id == ctx.company_id,
             t.invoice.c.status.in_(OPEN_INCOME),
+            t.invoice.c.opening.is_(False),
             t.invoice.c.posting_date >= inp.start,
             t.invoice.c.posting_date <= inp.end,
         )

@@ -43,6 +43,7 @@ from .company_contracts import (SET_UP_COMPANY, SET_COMPANY_PROFILE, SETUP, SET_
                                 _setup_currencies, _setup_plan, _year_text, preview_set_up, read_set_set_up,
                                 commit_set_up, SetCompanyProfile, PROFILE_COLUMNS, _profile_plan,
                                 preview_company_profile, read_set_company_profile, commit_company_profile)
+from .company_logo import SET_COMPANY_LOGO
 from .item_contracts import (ADD_ITEM, LIST_ITEMS, CHANGE_ITEM, Price, _no_float, _price_question, AddItem,
                              _item_kind_unit, _item_plan, _stock_setup_call, _item_stock_plan, preview_add_item,
                              read_set_add_item, commit_add_item, ChangeItem, list_items)
@@ -791,6 +792,7 @@ MANIFEST = Manifest(
     depends={}, conflicts=[], owned_tables=[],  # core's tables carry the "core" owner mark (models.py)
     contracts={"get_metric": "read", "list_customers": "read", "list_suppliers": "read", "list_items": "read",
                "set_up_company": "write", "consent_hosted_model": "write", "set_company_profile": "write",
+               "set_company_logo": "write",
                "add_customer": "write", "add_supplier": "write",
                "add_cash_account": "write", "add_item": "write", "change_customer": "write",
                "change_supplier": "write", "change_item": "write", "resend_message": "write", "add_person": "write",
@@ -825,6 +827,7 @@ PLUGIN = Plugin(
                              no_date_reason={"en": "Choosing a hosted model posts nothing."}),
                SET_UP_COMPANY,
                SET_COMPANY_PROFILE,
+               SET_COMPANY_LOGO,
                ADD_CUSTOMER,
                ADD_SUPPLIER,
                WriteContract("add_cash_account", "core", "write",
@@ -863,5 +866,5 @@ PLUGIN = Plugin(
                ADD_DIMENSION_KIND, ADD_DIMENSION_VALUE, FREEZE_DIMENSION_VALUE, LIST_DIMENSIONS,
                LIST_TAGGED_LINES, ADD_UNIT, SET_ITEM_UNITS],
     metrics=[RECEIVABLES, PAYABLES, PROFIT, UNPAID_BILLS],
-    services=list(supplier_payment_service.SERVICES),
+    services=[*supplier_payment_service.SERVICES, *opening_position.SERVICES],
 )

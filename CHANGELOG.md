@@ -2,6 +2,23 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.2 (2026-12-03)
+
+### Added
+
+- Moving in from your old books: you can bring your chart of accounts, customers, suppliers and items in from CSV files (a spreadsheet, or an export from your old accounting program), then your open invoices and bills, your opening stock and your opening balances from a trial balance. Each file is read back by its name and its columns are matched before anything is recorded. At the end, a check compares each account, the open items and the stock with the source, and you sign the move off.
+- A sales order can be changed before anything is delivered: its lines, its delivery date or its discount. Each change keeps the order's number and adds a new revision, so the earlier version stays on record.
+- A sales order can be cancelled before anything is delivered.
+- A sales order can carry a discount, as a percent or an amount; the invoices made from it take their share.
+- A customer can have a shipping address beside the billing address, and a sales order keeps it.
+- You can attach files to a sales order and to a delivery note, as to an invoice or a quote.
+- The order confirmation and the delivery note are documents you can open, send and keep, like the invoice.
+- For people who write plugins: a test kit (`erpclaw-plugin-kit`) that checks one plugin by itself, from its manifest to switching it off and on with data.
+- You can set the role of an account with a card.
+- Units of measure: you can add a unit with its factor to the base unit of its kind, and give an item its stock, buying and selling units.
+- A supplier's full details in one read: its record, payment days, hold and bank accounts; and you can set a supplier's bank account under a label.
+- Your company logo on your documents: set it from an uploaded PNG or JPEG file with a card, or take it off.
+
 ## 3.1 (2026-12-02)
 
 ### Added

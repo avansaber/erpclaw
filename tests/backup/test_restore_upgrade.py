@@ -81,10 +81,16 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # sales_0015 adds columns to the invoice and its lines with keys to core
 # 0001's account and core 0011's dimension set, so it keeps sales_0014's
 # core 0019;
+# sales_0016 adds the order's revisions, its cancel and its ship-to address
+# with keys to core 0001's currency and the sales tables, so it keeps
+# sales_0015's core 0019;
 # stock_0004 only rebuilds checks, so it keeps stock_0003's core 0004.
 # stock_0005 only adds stock tables and columns with keys to core 0001's
 # company and currency, core 0004's item and the early stock tables, so it
 # keeps stock_0004's core 0004.
+# stock_0006 only adds stock tables with keys to core 0001's company,
+# currency and account, core 0004's item and the early stock tables, and
+# rebuilds two entry checks, so it keeps stock_0005's core 0004.
 # Kept here because backup_support.py is not changed here; the
 # coverage test below proves the union is complete.
 PLUGIN_MINIMUM_CORE_EXTRA = {
@@ -99,8 +105,10 @@ PLUGIN_MINIMUM_CORE_EXTRA = {
     "sales_0013": "0019",
     "sales_0014": "0019",
     "sales_0015": "0019",
+    "sales_0016": "0019",
     "stock_0004": "0004",
     "stock_0005": "0004",
+    "stock_0006": "0004",
 }
 
 

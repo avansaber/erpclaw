@@ -1,0 +1,14 @@
+[project]
+name = "tip-jar"
+version = "1.1.0"
+description = "An example tip jar plugin, kept outside the engine to prove the contract"
+license = "MIT"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+tip_jar = "tip_jar:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

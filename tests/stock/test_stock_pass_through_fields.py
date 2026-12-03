@@ -1,6 +1,7 @@
 """Every pass-through field on every seam is refused with `stock_field_unsupported` (its field and, on a service
 with lines, its 1-based line) before any read or any other refusal, and nothing is written; the same call without
-the field works as before."""
+the field works as before. The lot, the expiry, the unit and the expired-lot tick are read by stock, so they are no
+pass-through field any more."""
 from __future__ import annotations
 
 from datetime import date
@@ -66,44 +67,27 @@ def return_head(books):
 
 CASES = [
     # (service, input model, field, value, line or None)
-    ("preview_issue", IssueIn, "lot", "L-7", 1),
     ("preview_issue", IssueIn, "serial", "S-9", 1),
-    ("preview_issue", IssueIn, "use_expired_lot", True, 1),
     ("preview_issue", IssueIn, "reservation", "RSV-1", 1),
-    ("issue", IssueIn, "lot", "L-7", 1),
     ("issue", IssueIn, "serial", "S-9", 1),
-    ("issue", IssueIn, "use_expired_lot", True, 1),
     ("issue", IssueIn, "reservation", "RSV-1", 1),
-    ("preview_return", ReturnIn, "lot", "L-7", None),
     ("preview_return", ReturnIn, "serial", "S-9", None),
-    ("return_in", ReturnIn, "lot", "L-7", None),
     ("return_in", ReturnIn, "serial", "S-9", None),
-    ("choose_warehouse", ChooseIn, "lot", "L-7", None),
     ("choose_warehouse", ChooseIn, "serial", "S-9", None),
-    ("preview_receive", ReceiveInput, "lot", "L-7", 1),
     ("preview_receive", ReceiveInput, "serial", "S-9", 1),
-    ("preview_receive", ReceiveInput, "expiry", "2027-01-01", 1),
-    ("preview_receive", ReceiveInput, "unit", "box", 1),
     ("preview_receive", ReceiveInput, "bin", "B-1", 1),
     ("preview_receive", ReceiveInput, "scan", "890123", 1),
     ("preview_receive", ReceiveInput, "first_serial", "S-100", 1),
     ("preview_receive", ReceiveInput, "serial_count", "12", 1),
-    ("receive_in", ReceiveInput, "lot", "L-7", 1),
     ("receive_in", ReceiveInput, "serial", "S-9", 1),
-    ("receive_in", ReceiveInput, "expiry", "2027-01-01", 1),
-    ("receive_in", ReceiveInput, "unit", "box", 1),
     ("receive_in", ReceiveInput, "bin", "B-1", 1),
     ("receive_in", ReceiveInput, "scan", "890123", 1),
     ("receive_in", ReceiveInput, "first_serial", "S-100", 1),
     ("receive_in", ReceiveInput, "serial_count", "12", 1),
-    ("preview_return_out", ReturnOutInput, "lot", "L-7", None),
     ("preview_return_out", ReturnOutInput, "serial", "S-9", None),
-    ("preview_return_out", ReturnOutInput, "unit", "box", None),
     ("preview_return_out", ReturnOutInput, "bin", "B-1", None),
     ("preview_return_out", ReturnOutInput, "scan", "890123", None),
-    ("return_out", ReturnOutInput, "lot", "L-7", None),
     ("return_out", ReturnOutInput, "serial", "S-9", None),
-    ("return_out", ReturnOutInput, "unit", "box", None),
     ("return_out", ReturnOutInput, "bin", "B-1", None),
     ("return_out", ReturnOutInput, "scan", "890123", None),
 ]
@@ -158,11 +142,11 @@ def test_line_number_points_at_the_set_line(books, service, model, line_builder)
 
 
 @pytest.mark.parametrize("service,model,raw", [
-    ("preview_issue", IssueIn, {"item": "missing", "warehouse": "missing", "qty": "1", "lot": "L-7"}),
+    ("preview_issue", IssueIn, {"item": "missing", "warehouse": "missing", "qty": "1", "serial": "S-9"}),
     ("preview_receive", ReceiveInput, {"item": "missing", "qty": "0", "rate": "2.00", "bin": "B-1"}),
     ("preview_return_out", ReturnOutInput, {"original": {"voucher": "missing", "line": 9}, "qty": "1",
                                             "scan": "890123"}),
-    ("preview_return", ReturnIn, {"original": {"voucher": "missing", "line": 9}, "qty": "1", "lot": "L-7"}),
+    ("preview_return", ReturnIn, {"original": {"voucher": "missing", "line": 9}, "qty": "1", "serial": "S-9"}),
     ("choose_warehouse", ChooseIn, {"item": "missing", "qty": "1", "serial": "S-9"}),
 ])
 def test_field_refusal_runs_before_any_other_refusal(books, service, model, raw):
@@ -202,13 +186,18 @@ def test_unset_fields_pass_and_the_calls_work(books):
 
 
 def test_refuse_unfilled_skips_allowed_unset_and_unknown_keys():
-    refuse_unfilled({"lot": "L-7"}, {"lot"})
+    refuse_unfilled({"serial": "S-9"}, {"serial"})
     refuse_unfilled({"lot": "", "serial": None, "expiry": None, "use_expired_lot": False}, ())
     refuse_unfilled({"qty": "1"}, ())
     refuse_unfilled({}, ())
     with pytest.raises(Refusal) as caught:
-        refuse_unfilled({"bin": "B-1", "lot": "L-7"}, ())
-    assert (caught.value.code, caught.value.data) == ("stock_field_unsupported", {"field": "lot"})
+        refuse_unfilled({"bin": "B-1", "serial": "S-9"}, ())
+    assert (caught.value.code, caught.value.data) == ("stock_field_unsupported", {"field": "serial"})
     with pytest.raises(Refusal) as caught:
         refuse_unfilled({"bin": "B-1"}, (), line=3)
     assert caught.value.data == {"field": "bin", "line": 3}
+
+
+def test_lots_expiry_units_and_the_tick_are_read_not_refused():
+    assert {"lot", "expiry", "unit", "use_expired_lot"}.isdisjoint(FIELDS)
+    refuse_unfilled({"lot": "L-7", "expiry": "2027-01-01", "unit": "box", "use_expired_lot": True}, ())

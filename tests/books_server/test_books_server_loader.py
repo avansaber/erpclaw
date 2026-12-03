@@ -33,9 +33,8 @@ TODAYS_TOOLS = ("A read tool answers at once. A change tool prepares a card, "
 LOADER_SENTENCES = ("Some tools are not loaded: load_tools names them, and you load one "
                     "before you call it. Say that no tool fits only when your tool list, "
                     "load_tools and switch_on_plugin all have nothing for what the person asks.")
-QUOTES = ["create_estimate", "change_estimate", "get_estimate", "list_estimates",
-          "email_estimate", "convert_estimate", "get_estimate_document", "create_sales_order",
-          "deliver_order"]
+QUOTES = list(next(tools for key, _purpose, tools in areas.AREAS
+                   if key == "quotes_orders"))
 SETUP_FIELDS = {"name": "Stark Manufacturing", "currency": "USD",
                 "fiscal_year_start_month": 1, "date_order": "MDY", "time_zone": "UTC"}
 

@@ -129,11 +129,17 @@ entry = Table(
     UniqueConstraint("reverses_entry_id", name="uq_stock_entry_reversed_once"),
     CheckConstraint("seq > 0", name="ck_stock_entry_seq"),
     CheckConstraint("line_no > 0", name="ck_stock_entry_line"),
-    CheckConstraint("direction in ('in','out')", name="ck_stock_entry_direction"),
+    CheckConstraint("direction in ('in','out','adj')", name="ck_stock_entry_direction"),
     CheckConstraint("(unit is null) = (unit_qty is null)", name="ck_stock_entry_unit"),
     CheckConstraint(qty_check("unit_qty"), name="ck_stock_entry_unit_qty"),
     CheckConstraint("(serial_id is null or qty = '1')", name="ck_stock_entry_serial"),
-    *_qty("stock_ledger_entry", "qty"),
+    CheckConstraint("(direction = 'adj' AND qty = '0') OR (direction <> 'adj' AND " + rate_check("qty") + ")",
+                    name="ck_stock_ledger_entry_qty_positive"),
+    CheckConstraint(qty_check("qty"), name="ck_stock_ledger_entry_qty_canonical"),
+    # a value-only entry: no quantity, a value above zero, against the receipt entry it revalues
+    CheckConstraint("direction <> 'adj' OR (qty = '0' AND against_entry_id IS NOT NULL AND " +
+                    sign_check("value", "positive") + ")",
+                    name="ck_stock_entry_adj"),
     CheckConstraint(qty_check("qty_after"), name="ck_stock_ledger_entry_qty_after"),
     *_value("stock_ledger_entry", "value"),
     *_value("stock_ledger_entry", "value_after"),
@@ -445,8 +451,134 @@ category_item = Table(
     UniqueConstraint("category_id", "item_id", name="uq_stock_category_item_pair"),
 )
 
+# Reservations: stock promised to an order, a job or a named need. Available is on hand less the open
+# reservations; what is used or freed comes from the use and release rows, never from a status column. The
+# order number is the sales order's number as text; stock keeps no reference to the sales order row.
+reservation = Table(
+    "stock_reservation", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("number", String(40), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("warehouse_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    Column("purpose", String(200), nullable=False),
+    Column("order_number", String(40), nullable=True),
+    Column("wanted_date", Date, nullable=True),
+    Column("operation_key", String(36), nullable=False),
+    Column("created_by", String(100), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_reservation_item"),
+    ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_reservation_warehouse"),
+    UniqueConstraint("company_id", "id", name="uq_stock_reservation_company_id"),
+    UniqueConstraint("company_id", "number", name="uq_stock_reservation_number"),
+    UniqueConstraint("operation_key", name="uq_stock_reservation_operation_key"),
+    CheckConstraint("purpose <> ''", name="ck_stock_reservation_purpose"),
+    *_qty("stock_reservation", "qty"),
+)
+
+# What an issue took from a reservation: one row per issue entry, so an entry uses a reservation once.
+reservation_use = Table(
+    "stock_reservation_use", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("reservation_id", String(36), nullable=False),
+    Column("entry_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "reservation_id"], ["stock_reservation.company_id", "stock_reservation.id"],
+                         name="fk_stock_reservation_use_reservation"),
+    ForeignKeyConstraint(["company_id", "entry_id"], ["stock_ledger_entry.company_id", "stock_ledger_entry.id"],
+                         name="fk_stock_reservation_use_entry"),
+    UniqueConstraint("company_id", "id", name="uq_stock_reservation_use_company_id"),
+    UniqueConstraint("entry_id", name="uq_stock_reservation_use_entry"),
+    *_qty("stock_reservation_use", "qty"),
+)
+
+# What the owner freed back from a reservation, by card.
+reservation_release = Table(
+    "stock_reservation_release", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("reservation_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    Column("operation_key", String(36), nullable=False),
+    Column("created_by", String(100), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "reservation_id"], ["stock_reservation.company_id", "stock_reservation.id"],
+                         name="fk_stock_reservation_release_reservation"),
+    UniqueConstraint("company_id", "id", name="uq_stock_reservation_release_company_id"),
+    UniqueConstraint("operation_key", name="uq_stock_reservation_release_operation_key"),
+    *_qty("stock_reservation_release", "qty"),
+)
+
+# Landed cost: a freight charge spread over receipt lines. The on-hand share raises the stock value; the
+# sold share stays in the freight expense account. The bill is the purchases bill's number as text; stock
+# keeps no reference to a purchases row.
+landed_cost = Table(
+    "stock_landed_cost", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("number", String(40), nullable=False),
+    Column("posting_date", Date, nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("charge", MoneyText, nullable=False),
+    Column("bill_number", String(40), nullable=False),
+    Column("expense_account_id", String(36), nullable=False),
+    Column("split", String(8), nullable=False),
+    Column("operation_key", String(36), nullable=False),
+    Column("created_by", String(100), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "expense_account_id"], ["account.company_id", "account.id"],
+                         name="fk_stock_landed_cost_expense_account"),
+    UniqueConstraint("company_id", "id", name="uq_stock_landed_cost_company_id"),
+    UniqueConstraint("company_id", "number", name="uq_stock_landed_cost_number"),
+    UniqueConstraint("operation_key", name="uq_stock_landed_cost_operation_key"),
+    CheckConstraint("split in ('by_value','by_qty','equal')", name="ck_stock_landed_cost_split"),
+    CheckConstraint(scale_check("charge", "currency"), name="ck_stock_landed_cost_charge_scale"),
+    CheckConstraint(sign_check("charge", "positive"), name="ck_stock_landed_cost_charge_sign"),
+)
+
+landed_cost_line = Table(
+    "stock_landed_cost_line", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("landed_cost_id", String(36), nullable=False),
+    Column("line_no", Integer, nullable=False),
+    Column("receipt_entry_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("warehouse_id", String(36), nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("received_qty", Qty, nullable=False),
+    Column("on_hand_qty", Qty, nullable=False),
+    Column("share", MoneyText, nullable=False),
+    Column("on_hand_share", MoneyText, nullable=False),
+    Column("sold_share", MoneyText, nullable=False),
+    ForeignKeyConstraint(["company_id", "landed_cost_id"], ["stock_landed_cost.company_id", "stock_landed_cost.id"],
+                         name="fk_stock_landed_cost_line_landed_cost"),
+    ForeignKeyConstraint(["company_id", "receipt_entry_id"],
+                         ["stock_ledger_entry.company_id", "stock_ledger_entry.id"],
+                         name="fk_stock_landed_cost_line_receipt_entry"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_landed_cost_line_item"),
+    ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_landed_cost_line_warehouse"),
+    UniqueConstraint("company_id", "id", name="uq_stock_landed_cost_line_company_id"),
+    UniqueConstraint("receipt_entry_id", name="uq_stock_landed_cost_line_receipt_entry"),
+    UniqueConstraint("landed_cost_id", "line_no", name="uq_stock_landed_cost_line_number"),
+    CheckConstraint("line_no > 0", name="ck_stock_landed_cost_line_number"),
+    CheckConstraint(qty_check("received_qty"), name="ck_stock_landed_cost_line_received_qty"),
+    CheckConstraint(qty_check("on_hand_qty"), name="ck_stock_landed_cost_line_on_hand_qty"),
+    *_value("stock_landed_cost_line", "share"),
+    *_value("stock_landed_cost_line", "on_hand_share"),
+    *_value("stock_landed_cost_line", "sold_share"),
+)
+
 TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received, lot, serial,
-          request, request_line, move, count_plan, count_line, barcode, category, category_item)
+          request, request_line, move, count_plan, count_line, barcode, category, category_item,
+          reservation, reservation_use, reservation_release, landed_cost, landed_cost_line)
 for _table in TABLES:
     _table.info["owner"] = "stock"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges
@@ -454,3 +586,5 @@ for _table in TABLES:
 head.info["runtime"] = Runtime(insert=True, update=("last_seq", "qty", "value", "last_date"))
 # a warehouse keeps its name and its default flag changeable, nothing else
 warehouse.info["runtime"] = Runtime(insert=True, update=("name", "is_default"))
+# a barcode is added and removed, never changed
+barcode.info["runtime"] = Runtime(insert=True, delete=True)

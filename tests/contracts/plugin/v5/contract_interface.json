@@ -1,0 +1,253 @@
+{
+  "contract": "plugin/5",
+  "part": "contract",
+  "name": "contract_interface",
+  "expect": {
+    "PLUGIN_CONTRACT": "plugin/5",
+    "manifest_fields": [
+      "name",
+      "version",
+      "publisher",
+      "distribution",
+      "licence",
+      "source",
+      "engine",
+      "after_core_revision",
+      "depends",
+      "conflicts",
+      "owned_tables",
+      "contracts",
+      "calls",
+      "events",
+      "slots",
+      "voucher_types",
+      "capabilities",
+      "metrics",
+      "services",
+      "uses",
+      "plugin_contract",
+      "tier",
+      "setup_action",
+      "open_work",
+      "areas",
+      "tool_areas",
+      "series",
+      "posting_types",
+      "rights",
+      "account_roles",
+      "documents",
+      "reports",
+      "export_files",
+      "approval_amounts",
+      "key_names",
+      "due_work",
+      "poll",
+      "state_tables",
+      "attachment_types",
+      "upload_types",
+      "owed_sources",
+      "cancel_check"
+    ],
+    "manifest_optional": [
+      "services",
+      "uses",
+      "events",
+      "plugin_contract",
+      "tier",
+      "setup_action",
+      "open_work",
+      "areas",
+      "tool_areas",
+      "series",
+      "posting_types",
+      "rights",
+      "account_roles",
+      "documents",
+      "reports",
+      "export_files",
+      "approval_amounts",
+      "key_names",
+      "due_work",
+      "poll",
+      "state_tables",
+      "attachment_types",
+      "upload_types",
+      "owed_sources",
+      "cancel_check"
+    ],
+    "source_fields": [
+      "repository",
+      "commit"
+    ],
+    "events_fields": [
+      "emits",
+      "consumes"
+    ],
+    "slot_decl_fields": [
+      "cardinality",
+      "selection"
+    ],
+    "capabilities_fields": [
+      "network",
+      "files"
+    ],
+    "service_decl_fields": [
+      "name",
+      "effect"
+    ],
+    "area_decl_fields": [
+      "key",
+      "words",
+      "place"
+    ],
+    "tool_place_fields": [
+      "area",
+      "place"
+    ],
+    "posting_type_fields": [
+      "moves",
+      "label",
+      "undo",
+      "undo_action",
+      "source",
+      "direct_lines_move"
+    ],
+    "role_decl_fields": [
+      "name",
+      "root",
+      "side"
+    ],
+    "document_decl_fields": [
+      "kind",
+      "series",
+      "model"
+    ],
+    "due_work_fields": [
+      "service",
+      "batches"
+    ],
+    "due_batch_fields": [
+      "action",
+      "gate"
+    ],
+    "poll_fields": [
+      "read",
+      "calls",
+      "seconds"
+    ],
+    "owed_source_fields": [
+      "voucher_type",
+      "side",
+      "item"
+    ],
+    "report_fields": [
+      "name",
+      "title",
+      "build"
+    ],
+    "export_file_fields": [
+      "area",
+      "file",
+      "place",
+      "build"
+    ],
+    "plugin_fields": [
+      "manifest",
+      "kind",
+      "contracts",
+      "metrics",
+      "slots",
+      "artifact_digest",
+      "migrations",
+      "services",
+      "reports",
+      "exports",
+      "title",
+      "adds",
+      "sends"
+    ],
+    "contract_fields": [
+      "name",
+      "plugin",
+      "effect",
+      "description",
+      "input_model",
+      "run",
+      "preview",
+      "commit",
+      "find_by_operation_key",
+      "schema_hook",
+      "read_set",
+      "planned",
+      "plain",
+      "planned_name",
+      "amounts"
+    ],
+    "write_contract_adds": [
+      "moves_money",
+      "no_date_reason"
+    ],
+    "preview_fields": [
+      "card",
+      "state_token",
+      "needs"
+    ],
+    "approval_needs_fields": [
+      "amount",
+      "rights",
+      "approvers",
+      "waits_for"
+    ],
+    "ctx_fields": [
+      "conn",
+      "company_id",
+      "company_name",
+      "currency",
+      "today",
+      "actor",
+      "extra",
+      "checks",
+      "date_order"
+    ],
+    "service_fields": [
+      "name",
+      "effect",
+      "input_model",
+      "output_model",
+      "fn"
+    ],
+    "contract_effects": [
+      "read",
+      "draft",
+      "write",
+      "destructive"
+    ],
+    "service_effects": [
+      "read",
+      "write"
+    ],
+    "slots": [
+      "approval_rules",
+      "deliver_message",
+      "fetch_balances",
+      "import_journal",
+      "import_payroll",
+      "message_sender",
+      "post_journal",
+      "send_message",
+      "sync_items",
+      "sync_parties"
+    ],
+    "call_service": [
+      "ctx",
+      "caller",
+      "name",
+      "input"
+    ],
+    "register_check": [
+      "key",
+      "fn"
+    ]
+  },
+  "note": "The names this version freezes: the contract version, the manifest fields, the digest-optional names, the fields of each model a manifest field holds and of each model held in those, the fields of Report and ExportFile, Plugin's fields with reports and exports, Contract's fields, the fields WriteContract adds, Preview's, ApprovalNeeds', Ctx's and Service's fields, the effects, the service effects, the slot keys, and the signatures of call_service and Ctx.register_check. Each name must stay in the code; the code may hold more."
+}

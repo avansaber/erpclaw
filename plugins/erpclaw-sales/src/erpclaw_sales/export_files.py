@@ -109,15 +109,28 @@ def _invoices(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]
 
 def _invoice_lines(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
     inv, line, item = t.invoice, t.invoice_line, m.item
+    acc = m.account
     rows = ctx.conn.execute(select(
         inv.c.number.label("invoice"), line.c.line_no, item.c.name.label("item"),
+        line.c.note, acc.c.name.label("account_name"), inv.c.opening, inv.c.old_number,
+        inv.c.original_date,
         cast(line.c.quantity, Text).label("quantity"), cast(line.c.rate, Text).label("rate"),
         cast(line.c.amount, Text).label("amount")).select_from(line.join(
-            inv, (inv.c.company_id == line.c.company_id) & (inv.c.id == line.c.invoice_id)).join(
-            item, (item.c.company_id == line.c.company_id) & (item.c.id == line.c.item_id))).where(
+            inv, (inv.c.company_id == line.c.company_id) & (inv.c.id == line.c.invoice_id)).outerjoin(
+            item, (item.c.company_id == line.c.company_id) & (item.c.id == line.c.item_id)).outerjoin(
+            acc, (acc.c.company_id == line.c.company_id) & (acc.c.id == line.c.account_id))).where(
         line.c.company_id == ctx.company_id, inv.c.posting_date >= lo, inv.c.posting_date <= hi
     ).order_by(inv.c.number, line.c.line_no.asc().nullsfirst(), item.c.name)).mappings().all()
-    return INVOICE_LINE_HEADER, [dict(row) for row in rows]
+    out = []
+    for row in rows:
+        text = row["item"]
+        if text is None:
+            text = row["note"] or row["account_name"]
+            if text is None and row["opening"]:
+                text = f"Opening balance, {row['old_number']} of {row['original_date']:%d %b %Y}"
+        out.append({"invoice": row["invoice"], "line_no": row["line_no"], "item": text,
+                    "quantity": row["quantity"], "rate": row["rate"], "amount": row["amount"]})
+    return INVOICE_LINE_HEADER, out
 
 
 def _payments(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:

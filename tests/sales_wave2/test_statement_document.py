@@ -194,7 +194,7 @@ def test_document_example_in_text(books, monkeypatch):
     assert "Paid 0.00" in text, text
     assert "Outstanding 243.00" in text, text
     assert NO_TAX_NOTICE not in text, text
-    assert out["data"] == {"number": number, "total": "243.00", "outstanding": "243.00",
+    assert out["data"] == {"number": number, "total": "243.00", "outstanding": "243.00", "due_date": "2026-12-15",
                            "parties": [{"label": "Bill to", "name": "Bright Dental", "email": None,
                                         "city": None, "address": None}]}
     assert [(a["what"], a["value"]) for a in out["amounts"]] == [

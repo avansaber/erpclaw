@@ -1,1 +1,1 @@
-"""The bank feeds plugin: an empty package for now."""
+"""The bank feeds plugin: a package with no modules, tables or commands."""

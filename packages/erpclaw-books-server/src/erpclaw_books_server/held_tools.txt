@@ -1,13 +1,5 @@
 # The tools this release holds back: one tool name a line. Empty: every tool ships.
-# 3.1 holds the parts that are not whole yet; each comes in a later release.
-
-# account roles, units of measure and supplier details
-change_account
-add_unit
-set_item_units
-get_supplier
-set_supplier_bank
-set_company_logo
+# 3.2 holds the parts that are not whole yet; each comes in a later release.
 
 # online payments and bank feeds
 set_up_payments
@@ -26,21 +18,6 @@ list_feed_lines
 test_bank_feed_key
 bind_feed_account
 import_feed_lines
-
-# moving in from other books
-movein_file_header
-movein_status
-import_movein_customers
-import_movein_suppliers
-import_movein_items
-import_movein_open_invoices
-import_movein_open_bills
-import_movein_stock
-import_movein_balances
-movein_verify
-movein_sign_off
-export_chart
-import_chart
 
 # buying in depth: purchase orders, receipts, returns and matching
 create_purchase_order
@@ -84,11 +61,3 @@ list_stock
 stock_vs_books
 trace_lot
 get_serial
-
-# selling in depth: sales orders and their documents
-list_sales_orders
-change_sales_order
-cancel_sales_order
-set_ship_to_address
-get_sales_order_document
-get_delivery_note_document

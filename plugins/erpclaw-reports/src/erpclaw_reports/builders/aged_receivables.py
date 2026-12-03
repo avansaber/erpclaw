@@ -93,6 +93,10 @@ def build(ctx: Ctx, inp) -> Result:
         posting = dt.date.fromisoformat(row["posting_date"])
         due = dt.date.fromisoformat(row["due_date"])
         age = (as_of - due).days
+        old: dict = {}
+        if row.get("old_number"):
+            old = {"old_number": row["old_number"],
+                   "original_date": dt.date.fromisoformat(row["original_date"])}
         items.append(
             {
                 "customer": row["customer"],
@@ -103,6 +107,7 @@ def build(ctx: Ctx, inp) -> Result:
                 "outstanding": outstanding,
                 "bucket": _bucket(age),
                 **_own_figure(ctx, row),
+                **old,
             }
         )
     for row in out.get("credits", []):
@@ -243,6 +248,10 @@ def build(ctx: Ctx, inp) -> Result:
             )
             continue
         due_fmt = it["due_date"].strftime("%d %b %Y")
+        shown_invoice = it["invoice"]
+        if "old_number" in it:
+            shown_invoice = (f"{it['invoice']} (old {it['old_number']}, "
+                             f"dated {it['original_date']:%d %b %Y})")
         if it["bucket"] == "current":
             if it["age_days"] == 0:
                 age_phrase = "due today"
@@ -253,7 +262,7 @@ def build(ctx: Ctx, inp) -> Result:
         else:
             age_phrase = f"{it['age_days']} days late"
         lines.append(
-            f"  {it['customer']}  {it['invoice']}  due {due_fmt}  "
+            f"  {it['customer']}  {shown_invoice}  due {due_fmt}  "
             f"{age_phrase}  {out_shown}  {LABELS[it['bucket']]}"
         )
     tail_line = shared.tail(len(items), len(visible))
@@ -272,6 +281,8 @@ def build(ctx: Ctx, inp) -> Result:
             "outstanding": format(it["outstanding"], "f"),
             "bucket": it["bucket"],
             **{k: it[k] for k in ("transaction_currency", "transaction_outstanding", "kind") if k in it},
+            **({"old_number": it["old_number"], "original_date": it["original_date"].isoformat()}
+               if "old_number" in it else {}),
         }
         for it in items
     ]

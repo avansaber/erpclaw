@@ -62,6 +62,8 @@ def test_other_text_is_refused_naming_all_four_types(engine, monkeypatch):
 
 def test_csv_is_refused_with_todays_text_when_no_plugin_reads_it(engine, monkeypatch):
     with engine.begin() as conn:
+        disable_plugin(conn, "move_in")  # new books have the move-in plugin on, and it reads CSV
+    with engine.begin() as conn:
         with pytest.raises(Refusal) as caught:
             core_uploads.hold(company_ctx(conn), "owner", "lines.csv", COMMA)
     assert caught.value.code == "file_type_refused"
@@ -78,6 +80,7 @@ def test_csv_is_refused_with_todays_text_when_no_plugin_reads_it(engine, monkeyp
 def test_csv_is_refused_with_todays_text_when_its_reader_is_off(engine, monkeypatch):
     service_plugins.install(monkeypatch, engine, _reader())
     with engine.begin() as conn:
+        disable_plugin(conn, "move_in")  # new books have the move-in plugin on, and it reads CSV
         disable_plugin(conn, "csv_reader")
     with engine.begin() as conn:
         with pytest.raises(Refusal) as caught:

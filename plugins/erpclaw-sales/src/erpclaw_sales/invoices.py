@@ -21,6 +21,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
 from erpclaw_core.items import item_allows
+from erpclaw_core.makers import ask_before_cancel
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
@@ -284,6 +285,7 @@ class InvoicePlan:
     custom_rate: bool = False
     discounted: list | None = None  # each line's net less its discount share, in invoice money
     tags: list | None = None  # each line's tags, kind name to value row, in line order
+    order_invoices: tuple = ()  # the order's earlier live invoices, when its discount gives this one a share
 
 
 def _invoice_warehouse(index: int, read):
@@ -354,8 +356,12 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
         lines = [(b.item, b.qty) for b in cover.lines]
         ss.guard(ctx, [item for item, _ in lines])  # every sales write that takes a stock item, at preview and commit
         priced, net = s.price_lines(ctx, lines, [b.order_line["rate"] for b in cover.lines], inv_ccy)
+        billed: tuple = ()
         if home:
-            dpct, damt, total = d.creation_discount(ctx, net, inp.discount_percent, inp.discount_amount)
+            dpct, damt, total = ss.order_invoice_discount(ctx, order, inp.discount_percent, inp.discount_amount,
+                                                          net)
+            if ss.order_discount(order, ss.order_lines(ctx, order["id"])) > 0:
+                billed = tuple(ss.order_billed_so_far(ctx, order).invoices)
         else:
             dpct, damt, total = s.creation_discount_ccy(ctx, net, inp.discount_percent, inp.discount_amount,
                                                         inv_ccy)
@@ -367,7 +373,7 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
             total = tax.total
         return InvoicePlan(cust, lines, priced, total, order, [None] * len(lines), ss.StockPlan(), net, dpct, damt,
                            tax, inv_ccy, rate, spelling, rate_date, custom, discounted,
-                           [{} for _ in priced])
+                           [{} for _ in priced], billed)
     lines = []
     for n, li in enumerate(inp.items):
         item = find_item(ctx, li.item)
@@ -711,6 +717,7 @@ def _period(ctx: Ctx, d) -> tuple[str, str]:
 def read_set_invoice(ctx: Ctx, inp: CreateInvoice) -> list[tuple[str, str]]:
     plan = _resolve_invoice(ctx, inp)
     order = [("sales_order", plan.order["id"])] if plan.order else []
+    billed = [("sales_invoice", iid) for iid in plan.order_invoices]
     email_rows = []
     if inp.email:
         email_rows.append(("plugin_install", "email"))  # absence is bound too
@@ -727,9 +734,9 @@ def read_set_invoice(ctx: Ctx, inp: CreateInvoice) -> list[tuple[str, str]]:
         rate_id = _rate_row_id(ctx, plan.currency, plan.rate_date)
         if rate_id is not None:
             rate_rows.append(("currency_rate", rate_id))
-    return [("company", ctx.company_id), ("party", plan.customer["id"]), _period(ctx, ctx.today), *order, *email_rows,
-            *[("item", item["id"]) for item, _ in plan.lines], *plan.stock.read_set, *tax_rows, *rate_rows,
-            *[("dimension_value", row["id"]) for tag in plan.tags for row in tag.values()]]
+    return [("company", ctx.company_id), ("party", plan.customer["id"]), _period(ctx, ctx.today), *order, *billed,
+            *email_rows, *[("item", item["id"]) for item, _ in plan.lines], *plan.stock.read_set, *tax_rows,
+            *rate_rows, *[("dimension_value", row["id"]) for tag in plan.tags for row in tag.values()]]
 
 
 def _invoice_rows(ctx: Ctx, inv: dict) -> list[tuple[str, str]]:
@@ -1000,6 +1007,8 @@ def preview_cancel(ctx: Ctx, inp: CancelInvoice) -> Preview:
         sh.book(f"The original entries stay; reversing entries are added on {plan.reversal_date:%d %b %Y}.")
         for w in _period_warning(ctx, inv["number"], plan.original, plan.reversal_date):
             sh.warning(w)
+    for w in ask_before_cancel(ctx, "sales", inv.get("made_by"), "sales_invoice", inv["id"], inv["number"]):
+        sh.warning(w)
     sh.title("Cancel a sales invoice")
     return Preview(sh.card(), _token(inv["id"], inv["status"], inv["outstanding"], plan.reversal_date))
 
@@ -1035,6 +1044,8 @@ def _cancel_text(ctx: Ctx, inv: dict) -> Result:
 
 def commit_cancel(ctx: Ctx, inp: CancelInvoice, key: str) -> Result:
     plan = _cancel_plan(ctx, inp)
+    inv = plan.document
+    ask_before_cancel(ctx, "sales", inv.get("made_by"), "sales_invoice", inv["id"], inv["number"])
     s.cancel_invoice(ctx, plan, key)
     inv = ctx.conn.execute(select(t.invoice).where(t.invoice.c.id == plan.document["id"])).mappings().one()
     return _cancel_text(ctx, dict(inv))
@@ -1173,17 +1184,18 @@ def _submitted_in(ctx: Ctx, period: Period, customer: str | None, city: str | No
     """The sales of a period, as ERPNext's sales register takes them: every submitted invoice dated in it,
     whatever its payment status (paid, written off or credited: the sale stands), drafts and cancelled
     invoices excluded; and every credit note dated in it, which subtracts. Each figure is before tax, in books
-    money: the stored total less the stored tax (an included tax as well as an added one)."""
+    money: the stored total less the stored tax (an included tax as well as an added one). An opening invoice
+    is no sale of the period (it posts no income), so it and a credit note of one stay out."""
     who = find_customer(ctx, customer)["id"] if customer else None
     inv, note = t.invoice, t.credit_note
     q = select(inv.c.id, inv.c.total, inv.c.currency, inv.c.rate, m.party.c.name).join(
         m.party, m.party.c.id == inv.c.customer_id).where(
-        inv.c.company_id == ctx.company_id, inv.c.status.in_(SOLD),
+        inv.c.company_id == ctx.company_id, inv.c.status.in_(SOLD), inv.c.opening.is_(False),
         inv.c.posting_date >= period.start, inv.c.posting_date <= period.end)
     c = select(note.c.id, note.c.total, note.c.currency, inv.c.rate, m.party.c.name).join(
         inv, (inv.c.company_id == note.c.company_id) & (inv.c.id == note.c.invoice_id)).join(
         m.party, m.party.c.id == note.c.customer_id).where(
-        note.c.company_id == ctx.company_id,
+        note.c.company_id == ctx.company_id, inv.c.opening.is_(False),
         note.c.posting_date >= period.start, note.c.posting_date <= period.end)
     if who:
         q, c = q.where(inv.c.customer_id == who), c.where(note.c.customer_id == who)

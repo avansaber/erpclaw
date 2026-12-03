@@ -6,7 +6,7 @@ from erpclaw_core import models as m, plugins, setup
 from erpclaw_core.plugins import REGISTRY
 
 ON = ("sales", "stock", "sales_quotes", "sales_documents", "purchases", "expenses", "chart", "journal",
-      "transfer", "transactions", "year_end", "export", "bank", "tax", "currency", "reports")
+      "transfer", "transactions", "year_end", "export", "bank", "tax", "currency", "reports", "move_in")
 
 
 def test_empty_books_record_every_plugin_with_sales_and_stock_on():

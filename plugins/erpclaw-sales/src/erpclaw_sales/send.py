@@ -90,7 +90,7 @@ def _billing_row_id(ctx: Ctx, customer_id: str) -> str | None:
     """The customer's billing address row id, None when none is set."""
     return ctx.conn.execute(select(customer_address.c.id).where(
         customer_address.c.company_id == ctx.company_id,
-        customer_address.c.customer_id == customer_id)).scalar()
+        customer_address.c.customer_id == customer_id, customer_address.c.kind == "billing")).scalar()
 
 
 def _pdf_row(sh: Shown, pdf: dict) -> None:
@@ -131,10 +131,22 @@ def _plan(ctx: Ctx, said: str, attach: bool, attach_pdf: bool = True) -> EmailPl
     if not ((smtp_ok and sender is not None) or folder_ok):
         raise Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin")
     lines = s.invoice_lines(ctx, inv["id"])
+    ids = [ln["item_id"] for ln in lines if ln["item_id"] is not None]
     items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
         m.item.c.company_id == ctx.company_id,
-        m.item.c.id.in_([ln["item_id"] for ln in lines]))).mappings()}
-    priced = [s.PricedLine(items[ln["item_id"]], ln["quantity"], ln["rate"], ln["amount"]) for ln in lines]
+        m.item.c.id.in_(ids))).mappings()} if ids else {}
+    aids = [ln.get("account_id") for ln in lines if ln.get("account_id") is not None]
+    accounts = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.account).where(
+        m.account.c.company_id == ctx.company_id,
+        m.account.c.id.in_(aids))).mappings()} if aids else {}
+    priced = []
+    for ln in lines:
+        if ln["item_id"] is None:
+            priced.append(s.PricedLine(
+                None, ln["quantity"], ln["rate"], ln["amount"],
+                s.account_line_text(ln.get("note"), accounts.get(ln.get("account_id"), {}).get("name"), inv)))
+        else:
+            priced.append(s.PricedLine(items[ln["item_id"]], ln["quantity"], ln["rate"], ln["amount"]))
     files = core_attachments.files_for(ctx, "sales_invoice", inv["id"]) if attach else []
     pdf = _render_pdf(ctx, inv["number"]) if attach_pdf else None
     total = at.check_mail_size(files, f"Invoice {inv['number']}", pdf) if files else 0
@@ -199,7 +211,8 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
                    cust["email"], ctx.company_name, ctx.currency, plan.smtp_ok,
                    plan.sender and (plan.sender.from_address, plan.sender.from_name, plan.sender.reply_to),
                    plan.folder_ok, inp.attach_files, inp.attach_pdf,
-                   *[(p.item["id"], p.item["name"], p.quantity, p.rate, p.amount) for p in plan.priced],
+                   *[(p.item["id"], p.item["name"], p.quantity, p.rate, p.amount) if p.item is not None
+                     else (None, p.text, p.quantity, p.rate, p.amount) for p in plan.priced],
                    *[(f["file_id"], f["name"], f["size"], f["sha256"]) for f in (plan.files or [])],
                    *((plan.pdf["name"], plan.pdf["size"], plan.pdf["sha256"]) if plan.pdf is not None
                      else ("no-pdf",)))
@@ -208,10 +221,12 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
 
 def read_set_email(ctx: Ctx, inp: EmailInvoice) -> list[tuple[str, str]]:
     plan = _plan(ctx, inp.invoice, inp.attach_files, inp.attach_pdf)
+    stored = s.invoice_lines(ctx, plan.invoice["id"])
     rows = [("company", ctx.company_id), ("sales_invoice", plan.invoice["id"]),
             ("party", plan.customer["id"]),
-            *[("sales_invoice_line", ln["id"]) for ln in s.invoice_lines(ctx, plan.invoice["id"])],
-            *[("item", p.item["id"]) for p in plan.priced],
+            *[("sales_invoice_line", ln["id"]) for ln in stored],
+            *[("item", p.item["id"]) for p in plan.priced if p.item is not None],
+            *[("account", ln["account_id"]) for ln in stored if ln.get("account_id") is not None],
             ("plugin_install", "email"),  # absence is bound too
             ("plugin_install", "email_folder")]  # absence is bound too
     if plan.sender is not None and plan.sender.read_entry is not None:

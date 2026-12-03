@@ -195,14 +195,28 @@ def render_estimate_html(*, title: str, company_name: str, customer_name: str, n
 
 def _invoice_lines(ctx: Ctx, invoice_id: str) -> list[dict]:
     line = _table("sales_invoice_line")
-    q = (select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"))
-         .join(m.item, (m.item.c.company_id == line.c.company_id)
-               & (m.item.c.id == line.c.item_id))
+    inv = _table("sales_invoice")
+    q = (select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"),
+                m.account.c.name.label("account_name"))
+         .outerjoin(m.item, (m.item.c.company_id == line.c.company_id)
+                    & (m.item.c.id == line.c.item_id))
+         .outerjoin(m.account, (m.account.c.company_id == line.c.company_id)
+                    & (m.account.c.id == line.c.account_id))
          .where(line.c.company_id == ctx.company_id,
                 line.c.invoice_id == invoice_id)
          .order_by(line.c.line_no.asc().nulls_last(), line.c.id))
+    head = ctx.conn.execute(select(inv).where(
+        inv.c.company_id == ctx.company_id, inv.c.id == invoice_id)).mappings().first()
     out = []
     for r in ctx.conn.execute(q).mappings():
+        if r["item_id"] is None:
+            text = r["note"] or r["account_name"]
+            if text is None and head is not None and head["opening"]:
+                text = (f"Opening balance, {head['old_number']} of "
+                        f"{head['original_date']:%d %b %Y}")
+            out.append({"quantity": to_decimal(r["quantity"]), "item": text, "unit": "unit",
+                        "rate": to_decimal(r["rate"]), "amount": to_decimal(r["amount"])})
+            continue
         out.append({"quantity": to_decimal(r["quantity"]), "item": r["item_name"],
                     "unit": r["item_unit"] or "unit",
                     "rate": to_decimal(r["rate"]), "amount": to_decimal(r["amount"])})
@@ -264,7 +278,8 @@ def billing_address(ctx: Ctx, customer_id: str) -> dict | None:
     if table is None:
         return None
     row = ctx.conn.execute(select(table).where(
-        table.c.company_id == ctx.company_id, table.c.customer_id == customer_id)).mappings().first()
+        table.c.company_id == ctx.company_id, table.c.customer_id == customer_id,
+        table.c.kind == "billing")).mappings().first()
     if row is None:
         return None
     row = dict(row)
@@ -284,6 +299,21 @@ def _stored_taxes(ctx: Ctx, voucher_type: str, voucher_id: str) -> tuple[list[di
               "included": bool(item.get("included", False)),
               "rate": item.get("rate")} for item in out["taxes"]]
     return taxes, out["currency"]
+
+
+def _order_of_invoice(ctx: Ctx, invoice_id: str) -> str | None:
+    """The number of the order whose deliveries the invoice's lines bill,
+    None for an invoice not made from an order."""
+    line, link = _table("sales_invoice_line"), _table("sales_invoice_delivery")
+    dline, oline, order = _table("sales_delivery_line"), _table("sales_order_line"), _table("sales_order")
+    return ctx.conn.execute(
+        select(order.c.number)
+        .join(oline, (oline.c.company_id == order.c.company_id) & (oline.c.order_id == order.c.id))
+        .join(dline, (dline.c.company_id == oline.c.company_id) & (dline.c.order_line_id == oline.c.id))
+        .join(link, (link.c.company_id == dline.c.company_id) & (link.c.delivery_line_id == dline.c.id))
+        .join(line, (line.c.company_id == link.c.company_id) & (line.c.id == link.c.invoice_line_id))
+        .where(line.c.company_id == ctx.company_id, line.c.invoice_id == invoice_id)
+        .order_by(order.c.number).limit(1)).scalar()
 
 
 def get_invoice_model(ctx: Ctx, said: str) -> dict:
@@ -332,6 +362,7 @@ def get_invoice_model(ctx: Ctx, said: str) -> dict:
                 "billing": billing_address(ctx, inv["customer_id"]),
                 "number": inv["number"], "posting_date": inv["posting_date"],
                 "due_date": inv["due_date"], "valid_till": None, "original_invoice": None,
+                "order": _order_of_invoice(ctx, inv["id"]),
                 "opening": bool(inv.get("opening", False)), "lines": lines, "subtotal": subtotal, "discount": discount, "taxes": taxes,
                 "tax_currency": tax_currency, "total": total, "paid": paid,
                 "outstanding": outstanding, "currency": currency}
@@ -406,6 +437,8 @@ def to_document_model(data: dict) -> DocumentModel:
     else:
         references = [_invoice_reference(data["number"], data["posting_date"], data["due_date"],
                                          data["original_invoice"])]
+        if data.get("order") is not None:
+            references.append(f"Order {data['order']}.")
     terms = (terms_line(data["posting_date"], data["due_date"], bool(data.get("opening", False)))
              if kind == "invoice" else None)
     lines = _hub_lines(data["lines"])
@@ -461,6 +494,7 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
     brand = branding(ctx)
     sh = Shown(stored["currency"])
     parties = party_data(model)
+    due_date = stored["due_date"].isoformat() if stored["due_date"] is not None else None
     if inp.format == "html":
         body = hub_render_html(model, brand)
         total_text = sh.amount(stored["total"], "total", stored["number"])
@@ -469,15 +503,15 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
         text = (f"{stored['title']} {stored['number']} as HTML. Total {total_text} {sh.currency}, "
                 f"outstanding {outstanding_text} {sh.currency}.")
         data = {"number": stored["number"], "total": format(stored["total"], "f"),
-                "outstanding": format(stored["outstanding"], "f"), "parties": parties,
-                "html": body}
+                "outstanding": format(stored["outstanding"], "f"), "due_date": due_date,
+                "parties": parties, "html": body}
         return Result(text, data, figures, sh.amounts)
     text = hub_render_text(model, brand)
     total_text = sh.amount(stored["total"], "total", stored["number"])
     outstanding_text = sh.amount(stored["outstanding"], "outstanding", stored["number"])
     figures = [total_text, outstanding_text]
     data = {"number": stored["number"], "total": format(stored["total"], "f"),
-            "outstanding": format(stored["outstanding"], "f"), "parties": parties}
+            "outstanding": format(stored["outstanding"], "f"), "due_date": due_date, "parties": parties}
     if inp.format == "pdf":
         link = pdf_url(stored["number"])
         text = f"{text} PDF: {link}."

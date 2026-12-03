@@ -1,6 +1,6 @@
 """The goods-receipt read of the stock contract (stock/3, additive): one receipt by its number, or a supplier's
 receipts newest first. The document's owner reads what was received through this instead of the stock tables. It
-writes nothing. Each line already carries the fields not in ERPClaw yet (lot, serial, expiry, unit, bin), left
+writes nothing. Each line carries its lot, expiry and unit; the fields not in ERPClaw yet (serial, bin) are left
 out for now.
 """
 from __future__ import annotations
@@ -12,6 +12,7 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Service, ServiceModel
 
 from . import CardRow, Omitting
+from . import lots as lotmod
 from . import service as s
 from . import tables as t
 
@@ -56,9 +57,38 @@ class GoodsReceiptsOut(ServiceModel):
 
 def _line(ctx: Ctx, row: dict) -> dict:
     back_qty, _ = s.returned_against(ctx, row["id"])
-    return {"line": row["line_no"], "item": row["item_id"], "warehouse": row["warehouse_id"],
-            "qty": s.qty_text(row["qty"]), "value": s.money_text(row["value"], ctx.currency),
-            "entry": row["id"], "returned": s.qty_text(back_qty)}
+    out: dict = {"line": row["line_no"], "item": row["item_id"], "warehouse": row["warehouse_id"],
+                 "qty": s.qty_text(row["qty"]), "value": s.money_text(row["value"], ctx.currency),
+                 "entry": row["id"], "returned": s.qty_text(back_qty)}
+    try:
+        lot_id = row.get("lot_id")
+        if lot_id is None and lotmod._entry_lot_cols(ctx):
+            from sqlalchemy import column, table as sa_table
+
+            ent = sa_table("stock_ledger_entry", column("id"), column("company_id"),
+                           column("lot_id"), column("unit"), column("unit_qty"))
+            extra = ctx.conn.execute(
+                select(ent.c.lot_id, ent.c.unit).where(
+                    ent.c.company_id == ctx.company_id, ent.c.id == row["id"])
+            ).mappings().first()
+            if extra is not None:
+                lot_id = extra["lot_id"]
+                if extra["unit"]:
+                    out["unit"] = extra["unit"]
+        elif row.get("unit"):
+            out["unit"] = row["unit"]
+        if lot_id is not None and lotmod._has_table(ctx, "stock_lot"):
+            lrow = ctx.conn.execute(
+                select(lotmod.lot.c.number, lotmod.lot.c.expiry_date).where(
+                    lotmod.lot.c.company_id == ctx.company_id, lotmod.lot.c.id == lot_id)
+            ).mappings().first()
+            if lrow is not None:
+                out["lot"] = lrow["number"]
+                if lrow["expiry_date"] is not None:
+                    out["expiry"] = lrow["expiry_date"].isoformat()
+    except Exception:
+        pass
+    return out
 
 
 def _receipt(ctx: Ctx, header: dict) -> dict:
