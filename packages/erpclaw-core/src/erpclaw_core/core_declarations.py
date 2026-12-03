@@ -34,6 +34,7 @@ TOOL_AREAS = {
     "list_tagged_lines": ToolPlace(area="tags", place=50),
     "set_up_company": ToolPlace(area="company", place=10),
     "set_company_profile": ToolPlace(area="company", place=20),
+    "set_company_logo": ToolPlace(area="company", place=25),
     "add_person": ToolPlace(area="company", place=30),
     "record_opening_position": ToolPlace(area="company", place=40),
 }
@@ -63,6 +64,9 @@ OWED_SOURCES = [OwedSource("opening", "payable", item=True),
                 OwedSource("supplier_payment:reversal", "payable"),
                 OwedSource("opening", "receivable")]
 
-# The supplier payment for another plugin's card (supplier_payment_service.py registers them).
+# The supplier payment for another plugin's card (supplier_payment_service.py registers them), and the opening
+# balances from a trial balance file (opening_position.py registers them).
 SERVICES = [ServiceDecl(name="preview_supplier_payment", effect="read"),
-            ServiceDecl(name="make_supplier_payment", effect="write")]
+            ServiceDecl(name="make_supplier_payment", effect="write"),
+            ServiceDecl(name="preview_opening_balances", effect="read"),
+            ServiceDecl(name="make_opening_balances", effect="write")]

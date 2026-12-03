@@ -190,12 +190,13 @@ def test_past_hour_without_company():
 
 def test_collect_calls_registered_services_and_writes_nothing(engine, monkeypatch):
     _both_due(engine, monkeypatch)
-    assert [name for name, _ in due_work.due_work_services()] == ["sales.due_work"]
+    assert [name for name, _ in due_work.due_work_services()] == ["sales.back_ordered_lines", "sales.due_work"]
     before, approvals_before = picture(engine), _approvals(engine)
     collected = due_work.collect(engine, date(2026, 12, 4))
     assert collected == {
         "total": 4,
-        "services": [{"service": "sales.due_work", "count": 4,
+        "services": [{"service": "sales.back_ordered_lines", "count": 0, "summary": ""},
+                     {"service": "sales.due_work", "count": 4,
                       "summary": "3 recurring invoices and 1 payment reminder are due."}]}
     assert changed(before, picture(engine)) == {}
     assert _approvals(engine) == approvals_before

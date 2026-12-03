@@ -1,5 +1,5 @@
 # The settings this release holds back: one <tool>.<field> a line, then the setting in words. Empty: every setting ships.
-# 3.1 records no lot, serial or shelf-life setting on an item yet: stock does not use them until a later release.
+# 3.2 records no lot, serial or shelf-life setting on an item yet: stock does not use them until a later release.
 add_item.lot_tracked lot tracking
 add_item.lot_required_on lot required on
 add_item.serial_tracked serial tracking

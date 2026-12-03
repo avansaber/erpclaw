@@ -16,7 +16,7 @@ from erpclaw_core.db import (APPEND, Money, MoneyText, Qty, Runtime, metadata, r
                            sign_check)
 
 INVOICE_STATUS = "status in ('draft','submitted','partly_paid','paid','credited','written_off','cancelled')"
-ORDER_STATUS = "status in ('submitted','partly_delivered','delivered','completed')"
+ORDER_STATUS = "status in ('submitted','partly_delivered','delivered','completed','cancelled')"
 PAYMENT_STATUS = "status in ('submitted','cancelled')"
 def _sign(column: str, sign: str) -> str:
     return sign_check(column, sign)
@@ -33,6 +33,11 @@ def _functional(table: str, column: str, sign: str) -> list:
     check only, as the core payable allocation does)."""
     return [CheckConstraint(scale_check(column, "functional_currency"), name=f"ck_{table}_{column}_scale"),
             CheckConstraint(_sign(column, sign), name=f"ck_{table}_{column}_sign")]
+
+
+def _qty0_check(column: str) -> str:
+    """CHECK for a quantity that may be zero: canonical decimal text, zero or positive, at most four places."""
+    return f"{column} ~ '^(0|[1-9][0-9]*)(\\.[0-9]{{0,3}}[1-9])?$'"
 
 
 def _rate_home(table: str) -> CheckConstraint:
@@ -239,14 +244,27 @@ order = Table(
     Column("status", String(16), nullable=False),
     Column("operation_key", String(36), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("revision", Integer, nullable=False, server_default="1"),
+    Column("cancelled_at", Date, nullable=True),
+    Column("ship_to_address_id", String(36), nullable=True),
+    Column("discount_percent", Money, nullable=True),
+    Column("discount_amount", MoneyText, nullable=True),
+    Column("import_ref", String(60), nullable=True),
     ForeignKeyConstraint(["company_id", "customer_id"], ["party.company_id", "party.id"],
                          name="fk_sales_order_customer"),
+    ForeignKeyConstraint(["company_id", "ship_to_address_id"],
+                         ["sales_customer_address.company_id", "sales_customer_address.id"],
+                         name="fk_sales_order_ship_to"),
     UniqueConstraint("company_id", "id", name="uq_sales_order_company_id"),
     UniqueConstraint("company_id", "id", "currency", name="uq_sales_order_currency_key"),
     UniqueConstraint("company_id", "number", name="uq_sales_order_number"),
     UniqueConstraint("operation_key", name="uq_sales_order_operation_key"),
     CheckConstraint(ORDER_STATUS, name="ck_sales_order_status"),
+    CheckConstraint("revision >= 1", name="ck_sales_order_revision"),
     *_amount("sales_order", "total", "positive"),
+    *_amount("sales_order", "discount_amount", "positive"),
+    CheckConstraint(rate_check("discount_percent"), name="ck_sales_order_discount_percent_shape"),
+    CheckConstraint("discount_percent::numeric < 100", name="ck_sales_order_discount_percent_range"),
 )
 
 order_line = Table(
@@ -260,14 +278,20 @@ order_line = Table(
     Column("quantity", Qty, nullable=False),
     Column("rate", Money, nullable=False),
     Column("amount", MoneyText, nullable=False),
+    Column("revision", Integer, nullable=False, server_default="1"),
+    Column("delivered_before_move", Qty, nullable=False, server_default="0"),
     ForeignKeyConstraint(["company_id", "order_id", "currency"],
                          ["sales_order.company_id", "sales_order.id", "sales_order.currency"],
                          name="fk_sales_order_line_order"),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_sales_order_line_item"),
     UniqueConstraint("company_id", "id", name="uq_sales_order_line_company_id"),
-    UniqueConstraint("order_id", "line_no", name="uq_sales_order_line_no"),
+    UniqueConstraint("order_id", "revision", "line_no", name="uq_sales_order_line_no"),
     CheckConstraint(rate_check("quantity"), name="ck_sales_order_line_quantity"),
     CheckConstraint(rate_check("rate"), name="ck_sales_order_line_rate"),
+    CheckConstraint("revision >= 1", name="ck_sales_order_line_revision"),
+    CheckConstraint(_qty0_check("delivered_before_move"), name="ck_sales_order_line_pre_move_shape"),
+    CheckConstraint(_sign("delivered_before_move", "not_negative"),
+                    name="ck_sales_order_line_pre_move_sign"),
     *_amount("sales_order_line", "amount", "positive"),
 )
 
@@ -377,8 +401,38 @@ credit_note_return = Table(  # each part of a credit line's stock, against the i
     UniqueConstraint("company_id", "id", name="uq_sales_credit_note_return_company_id"),
 )
 
+order_revision = Table(  # the header a change replaced, so an old revision stays readable
+    "sales_order_revision", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("order_id", String(36), nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("delivery_date", Date, nullable=False),
+    Column("discount_percent", Money, nullable=True),
+    Column("discount_amount", MoneyText, nullable=True),
+    Column("total", MoneyText, nullable=False),
+    Column("ship_to_address_id", String(36), nullable=True),
+    Column("operation_key", String(36), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "order_id", "currency"],
+                         ["sales_order.company_id", "sales_order.id", "sales_order.currency"],
+                         name="fk_sales_order_revision_order"),
+    ForeignKeyConstraint(["company_id", "ship_to_address_id"],
+                         ["sales_customer_address.company_id", "sales_customer_address.id"],
+                         name="fk_sales_order_revision_ship_to"),
+    UniqueConstraint("company_id", "id", name="uq_sales_order_revision_company_id"),
+    UniqueConstraint("order_id", "revision", name="uq_sales_order_revision_no"),
+    UniqueConstraint("operation_key", name="uq_sales_order_revision_operation_key"),
+    CheckConstraint("revision >= 1", name="ck_sales_order_revision_revision"),
+    *_amount("sales_order_revision", "total", "positive"),
+    *_amount("sales_order_revision", "discount_amount", "positive"),
+    CheckConstraint(rate_check("discount_percent"), name="ck_sales_order_revision_discount_percent_shape"),
+    CheckConstraint("discount_percent::numeric < 100", name="ck_sales_order_revision_discount_percent_range"),
+)
+
 STOCK_TABLES = (invoice_issue, order, order_line, delivery, delivery_line, invoice_delivery, credit_note,
-                credit_note_line, credit_note_return)
+                credit_note_line, credit_note_return, order_revision)
 
 # Ownership is a mark on each table (plugin interface: not inferred from import order).
 for _table in (invoice, invoice_line, payment, allocation, *STOCK_TABLES):
@@ -388,7 +442,7 @@ invoice.info["runtime"] = Runtime(insert=True, update=("status", "outstanding", 
                                                        "submit_operation_key", "cancel_operation_key"))
 payment.info["runtime"] = Runtime(insert=True, update=("status", "cancel_operation_key",
                                                        "unallocated"))  # a reversal (sales_0002), a refund (sales_0007)
-order.info["runtime"] = Runtime(insert=True, update=("status",))  # delivered and invoiced (sales_0003)
+order.info["runtime"] = Runtime(insert=True, update=("status", "cancelled_at"))  # delivered, invoiced, cancelled
 
 discount = Table(
     "sales_invoice_discount", metadata,

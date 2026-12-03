@@ -13,7 +13,8 @@ import erpclaw_stock as stock
 from erpclaw_core.declarations import AreaDecl, DocumentDecl, ToolPlace
 from erpclaw_core.module_registry import Joined, join_modules
 
-KNOWN_SERVICES = {"plan_position_stock", "write_position_stock", "stock_on_hand", "choose_warehouse",
+KNOWN_SERVICES = {"plan_position_stock", "write_position_stock", "preview_opening_stock",
+                  "make_opening_stock", "stock_on_hand", "choose_warehouse",
                   "preview_issue", "issue", "preview_return", "return_in", "preview_reverse", "reverse_movements",
                   "list_warehouses", "preview_create_warehouse", "create_warehouse", "preview_make_stock_item",
                   "make_stock_item", "voucher_numbers", "preview_receive", "receive_in", "preview_return_out",
@@ -21,6 +22,10 @@ KNOWN_SERVICES = {"plan_position_stock", "write_position_stock", "stock_on_hand"
 KNOWN_CONTRACTS = {"record_opening_stock": "write", "write_off_stock": "write", "record_stock_count": "write",
                    "cancel_stock_movement": "write", "reverse_goods_received": "write",
                    "record_goods_received": "write"}
+# The barcode module's two contracts and their places; first in name order.
+BARCODES = {"add_barcode": "write", "remove_barcode": "write"}
+BARCODE_PLACES = {"add_barcode": ToolPlace(area="stock_setup", place=70),
+                  "remove_barcode": ToolPlace(area="stock_setup", place=80)}
 # The catalog module's two contracts and their places; it comes before the store requests module in name order.
 CATALOG = {"set_item_category": "write", "list_catalog": "read"}
 CATALOG_PLACES = {"set_item_category": ToolPlace(area="stock", place=100),
@@ -36,14 +41,20 @@ WAREHOUSE_PLACES = {"add_warehouse": ToolPlace(area="stock_setup", place=10),
 
 def test_no_module_declares_anything_today():
     found = join_modules("erpclaw_stock")
-    # The tables add no module; the catalog, store requests and warehouse modules declare: their contracts, an
-    # area, a series, places.
-    assert {c.name: c.effect for c in found.contracts} == CATALOG | {
+    # The barcode, catalog, store requests and warehouse modules declare their contracts, an area, a series and
+    # places; the reservations module declares two series, a voucher type and a posting type; the lot module declares
+    # its series.
+    assert {c.name: c.effect for c in found.contracts} == BARCODES | CATALOG | {
         "request_stock": "write", "get_stock_request": "read"} | WAREHOUSES
     assert found.services == []
-    assert found.declares == {"areas": [WAREHOUSE_AREA], "series": ["REQ"], "tool_areas": CATALOG_PLACES | {
+    assert set(found.declares) == {"areas", "series", "voucher_types", "posting_types", "tool_areas"}
+    assert found.declares["areas"] == [WAREHOUSE_AREA]
+    assert found.declares["series"] == ["RSV", "LC", "LOT", "REQ"]
+    assert found.declares["voucher_types"] == ["stock_landed_cost"]
+    assert list(found.declares["posting_types"]) == ["stock_landed_cost"]
+    assert found.declares["tool_areas"] == BARCODE_PLACES | CATALOG_PLACES | {
         "request_stock": ToolPlace(area="stock", place=80),
-        "get_stock_request": ToolPlace(area="stock", place=90)} | WAREHOUSE_PLACES}
+        "get_stock_request": ToolPlace(area="stock", place=90)} | WAREHOUSE_PLACES
 
 
 def test_today_inventory_joins_unchanged():
@@ -54,18 +65,23 @@ def test_today_inventory_joins_unchanged():
     assert [s.name for s in collected["services"]] == [s.name for s in stock._BASE_SERVICES]
     assert {s.name for s in stock.SERVICES} == KNOWN_SERVICES
     assert [c.name for c in collected["contracts"]] == [c.name for c in stock._BASE_CONTRACTS] + list(
-        CATALOG) + list(requests) + list(WAREHOUSES)
-    assert {c.name: c.effect for c in collected["contracts"]} == KNOWN_CONTRACTS | CATALOG | requests | WAREHOUSES
+        BARCODES) + list(CATALOG) + list(requests) + list(WAREHOUSES)
+    assert {c.name: c.effect for c in collected["contracts"]} == KNOWN_CONTRACTS | BARCODES | CATALOG | requests | WAREHOUSES
     assert stock.MANIFEST.contracts == {c.name: c.effect for c in collected["contracts"]}
     assert [(s.name, s.effect) for s in stock.MANIFEST.services] == [
         (s.name, s.effect) for s in stock.SERVICES]
     assert [c.name for c in stock.PLUGIN.contracts] == [c.name for c in collected["contracts"]]
     assert stock.PLUGIN.services == stock.SERVICES
     assert stock.MANIFEST.areas == collected["areas"] == list(stock._BASE_AREAS) + [WAREHOUSE_AREA]
-    assert stock.MANIFEST.tool_areas == collected["tool_areas"] == stock._BASE_TOOL_AREAS | CATALOG_PLACES | places | WAREHOUSE_PLACES
-    assert stock.MANIFEST.series == collected["series"] == ["SC", "GR", "OS", "SW", "REQ"]
-    assert stock.MANIFEST.voucher_types == collected["voucher_types"] == stock._BASE_VOUCHER_TYPES
-    assert stock.MANIFEST.posting_types == collected["posting_types"] == stock._BASE_POSTING_TYPES
+    assert stock.MANIFEST.tool_areas == collected["tool_areas"] == (
+        stock._BASE_TOOL_AREAS | BARCODE_PLACES | CATALOG_PLACES | places | WAREHOUSE_PLACES)
+    assert stock.MANIFEST.series == collected["series"] == ["SC", "GR", "OS", "SW", "RSV", "LC", "LOT", "REQ"]
+    assert stock.MANIFEST.voucher_types == collected["voucher_types"] == [
+        *stock._BASE_VOUCHER_TYPES, "stock_landed_cost"]
+    assert stock.MANIFEST.posting_types == collected["posting_types"]
+    assert set(stock.MANIFEST.posting_types) == set(stock._BASE_POSTING_TYPES) | {"stock_landed_cost"}
+    for _key, _value in stock._BASE_POSTING_TYPES.items():
+        assert stock.MANIFEST.posting_types[_key] == _value
     assert stock.MANIFEST.rights == collected["rights"] == stock._BASE_RIGHTS
     assert stock.MANIFEST.uses == collected["uses"] == []
     assert stock.MANIFEST.approval_amounts == collected["approval_amounts"] == []
@@ -109,7 +125,7 @@ def test_planted_module_joins_and_removal_removes_it():
     assert collected["declares"]["due_work"] == ["planted_due_work"]
     assert collected["declares"]["series"] == ["PL"]
     plain = stock._collect()
-    assert {c.name for c in plain["contracts"]} == set(KNOWN_CONTRACTS) | set(CATALOG) | {
+    assert {c.name for c in plain["contracts"]} == set(KNOWN_CONTRACTS) | set(BARCODES) | set(CATALOG) | {
         "request_stock", "get_stock_request"} | set(WAREHOUSES)
     assert {s.name for s in plain["services"]} == KNOWN_SERVICES
     assert "planted_contract" not in plain["tool_areas"]

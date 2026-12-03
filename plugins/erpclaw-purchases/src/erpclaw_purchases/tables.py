@@ -15,6 +15,7 @@ from erpclaw_core.db import (APPEND, Money, MoneyText, Qty, Runtime, metadata, r
                            scale_check, sign_check)
 
 from . import order_tables as ot
+from . import reorder_tables as rt
 
 BILL_STATUS = "status in ('draft','submitted','cancelled')"
 
@@ -155,7 +156,8 @@ supplier_profile = Table(
     UniqueConstraint("company_id", "supplier_id", name="uq_supplier_profile_supplier"),
 )
 
-TABLES = (purchase_bill, purchase_bill_line, supplier_bank, supplier_profile) + ot.TABLES
+TABLES = ((purchase_bill, purchase_bill_line, supplier_bank, supplier_profile) + ot.TABLES
+          + rt.TABLES)
 
 # Ownership is a mark on each table (plugin interface: not inferred from import order).
 for _table in TABLES:

@@ -57,9 +57,9 @@ def test_a_line_sent_with_each_field_unset_has_no_line_field(stocked):
     assert [name for name in LINE_FIELDS if name in line] == []
 
 
-def test_a_ticked_invoice_line_card_has_the_tick_true(stocked, monkeypatch):
-    # once the tick is in ERPClaw it leaves the refused fields; the card is then made
-    monkeypatch.delitem(pass_through.FIELDS, "use_expired_lot")
+def test_a_ticked_invoice_line_card_has_the_tick_true(stocked):
+    # stock reads the tick, so the card is made
+    assert "use_expired_lot" not in pass_through.FIELDS
     _, waiting = _invoice_card(stocked, {"item": "Copper Wire", "quantity": "3", "use_expired_lot": True})
     line = waiting["fields"]["items"][0]
     assert line["use_expired_lot"] is True

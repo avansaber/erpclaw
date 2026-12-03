@@ -19,7 +19,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Shown
 from erpclaw_core.masters import _norm
-from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, share_of, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, enabled_plugins
 
@@ -276,10 +276,12 @@ def covered_lines(ctx: Ctx, line_ids: list[str]) -> set[str]:
 
 def draft_issues(ctx: Ctx, lines: list[dict]) -> list[Issued]:
     """A draft's stock lines at its submission, each from its named warehouse or the one chosen now. A line written
-    while its item was a service is refused with the planned reply: it is never submitted without its movement."""
-    items = items_by_id(ctx, {ln["item_id"] for ln in lines})
+    while its item was a service is refused with the planned reply: it is never submitted without its movement.
+    A line with no item moves no stock and is skipped."""
+    items = items_by_id(ctx, {ln["item_id"] for ln in lines if ln["item_id"] is not None})
     covered = covered_lines(ctx, [ln["id"] for ln in lines])
-    stocked = [ln for ln in lines if is_stock(items[ln["item_id"]]) and ln["id"] not in covered]
+    stocked = [ln for ln in lines
+               if ln["item_id"] is not None and is_stock(items[ln["item_id"]]) and ln["id"] not in covered]
     if not stocked:
         return []
     if any(ln["item_kind"] != "stock" for ln in stocked) or not stock_on(ctx):
@@ -335,24 +337,37 @@ def find_order(ctx: Ctx, said: str) -> dict:
 
 
 def order_lines(ctx: Ctx, order_id: str) -> list[dict]:
-    return [dict(r) for r in ctx.conn.execute(select(t.order_line).where(
-        t.order_line.c.company_id == ctx.company_id, t.order_line.c.order_id == order_id
-    ).order_by(t.order_line.c.line_no)).mappings()]
+    """The order's live lines: the lines of its live revision, by line number. Old revisions stay for history."""
+    revision = ctx.conn.execute(select(t.order.c.revision).where(
+        t.order.c.company_id == ctx.company_id, t.order.c.id == order_id)).scalar_one_or_none()
+    q = select(t.order_line).where(
+        t.order_line.c.company_id == ctx.company_id, t.order_line.c.order_id == order_id)
+    if revision is not None:
+        q = q.where(t.order_line.c.revision == revision)
+    return [dict(r) for r in ctx.conn.execute(q.order_by(t.order_line.c.line_no)).mappings()]
 
 
 def available(ctx: Ctx, item: dict) -> Decimal:
     return sum((to_decimal(w["qty"]) for w in holdings(ctx, item)), ZERO)
 
 
+def order_net(lines: list[dict]) -> Decimal:
+    """The order's net: its lines' amounts, each at the item's rate (an order line carries no rate of its own)."""
+    return sum((to_decimal(ln["amount"]) for ln in lines), ZERO)
+
+
 def create_order(ctx: Ctx, customer: dict, priced: list, total: Decimal, delivery_date: date,
-                 operation_key: str | None) -> dict:
-    """The order for the full quantity asked, whatever is on hand: it posts nothing, moves and reserves nothing."""
+                 operation_key: str | None, discount_percent: Decimal | None = None,
+                 discount_amount: Decimal | None = None, ship_to_address_id: str | None = None) -> dict:
+    """The order for the full quantity asked, whatever is on hand: it posts nothing, moves and reserves nothing.
+    The creation discount and the ship-to row are stored as given; the lines are written at revision 1."""
     oid = new_id()
     number = next_number(ctx, "SO", ctx.today)
     ctx.conn.execute(t.order.insert().values(
         id=oid, company_id=ctx.company_id, number=number, customer_id=customer["id"], posting_date=ctx.today,
         delivery_date=delivery_date, currency=ctx.currency, total=total, status="submitted",
-        operation_key=operation_key, created_at=now()))
+        operation_key=operation_key, created_at=now(), discount_percent=discount_percent,
+        discount_amount=discount_amount, ship_to_address_id=ship_to_address_id))
     for n, p in enumerate(priced, 1):
         ctx.conn.execute(t.order_line.insert().values(
             id=new_id(), company_id=ctx.company_id, order_id=oid, currency=ctx.currency, line_no=n,
@@ -422,7 +437,10 @@ def order_status(state: OrderState) -> str:
 
 
 def set_order_status(ctx: Ctx, order: dict) -> str:
-    """The order's status from its rows, written only when it moves (forward only, by the database's rule)."""
+    """The order's status from its rows, written only when it moves (forward only, by the database's rule). A
+    cancelled order stays as it is: nothing delivered or invoiced can move it again."""
+    if order["status"] == "cancelled":
+        return "cancelled"
     status = order_status(order_state(ctx, order))
     if status != order["status"]:
         ctx.conn.execute(t.order.update().where(t.order.c.id == order["id"]).values(status=status))
@@ -435,6 +453,93 @@ def lock_order(ctx: Ctx, order_id: str) -> dict:
     if row is None:
         raise Refusal("That sales order does not exist in this company.", "order_unknown")
     return dict(row)
+
+
+def refuse_if_cancelled(order: dict) -> None:
+    """A cancelled order is never delivered or invoiced: the refusal names it."""
+    if order["status"] == "cancelled":
+        raise Refusal(f"{order['number']} is cancelled; nothing on it can be delivered or invoiced.",
+                      "order_cancelled")
+
+
+def first_delivery(ctx: Ctx, order_id: str) -> dict | None:
+    """The order's first delivery, oldest first, or None when nothing on it was delivered."""
+    row = ctx.conn.execute(select(t.delivery).where(
+        t.delivery.c.company_id == ctx.company_id, t.delivery.c.order_id == order_id
+    ).order_by(t.delivery.c.posting_date, t.delivery.c.number, t.delivery.c.id)).mappings().first()
+    return None if row is None else dict(row)
+
+
+@dataclass
+class BilledSoFar:
+    """What the order's earlier live invoices bill: their net, their discount, and their ids oldest first. The
+    invoices, not cancelled, that bill a delivery line of the order (through `sales_invoice_delivery`, as
+    `_invoiced` reads them); their net is the sum of their lines' amounts, their discount their
+    `discount_amount`. A cancelled invoice frees its share as it frees its quantities."""
+    net: Decimal
+    discount: Decimal
+    invoices: list[str]
+
+
+def order_billed_so_far(ctx: Ctx, order: dict) -> BilledSoFar:
+    """The order's earlier live invoices, oldest first, with the net and the discount they bill."""
+    lines = order_lines(ctx, order["id"])
+    dl_ids = [dl["id"] for dl in _delivery_lines(ctx, [ln["id"] for ln in lines])]
+    if not dl_ids:
+        return BilledSoFar(ZERO, ZERO, [])
+    idl, il, inv = t.invoice_delivery, t.invoice_line, t.invoice
+    rows = ctx.conn.execute(select(inv.c.id, inv.c.number, inv.c.discount_amount).select_from(idl).join(
+        il, (il.c.company_id == idl.c.company_id) & (il.c.id == idl.c.invoice_line_id)).join(
+        inv, (inv.c.company_id == il.c.company_id) & (inv.c.id == il.c.invoice_id)).where(
+        idl.c.company_id == ctx.company_id, idl.c.delivery_line_id.in_(dl_ids),
+        inv.c.status != "cancelled").distinct().order_by(inv.c.number)).mappings().all()
+    seen: dict[str, tuple[str, Decimal | None]] = {}
+    for r in rows:
+        seen.setdefault(r["id"], (r["number"], r["discount_amount"]))
+    net, discount, ids = ZERO, ZERO, []
+    for iid, (_, damt) in sorted(seen.items(), key=lambda kv: kv[1][0]):
+        ids.append(iid)
+        net += sum((to_decimal(ln["amount"]) for ln in invoice_lines(ctx, iid)), ZERO)
+        discount += to_decimal(damt) if damt is not None else ZERO
+    return BilledSoFar(net, discount, ids)
+
+
+def order_discount(order: dict, lines: list[dict]) -> Decimal:
+    """The order's discount money: the order's net less its stored total (the total is the net less the discount
+    given at creation). Zero when the order carries no discount."""
+    return order_net(lines) - to_decimal(order["total"])
+
+
+def order_invoice_discount(ctx: Ctx, order: dict, percent, amount,
+                           this_net: Decimal) -> tuple[Decimal | None, Decimal | None, Decimal]:
+    """The order branch's creation discount: (percent stored or null, money off or null, total). One function for
+    the invoice plan and for the write under the order's lock, so both compute the share from the same rows.
+
+    An order with no discount takes today's creation-path rule, so its invoice may state a discount. An order
+    with a discount refuses an invoice that states its own (`order_has_discount`); else the invoice takes its
+    share of the order's discount: the discount billed so far (the order's money x the net billed so far / the
+    order's net, rounded half up at the currency's scale) less the discount of the order's earlier live invoices.
+    The net billed so far is the earlier live invoices' net plus this invoice's net. The last invoice of the
+    order takes the rest, so the sum is exact. The share is stored as a fixed amount with no percent; a share of
+    nothing stores none. A share that would reach this invoice's net is refused."""
+    from . import discounts as discounts
+
+    full = order_net(order_lines(ctx, order["id"]))
+    money = full - to_decimal(order["total"])
+    if money <= 0:
+        return discounts.creation_discount(ctx, this_net, percent, amount)
+    if percent is not None or amount is not None:
+        raise Refusal(f"{order['number']} has {fmt(money, ctx.currency)} off already; an invoice for it takes its "
+                      "share of that discount and states none.", "order_has_discount")
+    billed = order_billed_so_far(ctx, order)
+    net = to_decimal(this_net)
+    share = share_of(money, billed.net + net, full, billed.discount, ctx.currency)
+    if share >= net:
+        raise Refusal(f"The discount ({fmt(share, ctx.currency)} {ctx.currency}) must be less than the net "
+                      f"({fmt(net, ctx.currency)} {ctx.currency}).", "discount_exceeds_total")
+    if share <= 0:
+        return None, None, net
+    return None, share, net - share
 
 
 # ---------------------------------------------------------------- deliveries
@@ -450,7 +555,8 @@ class DeliveryPlan:
 def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | None, dict]] | None,
                   when: date) -> DeliveryPlan:
     """What a delivery ships: each line asked, or by default what is left of every line; never more than is left.
-    Each asked line carries the fields it named, or none."""
+    Each asked line carries the fields it named, or none. A cancelled order ships nothing."""
+    refuse_if_cancelled(order)
     if when > ctx.today:
         raise Refusal("A delivery can't be dated in the future.", "future_date")
     state = order_state(ctx, order)
@@ -487,6 +593,7 @@ def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
     number = next_number(ctx, "DN", plan.when)
     ledger.lock_chain(ctx)
     order = lock_order(ctx, plan.order["id"])
+    refuse_if_cancelled(order)  # a cancel that committed after the plan was read
     did = new_id()
     ctx.conn.execute(t.delivery.insert().values(id=did, company_id=ctx.company_id, number=number, order_id=order["id"],
                                                 posting_date=plan.when, operation_key=operation_key,
@@ -534,7 +641,8 @@ def plan_order_invoice(ctx: Ctx, order: dict) -> OrderInvoice:
     """What has been delivered and not yet invoiced, per order line at the order's rate, each covering its delivery
     lines oldest delivery first. An order line whose uninvoiced deliveries are of both kinds (some delivered while
     its item was a service, moving no stock) is billed as one line per kind, in the order of their first delivery,
-    so each line's kind holds for its whole quantity."""
+    so each line's kind holds for its whole quantity. A cancelled order bills nothing."""
+    refuse_if_cancelled(order)
     state = order_state(ctx, order)
     items = items_by_id(ctx, {ln["item_id"] for ln in state.lines})
     out = []
@@ -745,6 +853,9 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
         raise Refusal(f"A credit note dated {when:%d %b %Y} can't credit {inv['number']}, dated "
                       f"{inv['posting_date']:%d %b %Y}.", "credit_before_invoice")
     numbered = invoice_lines_numbered(ctx, inv)
+    if any(ln["item_id"] is None for _, ln in numbered):
+        raise Refusal(f"{inv['number']} has a line with no item, so a credit note can't take it back; cancel it "
+                      "or write it off instead.", "credit_line_without_item")
     items = items_by_id(ctx, {ln["item_id"] for _, ln in numbered})
     so_far = credited(ctx, [ln["id"] for _, ln in numbered])
     left = {ln["id"]: to_decimal(ln["quantity"]) - so_far[ln["id"]][0] for _, ln in numbered}

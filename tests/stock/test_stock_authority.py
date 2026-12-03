@@ -122,6 +122,7 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
         "stock.list_warehouses", "stock.preview_create_warehouse", "stock.create_warehouse",
         "stock.preview_make_stock_item", "stock.make_stock_item",
         "stock.plan_position_stock", "stock.write_position_stock",
+        "stock.preview_opening_stock", "stock.make_opening_stock",
         "stock.voucher_numbers",
         "stock.preview_receive", "stock.receive_in", "stock.preview_return_out", "stock.return_out",
         "stock.goods_receipts",

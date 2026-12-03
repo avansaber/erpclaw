@@ -33,13 +33,16 @@ from erpclaw_core.plugins import call_service
 
 from . import recurring as rec
 from . import service as s
+from . import stock_sales as ss
+from . import tables as t
 
 MAX_MAIL_BYTES = 10 * 1024 * 1024  # 10 MB of files in one mail
 MAX_PER_CARD = 5  # at most 5 files on one attach card
 
 TYPE_SHORT = {"application/pdf": "PDF", "image/png": "PNG", "image/jpeg": "JPEG"}
 
-KINDS = {"sales_invoice": "invoice", "sales_estimate": "quote", "sales_recurring": "schedule"}
+KINDS = {"sales_invoice": "invoice", "sales_estimate": "quote", "sales_recurring": "schedule",
+         "sales_order": "sales order", "sales_delivery": "delivery note"}
 
 
 def _token(*parts) -> str:
@@ -133,9 +136,27 @@ def _gather(ctx: Ctx, said: str) -> tuple[list[Document], list[str]]:
     return found, []
 
 
+def find_delivery(ctx: Ctx, said: str) -> dict:
+    """The delivery by its number, exact or (for a bare number) by tail: unknown refuses with the number."""
+    want = said.strip().upper()
+    rows = [dict(r) for r in ctx.conn.execute(select(t.delivery).where(
+        t.delivery.c.company_id == ctx.company_id)).mappings()]
+    for r in rows:
+        if r["number"].upper() == want:
+            return r
+    stripped = said.strip()
+    if stripped.isdigit():
+        suffix = f"-{int(stripped):05d}"
+        hits = [r for r in rows if r["number"].endswith(suffix)]
+        if len(hits) == 1:
+            return hits[0]
+    raise Refusal(f"No delivery note {said} in these books.", "delivery_unknown")
+
+
 def resolve_document(ctx: Ctx, said: str) -> Document:
-    """The document by its number: routed by its INV/EST/REC prefix to that kind's finder (whose refusal,
-    with its choices pointed at `document`, passes through), else the unique match across the three kinds."""
+    """The document by its number: routed by its INV/EST/REC/SO/DN prefix to that kind's finder (whose refusal,
+    with its choices pointed at `document`, passes through), else the unique match across invoices, quotes and
+    schedules. Orders and deliveries match by their prefix only: a bare number matches what it matched before."""
     text = said.strip().upper()
     if text.startswith("INV"):
         try:
@@ -156,6 +177,12 @@ def resolve_document(ctx: Ctx, said: str) -> Document:
         except Refusal as exc:
             raise _refusal_with_choices(exc.message, exc.code, list(exc.options or [])) from None
         return Document("sales_recurring", sched["id"], sched["number"], "schedule")
+    if text.startswith("SO"):
+        order = ss.find_order(ctx, said)
+        return Document("sales_order", order["id"], order["number"], "sales order")
+    if text.startswith("DN"):
+        found = find_delivery(ctx, said)
+        return Document("sales_delivery", found["id"], found["number"], "delivery note")
     found, est_options = _gather(ctx, said)
     if len(found) == 1:
         return found[0]
@@ -169,8 +196,15 @@ def resolve_document(ctx: Ctx, said: str) -> Document:
                                 "invoice_unknown", numbers)
 
 
+def refuse_if_order_cancelled(number: str, status: str) -> None:
+    """Refuse a new file on a cancelled sales order, in the words of a cancelled invoice."""
+    if status == "cancelled":
+        raise Refusal(f"Sales order {number} is cancelled, so no file can be attached to it; "
+                      "nothing was changed.", "document_cancelled")
+
+
 def check_attachable(ctx: Ctx, doc: Document) -> None:
-    """Refuse a new file on a cancelled document: a cancelled invoice, a lost quote."""
+    """Refuse a new file on a cancelled document: a cancelled invoice, a lost quote, a cancelled order."""
     if doc.voucher_type == "sales_invoice":
         row = dict(ctx.conn.execute(select(s.t.invoice).where(
             s.t.invoice.c.company_id == ctx.company_id, s.t.invoice.c.id == doc.id)).mappings().one())
@@ -182,6 +216,10 @@ def check_attachable(ctx: Ctx, doc: Document) -> None:
         if est["status"] == "lost":
             raise Refusal(f"Quote {doc.number} is lost, so no file can be attached to it; "
                           "nothing was changed.", "document_cancelled")
+    elif doc.voucher_type == "sales_order":
+        row = dict(ctx.conn.execute(select(t.order).where(
+            t.order.c.company_id == ctx.company_id, t.order.c.id == doc.id)).mappings().one())
+        refuse_if_order_cancelled(doc.number, row["status"])
 
 
 def _expired_names(ctx: Ctx, person: str, names: list[str] | None) -> list[str]:
@@ -299,7 +337,8 @@ def _filled_copy(sh: Shown, sent: bool | None, resolved: bool) -> None:
 
 # ---------- attach_files ----------
 class AttachFiles(Input):
-    document: str = Field(description="The invoice, quote or schedule number, e.g. INV-2026-00007.",
+    document: str = Field(description="The invoice, quote, schedule, sales order or delivery note number, "
+                                      "e.g. INV-2026-00007.",
                           max_length=30)
     files: list[str] | None = Field(
         default=None, max_length=5,
@@ -397,6 +436,12 @@ def attach_by_key(ctx: Ctx, key: str) -> Result | None:
     elif voucher_type == "sales_recurring":
         number = ctx.conn.execute(select(rec.recurring.c.number).where(
             rec.recurring.c.company_id == ctx.company_id, rec.recurring.c.id == voucher_id)).scalar_one_or_none()
+    elif voucher_type == "sales_order":
+        number = ctx.conn.execute(select(t.order.c.number).where(
+            t.order.c.company_id == ctx.company_id, t.order.c.id == voucher_id)).scalar_one_or_none()
+    elif voucher_type == "sales_delivery":
+        number = ctx.conn.execute(select(t.delivery.c.number).where(
+            t.delivery.c.company_id == ctx.company_id, t.delivery.c.id == voucher_id)).scalar_one_or_none()
     else:
         try:
             number = _get_estimate(ctx, voucher_id)["number"]
@@ -419,7 +464,8 @@ ATTACH_CONTRACT = WriteContract(
 
 # ---------- remove_attachment ----------
 class RemoveAttachment(Input):
-    document: str = Field(description="The invoice, quote or schedule number, e.g. INV-2026-00007.",
+    document: str = Field(description="The invoice, quote, schedule, sales order or delivery note number, "
+                                      "e.g. INV-2026-00007.",
                           max_length=30)
     file: str = Field(description="The file name as the owner said it.", max_length=200)
 
@@ -489,6 +535,12 @@ def remove_by_key(ctx: Ctx, key: str) -> Result | None:
         number = ctx.conn.execute(select(rec.recurring.c.number).where(
             rec.recurring.c.company_id == ctx.company_id, rec.recurring.c.id == row["voucher_id"]
         )).scalar_one_or_none()
+    elif row["voucher_type"] == "sales_order":
+        number = ctx.conn.execute(select(t.order.c.number).where(
+            t.order.c.company_id == ctx.company_id, t.order.c.id == row["voucher_id"])).scalar_one_or_none()
+    elif row["voucher_type"] == "sales_delivery":
+        number = ctx.conn.execute(select(t.delivery.c.number).where(
+            t.delivery.c.company_id == ctx.company_id, t.delivery.c.id == row["voucher_id"])).scalar_one_or_none()
     else:
         try:
             number = _get_estimate(ctx, row["voucher_id"])["number"]
@@ -511,7 +563,8 @@ REMOVE_CONTRACT = WriteContract(
 
 # ---------- list_attachments ----------
 class ListAttachments(Input):
-    document: str = Field(description="The invoice, quote or schedule number, e.g. INV-2026-00007.",
+    document: str = Field(description="The invoice, quote, schedule, sales order or delivery note number, "
+                                      "e.g. INV-2026-00007.",
                           max_length=30)
 
 
@@ -561,3 +614,5 @@ LIST_CONTRACT = Contract(
 
 
 CONTRACTS = [ATTACH_CONTRACT, REMOVE_CONTRACT, LIST_CONTRACT]
+
+DECLARES = {"attachment_types": ["sales_order", "sales_delivery"]}

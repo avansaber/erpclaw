@@ -283,12 +283,15 @@ def uniques(table) -> set:
 def test_new_table_policies_uniques_and_company_keys():
     assert {table.name for table in t.TABLES[9:]} == {
         "stock_lot", "stock_serial", "stock_request", "stock_request_line", "stock_move", "stock_count_plan",
-        "stock_count_line", "stock_barcode", "stock_category", "stock_category_item"}
+        "stock_count_line", "stock_barcode", "stock_category", "stock_category_item",
+        "stock_reservation", "stock_reservation_use", "stock_reservation_release",
+        "stock_landed_cost", "stock_landed_cost_line"}
     for table in t.TABLES[9:]:
         assert table.info["owner"] == "stock", table.name
         policy = table.info["runtime"]
         assert policy.insert, table.name
-        assert not policy.update and not policy.delete, table.name
+        assert not policy.update, table.name
+        assert policy.delete == (table is t.barcode), table.name
         assert ("company_id", "id") in uniques(table), table.name
         references = [tuple(f.parent.name for f in fk.elements)
                       for fk in table.foreign_key_constraints if len(fk.elements) > 1]

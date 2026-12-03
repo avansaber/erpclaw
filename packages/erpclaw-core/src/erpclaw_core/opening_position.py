@@ -13,12 +13,27 @@ from sqlalchemy import select
 
 from . import ledger, masters, models as m, payables
 from .common import Ctx, Refusal, audit, new_id, now
-from .contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from .contracts import Amount, Input, Money, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from .makers import card_plugin
 from .money import MoneyError, to_amount, to_decimal
 from .numbering import next_number
+from .payable_tables import supplier_payable
+from .previews import PreviewBase
 
 NAME = "record_opening_position"
 EQUITY_NAME = "Opening balance (owner's equity)"
+
+# The roles whose balances never post through the opening balances service: their balances come from the
+# open items and the stock file instead. The balances import card reads this list too.
+BALANCES_CHECK_ROLES = ("receivable", "payable", "stock", "opening_clearing")
+# A second balances file names what it found: the service fills in its voucher number, the import card its own.
+BALANCES_ALREADY_IMPORTED_TEXT = "Opening balances came from a file already ({}); correct a balance with a journal."
+_CHECK_ROW_SOURCES = {
+    "receivable": "the open invoices",
+    "payable": "the open bills",
+    "stock": "the stock file",
+    "opening_clearing": "the open items",
+}
 
 # Only commit_opening sets this, after validating its approved input and posting.
 # It is execution-local authority for item creation, never request/context data.
@@ -98,9 +113,104 @@ class RecordOpeningPosition(Input):
         description="What customers owed at the start, one line per customer.")
 
 
+def _hand_operation_keys(ctx: Ctx) -> set[str]:
+    """The operation keys of this company's hand position cards."""
+    return set(ctx.conn.execute(select(m.approval.c.operation_key).where(
+        m.approval.c.company_id == ctx.company_id, m.approval.c.contract == NAME)).scalars().all())
+
+
+def _opening_postings(ctx: Ctx) -> list[dict]:
+    return [dict(r) for r in ctx.conn.execute(select(m.posting).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == ledger.OPENING)).mappings().all()]
+
+
+def _hand_posting_ids(ctx: Ctx) -> set[str]:
+    keys = _hand_operation_keys(ctx)
+    return {p["id"] for p in _opening_postings(ctx) if p["operation_key"] in keys}
+
+
+def _file_opening_postings(ctx: Ctx) -> list[dict]:
+    keys = _hand_operation_keys(ctx)
+    return [p for p in _opening_postings(ctx) if p["operation_key"] not in keys]
+
+
+def _account_ids(ctx: Ctx, role: str) -> list[str]:
+    return list(ctx.conn.execute(select(m.account.c.id).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.account_type == role)).scalars().all())
+
+
+def _postings_with_accounts(ctx: Ctx, account_ids: list[str]) -> set[str]:
+    if not account_ids:
+        return set()
+    return set(ctx.conn.execute(select(m.ledger_entry.c.posting_id).where(
+        m.ledger_entry.c.company_id == ctx.company_id,
+        m.ledger_entry.c.account_id.in_(account_ids))).scalars().all())
+
+
+def opening_ways(ctx: Ctx) -> dict[str, str]:
+    """How each opening side entered: typed by hand or imported from a file.
+
+    Reads core tables and the ledger only, each account by its role. Sides
+    with nothing are left out. When both marks exist for customers or
+    suppliers the file wins, so a hand card meets the file rule before the
+    once rule; for the ledger the hand wins, so a file card meets the hand
+    rule first.
+    """
+    ways: dict[str, str] = {}
+    hand_ids = _hand_posting_ids(ctx)
+    file_openings = _file_opening_postings(ctx)
+    hand_customers = ctx.conn.execute(select(m.customer_opening_receivable.c.id).where(
+        m.customer_opening_receivable.c.company_id == ctx.company_id).limit(1)).first() is not None
+    clearing = _postings_with_accounts(ctx, _account_ids(ctx, "opening_clearing"))
+    receivable = _postings_with_accounts(ctx, _account_ids(ctx, "receivable"))
+    if receivable & clearing:
+        ways["customers"] = "file"
+    elif hand_customers:
+        ways["customers"] = "hand"
+    hand_suppliers = ctx.conn.execute(select(supplier_payable.c.id).where(
+        supplier_payable.c.company_id == ctx.company_id,
+        supplier_payable.c.source_type == ledger.OPENING).limit(1)).first() is not None
+    payable = _postings_with_accounts(ctx, _account_ids(ctx, "payable"))
+    if payable & clearing:
+        ways["suppliers"] = "file"
+    elif hand_suppliers:
+        ways["suppliers"] = "hand"
+    hand_ledger = False
+    if hand_ids:
+        bank_ids = _account_ids(ctx, "bank")
+        if bank_ids:
+            hand_ledger = ctx.conn.execute(select(m.ledger_entry.c.posting_id).where(
+                m.ledger_entry.c.company_id == ctx.company_id,
+                m.ledger_entry.c.posting_id.in_(hand_ids),
+                m.ledger_entry.c.account_id.in_(bank_ids)).limit(1)).first() is not None
+    if hand_ledger:
+        ways["ledger"] = "hand"
+    elif file_openings:
+        ways["ledger"] = "file"
+    return ways
+
+
+def _check_ways(ctx: Ctx, inp: RecordOpeningPosition) -> None:
+    """One way per side: a hand line refuses when its side came by file."""
+    ways = opening_ways(ctx)
+    if inp.customer_lines and ways.get("customers") == "file":
+        raise Refusal("Open invoices came from a file in this move; add this one by file too.",
+                      "open_items_by_import")
+    if inp.supplier_lines and ways.get("suppliers") == "file":
+        raise Refusal("Open bills came from a file in this move; add this one by file too.",
+                      "open_items_by_import")
+    if inp.bank_lines and ways.get("ledger") == "file":
+        raise Refusal("Opening balances came from a file in this move; correct a bank balance with a journal.",
+                      "open_items_by_import")
+
+
 def _check_once(ctx: Ctx) -> None:
+    keys = _hand_operation_keys(ctx)
+    if not keys:
+        return
     if ctx.conn.execute(select(m.posting.c.id).where(
-        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == ledger.OPENING
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == ledger.OPENING,
+        m.posting.c.operation_key.in_(keys)
     ).limit(1)).first():
         raise Refusal("These books already have an opening position. Use a normal journal for bank or equity corrections.",
                       "opening_already_exists")
@@ -155,6 +265,7 @@ class OpeningPlan:
 
 
 def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
+    _check_ways(ctx, inp)
     if not inp.bank_lines and not inp.supplier_lines and not inp.stock_lines and not inp.customer_lines:
         raise Refusal("Tell me at least one starting figure for a bank, cash account, supplier, customer or stock.",
                       "empty_opening")
@@ -275,6 +386,7 @@ def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
 def preview_opening(ctx: Ctx, inp: RecordOpeningPosition) -> Preview:
     # Proposal admission is separate from approval's locked preview comparison.
     # A competing opening is a stored business refusal in commit, not a stale card.
+    _check_ways(ctx, inp)
     if not ctx.extra.get("approval_recheck"):
         _check_once(ctx)
     plan = _plan(ctx, inp)
@@ -345,12 +457,18 @@ def opening_read_set(ctx: Ctx, inp: RecordOpeningPosition) -> list[tuple[str, st
     return _plan(ctx, inp).read_set
 
 
+def next_opening_number(ctx: Ctx, posting_date: date) -> str:
+    """The next number of the shared opening series (the hand position and the balances file are one series).
+    The only caller of next_number with "OP"."""
+    return next_number(ctx, "OP", posting_date)
+
+
 def _batch_number(ctx: Ctx) -> str:
     """Called by approval before the chain lock, inside the opening effect savepoint."""
     when = ctx.conn.execute(select(m.fiscal_year.c.start_date).where(
         m.fiscal_year.c.company_id == ctx.company_id).order_by(
         m.fiscal_year.c.start_date, m.fiscal_year.c.id).limit(1)).scalar_one()
-    return next_number(ctx, "OP", when)
+    return next_opening_number(ctx, when)
 
 
 def commit_opening(ctx: Ctx, inp: RecordOpeningPosition, key: str) -> Result:
@@ -363,6 +481,7 @@ def commit_opening(ctx: Ctx, inp: RecordOpeningPosition, key: str) -> Result:
             or RecordOpeningPosition.model_validate_json(row["args_json"]) != inp):
         raise Refusal("An opening position needs its own approved card.", "not_approved")
     ledger.lock_chain(ctx)
+    _check_ways(ctx, inp)
     _check_once(ctx)
     plan = _plan(ctx, inp)
     if plan.new_customers:
@@ -418,6 +537,132 @@ def commit_opening(ctx: Ctx, inp: RecordOpeningPosition, key: str) -> Result:
                   f"{EQUITY_NAME.lower()} {equity} {ctx.currency}.",
                   {"voucher_type": ledger.OPENING, "voucher_id": voucher_id, "posting_id": posting.posting_id,
                    "posting_date": plan.date.isoformat(), "number": number}, [amount, owed, equity], sh.amounts)
+
+
+class OpeningBalancesLine(ServiceModel):
+    account_id: str
+    debit: Money | None = None
+    credit: Money | None = None
+
+
+class OpeningBalancesInput(ServiceModel):
+    lines: list[OpeningBalancesLine] = Field(min_length=1, max_length=500)
+    source_label: str = Field(min_length=1, max_length=200)
+
+
+class OpeningBalancesOutput(PreviewBase):
+    """The one opening voucher: its number and voucher id (none in the preview) and its date, beside the posting
+    lines, the rows it read and the card's rows."""
+
+    number: str | None = None
+    voucher_id: str | None = None
+    date: str
+
+
+@dataclass
+class BalancesPlan:
+    date: date
+    lines: list[ledger.Line]
+    accounts: list[dict]
+    read_set: list[tuple[str, str]]
+
+
+def _balances_side(ctx: Ctx, money: Money | None, index: int, side: str) -> Decimal:
+    if money is None:
+        return ledger.ZERO
+    if money.currency != ctx.currency:
+        raise Refusal(f"Each balance is in {ctx.currency}.", "currency_mismatch", field=f"lines.{index}.{side}")
+    return money.value
+
+
+def _plan_balances(ctx: Ctx, inp: OpeningBalancesInput) -> BalancesPlan:
+    if opening_ways(ctx).get("ledger") == "hand":
+        raise Refusal("The opening position already holds bank balances; import the rest by hand or wipe the books first.",
+                      "open_items_by_opening")
+    files = _file_opening_postings(ctx)
+    if files:
+        raise Refusal(BALANCES_ALREADY_IMPORTED_TEXT.format(files[0]["memo"] or files[0]["voucher_id"]),
+                      "balances_already_imported")
+    year = ctx.conn.execute(select(m.fiscal_year).where(m.fiscal_year.c.company_id == ctx.company_id)
+        .order_by(m.fiscal_year.c.start_date, m.fiscal_year.c.id).limit(1)).mappings().first()
+    if year is None:
+        raise Refusal("These books have no first fiscal year; set up the books first.", "no_fiscal_year")
+    from .setup import books_start
+
+    when = books_start(ctx)
+    accounts: list[dict] = []
+    lines: list[ledger.Line] = []
+    for index, line in enumerate(inp.lines):
+        debit = _balances_side(ctx, line.debit, index, "debit")
+        credit = _balances_side(ctx, line.credit, index, "credit")
+        row = ctx.conn.execute(select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.id == line.account_id)).mappings().first()
+        if row is None:
+            raise Refusal("A line uses an account that is not in this company.", "foreign_account",
+                          field=f"lines.{index}.account_id")
+        account = dict(row)
+        if account["is_group"]:
+            raise Refusal(f"{account['number']} {account['name']} is a group account; post to one of its accounts.",
+                          "group_account", field=f"lines.{index}.account_id")
+        role = account["account_type"]
+        if role in BALANCES_CHECK_ROLES:
+            raise Refusal(f"{account['number']} {account['name']} is a check row; its balance comes from "
+                          f"{_CHECK_ROW_SOURCES[role]}.", "check_row", field=f"lines.{index}.account_id")
+        accounts.append(account)
+        lines.append(ledger.Line(account["id"], debit=debit, credit=credit))
+    clean = ledger.check_post(ctx, when, ledger.OPENING, None, lines)
+    period = ledger.open_period(ctx, when)
+    rows = {("company", ctx.company_id), ("fiscal_year", year["id"]), ("fiscal_period", period["id"]),
+            ("posting_chain_head", ctx.company_id)}
+    rows.update(("account", a["id"]) for a in accounts)
+    return BalancesPlan(when, clean, accounts, sorted(rows))
+
+
+def _balances_output(ctx: Ctx, plan: BalancesPlan, number: str | None, voucher_id: str | None) -> dict:
+    lines, rows = [], [{"label": "Date", "value": plan.date.isoformat()}]
+    if number:
+        rows.append({"label": "Number", "value": number})
+    for account, line in zip(plan.accounts, plan.lines):
+        lines.append({"account_number": account["number"], "account_name": account["name"],
+                      "debit": format(line.debit, "f"), "credit": format(line.credit, "f"), "party": ""})
+        side, value = ("debit", line.debit) if line.debit > 0 else ("credit", line.credit)
+        rows.append({"label": f"{account['number']} {account['name']}",
+                     "value": f"{side} {format(value, 'f')} {ctx.currency}"})
+    return {"number": number, "voucher_id": voucher_id, "date": plan.date.isoformat(), "lines": lines,
+            "read_set": [[table, key] for table, key in plan.read_set], "card_rows": rows}
+
+
+def preview_opening_balances(ctx: Ctx, inp: OpeningBalancesInput) -> dict:
+    """What the opening voucher would post, without writing and without taking a number."""
+    return _balances_output(ctx, _plan_balances(ctx, inp), None, None)
+
+
+def make_opening_balances(ctx: Ctx, inp: OpeningBalancesInput) -> dict:
+    """Plan the opening voucher again and post it on the books' start, in the caller's approved commit.
+
+    A caller lists this as an optional use; core is never in a plugin's depends.
+    """
+    from . import approvals
+    from .plugin_text import say
+
+    if approvals.committing(ctx) is None:
+        raise Refusal(say("plugin_boundary_failed"), "service_outside_commit")
+    ledger.lock_chain(ctx)
+    plan = _plan_balances(ctx, inp)
+    number = next_opening_number(ctx, plan.date)
+    voucher_id = new_id()
+    posted = ledger.post(ctx, plan.date, ledger.OPENING, voucher_id, plan.lines, memo=number, operation_key=None)
+    audit(ctx, "make_opening_balances", ledger.OPENING, voucher_id,
+          detail={"number": number, "posting_id": posted.posting_id,
+                  "calling_plugin": card_plugin(ctx), "source_label": inp.source_label})
+    return _balances_output(ctx, plan, number, voucher_id)
+
+
+PREVIEW_OPENING_BALANCES = Service("preview_opening_balances", "read", OpeningBalancesInput,
+                                   OpeningBalancesOutput, preview_opening_balances)
+MAKE_OPENING_BALANCES = Service("make_opening_balances", "write", OpeningBalancesInput,
+                                OpeningBalancesOutput, make_opening_balances)
+SERVICES = [PREVIEW_OPENING_BALANCES, MAKE_OPENING_BALANCES]
 
 
 def find_opening(ctx: Ctx, key: str) -> Result | None:

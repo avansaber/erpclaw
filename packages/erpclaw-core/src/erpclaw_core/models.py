@@ -836,7 +836,8 @@ RUNTIME = {
     # the setup card sets a pending company's choices; a trigger refuses the runtime role's change once it is ready
     "company": Runtime(insert=True, update=("name", "functional_currency", "fiscal_year_start_month", "date_order",
                                             "status", "time_zone", "address_line1", "address_line2", "city",
-                                            "postcode", "country", "email", "phone", "tax_number")),
+                                            "postcode", "country", "email", "phone", "tax_number",
+                                            "logo_sha256", "logo_media_type")),
     # an account's role is set by the change_account card; nothing else of an account is updated
     "account": Runtime(insert=True, update=("account_type",)),
     "party": Runtime(insert=True, update=("name", "email", "city", "city_key", "code", "phone", "tax_number",

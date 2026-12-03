@@ -19,7 +19,8 @@ from sqlalchemy import select
 from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract,
+                                    _inline_refs, planned_text)
 from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
@@ -28,6 +29,7 @@ from erpclaw_core.periods import Period
 from erpclaw_core.plugins import call_service
 from erpclaw_core.textkey import text_key
 
+from . import addresses as ad
 from . import attachments as at
 from . import discounts as d
 from . import service as s
@@ -45,6 +47,10 @@ class CreateSalesOrder(Input):
                           max_length=200)
     items: list[InvoiceItem] = Field(min_length=1, max_length=20)
     delivery_date: dt.date = Field(description="When the customer wants it (ISO).")
+    discount_percent: d.Percent | None = Field(
+        default=None, description="Percent off the order total, e.g. 10.")
+    discount_amount: d.DiscountText | None = Field(
+        default=None, description="Fixed amount off the order total, e.g. 25.00.")
 
 
 def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
@@ -55,32 +61,43 @@ def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
         item_allows(ctx, item, "sell", field=f"items.{n}.item")
         lines.append((item, li.quantity))
     ss.guard(ctx, [item for item, _ in lines])
-    priced, total = s.price_lines(ctx, lines)
-    return cust, priced, total, [ss.available(ctx, p.item) if ss.is_stock(p.item) else None for p in priced]
+    priced, net = s.price_lines(ctx, lines)  # each line at the item's rate; the discount lowers the total only
+    dpct, damt, total = d.creation_discount(ctx, net, inp.discount_percent, inp.discount_amount)
+    avail = [ss.available(ctx, p.item) if ss.is_stock(p.item) else None for p in priced]
+    return cust, priced, net, dpct, damt, total, avail, ad.shipping_row(ctx, cust["id"])
 
 
 def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
-    cust, priced, total, avail = _order_plan(ctx, inp)
+    cust, priced, net, dpct, damt, total, avail, ship = _order_plan(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, cust))
+    if ship is not None:
+        sh.line("Ship to", ad.address_text(ship))
     for p, a in zip(priced, avail):
         sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}")
         if a is not None:  # the shortfall is stated before approval; the order keeps the full quantity
             gap = p.quantity - a
             sh.line("Stock", f"{fmt_qty(a)} available, {fmt_qty(gap)} short" if gap > 0 else f"{fmt_qty(a)} available")
+    if damt:
+        d.card_net_discount(sh, net, dpct, damt)
     sh.line("Total", _money(sh, total))
     sh.line("Delivery date", f"{inp.delivery_date:%d %b %Y}")
     sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX_NOTICE)
     sh.book("Nothing posts to the books: an order moves no stock and reserves none.")
     sh.title("Create a sales order")
-    return Preview(sh.card(), _token(cust["id"], inp.delivery_date, s.tax_on(ctx),
-                                     *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]))
+    return Preview(sh.card(), _token(cust["id"], inp.delivery_date, s.tax_on(ctx), dpct, damt,
+                                     ship["id"] if ship is not None else None,
+                                     *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]),
+                  needs=ApprovalNeeds(amount=total))
 
 
 def read_set_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> list[tuple[str, str]]:
-    cust, priced, _, _ = _order_plan(ctx, inp)
-    return [("company", ctx.company_id), ("party", cust["id"]), _period(ctx, ctx.today),
+    cust, priced, _, _, _, _, _, ship = _order_plan(ctx, inp)
+    rows = [("company", ctx.company_id), ("party", cust["id"]), _period(ctx, ctx.today),
             *[("item", p.item["id"]) for p in priced]]
+    if ship is not None:
+        rows.append(("sales_customer_address", ship["id"]))
+    return rows
 
 
 def _order_result(ctx: Ctx, order: dict) -> Result:
@@ -93,8 +110,9 @@ def _order_result(ctx: Ctx, order: dict) -> Result:
 
 
 def commit_sales_order(ctx: Ctx, inp: CreateSalesOrder, key: str) -> Result:
-    cust, priced, total, _ = _order_plan(ctx, inp)
-    r = ss.create_order(ctx, cust, priced, total, inp.delivery_date, key)
+    cust, priced, _net, dpct, damt, total, _, ship = _order_plan(ctx, inp)
+    r = ss.create_order(ctx, cust, priced, total, inp.delivery_date, key, dpct, damt,
+                        ship["id"] if ship is not None else None)
     return _order_result(ctx, dict(ctx.conn.execute(select(t.order).where(t.order.c.id == r["id"])).mappings().one()))
 
 
@@ -217,3 +235,5 @@ DELIVER_ORDER = WriteContract(
     planned=None, moves_money=True)
 
 CONTRACTS = [CREATE_SALES_ORDER, DELIVER_ORDER]
+
+DECLARES = {"approval_amounts": ["create_sales_order"]}

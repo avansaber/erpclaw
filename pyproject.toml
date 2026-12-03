@@ -13,6 +13,7 @@ dependencies = [
   "erpclaw-email",
   "erpclaw-exchange-rates",
   "erpclaw-books-server",
+  "erpclaw-plugin-kit",
   "erpclaw-sales-quotes",
   "erpclaw-sales-documents",
   "erpclaw-purchases",
@@ -55,6 +56,7 @@ erpclaw-manufacturing = { workspace = true }
 erpclaw-email = { workspace = true }
 erpclaw-exchange-rates = { workspace = true }
 erpclaw-books-server = { workspace = true }
+erpclaw-plugin-kit = { workspace = true }
 erpclaw-sales-quotes = { workspace = true }
 erpclaw-sales-documents = { workspace = true }
 erpclaw-purchases = { workspace = true }

@@ -19,6 +19,7 @@ members = [
     "erpclaw-manufacturing",
     "erpclaw-move-in",
     "erpclaw-payments",
+    "erpclaw-plugin-kit",
     "erpclaw-purchases",
     "erpclaw-reports",
     "erpclaw-sales",
@@ -399,6 +400,17 @@ dependencies = [
 requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
 
 [[package]]
+name = "erpclaw-plugin-kit"
+version = "0.0.1"
+source = { editable = "packages/erpclaw-plugin-kit" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
 name = "erpclaw-purchases"
 version = "0.0.1"
 source = { editable = "plugins/erpclaw-purchases" }
@@ -543,6 +555,7 @@ dependencies = [
     { name = "erpclaw-manufacturing" },
     { name = "erpclaw-move-in" },
     { name = "erpclaw-payments" },
+    { name = "erpclaw-plugin-kit" },
     { name = "erpclaw-purchases" },
     { name = "erpclaw-reports" },
     { name = "erpclaw-sales" },
@@ -585,6 +598,7 @@ requires-dist = [
     { name = "erpclaw-manufacturing", editable = "plugins/erpclaw-manufacturing" },
     { name = "erpclaw-move-in", editable = "plugins/erpclaw-move-in" },
     { name = "erpclaw-payments", editable = "plugins/erpclaw-payments" },
+    { name = "erpclaw-plugin-kit", editable = "packages/erpclaw-plugin-kit" },
     { name = "erpclaw-purchases", editable = "plugins/erpclaw-purchases" },
     { name = "erpclaw-reports", editable = "plugins/erpclaw-reports" },
     { name = "erpclaw-sales", editable = "plugins/erpclaw-sales" },

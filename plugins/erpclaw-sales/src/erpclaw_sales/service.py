@@ -44,26 +44,49 @@ TAX_OFF_TEXT = "Tax on invoices is not switched on in these books."
 
 @dataclass
 class PricedLine:
-    item: dict
+    item: dict | None
     quantity: Decimal
     rate: Decimal
     amount: Decimal
+    text: str | None = None  # a line with no item: its line text, shown where an item name goes
 
 
-def price_lines(ctx: Ctx, lines: list[tuple[dict, Decimal]],
+def price_lines(ctx: Ctx, lines: list[tuple[dict | None, Decimal]],
                 rates: list[Decimal | None] | None = None,
-                currency: str | None = None) -> tuple[list[PricedLine], Decimal]:
+                currency: str | None = None,
+                line_accounts: list[dict | None] | None = None) -> tuple[list[PricedLine], Decimal]:
     """Each line at the item's rate, or at the rates given (an order's, or the rates a foreign invoice states:
-    there is no list price in foreign money). Amounts round at the invoice currency's scale."""
+    there is no list price in foreign money). Amounts round at the invoice currency's scale. A line with no item
+    is `(None, amount)` with its entry in `line_accounts` (`{"account": row, "note": text or None}`): quantity 1,
+    rate and amount the rounded amount, its text the note or the account's name."""
     ccy = currency or ctx.currency
     out = []
     for n, (item, qty) in enumerate(lines):
+        if item is None:
+            assert line_accounts is not None and n < len(line_accounts) and line_accounts[n] is not None
+            entry = line_accounts[n]
+            text = entry.get("note") or entry["account"]["name"]
+            amount = quantize(to_decimal(qty), ccy)
+            if amount <= 0:
+                raise Refusal(f"The amount for {text} must be more than zero.", "bad_amount")
+            out.append(PricedLine(None, Decimal(1), amount, amount, text))
+            continue
         q = to_decimal(qty)
         if q <= 0:
             raise Refusal(f"The quantity for {item['name']} must be more than zero.", "bad_quantity")
         rate = to_decimal(rates[n] if rates is not None and rates[n] is not None else item["standard_rate"])
         out.append(PricedLine(item, q, rate, quantize(q * rate, ccy)))
     return out, sum((x.amount for x in out), Decimal("0"))
+
+
+def account_line_text(note: str | None, account_name: str | None, inv: dict) -> str:
+    """A line with no item as the reads show it: its note; without one, its account's name; for an opening
+    invoice without either, the opening text built from its old number and original date."""
+    if note:
+        return note
+    if account_name:
+        return account_name
+    return f"Opening balance, {inv['old_number']} of {inv['original_date']:%d %b %Y}"
 
 
 def convert_to_books(ctx: Ctx, foreign: Decimal, invoice_currency: str, rate_spelling: str) -> Decimal:
@@ -631,7 +654,8 @@ def invoice_email(customer: dict, number: str, priced: list[PricedLine], total: 
     for p in priced:
         rate = record.unit_price(p.rate) if record is not None else fmt_rate(p.rate, ccy)
         amount = record.amount(p.amount) if record is not None else fmt(p.amount, ccy)
-        line(f"  {fmt_qty(p.quantity)} x {p.item['name']} @ {rate} = {amount}")
+        name = p.item["name"] if p.item is not None else (p.text or "")
+        line(f"  {fmt_qty(p.quantity)} x {name} @ {rate} = {amount}")
     line("")
     total_text = record.amount(total) if record is not None else fmt(total, ccy)
     for value in (f"Total: {total_text} {ccy}", f"Due: {due:%d %b %Y}", "",
@@ -644,7 +668,7 @@ def _zero(ctx: Ctx) -> Decimal:
     return quantize(Decimal(0), ctx.currency)  # zero at the currency's scale: 0.00, 0 for JPY
 
 
-def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], posting_date: date,
+def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict | None, Decimal]], posting_date: date,
                    submit: bool = True, email: bool = False, operation_key: str | None = None,
                    warehouses: list[str | None] | None = None, order: dict | None = None, *,
                    sender: outbox.SenderSnapshot | None = None,
@@ -654,11 +678,16 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
                    line_taxes: list[list[str]] | None = None,
                    currency: str | None = None, rate_spelling: str | None = None,
                    recurring_run_id: str | None = None,
-                   tags: list[dict | None] | None = None) -> dict:
+                   tags: list[dict | None] | None = None,
+                   line_accounts: list[dict | None] | None = None,
+                   due: date | None = None,
+                   opening: dict | None = None,
+                   made_by: str | None = None) -> dict:
     """Save the invoice as a draft with its lines, then, unless a draft was asked for, submit it in the
     same transaction (the database admits lines only into a draft). A stock line keeps the id of the warehouse the
     owner named, if any (`warehouses`: resolved ids, never the owner's words). From an order, the lines are what its deliveries hold uninvoiced, worked out under the order's
     lock (the number, the chain head, then the order: the engine's one lock order), each covering its deliveries.
+    From an order with a discount the invoice takes its share of that discount and states none of its own.
     A creation discount (`discount_percent` or `discount_amount`, never both) is taken off the lines' net; the
     stored total is the reduced total, and the lines keep their net amounts. `line_taxes` names each line's taxes
     in line order (an order's lines carry none): the taxable base of a line is its net less its discount share,
@@ -667,7 +696,13 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
     and taxes in its own money and stores its rate with its converted books figures. `tags` carries each line's
     tags in line order (a kind name to value name mapping, or nothing when the line is untagged): each tagged
     line's set is stored with the line, and its sales leg carries the tags. An invoice from an order takes no
-    tags: its lines come from the order's deliveries."""
+    tags: its lines come from the order's deliveries. A line with no item is `(None, amount)` with its entry in
+    `line_accounts`, in line order (None for an item line; an order's lines take none): `{"account": row,
+    "note": text or None}`, written with a null item, quantity 1, rate and amount the amount, a null kind and
+    its text in the note; its credit posts to its own account. A sent `due` date wins over every rule. `opening`
+    (`{"original_date": date, "old_number": str}`) marks an opening invoice and stores both. `made_by` names the
+    plugin that made the invoice; its audit row is `make_invoice` with the maker in its detail instead of
+    `submit_invoice`."""
     from . import stock_sales as ss
     from . import discounts as discounts
 
@@ -680,14 +715,16 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
         cover = ss.plan_order_invoice(ctx, ss.lock_order(ctx, order["id"]))
         lines = [(b.item, b.qty) for b in cover.lines]
         priced, net = price_lines(ctx, lines, [b.order_line["rate"] for b in cover.lines], inv_ccy)
+        stored_percent, stored_amount, total = ss.order_invoice_discount(
+            ctx, cover.order, discount_percent, discount_amount, net)
     else:
-        priced, net = price_lines(ctx, lines, rates, inv_ccy)
-    if home:
-        stored_percent, stored_amount, total = discounts.creation_discount(ctx, net, discount_percent,
-                                                                           discount_amount)
-    else:
-        stored_percent, stored_amount, total = creation_discount_ccy(ctx, net, discount_percent, discount_amount,
-                                                                     inv_ccy)
+        priced, net = price_lines(ctx, lines, rates, inv_ccy, line_accounts=line_accounts)
+        if home:
+            stored_percent, stored_amount, total = discounts.creation_discount(ctx, net, discount_percent,
+                                                                               discount_amount)
+        else:
+            stored_percent, stored_amount, total = creation_discount_ccy(ctx, net, discount_percent, discount_amount,
+                                                                         inv_ccy)
     names = [[] for _ in priced] if cover is not None else [
         _clean_names(line_taxes[n] if line_taxes is not None and n < len(line_taxes) else []) for n in range(len(priced))]
     discounted = [p.amount - share for p, share in zip(
@@ -698,31 +735,44 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
     rate_value = None if home or rate_spelling is None else to_decimal(rate_spelling)
     functional_total = total if home else convert_to_books(ctx, total, inv_ccy, rate_spelling or "")
     inv_id = new_id()
-    due = invoice_due_date(customer, posting_date)
+    if due is None:
+        due = invoice_due_date(customer, posting_date)
     _invoice_values = dict(
         id=inv_id, company_id=ctx.company_id, number=number, customer_id=customer["id"],
         posting_date=posting_date, due_date=due, currency=inv_ccy, total=total,
         outstanding=quantize(Decimal(0), inv_ccy), rate=rate_value, functional_currency=ctx.currency,
         functional_total=functional_total, functional_outstanding=_zero(ctx),
         discount_percent=stored_percent, discount_amount=stored_amount,
-        status="draft", operation_key=operation_key, created_at=now())
+        status="draft", operation_key=operation_key, created_at=now(),
+        opening=opening is not None, original_date=(opening or {}).get("original_date"),
+        old_number=(opening or {}).get("old_number"), made_by=made_by)
     if "recurring_run_id" in t.invoice.c:
         _invoice_values["recurring_run_id"] = recurring_run_id
     ctx.conn.execute(t.invoice.insert().values(**_invoice_values))
     # a line's kind is what it was sold as: the item's kind now, or, for a line billing an order's deliveries, the
     # kind they were delivered as (an item delivered as a service and made a stock item since moved no stock)
-    kinds = [p.item["kind"] for p in priced] if cover is None else [b.kind for b in cover.lines]
+    kinds = [(p.item["kind"] if p.item is not None else None) for p in priced] if cover is None else [
+        b.kind for b in cover.lines]
     tag_list = None if cover is not None else tags
     if tag_list is not None:
         assert len(tag_list) == len(priced)
     line_ids = []
     for n, p in enumerate(priced):
         line_ids.append(new_id())
+        set_id = dimensions.set_for(ctx, tag_list[n]) if tag_list is not None else None
+        if p.item is None:
+            entry = line_accounts[n]
+            ctx.conn.execute(t.invoice_line.insert().values(
+                id=line_ids[-1], company_id=ctx.company_id, invoice_id=inv_id, currency=inv_ccy,
+                item_id=None, account_id=entry["account"]["id"], quantity=p.quantity, rate=p.rate,
+                amount=p.amount, line_no=n + 1, named_warehouse_id=None, item_kind=None, note=p.text,
+                dimension_set_id=set_id))
+            continue
         ctx.conn.execute(t.invoice_line.insert().values(
             id=line_ids[-1], company_id=ctx.company_id, invoice_id=inv_id, currency=inv_ccy,
             item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount, line_no=n + 1,
             named_warehouse_id=(warehouses or [None] * len(priced))[n], item_kind=kinds[n],
-            dimension_set_id=dimensions.set_for(ctx, tag_list[n]) if tag_list is not None else None))
+            dimension_set_id=set_id))
     if cover is not None:
         ss.record_order_cover(ctx, cover, line_ids)
     if submit:
@@ -745,8 +795,11 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict, Decimal]], 
         outbox.enqueue(ctx, "send_message", customer["email"], subject, body, operation_key,
                        sender=sender, attachments=())
         queued_to = customer["email"]
-    audit(ctx, "submit_invoice" if submit else "save_draft_invoice", "sales_invoice", inv_id,
-          detail={"number": number, "total": str(total)})
+    detail = {"number": number, "total": str(total)}
+    if made_by:
+        detail["made_by"] = made_by
+    audit(ctx, "make_invoice" if made_by else ("submit_invoice" if submit else "save_draft_invoice"),
+          "sales_invoice", inv_id, detail=detail)
     return {"id": inv_id, "number": number, "total": total, "due": due, "submitted": submit,
             "email_to": queued_to, "currency": inv_ccy,
             "rate": None if home else rate_spelling, "functional_total": functional_total}
@@ -894,7 +947,8 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
     sales_invoice_issue), post it with their cost, then set it submitted with its outstanding, refused if the row
     changed. `invoice_tax` is the computed plan on the create-and-submit path (its link and report rows are
     stored after the posting); a later submit reads the stored rows and never recomputes. Each sales leg
-    carries its stored line's tags, read back from the line's set."""
+    carries its stored line's tags, read back from the line's set, and a line with no item credits its own
+    stored account."""
     from . import stock_sales as ss
 
     ledger.lock_chain(ctx)  # the ledger's lock order: the chain head first
@@ -921,10 +975,11 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
                for pos, ln in enumerate(lines, 1)]
     taxed_by_no = invoice_tax.by_no if invoice_tax is not None and invoice_tax.by_tax else None
     bases = sale_leg_bases(discounted, taxed_by_no, numbers) or discounted
+    stored_accounts = [ln.get("account_id") for ln in lines]
     if inv_ccy == ctx.currency:
         posting_lines = invoice_posting_lines(ctx, inv["customer_id"], inv["total"], untaxed, taxes,
                                               line_bases=bases, line_tags=stored_tags,
-                                              line_accounts=[None] * len(lines))
+                                              line_accounts=stored_accounts)
     else:
         # the draft's stored rate is the rate: never re-resolved, even after the day rate changed
         spelling = format(to_decimal(inv["rate"]), "f")
@@ -933,7 +988,7 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
                                               rate_spelling=spelling, lines=discounted,
                                               sale_bases=sale_leg_bases(discounted, taxed_by_no, numbers),
                                               line_bases=bases, line_tags=stored_tags,
-                                              line_accounts=[None] * len(lines))
+                                              line_accounts=stored_accounts)
     posted = ledger.post(ctx, inv["posting_date"], "sales_invoice", inv["id"], posting_lines + stock.lines)
     ss.record_issues(ctx, stock)
     if has_tax_rows(invoice_tax) and not invoice_tax.stored_ids:

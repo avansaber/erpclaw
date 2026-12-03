@@ -1,9 +1,8 @@
 """What the runtime login may do with the new and changed stock rows.
 
-It may rename a warehouse and move the default flag, and insert every new row; it may change or remove nothing
-else. The barcode guard anticipates its later writer (the owner trigger permits a barcode delete), but the
-runtime holds no grant until the code that writes it exists. The guards are the second layer behind the grants:
-the owner, who holds every privilege, is refused by the triggers themselves where they forbid the change.
+It may rename a warehouse and move the default flag, delete a barcode, and insert every new row; it may
+change or remove nothing else. The guards are the second layer behind the grants: the owner, who holds every
+privilege, is refused by the triggers themselves where they forbid the change.
 """
 from __future__ import annotations
 
@@ -105,15 +104,16 @@ def barcode_row(books, code="code-1"):
             "item_id": books.sym("@item:wire"), "created_at": AT}
 
 
-def test_runtime_may_not_delete_or_change_a_barcode(books, rt):
+def test_runtime_may_delete_but_not_change_a_barcode(books, rt):
     with books.engine.begin() as conn:
         conn.execute(t.barcode.insert().values(**barcode_row(books)))
     with rt.begin() as conn:
         refused(conn, t.barcode.update().where(t.barcode.c.code == "code-1").values(code="code-2"),
                 "permission denied")
-        refused(conn, t.barcode.delete().where(t.barcode.c.code == "code-1"), "permission denied")
-        assert conn.execute(select(t.barcode.c.id).where(t.barcode.c.code == "code-1")).first() is not None
+        conn.execute(t.barcode.delete().where(t.barcode.c.code == "code-1"))
+        assert conn.execute(select(t.barcode.c.id).where(t.barcode.c.code == "code-1")).first() is None
     with books.engine.begin() as conn:
+        conn.execute(t.barcode.insert().values(**barcode_row(books)))
         refused(conn, t.barcode.update().where(t.barcode.c.code == "code-1").values(code="code-2"),
                 "stock_barcode: UPDATE refused")
         conn.execute(t.barcode.delete().where(t.barcode.c.code == "code-1"))

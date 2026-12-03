@@ -60,7 +60,7 @@ def test_empty_books_upgrade_to_the_new_tables(engine):
     names = set(inspect(engine).get_table_names())
     assert "purchase_order" not in names
     with engine.begin() as conn:
-        upgrade(conn, "purchases@head")
+        upgrade(conn, "purchases_0005")
     names = set(inspect(engine).get_table_names())
     for table in ("purchase_order", "purchase_order_line", "purchase_order_revision", "purchase_receipt",
                   "purchase_receipt_line", "purchase_return", "purchase_return_line", "supplier_credit",

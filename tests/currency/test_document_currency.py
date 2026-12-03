@@ -113,7 +113,7 @@ def test_home_document_names_the_books_currency(books, monkeypatch):
     number = _invoice(eng, owner, monkeypatch, [{"item": "Checkup", "quantity": "2"}])
     out = _document(eng, owner, monkeypatch, number)
     assert "Amounts in USD. 2 x Checkup @ 50.00 = 100.00. Subtotal 100.00. Total 100.00." in out["text"], out["text"]
-    assert out["data"] == {"number": number, "total": "100.00", "outstanding": "100.00",
+    assert out["data"] == {"number": number, "total": "100.00", "outstanding": "100.00", "due_date": "2026-12-15",
                            "parties": [{"label": "Bill to", "name": "Berlin Dental", "email": None,
                                         "city": None, "address": None}]}
     html = _document(eng, owner, monkeypatch, number, "html")["data"]["html"]

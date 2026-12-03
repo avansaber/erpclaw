@@ -41,8 +41,9 @@ def _placed() -> list[str]:
 
 
 def _expected_lines() -> list[str]:
-    """The index lines of every declared area, built from the declarations in
-    the index's order."""
+    """The index lines of every declared area that places a tool, built from
+    the declarations in the index's order. An area with no tool yet has no
+    line: the index lists only tools to load."""
     found_areas, found_tools = _declared()
     by_area: dict[str, list] = {}
     for tool, (area, place) in found_tools.items():
@@ -54,7 +55,8 @@ def _expected_lines() -> list[str]:
         tools = [tool for _, tool in sorted(
             by_area.get(key, []),
             key=lambda item: (item[0], order.get(item[1], len(order))))]
-        lines.append(areas.index_line(key, tools))
+        if tools:
+            lines.append(areas.index_line(key, tools))
     return lines
 
 

@@ -1,0 +1,19 @@
+[project]
+name = "erpclaw-plugin-kit"
+version = "0.0.1"
+description = "ERPClaw plugin kit: the contract checks for one plugin, run as a command"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "erpclaw-core",
+]
+
+[project.scripts]
+erpclaw-plugin-kit = "erpclaw_plugin_kit.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

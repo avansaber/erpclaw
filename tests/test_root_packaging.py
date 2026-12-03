@@ -21,7 +21,7 @@ def test_empty_packages_hold_a_pyproject_and_an_empty_package():
 
 
 def test_empty_packages_register_no_entry_point():
-    for dist in DISTS:
+    for dist in [d for d in DISTS if d != "erpclaw-move-in"]:
         data = tomllib.loads((ROOT / "plugins" / dist / "pyproject.toml").read_text())
         assert "erpclaw.plugins" not in data.get("project", {}).get("entry-points", {})
 

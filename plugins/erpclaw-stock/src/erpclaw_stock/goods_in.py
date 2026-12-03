@@ -1,8 +1,9 @@
 """The goods-in pair and the return-out pair of the stock contract (stock/3, additive): services another plugin
 calls inside one of its own transactions. Stock never posts for another plugin's document: the write services write
 the stock rows, return the inventory lines, and register the pre-commit comparison; the document's owner posts the
-lines in its own single posting. Each input already carries the fields not in ERPClaw yet (lot, serial, expiry,
-unit, bin, scan, first serial, serial count); a set one is refused, and the service ignores them.
+lines in its own single posting. Receipt lines carry lot, expiry and unit; return lines carry lot and unit. Each
+input already carries the fields not in ERPClaw yet (serial, bin, scan, first serial, serial count); a set one is
+refused, and the service ignores them.
 """
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ from erpclaw_core.contracts import Service, ServiceModel
 from . import CardRow, LedgerLine, Omitting, OriginalLine
 from . import service
 from .pass_through import refuse_unfilled
+
+LOT_UNIT_FIELDS = ("lot", "expiry", "unit")
 
 
 class ReceiveLineIn(ServiceModel):
@@ -48,16 +51,18 @@ class ReceiveLineOut(Omitting):
     card_rows: list[CardRow] | None = None
 
 
-class PreviewReceiveOut(ServiceModel):
+class PreviewReceiveOut(Omitting):
     lines: list[ReceiveLineOut]
     ledger_lines: list[LedgerLine]
     read_set: list[list[str]]
+    warnings: list[str] | None = None
 
 
-class ReceiveOut(ServiceModel):
+class ReceiveOut(Omitting):
     lines: list[ReceiveLineOut]
     ledger_lines: list[LedgerLine]
     entry_ids: list[str]
+    warnings: list[str] | None = None
 
 
 class ReturnOutInput(ServiceModel):
@@ -97,28 +102,29 @@ def _rows(read_set) -> list[list[str]]:
 
 def preview_receive(ctx: Ctx, inp: ReceiveInput) -> dict:
     for n, ln in enumerate(inp.lines, 1):
-        refuse_unfilled(ln.model_dump(), (), line=n)
+        refuse_unfilled(ln.model_dump(), LOT_UNIT_FIELDS, line=n)
     out = service.preview_receive(ctx, inp.posting_date, [ln.model_dump() for ln in inp.lines])
     return {**out, "read_set": _rows(out["read_set"])}
 
 
 def receive_in(ctx: Ctx, inp: ReceiveInput) -> dict:
     for n, ln in enumerate(inp.lines, 1):
-        refuse_unfilled(ln.model_dump(), (), line=n)
+        refuse_unfilled(ln.model_dump(), LOT_UNIT_FIELDS, line=n)
     return service.receive_in(ctx, inp.voucher_type, inp.voucher, inp.posting_date,
                               [ln.model_dump() for ln in inp.lines])
 
 
 def preview_return_out(ctx: Ctx, inp: ReturnOutInput) -> dict:
-    refuse_unfilled(inp.model_dump(), ())
-    out = service.preview_return_out(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty)
+    refuse_unfilled(inp.model_dump(), ("lot", "unit"))
+    out = service.preview_return_out(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty,
+                                     lot=inp.lot, unit=inp.unit)
     return {**out, "read_set": _rows(out["read_set"])}
 
 
 def return_out(ctx: Ctx, inp: ReturnOutInput) -> dict:
-    refuse_unfilled(inp.model_dump(), ())
+    refuse_unfilled(inp.model_dump(), ("lot", "unit"))
     return service.return_out(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
-                              inp.original.line, inp.qty)
+                              inp.original.line, inp.qty, lot=inp.lot, unit=inp.unit)
 
 
 PREVIEW_RECEIVE = Service("preview_receive", "read", ReceiveInput, PreviewReceiveOut, preview_receive)

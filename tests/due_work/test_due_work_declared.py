@@ -35,7 +35,7 @@ def _quiet(engine, monkeypatch):
 def test_declared_services_come_from_the_manifests(engine, monkeypatch):
     sp.install(monkeypatch, engine, standin.tally_plugin())
     assert [name for name, _ in due_work.due_work_services()] == [
-        "sales.due_work", "tally.batch_tally", "tally.watch_tally"]
+        "sales.back_ordered_lines", "sales.due_work", "tally.batch_tally", "tally.watch_tally"]
 
 
 def test_line_names_both_kinds(engine, monkeypatch):
@@ -44,7 +44,8 @@ def test_line_names_both_kinds(engine, monkeypatch):
     collected = due_work.collect(engine, date(2026, 12, 4))
     assert collected == {
         "total": 5,
-        "services": [{"service": "sales.due_work", "count": 0,
+        "services": [{"service": "sales.back_ordered_lines", "count": 0, "summary": ""},
+                     {"service": "sales.due_work", "count": 0,
                       "summary": "No recurring invoices are due."},
                      {"service": "tally.batch_tally", "count": 2,
                       "summary": "2 tally jobs are due."},
@@ -92,7 +93,8 @@ def test_collect_leaves_out_one_failed_service(engine, monkeypatch, caplog):
     monkeypatch.setattr(REGISTRY.services["tally.batch_tally"], "fn", boom)
     with caplog.at_level("WARNING", logger="erpclaw_books_server.due_work"):
         collected = due_work.collect(engine, date(2026, 12, 4))
-    assert [item["service"] for item in collected["services"]] == ["sales.due_work", "tally.watch_tally"]
+    assert [item["service"] for item in collected["services"]] == [
+        "sales.back_ordered_lines", "sales.due_work", "tally.watch_tally"]
     assert collected["total"] == 3
     assert "tally.batch_tally" in caplog.text and "tally_empty" in caplog.text
     assert "the tally store is empty" not in caplog.text

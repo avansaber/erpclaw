@@ -37,6 +37,8 @@ SCALES = {"USD": 2, "JPY": 0, "KWD": 3}
 SERVICE_MONEY = {
     "plan_position_stock": ("lines[].debit", "details[].rate", "details[].value"),
     "write_position_stock": (),
+    "preview_opening_stock": ("total", "details[].rate", "details[].value", "lines[].debit", "lines[].credit"),
+    "make_opening_stock": ("total", "details[].rate", "details[].value", "lines[].debit", "lines[].credit"),
     "stock_on_hand": ("warehouses[].value",),
     "choose_warehouse": (),
     "preview_issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
@@ -75,6 +77,9 @@ CONTRACTS = {
     "add_warehouse": None,
     "change_warehouse": None,
     "list_warehouses": None,
+    # Barcodes post nothing; a scan names the item and its unit.
+    "add_barcode": None,
+    "remove_barcode": None,
 }
 DELIVERIES = {
     "record_goods_received": goods_received,
@@ -103,7 +108,11 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in warehouses} == warehouses
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in warehouses
             and c.name != "list_warehouses"} == {"add_warehouse": False, "change_warehouse": False}
-    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | {
+    barcodes = {"add_barcode": (), "remove_barcode": ()}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in barcodes} == barcodes
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in barcodes} == {
+        "add_barcode": False, "remove_barcode": False}
+    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | barcodes | {
         "add_warehouse": (), "change_warehouse": ()}} == {("value",)}
 
 
@@ -180,7 +189,8 @@ def assert_money_fields(out, paths, currency):
 
 
 @pytest.mark.parametrize("operation", [name for name, fields in SERVICE_MONEY.items() if fields and name not in {
-    "plan_position_stock", "preview_receive", "receive_in", "preview_return_out", "return_out", "goods_receipts"}])
+    "plan_position_stock", "preview_opening_stock", "make_opening_stock", "preview_receive", "receive_in",
+    "preview_return_out", "return_out", "goods_receipts"}])
 def test_service_money_outputs(pg_engine, monkeypatch, currency, method, operation):
     install(monkeypatch, pg_engine, consumer())
     books = Books(pg_engine, books_case(currency, method))

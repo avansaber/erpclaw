@@ -90,7 +90,8 @@ def test_duplicate_name_refused_case_insensitive_and_bad_role_refused(engine):
 def test_rights_to_approve_adds_reverse_only_for_undo_actions():
     assert pr.UNDO_ACTIONS == frozenset({"reverse_supplier_payment", "cancel_invoice", "reverse_payment",
                                          "cancel_stock_movement", "reverse_goods_received", "write_off_invoice",
-                                         "reverse_tax_payment", "cancel_bill"})
+                                         "reverse_tax_payment", "cancel_bill",
+                                         "cancel_sales_order"})
     for action in pr.UNDO_ACTIONS:
         assert pr.rights_to_approve(action) == ("approve", "post", "reverse")
     assert pr.rights_to_approve("add_person") == ("approve", "post", "administer_users")

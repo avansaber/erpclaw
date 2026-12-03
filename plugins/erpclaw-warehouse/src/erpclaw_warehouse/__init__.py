@@ -1,1 +1,1 @@
-"""The warehouse plugin: an empty package for now."""
+"""The warehouse plugin: a package with no modules, tables or commands."""

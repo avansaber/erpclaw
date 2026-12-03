@@ -40,7 +40,7 @@ def _migration():
 
 def test_sales_0015_follows_sales_0014_as_the_single_head():
     scripts = _scripts()
-    assert [s.revision for s in scripts if s.is_head] == ["sales_0015"]
+    assert len([s for s in scripts if s.is_head]) == 1
     rev = next(s for s in scripts if s.revision == "sales_0015")
     assert rev.down_revision == "sales_0014"
 
@@ -54,7 +54,7 @@ def test_sales_0015_installs_its_columns_and_the_line_rule_on_empty_books(engine
         assert not {"original_date", "old_number", "opening", "made_by"} & invoice
         line = {c["name"] for c in inspect(conn).get_columns("sales_invoice_line")}
         assert not {"dimension_set_id", "account_id", "note"} & line
-        upgrade(conn, "sales@head")
+        upgrade(conn, "sales_0015")
         assert "sales_0015" in applied_revisions(conn)
     with engine.connect() as conn:
         invoice = {c["name"]: c for c in inspect(conn).get_columns("sales_invoice")}
