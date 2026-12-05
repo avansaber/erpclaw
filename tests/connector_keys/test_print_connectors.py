@@ -11,7 +11,7 @@ from erpclaw_core import connector_keys, plugins
 from erpclaw_core.manifest import Capabilities
 from erpclaw_core.plugins import PluginRefused, Registry
 
-from keys_support import bank_feeds_connector, make_plugin, payments_connector, plant_connectors
+from keys_support import make_plugin, plant_connectors
 
 EXPECTED = ('{"version": "connector-manifest-v1", "connectors": ['
             '{"connectorId": "bank_feeds", "displayName": "Bank feeds", '
@@ -77,13 +77,11 @@ def test_the_loaded_set_lists_each_connector_that_declares_key_names(monkeypatch
 
 
 def test_planted_connector_is_listed_in_its_sorted_place(monkeypatch, capsys):
-    planted = make_plugin("aaa_first", "connector", distribution="erpclaw-payments",
+    planted = make_plugin("aaa_first", "connector", distribution="erpclaw-exchange-rates",
                           key_names=["aaa_key"], capabilities=Capabilities(network=["aaa.example.com"],
                                                                           files=[]))
     planted.title = "Aaa First"
-    _load_with(monkeypatch, _entry_point("aaa_first", planted),
-               _entry_point("payments", payments_connector()),
-               _entry_point("bank_feeds", bank_feeds_connector(), "erpclaw-bank-feeds"))
+    _load_with(monkeypatch, _entry_point("aaa_first", planted, "erpclaw-exchange-rates"))
     assert app_mod.main(["--print-connectors"]) == 0
     out = capsys.readouterr()
     assert out.err == ""

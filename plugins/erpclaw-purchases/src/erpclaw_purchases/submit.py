@@ -20,16 +20,26 @@ from erpclaw_core import dimensions, ledger, payables
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Input as ContractInput, Preview, Result, Shown, WriteContract
-from erpclaw_core.db import metadata
+from erpclaw_core.db import Runtime, metadata
 from erpclaw_core.money import fmt, quantize, to_amount, to_decimal
 from erpclaw_core.plugins import call_service
 
+from . import bill_goods
+from . import credits
 from . import tables as t
 from .bill_tax import input_tax_lines
 
 NAME = "submit_bill"
 VOUCHER = "supplier_bill"
 SPECIAL_LEAVES = ("6810", "6820", "6900")
+
+# The submit writes each goods line's clearing once, from null only;
+# the bill-line trigger refuses every other change, so posted figures stay fixed.
+_current = t.purchase_bill_line.info["runtime"]
+if "cleared" not in _current.update:
+    t.purchase_bill_line.info["runtime"] = Runtime(
+        insert=_current.insert, update=(*_current.update, "cleared"),
+        delete=_current.delete, lock=_current.lock)
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -181,6 +191,10 @@ def check_draft(ctx: Ctx, bill: dict) -> list[dict]:
     if not lines or bills_total != bill["total"]:
         raise Refusal(f"{bill['number']}'s lines do not add up to its total, so it can't be submitted.",
                       "lines_differ")
+    if any(ln.get("item_id") is not None or ln.get("order_line_id") is not None
+           for ln in lines) and (bill.get("currency") or ctx.currency) != ctx.currency:
+        raise Refusal(f"Goods lines are in {ctx.currency} only, but this bill is in {bill['currency']}.",
+                      "goods_line_currency", field="currency")
     return lines
 
 
@@ -213,6 +227,10 @@ class SubmitPlan:
     tax_functionals: tuple = ()
     bases: tuple = ()  # per line: (the expense leg's base, its books figure or None at home)
     tags: tuple = ()  # each line's tags, kind name to value row, in line order
+    goods: tuple = ()  # per line: the rechecked goods pick, or None for a plain line
+    goods_clearings: tuple = ()  # per line: what the goods line clears, or None for a plain line
+    goods_books: tuple = ()
+    credit_takes: tuple = ()  # what the supplier's open credits give this bill, oldest first
 
 
 def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
@@ -247,6 +265,11 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
     by_tax = tuple(agg[key] for key in sorted(agg, key=lambda key: agg[key]["name"]) if agg[key]["amount"] != 0)
     planned = []
     for ln in lines:
+        if ln.get("item_id") is not None or ln.get("order_line_id") is not None:
+            foreign = to_amount(ln["amount"], bill_currency)
+            planned.append((None, foreign, ln["note"], None))
+            rows.add(("purchase_bill_line", ln["id"]))
+            continue
         row = ctx.conn.execute(select(m.account).where(
             m.account.c.company_id == ctx.company_id,
             m.account.c.id == ln["account_id"])).mappings().first()
@@ -271,15 +294,59 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
     untaxed = total - sum((item["amount"] for item in by_tax), Decimal(0)) if by_tax else None
     tax_functionals: list = []
     exchange = None
+    goods: list = [None] * len(lines)
+    goods_clearings: list = [None] * len(lines)
+    goods_books: tuple = ()
+    goods_legs: list = []
+    takes: tuple = ()
+    goods_idx = [n for n, ln in enumerate(lines)
+                 if ln.get("item_id") is not None or ln.get("order_line_id") is not None]
+    if goods_idx:
+        if not home:
+            raise Refusal(f"Goods lines are in {ctx.currency} only, but this bill is in "
+                          f"{bill_currency}.", "goods_line_currency", field="currency")
+        for n in goods_idx:
+            ln = lines[n]
+            if ln.get("item_id") is None or ln.get("order_line_id") is None \
+                    or ln.get("quantity") is None or ln.get("rate") is None:
+                raise Refusal(f"{bill['number']}'s lines do not add up to its total, "
+                              "so it can't be submitted.", "lines_differ")
+        stored = [dict(lines[n], line_no=lines[n].get("line_no") or n + 1) for n in goods_idx]
+        picks = bill_goods.recheck_all(ctx, stored, bill_currency)
+        clearings = bill_goods.clear_picks(ctx, picks, bill_currency)
+        goods_bases = [bases[n][0] for n in goods_idx]
+        goods_post = bill_goods.goods_posting(ctx, picks, clearings, goods_bases)
+        goods_legs = goods_post.legs
+        goods_books = tuple(goods_post.books)
+        rows.update(("account", account_id) for account_id in goods_post.account_ids)
+        settings_row = bill_goods.settings_read_row(ctx)
+        if settings_row is not None:
+            rows.add(settings_row)
+        for n, pick, clearing in zip(goods_idx, picks, clearings):
+            goods[n] = pick
+            goods_clearings[n] = clearing
+            rows.add(("item", pick.item_id))
+            rows.add(("purchase_order", pick.order_id))
+            rows.add(("purchase_order_line", pick.order_line_id))
+            if pick.receipt_id is not None:
+                rows.add(("purchase_receipt", pick.receipt_id))
+            if pick.receipt_line_id is not None:
+                rows.add(("purchase_receipt_line", pick.receipt_line_id))
     if home:
         posting = [ledger.Line(acct["id"], debit=base, dimensions=mapping)
-                   for (acct, _, _, _), (base, _), mapping in zip(planned, bases, maps)]
+                   for (acct, _, _, _), (base, _), mapping in zip(planned, bases, maps)
+                   if acct is not None]
+        posting += goods_legs
         posting += input_tax_lines(
             ctx, [(item["tax_id"], item["name"], item["amount"]) for item in by_tax])
         posting.append(ledger.Line(payable["id"], credit=total, party_id=supplier["id"]))
         items = payables.open_items(ctx, supplier["id"])
         # "Owed after" is books money: each open item at its books figure.
         owed_after = sum((to_amount(row["functional_outstanding"], ctx.currency) for row in items), total)
+        # A supplier's open credit goes to its next bill first.
+        takes = credits.takes_for(ctx, supplier["id"], total)
+        rows.update(("supplier_credit", take.credit_id) for take in takes)
+        owed_after -= sum((take.amount for take in takes), Decimal(0))
     else:
         assert rate is not None and rate_spelling is not None and functional_total is not None
         zero = quantize(Decimal(0), ctx.currency)
@@ -310,7 +377,8 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
                           for row in items), functional_total)
     return SubmitPlan(bill, supplier, period, payable, planned, total, owed_after, posting, sorted(rows),
                       bill_currency, rate, rate_spelling, functional_total, exchange,
-                      line_taxes if taxed else (), by_tax, untaxed, tuple(tax_functionals), bases, tags)
+                      line_taxes if taxed else (), by_tax, untaxed, tuple(tax_functionals), bases, tags,
+                      tuple(goods), tuple(goods_clearings), goods_books, takes)
 
 
 def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
@@ -332,6 +400,9 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
         sh.line("Reference", bill["reference"])
     if home:
         for num, (account, amount, note, _) in enumerate(plan.lines):
+            if plan.goods[num] is not None:
+                bill_goods.goods_row(sh, plan.goods[num])
+                continue
             shown = sh.amount(amount)
             if plan.line_taxes:
                 for item in plan.line_taxes[num]:
@@ -373,14 +444,20 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
         foreign_total = fmt(plan.total, plan.bill_currency)
         functional_total = sh.amount(plan.functional_total or Decimal(0))
         sh.line("Total", f"{foreign_total} {plan.bill_currency} = {functional_total} {ctx.currency}")
+    for take in plan.credit_takes:
+        sh.line(f"Credit {take.number} applied", f"{sh.amount(take.amount)} {ctx.currency}")
     sh.line("Owed to this supplier after this bill", f"{sh.amount(plan.owed_after)} {ctx.currency}")
     if home:
         for num, ((account, _, _, _), (base, _)) in enumerate(zip(plan.lines, plan.bases)):
+            if account is None:
+                continue
             row = f"{account['name']} ({account['number']}) +{sh.amount(base)}"
             tag = plan.tags[num]
             if tag:
                 row += f"; tags {dimensions.card_tags({name: r['name'] for name, r in tag.items()})}"
             sh.book(row)
+        for name, number, amount in plan.goods_books:
+            sh.book(f"{name} ({number}) +{sh.amount(amount)}")
         for item in plan.by_tax:
             sh.book(f"{item['name']} +{sh.amount(item['amount'])}")
         sh.book(f"{plan.payable['name']} ({plan.supplier['name']}) +{sh.amount(plan.total)}")
@@ -476,12 +553,23 @@ def submit_draft(ctx: Ctx, bill_id: str, operation_key: str | None) -> dict:
                 expected.rate, expected.functional_debit, expected.functional_credit):
             raise Refusal("The bill's payable changed; nothing was saved. Ask for a fresh card.", "stale")
     posted = ledger.post(ctx, bill["bill_date"], VOUCHER, bill["id"], plan.posting)
+    credits.apply_takes(ctx, bill["id"], plan.credit_takes)
+    for stored, pick, clearing in zip(lines, plan.goods, plan.goods_clearings):
+        if pick is None or not clearing:  # a line that clears nothing (a service line) keeps no clearing
+            continue
+        updated = ctx.conn.execute(t.purchase_bill_line.update().where(
+            t.purchase_bill_line.c.id == stored["id"],
+            t.purchase_bill_line.c.cleared.is_(None)).values(cleared=clearing))
+        if updated.rowcount != 1:
+            raise Refusal("That bill changed while it was being submitted; try again.", "conflict")
     res = ctx.conn.execute(t.purchase_bill.update().where(
         t.purchase_bill.c.id == bill["id"], t.purchase_bill.c.status == "draft",
         t.purchase_bill.c.total == bill["total"]).values(
         status="submitted", submit_operation_key=operation_key))
     if res.rowcount != 1:
         raise Refusal("That bill changed while it was being submitted; try again.", "conflict")
+    # After the bill is submitted: an order's progress counts submitted bills only.
+    bill_goods.recompute_orders(ctx, [pick.order_id for pick in plan.goods if pick is not None])
     audit(ctx, "submit_bill", "purchase_bill", bill["id"],
           detail={"number": bill["number"], "total": str(bill["total"])})
     return {"bill": bill, "posting": posted, "supplier": plan.supplier}

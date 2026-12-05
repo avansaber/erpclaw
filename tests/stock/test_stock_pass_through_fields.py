@@ -1,7 +1,8 @@
 """Every pass-through field on every seam is refused with `stock_field_unsupported` (its field and, on a service
 with lines, its 1-based line) before any read or any other refusal, and nothing is written; the same call without
-the field works as before. The lot, the expiry, the unit and the expired-lot tick are read by stock, so they are no
-pass-through field any more."""
+the field works as before. The lot, the expiry, the unit, the expired-lot tick, the serial, the first serial, the
+serial count and the reservation are read by stock, and a set scan is resolved before the service, so none of them
+is a pass-through field any more."""
 from __future__ import annotations
 
 from datetime import date
@@ -67,29 +68,10 @@ def return_head(books):
 
 CASES = [
     # (service, input model, field, value, line or None)
-    ("preview_issue", IssueIn, "serial", "S-9", 1),
-    ("preview_issue", IssueIn, "reservation", "RSV-1", 1),
-    ("issue", IssueIn, "serial", "S-9", 1),
-    ("issue", IssueIn, "reservation", "RSV-1", 1),
-    ("preview_return", ReturnIn, "serial", "S-9", None),
-    ("return_in", ReturnIn, "serial", "S-9", None),
-    ("choose_warehouse", ChooseIn, "serial", "S-9", None),
-    ("preview_receive", ReceiveInput, "serial", "S-9", 1),
     ("preview_receive", ReceiveInput, "bin", "B-1", 1),
-    ("preview_receive", ReceiveInput, "scan", "890123", 1),
-    ("preview_receive", ReceiveInput, "first_serial", "S-100", 1),
-    ("preview_receive", ReceiveInput, "serial_count", "12", 1),
-    ("receive_in", ReceiveInput, "serial", "S-9", 1),
     ("receive_in", ReceiveInput, "bin", "B-1", 1),
-    ("receive_in", ReceiveInput, "scan", "890123", 1),
-    ("receive_in", ReceiveInput, "first_serial", "S-100", 1),
-    ("receive_in", ReceiveInput, "serial_count", "12", 1),
-    ("preview_return_out", ReturnOutInput, "serial", "S-9", None),
     ("preview_return_out", ReturnOutInput, "bin", "B-1", None),
-    ("preview_return_out", ReturnOutInput, "scan", "890123", None),
-    ("return_out", ReturnOutInput, "serial", "S-9", None),
     ("return_out", ReturnOutInput, "bin", "B-1", None),
-    ("return_out", ReturnOutInput, "scan", "890123", None),
 ]
 WRAPPERS = {"preview_issue": preview_issue, "issue": issue, "preview_return": preview_return,
             "return_in": return_in, "choose_warehouse": choose_warehouse, "preview_receive": preview_receive,
@@ -123,16 +105,11 @@ def test_each_field_on_each_seam_is_refused(books, service, model, field, value,
 
 
 @pytest.mark.parametrize("service,model,line_builder", [
-    ("preview_issue", IssueIn, ihead),
-    ("issue", IssueIn, ihead),
     ("preview_receive", ReceiveInput, receive_line),
     ("receive_in", ReceiveInput, receive_line),
 ])
 def test_line_number_points_at_the_set_line(books, service, model, line_builder):
-    if "issue" in service:
-        head, field, value = rhead(books), "reservation", "RSV-1"
-    else:
-        head, field, value = receive_head(books), "bin", "B-1"
+    head, field, value = receive_head(books), "bin", "B-1"
     inp = model(**{**head, "lines": [line_builder(books), {**line_builder(books), field: value}]})
     with books.engine.connect() as conn:
         with pytest.raises(Refusal) as caught:
@@ -142,17 +119,12 @@ def test_line_number_points_at_the_set_line(books, service, model, line_builder)
 
 
 @pytest.mark.parametrize("service,model,raw", [
-    ("preview_issue", IssueIn, {"item": "missing", "warehouse": "missing", "qty": "1", "serial": "S-9"}),
     ("preview_receive", ReceiveInput, {"item": "missing", "qty": "0", "rate": "2.00", "bin": "B-1"}),
     ("preview_return_out", ReturnOutInput, {"original": {"voucher": "missing", "line": 9}, "qty": "1",
-                                            "scan": "890123"}),
-    ("preview_return", ReturnIn, {"original": {"voucher": "missing", "line": 9}, "qty": "1", "serial": "S-9"}),
-    ("choose_warehouse", ChooseIn, {"item": "missing", "qty": "1", "serial": "S-9"}),
+                                            "bin": "B-1"}),
 ])
 def test_field_refusal_runs_before_any_other_refusal(books, service, model, raw):
-    if service in ("preview_issue",):
-        inp = model(**{**rhead(books), "lines": [raw]})
-    elif service in ("preview_receive",):
+    if service in ("preview_receive",):
         inp = model(**{**receive_head(books), "lines": [raw]})
     elif service in ("preview_return_out", "preview_return"):
         head = sendback_head(books) if service == "preview_return_out" else return_head(books)
@@ -186,13 +158,13 @@ def test_unset_fields_pass_and_the_calls_work(books):
 
 
 def test_refuse_unfilled_skips_allowed_unset_and_unknown_keys():
-    refuse_unfilled({"serial": "S-9"}, {"serial"})
+    refuse_unfilled({"bin": "B-1"}, {"bin"})
     refuse_unfilled({"lot": "", "serial": None, "expiry": None, "use_expired_lot": False}, ())
     refuse_unfilled({"qty": "1"}, ())
     refuse_unfilled({}, ())
     with pytest.raises(Refusal) as caught:
-        refuse_unfilled({"bin": "B-1", "serial": "S-9"}, ())
-    assert (caught.value.code, caught.value.data) == ("stock_field_unsupported", {"field": "serial"})
+        refuse_unfilled({"bin": "B-1", "qty": "1"}, ())
+    assert (caught.value.code, caught.value.data) == ("stock_field_unsupported", {"field": "bin"})
     with pytest.raises(Refusal) as caught:
         refuse_unfilled({"bin": "B-1"}, (), line=3)
     assert caught.value.data == {"field": "bin", "line": 3}
@@ -201,3 +173,62 @@ def test_refuse_unfilled_skips_allowed_unset_and_unknown_keys():
 def test_lots_expiry_units_and_the_tick_are_read_not_refused():
     assert {"lot", "expiry", "unit", "use_expired_lot"}.isdisjoint(FIELDS)
     refuse_unfilled({"lot": "L-7", "expiry": "2027-01-01", "unit": "box", "use_expired_lot": True}, ())
+
+
+def test_serials_are_read_not_refused():
+    assert {"serial", "first_serial", "serial_count"}.isdisjoint(FIELDS)
+    refuse_unfilled({"serial": "S-9", "first_serial": "S-100", "serial_count": "12"}, ())
+
+
+def test_scans_are_read_not_refused():
+    assert {"scan"}.isdisjoint(FIELDS)
+    refuse_unfilled({"scan": "890123"}, ())
+
+
+def test_reservations_are_read_not_refused():
+    assert {"reservation"}.isdisjoint(FIELDS)
+    refuse_unfilled({"reservation": "RSV-1"}, ())
+
+
+READ_CASES = [
+    # (service, input model, field, value): a serial on an item with no serial mark, read by stock and refused there
+    ("preview_issue", IssueIn, "serial", "S-9"),
+    ("preview_return", ReturnIn, "serial", "S-9"),
+    ("choose_warehouse", ChooseIn, "serial", "S-9"),
+    ("preview_receive", ReceiveInput, "serial", "S-9"),
+    ("preview_receive", ReceiveInput, "first_serial", "S-100"),
+    ("preview_receive", ReceiveInput, "serial_count", "12"),
+    ("preview_return_out", ReturnOutInput, "serial", "S-9"),
+]
+
+
+@pytest.mark.parametrize("service,model,field,value", READ_CASES, ids=[f"{s}-{f}" for s, _, f, _ in READ_CASES])
+def test_a_serial_field_reaches_stock_on_each_seam(books, service, model, field, value):
+    inp = build(books, service, model, field, value)
+    before = books.snapshot()
+    with books.engine.connect() as conn:
+        with pytest.raises(Refusal) as caught:
+            WRAPPERS[service](books.ctx(conn), inp)
+    assert caught.value.code == "serial_not_tracked"
+    assert caught.value.data["serial"] == value
+    assert books.snapshot() == before  # nothing written
+
+
+SCAN_READ_CASES = [
+    # (service, input model): an unknown scan on the pair, resolved before the service and refused there
+    ("preview_receive", ReceiveInput),
+    ("preview_return_out", ReturnOutInput),
+]
+
+
+@pytest.mark.parametrize("service,model", SCAN_READ_CASES, ids=[s for s, _ in SCAN_READ_CASES])
+def test_a_scan_reaches_resolution_on_each_pair_seam(books, service, model):
+    inp = build(books, service, model, "scan", "890123")
+    before = books.snapshot()
+    with books.engine.connect() as conn:
+        with pytest.raises(Refusal) as caught:
+            WRAPPERS[service](books.ctx(conn), inp)
+    assert caught.value.code == "scan_unknown"
+    assert caught.value.data == ({"field": "scan", "line": 1} if service == "preview_receive"
+                                 else {"field": "scan"})
+    assert books.snapshot() == before  # nothing written

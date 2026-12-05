@@ -246,7 +246,10 @@ def plan_reversal(ctx: Ctx, request: ReverseSupplierPayment) -> ReversalPlan:
         live,live_functional,count,payments_seen=_history(ctx,item,supplier["id"],dependencies,verified,allocation_ids,
                                          payment.MAX_HISTORY-history_count)
         history_count+=count
-        if pay["id"] not in payments_seen or total-live!=before or functional_total-live_functional!=functional_before:
+        # What supplier credits took off the item counts as the payment check counts it.
+        credit,functional_credit=payment.payables.credited(ctx,item["id"],item_currency)
+        if (pay["id"] not in payments_seen or total-live-credit!=before
+                or functional_total-live_functional-functional_credit!=functional_before):
             raise _bad()
         after=payment._sum(ctx,(before,value), item_currency)
         functional_after=payment._sum(ctx,(functional_before,blocal))

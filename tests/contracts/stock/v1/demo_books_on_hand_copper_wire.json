@@ -92,19 +92,25 @@
     "warehouse": "@wh:main",
     "name": "Stark Manufacturing Inc. - Main Warehouse",
     "qty": "0",
-    "value": "0.00"
+    "value": "0.00",
+    "reserved": "0",
+    "available": "0"
    },
    {
     "warehouse": "@wh:raw",
     "name": "Raw Materials Store",
     "qty": "200",
-    "value": "5600.00"
+    "value": "5600.00",
+    "reserved": "0",
+    "available": "200"
    },
    {
     "warehouse": "@wh:fg",
     "name": "Finished Goods Store",
     "qty": "0",
-    "value": "0.00"
+    "value": "0.00",
+    "reserved": "0",
+    "available": "0"
    }
   ]
  },

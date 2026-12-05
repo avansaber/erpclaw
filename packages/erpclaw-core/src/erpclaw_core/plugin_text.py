@@ -9,6 +9,7 @@ TEXT = {"en": {
     "file_not_bytes": "The file could not be saved. Please try making it again; nothing was changed.",
     "file_type_refused": "Only PDF files can be saved. Please choose a PDF file; nothing was changed.",
     "file_size_refused": "A stored file holds at least one byte and at most 10 MB.",
+    "file_empty": "The file is empty.",
     "file_document": ("The file could not be saved. Please choose the document it belongs to; "
                       "nothing was changed."),
     "file_not_saved": "The file could not be saved safely.",

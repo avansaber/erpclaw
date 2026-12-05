@@ -29,6 +29,7 @@ from erpclaw_core.textkey import text_key
 
 from . import attachments as at
 from . import discounts as d
+from . import pay_links as pl
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -154,9 +155,10 @@ def preview_credit_note(ctx: Ctx, inp: CreateCreditNote) -> Preview:
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.total)}")
     _stock_books(sh, ctx, plan.stock_lines)
     sh.book("The invoice is credited, not paid: no payment or refund is recorded.")
+    link_words = pl.note(ctx, sh, [inv["number"]], "credited")
     sh.title("Create a credit note")
     return Preview(sh.card(), _token(inv["id"], inv["status"], inv["outstanding"], plan.when, plan.total,
-                                     s.tax_on(ctx),
+                                     s.tax_on(ctx), *link_words,
                                      *[(c.invoice_line["id"], c.qty, c.amount,
                                         *[(p.voucher_id, p.stock_line, p.qty, p.cost) for p in c.parts])
                                        for c in plan.lines],
@@ -186,6 +188,7 @@ def _credit_result(ctx: Ctx, cn: dict) -> Result:
 def commit_credit_note(ctx: Ctx, inp: CreateCreditNote, key: str) -> Result:
     plan = _credit_plan(ctx, inp)
     r = s.credit_taxed(ctx, plan, key) if plan.by_tax else ss.credit(ctx, plan, key)
+    pl.switch_off(ctx, [plan.invoice["number"]], "credited")
     return _credit_result(ctx, dict(ctx.conn.execute(select(t.credit_note).where(
         t.credit_note.c.id == r["id"])).mappings().one()))
 

@@ -65,6 +65,8 @@ class WarehouseOnHand(ServiceModel):
     qty: str
     value: str
     currency: str
+    reserved: str
+    available: str
 
 
 class OnHandOut(ServiceModel):
@@ -316,7 +318,8 @@ def stock_on_hand(ctx, inp: ItemIn) -> dict:
 
 def choose_warehouse(ctx, inp: ChooseIn) -> dict:
     refuse_unfilled(inp.model_dump(), ())
-    return {k: v for k, v in service.choose_warehouse(ctx, inp.item, inp.qty, inp.warehouse).items()}
+    return {k: v for k, v in service.choose_warehouse(ctx, inp.item, inp.qty, inp.warehouse,
+                                                     serial=inp.serial).items()}
 
 
 def preview_issue(ctx, inp: IssueIn) -> dict:
@@ -334,14 +337,15 @@ def issue(ctx, inp: IssueIn) -> dict:
 
 def preview_return(ctx, inp: ReturnIn) -> dict:
     refuse_unfilled(inp.model_dump(), ())
-    out = service.preview_return(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty)
+    out = service.preview_return(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty,
+                                 serial=inp.serial)
     return {**out, "read_set": _rows(out["read_set"])}
 
 
 def return_in(ctx, inp: ReturnIn) -> dict:
     refuse_unfilled(inp.model_dump(), ())
     return service.return_in(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
-                             inp.original.line, inp.qty)
+                             inp.original.line, inp.qty, serial=inp.serial)
 
 
 def preview_reverse(ctx, inp: PreviewReverseIn) -> dict:

@@ -44,6 +44,12 @@ class GetReport(Input):
         "A customer name the report is limited to."))
     supplier: str | None = Field(default=None, description=(
         "A supplier name the report is limited to."))
+    order: str | None = Field(default=None, max_length=30, description=(
+        "The purchase order a report is limited to."))
+    requester: str | None = Field(default=None, max_length=120, description=(
+        "The person who asked for the orders."))
+    old_days: int | None = Field(default=None, ge=1, le=3650, description=(
+        "Only orders older than this many days."))
     root_type: RootType | None = Field(default=None, description="Limit to one root.")
     page: int | None = Field(default=None, ge=1, description=(
         "Page number, 500 lines per page. Leave empty for page 1."))
@@ -107,7 +113,8 @@ GET_REPORT = Contract(
     "A cash or bank balance is this tool (account_balances or balance_sheet); "
     "net profit is the profit_and_loss report.",
     GetReport, run=run_report, schema_hook=_report_hook,
-    amounts=("total", "value", "row", "outstanding"),
+    amounts=("total", "value", "row", "outstanding", "open_value", "ordered", "ordered_value", "received_value",
+             "billed", "billed_value", "paid", "paid_value", "rest"),
 )
 
 

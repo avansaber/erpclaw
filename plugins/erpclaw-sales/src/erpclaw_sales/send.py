@@ -35,6 +35,7 @@ from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
 from erpclaw_core.plugins import call_service
 
 from . import attachments as at
+from . import pay_links as pl
 from . import service as s
 from .addresses import customer_address
 
@@ -192,6 +193,10 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
     sh.line("To", cust["email"])
     s.invoice_email(cust, inv["number"], plan.priced, inv["total"], inv["due_date"], ctx, shown=sh,
                     currency=inv["currency"])
+    link = pl.invoice_link(ctx, inv["id"])
+    if link is not None:
+        sh.line("Pay link", f"{link['url']} ({pl.provider_title(link['provider'])}): "
+                            "the mail and its PDF show it")
     if inp.attach_files:
         if plan.files:
             _file_rows(sh, plan.files, plan.files_total)
@@ -215,7 +220,8 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
                      else (None, p.text, p.quantity, p.rate, p.amount) for p in plan.priced],
                    *[(f["file_id"], f["name"], f["size"], f["sha256"]) for f in (plan.files or [])],
                    *((plan.pdf["name"], plan.pdf["size"], plan.pdf["sha256"]) if plan.pdf is not None
-                     else ("no-pdf",)))
+                     else ("no-pdf",)),
+                   *((link["provider"], link["url"]) if link is not None else ()))
     return Preview(sh.card(), token)
 
 
@@ -259,6 +265,9 @@ def commit_email(ctx: Ctx, inp: EmailInvoice, key: str) -> Result:
     use_sender = sender if smtp_ok and sender is not None else None
     subject, body = s.invoice_email(plan.customer, plan.invoice["number"], plan.priced, plan.invoice["total"],
                                     plan.invoice["due_date"], ctx, currency=plan.invoice["currency"])
+    link = pl.invoice_link(ctx, plan.invoice["id"])
+    if link is not None:
+        body = f"{body}\nPay online: {link['url']}"
     # Run after the message is built and immediately before queueing. A
     # changed approval rolls the queueing back too.
     check_email()

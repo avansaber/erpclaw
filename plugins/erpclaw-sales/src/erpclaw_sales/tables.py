@@ -431,8 +431,94 @@ order_revision = Table(  # the header a change replaced, so an old revision stay
     CheckConstraint("discount_percent::numeric < 100", name="ck_sales_order_revision_discount_percent_range"),
 )
 
+price_list = Table(
+    "sales_price_list", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("name", String(140), nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("company_id", "id", name="uq_sales_price_list_company_id"),
+    UniqueConstraint("company_id", "name", name="uq_sales_price_list_name"),
+    CheckConstraint("btrim(name) <> ''", name="ck_sales_price_list_name"),
+)
+
+item_price = Table(
+    "sales_item_price", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("price_list_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("rate", MoneyText, nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "price_list_id"],
+                         ["sales_price_list.company_id", "sales_price_list.id"],
+                         name="fk_sales_item_price_price_list"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_sales_item_price_item"),
+    UniqueConstraint("company_id", "id", name="uq_sales_item_price_company_id"),
+    UniqueConstraint("price_list_id", "item_id", name="uq_sales_item_price_pair"),
+    CheckConstraint(rate_check("rate"), name="ck_sales_item_price_rate_shape"),
+    CheckConstraint(_sign("rate", "positive"), name="ck_sales_item_price_rate_sign"),
+)
+
+customer_price = Table(
+    "sales_customer_price", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("customer_id", String(36), nullable=False),
+    Column("price_list_id", String(36), nullable=False),
+    ForeignKeyConstraint(["company_id", "customer_id"], ["party.company_id", "party.id"],
+                         name="fk_sales_customer_price_customer"),
+    ForeignKeyConstraint(["company_id", "price_list_id"],
+                         ["sales_price_list.company_id", "sales_price_list.id"],
+                         name="fk_sales_customer_price_price_list"),
+    UniqueConstraint("company_id", "id", name="uq_sales_customer_price_company_id"),
+    UniqueConstraint("company_id", "customer_id", name="uq_sales_customer_price_customer"),
+)
+
+return_ = Table(
+    "sales_return", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("number", String(40), nullable=False),
+    Column("delivery_id", String(36), nullable=False),
+    Column("posting_date", Date, nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("total_cost", MoneyText, nullable=False),
+    Column("operation_key", String(36), nullable=True),
+    Column("created_by", String(100), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    _line_key("sales_return", "delivery_id", "sales_delivery"),
+    UniqueConstraint("company_id", "id", name="uq_sales_return_company_id"),
+    UniqueConstraint("company_id", "id", "currency", name="uq_sales_return_currency_key"),
+    UniqueConstraint("company_id", "number", name="uq_sales_return_number"),
+    UniqueConstraint("operation_key", name="uq_sales_return_operation_key"),
+    *_amount("sales_return", "total_cost", "not_negative"),
+)
+
+return_line = Table(
+    "sales_return_line", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("return_id", String(36), nullable=False),
+    Column("line_no", Integer, nullable=False),
+    Column("delivery_line_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    Column("cost", MoneyText, nullable=False),
+    Column("entry_id", String(36), nullable=False),
+    _line_key("sales_return_line", "return_id", "sales_return"),
+    _line_key("sales_return_line", "delivery_line_id", "sales_delivery_line"),
+    UniqueConstraint("company_id", "id", name="uq_sales_return_line_company_id"),
+    UniqueConstraint("return_id", "line_no", name="uq_sales_return_line_no"),
+    CheckConstraint("line_no > 0", name="ck_sales_return_line_no"),
+    CheckConstraint(rate_check("qty"), name="ck_sales_return_line_qty"),
+    CheckConstraint(_sign("cost", "not_negative"), name="ck_sales_return_line_cost_sign"),
+)
+
 STOCK_TABLES = (invoice_issue, order, order_line, delivery, delivery_line, invoice_delivery, credit_note,
-                credit_note_line, credit_note_return, order_revision)
+                credit_note_line, credit_note_return, order_revision, price_list, item_price, customer_price,
+                return_, return_line)
 
 # Ownership is a mark on each table (plugin interface: not inferred from import order).
 for _table in (invoice, invoice_line, payment, allocation, *STOCK_TABLES):

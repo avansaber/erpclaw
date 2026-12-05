@@ -1,5 +1,5 @@
-"""The bank-lines stub: both services refuse, the input refuses unknown fields, and the write runs only in an
-approved card's commit."""
+"""The bank-lines seam: the preview names the statement, the write takes the lines, the input refuses unknown
+fields, and the write runs only in an approved card's commit."""
 from __future__ import annotations
 
 import pytest
@@ -13,8 +13,6 @@ from erpclaw_bank import tables as t
 
 import services_caller as caller
 from service_plugins import install
-
-TEXT = "Bank lines from a feed are not in ERPClaw yet."
 
 
 def feed(account_id: str) -> dict:
@@ -33,11 +31,17 @@ def books(engine, monkeypatch):
     return {"engine": engine, "bank": bank}
 
 
-def test_the_preview_refuses(books):
+def test_the_preview_answers(books):
     with books["engine"].connect() as conn:
-        with pytest.raises(Refusal) as caught:
-            call_service(company_ctx(conn), "caller", "bank.preview_fed_lines", feed(books["bank"]))
-    assert (caught.value.code, str(caught.value)) == ("feed_lines_unsupported", TEXT)
+        ctx = company_ctx(conn)
+        out = call_service(ctx, "caller", "bank.preview_fed_lines", feed(books["bank"]))
+    assert out["statement"] == "feed-1100-1"
+    assert out["new_statement"] is True
+    assert out["lines"] == [{"line_id": "l1", "repeat_of": None, "skipped": False},
+                            {"line_id": "l2", "repeat_of": None, "skipped": False}]
+    assert ["company", ctx.company_id] in out["read_set"]
+    assert ["account", books["bank"]] in out["read_set"]
+    assert out["card_rows"] == []
 
 
 def test_the_write_outside_a_commit_refuses(books):
@@ -60,15 +64,18 @@ def test_the_input_refuses_an_unknown_field(books):
         assert caught.value.code == "service_input"
 
 
-def test_the_write_inside_a_commit_refuses_and_writes_nothing(books):
+def test_the_write_inside_a_commit_takes_lines(books):
     with books["engine"].connect() as conn:
         postings = conn.execute(select(func.count()).select_from(m.posting)).scalar()
     card = approvals.propose(books["engine"], REGISTRY.contracts["caller_take_lines"], {
         "account_id": books["bank"], "source": "First Bank feed", "card_key": new_id(),
         "lines": [{"line_id": "l1", "date": "2026-10-20", "amount": "12.50", "description": "Coffee"}]})
     out = approvals.approve(books["engine"], card.approval_id, card.digest)
-    assert out.status == "refused" and out.data.get("code") == "feed_lines_unsupported", out.text
-    assert TEXT in out.text
+    assert out.status == "committed", out.text
+    assert out.data == {"statement": "feed-1100-1"}
     with books["engine"].connect() as conn:
-        assert conn.execute(select(func.count()).select_from(t.statement)).scalar() == 0
+        statements = [dict(r) for r in conn.execute(select(t.statement)).mappings()]
+        assert [s["name"] for s in statements] == ["feed-1100-1"]
+        assert statements[0]["format"] == "feed"
+        assert statements[0]["status"] == "draft"
         assert conn.execute(select(func.count()).select_from(m.posting)).scalar() == postings

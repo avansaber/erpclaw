@@ -5,6 +5,7 @@ role-based source refusal. It registers no supplier, payment or owed-read contra
 resolves no owner/model name or identity. Callers hold the
 company chain and (for delivery reversal) stock heads before this item's row, and
 own the transaction, posting and approved read-set/recompute checks. The ledger's database source guard remains a separate backstop.
+What a plugin's credits took off an item comes from that plugin's own `payable_credits` read (`credited`).
 """
 from __future__ import annotations
 
@@ -15,7 +16,8 @@ from sqlalchemy import select, text
 
 from . import ledger, models as m
 from .common import Ctx, Refusal, audit, new_id, now
-from .money import MoneyError, quantize, to_amount, to_decimal
+from .db import Runtime
+from .money import MoneyError, fmt, quantize, to_amount, to_decimal
 from .payable_tables import supplier_payable
 
 DELIVERY = "stock_goods_received"
@@ -23,9 +25,21 @@ PAYMENT = "supplier_payment"
 REVERSAL = ":reversal"
 OPENING = "opening"
 BILL = "supplier_bill"
+# The name of the read service a plugin offers when its credits lower payable items: it takes one item's
+# `payable_id` and answers what its credits took off that item, `amount` and `functional_amount`.
+CREDITS_READ = "payable_credits"
 SOURCE_TEXT = ("Only an approved opening position, a delivery still owed or a supplier payment can change what a supplier "
                "is owed in these books. For a wrong supplier amount, pay or reverse against the actual items, or ask "
                "your accountant; do not journal the payable account.")
+
+# The hold's two columns join the runtime policy here, beside the writer that sets them: a held bill's posting
+# stays, only payment waits, so the hold and its release date move without any other column changing.
+_payable_policy = supplier_payable.info["runtime"]
+if "on_hold" not in _payable_policy.update or "hold_until" not in _payable_policy.update:
+    supplier_payable.info["runtime"] = Runtime(
+        insert=_payable_policy.insert,
+        update=tuple(dict.fromkeys((*_payable_policy.update, "on_hold", "hold_until"))),
+        delete=_payable_policy.delete, lock=_payable_policy.lock)
 
 
 def payable_sources() -> tuple[str, ...]:
@@ -47,6 +61,35 @@ def writers() -> tuple[str, ...]:
     from .plugins import owed_sources
 
     return tuple(dict.fromkeys(owner for owner, decl in owed_sources("payable") if decl.item))
+
+
+def credited(ctx: Ctx, payable_id: str, currency: str) -> tuple[Decimal, Decimal]:
+    """What supplier credits took off one payable item, as (its amount in the item's `currency`, its amount in the
+    books currency): the sum of the `payable_credits` read service of each plugin that declares a payable source
+    and whose tables are in these books, on or off. Core reads no plugin's table; the plugin's service does.
+    (0, 0) when no plugin offers one. An answer that is not an amount of at least zero is refused."""
+    from . import approval_scope, outside_runs
+    from .plugins import REGISTRY, owed_sources
+
+    amount, functional = Decimal(0), Decimal(0)
+    for owner in dict.fromkeys(owner for owner, _ in owed_sources("payable")):
+        service = REGISTRY.services.get(f"{owner}.{CREDITS_READ}")
+        if service is None or service.effect != "read":
+            continue
+        if ctx.conn.execute(select(m.plugin_install.c.name).where(m.plugin_install.c.name == owner)).first() is None:
+            continue
+        inp = service.input_model.model_validate({"payable_id": payable_id})
+        with approval_scope._service(ctx, "core", owner, "read"), outside_runs.closed():
+            out = service.output_model.model_validate(service.fn(ctx, inp))
+        try:
+            took, took_functional = to_amount(out.amount, currency), to_amount(out.functional_amount, ctx.currency)
+        except MoneyError:
+            raise Refusal("A supplier credit's stored amount is not an amount.", "payment_source") from None
+        if took < 0 or took_functional < 0:
+            raise Refusal("A supplier credit's stored amount is below zero.", "payment_source")
+        amount += took
+        functional += took_functional
+    return quantize(amount, currency), quantize(functional, ctx.currency)
 
 
 def check_payable_source(ctx: Ctx, voucher_type: str, lines: list, *, preview: bool = False) -> None:
@@ -352,7 +395,103 @@ def take_over_receipt_item(ctx: Ctx, *, item_id: str, supplier_id: str, bill_num
     return {**item, "source_number": bill_number}
 
 
-def open_items(ctx: Ctx, supplier_id: str, on_or_before: date | None = None) -> list[dict]:
+def is_held(item: dict, day: date) -> bool:
+    """Whether payment must skip the item on `day`: flagged to wait with no release date, or one still ahead.
+    On the release date itself payment may take it again, as a supplier whose wait ends that day."""
+    if not item.get("on_hold"):
+        return False
+    release = item.get("hold_until")
+    if release is not None and release <= day:
+        return False
+    return True
+
+
+def set_hold(ctx: Ctx, *, source_type: str, source_id: str, on: bool, until: date | None) -> dict:
+    """Flag or clear the wait on the open item of one source, in the caller's transaction, under `_authorize`.
+    The posting stays; only payment waits. A date that has passed is taken as given: the item is then free from
+    that date on. One audit row. No posting."""
+    _authorize(ctx)
+    if until is not None and type(until) is not date:
+        raise Refusal("A release date must be a calendar date.", "bad_release_date")
+    row = ctx.conn.execute(ledger.for_update(ctx, select(supplier_payable).where(
+        supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.source_type == source_type,
+        supplier_payable.c.source_id == source_id))).mappings().first()
+    if row is None:
+        raise Refusal("Nothing is owed to a supplier for that document.", "no_payable")
+    item = dict(row)
+    if item["status"] != "open":
+        raise Refusal(f"{item['source_number']} is {item['status']}, so its wait cannot change.",
+                      "payable_not_open")
+    res = ctx.conn.execute(supplier_payable.update().where(
+        supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.id == item["id"],
+        supplier_payable.c.status == "open").values(
+        on_hold=bool(on), hold_until=until if on else None))
+    if res.rowcount != 1:
+        raise Refusal("That payable changed while its wait was being set; nothing was saved.", "conflict")
+    audit(ctx, "set_hold", "supplier_payable", item["id"], detail={
+        "number": item["source_number"], "on_hold": bool(on),
+        "hold_until": until.isoformat() if (on and until is not None) else None})
+    return {**item, "on_hold": bool(on), "hold_until": until if on else None}
+
+
+def apply_credit(ctx: Ctx, *, item_id: str, amount, source_type: str, source_id: str) -> dict:
+    """Lower one open item by a supplier credit, in the caller's transaction, under `_authorize`: the books
+    currency only, never below zero (a larger amount is a programming error), status `paid` at zero as a payment
+    leaves it. One audit row naming the credit. It writes no allocation row: the credit's own table holds them,
+    and the plugin's `payable_credits` read gives them back to the payment checks (`credited`)."""
+    _authorize(ctx)
+    try:
+        value = to_amount(amount, ctx.currency)
+    except MoneyError as e:
+        raise Refusal(f"A credit must be a plain amount in {ctx.currency}: {e}.", "bad_amount") from None
+    if value <= 0:
+        raise Refusal("A credit must be more than zero.", "bad_amount")
+    row = ctx.conn.execute(ledger.for_update(ctx, select(supplier_payable).where(
+        supplier_payable.c.company_id == ctx.company_id,
+        supplier_payable.c.id == item_id))).mappings().first()
+    if row is None:
+        raise Refusal("That payable is not in these books.", "no_payable")
+    item = dict(row)
+    if item["status"] != "open":
+        raise Refusal(f"{item['source_number']} is {item['status']}, so no credit can lower it.",
+                      "payable_not_open")
+    if (item.get("currency") or ctx.currency) != ctx.currency:
+        raise Refusal("A credit lowers a bill in the books currency only.", "credit_currency")
+    outstanding = to_decimal(item["outstanding"])
+    if value > outstanding:
+        raise Refusal(f"{item['source_number']} owes {fmt(outstanding, ctx.currency)}; the credit is "
+                      f"{fmt(value, ctx.currency)}. A credit never lowers what is owed below zero.",
+                      "credit_above_outstanding")
+    left = outstanding - value
+    functional_left = to_decimal(item["functional_outstanding"]) - value
+    res = ctx.conn.execute(supplier_payable.update().where(
+        supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.id == item["id"],
+        supplier_payable.c.status == "open", supplier_payable.c.outstanding == item["outstanding"],
+        supplier_payable.c.functional_outstanding == item["functional_outstanding"]).values(
+        outstanding=left, functional_outstanding=functional_left,
+        status="paid" if left == 0 else "open"))
+    if res.rowcount != 1:
+        raise Refusal("That payable changed while the credit was being applied; nothing was saved.", "conflict")
+    audit(ctx, "apply_credit", "supplier_payable", item["id"], detail={
+        "number": item["source_number"], "amount": format(value, "f"),
+        "source_type": source_type, "source_id": source_id})
+    return {**item, "outstanding": left, "functional_outstanding": functional_left,
+            "status": "paid" if left == 0 else "open"}
+
+
+def open_items(ctx: Ctx, supplier_id: str, on_or_before: date | None = None, *,
+               exclude_held: bool | date = False) -> list[dict]:
+    """A supplier's open items oldest first. With `exclude_held`, the ones payment must skip are left out: as of
+    today when it is True, as of that date when it is a date."""
+    if exclude_held is True:
+        day: date | None = ctx.today
+    elif type(exclude_held) is date:
+        day = exclude_held
+    elif exclude_held is False or exclude_held is None:
+        day = None
+    else:
+        raise TypeError("exclude_held is False, True or a date")
     rows = _items(ctx, supplier_id)
     return [{**r, "number": r["source_number"]} for r in rows
-            if on_or_before is None or r["posting_date"] <= on_or_before]
+            if (on_or_before is None or r["posting_date"] <= on_or_before)
+            and (day is None or not is_held(r, day))]

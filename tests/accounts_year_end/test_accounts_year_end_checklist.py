@@ -98,7 +98,8 @@ def test_stock_off_with_stock_items_cannot_check(books, owner):
     close_direct(books, 2025)
     lock(books, date(2026, 12, 31))
     with books.begin() as conn:
-        disable_plugin(conn, "manufacturing")  # it depends on stock, so it goes off first
+        disable_plugin(conn, "warehouse")  # both depend on stock, so they go off first
+        disable_plugin(conn, "manufacturing")
         disable_plugin(conn, "stock")
     read = door.act(books, "run_year_end_checklist", {"year": 2026}, owner)
     assert read["kind"] == "read", read

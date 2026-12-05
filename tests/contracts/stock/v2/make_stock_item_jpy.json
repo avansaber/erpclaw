@@ -39,7 +39,9 @@
             "warehouse": "@wh:tokyo",
             "name": "Tokyo Store",
             "qty": "0",
-            "value": "0"
+            "value": "0",
+            "reserved": "0",
+            "available": "0"
           }
         ]
       }

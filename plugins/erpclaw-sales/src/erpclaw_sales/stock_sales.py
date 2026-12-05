@@ -8,11 +8,13 @@ compares them before the commit ends.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import cast, select
+from sqlalchemy.dialects.postgresql import JSONB
 
 from erpclaw_core import dimensions, ledger
 from erpclaw_core import models as m
@@ -28,6 +30,16 @@ from .service import AR, SALES, invoice_lines, live_allocations, next_credit_not
 
 ZERO = Decimal(0)
 PLANNED_STOCK = "Selling from stock isn't available yet."
+
+# What this module adds to the manifest: the free-stock service `available` reads.
+DECLARES = {"uses": ["stock.free_quantity?"]}
+
+# Goods the old system delivered before the move have no delivery line for an order invoice to cover. When an order
+# invoice line bills them, this audit row records it: the row names the invoice line, and its detail the order line
+# and the quantity billed. The row counts that quantity as invoiced while its invoice is not cancelled.
+PRE_MOVE_BILLED = "bill_pre_move"
+# How a refusal names the delivery of goods delivered before the move: it has no number and no row.
+PRE_MOVE_DELIVERY = "made before the move"
 
 
 # ---------------------------------------------------------------- the guard and the stock services
@@ -266,18 +278,41 @@ def items_by_id(ctx: Ctx, ids) -> dict[str, dict]:
 
 
 def covered_lines(ctx: Ctx, line_ids: list[str]) -> set[str]:
-    """The invoice lines made from an order's deliveries: their stock left with the delivery."""
+    """The invoice lines made from an order's deliveries or from goods delivered before the move: their stock left
+    with the delivery, or from the old system's stock."""
     if not line_ids:
         return set()
-    return set(ctx.conn.execute(select(t.invoice_delivery.c.invoice_line_id).where(
+    covered = set(ctx.conn.execute(select(t.invoice_delivery.c.invoice_line_id).where(
         t.invoice_delivery.c.company_id == ctx.company_id,
         t.invoice_delivery.c.invoice_line_id.in_(line_ids))).scalars())
+    return covered | {line_id for line_id, _, _ in _pre_move_bills(ctx, invoice_line_ids=line_ids)}
 
 
-def draft_issues(ctx: Ctx, lines: list[dict]) -> list[Issued]:
+def _pre_move_bills(ctx: Ctx, *, invoice_line_ids: list[str] | None = None,
+                    order_line_ids: list[str] | None = None) -> list[tuple[str, str, Decimal]]:
+    """The recorded bills of goods delivered before the move, of those invoice lines or those order lines: each
+    as (invoice line, order line, quantity)."""
+    a = m.audit_log
+    q = select(a.c.document_id, a.c.detail).where(
+        a.c.company_id == ctx.company_id, a.c.action == PRE_MOVE_BILLED, a.c.document_type == "sales_invoice_line")
+    if invoice_line_ids is not None:
+        q = q.where(a.c.document_id.in_(invoice_line_ids))
+    if order_line_ids is not None:
+        q = q.where(cast(a.c.detail, JSONB)["order_line"].astext.in_(order_line_ids))
+    out = []
+    for r in ctx.conn.execute(q.order_by(a.c.at, a.c.id)):
+        detail = json.loads(r.detail)
+        out.append((r.document_id, detail["order_line"], to_decimal(detail["quantity"])))
+    return out
+
+
+def draft_issues(ctx: Ctx, lines: list[dict], line_fields: dict[str, dict] | None = None) -> list[Issued]:
     """A draft's stock lines at its submission, each from its named warehouse or the one chosen now. A line written
     while its item was a service is refused with the planned reply: it is never submitted without its movement.
-    A line with no item moves no stock and is skipped."""
+    A line with no item moves no stock and is skipped. `line_fields` holds, by line id, the lot, serial,
+    expired-lot tick and reservation a line named (as `named_fields` gives them): the line's warehouse is chosen
+    with its lot and serial, and its issue carries every field, as the card of an invoice created and submitted at
+    once showed them. A stored draft keeps no such field, so its submission names none."""
     items = items_by_id(ctx, {ln["item_id"] for ln in lines if ln["item_id"] is not None})
     covered = covered_lines(ctx, [ln["id"] for ln in lines])
     stocked = [ln for ln in lines
@@ -286,9 +321,13 @@ def draft_issues(ctx: Ctx, lines: list[dict]) -> list[Issued]:
         return []
     if any(ln["item_kind"] != "stock" for ln in stocked) or not stock_on(ctx):
         raise planned_stock()
-    return [Issued(ln["id"], items[ln["item_id"]], to_decimal(ln["quantity"]),
-                   source(ctx, items[ln["item_id"]], to_decimal(ln["quantity"]),
-                          warehouse_id=ln["named_warehouse_id"]), ZERO) for ln in stocked]
+    out = []
+    for ln in stocked:
+        item, qty, fields = items[ln["item_id"]], to_decimal(ln["quantity"]), (line_fields or {}).get(ln["id"], {})
+        out.append(Issued(ln["id"], item, qty, source(ctx, item, qty, warehouse_id=ln["named_warehouse_id"],
+                                                      lot=fields.get("lot"), serial=fields.get("serial")),
+                          ZERO, **fields))
+    return out
 
 
 def record_issues(ctx: Ctx, plan: StockPlan) -> None:
@@ -348,7 +387,9 @@ def order_lines(ctx: Ctx, order_id: str) -> list[dict]:
 
 
 def available(ctx: Ctx, item: dict) -> Decimal:
-    return sum((to_decimal(w["qty"]) for w in holdings(ctx, item)), ZERO)
+    """The item's free stock over every warehouse, through stock's free figure; no reservation logic of its own."""
+    out = stock(ctx, "free_quantity", item=item["id"])
+    return sum((to_decimal(w["free"]) for w in out["warehouses"]), ZERO)
 
 
 def order_net(lines: list[dict]) -> Decimal:
@@ -358,22 +399,35 @@ def order_net(lines: list[dict]) -> Decimal:
 
 def create_order(ctx: Ctx, customer: dict, priced: list, total: Decimal, delivery_date: date,
                  operation_key: str | None, discount_percent: Decimal | None = None,
-                 discount_amount: Decimal | None = None, ship_to_address_id: str | None = None) -> dict:
+                 discount_amount: Decimal | None = None, ship_to_address_id: str | None = None,
+                 import_ref: str | None = None, pre_move: list[Decimal] | None = None) -> dict:
     """The order for the full quantity asked, whatever is on hand: it posts nothing, moves and reserves nothing.
-    The creation discount and the ship-to row are stored as given; the lines are written at revision 1."""
+    The creation discount and the ship-to row are stored as given; the lines are written at revision 1.
+
+    An order brought from the old system keeps its old number (`import_ref`) and, per line in line order, the
+    quantity the old system delivered before the move (`pre_move`). That quantity moves no stock and posts
+    nothing; the one delivered rule counts it, so the order starts with the status it gives."""
     oid = new_id()
     number = next_number(ctx, "SO", ctx.today)
     ctx.conn.execute(t.order.insert().values(
         id=oid, company_id=ctx.company_id, number=number, customer_id=customer["id"], posting_date=ctx.today,
         delivery_date=delivery_date, currency=ctx.currency, total=total, status="submitted",
         operation_key=operation_key, created_at=now(), discount_percent=discount_percent,
-        discount_amount=discount_amount, ship_to_address_id=ship_to_address_id))
-    for n, p in enumerate(priced, 1):
+        discount_amount=discount_amount, ship_to_address_id=ship_to_address_id, import_ref=import_ref))
+    before = list(pre_move) if pre_move is not None else [ZERO] * len(priced)
+    for n, (p, q) in enumerate(zip(priced, before, strict=True), 1):
         ctx.conn.execute(t.order_line.insert().values(
             id=new_id(), company_id=ctx.company_id, order_id=oid, currency=ctx.currency, line_no=n,
-            item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount))
-    audit(ctx, "create_sales_order", "sales_order", oid, detail={"number": number, "total": str(total)})
-    return {"id": oid, "number": number}
+            item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount, delivered_before_move=q))
+    status = "submitted"
+    if any(q > 0 for q in before):
+        status = set_order_status(ctx, {"id": oid, "status": status})
+    if import_ref is None:
+        audit(ctx, "create_sales_order", "sales_order", oid, detail={"number": number, "total": str(total)})
+    else:
+        audit(ctx, "import_sales_order", "sales_order", oid,
+              detail={"number": number, "total": str(total), "import_ref": import_ref})
+    return {"id": oid, "number": number, "status": status}
 
 
 def _delivery_lines(ctx: Ctx, order_line_ids: list[str]) -> list[dict]:
@@ -406,25 +460,79 @@ def _invoiced(ctx: Ctx, delivery_line_ids: list[str]) -> dict[str, Decimal]:
     return out
 
 
+def _delivery_returned(ctx: Ctx, delivery_line_ids: list[str]) -> dict[str, Decimal]:
+    """Per delivery line, the quantity sales returns have taken back: every return line counts, since a return
+    is never cancelled or deleted."""
+    if not delivery_line_ids:
+        return {}
+    rows = ctx.conn.execute(select(t.return_line.c.delivery_line_id, t.return_line.c.qty).where(
+        t.return_line.c.company_id == ctx.company_id,
+        t.return_line.c.delivery_line_id.in_(delivery_line_ids))).all()
+    out: dict[str, Decimal] = {}
+    for r in rows:
+        out[r.delivery_line_id] = out.get(r.delivery_line_id, ZERO) + to_decimal(r.qty)
+    return out
+
+
 @dataclass
 class OrderState:
     lines: list[dict]
-    delivered: dict[str, Decimal]  # per order line
+    delivered: dict[str, Decimal]  # per order line, net of returns, with what was delivered before the move
     invoiced: dict[str, Decimal]   # per order line
     deliveries: list[dict]         # every delivery line, oldest first
     invoiced_of: dict[str, Decimal]  # per delivery line
+    returned_of: dict[str, Decimal]  # per delivery line
+    pre_move: dict[str, Decimal] = field(default_factory=dict)  # per order line, delivered before the move
+    pre_move_invoiced: dict[str, Decimal] = field(default_factory=dict)  # per order line, of the pre-move quantity
+
+    def uninvoiced(self, d: dict) -> Decimal:
+        """A delivery line's quantity still to invoice: its quantity less what invoices bill and what sales
+        returns took back."""
+        return to_decimal(d["quantity"]) - self.invoiced_of.get(d["id"], ZERO) - self.returned_of.get(d["id"], ZERO)
+
+    def pre_move_uninvoiced(self, line_id: str) -> Decimal:
+        """An order line's quantity delivered before the move and not yet invoiced."""
+        return self.pre_move.get(line_id, ZERO) - self.pre_move_invoiced.get(line_id, ZERO)
+
+
+def _pre_move_invoiced(ctx: Ctx, order_line_ids: list[str]) -> dict[str, Decimal]:
+    """Per order line, the quantity delivered before the move that live order invoices bill: the bills of a
+    cancelled invoice bill nothing."""
+    if not order_line_ids:
+        return {}
+    bills = _pre_move_bills(ctx, order_line_ids=order_line_ids)
+    if not bills:
+        return {}
+    il, inv = t.invoice_line, t.invoice
+    live = set(ctx.conn.execute(select(il.c.id).join(
+        inv, (inv.c.company_id == il.c.company_id) & (inv.c.id == il.c.invoice_id)).where(
+        il.c.company_id == ctx.company_id, il.c.id.in_([b[0] for b in bills]),
+        inv.c.status != "cancelled")).scalars())
+    out: dict[str, Decimal] = {}
+    for line_id, order_line_id, qty in bills:
+        if line_id in live:
+            out[order_line_id] = out.get(order_line_id, ZERO) + qty
+    return out
 
 
 def order_state(ctx: Ctx, order: dict) -> OrderState:
+    """The one delivered rule: each line's quantity delivered before the move counts as delivered, with no delivery
+    line, no stock move and no posting; then each delivery line counts its quantity less what sales returns took
+    back, so a return steps the order's delivered quantities and its status back with no change elsewhere. The
+    pre-move quantity counts as invoiced as live order invoices bill it."""
     lines = order_lines(ctx, order["id"])
     dls = _delivery_lines(ctx, [ln["id"] for ln in lines])
-    inv = _invoiced(ctx, [d["id"] for d in dls])
-    delivered = {ln["id"]: ZERO for ln in lines}
-    invoiced = {ln["id"]: ZERO for ln in lines}
+    ids = [d["id"] for d in dls]
+    inv = _invoiced(ctx, ids)
+    ret = _delivery_returned(ctx, ids)
+    pre = {ln["id"]: to_decimal(ln.get("delivered_before_move") or ZERO) for ln in lines}
+    pre_inv = _pre_move_invoiced(ctx, [k for k, q in pre.items() if q > 0])
+    delivered = dict(pre)
+    invoiced = {ln["id"]: pre_inv.get(ln["id"], ZERO) for ln in lines}
     for d in dls:
-        delivered[d["order_line_id"]] += to_decimal(d["quantity"])
+        delivered[d["order_line_id"]] += to_decimal(d["quantity"]) - ret.get(d["id"], ZERO)
         invoiced[d["order_line_id"]] += inv.get(d["id"], ZERO)
-    return OrderState(lines, delivered, invoiced, dls, inv)
+    return OrderState(lines, delivered, invoiced, dls, inv, ret, pre, pre_inv)
 
 
 def order_status(state: OrderState) -> str:
@@ -437,8 +545,9 @@ def order_status(state: OrderState) -> str:
 
 
 def set_order_status(ctx: Ctx, order: dict) -> str:
-    """The order's status from its rows, written only when it moves (forward only, by the database's rule). A
-    cancelled order stays as it is: nothing delivered or invoiced can move it again."""
+    """The order's status from its rows, written only when it moves (forward, or back with a return in the same
+    commit, by the database's rule). A cancelled order stays as it is: nothing delivered or invoiced can move it
+    again."""
     if order["status"] == "cancelled":
         return "cancelled"
     status = order_status(order_state(ctx, order))
@@ -463,11 +572,20 @@ def refuse_if_cancelled(order: dict) -> None:
 
 
 def first_delivery(ctx: Ctx, order_id: str) -> dict | None:
-    """The order's first delivery, oldest first, or None when nothing on it was delivered."""
-    row = ctx.conn.execute(select(t.delivery).where(
+    """The order's first delivery, oldest first, or None when nothing on it counts as delivered by the one
+    delivered rule: no delivery and nothing delivered before the move, or every delivered quantity returned. Goods
+    delivered before the move come first; that delivery has no row, so it answers no id and names itself as
+    `PRE_MOVE_DELIVERY`."""
+    order = ctx.conn.execute(select(t.order).where(
+        t.order.c.company_id == ctx.company_id, t.order.c.id == order_id)).mappings().one()
+    state = order_state(ctx, dict(order))
+    if not any(q > 0 for q in state.delivered.values()):
+        return None
+    if any(q > 0 for q in state.pre_move.values()):
+        return {"id": None, "number": PRE_MOVE_DELIVERY}
+    return dict(ctx.conn.execute(select(t.delivery).where(
         t.delivery.c.company_id == ctx.company_id, t.delivery.c.order_id == order_id
-    ).order_by(t.delivery.c.posting_date, t.delivery.c.number, t.delivery.c.id)).mappings().first()
-    return None if row is None else dict(row)
+    ).order_by(t.delivery.c.posting_date, t.delivery.c.number, t.delivery.c.id)).mappings().first())
 
 
 @dataclass
@@ -623,12 +741,14 @@ def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
 @dataclass
 class Bill:
     """One invoice line billing an order line's deliveries: the order line, its item, the quantity, the delivery lines
-    it covers (oldest delivery first) and the kind they were delivered as."""
+    it covers (oldest delivery first), the kind they were delivered as, and the part of the quantity the old system
+    delivered before the move (no delivery line covers it)."""
     order_line: dict
     item: dict
     qty: Decimal
     covers: list[tuple[dict, Decimal]]
     kind: str  # stock when the deliveries it covers moved stock, service when they moved none
+    pre_move: Decimal = ZERO
 
 
 @dataclass
@@ -639,22 +759,30 @@ class OrderInvoice:
 
 def plan_order_invoice(ctx: Ctx, order: dict) -> OrderInvoice:
     """What has been delivered and not yet invoiced, per order line at the order's rate, each covering its delivery
-    lines oldest delivery first. An order line whose uninvoiced deliveries are of both kinds (some delivered while
-    its item was a service, moving no stock) is billed as one line per kind, in the order of their first delivery,
-    so each line's kind holds for its whole quantity. A cancelled order bills nothing."""
+    lines oldest delivery first. A delivery line counts its quantity less what was invoiced and what sales returns
+    took back. An order line whose uninvoiced deliveries are of both kinds (some delivered while its item was a
+    service, moving no stock) is billed as one line per kind, in the order of their first delivery, so each line's
+    kind holds for its whole quantity. A cancelled order bills nothing.
+
+    The quantity the old system delivered before the move and not yet invoiced is billed at the order's rate too,
+    with no cost: it joins the line's first bill, or, with nothing delivered here to bill, makes a bill of its own
+    of the service kind, since it moved no stock here."""
     refuse_if_cancelled(order)
     state = order_state(ctx, order)
     items = items_by_id(ctx, {ln["item_id"] for ln in state.lines})
     out = []
     for ln in state.lines:
-        covers = [(d, to_decimal(d["quantity"]) - state.invoiced_of.get(d["id"], ZERO))
-                  for d in state.deliveries if d["order_line_id"] == ln["id"]]
+        covers = [(d, state.uninvoiced(d)) for d in state.deliveries if d["order_line_id"] == ln["id"]]
         by_kind: dict[str, list[tuple[dict, Decimal]]] = {}
         for d, q in covers:
             if q > 0:
                 by_kind.setdefault("stock" if d["stock_entry_id"] else "service", []).append((d, q))
-        for kind, part in by_kind.items():
-            out.append(Bill(ln, items[ln["item_id"]], sum((q for _, q in part), ZERO), part, kind))
+        before = state.pre_move_uninvoiced(ln["id"])
+        if before > 0 and not by_kind:
+            by_kind["service"] = []
+        for n, (kind, part) in enumerate(by_kind.items()):
+            extra = before if n == 0 and before > 0 else ZERO
+            out.append(Bill(ln, items[ln["item_id"]], extra + sum((q for _, q in part), ZERO), part, kind, extra))
     if not out:
         raise Refusal(f"Nothing delivered on {order['number']} is left to invoice; deliver it first, or invoice "
                       "without the order.", "nothing_to_invoice")
@@ -662,11 +790,16 @@ def plan_order_invoice(ctx: Ctx, order: dict) -> OrderInvoice:
 
 
 def record_order_cover(ctx: Ctx, plan: OrderInvoice, line_ids: list[str]) -> None:
+    """What each invoice line bills: a cover row for each delivery line, and the record of the quantity delivered
+    before the move it bills."""
     for bill, line_id in zip(plan.lines, line_ids):
         for d, q in bill.covers:
             ctx.conn.execute(t.invoice_delivery.insert().values(
                 id=new_id(), company_id=ctx.company_id, invoice_line_id=line_id, delivery_line_id=d["id"],
                 quantity=q))
+        if bill.pre_move > 0:
+            audit(ctx, PRE_MOVE_BILLED, "sales_invoice_line", line_id,
+                  detail={"order_line": bill.order_line["id"], "quantity": format(bill.pre_move, "f")})
 
 
 # ---------------------------------------------------------------- credit notes
@@ -837,6 +970,29 @@ def _line_label(ctx: Ctx, n: int, ln: dict, item: dict, left: Decimal, sh_rate: 
             f"{fmt_qty(left)} still returnable")
 
 
+def plan_stock_return(ctx: Ctx, when: date, parts: list[Part], *, voucher_type: str) -> tuple[list[ledger.Line],
+                                                                                             list[tuple[str, str]]]:
+    """The stock of a return, for the credit note and the sales return alike: each part back against the issue it
+    left by, at that cost, through the stock return preview with the lot and serial it names. Parts keep their
+    order; each part's cost and card rows are filled in place. Returns against one issue cost cumulatively, so a
+    later part costs the cumulative cost less the earlier parts', exactly as the write will allocate them in order.
+    Answers the summed stock lines the posting carries with the sorted read set."""
+    against: dict[tuple[str, int], tuple[Decimal, Decimal, dict]] = {}
+    read_set: list[tuple[str, str]] = []
+    for p in parts:
+        key = (p.voucher_id, p.stock_line)
+        used, used_cost, _ = against.get(key, (ZERO, ZERO, {}))
+        out = stock(ctx, "preview_return", voucher_type=voucher_type, voucher="preview",
+                    posting_date=when.isoformat(), original={"voucher": p.voucher_id, "line": p.stock_line},
+                    qty=fmt_qty(used + p.qty), **named_fields(lot=p.lot, serial=p.serial))
+        p.cost = to_decimal(out["cost"]) - used_cost
+        p.card_rows = out.get("card_rows")
+        against[key] = (used + p.qty, to_decimal(out["cost"]), out)
+        read_set += [tuple(r) for r in out["read_set"]]
+    stock_lines = [ln for _, _, out in against.values() for ln in lines_of(out["ledger_lines"])]
+    return summed(stock_lines), sorted(set(read_set))
+
+
 def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None, dict]] | None,
                 when: date) -> CreditPlan:
     """What a credit note takes back: each line against one invoice line (asked when the item is on several), at
@@ -888,12 +1044,10 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
             left[ln["id"]] -= qty
             picked.append((n, ln, qty, fields))
     guard(ctx, [items[ln["item_id"]] for _, ln, _, _ in picked if sold_from_stock(ln)])
-    lines, read_set = [], []
+    lines: list[CreditLine] = []
     taken: dict[str, Decimal] = {}  # quantity this credit note already takes per invoice line (several asks)
-    # per issue: the quantity this credit note takes back against it so far, their cost together, and the stock
-    # service's preview of that whole quantity. Returns against one issue cost cumulatively, so a later part costs
-    # the cumulative cost less the earlier parts', exactly as return_in will allocate them in order.
-    against: dict[tuple[str, int], tuple[Decimal, Decimal, dict]] = {}
+    split_used: dict[tuple[str, int], Decimal] = {}  # per issue, what earlier picked lines already take
+    every_part: list[Part] = []
     for n, ln, qty, fields in picked:
         q_inv, l_amt = to_decimal(ln["quantity"]), to_decimal(ln["amount"])
         before_q = so_far[ln["id"]][0] + taken.get(ln["id"], ZERO)
@@ -906,20 +1060,15 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
             need = qty
             for p in _issues_of(ctx, inv, ln):
                 key = (p.voucher_id, p.stock_line)
-                used, used_cost, _ = against.get(key, (ZERO, ZERO, {}))
+                used = split_used.get(key, ZERO)
                 take = min(need, p.qty - used)
                 if take <= 0:
                     continue
                 p.qty, need = take, need - take
                 p.lot, p.serial = fields.get("lot"), fields.get("serial")
-                out = stock(ctx, "preview_return", voucher_type="sales_credit_note", voucher="preview",
-                            posting_date=when.isoformat(), original={"voucher": p.voucher_id, "line": p.stock_line},
-                            qty=fmt_qty(used + take), **named_fields(lot=p.lot, serial=p.serial))
-                p.cost = to_decimal(out["cost"]) - used_cost
-                p.card_rows = out.get("card_rows")
-                against[key] = (used + take, to_decimal(out["cost"]), out)
-                read_set += [tuple(r) for r in out["read_set"]]
+                split_used[key] = used + take
                 parts.append(p)
+                every_part.append(p)
                 if need == 0:
                     break
             if need > 0:
@@ -929,7 +1078,7 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
             for p in parts:
                 p.warehouse_name = names.get(p.warehouse, "")
         lines.append(CreditLine(ln, n, item, qty, amount, parts))
-    stock_lines = [ln for _, _, out in against.values() for ln in lines_of(out["ledger_lines"])]
+    stock_lines, read_set = plan_stock_return(ctx, when, every_part, voucher_type="sales_credit_note")
     total = sum((c.amount for c in lines), ZERO)
     if total <= 0:
         raise Refusal("That credit comes to nothing at the currency's smallest unit.", "nothing_to_credit")
@@ -943,7 +1092,7 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
                                                            m.party.c.id == inv["customer_id"])).mappings().one())
     status = "credited" if after == 0 else inv["status"]
     plan = CreditPlan(inv, customer, when, lines, total, paid, after, status, returns_account(ctx),
-                      summed(stock_lines), sorted(set(read_set)))
+                      stock_lines, read_set)
     ledger.check_post(ctx, when, "sales_credit_note", None, plan.posting_lines(ctx))  # a posting the books refuse
     return plan
 

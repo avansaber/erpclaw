@@ -180,7 +180,7 @@ def test_the_route_checks_names_types_and_content(engine):
     cookies = asyncio.run(_sign_in(built.app, engine, "owner"))
     cases = [("a/b.pdf", PDF, "attachment_name"), ("", PDF, "attachment_name"),
              ("a.pdf", HTML, "file_type_refused"), ("x.pdf", PDF_JS, "pdf_active_content"),
-             ("empty.pdf", b"", "file_size_refused")]
+             ("empty.pdf", b"", "file_empty")]
     for name, body, code in cases:
         status, payload, _ = _upload(engine, built.app, cookies, body, name)
         assert status == 400 and json.loads(payload.decode()) == {"error": code}, (name, code)

@@ -40,7 +40,9 @@ def test_undo_actions_are_todays_eight():
     assert pr.UNDO_ACTIONS == frozenset({"reverse_supplier_payment", "cancel_invoice", "reverse_payment",
                                          "cancel_stock_movement", "reverse_goods_received", "write_off_invoice",
                                          "reverse_tax_payment", "cancel_bill",
-                                         "cancel_sales_order"})
+                                         "cancel_sales_order", "cancel_purchase_order", "cancel_purchase_receipt",
+                                         "return_to_supplier",
+                                         "record_supplier_credit"})
     for action in pr.UNDO_ACTIONS:
         assert pr.rights_to_approve(action) == ("approve", "post", "reverse")
 

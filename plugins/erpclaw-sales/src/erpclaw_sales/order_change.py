@@ -4,9 +4,10 @@ The order keeps its number. Each change writes the live header aside and stores
 the new lines under the next revision, so an old revision stays readable. A
 change is refused once any delivery exists for the order, since an invoice of
 an order always bills a delivery. Lines price at the kept order rate for an
-item already on the order and at the item record for a new one; the person may
-give a discount and the code works it out. An order moves no stock and posts
-nothing, so the card posts nothing.
+item already on the order; a new one prices at the customer's price list rate
+when its list prices the item, else at the item record. The person may give a
+discount and the code works it out. An order moves no stock and posts nothing,
+so the card posts nothing.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from erpclaw_core.money import fmt_qty, to_decimal
 
 from .addresses import address_text, customer_address, shipping_row
 from . import discounts as d
+from . import price_lists
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -101,22 +103,29 @@ class ChangePlan:
     ship_text: str | None
     gone: list[dict]
     old_total: Decimal
+    kept: list[dict | None]  # for each new line, the live line it keeps, else None for a line new to the order
 
 
-def first_delivery(ctx: Ctx, order_id: str) -> dict | None:
-    """The order's first delivery, oldest first, or None when none exists.
-
-    An invoice of an order always bills a delivery, so this read also covers
-    invoices. The cancel action reuses this read and the refusal below."""
-    rows = ctx.conn.execute(select(t.delivery).where(
-        t.delivery.c.company_id == ctx.company_id, t.delivery.c.order_id == order_id
-    ).order_by(t.delivery.c.posting_date, t.delivery.c.number, t.delivery.c.id)).mappings().first()
-    return None if rows is None else dict(rows)
+def _pair_lines(live: list[dict], item_ids: list[str]) -> tuple[list[dict | None], list[dict]]:
+    """Each new line's live line of the same item, each live line taken once and in line order, and the live
+    lines no new line takes: those leave the order. The kept rate, the old → new rows and the leaving warnings
+    all come from this one pairing, so a line the card keeps and a line it says leaves never disagree."""
+    left = list(live)
+    kept: list[dict | None] = []
+    for item_id in item_ids:
+        hit = next((ln for ln in left if ln["item_id"] == item_id), None)
+        if hit is not None:
+            left.remove(hit)
+        kept.append(hit)
+    return kept, left
 
 
 def refuse_if_delivered(ctx: Ctx, order: dict, action: str = "change") -> None:
-    """Refuse with `order_delivered` when the order has any delivery, naming its first."""
-    first = first_delivery(ctx, order["id"])
+    """Refuse with `order_delivered` when the order counts as delivered by the one delivered rule, naming its
+    first delivery: goods delivered before the move count first, with no delivery row. An invoice of an order
+    always bills a delivery or goods delivered before the move, so this also covers invoices; an order whose every
+    delivery came back in full, with nothing delivered before the move, passes."""
+    first = ss.first_delivery(ctx, order["id"])
     if first is not None:
         raise Refusal(f"{order['number']} has delivery {first['number']}, so it can't {action}.",
                       "order_delivered")
@@ -152,22 +161,19 @@ def _resolve_change(ctx: Ctx, inp: ChangeSalesOrder) -> ChangePlan:
         for n, it in enumerate(items):
             item_allows(ctx, it, "sell", field=f"items.{n}.item")
         ss.guard(ctx, items)
-        priced, net = s.price_lines(ctx, pairs, rates=kept, currency=order["currency"])
+        priced, net = s.price_lines(ctx, pairs, rates=kept, currency=order["currency"],
+                                      customer_id=cust["id"])
+        kept_lines: list[dict | None] = list(live)
+        gone: list[dict] = []
     else:
         found = [(find_item(ctx, li.item), to_decimal(li.quantity)) for li in inp.items]
         for n, (it, _) in enumerate(found):
             item_allows(ctx, it, "sell", field=f"items.{n}.item")
         ss.guard(ctx, [it for it, _ in found])
-        left = list(live)
-        rates: list[Decimal | None] = []
-        for it, _ in found:
-            hit = next((ln for ln in left if ln["item_id"] == it["id"]), None)
-            if hit is None:
-                rates.append(None)
-            else:
-                left.remove(hit)
-                rates.append(to_decimal(hit["rate"]))
-        priced, net = s.price_lines(ctx, found, rates=rates, currency=order["currency"])
+        kept_lines, gone = _pair_lines(live, [it["id"] for it, _ in found])
+        rates = [None if ln is None else to_decimal(ln["rate"]) for ln in kept_lines]
+        priced, net = s.price_lines(ctx, found, rates=rates, currency=order["currency"],
+                                      customer_id=cust["id"])
     old_pct = order["discount_percent"]
     old_amt = order["discount_amount"]
     old_pct = None if old_pct is None else to_decimal(old_pct)
@@ -197,16 +203,8 @@ def _resolve_change(ctx: Ctx, inp: ChangeSalesOrder) -> ChangePlan:
     if same_lines and when == order["delivery_date"] and same_disc \
             and ship_id == order["ship_to_address_id"]:
         raise Refusal(f"{order['number']} is already as asked; nothing would change.", "nothing_to_change")
-    gone: list[dict] = []
-    rest = [(p.item["id"], p.quantity) for p in priced]
-    for ln in live:
-        hit = next((i for i, (iid, _) in enumerate(rest) if iid == ln["item_id"]), None)
-        if hit is None:
-            gone.append(ln)
-        else:
-            rest.pop(hit)
     return ChangePlan(order, cust, live, rev, priced, net, pct, money, total, when, ship_id, ship_text, gone,
-                      to_decimal(order["total"]))
+                      to_decimal(order["total"]), kept_lines)
 
 
 def _names(ctx: Ctx, ids: list[str]) -> dict[str, str]:
@@ -220,9 +218,17 @@ def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
     plan = _resolve_change(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Order", f"{plan.order['number']} for {customer_label(ctx, plan.customer)}")
-    for p in plan.priced:
+    for k, p in enumerate(plan.priced):
         sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = "
                         f"{sh.amount(p.amount)}")
+        if p.price_list is not None:  # a new line its list prices names the list; a kept line names none
+            sh.filled(f"items.{k}.price_list", p.price_list, "customer_price_list",
+                      f"{p.price_list}: you did not send items.{k}.price_list, and "
+                      f"{plan.customer['name']} is on the {p.price_list} price list.")
+    # A kept line whose quantity moves shows old → new. A kept line keeps its order rate, so its rate never moves.
+    for p, was in zip(plan.priced, plan.kept):
+        if was is not None and p.quantity != to_decimal(was["quantity"]):
+            sh.line("Quantity", f"{p.item['name']}: {fmt_qty(to_decimal(was['quantity']))} → {fmt_qty(p.quantity)}")
     names = _names(ctx, [ln["item_id"] for ln in plan.gone])
     for ln in plan.gone:
         sh.warning(f"{names.get(ln['item_id'], 'An item')} x {fmt_qty(to_decimal(ln['quantity']))} "
@@ -254,7 +260,7 @@ def read_set_change(ctx: Ctx, inp: ChangeSalesOrder) -> list[tuple[str, str]]:
                                    *[("item", p.item["id"]) for p in plan.priced]]
     if plan.ship_id is not None:
         rows.append(("sales_customer_address", plan.ship_id))
-    return rows
+    return rows + price_lists.price_read_rows(ctx, plan.customer["id"], [p.item["id"] for p in plan.priced])
 
 
 def _changed_result(ctx: Ctx, number: str, total: Decimal, revision: int, when) -> Result:

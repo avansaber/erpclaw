@@ -3,7 +3,8 @@
 Another plugin reads a held chart file, types its cells and calls here with
 the mode and the rows. The preview runs every check and answers what the
 caller's card shows; the write runs the same checks again under the caller's
-approved commit and inserts the new rows, parents first.
+approved commit and inserts the new rows, parents first. Another plugin also
+sends an account the owner names through the chart's own role check here.
 """
 from __future__ import annotations
 
@@ -66,6 +67,17 @@ class InsertOut(ServiceModel):
     added: int
     lines: list[str]
     read_set: list[list[str]]
+
+
+class CheckRoleIn(ServiceModel):
+    account: str = Field(min_length=1, max_length=200)
+    role: str = Field(min_length=1, max_length=40)
+
+
+class CheckRoleOut(ServiceModel):
+    number: str
+    name: str
+    role: str
 
 
 def _norm_name(value: str) -> str:
@@ -454,7 +466,14 @@ def _insert_order(planned: list[dict], by_number: dict[str, dict]) -> list[dict]
     return ordered
 
 
+def check_named_role(ctx: Ctx, inp: CheckRoleIn) -> dict:
+    """The account the owner names, sent through the chart's own role check."""
+    account = shared.find_account(ctx, inp.account)
+    return {"number": account["number"], "name": account["name"], "role": check_role(ctx, account, inp.role)}
+
+
 PREVIEW_CHART_FILE = Service("preview_chart_file", "read", ChartFileIn, ChartFileOut, preview_chart_file)
 WRITE_CHART_FILE = Service("write_chart_file", "write", ChartFileIn, ChartFileOut, write_chart_file)
 INSERT_ACCOUNTS = Service("insert_accounts", "write", InsertIn, InsertOut, insert_accounts)
-SERVICES = [PREVIEW_CHART_FILE, WRITE_CHART_FILE, INSERT_ACCOUNTS]
+CHECK_ROLE = Service("check_role", "read", CheckRoleIn, CheckRoleOut, check_named_role)
+SERVICES = [PREVIEW_CHART_FILE, WRITE_CHART_FILE, INSERT_ACCOUNTS, CHECK_ROLE]

@@ -18,7 +18,7 @@ KNOWN_SERVICES = {"plan_position_stock", "write_position_stock", "preview_openin
                   "preview_issue", "issue", "preview_return", "return_in", "preview_reverse", "reverse_movements",
                   "list_warehouses", "preview_create_warehouse", "create_warehouse", "preview_make_stock_item",
                   "make_stock_item", "voucher_numbers", "preview_receive", "receive_in", "preview_return_out",
-                  "return_out", "goods_receipts"}
+                  "return_out", "goods_receipts", "move_note_model"}
 KNOWN_CONTRACTS = {"record_opening_stock": "write", "write_off_stock": "write", "record_stock_count": "write",
                    "cancel_stock_movement": "write", "reverse_goods_received": "write",
                    "record_goods_received": "write"}
@@ -26,10 +26,35 @@ KNOWN_CONTRACTS = {"record_opening_stock": "write", "write_off_stock": "write", 
 BARCODES = {"add_barcode": "write", "remove_barcode": "write"}
 BARCODE_PLACES = {"add_barcode": ToolPlace(area="stock_setup", place=70),
                   "remove_barcode": ToolPlace(area="stock_setup", place=80)}
-# The catalog module's two contracts and their places; it comes before the store requests module in name order.
+# The catalog module's two contracts and their places; it comes before the move modules in name order.
 CATALOG = {"set_item_category": "write", "list_catalog": "read"}
 CATALOG_PLACES = {"set_item_category": ToolPlace(area="stock", place=100),
                   "list_catalog": ToolPlace(area="stock", place=110)}
+# The count plan module's contract, the counts area it opens, its series and its place; between the catalog
+# and the move module in name order. The count sheet module's read service and document join with it.
+COUNT_PLANS = {"plan_stock_count": "write"}
+COUNT_PLAN_AREA = AreaDecl(key="stock_counts", words="stock counts: count plans, count sheets, stock value "
+                                                     "against the ledger", place=72)
+COUNT_PLAN_PLACES = {"plan_stock_count": ToolPlace(area="stock_counts", place=20)}
+# The count sheet module's contract, its approval amount and its place; after the count plan module in name order.
+COUNT_SHEET_WRITE = {"record_count_sheet": "write"}
+COUNT_SHEET_WRITE_PLACES = {"record_count_sheet": ToolPlace(area="stock_counts", place=30)}
+COUNT_SHEET = DocumentDecl(kind="count_sheet", series="CP", model="count_sheet_model")
+# The landed-cost module's two contracts, its approval amount, its use of the purchases bill-lines
+# service and their places; between the count sheet and the move modules in name order.
+LANDED = {"add_landed_cost": "write", "list_landed_costs": "read"}
+LANDED_PLACES = {"add_landed_cost": ToolPlace(area="stock", place=1200),
+                 "list_landed_costs": ToolPlace(area="stock", place=1210)}
+# The move module's contract and its place, between the count plans and the store requests in name order;
+# the move note module's document, after it in name order.
+MOVES = {"move_stock": "write"}
+MOVE_PLACES = {"move_stock": ToolPlace(area="stock", place=70)}
+MOVE_DOCUMENTS = [DocumentDecl(kind="stock_move", series="MV", model="move_note_model")]
+# The reservations module's two contracts and their places, after the move note module in name order; its read
+# service joins after the move note module's.
+RESERVATIONS = {"reserve_stock": "write", "release_reservation": "write"}
+RESERVATION_PLACES = {"reserve_stock": ToolPlace(area="stock", place=120),
+                      "release_reservation": ToolPlace(area="stock", place=130)}
 # The warehouse module's three contracts, the set-up area it opens and their places; last in name order.
 WAREHOUSES = {"add_warehouse": "write", "change_warehouse": "write", "list_warehouses": "read"}
 WAREHOUSE_AREA = AreaDecl(key="stock_setup", words="warehouses, barcodes, item categories and the catalog; "
@@ -37,24 +62,39 @@ WAREHOUSE_AREA = AreaDecl(key="stock_setup", words="warehouses, barcodes, item c
 WAREHOUSE_PLACES = {"add_warehouse": ToolPlace(area="stock_setup", place=10),
                     "change_warehouse": ToolPlace(area="stock_setup", place=20),
                     "list_warehouses": ToolPlace(area="stock_setup", place=30)}
+# The stock view module's two read contracts and their places; after the store requests module in name order.
+STOCK_VIEWS = {"list_stock": "read", "stock_vs_books": "read"}
+STOCK_VIEW_PLACES = {"list_stock": ToolPlace(area="stock_setup", place=40),
+                     "stock_vs_books": ToolPlace(area="stock_counts", place=40)}
+# The trace module's two read contracts and their places; after the store requests module in name order.
+TRACES = {"trace_lot": "read", "get_serial": "read"}
+TRACE_PLACES = {"trace_lot": ToolPlace(area="stock_setup", place=50),
+                "get_serial": ToolPlace(area="stock_setup", place=60)}
 
 
 def test_no_module_declares_anything_today():
     found = join_modules("erpclaw_stock")
-    # The barcode, catalog, store requests and warehouse modules declare their contracts, an area, a series and
-    # places; the reservations module declares two series, a voucher type and a posting type; the lot module declares
-    # its series.
-    assert {c.name: c.effect for c in found.contracts} == BARCODES | CATALOG | {
-        "request_stock": "write", "get_stock_request": "read"} | WAREHOUSES
-    assert found.services == []
-    assert set(found.declares) == {"areas", "series", "voucher_types", "posting_types", "tool_areas"}
-    assert found.declares["areas"] == [WAREHOUSE_AREA]
-    assert found.declares["series"] == ["RSV", "LC", "LOT", "REQ"]
-    assert found.declares["voucher_types"] == ["stock_landed_cost"]
-    assert list(found.declares["posting_types"]) == ["stock_landed_cost"]
-    assert found.declares["tool_areas"] == BARCODE_PLACES | CATALOG_PLACES | {
+    # The barcode, catalog, count plan, count sheet, landed-cost, move, store requests and warehouse
+    # modules declare their contracts, areas, series and places; the count sheet, landed-cost and move modules
+    # also declare approval amounts; the landed-cost module also declares its purchases use; the move module
+    # also declares a voucher type and a posting type; the count sheet document and move note modules declare
+    # their read services and documents; the reservations module declares two series, a voucher type and a
+    # posting type; the lot module declares its series.
+    assert {c.name: c.effect for c in found.contracts} == BARCODES | CATALOG | COUNT_PLANS | COUNT_SHEET_WRITE | LANDED | MOVES | RESERVATIONS | {
+        "request_stock": "write", "get_stock_request": "read"} | STOCK_VIEWS | TRACES | WAREHOUSES
+    assert [s.name for s in found.services] == ["count_sheet_model", "stock_outflow", "due_work",
+                                                      "move_note_model", "free_quantity"]
+    assert set(found.declares) == {"areas", "series", "voucher_types", "posting_types", "tool_areas",
+                                   "approval_amounts", "documents", "due_work", "uses"}
+    assert found.declares["areas"] == [COUNT_PLAN_AREA, WAREHOUSE_AREA]
+    assert found.declares["series"] == ["CP", "RSV", "LC", "LOT", "MV", "REQ"]
+    assert found.declares["voucher_types"] == ["stock_landed_cost", "stock_move"]
+    assert list(found.declares["posting_types"]) == ["stock_landed_cost", "stock_move"]
+    assert found.declares["tool_areas"] == BARCODE_PLACES | CATALOG_PLACES | COUNT_PLAN_PLACES | COUNT_SHEET_WRITE_PLACES | LANDED_PLACES | MOVE_PLACES | RESERVATION_PLACES | {
         "request_stock": ToolPlace(area="stock", place=80),
-        "get_stock_request": ToolPlace(area="stock", place=90)} | WAREHOUSE_PLACES
+        "get_stock_request": ToolPlace(area="stock", place=90)} | STOCK_VIEW_PLACES | TRACE_PLACES | WAREHOUSE_PLACES
+    assert found.declares["approval_amounts"] == ["record_count_sheet", "add_landed_cost", "move_stock"]
+    assert found.declares["documents"] == [COUNT_SHEET] + MOVE_DOCUMENTS
 
 
 def test_today_inventory_joins_unchanged():
@@ -62,30 +102,37 @@ def test_today_inventory_joins_unchanged():
     requests = {"request_stock": "write", "get_stock_request": "read"}
     places = {"request_stock": ToolPlace(area="stock", place=80),
               "get_stock_request": ToolPlace(area="stock", place=90)}
-    assert [s.name for s in collected["services"]] == [s.name for s in stock._BASE_SERVICES]
-    assert {s.name for s in stock.SERVICES} == KNOWN_SERVICES
+    assert [s.name for s in collected["services"]] == [s.name for s in stock._BASE_SERVICES] + [
+        "count_sheet_model", "stock_outflow", "due_work", "move_note_model", "free_quantity"]
+    assert {s.name for s in stock.SERVICES} == KNOWN_SERVICES | {"count_sheet_model", "due_work", "free_quantity",
+                                                                "stock_outflow"}
     assert [c.name for c in collected["contracts"]] == [c.name for c in stock._BASE_CONTRACTS] + list(
-        BARCODES) + list(CATALOG) + list(requests) + list(WAREHOUSES)
-    assert {c.name: c.effect for c in collected["contracts"]} == KNOWN_CONTRACTS | BARCODES | CATALOG | requests | WAREHOUSES
+        BARCODES) + list(CATALOG) + list(COUNT_PLANS) + list(COUNT_SHEET_WRITE) + list(LANDED) + list(MOVES) + list(RESERVATIONS) + list(requests) + list(STOCK_VIEWS) + list(TRACES) + list(WAREHOUSES)
+    assert {c.name: c.effect for c in collected["contracts"]} == KNOWN_CONTRACTS | BARCODES | CATALOG | COUNT_PLANS | COUNT_SHEET_WRITE | LANDED | MOVES | RESERVATIONS | requests | STOCK_VIEWS | TRACES | WAREHOUSES
     assert stock.MANIFEST.contracts == {c.name: c.effect for c in collected["contracts"]}
     assert [(s.name, s.effect) for s in stock.MANIFEST.services] == [
         (s.name, s.effect) for s in stock.SERVICES]
     assert [c.name for c in stock.PLUGIN.contracts] == [c.name for c in collected["contracts"]]
     assert stock.PLUGIN.services == stock.SERVICES
-    assert stock.MANIFEST.areas == collected["areas"] == list(stock._BASE_AREAS) + [WAREHOUSE_AREA]
+    assert stock.MANIFEST.areas == collected["areas"] == list(stock._BASE_AREAS) + [
+        COUNT_PLAN_AREA, WAREHOUSE_AREA]
     assert stock.MANIFEST.tool_areas == collected["tool_areas"] == (
-        stock._BASE_TOOL_AREAS | BARCODE_PLACES | CATALOG_PLACES | places | WAREHOUSE_PLACES)
-    assert stock.MANIFEST.series == collected["series"] == ["SC", "GR", "OS", "SW", "RSV", "LC", "LOT", "REQ"]
+        stock._BASE_TOOL_AREAS | BARCODE_PLACES | CATALOG_PLACES | COUNT_PLAN_PLACES | COUNT_SHEET_WRITE_PLACES
+        | LANDED_PLACES | MOVE_PLACES | RESERVATION_PLACES | places | STOCK_VIEW_PLACES | TRACE_PLACES | WAREHOUSE_PLACES)
+    assert stock.MANIFEST.series == collected["series"] == ["SC", "GR", "OS", "SW", "CP", "RSV", "LC", "LOT", "MV",
+                                                            "REQ"]
     assert stock.MANIFEST.voucher_types == collected["voucher_types"] == [
-        *stock._BASE_VOUCHER_TYPES, "stock_landed_cost"]
+        *stock._BASE_VOUCHER_TYPES, "stock_landed_cost", "stock_move"]
     assert stock.MANIFEST.posting_types == collected["posting_types"]
-    assert set(stock.MANIFEST.posting_types) == set(stock._BASE_POSTING_TYPES) | {"stock_landed_cost"}
+    assert set(stock.MANIFEST.posting_types) == set(stock._BASE_POSTING_TYPES) | {"stock_landed_cost", "stock_move"}
     for _key, _value in stock._BASE_POSTING_TYPES.items():
         assert stock.MANIFEST.posting_types[_key] == _value
     assert stock.MANIFEST.rights == collected["rights"] == stock._BASE_RIGHTS
-    assert stock.MANIFEST.uses == collected["uses"] == []
-    assert stock.MANIFEST.approval_amounts == collected["approval_amounts"] == []
-    assert stock.MANIFEST.documents == collected["documents"] == []
+    assert stock.MANIFEST.uses == collected["uses"] == ["purchases.bill_expense_lines?", "sales.voucher_numbers?",
+                                                              "purchases.voucher_numbers?"]
+    assert stock.MANIFEST.approval_amounts == collected["approval_amounts"] == ["record_count_sheet",
+                                                                                "add_landed_cost", "move_stock"]
+    assert stock.MANIFEST.documents == collected["documents"] == [COUNT_SHEET] + MOVE_DOCUMENTS
     assert stock.MANIFEST.version == "0.1.5"
     assert stock.MANIFEST.owned_tables == [table.name for table in stock.TABLES]
     assert len(stock.MANIFEST.owned_tables) >= 19
@@ -115,7 +162,8 @@ def test_planted_module_joins_and_removal_removes_it():
     assert collected["services"][-1].name == "planted_service"
     assert {c.name: c.effect for c in collected["contracts"]} == KNOWN_CONTRACTS | {
         "planted_contract": "read"}
-    assert {s.name for s in collected["services"]} == KNOWN_SERVICES | {"planted_service"}
+    assert {s.name for s in collected["services"]} == (KNOWN_SERVICES | {"planted_service"}) - {
+        "move_note_model"}
     assert collected["areas"][-1].key == "planted_area"
     assert collected["tool_areas"]["planted_contract"] == ToolPlace(area="planted_area", place=10)
     assert collected["series"][-1] == "PL"
@@ -125,12 +173,15 @@ def test_planted_module_joins_and_removal_removes_it():
     assert collected["declares"]["due_work"] == ["planted_due_work"]
     assert collected["declares"]["series"] == ["PL"]
     plain = stock._collect()
-    assert {c.name for c in plain["contracts"]} == set(KNOWN_CONTRACTS) | set(BARCODES) | set(CATALOG) | {
-        "request_stock", "get_stock_request"} | set(WAREHOUSES)
-    assert {s.name for s in plain["services"]} == KNOWN_SERVICES
+    assert {c.name for c in plain["contracts"]} == set(KNOWN_CONTRACTS) | set(BARCODES) | set(CATALOG) | set(
+        COUNT_PLANS) | set(COUNT_SHEET_WRITE) | set(LANDED) | set(MOVES) | set(RESERVATIONS) | {"request_stock", "get_stock_request"} | set(STOCK_VIEWS) | set(TRACES) | set(
+        WAREHOUSES)
+    assert {s.name for s in plain["services"]} == KNOWN_SERVICES | {"count_sheet_model", "due_work",
+                                                                   "free_quantity", "stock_outflow"}
     assert "planted_contract" not in plain["tool_areas"]
     assert "PL" not in plain["series"] and "planted_voucher" not in plain["voucher_types"]
-    assert plain["documents"] == [] and "due_work" not in plain["declares"]
+    assert plain["documents"] == [COUNT_SHEET] + MOVE_DOCUMENTS
+    assert [entry.service for entry in plain["declares"]["due_work"]] == ["due_work"]
 
 
 def clash(contracts=(CONTRACT,), services=(SERVICE,), declares=DECLARES) -> None:

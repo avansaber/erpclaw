@@ -22,8 +22,8 @@ from erpclaw_core.common import new_id
 from erpclaw_core.contracts import Input, WriteContract, check_card_amounts
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import MANIFEST, PLUGIN
-from erpclaw_stock import cancellation, count_stock, goods_received, opening_stock
-from erpclaw_stock import reverse_goods_received, service as stock, write_off
+from erpclaw_stock import cancellation, count_sheets, count_stock, goods_received, moves, opening_stock
+from erpclaw_stock import landed_cost, reverse_goods_received, service as stock, write_off
 from erpclaw_stock.entry_posting import entry_posting_lines
 from service_plugins import install
 from stock_fixtures import Books, consumer
@@ -58,6 +58,11 @@ SERVICE_MONEY = {
     "preview_return_out": ("cost", "receipt_cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "return_out": ("cost", "receipt_cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "goods_receipts": ("receipts[].total", "receipts[].lines[].value"),
+    "count_sheet_model": (),
+    "move_note_model": (),
+    "due_work": (),
+    "free_quantity": (),
+    "stock_outflow": (),
 }
 CONTRACTS = {
     "record_opening_stock": opening_stock,
@@ -67,6 +72,7 @@ CONTRACTS = {
     # The contract declares value; its Result carries Shown's currency-bearing amount.
     "reverse_goods_received": reverse_goods_received,
     "record_goods_received": goods_received,
+    "move_stock": moves,
     # Store requests carry quantities and no money; the test checks them by name.
     "request_stock": None,
     "get_stock_request": None,
@@ -80,6 +86,22 @@ CONTRACTS = {
     # Barcodes post nothing; a scan names the item and its unit.
     "add_barcode": None,
     "remove_barcode": None,
+    # Count plans post nothing; the card freezes the books' figures but declares no approval amount.
+    "plan_stock_count": None,
+    # A count sheet posts its differences at book cost.
+    "record_count_sheet": count_sheets,
+    # Reservations post nothing; their cards show quantities only.
+    "reserve_stock": None,
+    "release_reservation": None,
+    # A landed cost posts its on-hand share to stock; the list shows each line's split.
+    "add_landed_cost": landed_cost,
+    "list_landed_costs": None,
+    # The stock views post nothing; they show quantities, values and the gap to the books.
+    "list_stock": None,
+    "stock_vs_books": None,
+    # Traces post nothing; they show each document's quantities in and out.
+    "trace_lot": None,
+    "get_serial": None,
 }
 DELIVERIES = {
     "record_goods_received": goods_received,
@@ -91,7 +113,9 @@ def test_public_output_inventory_matches_manifest():
     assert {s.name: s.effect for s in MANIFEST.services} == {s.name: s.effect for s in PLUGIN.services}
     assert {c.name for c in PLUGIN.contracts} == set(CONTRACTS)
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
-    assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {"choose_warehouse", "write_position_stock", "voucher_numbers"}
+    assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {
+        "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
+        "move_note_model", "due_work", "free_quantity", "stock_outflow"}
     assert {name: MANIFEST.contracts[name] for name in DELIVERIES} == {"record_goods_received": "write"}
     assert goods_received.CONTRACT.effect == "write"
     assert (goods_received.CONTRACT.commit.__module__, goods_received.CONTRACT.commit.__name__) == (
@@ -112,7 +136,24 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in barcodes} == barcodes
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in barcodes} == {
         "add_barcode": False, "remove_barcode": False}
-    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | barcodes | {
+    plans = {"plan_stock_count": ()}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in plans} == plans
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in plans} == {
+        "plan_stock_count": True}
+    traces = {"trace_lot": ("in", "out"), "get_serial": ("in", "out")}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in traces} == traces
+    views = {"list_stock": ("on_hand", "reserved", "available", "value"), "stock_vs_books": ("ledger", "stock_value", "gap")}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in views} == views
+    reservations = {"reserve_stock": (), "release_reservation": ()}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in reservations} == reservations
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in reservations} == {
+        "reserve_stock": False, "release_reservation": False}
+    landed = {"add_landed_cost": ("charge", "to_stock", "stays_in_freight"),
+              "list_landed_costs": ("share", "on_hand_share", "sold_share")}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in landed} == landed
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name == "add_landed_cost"} == {
+        "add_landed_cost": True}
+    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | barcodes | plans | traces | views | reservations | landed | {
         "add_warehouse": (), "change_warehouse": ()}} == {("value",)}
 
 

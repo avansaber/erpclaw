@@ -29,6 +29,7 @@ from erpclaw_core.textkey import text_key
 
 from . import attachments as at
 from . import discounts as d
+from . import pay_links as pl
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -229,10 +230,11 @@ def preview_payment(ctx: Ctx, inp: RecordPayment) -> Preview:
         else:
             sh.warning(f"{name} already has a {_money(sh, to_decimal(d['amount']))} payment on "
                        f"{d['posting_date']:%d %b %Y} ({d['number']}). Is this a second payment?")
+    link_words = pl.note(ctx, sh, [inv["number"] for inv, _ in plan.allocations], "paid another way")
     sh.title("Record a customer payment")
     token = _token(plan.customer["id"], plan.received, plan.bank["id"], plan.amount,
                    *[(i["id"], i["status"], i["outstanding"]) for i, _ in plan.allocations + plan.opening_allocations],
-                   *[d["id"] for d in plan.duplicates])
+                   *[d["id"] for d in plan.duplicates], *link_words)
     return Preview(sh.card(), token)
 
 
@@ -417,7 +419,9 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
 
 
 def commit_payment(ctx: Ctx, inp: RecordPayment, key: str) -> Result:
-    r = s.record_payment(ctx, _payment_plan(ctx, inp), key)
+    plan = _payment_plan(ctx, inp)
+    r = s.record_payment(ctx, plan, key)
+    pl.switch_off(ctx, [inv["number"] for inv, _ in plan.allocations], "paid another way")
     pay = ctx.conn.execute(select(t.payment).where(t.payment.c.id == r["id"])).mappings().one()
     return _payment_text(ctx, dict(pay))
 

@@ -34,13 +34,13 @@ def books(engine):
 
 def test_module_declares_series_voucher_and_posting_type():
     found = join_modules("erpclaw_stock")
-    assert found.declares["series"] == ["RSV", "LC", "LOT", "REQ"]
-    assert found.declares["voucher_types"] == ["stock_landed_cost"]
-    assert list(found.declares["posting_types"]) == ["stock_landed_cost"]
+    assert found.declares["series"] == ["CP", "RSV", "LC", "LOT", "MV", "REQ"]
+    assert found.declares["voucher_types"] == ["stock_landed_cost", "stock_move"]
+    assert list(found.declares["posting_types"]) == ["stock_landed_cost", "stock_move"]
 
 
 def test_manifest_carries_the_declarations():
-    assert stock.MANIFEST.series == ["SC", "GR", "OS", "SW", "RSV", "LC", "LOT", "REQ"]
+    assert stock.MANIFEST.series == ["SC", "GR", "OS", "SW", "CP", "RSV", "LC", "LOT", "MV", "REQ"]
     assert "stock_landed_cost" in stock.MANIFEST.voucher_types
     posting = stock.MANIFEST.posting_types["stock_landed_cost"]
     assert (posting.moves, posting.label, posting.undo, posting.undo_action) == (

@@ -39,7 +39,9 @@
             "warehouse": "@wh:kuwait",
             "name": "Kuwait Store",
             "qty": "0",
-            "value": "0.000"
+            "value": "0.000",
+            "reserved": "0",
+            "available": "0"
           }
         ]
       }

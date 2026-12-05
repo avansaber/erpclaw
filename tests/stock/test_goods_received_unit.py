@@ -455,6 +455,9 @@ def test_real_stock_entry_and_fifo_head_writers_preserve_repeated_receipt_sequen
                 c.queries.append(stmt)
                 return Rows([dict(row,qty=D(row["qty"]),seq=next(x["seq"] for x in entry_rows if x["id"]==row["entry_id"])) for row in layer_rows])
             if table=="stock_layer_take":c.queries.append(stmt);return Rows()
+            if table=="stock_ledger_entry":
+                c.queries.append(stmt);params=stmt.compile().params
+                return Rows([dict(row) for row in entry_rows if row["item_id"]==params.get("item_id_1") and row["warehouse_id"]==params.get("warehouse_id_1")])
         return saved(stmt)
     monkeypatch.setattr(c,"execute",execute)
     monkeypatch.setattr(s,"fifo_groups",REAL_FIFO_GROUPS)

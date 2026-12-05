@@ -209,8 +209,8 @@ def k8(world):
     return inputs("SC-2026-00001")
 
 
-def test_date_is_required_and_not_defaulted():
-    with pytest.raises(ValidationError):o.CancelStockMovement(document="SW-2026-00001")
+def test_document_is_required_and_the_date_may_be_left_out():
+    assert o.CancelStockMovement(document="SW-2026-00001").date is None
     with pytest.raises(ValidationError):inputs("")
 
 

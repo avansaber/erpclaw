@@ -92,6 +92,7 @@ def test_with_stock_off_the_card_is_refused(fresh):
     hold_csv(engine, owner["name"], "stock.csv",
                HEADER + b"Copper Wire,Main Warehouse,100,15.00\n")
     with engine.begin() as conn:
+        disable_plugin(conn, "warehouse")
         disable_plugin(conn, "manufacturing")
         disable_plugin(conn, "stock")
     with pytest.raises(Refusal) as caught:

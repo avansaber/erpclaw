@@ -770,12 +770,16 @@ def _server_env(database_url: str) -> dict:
 
 
 def _expected_books_tools(engine) -> list[str]:
-    """The live tool list: every offered action plus the status tool."""
+    """The live tool list: every offered action the books server does not
+    hold (its hold list, read as the server reads it) plus the status tool."""
+    from erpclaw_books_server import held
     from erpclaw_core import door as door_mod
 
     person = door_mod.person(engine, "owner")
     entries = door_mod.tools(engine, person)
-    names = ["books_" + entry["function"]["name"] for entry in entries]
+    held_now = held.held_tools()
+    names = ["books_" + entry["function"]["name"] for entry in entries
+             if entry["function"]["name"] not in held_now]
     names.append("books_get_approval_status")
     return sorted(names)
 

@@ -8,7 +8,7 @@ import pytest
 from erpclaw_core import connector_keys
 from erpclaw_core.common import company_ctx
 from erpclaw_core.plugin_switch import SwitchOnPlugin, preview_switch_on
-from erpclaw_core.plugins import record_disabled
+from erpclaw_core.plugins import record_disabled, uninstall_plugin
 from erpclaw_core.secrets import SecretValue
 
 from keys_support import bank_feeds_connector, make_connector, payments_connector, plant
@@ -44,6 +44,8 @@ def connectors(engine, monkeypatch):
                              adds="Rates from the web.", sends="Two currency codes.")
     registry = plant(monkeypatch, payments_connector(), bank_feeds_connector(), no_keys)
     with engine.begin() as conn:
+        uninstall_plugin(conn, "payments")  # new books install the real connector; the card needs it off
+        uninstall_plugin(conn, "bank_feeds")
         for name in ("payments", "bank_feeds", "no_keys"):
             record_disabled(conn, registry.plugins[name])
     return engine

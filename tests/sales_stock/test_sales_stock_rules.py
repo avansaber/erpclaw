@@ -86,6 +86,7 @@ def test_verify_stock_reports_a_stock_item_whose_core_item_is_a_service(wired):
 def _off(b: Books, how: str) -> None:
     with b.engine.begin() as conn:
         if how == "disabled":
+            disable_plugin(conn, "warehouse")
             disable_plugin(conn, "manufacturing")
             disable_plugin(conn, "stock")
         else:  # not installed: its install row gone, as in books that never installed it

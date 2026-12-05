@@ -33,12 +33,13 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel, Shown
 from erpclaw_core.db import metadata
-from erpclaw_core.documents import (Address, DocumentModel, MoneyBlock, Party, PricedLine, TaxRow, branding,
-                                    branding_from_dict, party_data, pdf_url)
+from erpclaw_core.documents import (Address, DocumentModel, Link, MoneyBlock, Party, PricedLine, TaxRow,
+                                    branding, branding_from_dict, party_data, pdf_url)
 from erpclaw_core.documents import render_html as hub_render_html
 from erpclaw_core.documents import render_pdf as hub_render_pdf
 from erpclaw_core.documents import render_text as hub_render_text
 from erpclaw_core.money import quantize, to_decimal
+from erpclaw_core.payment_link import link_for
 from erpclaw_core.plugins import call_service
 
 from . import pdf as pdf_render
@@ -74,6 +75,51 @@ class EstimateDocument(Input):
 def _q(currency: str, value) -> Decimal:
     out = quantize(to_decimal(value), currency)
     return quantize(ZERO, currency) if out == 0 else out
+
+
+_PROVIDER_TITLES = {"stripe": "Stripe", "paypal": "PayPal"}
+
+
+def _pay_link(ctx: Ctx, invoice_id: str | None) -> dict | None:
+    """The invoice's confirmed pay link through the core slot, None when the
+    invoice has none or the payments plugin fills nothing."""
+    if invoice_id is None:
+        return None
+    return link_for(ctx, invoice_id)
+
+
+def _invoice_row_id(ctx: Ctx, number: str) -> str | None:
+    """The stored invoice's row id for the pay-link slot, by its number."""
+    inv = _table("sales_invoice")
+    return ctx.conn.execute(select(inv.c.id).where(
+        inv.c.company_id == ctx.company_id, inv.c.number == number)).scalar_one_or_none()
+
+
+def _confirmed_link(ctx: Ctx, stored: dict) -> dict | None:
+    """The stored invoice's confirmed pay link, None for any other kind or
+    when the slot gives none."""
+    if stored.get("kind") != "invoice":
+        return None
+    return _pay_link(ctx, _invoice_row_id(ctx, stored["number"]))
+
+
+def _model_link(ctx: Ctx, stored: dict) -> Link | None:
+    """The hub model's link line for the stored invoice, None without a
+    confirmed link. A credit note and a quote get none."""
+    found = _confirmed_link(ctx, stored)
+    if found is None or len(found["url"]) > 500:
+        return None
+    title = _PROVIDER_TITLES.get(found["provider"], found["provider"])
+    return Link(label=f"Pay online ({title})", url=found["url"])
+
+
+def _add_pay_link(ctx: Ctx, stored: dict, data: dict) -> None:
+    """The read's `pay_link` (`provider` and `url`) when the slot gives the
+    invoice a confirmed link. A credit note gets none, and an invoice with no
+    link keeps today's data."""
+    found = _confirmed_link(ctx, stored)
+    if found is not None:
+        data["pay_link"] = {"provider": found["provider"], "url": found["url"]}
 
 
 # The word each kind's PDF file name starts with.
@@ -416,9 +462,10 @@ def get_estimate_model(ctx: Ctx, said: str) -> dict:
             "outstanding": None, "currency": currency}
 
 
-def to_document_model(data: dict) -> DocumentModel:
+def to_document_model(data: dict, link: Link | None = None) -> DocumentModel:
     """The stored dict as the hub model: its kind, title, number, date, parties,
-    references, lines and money. The company stays out; the branding carries it."""
+    references, lines and money. The company stays out; the branding carries it.
+    The caller gives the pay-link line, if the invoice has one shown."""
     kind = data["kind"]
     template = pdf_render.ESTIMATE_TEMPLATE if kind == "estimate" else pdf_render.INVOICE_TEMPLATE
     customer = data["customer"]
@@ -457,7 +504,7 @@ def to_document_model(data: dict) -> DocumentModel:
                          date=data["posting_date"], currency=data["currency"], file_word=_FILE_WORDS[kind],
                          parties=[party], references=references, terms=terms,
                          currency_line=kind in ("invoice", "credit_note"), lines=lines,
-                         money=money, closing=True)
+                         money=money, link=link, closing=True)
 
 
 def get_document_model(ctx: Ctx, said: str) -> dict:
@@ -490,7 +537,7 @@ _ESTIMATE_KEYS = ("title", "company_name", "customer_name", "number", "posting_d
 
 def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
     stored = get_invoice_model(ctx, inp.invoice)
-    model = to_document_model(stored)
+    model = to_document_model(stored, link=_model_link(ctx, stored))
     brand = branding(ctx)
     sh = Shown(stored["currency"])
     parties = party_data(model)
@@ -505,6 +552,7 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
         data = {"number": stored["number"], "total": format(stored["total"], "f"),
                 "outstanding": format(stored["outstanding"], "f"), "due_date": due_date,
                 "parties": parties, "html": body}
+        _add_pay_link(ctx, stored, data)
         return Result(text, data, figures, sh.amounts)
     text = hub_render_text(model, brand)
     total_text = sh.amount(stored["total"], "total", stored["number"])
@@ -512,6 +560,7 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
     figures = [total_text, outstanding_text]
     data = {"number": stored["number"], "total": format(stored["total"], "f"),
             "outstanding": format(stored["outstanding"], "f"), "due_date": due_date, "parties": parties}
+    _add_pay_link(ctx, stored, data)
     if inp.format == "pdf":
         link = pdf_url(stored["number"])
         text = f"{text} PDF: {link}."
@@ -581,7 +630,7 @@ def render_pdf_fn(ctx: Ctx, inp: RenderPdfIn) -> dict:
     size and sha256 the card shows and the render inputs the store keeps. An
     fpdf2 error refuses `pdf_render_failed`, with no owner text in it."""
     stored = get_document_model(ctx, inp.number)
-    model = to_document_model(stored)
+    model = to_document_model(stored, link=_model_link(ctx, stored))
     out, inputs = hub_render_pdf(model, branding(ctx))
     name = pdf_name(model.kind, model.number)
     return {"kind": model.kind, "number": model.number, "name": name,

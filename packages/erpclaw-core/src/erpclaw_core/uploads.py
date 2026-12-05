@@ -83,9 +83,10 @@ def prune_expired(ctx: Ctx) -> int:
 def hold(ctx: Ctx, person: str, name: str, data: bytes | bytearray) -> dict:
     """Hold bytes from outside for 24 hours: checked (`files.prepare_file`), written under the holding folder, one
     row. Returns the row's id, name, type, size and expiry. Expired uploads of the company are pruned first. CSV
-    text is held only while a plugin enabled in these books declares it reads held CSV."""
+    text is held only while a plugin enabled in these books declares it reads held CSV; the name lets a `.csv` file
+    of one column be held as CSV."""
     check_name(name)
-    media_type, clean = files.prepare_file(data, csv=files.CSV_TYPE in enabled_upload_types(ctx.conn))
+    media_type, clean = files.prepare_file(data, csv=files.CSV_TYPE in enabled_upload_types(ctx.conn), name=name)
     prune_expired(ctx)
     sha, at = hashlib.sha256(clean).hexdigest(), now()
     uid = new_id()

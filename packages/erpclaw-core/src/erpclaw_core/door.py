@@ -342,6 +342,8 @@ def act(engine, capability: str, fields: dict, principal, conversation_id: str |
         inp = contract.input_model.model_validate(fields)
     except ValidationError as error:
         return _invalid_field(capability, error.errors()[0])
+    except Refusal as error:  # an input check refuses in the owner's words; pydantic passes it through unwrapped
+        return _refusal_from_raised(engine, capability, error, principal, contract)
     if contract.effect == "read":
         return _do_read(engine, contract, inp, capability, fields, principal)
     return _do_change(engine, contract, fields, capability, principal, conversation_id)

@@ -1,7 +1,7 @@
 """The goods-receipt read of the stock contract (stock/3, additive): one receipt by its number, or a supplier's
 receipts newest first. The document's owner reads what was received through this instead of the stock tables. It
-writes nothing. Each line carries its lot, expiry and unit; the fields not in ERPClaw yet (serial, bin) are left
-out for now.
+writes nothing. Each line carries its lot, expiry, unit and serial (a receipt of serials reads as one entry line for
+each unit); the bin is not in ERPClaw yet and is left out for now.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from erpclaw_core.contracts import Service, ServiceModel
 
 from . import CardRow, Omitting
 from . import lots as lotmod
+from . import serials
 from . import service as s
 from . import tables as t
 
@@ -88,6 +89,8 @@ def _line(ctx: Ctx, row: dict) -> dict:
                     out["expiry"] = lrow["expiry_date"].isoformat()
     except Exception:
         pass
+    if row.get("serial_id") is not None:
+        out["serial"] = serials.numbers(ctx, [row["serial_id"]])[row["serial_id"]]
     return out
 
 
@@ -96,7 +99,7 @@ def _receipt(ctx: Ctx, header: dict) -> dict:
     rows = ctx.conn.execute(select(t.entry).where(t.entry.c.company_id == ctx.company_id,
                                                  t.entry.c.voucher_id == header["voucher_id"],
                                                  t.entry.c.reverses_entry_id.is_(None)
-                                                 ).order_by(t.entry.c.line_no)).mappings().all()
+                                                 ).order_by(t.entry.c.line_no, t.entry.c.seq)).mappings().all()
     ids = [r["id"] for r in rows]
     is_reversed = bool(ids) and ctx.conn.execute(select(t.entry.c.id).where(
         t.entry.c.reverses_entry_id.in_(ids))).first() is not None

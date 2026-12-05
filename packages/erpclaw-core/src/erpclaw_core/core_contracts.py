@@ -117,7 +117,7 @@ def payables(ctx: Ctx, period: Period, supplier: str | None, city: str | None) -
                       capability="planned.metric.payables")
     from .money import MINOR_UNITS
     from .payable_tables import supplier_payable as item, supplier_payment as payment, supplier_payment_allocation as alloc
-    from .payables import BILL, DELIVERY, OPENING
+    from .payables import BILL, DELIVERY, OPENING, REVERSAL, item_sources, payable_sources
 
     end = min(period.end, ctx.today)
     period = Period(period.start, end, period.phrase)
@@ -172,6 +172,37 @@ def payables(ctx: Ctx, period: Period, supplier: str | None, city: str | None) -
     by_item = {r.id: (r.supplier_id, r.name) for r in items}
     for row in ctx.conn.execute(payments):
         balances[by_item[row.payable_id]] -= minor(row.functional_amount)
+    # A supplier credit lowers only the item's outstanding, which the sums above do not read: take the credit
+    # postings off too. A credit source is a declared payable source that opens no item and is no payment; a
+    # reversal is left out, since reversed postings are already left out above. Core tables only.
+    credit_types = [t for t in payable_sources()
+                    if t not in item_sources() and t != "supplier_payment" and not t.endswith(REVERSAL)]
+    if credit_types:
+        entry, account = m.ledger_entry, m.account
+        credit_post = posting.alias("supplier_credit_posting")
+        credit_reverse = posting.alias("supplier_credit_reverse")
+        reversed_credit = exists(select(credit_reverse.c.id).where(
+            credit_reverse.c.company_id == ctx.company_id,
+            credit_reverse.c.reverses_posting_id == credit_post.c.id,
+            credit_reverse.c.posting_date <= end))
+        credits = (select(party.c.id.label("supplier_id"), party.c.name.label("supplier_name"),
+                          entry.c.functional_debit)
+                   .select_from(entry)
+                   .join(account, account.c.id == entry.c.account_id)
+                   .join(credit_post, credit_post.c.id == entry.c.posting_id)
+                   .join(party, (party.c.id == entry.c.party_id)
+                         & (party.c.company_id == entry.c.company_id))
+                   .where(entry.c.company_id == ctx.company_id, account.c.account_type == "payable",
+                          entry.c.party_id.is_not(None),
+                          credit_post.c.company_id == ctx.company_id,
+                          credit_post.c.voucher_type.in_(credit_types),
+                          credit_post.c.posting_date <= end, ~reversed_credit))
+        if supplier:
+            credits = credits.where(party.c.id == find_supplier(ctx, supplier)["id"])
+        for row in ctx.conn.execute(credits):
+            balances[(row.supplier_id, row.supplier_name)] = \
+                balances.get((row.supplier_id, row.supplier_name), 0) - minor(row.functional_debit)
+            basis = "opening supplier items and deliveries less supplier payments and supplier credits"
     def decimal(n):
         sign = 1 if n < 0 else 0
         return Decimal((sign, tuple(int(c) for c in str(abs(n))), -scale))
@@ -804,7 +835,7 @@ MANIFEST = Manifest(
     voucher_types=["journal", "opening", "year_end_close", "supplier_payment"], capabilities=Capabilities(network=[], files=[]),
     metrics=["receivables", "payables", "profit", "unpaid_bill_count"],
     uses=["stock.plan_position_stock?", "stock.write_position_stock?", "stock.list_warehouses?", "stock.preview_create_warehouse?", "stock.create_warehouse?",
-          "stock.preview_make_stock_item?", "stock.make_stock_item?",
+          "stock.preview_make_stock_item?", "stock.make_stock_item?", "stock.stock_on_hand?",
           "currency.lookup_rate?", "currency.convert?", "usa.seed_us_books?", "bank.default_account?",
           "bank.unlink_voucher?"],
     plugin_contract="plugin/5", areas=AREAS, tool_areas=TOOL_AREAS, series=SERIES,

@@ -149,13 +149,17 @@ def test_uninstall_keeps_the_sales_tables_and_version_row_and_a_reinstall_change
         rows = {t: conn.execute(text(f"SELECT count(*) FROM {t}")).scalar_one()
                 for t in REGISTRY.plugins["sales"].manifest.owned_tables}
     with engine.begin() as conn:
+        uninstall_plugin(conn, "warehouse")
         uninstall_plugin(conn, "reports")
         uninstall_plugin(conn, "sales_documents")
         uninstall_plugin(conn, "year_end")
+        uninstall_plugin(conn, "payments")
         uninstall_plugin(conn, "sales")
     assert set(REGISTRY.plugins["sales"].manifest.owned_tables) <= _tables(engine)
     assert sales_head() in _versions(engine) and _installed(engine, "sales") == 0
     install_plugin(engine, "sales")
+    install_plugin(engine, "warehouse")
+    install_plugin(engine, "payments")
     assert _versions(engine) == sorted([core_head(), *plugin_heads(engine)]) and _installed(engine, "sales") == 1
     with engine.connect() as conn:
         assert rows == {t: conn.execute(text(f"SELECT count(*) FROM {t}")).scalar_one() for t in rows}
