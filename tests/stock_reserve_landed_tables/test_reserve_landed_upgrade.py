@@ -61,9 +61,13 @@ def test_books_with_stock_upgrade_through_stock_0006(engine):
         assert before[table], table
     assert {row["direction"] for row in before["stock_ledger_entry"]} == {"in", "out"}
     with engine.begin() as conn:
-        upgrade(conn, "stock@head")
+        upgrade(conn, "stock_0006")
     with engine.connect() as conn:
         assert "stock_0006" in applied_revisions(conn)
+    with engine.begin() as conn:
+        upgrade(conn, "stock@head")
+    with engine.connect() as conn:
+        assert "stock_0007" in applied_revisions(conn)
     after = snapshot(engine)
     for name, rows in before.items():
         if name in ("alembic_version", "plugin_install"):

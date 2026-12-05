@@ -5,7 +5,9 @@ item's cost method, as a write-off values it (FIFO takes, or the moving average)
 value as one new layer, with the same lots and serials, so the total stock value does not change. The posting debits
 the target's inventory account and credits the source's; both lines show even when the two warehouses share one
 account, and a move of zero value posts nothing. A move may name a store request: then its warehouses are the
-request's, each item is on it, and no line sends more than the request still has open.
+request's, each item is on it, and no line sends more than the request still has open. Where bins of the source hold
+an item, its line names the bin the goods leave; a line may name the target's bin they go into, else they arrive
+unassigned. Each bin's quantity moves with the entries.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ from erpclaw_core.outcomes import committed_result
 from erpclaw_core.units import stock_quantity
 
 from . import lots, serials, service as s, tables as t
+from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
 from .opening_stock import Number, _warehouse
 from .stock_requests import find_request, open_quantities, same_warehouse
 
@@ -47,6 +50,10 @@ class MoveLine(Input):
                             description="The lot to move; left out, lots go by first expiry.")
     serial: str | None = Field(default=None, min_length=1, max_length=60,
                                description="The serial number of the one unit to move.")
+    from_bin: str | None = Field(default=None, min_length=1, max_length=40,
+                                 description="The source's bin the goods leave, only if the owner named one.")
+    to_bin: str | None = Field(default=None, min_length=1, max_length=40,
+                               description="The target's bin the goods go into, only if the owner named one.")
 
 
 class MoveStock(Input):
@@ -72,6 +79,8 @@ class Line:
     lot_tracked: bool
     outs: list[s.Move] = field(default_factory=list)
     ins: list[s.Move] = field(default_factory=list)
+    from_bin: LineBin | None = None
+    to_bin: LineBin | None = None
 
     @property
     def value(self) -> Decimal:
@@ -184,6 +193,18 @@ def plan_move(ctx: Ctx, inp: MoveStock, *, lock: bool = False) -> MovePlan:
     for line in lines:
         line.outs = [mv for mv in issued if mv.line_no == line.number]
         line.ins = [_arrival(ctx, arriving, mv, target, when, lock=lock) for mv in line.outs]
+    # both heads of each line are locked now, so the bins read below cannot move under this move
+    taken: dict[tuple[str, str], Decimal] = {}
+    for line, said in zip(lines, inp.lines):
+        at = f"lines.{line.number - 1}"
+        line.from_bin = line_bin(ctx, line.item["id"], source["id"], said.from_bin, required=True, into=False,
+                                 field=f"{at}.from_bin")
+        line.to_bin = line_bin(ctx, line.item["id"], target["id"], said.to_bin, required=False, into=True,
+                               field=f"{at}.to_bin")
+        if line.from_bin is not None:
+            key = (line.item["id"], line.from_bin.bin_id)
+            taken[key] = taken.get(key, ZERO) + line.stock_qty
+            check_taken(ctx, line.item["id"], source["id"], line.from_bin, taken[key])
     pairs = list({id(mv.pair): mv.pair for line in lines for mv in (*line.outs, *line.ins)}.values())
     accounts = {row["id"]: row for row in (s._inventory_account_row(ctx, wh["account_id"], wh["name"])
                                            for wh in (target, source))}
@@ -201,6 +222,10 @@ def plan_move(ctx: Ctx, inp: MoveStock, *, lock: bool = False) -> MovePlan:
             rows.add(("stock_head", p.head["id"]))
     if request is not None:
         rows.add((t.request.name, request["id"]))
+    for line in lines:
+        for place in (line.from_bin, line.to_bin):
+            if place is not None:
+                rows.update(place.read_set)
     mode, external = integration.system_of_record(ctx, "accounting")
     codes: dict[str, str] = {}
     if mode == "external" and posting:
@@ -246,6 +271,11 @@ def preview_move(ctx: Ctx, inp: MoveStock) -> Preview:
             if mv.serial_number is not None:
                 row = serials.issue_row(mv.serial_number)
                 sh.line(row["label"], row["value"])
+        for place, wh, sign, words in ((line.from_bin, source, -1, "out of"), (line.to_bin, target, 1, "into")):
+            if place is not None:
+                after = sh.quantity(fmt_qty(place.qty + sign * line.stock_qty))
+                sh.line(at_bin(line.item["name"], place), f"{fmt_qty(line.stock_qty)} {line.item['unit']} {words} "
+                        f"bin {place.code} of {wh}: {after} {line.item['unit']} there after the move")
     sh.line("Total", f"{sh.amount(plan.total)} {ctx.currency}")
     if not plan.posting:
         sh.line("Accounting destination", "No ledger posting")
@@ -295,6 +325,8 @@ def commit_move(ctx: Ctx, inp: MoveStock, key: str) -> Result:
     for line in plan.lines:
         for mv in (*line.outs, *line.ins):
             s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
+        follow(ctx, line.item["id"], plan.source["id"], line.from_bin, -line.stock_qty)
+        follow(ctx, line.item["id"], plan.target["id"], line.to_bin, line.stock_qty)
     if plan.posting:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.posting, operation_key=key)
     sh = Shown(ctx.currency)

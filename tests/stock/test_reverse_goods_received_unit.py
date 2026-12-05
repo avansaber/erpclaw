@@ -127,6 +127,9 @@ class Recording:
         elif table == "account_map":
             assert q["company_id_1"] == "co"
             return Rows(["map-" + key for key in q["account_id_1"]])
+        elif table == "stock_bin":  # the warehouse has no bins, so the reversal's bin check finds none
+            assert q["company_id_1"] == "co" and q["warehouse_id_1"] == "wh"
+            return Rows([])
         else: raise AssertionError((table,q))
         assert q.get("company_id_1") == "co", (table,q)
         return Rows([row] if row is not None and row["company_id"] == q["company_id_1"] else [])

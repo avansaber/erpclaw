@@ -94,6 +94,9 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # stock_0006 only adds stock tables with keys to core 0001's company,
 # currency and account, core 0004's item and the early stock tables, and
 # rebuilds two entry checks, so it keeps stock_0005's core 0004.
+# stock_0007 only adds stock tables and columns with keys to core 0001's
+# company, core 0004's item and the early stock tables, so it keeps
+# stock_0006's core 0004.
 # Kept here because backup_support.py is not changed here; the
 # coverage test below proves the union is complete.
 PLUGIN_MINIMUM_CORE_EXTRA = {
@@ -113,6 +116,7 @@ PLUGIN_MINIMUM_CORE_EXTRA = {
     "stock_0004": "0004",
     "stock_0005": "0004",
     "stock_0006": "0004",
+    "stock_0007": "0004",
 }
 
 

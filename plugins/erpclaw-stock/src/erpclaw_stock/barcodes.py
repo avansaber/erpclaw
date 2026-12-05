@@ -1,8 +1,8 @@
-"""Item barcodes: stick a printed code on a stock item, remove it, and resolve a scan.
+"""Item and bin barcodes: stick a printed code on a stock item, remove a code, and resolve a scan.
 
-One company holds one owner for each code. Many codes may name one item: a code
-for a single piece, a code for a box with its unit, a supplier code. A scan
-matches the stored text exactly after trimming, nothing else.
+One company holds one owner for each code: an item or a bin. Many codes may name
+one item: a code for a single piece, a code for a box with its unit, a supplier
+code. A scan matches the stored text exactly after trimming, nothing else.
 """
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
 
-from .tables import barcode
+from .tables import barcode, warehouse
+from .tables import bin as bin_table
 
 ADD_NAME = "add_barcode"
 REMOVE_NAME = "remove_barcode"
@@ -120,7 +121,36 @@ def resolve_barcode(ctx: Ctx, text: str) -> dict:
         m.item.c.company_id == ctx.company_id, m.item.c.id == row["item_id"])).mappings().first()
     if item is None:
         raise Refusal(f"No barcode {code} is in these books.", "scan_unknown")
-    return {"item": dict(item), "unit": row["unit"], "code": row["code"], "kind": row["kind"]}
+    return {"item": dict(item), "bin": None, "unit": row["unit"], "code": row["code"], "kind": row["kind"]}
+
+
+def code_owner(ctx: Ctx, text: str) -> dict:
+    """What a scanned code names, for another plugin: a bin's code its bin
+    (and no item), any other code its item and unit through the item lookup.
+    The text matches exactly after trimming, nothing else."""
+    code = text.strip()
+    row = _barcode_row(ctx, code) if code else None
+    if row is not None and row["bin_id"] is not None:
+        return {"item": None, "bin": _bin_of(ctx, row["bin_id"]), "unit": None, "code": row["code"],
+                "kind": row["kind"]}
+    return resolve_barcode(ctx, text)
+
+
+def _bin_of(ctx: Ctx, bin_id: str) -> dict:
+    """A bin's id, code and warehouse (id and name), for a bin's barcode."""
+    found = ctx.conn.execute(select(bin_table.c.id, bin_table.c.code, bin_table.c.warehouse_id,
+                                    warehouse.c.name).join(warehouse, warehouse.c.id == bin_table.c.warehouse_id).where(
+        bin_table.c.company_id == ctx.company_id, bin_table.c.id == bin_id)).mappings().one()
+    return {"bin": found["id"], "code": found["code"], "warehouse": found["warehouse_id"],
+            "warehouse_name": found["name"]}
+
+
+def item_codes(ctx: Ctx, item_id: str) -> list[dict]:
+    """An item's barcodes, the first added first: each code with its kind and unit (none for a piece code)."""
+    rows = ctx.conn.execute(select(barcode.c.code, barcode.c.kind, barcode.c.unit).where(
+        barcode.c.company_id == ctx.company_id, barcode.c.item_id == item_id).order_by(
+        barcode.c.created_at, barcode.c.code)).mappings()
+    return [{"code": r["code"], "kind": r["kind"], "unit": r["unit"]} for r in rows]
 
 
 def _same_unit(ctx: Ctx, said: str, name: str) -> bool:
@@ -263,43 +293,50 @@ class RemoveBarcode(Input):
 
 
 def _plan_remove(ctx: Ctx, inp: RemoveBarcode) -> tuple[dict, dict]:
-    """The barcode row and its item."""
+    """The barcode row and what it names: its item, or its bin (a bin's code names no item)."""
     code = inp.code.strip()
     row = _barcode_row(ctx, code) if code else None
     if row is None:
         raise Refusal(f"No barcode {code} is in these books.", "barcode_unknown", field="code")
+    if row["bin_id"] is not None:
+        found = _bin_of(ctx, row["bin_id"])
+        return row, {"kind": "bin", "table": "stock_bin", "id": found["bin"],
+                     "name": f"bin {found['code']} in {found['warehouse_name']}"}
     item = ctx.conn.execute(select(m.item).where(
         m.item.c.company_id == ctx.company_id, m.item.c.id == row["item_id"])).mappings().first()
     if item is None:
         raise Refusal(f"No barcode {code} is in these books.", "barcode_unknown", field="code")
-    return row, dict(item)
+    return row, {"kind": "item", "table": "item", "id": item["id"], "name": item["name"]}
+
+
+def _remove_rows(ctx: Ctx, row: dict, owner: dict) -> list[tuple[str, str]]:
+    return sorted({("company", ctx.company_id), (owner["table"], owner["id"]), ("stock_barcode", row["id"])})
 
 
 def preview_remove_barcode(ctx: Ctx, inp: RemoveBarcode) -> Preview:
-    row, item = _plan_remove(ctx, inp)
+    row, owner = _plan_remove(ctx, inp)
     sh = Shown(ctx.currency)
     sh.title("Remove a barcode")
     sh.line("Barcode", f"{row['code']} ({row['kind']})")
-    sh.line("Item", item["name"])
+    sh.line("Item" if owner["kind"] == "item" else "Bin", owner["name"])
     sh.book(NOTHING_POSTED)
     card = sh.card()
-    rows = sorted({("company", ctx.company_id), ("item", item["id"]), ("stock_barcode", row["id"])})
-    return Preview(card, _token(card.as_dict(), rows))
+    return Preview(card, _token(card.as_dict(), _remove_rows(ctx, row, owner)))
 
 
 def read_set_remove_barcode(ctx: Ctx, inp: RemoveBarcode) -> list[tuple[str, str]]:
-    row, item = _plan_remove(ctx, inp)
-    return sorted({("company", ctx.company_id), ("item", item["id"]), ("stock_barcode", row["id"])})
+    row, owner = _plan_remove(ctx, inp)
+    return _remove_rows(ctx, row, owner)
 
 
 def commit_remove_barcode(ctx: Ctx, inp: RemoveBarcode, key: str) -> Result:
-    row, item = _plan_remove(ctx, inp)
+    row, owner = _plan_remove(ctx, inp)
     ctx.conn.execute(barcode.delete().where(
         barcode.c.company_id == ctx.company_id, barcode.c.id == row["id"]))
     audit(ctx, REMOVE_NAME, "stock_barcode", row["id"],
-          detail={"code": row["code"], "item": item["name"]})
-    return Result(f"Removed barcode {row['code']} from {item['name']}.",
-                  {"code": row["code"], "item": item["name"]})
+          detail={"code": row["code"], owner["kind"]: owner["name"]})
+    return Result(f"Removed barcode {row['code']} from {owner['name']}.",
+                  {"code": row["code"], owner["kind"]: owner["name"]})
 
 
 def find_remove_barcode(ctx: Ctx, key: str) -> Result | None:
@@ -308,7 +345,7 @@ def find_remove_barcode(ctx: Ctx, key: str) -> Result | None:
 
 REMOVE_BARCODE = WriteContract(
     REMOVE_NAME, "stock", "write",
-    "Remove a barcode from its item. It posts nothing.",
+    "Remove a barcode from its item or bin. It posts nothing.",
     RemoveBarcode, preview=preview_remove_barcode, commit=commit_remove_barcode,
     find_by_operation_key=find_remove_barcode, read_set=read_set_remove_barcode,
     moves_money=False, no_date_reason={"en": "removing a barcode posts nothing."})

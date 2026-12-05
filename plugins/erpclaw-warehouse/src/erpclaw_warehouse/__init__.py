@@ -109,4 +109,4 @@ MANIFEST = Manifest(
     documents=_COLLECTED["documents"],
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=_COLLECTED["contracts"], services=SERVICES,
-                title="Warehouse", adds="Tables for pick lists and packages in a warehouse; no commands.", sends="")
+                title="Warehouse", adds="Bins, pick lists, packing and labels in a warehouse.", sends="")

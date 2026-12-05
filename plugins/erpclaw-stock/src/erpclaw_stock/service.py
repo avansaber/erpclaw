@@ -486,17 +486,57 @@ def _apply(p: Pair, mv: Move) -> None:
         p.groups = [Group(g.id, g.qty + mv.qty, g.value + mv.value) if g.id == mv.merge_into else g for g in p.groups]
 
 
+def _bins_hold(ctx: Ctx, p: Pair) -> Decimal:
+    """What the bins of the pair's warehouse hold of its item, together; zero where no bin holds it."""
+    bins = list(ctx.conn.execute(select(t.bin.c.id).where(t.bin.c.company_id == ctx.company_id,
+                                                          t.bin.c.warehouse_id == p.wh["id"])).scalars())
+    if not bins:
+        return ZERO
+    held = ctx.conn.execute(select(t.bin_stock.c.qty).where(
+        t.bin_stock.c.company_id == ctx.company_id, t.bin_stock.c.item_id == p.item["item_id"],
+        t.bin_stock.c.bin_id.in_(bins))).scalars()
+    return sum((Decimal(q) for q in held), ZERO)
+
+
+def check_outside_bins(ctx: Ctx, p: Pair, qty: Decimal, seen: dict, where: dict, *, from_bins: Decimal = ZERO,
+                       way: str | None = None) -> None:
+    """The bins of a warehouse never hold more of an item than the warehouse has: a movement that lowers the
+    pair's quantity without lowering a bin takes only from the unassigned rest, the pair's quantity before it less
+    what the bins hold. `from_bins` is the part of the quantity that leaves bins the caller lowers in the same
+    commit (a pick's bins); the rest must fit, else the movement is refused as `bin_required`, naming the bins and
+    `way`, the way out. `seen` keeps, for each pair of one document, what its bins hold less what earlier lines take
+    from them. Runs once the pair's head is locked, and every bin move locks that head first, so the bins it reads
+    cannot move under it. A warehouse whose bins hold none of the item works as it always did."""
+    key = (p.item["item_id"], p.wh["id"])
+    if key not in seen:
+        seen[key] = _bins_hold(ctx, p)
+    held = seen[key]
+    rest = p.qty - held
+    if held > 0 and qty - from_bins > rest:
+        from .bin_rule import _required
+
+        raise _required(ctx, p.item["item_id"], p.wh["id"], where, outside=max(rest, ZERO), way=way)
+    seen[key] = held - from_bins
+
+
 def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool, first_line: int = 1,
-                   sale: bool = True, reserved: bool = False) -> list[Move]:
+                   sale: bool = True, reserved: bool = False, outside_bins: bool = False) -> list[Move]:
     """The out movements of a voucher's lines. `reserved`: the issue services' second check runs on each line
-    (its reservation, or the free figure when it names none)."""
+    (its reservation, or the free figure when it names none). `outside_bins`: the issue services' bin check runs on
+    each line, which takes from the unassigned rest but for its `from_bins` part (`check_outside_bins`); the
+    quantity lines of stock's own documents name their bin instead (the bin rule)."""
     pairs: dict = {}
     claimed = {"held": {}, "taken": {}, "pair_taken": {}} if reserved else None
+    binned: dict | None = {} if outside_bins else None
     moves = []
     units: dict[int, tuple[str, str]] = {}  # each line's named serial: (serial id, number)
     for n, line in enumerate(lines, first_line):
         qty = parse_qty(line.get("qty"))  # validate the positive quantity
         p = _pair(ctx, pairs, line["item"], line["warehouse"], posting_date, lock=lock)
+        if binned is not None and qty <= p.qty:  # more than the head is short, as any item
+            said = line.get("from_bins")
+            check_outside_bins(ctx, p, qty, binned, {"line": n},
+                               from_bins=min(parse_qty(said, field="from_bins"), qty) if said else ZERO)
         unit = _issue_serial(ctx, p, line, qty, dict(units.values()))
         if unit is not None:
             units[n] = unit[:2]
@@ -971,7 +1011,7 @@ def _issue_costs(ctx: Ctx, moves: list[Move], lines: list[dict], first_line: int
 
 
 def preview_issue(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
-    moves = _issue_moves(ctx, lines, posting_date, lock=False, reserved=True)
+    moves = _issue_moves(ctx, lines, posting_date, lock=False, reserved=True, outside_bins=True)
     pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
     heads = {("stock_head", p.head["id"]) for p in pairs if p.head is not None}
     return {"lines": _issue_costs(ctx, moves, lines, 1),
@@ -992,7 +1032,7 @@ def issue(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, line
           trusted: Trusted | None = None) -> dict:
     authorize(ctx, trusted, "issue")
     first = next_line(ctx, voucher_type, voucher_id)
-    moves = _issue_moves(ctx, lines, posting_date, lock=True, first_line=first, reserved=True)
+    moves = _issue_moves(ctx, lines, posting_date, lock=True, first_line=first, reserved=True, outside_bins=True)
     pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
     check_fresh(ctx, pairs, _issue_reservation_rows(ctx, pairs), trusted=trusted)
     out = ledger_lines(ctx, moves)
@@ -1710,6 +1750,7 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
     if ctx.conn.execute(select(e.c.id).where(e.c.reverses_entry_id.in_([x["id"] for x in entries]))).first():
         raise Refusal("That document's stock has already been reversed.", "already_reversed")
     pairs: dict = {}
+    binned: dict = {}
     moves = []
     by_pair: dict[tuple[str, str], list[dict]] = {}
     for x in entries:
@@ -1739,6 +1780,8 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
                     layer = ctx.conn.execute(select(t.layer).where(t.layer.c.entry_id == r["id"])).mappings().one()
                     mv.take_layer = layer["id"]
                     mv.takes = [(layer["group_id"], layer["qty"], layer["value"])]
+            if mv.direction == "out":  # goods a bin took in stay there: the reversal takes only unassigned stock
+                check_outside_bins(ctx, p, mv.qty, binned, {}, way="Move it out of the bin first, then reverse.")
             _apply(p, mv)
             if mv.take_layer is not None:
                 mv.takes = []  # written once, as the layer's take (_fifo_rows)

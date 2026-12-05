@@ -22,6 +22,7 @@ def money_world(request, monkeypatch):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda stmt: None),
                           company_id="co", company_name="Test Books",
                           currency=currency, today=TODAY, extra={})
+    monkeypatch.setattr(o, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
     if currency == "JPY":
         qty, value, counted, loss = D(10), D(53), D(9), D(5)
     else:

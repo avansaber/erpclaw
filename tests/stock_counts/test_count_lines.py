@@ -162,6 +162,7 @@ class Boundaries:
         if "operation_outcome.key" in sql: return ReadRows(self.outcome)
         if "approval.read_set_json" in sql:
             return ReadRows(scalar=json.dumps([[table, key, "digest"] for table, key in self.read_set]))
+        if "FROM stock_bin" in sql: return ReadRows()  # the books hold no bins
         if "account_map.id" in sql:
             self.mapping_queries.append(stmt)
             return ReadRows(scalar=["map-inv", "map-adjust"])

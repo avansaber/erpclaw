@@ -51,7 +51,7 @@ def test_switch_on_card_switches_warehouse_on():
         card = approvals.propose(eng, REGISTRY.contracts["switch_on_plugin"], {"plugin": "warehouse"})
         assert card.status == "card", (card.status, card.text)
         assert card.card["title"] == "Switch on the Warehouse plugin"
-        assert ["Adds", "Tables for pick lists and packages in a warehouse; no commands."] in card.card["lines"]
+        assert ["Adds", "Bins, pick lists, packing and labels in a warehouse."] in card.card["lines"]
         out = approvals.approve(eng, card.approval_id, card.digest)
         assert out.status == "committed", (out.status, out.text)
         assert out.text == "Warehouse is on."

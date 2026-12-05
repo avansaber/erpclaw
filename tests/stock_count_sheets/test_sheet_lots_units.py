@@ -22,6 +22,7 @@ def lot_world(monkeypatch):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda stmt: None),
                           company_id="co", company_name="Test Books",
                           currency="USD", today=TODAY, extra={})
+    monkeypatch.setattr(o, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
     item = dict(id="jar", name="Glass Jar", unit="each", kind="stock",
                 lot_tracked=True)
     wh = dict(id="wh", name="Main Warehouse", account_id="inv", is_default=True)
@@ -110,6 +111,7 @@ def test_unit_line_converts_before_difference(monkeypatch):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda stmt: None),
                           company_id="co", company_name="Test Books",
                           currency="USD", today=TODAY, extra={})
+    monkeypatch.setattr(o, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
     item = dict(id="nail", name="Nail", unit="each", kind="stock")
     wh = dict(id="wh", name="Main Warehouse", account_id="inv", is_default=True)
     stock = dict(id="stock-nail", item_id="nail", method="fifo",

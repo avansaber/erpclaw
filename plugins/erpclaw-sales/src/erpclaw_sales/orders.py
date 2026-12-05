@@ -146,6 +146,10 @@ class DeliveryItem(StockLineFields, DeliveryItemBase):
 class DeliverOrder(Input):
     order: str = Field(
         description="The sales order's number as the owner named it, e.g. SO-2026-00002.", max_length=30)
+    pick: str | None = Field(
+        default=None, max_length=40,
+        description="The pick list number, only if the owner said the goods go out against a confirmed pick list, "
+                    "e.g. PK-2026-00001; the delivery is then what was picked.")
     items: list[DeliveryItem] | None = Field(
         default=None, max_length=20, description="Only if the owner named what to deliver; otherwise the rest.")
     date: dt.date | None = Field(
@@ -159,7 +163,20 @@ def _delivery_plan(ctx: Ctx, inp: DeliverOrder) -> ss.DeliveryPlan:
                                                               use_expired_lot=li.use_expired_lot,
                                                               reservation=li.reservation))
                                         for li in inp.items]
+    if inp.pick is not None:
+        return ss.plan_picked_delivery(ctx, order, inp.pick, asked, inp.date or ctx.today)
     return ss.plan_delivery(ctx, order, asked, inp.date or ctx.today)
+
+
+def _picked_places(sh: Shown, places: list[dict]) -> str:
+    """Where one part of a delivery was picked: each bin (or no bin), lot and serial with its quantity."""
+    out = []
+    for p in places:
+        where = f"from bin {p['code']}" if p["code"] else "from no bin"
+        lot = f", lot {p['lot']}" if p["lot"] else ""
+        serial = f", serial {p['serial']}" if p["serial"] else ""
+        out.append(f"{sh.quantity(fmt_qty(p['qty']))} {where}{lot}{serial}")
+    return "; ".join(out)
 
 
 def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
@@ -167,17 +184,27 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
     sh = Shown(ctx.currency)
     sh.line("Order", plan.order["number"])
     sh.line("Customer", _label(ctx, plan.order["customer_id"]))
+    if plan.pick is not None:
+        sh.line("Pick list", f"{plan.pick.number}, picked in {plan.pick.warehouse_name}")
     by_part = {i.key: i for i in plan.stock.issued}
     for n, (oline, item, qty) in enumerate(plan.lines):
         sh.line("Deliver", f"{fmt_qty(qty)} x {item['name']} (of {fmt_qty(to_decimal(oline['quantity']))} ordered)")
         if n in by_part:
             _stock_lines(sh, ss.StockPlan([by_part[n]]))
+        if plan.pick is not None:
+            sh.line("Picked", _picked_places(sh, plan.pick.places[n]))
     sh.line("Date", f"{plan.when:%d %b %Y}")
     if inp.date is None:
         iso = plan.when.isoformat()
         sh.filled("date", iso, "today",
                   f"{iso}: you did not send date, so today is used.")
-    if inp.items is not None:  # delivering the rest names no input line, so it lists no warehouse
+    if inp.items is not None and plan.pick is not None:  # a pick's goods go out of the warehouse it was picked in
+        wh = plan.pick.warehouse_name
+        for k, li in enumerate(inp.items):
+            if li.warehouse is None:
+                sh.filled(f"items.{k}.warehouse", wh, "pick",
+                          f"{wh}: you did not name a warehouse, and pick list {plan.pick.number} was picked there.")
+    elif inp.items is not None:  # delivering the rest names no input line, so it lists no warehouse
         for k, li in enumerate(inp.items):
             if li.warehouse is None and k in by_part:
                 wh = by_part[k].source.name
@@ -189,15 +216,17 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
     if not plan.stock.lines:
         sh.book("Nothing posts to the books: the goods delivered cost nothing.")
     sh.title("Deliver a sales order")
+    picked = [] if plan.pick is None else [(plan.pick.pick, plan.pick.bins, plan.pick.places)]
     return Preview(sh.card(), _token(plan.order["id"], plan.order["status"], plan.when,
                                      *[(ol["id"], q) for ol, _, q in plan.lines],
-                                     *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued]))
+                                     *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued], *picked))
 
 
 def read_set_delivery(ctx: Ctx, inp: DeliverOrder) -> list[tuple[str, str]]:
     plan = _delivery_plan(ctx, inp)
+    picked = [] if plan.pick is None else plan.pick.read_set
     return [("company", ctx.company_id), _period(ctx, plan.when), ("sales_order", plan.order["id"]),
-            *[("sales_order_line", ol["id"]) for ol, _, _ in plan.lines], *plan.stock.read_set]
+            *[("sales_order_line", ol["id"]) for ol, _, _ in plan.lines], *plan.stock.read_set, *picked]
 
 
 def _delivery_result(ctx: Ctx, delivery: dict) -> Result:
@@ -236,7 +265,7 @@ CREATE_SALES_ORDER = WriteContract(
 
 DELIVER_ORDER = WriteContract(
     "deliver_order", "sales", "write",
-    "Deliver a sales order, in full or in part, from stock.",
+    "Deliver a sales order, in full or in part, from stock; or deliver what a confirmed pick list picked.",
     DeliverOrder, preview=preview_delivery, commit=commit_delivery, find_by_operation_key=delivery_by_key,
     read_set=read_set_delivery, amounts=("value",),
     planned=None, moves_money=True)

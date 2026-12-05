@@ -4,7 +4,7 @@ With a hold list, a held tool is left out of the tool list and of the
 loader's index (an area of held tools only is not offered), and a call of
 it gets one plain line and changes nothing. With an empty list, the tool
 list, the index and the areas are those of before the list. The shipped
-list names tools, and names the list may hold for a later part.
+list holds nothing.
 """
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ HELD = "add_customer"
 HELD_LINE = "That tool is not part of this release."
 LIST_CHANGED = "notifications/tools/list_changed"
 LINE = re.compile(r"^(?P<area>[a-z_]+)(?: \((?P<purpose>.*)\))?: (?P<tools>.+)$")
-NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 def _hold(monkeypatch, names) -> None:
@@ -84,17 +83,13 @@ def _the_held_line(result) -> bool:
             and result.content[0].type == "text" and result.content[0].text == HELD_LINE)
 
 
-def test_the_shipped_list_names_only_tools(monkeypatch):
+def test_the_shipped_list_holds_nothing(monkeypatch):
     load_plugins()
     monkeypatch.setattr(held, "HELD_FILE", held.SHIPPED_FILE)
-    names = [line.split("#", 1)[0].strip()
-             for line in held.SHIPPED_FILE.read_text(encoding="utf-8").splitlines()]
-    names = [name for name in names if name]
-    assert names
-    assert all(NAME.match(name) for name in names), [n for n in names if not NAME.match(n)]
-    assert len(names) == len(set(names)), sorted({n for n in names if names.count(n) > 1})
-    assert held.listed(held.HELD_FILE) == tuple(names)
-    assert held.held_tools() == frozenset(name for name in names if name in REGISTRY.contracts)
+    lines = [line.strip() for line in held.SHIPPED_FILE.read_text(encoding="utf-8").splitlines()]
+    assert lines and all(line.startswith("#") for line in lines if line)
+    assert held.listed(held.SHIPPED_FILE) == ()
+    assert held.held_tools() == frozenset()
     assert held.HELD_LINE == HELD_LINE
 
 

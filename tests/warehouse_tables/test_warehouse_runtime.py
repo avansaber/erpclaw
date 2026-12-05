@@ -108,7 +108,7 @@ def test_runtime_may_not_move_a_pick(books, rt):
 def test_runtime_may_not_move_a_line_a_package_or_a_packed_line(books, rt):
     ids = _seeded(books)
     with rt.begin() as conn:
-        refused(conn, t.pick_line.update().where(t.pick_line.c.id == ids["line"]).values(picked="10"),
+        refused(conn, t.pick_line.update().where(t.pick_line.c.id == ids["line"]).values(to_pick="11"),
                 "permission denied")
         refused(conn, t.pick_line.delete().where(t.pick_line.c.id == ids["line"]), "permission denied")
         refused(conn, t.package.update().where(t.package.c.id == ids["package"]).values(status="closed"),

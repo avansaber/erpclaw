@@ -4,7 +4,9 @@ The public boundary resolves owner names to company records. The guarded writer
 requires its own approved card, and Core owns the transaction and outcome. A
 line may carry a scan, a unit, a lot with its expiry, or serial numbers; each
 resolves through the books' own rows, and a line with none of them behaves as
-it always did.
+it always did. A line may name a bin of its warehouse to put the goods away
+into, and the bin's quantity grows with the entry; with none, the goods stay
+unassigned.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from erpclaw_core.numbering import next_number
 
 from . import service as s, tables as t
 from .barcodes import scan_line
+from .bin_rule import LineBin, at_bin, follow, line_bin
 from .lots import Marks, find_lot_or_none, item_marks, resolve_receipt_lot
 from .valuation import receipt_value
 
@@ -58,6 +61,7 @@ class ReceiptLine:
     serial: str | None = None
     first_serial: str | None = None
     serial_count: int | None = None
+    bin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +97,7 @@ class LinePlan:
     lot_warning: str | None = None
     shelf_days: int | None = None
     serials: tuple[str, ...] = ()
+    bin: LineBin | None = None
 
 
 @dataclass
@@ -588,12 +593,17 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
             lot = _plan_lot(ctx, item["id"], item["name"], marks, line.lot, line.expiry,
                             request.posting_date, n, lot_peek)
             serials = _plan_serials(ctx, item["id"], item["name"], line, stock_qty, n, serial_seen)
+            place = line_bin(ctx, item["id"], warehouse["id"], line.bin, required=False, into=True,
+                             field=f"lines.{n}.bin")
+            if place is not None:
+                rows.update(place.read_set)
             planned.append(LinePlan(item, stock, warehouse, account, head, stock_qty, rate, value, line,
                                     unit=line.unit, unit_qty=unit_qty, lot_id=lot.lot_id,
                                     lot_number=lot.number, lot_expiry=lot.expiry, lot_new=lot.new,
                                     lot_given=lot.filled_number is not None,
                                     expiry_given=lot.filled_expiry is not None, lot_peeked=lot.peeked,
-                                    lot_warning=lot.warning, shelf_days=marks.shelf_days, serials=serials))
+                                    lot_warning=lot.warning, shelf_days=marks.shelf_days, serials=serials,
+                                    bin=place))
             accounts[account["id"]] = account
             debit_by_account[account["id"]] = debit_by_account.get(account["id"], Decimal(0)) + value
             rows.update({("item", item["id"]), ("stock_item", stock["id"]),
@@ -630,17 +640,18 @@ def preview_goods_received(ctx: Ctx, request: GoodsReceived) -> Preview:
     sh.line("Date", f"{request.posting_date.day} {request.posting_date:%b %Y}")
     for line in plan.lines:
         on_hand = Decimal(0) if line.head is None else line.head["qty"]
+        into = line.warehouse["name"] if line.bin is None else f"bin {line.bin.code} of {line.warehouse['name']}"
+        held = f"{fmt_qty(on_hand)} on hand now" if line.bin is None else \
+            f"{fmt_qty(line.bin.qty)} in the bin, {fmt_qty(on_hand)} on hand now"
         if line.unit is None:
-            sh.line(line.item["name"], f"{fmt_qty(line.quantity)} {line.item['unit']} at "
+            sh.line(at_bin(line.item["name"], line.bin), f"{fmt_qty(line.quantity)} {line.item['unit']} at "
                     f"{sh.unit_price(line.rate)} {ctx.currency} per {line.item['unit']}; "
-                    f"into {line.warehouse['name']} ({fmt_qty(on_hand)} on hand now): "
-                    f"{sh.amount(line.value)} {ctx.currency}")
+                    f"into {into} ({held}): {sh.amount(line.value)} {ctx.currency}")
         else:
-            sh.line(line.item["name"], f"{fmt_qty(line.unit_qty)} {line.unit} "
+            sh.line(at_bin(line.item["name"], line.bin), f"{fmt_qty(line.unit_qty)} {line.unit} "
                     f"({_grouped(line.quantity)} {line.item['unit']}) at "
                     f"{sh.unit_price(line.rate)} {ctx.currency} per {line.unit}; "
-                    f"into {line.warehouse['name']} ({fmt_qty(on_hand)} on hand now): "
-                    f"{sh.amount(line.value)} {ctx.currency}")
+                    f"into {into} ({held}): {sh.amount(line.value)} {ctx.currency}")
         if line.lot_number is not None:
             parts = [f"{_grouped(line.quantity)} {line.item['unit']}"]
             if line.lot_new:
@@ -852,6 +863,7 @@ def commit_goods_received(ctx: Ctx, request: GoodsReceived, operation_key: str) 
                 raise Refusal("The delivery's stock value changed; nothing was saved. Ask for a fresh card.",
                               "stale")
             s._entry_id(ctx, move, request.posting_date, VOUCHER, voucher_id)
+            follow(ctx, line.item["id"], line.warehouse["id"], line.bin, line.quantity)
             continue
         moves = _commit_line_moves(ctx, line, request.posting_date, n, serial_seen)
         if (sum((move.qty for move, _, _, _, _ in moves), Decimal(0)) != line.quantity
@@ -860,6 +872,7 @@ def commit_goods_received(ctx: Ctx, request: GoodsReceived, operation_key: str) 
         for move, lot_id, serial_id, unit, unit_qty in moves:
             _write_entry(ctx, move, request.posting_date, VOUCHER, voucher_id, lot_id, serial_id, unit,
                          unit_qty)
+        follow(ctx, line.item["id"], line.warehouse["id"], line.bin, line.quantity)
     if request.settlement == "still_owed":
         actual = payables.open_item(ctx, supplier_id=plan.supplier["id"], source_type=VOUCHER, source_id=voucher_id,
             source_number=number, posting_date=request.posting_date, amount=plan.total)
@@ -913,6 +926,8 @@ class GoodsReceivedLine(ContractInput):
         description="The first serial number of a range, e.g. P-101.")
     serial_count: int | None = Field(default=None, ge=1,
         description="How many serial numbers the range holds.")
+    bin: str | None = Field(default=None, max_length=40,
+        description="The bin the goods are put away into, only if the owner named one.")
 
 
 class GoodsReceivedInput(ContractInput):
@@ -962,7 +977,7 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
         lines.append(ReceiptLine(item["id"], line.quantity, line.rate, warehouse, scan, unit,
                                  (line.lot or "").strip() or None, line.expiry,
                                  (line.serial or "").strip() or None, (line.first_serial or "").strip() or None,
-                                 line.serial_count))
+                                 line.serial_count, (line.bin or "").strip() or None))
     filled = []
     if inp.date is None:
         iso = (inp.date or ctx.today).isoformat()

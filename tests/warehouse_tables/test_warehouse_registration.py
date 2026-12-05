@@ -16,6 +16,40 @@ import erpclaw_warehouse as warehouse
 from erpclaw_core.declarations import AreaDecl, DocumentDecl, ToolPlace
 from erpclaw_core.module_registry import Joined, join_modules
 
+# The bin module's four tools, their places in the warehouse area, and the stock services they call.
+BINS = {"add_bin": "write", "rename_bin": "write", "move_between_bins": "write", "get_bin_stock": "read"}
+BIN_PLACES = {"add_bin": ToolPlace(area="warehouse", place=10), "rename_bin": ToolPlace(area="warehouse", place=20),
+              "move_between_bins": ToolPlace(area="warehouse", place=30),
+              "get_bin_stock": ToolPlace(area="warehouse", place=40)}
+BIN_USES = ["stock.list_warehouses", "stock.find_bin", "stock.bin_quantities", "stock.preview_bin_move",
+            "stock.move_bin_stock", "stock.preview_make_bin", "stock.make_bin", "stock.preview_change_bin",
+            "stock.change_bin"]
+# The pick module's three tools after the bin module's, their places, and the further services they call.
+PICKS = {"make_pick_list": "write", "cancel_pick_list": "write", "get_pick_list": "read"}
+PICK_PLACES = {"make_pick_list": ToolPlace(area="warehouse", place=50),
+               "cancel_pick_list": ToolPlace(area="warehouse", place=70),
+               "get_pick_list": ToolPlace(area="warehouse", place=80)}
+PICK_USES = ["stock.free_quantity", "stock.lots_on_hand", "stock.serials_on_hand", "sales.undelivered_lines"]
+# The confirm module, between the two by module name: its tool, its place, and the two services a delivery calls.
+CONFIRM = {"confirm_pick": "write"}
+CONFIRM_PLACES = {"confirm_pick": ToolPlace(area="warehouse", place=60)}
+CONFIRM_SERVICES = [("pick_for_delivery", "read"), ("finish_pick", "write")]
+CONFIRM_USES = ["stock.resolve_barcode"]
+# The label module, between the confirm and packing modules by module name: its read, its place and its services.
+LABELS = {"get_labels": "read"}
+LABEL_PLACES = {"get_labels": ToolPlace(area="warehouse", place=110)}
+LABEL_USES = ["stock.goods_receipts", "stock.item_barcodes"]
+USES = BIN_USES + CONFIRM_USES + LABEL_USES
+# The documents module, between the confirm and packing modules by module name: its two document models.
+DOCUMENT_SERVICES = [("pick_list_model", "read"), ("packing_slip_model", "read")]
+DOCUMENTS = [DocumentDecl(kind="pick_list", series="PK", model="pick_list_model"),
+             DocumentDecl(kind="packing_slip", series="PKG", model="packing_slip_model")]
+# The packing module, after the confirm module by module name: its two tools and their places.
+PACKING = {"pack_pick": "write", "get_packing_slip": "read"}
+PACKING_PLACES = {"pack_pick": ToolPlace(area="warehouse", place=90),
+                  "get_packing_slip": ToolPlace(area="warehouse", place=100)}
+USES = USES + PICK_USES
+
 
 def test_entry_point_loads_the_warehouse_plugin():
     entries = [ep for ep in metadata.entry_points(group="erpclaw.plugins") if ep.name == "warehouse"]
@@ -36,10 +70,12 @@ def test_manifest_names_the_tables_series_and_dependences():
                                      "warehouse_package_line"]
     assert manifest.series == ["PK", "PKG"]
     assert manifest.voucher_types == []
-    assert manifest.contracts == {} and manifest.services == [] and manifest.uses == []
+    assert manifest.contracts == BINS | CONFIRM | LABELS | PACKING | PICKS and manifest.uses == USES
+    assert [(s.name, s.effect) for s in manifest.services] == CONFIRM_SERVICES + DOCUMENT_SERVICES
+    assert manifest.documents == DOCUMENTS
     assert warehouse.PLUGIN.kind == "business-module"
     assert warehouse.PLUGIN.title == "Warehouse"
-    assert warehouse.PLUGIN.adds == "Tables for pick lists and packages in a warehouse; no commands."
+    assert warehouse.PLUGIN.adds == "Bins, pick lists, packing and labels in a warehouse."
     assert warehouse.PLUGIN.sends == ""
 
 
@@ -48,13 +84,15 @@ def test_tables_only_declare_the_warehouse_area():
     assert [(a.key, a.words, a.place) for a in joined["areas"]] == [
         ("warehouse", "pick lists and packages in a warehouse", 76)]
     assert warehouse.MANIFEST.areas == joined["areas"]
-    assert joined["contracts"] == [] and joined["services"] == []
-    assert warehouse.SERVICES == []
-    assert warehouse.PLUGIN.contracts == [] and warehouse.PLUGIN.services == []
-    assert joined["tool_areas"] == {} and joined["series"] == ["PK", "PKG"]
+    assert [c.name for c in joined["contracts"]] == [*BINS, *CONFIRM, *LABELS, *PACKING, *PICKS]
+    assert [(s.name, s.effect) for s in joined["services"]] == CONFIRM_SERVICES + DOCUMENT_SERVICES
+    assert warehouse.SERVICES == joined["services"]
+    assert warehouse.PLUGIN.contracts == joined["contracts"] and warehouse.PLUGIN.services == joined["services"]
+    assert joined["tool_areas"] == BIN_PLACES | CONFIRM_PLACES | LABEL_PLACES | PACKING_PLACES | PICK_PLACES
+    assert joined["series"] == ["PK", "PKG"]
     assert joined["voucher_types"] == [] and joined["posting_types"] == {}
-    assert joined["rights"] == {} and joined["uses"] == [] and joined["approval_amounts"] == []
-    assert joined["documents"] == []
+    assert joined["rights"] == {} and joined["uses"] == USES and joined["approval_amounts"] == []
+    assert joined["documents"] == DOCUMENTS
     assert [table.name for table in warehouse.TABLES] == warehouse.MANIFEST.owned_tables
     assert [(a.key, a.words, a.place)
             for a in join_modules("erpclaw_warehouse").declares["areas"]] == [
@@ -91,11 +129,13 @@ def test_planted_module_joins_and_removal_removes_it():
     assert [d.kind for d in collected["documents"]] == ["planted_kind"]
     assert collected["declares"]["due_work"] == ["planted_due_work"]
     plain = warehouse._collect()
-    assert plain["contracts"] == [] and plain["services"] == []
+    assert [c.name for c in plain["contracts"]] == [*BINS, *CONFIRM, *LABELS, *PACKING, *PICKS]
+    assert [(s.name, s.effect) for s in plain["services"]] == CONFIRM_SERVICES + DOCUMENT_SERVICES
     assert [a.key for a in plain["areas"]] == ["warehouse"]
     assert "planted_contract" not in plain["tool_areas"]
+    assert plain["tool_areas"] == BIN_PLACES | CONFIRM_PLACES | LABEL_PLACES | PACKING_PLACES | PICK_PLACES
     assert "PL" not in plain["series"] and "planted_voucher" not in plain["voucher_types"]
-    assert plain["documents"] == [] and "due_work" not in plain["declares"]
+    assert plain["documents"] == DOCUMENTS and "due_work" not in plain["declares"]
 
 
 def clash(contracts=(CONTRACT,), services=(SERVICE,), declares=DECLARES) -> None:

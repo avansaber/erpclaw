@@ -100,6 +100,7 @@ class IssueLine(ServiceModel):
     serial: str | None = None
     use_expired_lot: bool = False
     reservation: str | None = None
+    from_bins: str | None = None  # the part of qty leaving bins the caller lowers in the same commit (a pick's)
 
 
 class IssueIn(ServiceModel):

@@ -8,7 +8,9 @@ A line may name a lot, a unit or a scan instead of only typing the item. The
 counted figure and the rate are in the line's unit; the difference is in stock
 units. Each line of a lot-tracked item counts one lot or the untracked rest; a
 difference on a serial-tracked item is refused. The count sheet reuses the one
-count line below.
+count line below. Where bins of the warehouse hold the item, a line counts one
+bin: its books are the bin's quantity, and the bin's quantity moves with the
+difference.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from erpclaw_core.units import stock_quantity
 
 from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
+from .bin_rule import LineBin, at_bin, follow, line_bin
 from .entry_posting import EntryPostingError, entry_posting_lines
 from .lots import find_lot, lots_on_hand
 from .opening_stock import Number
@@ -70,6 +73,8 @@ class CountLine(Input):
     unit: str | None = Field(default=None, min_length=1, max_length=20,
                              description="The unit the counted figure and the rate are in, e.g. box. "
                                          "Leave out for the item's stock unit.")
+    bin: str | None = Field(default=None, min_length=1, max_length=40,
+                            description="The bin counted, only if the owner named one.")
 
 
 class RecordStockCount(Input):
@@ -91,6 +96,7 @@ class CountObservation:
     lot: dict | None = None  # the counted lot row, None for the rest or an untracked item
     unit: str | None = None  # the line's unit, None for the stock unit
     unit_qty: Decimal | None = None  # the counted figure as said, in the line's unit
+    bin: LineBin | None = None  # the counted bin, None where the line counts the warehouse
 
 
 @dataclass
@@ -134,14 +140,16 @@ def _lot_choices(hands) -> tuple[list[str], list[dict]]:
 
 def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dict | None, counted: Decimal,
                    rate: Decimal | None, unit: str | None, number: int, when: dt.date, index: int,
-                   unit_qty: Decimal | None = None, *, lock: bool = False) -> CountObservation:
+                   unit_qty: Decimal | None = None, *, lock: bool = False,
+                   bin_said: str | None = None) -> CountObservation:
     """One count line with resolved inputs against the books now: the pair's
-    books (or the lot's, or the untracked rest), the counted figure in stock
-    units, and the loss or gain at book cost. `lot` is the counted lot's row,
-    None for the rest or an untracked item; `unit` with `unit_qty` is the
-    line's unit and the figure as said. `pairs` carries the voucher's running
-    pairs across lines; `number` is the line number and `index` scopes the
-    refusal fields."""
+    books (or the lot's, or the untracked rest, or the named bin's), the
+    counted figure in stock units, and the loss or gain at book cost. `lot` is
+    the counted lot's row, None for the rest or an untracked item; `unit` with
+    `unit_qty` is the line's unit and the figure as said; `bin_said` is the
+    bin the line counts, as said. `pairs` carries the voucher's running pairs
+    across lines; `number` is the line number and `index` scopes the refusal
+    fields."""
     if lot is not None and not item.get("lot_tracked"):
         raise Refusal(f"{item['name']} is not tracked by lot, so it takes no lot number ({lot['number'].strip()}).",
                       "lot_not_tracked", field=f"lines.{index}.lot", item=item["name"], lot=lot["number"].strip())
@@ -153,7 +161,12 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
             raise Refusal(f"{item['name']} needs a lot number on each count line.", "lot_required",
                           field=f"lines.{index}.lot", item=item["name"], options=options, choices=choices)
     pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
-    if lot is not None:
+    # the head is locked now, so the bins read below cannot move under this count
+    place = line_bin(ctx, item["id"], warehouse["id"], bin_said, required=True, into=True,
+                     field=f"lines.{index}.bin")
+    if place is not None:
+        books_qty = place.qty
+    elif lot is not None:
         hand = next((h for h in hands if h.lot_id == lot["id"]), None)
         books_qty = hand.qty if hand is not None else ZERO
     elif item.get("lot_tracked"):
@@ -210,7 +223,7 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
             s._apply(pair, move)
             carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
     return CountObservation(number, item, pair, books_qty, counted, difference, move, rate_used, rate,
-                            lot=lot, unit=unit, unit_qty=unit_qty)
+                            lot=lot, unit=unit, unit_qty=unit_qty, bin=place)
 
 
 def _resolve_line_lot(ctx: Ctx, item: dict, wh: dict, lot: str | None, index: int) -> dict | None:
@@ -300,14 +313,18 @@ def count_line(ctx: Ctx, pairs: dict, seen: set, rows: set, line: CountLine, ind
         else:
             text = (f"{item['name']} lot {lot_row['number']} in {wh['name']} appears twice in that count; "
                     "give one figure for it.")
+        if line.bin is not None:
+            text += " A count takes one bin of an item; count its other bins in a count of their own."
         raise Refusal(text, "count_duplicate")
     seen.add(key)
     row = _count_resolved(ctx, pairs, item, wh, lot_row, counted_stock, line.rate, unit, number, when, index,
-                          unit_qty, lock=lock)
+                          unit_qty, lock=lock, bin_said=line.bin)
     rows.update({("item", item["id"]), ("stock_item", row.pair.item["id"]),
                  ("stock_warehouse", wh["id"]), ("account", row.pair.account)})
     if row.pair.head is not None:
         rows.add(("stock_head", row.pair.head["id"]))
+    if row.bin is not None:
+        rows.update(row.bin.read_set)
     return row
 
 
@@ -369,8 +386,11 @@ def write_count_lines(ctx: Ctx, voucher_id: str, observations: list[CountObserva
         if row.unit is not None and "unit" in t.voucher_line.c:
             values["unit"] = row.unit
             values["unit_qty"] = s.qty_text(row.unit_qty)
+        if row.bin is not None:
+            values["bin_id"] = row.bin.bin_id
         ctx.conn.execute(t.voucher_line.insert().values(**values))
         s._entry_id(ctx, mv, when, VOUCHER, voucher_id)
+        follow(ctx, row.item["id"], row.pair.wh["id"], row.bin, row.difference)
 
 
 def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountPlan:
@@ -385,12 +405,17 @@ def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountP
             moves.append(row.move)
         observations.append(row)
     if not moves:
-        matches = "; ".join(f"{fmt_qty(row.counted)} {row.item['name']}{_lot_bit(row)} in {row.pair.wh['name']}"
+        matches = "; ".join(f"{fmt_qty(row.counted)} {row.item['name']}{_lot_bit(row)} in {_place(row)}"
                             for row in observations)
         raise Refusal(f"The count matches the books: {matches}. Nothing to adjust.", "count_matches")
     posting = count_posting(ctx, moves, when, rows)
     return CountPlan(when, dict(period), observations, moves, posting.accounts, posting.lines, sorted(rows),
                      posting.mode, posting.external, posting.codes)
+
+
+def _place(row: CountObservation) -> str:
+    """Where the observation counted: the warehouse, or the bin of it."""
+    return row.pair.wh["name"] if row.bin is None else f"bin {row.bin.code} of {row.pair.wh['name']}"
 
 
 def _lot_bit(row: CountObservation) -> str:
@@ -410,7 +435,7 @@ def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
     for row in plan.observations:
         difference = ("+" if row.difference > 0 else "") + fmt_qty(row.difference)
         value = row.move.value if row.move is not None else ZERO
-        where = row.pair.wh["name"]
+        where = _place(row)
         if row.lot is not None:
             where += f": lot {row.lot['number']}"
         elif row.item.get("lot_tracked"):
@@ -434,7 +459,7 @@ def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
                 text += f" (less than {s.smallest_unit(ctx.currency)})"
         if row.supplied_rate is not None and row.rate_used is None:
             text += "; the supplied rate is not used for this adjustment"
-        sh.line(row.item["name"], text)
+        sh.line(at_bin(row.item["name"], row.bin), text)
     if not plan.lines:
         sh.line("Accounting destination", "No ledger posting")
         sh.book("Stock quantities change at zero book cost; nothing posts to the ledger.")

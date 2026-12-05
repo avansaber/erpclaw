@@ -1,8 +1,8 @@
-"""Every pass-through field on every seam is refused with `stock_field_unsupported` (its field and, on a service
-with lines, its 1-based line) before any read or any other refusal, and nothing is written; the same call without
-the field works as before. The lot, the expiry, the unit, the expired-lot tick, the serial, the first serial, the
-serial count and the reservation are read by stock, and a set scan is resolved before the service, so none of them
-is a pass-through field any more."""
+"""A pass-through field is refused with `stock_field_unsupported` (its field and, on a service with lines, its 1-based
+line) before any read or any other refusal, and nothing is written; the same call without the field works as
+before. The lot, the expiry, the unit, the expired-lot tick, the serial, the first serial, the serial count, the
+reservation and the bin are read by stock, and a set scan is resolved before the service, so none of them is a
+pass-through field any more."""
 from __future__ import annotations
 
 from datetime import date
@@ -66,13 +66,6 @@ def return_head(books):
             "original": {"voucher": books.sym("@v:s"), "line": 1}, "qty": "1"}
 
 
-CASES = [
-    # (service, input model, field, value, line or None)
-    ("preview_receive", ReceiveInput, "bin", "B-1", 1),
-    ("receive_in", ReceiveInput, "bin", "B-1", 1),
-    ("preview_return_out", ReturnOutInput, "bin", "B-1", None),
-    ("return_out", ReturnOutInput, "bin", "B-1", None),
-]
 WRAPPERS = {"preview_issue": preview_issue, "issue": issue, "preview_return": preview_return,
             "return_in": return_in, "choose_warehouse": choose_warehouse, "preview_receive": preview_receive,
             "receive_in": receive_in, "preview_return_out": preview_return_out, "return_out": return_out}
@@ -88,56 +81,6 @@ def build(books, service, model, field, value):
     if service in ("preview_receive", "receive_in"):
         return model(**{**receive_head(books), "lines": [{**receive_line(books), field: value}]})
     return model(**{**sendback_head(books), field: value})
-
-
-@pytest.mark.parametrize("service,model,field,value,line", CASES,
-                         ids=[f"{s}-{f}" for s, _, f, _, _ in CASES])
-def test_each_field_on_each_seam_is_refused(books, service, model, field, value, line):
-    inp = build(books, service, model, field, value)
-    before = books.snapshot()
-    with books.engine.connect() as conn:
-        with pytest.raises(Refusal) as caught:
-            WRAPPERS[service](books.ctx(conn), inp)
-    assert caught.value.code == "stock_field_unsupported"
-    assert caught.value.data == ({"field": field, "line": line} if line is not None else {"field": field})
-    assert str(caught.value) == f"{WORDS[field]} on stock lines are not in ERPClaw yet."
-    assert books.snapshot() == before  # nothing written
-
-
-@pytest.mark.parametrize("service,model,line_builder", [
-    ("preview_receive", ReceiveInput, receive_line),
-    ("receive_in", ReceiveInput, receive_line),
-])
-def test_line_number_points_at_the_set_line(books, service, model, line_builder):
-    head, field, value = receive_head(books), "bin", "B-1"
-    inp = model(**{**head, "lines": [line_builder(books), {**line_builder(books), field: value}]})
-    with books.engine.connect() as conn:
-        with pytest.raises(Refusal) as caught:
-            WRAPPERS[service](books.ctx(conn), inp)
-    assert caught.value.code == "stock_field_unsupported"
-    assert caught.value.data["line"] == 2
-
-
-@pytest.mark.parametrize("service,model,raw", [
-    ("preview_receive", ReceiveInput, {"item": "missing", "qty": "0", "rate": "2.00", "bin": "B-1"}),
-    ("preview_return_out", ReturnOutInput, {"original": {"voucher": "missing", "line": 9}, "qty": "1",
-                                            "bin": "B-1"}),
-])
-def test_field_refusal_runs_before_any_other_refusal(books, service, model, raw):
-    if service in ("preview_receive",):
-        inp = model(**{**receive_head(books), "lines": [raw]})
-    elif service in ("preview_return_out", "preview_return"):
-        head = sendback_head(books) if service == "preview_return_out" else return_head(books)
-        head = {k: v for k, v in head.items() if k not in raw}
-        inp = model(**{**head, **raw})
-    else:
-        inp = model(**raw)
-    before = books.snapshot()
-    with books.engine.connect() as conn:
-        with pytest.raises(Refusal) as caught:
-            WRAPPERS[service](books.ctx(conn), inp)
-    assert caught.value.code == "stock_field_unsupported"
-    assert books.snapshot() == before
 
 
 def test_unset_fields_pass_and_the_calls_work(books):
@@ -157,7 +100,8 @@ def test_unset_fields_pass_and_the_calls_work(books):
             books.sym("@wh:main")
 
 
-def test_refuse_unfilled_skips_allowed_unset_and_unknown_keys():
+def test_refuse_unfilled_skips_allowed_unset_and_unknown_keys(monkeypatch):
+    monkeypatch.setitem(FIELDS, "bin", ("bins", "Bins"))  # a field that waits, planted for the rule's own checks
     refuse_unfilled({"bin": "B-1"}, {"bin"})
     refuse_unfilled({"lot": "", "serial": None, "expiry": None, "use_expired_lot": False}, ())
     refuse_unfilled({"qty": "1"}, ())

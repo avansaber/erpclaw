@@ -173,6 +173,17 @@ TOOLS = [
     ("get_serial", "stock_setup", 60, "stock"),
     ("add_barcode", "stock_setup", 70, "stock"),
     ("remove_barcode", "stock_setup", 80, "stock"),
+    ("add_bin", "warehouse", 10, "warehouse"),
+    ("rename_bin", "warehouse", 20, "warehouse"),
+    ("move_between_bins", "warehouse", 30, "warehouse"),
+    ("get_bin_stock", "warehouse", 40, "warehouse"),
+    ("make_pick_list", "warehouse", 50, "warehouse"),
+    ("confirm_pick", "warehouse", 60, "warehouse"),
+    ("cancel_pick_list", "warehouse", 70, "warehouse"),
+    ("get_pick_list", "warehouse", 80, "warehouse"),
+    ("pack_pick", "warehouse", 90, "warehouse"),
+    ("get_packing_slip", "warehouse", 100, "warehouse"),
+    ("get_labels", "warehouse", 110, "warehouse"),
     ("add_bank_account", "bank", 10, "bank"),
     ("add_cash_account", "bank", 20, "core"),
     ("import_statement", "bank", 30, "bank"),
@@ -362,7 +373,7 @@ def test_the_declared_tool_places_are_the_hundred_tools_in_order():
     got = [(tool, place.area, place.place, owner)
            for owner, m in _manifests().items() for tool, place in m.tool_areas.items()]
     assert sorted(got) == sorted(TOOLS)
-    assert len({owner for _, _, _, owner in TOOLS}) == 20
+    assert len({owner for _, _, _, owner in TOOLS}) == 21
     by_area: dict = {}
     for tool, area, place, _ in TOOLS:
         by_area.setdefault(area, []).append((place, tool))

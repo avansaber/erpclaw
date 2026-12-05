@@ -85,6 +85,8 @@ class Boundaries:
             return ReadRows(SimpleNamespace(status=self.status, contract=self.contract))
         if "operation_outcome.key" in sql:
             return ReadRows(self.outcome)
+        if "FROM stock_bin" in sql:  # the books hold no bins
+            return ReadRows()
         if "account_map.id" in sql:
             return ReadRows(scalar=[])
         raise AssertionError("Unexpected SQL boundary: " + sql)

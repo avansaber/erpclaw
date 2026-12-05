@@ -52,10 +52,30 @@ def test_revision_identity_and_creates():
 def test_frozen_ddl_matches_declared_tables():
     rev = revision("stock_0005_lots_moves_counts.py")
     assert len(rev.DDL) == len(NEW)
+    # stock_0007: each differing barcode line with its reason.
+    STOCK_0007_LINE = [
+        "item_id VARCHAR(36),",  # the item this code names, if it names an item
+        "bin_id VARCHAR(36),",  # the bin this code names, if it names a bin
+        "CONSTRAINT fk_stock_barcode_bin FOREIGN KEY(company_id, bin_id) "
+        "REFERENCES stock_bin (company_id, id),",  # its company key
+        "CONSTRAINT ck_stock_barcode_target CHECK ((item_id is null) <> (bin_id is null)),",
+        # exactly one of the two targets is set
+    ]
     for statement, name in zip(rev.DDL, NEW):
         assert statement.startswith(f"CREATE TABLE {name} ("), name
         rendered = str(CreateTable(BY_NAME[name]).compile(dialect=postgresql.dialect()))
-        assert normal(statement) == normal(rendered), name
+        if name != "stock_barcode":
+            assert normal(statement) == normal(rendered), name
+            continue
+        frozen_lines = [normal(line) for line in statement.splitlines() if line.strip()]
+        declared_lines = [normal(line) for line in rendered.splitlines() if line.strip()]
+        old_item = "item_id VARCHAR(36) NOT NULL,"
+        assert old_item in frozen_lines and old_item not in declared_lines
+        assert [line for line in declared_lines if line not in STOCK_0007_LINE] == [
+            line for line in frozen_lines if line != old_item]
+        assert [line for line in declared_lines if line in STOCK_0007_LINE] == STOCK_0007_LINE
+        assert (declared_lines[5], declared_lines[8], declared_lines[11],
+                declared_lines[15]) == tuple(STOCK_0007_LINE)
 
 
 def test_alters_add_nullable_columns_and_the_model_constraints():
@@ -144,7 +164,7 @@ def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(e
         upgrade(conn, "stock_0005")
         assert "stock_0005" in applied_revisions(conn)
         upgrade(conn, "stock@head")
-        assert "stock_0006" in applied_revisions(conn)
+        assert "stock_0007" in applied_revisions(conn)
         names = set(inspect(conn).get_table_names())
         assert set(NEW) <= names
         for name in NEW:

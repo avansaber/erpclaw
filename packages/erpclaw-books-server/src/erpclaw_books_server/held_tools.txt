@@ -1,15 +1,2 @@
 # The tools this release holds back: one tool name a line. Empty: every tool ships.
-# 3.3 holds the parts that are not whole yet; each comes in a later release.
-
-# bins, picking and packing
-add_bin
-rename_bin
-move_between_bins
-get_bin_stock
-make_pick_list
-get_pick_list
-cancel_pick_list
-confirm_pick
-pack_pick
-get_packing_slip
-get_labels
+# 3.4 holds no tool back.

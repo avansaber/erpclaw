@@ -143,7 +143,7 @@ def world(monkeypatch):
         "fiscal_period": [dict(id="period",company_id="co",fiscal_year_id="fy",start_date=dt.date(2026,1,1),
                                end_date=dt.date(2026,12,31),status="open")],
         "approval": [dict(id="approval",company_id="co",status="consumed",contract=o.NAME,read_set_json="[]")],
-        "operation_outcome": [],
+        "operation_outcome": [], "stock_bin": [], "stock_bin_stock": [],
     }
     ctx = Ctx(db,"co","Test Books","USD",TODAY,extra={"commit":"approval"})
     groups = {"wire": [Group("g",D(6),D(12))]}
