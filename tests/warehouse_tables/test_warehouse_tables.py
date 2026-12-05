@@ -183,8 +183,9 @@ def test_table_policies_uniques_and_company_keys():
         references = [tuple(f.parent.name for f in fk.elements)
                       for fk in table.foreign_key_constraints if len(fk.elements) > 1]
         assert references and all(columns[0] == "company_id" for columns in references), table.name
-    for table in t.TABLES:  # no code changes a row, so no UPDATE and no lock mark
-        assert table.info["runtime"].update == (), table.name
+    updates = {t.pick: ("status", "delivery_id"), t.pick_line: ("picked",)}
+    for table in t.TABLES:  # a pick list's status and delivery, and a line's picked quantity: no other UPDATE, no lock
+        assert table.info["runtime"].update == updates.get(table, ()), table.name
         assert table.info["runtime"].lock == (), table.name
     assert uniques(t.pick) >= {("company_id", "number"), ("operation_key",)}
     assert uniques(t.pick_line) >= {("pick_id", "line_no")}

@@ -46,7 +46,7 @@ def test_revision_identity_and_creates():
     assert (rev.revision, rev.down_revision, rev.branch_labels, rev.depends_on) == (
         "stock_0006", "stock_0005", None, None)
     assert rev.creates == NEW
-    assert [table.name for table in t.TABLES[19:]] == list(NEW)
+    assert [table.name for table in t.TABLES[19:24]] == list(NEW)
 
 
 def test_frozen_ddl_matches_declared_tables():
@@ -132,8 +132,10 @@ def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(e
         assert "stock_0005" in applied_revisions(conn)
         assert "stock_0006" not in applied_revisions(conn)
         assert set(NEW) - set(inspect(conn).get_table_names()) == set(NEW)
-        upgrade(conn, "stock@head")
+        upgrade(conn, "stock_0006")
         assert "stock_0006" in applied_revisions(conn)
+        upgrade(conn, "stock@head")
+        assert "stock_0007" in applied_revisions(conn)
         names = set(inspect(conn).get_table_names())
         assert set(NEW) <= names
         for name in NEW:

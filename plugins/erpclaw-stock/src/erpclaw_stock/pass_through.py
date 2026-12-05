@@ -14,11 +14,9 @@ from erpclaw_core.common import Refusal
 
 # Each pass-through field: what it waits for, and the words of its refusal. Table order is refusal order:
 # the first set field of a line is the one refused. Lots, expiry, units, the expired-lot tick, the serial, the first
-# serial, the serial count, the scan and the reservation are in ERPClaw, so the seams read them and they are no
-# longer refused here.
-FIELDS = {
-    "bin": ("bins", "Bins"),
-}
+# serial, the serial count, the scan, the reservation and the bin are in ERPClaw, so the seams read them and they
+# are no longer refused here.
+FIELDS: dict[str, tuple[str, str]] = {}
 
 # The fields a take-back seam (its input names the `original` line) refuses unless it names them in `allowed`, with the
 # words of the refusal. They are refused before the fields above.

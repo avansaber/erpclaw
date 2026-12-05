@@ -372,14 +372,17 @@ def test_frozen_migration_matches_declared_tables_without_database():
     assert frozen_lines[11] == ("\tCONSTRAINT ck_stock_voucher_kind CHECK (kind in "
                                 "('opening','count','write_off','goods_received')),")
     SCALE = "ck_stock_voucher_line_value_scale"
-    # stock_0005: each differing voucher line with its reason.
+    # stock_0005 and stock_0007: each differing voucher line with its reason.
     PAIR = "uq_stock_voucher_line_pair"
     STOCK_0005_LINE = [
         "\tlot_id VARCHAR(36),",  # the lot this line counts, if any
         "\tunit VARCHAR(20),",  # the named unit the quantity below is in, if any
         "\tunit_qty VARCHAR(40),",  # the quantity in that unit
+        "\tbin_id VARCHAR(36),",  # the bin this line counts, writes off or puts away into, if any
         "\tCONSTRAINT fk_stock_voucher_line_lot FOREIGN KEY(company_id, lot_id) "
         "REFERENCES stock_lot (company_id, id),",  # its company key
+        "\tCONSTRAINT fk_stock_voucher_line_bin FOREIGN KEY(company_id, bin_id) "
+        "REFERENCES stock_bin (company_id, id),",  # its company key
         "\tCONSTRAINT uq_stock_voucher_line_pair UNIQUE NULLS NOT DISTINCT "
         "(voucher_id, item_id, warehouse_id, lot_id),",  # one line for each lot
     ]
@@ -387,8 +390,8 @@ def test_frozen_migration_matches_declared_tables_without_database():
     assert [line for line in declared_lines if line not in STOCK_0005_LINE and SCALE not in line] == [
         line for line in frozen_lines if PAIR not in line and SCALE not in line]
     assert [line for line in declared_lines if line in STOCK_0005_LINE] == STOCK_0005_LINE
-    assert (declared_lines[14], declared_lines[15], declared_lines[16], declared_lines[21],
-            declared_lines[24]) == tuple(STOCK_0005_LINE)
+    assert (declared_lines[14], declared_lines[15], declared_lines[16], declared_lines[17],
+            declared_lines[22], declared_lines[23], declared_lines[26]) == tuple(STOCK_0005_LINE)
     assert sum(PAIR in line for line in frozen_lines) == 1
     assert frozen_lines[20] == ("\tCONSTRAINT uq_stock_voucher_line_pair "
                                 "UNIQUE (voucher_id, item_id, warehouse_id),")
@@ -397,13 +400,13 @@ def test_frozen_migration_matches_declared_tables_without_database():
     declared_scale = next(line for line in declared_lines if SCALE in line)
     assert declared_scale == f"\tCONSTRAINT {SCALE} CHECK ({scale_check('value', 'currency')}),"
     assert re.findall(r"WHEN '([A-Z]{3})' THEN", frozen_scale) == ["EUR", "GBP", "INR", "JPY", "KWD", "USD"]
-    assert frozen_lines[28] == frozen_scale and declared_lines[32] == declared_scale
+    assert frozen_lines[28] == frozen_scale and declared_lines[34] == declared_scale
     assert {table.name for table in t.TABLES} == set(MANIFEST.owned_tables)
     for table in (t.voucher, t.voucher_line):
         assert table.info["owner"] == "stock" and table.info["runtime"].insert
         assert not table.info["runtime"].update and not table.info["runtime"].delete
     references = [tuple(f.parent.name for f in fk.elements) for fk in t.voucher_line.foreign_key_constraints if len(fk.elements) > 1]
-    assert all(columns[0] == "company_id" for columns in references) and len(references) == 4
+    assert all(columns[0] == "company_id" for columns in references) and len(references) == 5
 
 
 def test_migration_triggers_are_append_only_and_schema_qualified(monkeypatch):

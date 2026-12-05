@@ -1,2 +1,2 @@
 # The settings this release holds back: one <tool>.<field> a line, then the setting in words. Empty: every setting ships.
-# 3.3 holds no setting back.
+# 3.4 holds no setting back.

@@ -8,7 +8,7 @@ to a stock or sales table: it holds their ids as text and reads them through the
 from sqlalchemy import (CheckConstraint, Column, DateTime, ForeignKey, ForeignKeyConstraint, Integer, String,
                         Table, UniqueConstraint)
 
-from erpclaw_core.db import APPEND, metadata, rate_check
+from erpclaw_core.db import APPEND, Runtime, metadata, rate_check
 
 
 def canonical_check(column: str) -> str:
@@ -108,5 +108,11 @@ package_line = Table(
 TABLES = (pick, pick_line, package, package_line)
 for _table in TABLES:
     _table.info["owner"] = "warehouse"
-    # Tables only: no code changes a row, so the runtime role only appends.
+    # The runtime role appends; it changes no package or packed line.
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges
+# A pick list's status changes when it is confirmed, cancelled or delivered, and the delivery that carried it is
+# recorded then; nothing else of it changes. Listed in a card's read set, so approval locks the pick row (the runtime
+# UPDATE mark).
+pick.info["runtime"] = Runtime(insert=True, update=("status", "delivery_id"))
+# Confirming a pick records each line's picked quantity, and nothing else of the line.
+pick_line.info["runtime"] = Runtime(insert=True, update=("picked",))

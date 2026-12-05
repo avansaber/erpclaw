@@ -127,7 +127,10 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
         "stock.preview_receive", "stock.receive_in", "stock.preview_return_out", "stock.return_out",
         "stock.goods_receipts", "stock.count_sheet_model",
         "stock.move_note_model", "stock.due_work", "stock.free_quantity",
-        "stock.stock_outflow",
+        "stock.stock_outflow", "stock.resolve_barcode", "stock.item_barcodes",
+        "stock.find_bin", "stock.bin_quantities", "stock.preview_bin_move", "stock.move_bin_stock",
+        "stock.preview_make_bin", "stock.make_bin", "stock.preview_change_bin", "stock.change_bin",
+        "stock.lots_on_hand", "stock.serials_on_hand",
     }
     for name, sv in services.items():
         fields = set(sv.input_model.model_fields)

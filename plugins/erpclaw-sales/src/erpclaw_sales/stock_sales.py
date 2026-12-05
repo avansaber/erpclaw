@@ -31,8 +31,11 @@ from .service import AR, SALES, invoice_lines, live_allocations, next_credit_not
 ZERO = Decimal(0)
 PLANNED_STOCK = "Selling from stock isn't available yet."
 
-# What this module adds to the manifest: the free-stock service `available` reads.
-DECLARES = {"uses": ["stock.free_quantity?"]}
+# What this module adds to the manifest: the free-stock service `available` reads; and for a delivery that carries a
+# pick list, the bin services that lower the picked bins and the warehouse services that give the picked lines and
+# finish the list (the warehouse plugin is optional, so a pick is refused while it is off).
+DECLARES = {"uses": ["stock.free_quantity?", "stock.preview_bin_move?", "stock.move_bin_stock?",
+                     "warehouse.pick_for_delivery?", "warehouse.finish_pick?"]}
 
 # Goods the old system delivered before the move have no delivery line for an order invoice to cover. When an order
 # invoice line bills them, this audit row records it: the row names the invoice line, and its detail the order line
@@ -232,6 +235,7 @@ class Issued:
     use_expired_lot: bool = False
     reservation: str | None = None
     card_rows: list[dict] | None = None
+    from_bins: Decimal | None = None  # the part of qty picked from bins, which the delivery lowers itself
 
 
 @dataclass
@@ -244,7 +248,8 @@ class StockPlan:
 def _wanted(issued: list[Issued]) -> list[dict]:
     return [{"item": i.item["id"], "warehouse": i.source.warehouse, "qty": fmt_qty(i.qty),
              **named_fields(lot=i.lot, serial=i.serial, use_expired_lot=i.use_expired_lot,
-                            reservation=i.reservation)} for i in issued]
+                            reservation=i.reservation),
+             **({"from_bins": fmt_qty(i.from_bins)} if i.from_bins else {})} for i in issued]
 
 
 def preview_issue(ctx: Ctx, voucher_type: str, posting_date: date, wanted: list[Issued]) -> StockPlan:
@@ -663,21 +668,41 @@ def order_invoice_discount(ctx: Ctx, order: dict, percent, amount,
 # ---------------------------------------------------------------- deliveries
 
 @dataclass
+class PickedDelivery:
+    """The confirmed pick list a delivery carries: its id, number and warehouse; where each part of the delivery was
+    picked (bin, lot, serial and quantity), for the card; each bin the delivery lowers, with the quantity; and the
+    rows its card binds (the pick and its lines, and each bin's stock)."""
+    pick: str
+    number: str
+    warehouse: str
+    warehouse_name: str
+    places: dict[int, list[dict]]
+    bins: list[tuple[str, str, Decimal]]  # (item, bin, quantity)
+    read_set: list[tuple[str, str]]
+
+
+@dataclass
 class DeliveryPlan:
     order: dict
     when: date
     lines: list[tuple[dict, dict, Decimal]]  # (order line, item, quantity delivered now), one per part asked
     stock: StockPlan  # its issues keyed by the part's place in `lines`: one order line may ship from two warehouses
+    pick: PickedDelivery | None = None
+
+
+def _open_for_delivery(ctx: Ctx, order: dict, when: date) -> OrderState:
+    """A cancelled order ships nothing, and no delivery is dated in the future; the order's state."""
+    refuse_if_cancelled(order)
+    if when > ctx.today:
+        raise Refusal("A delivery can't be dated in the future.", "future_date")
+    return order_state(ctx, order)
 
 
 def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | None, dict]] | None,
                   when: date) -> DeliveryPlan:
     """What a delivery ships: each line asked, or by default what is left of every line; never more than is left.
     Each asked line carries the fields it named, or none. A cancelled order ships nothing."""
-    refuse_if_cancelled(order)
-    if when > ctx.today:
-        raise Refusal("A delivery can't be dated in the future.", "future_date")
-    state = order_state(ctx, order)
+    state = _open_for_delivery(ctx, order, when)
     items = items_by_id(ctx, {ln["item_id"] for ln in state.lines})
     left = {ln["id"]: to_decimal(ln["quantity"]) - state.delivered[ln["id"]] for ln in state.lines}
     picked: list[tuple[dict, dict, Decimal, str | None, dict]] = []
@@ -705,9 +730,110 @@ def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | 
                         preview_issue(ctx, "sales_delivery", when, wanted))
 
 
+def warehouse_service(ctx: Ctx, service: str, **inp) -> dict:
+    """One warehouse service, as the sales plugin; while the warehouse plugin is off, a pick is not available."""
+    try:
+        return call_service(ctx, "sales", f"warehouse.{service}", inp)
+    except Refusal as r:
+        if r.code == "plugin_not_enabled":
+            raise Refusal("Delivering against a pick list needs the warehouse plugin, which is not switched on in "
+                          "these books; deliver without the pick.", "pick_not_available") from None
+        raise
+
+
+def _match_pick(number: str, warehouse_name: str, parts: list[dict],
+                asked: list[tuple[dict, Decimal, str | None, dict]] | None) -> dict[str, dict]:
+    """The lines the owner named must match the pick: each item on it, from its warehouse, each lot or serial one
+    the pick holds, and per item the quantity picked. The expired-lot tick and the reservation a line names go with
+    that item's issue; nothing else of a named line changes what is delivered."""
+    if asked is None:
+        return {}
+    picked: dict[str, Decimal] = {}
+    for p in parts:
+        picked[p["item"]["id"]] = picked.get(p["item"]["id"], ZERO) + p["qty"]
+    said: dict[str, Decimal] = {}
+    extra: dict[str, dict] = {}
+    for k, (item, qty, wh, fields) in enumerate(asked):
+        refuse_non_stock_fields(item, fields, k)
+        mine = [p for p in parts if p["item"]["id"] == item["id"]]
+        if not mine:
+            raise Refusal(f"Pick list {number} holds no {item['name']}.", "pick_mismatch", item=item["name"],
+                          field=f"items.{k}.item")
+        if wh and _norm(wh) != _norm(warehouse_name):
+            raise Refusal(f"Pick list {number} was picked in {warehouse_name}, not {wh}.", "pick_mismatch",
+                          field=f"items.{k}.warehouse")
+        for name in ("lot", "serial"):
+            if fields.get(name) and not any(p[name] and _norm(p[name]) == _norm(fields[name]) for p in mine):
+                raise Refusal(f"Pick list {number} holds no {item['name']} with {name} {fields[name]}.",
+                              "pick_mismatch", field=f"items.{k}.{name}")
+        said[item["id"]] = said.get(item["id"], ZERO) + qty
+        extra.setdefault(item["id"], {}).update(
+            {name: fields[name] for name in ("use_expired_lot", "reservation") if name in fields})
+    for p in parts:
+        iid = p["item"]["id"]
+        if said.get(iid, ZERO) != picked[iid]:
+            raise Refusal(f"Pick list {number} holds {fmt_qty(picked[iid])} {p['item']['unit']} of "
+                          f"{p['item']['name']} picked; the delivery names {fmt_qty(said.get(iid, ZERO))}. A "
+                          f"delivery with a pick delivers what was picked.", "pick_mismatch", item=p["item"]["name"],
+                          picked=fmt_qty(picked[iid]))
+    return extra
+
+
+def plan_picked_delivery(ctx: Ctx, order: dict, pick_said: str,
+                         asked: list[tuple[dict, Decimal, str | None, dict]] | None, when: date) -> DeliveryPlan:
+    """A delivery that carries a confirmed pick list of the order: its lines are the pick's, one part for each
+    order line, lot and serial, from the pick's warehouse, each issued with its lot and serial; the lines the owner
+    named must match them. Each bin the goods were picked from is lowered by what left it, checked now through
+    stock's bin services. Never more than is left of an order line."""
+    state = _open_for_delivery(ctx, order, when)
+    got = warehouse_service(ctx, "pick_for_delivery", pick=pick_said, order=order["id"])
+    number, wh = got["number"], got["warehouse"]
+    live = {ln["id"]: ln for ln in state.lines}
+    left = {ln["id"]: to_decimal(ln["quantity"]) - state.delivered[ln["id"]] for ln in state.lines}
+    items = items_by_id(ctx, {pl["item"] for pl in got["lines"]})
+    parts: dict[tuple, dict] = {}
+    bins: dict[tuple[str, str], Decimal] = {}
+    for pl in got["lines"]:
+        oline, qty = live.get(pl["order_line"]), to_decimal(pl["quantity"])
+        if oline is None:
+            raise Refusal(f"{order['number']} changed since pick list {number} was made; cancel the pick list and "
+                          "make a new one.", "pick_order_changed", pick=number)
+        part = parts.setdefault((pl["order_line"], pl["lot_number"], pl["serial"]), {
+            "line": oline, "item": items[pl["item"]], "qty": ZERO, "lot": pl["lot_number"], "serial": pl["serial"],
+            "places": []})
+        part["qty"] += qty
+        part["places"].append({"code": pl["bin_code"] if pl["bin"] else None, "lot": pl["lot_number"],
+                               "serial": pl["serial"], "qty": qty})
+        left[pl["order_line"]] -= qty
+        if left[pl["order_line"]] < 0:
+            item = items[pl["item"]]
+            raise Refusal(f"Pick list {number} holds more {item['name']} than is left to deliver on "
+                          f"{order['number']}.", "over_delivery")
+        if pl["bin"]:
+            bins[(pl["item"], pl["bin"])] = bins.get((pl["item"], pl["bin"]), ZERO) + qty
+    extra = _match_pick(number, got["warehouse_name"], list(parts.values()), asked)
+    guard(ctx, list(items.values()))
+    wanted = [Issued(n, p["item"], p["qty"], source(ctx, p["item"], p["qty"], warehouse_id=wh, needs="the delivery"),
+                     ZERO, **named_fields(lot=p["lot"], serial=p["serial"], **extra.get(p["item"]["id"], {})),
+                     from_bins=sum((pl["qty"] for pl in p["places"] if pl["code"] is not None), ZERO))
+              for n, p in enumerate(parts.values())]
+    rows = {tuple(r) for r in got["read_set"]}
+    for (item_id, bin_id), qty in bins.items():  # the bin still holds what was picked from it
+        out = stock(ctx, "preview_bin_move", item=item_id, warehouse=wh, from_bin=bin_id, quantity=fmt_qty(qty),
+                    out=True)
+        rows.update(tuple(r) for r in out["read_set"])
+    picked = PickedDelivery(got["pick"], number, wh, got["warehouse_name"],
+                            {n: p["places"] for n, p in enumerate(parts.values())},
+                            [(item_id, bin_id, qty) for (item_id, bin_id), qty in bins.items()], sorted(rows))
+    return DeliveryPlan(order, when, [(p["line"], p["item"], p["qty"]) for p in parts.values()],
+                        preview_issue(ctx, "sales_delivery", when, wanted), picked)
+
+
 def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
     """The delivery, its stock issued and its cost posted (cost of goods sold against inventory, nothing else), and
-    the order's status. The number first, then the chain head, then the stock rows: the engine's one lock order."""
+    the order's status. The number first, then the chain head, then the stock rows: the engine's one lock order. A
+    delivery that carries a pick also lowers each picked bin and marks the pick done, in the same commit, so a
+    failure anywhere leaves nothing written."""
     number = next_number(ctx, "DN", plan.when)
     ledger.lock_chain(ctx)
     order = lock_order(ctx, plan.order["id"])
@@ -718,8 +844,13 @@ def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
                                                 created_at=now()))
     issued = issue(ctx, "sales_delivery", did, plan.when,
                    [Issued(i.key, i.item, i.qty, i.source, ZERO, lot=i.lot, serial=i.serial,
-                           use_expired_lot=i.use_expired_lot, reservation=i.reservation)
+                           use_expired_lot=i.use_expired_lot, reservation=i.reservation, from_bins=i.from_bins)
                     for i in plan.stock.issued])
+    if plan.pick is not None:
+        for item_id, bin_id, qty in plan.pick.bins:
+            stock(ctx, "move_bin_stock", item=item_id, warehouse=plan.pick.warehouse, from_bin=bin_id,
+                  quantity=fmt_qty(qty), out=True)
+        warehouse_service(ctx, "finish_pick", pick=plan.pick.pick, delivery=did)
     done = {i.key: i for i in issued.issued}
     lines = summed(issued.lines)
     for n, (oline, item, qty) in enumerate(plan.lines):
@@ -732,7 +863,10 @@ def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
     if lines:  # a delivery whose every line costs zero makes no posting
         ledger.post(ctx, plan.when, "sales_delivery", did, lines)
     status = set_order_status(ctx, order)
-    audit(ctx, "deliver_order", "sales_delivery", did, detail={"number": number, "order": order["number"]})
+    detail = {"number": number, "order": order["number"]}
+    if plan.pick is not None:
+        detail["pick"] = plan.pick.number
+    audit(ctx, "deliver_order", "sales_delivery", did, detail=detail)
     return {"id": did, "number": number, "status": status}
 
 

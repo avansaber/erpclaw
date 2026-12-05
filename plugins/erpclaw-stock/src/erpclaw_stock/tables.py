@@ -230,6 +230,7 @@ voucher_line = Table(
     Column("lot_id", String(36), nullable=True),
     Column("unit", String(20), nullable=True),
     Column("unit_qty", Qty, nullable=True),
+    Column("bin_id", String(36), nullable=True),  # the bin this line counts, writes off or puts away into, if any
     ForeignKeyConstraint(["company_id", "voucher_id"], ["stock_voucher.company_id", "stock_voucher.id"],
                          name="fk_stock_voucher_line_voucher"),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
@@ -238,6 +239,8 @@ voucher_line = Table(
                          name="fk_stock_voucher_line_warehouse"),
     ForeignKeyConstraint(["company_id", "lot_id"], ["stock_lot.company_id", "stock_lot.id"],
                          name="fk_stock_voucher_line_lot"),
+    ForeignKeyConstraint(["company_id", "bin_id"], ["stock_bin.company_id", "stock_bin.id"],
+                         name="fk_stock_voucher_line_bin"),
     UniqueConstraint("company_id", "id", name="uq_stock_voucher_line_company_id"),
     UniqueConstraint("voucher_id", "line_no", name="uq_stock_voucher_line_number"),
     UniqueConstraint("voucher_id", "item_id", "warehouse_id", "lot_id", name="uq_stock_voucher_line_pair",
@@ -406,20 +409,25 @@ count_line = Table(
     *_value("stock_count_line", "expected_value"),
 )
 
-# Barcodes: several rows per item, one row per unit.
+# Barcodes: several rows per item, one row per unit; or one row per bin. Exactly one of the two targets
+# is set. The column order appends the bin at the physical end, as the migration adds it.
 barcode = Table(
     "stock_barcode", metadata,
     Column("id", String(36), primary_key=True),
     Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
     Column("code", String(64), nullable=False),
     Column("kind", String(10), nullable=False),
-    Column("item_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=True),
     Column("unit", String(20), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("bin_id", String(36), nullable=True),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_stock_barcode_item"),
+    ForeignKeyConstraint(["company_id", "bin_id"], ["stock_bin.company_id", "stock_bin.id"],
+                         name="fk_stock_barcode_bin"),
     UniqueConstraint("company_id", "id", name="uq_stock_barcode_company_id"),
     UniqueConstraint("company_id", "code", name="uq_stock_barcode_code"),
     CheckConstraint("kind in ('EAN-13','EAN-8','UPC-A','CODE-39','plain')", name="ck_stock_barcode_kind"),
+    CheckConstraint("(item_id is null) <> (bin_id is null)", name="ck_stock_barcode_target"),
 )
 
 # Item categories: a tree, and an item's places in it. One item may sit in several categories.
@@ -576,9 +584,49 @@ landed_cost_line = Table(
     *_value("stock_landed_cost_line", "sold_share"),
 )
 
+# Bins: named places inside a warehouse. The code is unique in its warehouse; the kind names what the
+# place is for. A bin's quantities live in the table below; its value is computed on read, pro rata from
+# the head, and is never stored. What has no bin is unassigned stock: the head less the bins, computed
+# and never stored.
+BIN_KINDS = ("bin", "shelf", "rack", "cold_room", "stage", "quarantine")
+
+bin = Table(
+    "stock_bin", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("warehouse_id", String(36), nullable=False),
+    Column("code", String(40), nullable=False),
+    Column("kind", String(10), nullable=False, server_default="bin"),
+    Column("active", Boolean, nullable=False, server_default="true"),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_bin_warehouse"),
+    UniqueConstraint("company_id", "id", name="uq_stock_bin_company_id"),
+    UniqueConstraint("warehouse_id", "code", name="uq_stock_bin_code"),
+    CheckConstraint("code <> ''", name="ck_stock_bin_code"),
+    CheckConstraint(f"kind in {BIN_KINDS!r}", name="ck_stock_bin_kind"),
+)
+
+bin_stock = Table(
+    "stock_bin_stock", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("bin_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    ForeignKeyConstraint(["company_id", "bin_id"], ["stock_bin.company_id", "stock_bin.id"],
+                         name="fk_stock_bin_stock_bin"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_bin_stock_item"),
+    UniqueConstraint("company_id", "id", name="uq_stock_bin_stock_company_id"),
+    UniqueConstraint("bin_id", "item_id", name="uq_stock_bin_stock_pair"),
+    CheckConstraint(qty_check("qty"), name="ck_stock_bin_stock_qty"),
+)
+
 TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received, lot, serial,
           request, request_line, move, count_plan, count_line, barcode, category, category_item,
-          reservation, reservation_use, reservation_release, landed_cost, landed_cost_line)
+          reservation, reservation_use, reservation_release, landed_cost, landed_cost_line,
+          bin, bin_stock)
 for _table in TABLES:
     _table.info["owner"] = "stock"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges
@@ -588,3 +636,7 @@ head.info["runtime"] = Runtime(insert=True, update=("last_seq", "qty", "value", 
 warehouse.info["runtime"] = Runtime(insert=True, update=("name", "is_default"))
 # a barcode is added and removed, never changed
 barcode.info["runtime"] = Runtime(insert=True, delete=True)
+# a bin keeps its code and its active mark changeable, and bin stock its quantity; nothing is removed.
+# Listed in a card's read set, so approval locks the bin rows (the runtime UPDATE mark)
+bin.info["runtime"] = Runtime(insert=True, update=("code", "active"))
+bin_stock.info["runtime"] = Runtime(insert=True, update=("qty",))

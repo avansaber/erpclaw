@@ -65,6 +65,7 @@ class Boundaries:
         if "operation_outcome.key" in text: return ResultRows(self.outcome)
         if "approval.read_set_json" in text:
             return ResultRows(scalar=json.dumps([[table, key, "digest"] for table, key in self.read_set]))
+        if "FROM stock_bin" in text: return ResultRows()  # the books hold no bins
         if "account_map.id" in text:
             self.mapping_queries.append(stmt)
             return ResultRows(scalar=["map-inv", "map-loss"])

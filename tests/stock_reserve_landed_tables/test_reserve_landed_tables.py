@@ -260,10 +260,10 @@ def uniques(table) -> set:
 
 
 def test_new_table_policies_uniques_and_company_keys():
-    assert [table.name for table in t.TABLES[19:]] == [
+    assert [table.name for table in t.TABLES[19:24]] == [
         "stock_reservation", "stock_reservation_use", "stock_reservation_release", "stock_landed_cost",
         "stock_landed_cost_line"]
-    for table in t.TABLES[19:]:
+    for table in t.TABLES[19:24]:
         assert table.info["owner"] == "stock", table.name
         policy = table.info["runtime"]
         assert policy.insert, table.name

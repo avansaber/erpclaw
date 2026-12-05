@@ -1,7 +1,7 @@
-"""Stock guards: a receipt that is no longer latest, and a pass-through line.
+"""Stock guards: a receipt that is no longer latest, and a line that names a bin.
 
-Lots are filled already, so the pass-through refusal uses the bin,
-which stock still refuses with stock_field_unsupported before any read."""
+The warehouse has no bins, so stock refuses the bin as unknown before
+anything is written."""
 from __future__ import annotations
 
 import pytest
@@ -31,7 +31,7 @@ def test_cancel_after_a_later_receipt_is_not_latest(books):
     assert refused["code"] == "not_latest"
 
 
-def test_bin_line_is_refused_by_stock_with_nothing_written(books):
+def test_bin_line_is_refused_with_nothing_written(books):
     from erpclaw_core import door
     from erpclaw_core import models as m
 
@@ -44,7 +44,7 @@ def test_bin_line_is_refused_by_stock_with_nothing_written(books):
         "order": number,
         "lines": [{"item": BOARD, "received": "2", "bin": "A-1"}]}, owner)
     assert refused["kind"] == "refusal", refused
-    assert refused["code"] == "stock_field_unsupported"
+    assert refused["code"] == "invalid_field" and refused["field"] == "lines.0.bin"
     with eng.connect() as conn:
         entries_after = conn.execute(select(func.count()).select_from(m.ledger_entry)).scalar()
     assert entries_after == entries_before

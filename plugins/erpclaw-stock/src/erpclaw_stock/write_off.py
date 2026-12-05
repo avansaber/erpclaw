@@ -9,7 +9,9 @@ typing the item. A named lot is taken; none named takes the lots in
 first-expiry order, and an expired lot may be written off. Scans resolve
 through the barcode store, quantities convert through the company units, and
 lots come from the lot store; the stock count shares the warehouse rule and
-the move carrier below.
+the move carrier below. Where bins of the warehouse hold the item, the
+write-off names the bin the goods leave, and the bin's quantity goes down
+with the entry.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ from erpclaw_core.units import stock_quantity
 
 from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
+from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
 from .entry_posting import EntryPostingError, entry_posting_lines
 from .lots import find_lot, lots_on_hand
 from .opening_stock import Number, _warehouse
@@ -83,6 +86,8 @@ class WriteOffStock(Input):
                                description="The serial number of a single unit.")
     unit: str | None = Field(default=None, min_length=1, max_length=20,
                              description="The unit the quantity is in, e.g. box. Leave out for the item's stock unit.")
+    bin: str | None = Field(default=None, min_length=1, max_length=40,
+                            description="The bin the goods leave, only if the owner named one.")
 
 
 @dataclass
@@ -101,6 +106,7 @@ class WriteOffPlan:
     serial: str | None = None
     unit: str | None = None
     unit_qty: Decimal | None = None
+    bin: LineBin | None = None
 
 
 def holder_warehouse(ctx: Ctx, item: dict, said: str | None) -> dict:
@@ -209,6 +215,9 @@ def plan_write_off(ctx: Ctx, inp: WriteOffStock, *, lock: bool = False) -> Write
     for mv in moves:
         carry_move_extras(mv, lot=lot_row, unit=unit, unit_qty=unit_qty)
     move = moves[0]
+    # the head is locked now, so the bins read below cannot move under this write-off
+    place = line_bin(ctx, item["id"], wh["id"], inp.bin, required=True, into=False, field="bin")
+    check_taken(ctx, item["id"], wh["id"], place, sum((mv.qty for mv in moves), Decimal(0)))
     inventory = s._inventory_account_row(ctx, move.pair.account, wh["name"])
     accounts = {inventory["id"]: inventory, counter["id"]: counter}
     try:
@@ -224,6 +233,8 @@ def plan_write_off(ctx: Ctx, inp: WriteOffStock, *, lock: bool = False) -> Write
     for p in {id(mv.pair): mv.pair for mv in moves}.values():
         if p.head is not None:
             rows.add(("stock_head", p.head["id"]))
+    if place is not None:
+        rows.update(place.read_set)
     mode, external = integration.system_of_record(ctx, "accounting")
     codes = {}
     if mode == "external" and lines:
@@ -234,7 +245,8 @@ def plan_write_off(ctx: Ctx, inp: WriteOffStock, *, lock: bool = False) -> Write
             m.account_map.c.account_id.in_(ids)
         )).scalars())
     return WriteOffPlan(when, dict(period), item, move, moves, accounts, lines, sorted(rows), mode, external, codes,
-                        serial=inp.serial.strip() if inp.serial is not None else None, unit=unit, unit_qty=unit_qty)
+                        serial=inp.serial.strip() if inp.serial is not None else None, unit=unit, unit_qty=unit_qty,
+                        bin=place)
 
 
 def preview_write_off(ctx: Ctx, inp: WriteOffStock) -> Preview:
@@ -245,12 +257,14 @@ def preview_write_off(ctx: Ctx, inp: WriteOffStock) -> Preview:
     sh = Shown(ctx.currency)
     sh.title("Write off stock")
     sh.line("Date", f"{plan.date.day} {plan.date:%b %Y}")
+    source = mv.pair.wh["name"] if plan.bin is None else f"bin {plan.bin.code} of {mv.pair.wh['name']}"
+    held = f"{fmt_qty(before)} on hand" if plan.bin is None else \
+        f"{fmt_qty(plan.bin.qty)} in the bin, {fmt_qty(before)} on hand"
     if plan.unit is None:
-        sh.line(plan.item["name"], f"{fmt_qty(total)} {plan.item['unit']} from {mv.pair.wh['name']} "
-                f"({fmt_qty(before)} on hand)")
+        sh.line(at_bin(plan.item["name"], plan.bin), f"{fmt_qty(total)} {plan.item['unit']} from {source} ({held})")
     else:
-        sh.line(plan.item["name"], f"{fmt_qty(plan.unit_qty)} {plan.unit} ({fmt_qty(total)} {plan.item['unit']}) "
-                f"from {mv.pair.wh['name']} ({fmt_qty(before)} on hand)")
+        sh.line(at_bin(plan.item["name"], plan.bin), f"{fmt_qty(plan.unit_qty)} {plan.unit} ({fmt_qty(total)} "
+                f"{plan.item['unit']}) from {source} ({held})")
     tracked = bool(plan.item.get("lot_tracked"))
     for row in plan.moves:
         number = getattr(row, "lot_number", None)
@@ -309,20 +323,23 @@ def commit_write_off(ctx: Ctx, inp: WriteOffStock, key: str) -> Result:
         if plan.unit is not None and "unit" in t.voucher_line.c:
             values["unit"] = plan.unit
             values["unit_qty"] = s.qty_text(plan.unit_qty)
+        if plan.bin is not None:
+            values["bin_id"] = plan.bin.bin_id
         ctx.conn.execute(t.voucher_line.insert().values(**values))
         s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
+    follow(ctx, plan.item["id"], plan.move.pair.wh["id"], plan.bin, -sum((mv.qty for mv in plan.moves), Decimal(0)))
     if plan.lines:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.lines, operation_key=key)
     sh = Shown(ctx.currency)
     total = sum((one.qty for one in plan.moves), Decimal(0))
     amount = sh.amount(sum((one.value for one in plan.moves), Decimal(0)), "value", number)
     no_post = " No ledger posting was needed." if not plan.lines else ""
+    source = plan.move.pair.wh["name"] if plan.bin is None else f"bin {plan.bin.code} of {plan.move.pair.wh['name']}"
     if plan.unit is None:
-        wrote = (f"Wrote off {fmt_qty(total)} {plan.item['unit']} of {plan.item['name']} "
-                 f"from {plan.move.pair.wh['name']}: ")
+        wrote = f"Wrote off {fmt_qty(total)} {plan.item['unit']} of {plan.item['name']} from {source}: "
     else:
         wrote = (f"Wrote off {fmt_qty(plan.unit_qty)} {plan.unit} ({fmt_qty(total)} {plan.item['unit']}) of "
-                 f"{plan.item['name']} from {plan.move.pair.wh['name']}: ")
+                 f"{plan.item['name']} from {source}: ")
     return Result(f"{wrote}{amount} {ctx.currency} at book cost, {number}, dated {plan.date.day} {plan.date:%b %Y}.{no_post}",
                   {"voucher_type": VOUCHER, "voucher_id": voucher_id, "number": number,
                    "posting_date": plan.date.isoformat()}, [amount], sh.amounts)

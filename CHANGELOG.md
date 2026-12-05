@@ -2,6 +2,19 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.4 (2026-12-05)
+
+### Added
+
+- Bins: add bins to a warehouse, rename a bin or mark an empty bin inactive, move stock from one bin to another, and see what each bin holds.
+- Put-away into bins: in a warehouse that has bins, goods received can go straight into a bin, and a stock move, count, count sheet or write-off names the bin of each line when the item is kept in bins. A purchase receipt goes in outside a bin; a bin move then puts it away. A warehouse with no bins works as before.
+- Bin figures stay true: stock that leaves without naming a bin, such as a delivery without a pick list or an invoice that issues stock, takes only the stock that is outside the bins. To send goods that are in a bin, deliver them with a pick list or move them out of the bin first. A cancel or a reversal that would take goods still in a bin is refused in the same way.
+- Pick lists: make a pick list for a sales order (each line with its bin and lot; the lot that expires sooner comes first, and an expired lot is never picked), cancel it, and read it. Making or confirming a pick moves no stock.
+- Confirm a pick and deliver it: confirm what was picked, then deliver the order from the confirmed pick. The delivery takes the goods out of the picked bins, with their lots and serial numbers.
+- Packing: pack the picked goods into packages, each with a barcode of its own if you give one, and read the packing slip.
+- Barcodes and labels: scan barcodes when you confirm a pick or pack it, and get labels for the goods of a receipt or for an item.
+- Documents: the pick list and the packing slip open as text, a web page or a PDF.
+
 ## 3.3.1 (2026-12-05)
 
 ### Fixed

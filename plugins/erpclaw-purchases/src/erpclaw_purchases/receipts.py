@@ -34,7 +34,7 @@ from .progress import (find_order, line_of, line_progress, lock_order, net_rate,
 NAME = "receive_purchase_order"
 VOUCHER = "purchase_receipt"
 
-PASS_FIELDS = ("lot", "serial", "expiry", "unit", "bin", "first_serial", "serial_count")
+PASS_FIELDS = ("lot", "serial", "expiry", "unit", "first_serial", "serial_count")
 
 
 def _decimal_text(value):
@@ -62,7 +62,6 @@ class ReceiptLineInput(ContractInput):
     serial: str | None = Field(default=None, max_length=200, description="The serial, only if said.")
     expiry: dt.date | None = Field(default=None, description="The expiry date, only if said.")
     unit: str | None = Field(default=None, max_length=60, description="The unit, only if said.")
-    bin: str | None = Field(default=None, max_length=60, description="The bin, only if said.")
     first_serial: str | None = Field(default=None, max_length=200, description="The first serial, only if said.")
     serial_count: str | int | None = Field(
         default=None, max_length=40, description="The serial count, only if said.")

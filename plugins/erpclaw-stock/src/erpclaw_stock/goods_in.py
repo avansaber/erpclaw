@@ -3,12 +3,15 @@ calls inside one of its own transactions. Stock never posts for another plugin's
 the stock rows, return the inventory lines, and register the pre-commit comparison; the document's owner posts the
 lines in its own single posting. Receipt lines carry lot, expiry, unit, the serial, the first serial and the serial
 count; return lines carry lot, unit and the serial. A set scan is resolved before the service: it must name the
-line's item, and its unit is the line's when the line names none. Each input already carries bin, a field not in
-ERPClaw yet; a set one is refused, and the service ignores it.
+line's item, and its unit is the line's when the line names none. A receipt line may name a bin of the warehouse it
+goes to, and its goods are put away into it; a return line names the bin its goods leave where bins of the
+warehouse hold the item. The bin's quantity moves with the entry, after the service wrote it, in the same commit;
+the calling plugin declares the bin move among its uses.
 """
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 
 from pydantic import Field
 
@@ -18,6 +21,8 @@ from erpclaw_core.contracts import Service, ServiceModel
 from . import CardRow, LedgerLine, Omitting, OriginalLine
 from . import service
 from .barcodes import scan_line
+from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
+from .lots import convert_quantity
 from .pass_through import refuse_unfilled
 
 LOT_UNIT_FIELDS = ("lot", "expiry", "unit")
@@ -144,32 +149,95 @@ def _return_unit(ctx: Ctx, inp: ReturnOutInput) -> str | None:
     return inp.unit if unit is not None else found["unit"]
 
 
+def _stock_qty(ctx: Ctx, item_id: str, qty: str, unit: str | None) -> Decimal:
+    """A line's quantity in stock units: as said, or converted from its unit as the service converts it."""
+    converted = convert_quantity(ctx, service.company_item(ctx, item_id), qty, unit)
+    return converted.stock_quantity if converted is not None else service.parse_qty(qty)
+
+
+def _bin_row(ctx: Ctx, item_id: str, place: LineBin, after: Decimal, words: str) -> dict:
+    """The card row of a line's bin: what goes in or out, and what the bin holds after."""
+    item = service.company_item(ctx, item_id)
+    held = service.qty_text(after)
+    return {"label": at_bin(item["name"], place), "value": f"{words} bin {place.code}, {held} {item['unit']} there "
+            "after", "figures": [{"text": held, "kind": "quantity"}]}
+
+
+def _put_away(ctx: Ctx, values: list[dict], answered: list[dict]) -> list[tuple[str, str, LineBin, Decimal]]:
+    """Each receipt line's bin, in the warehouse the service sent the line to, with the line's stock quantity; a
+    line with no bin stays unassigned. Each line with a bin gains its card row."""
+    out = []
+    for n, (line, got) in enumerate(zip(values, answered), 1):
+        place = line_bin(ctx, line["item"], got["warehouse"], line.get("bin"), required=False, into=True,
+                         field="bin", line=n)
+        if place is None:
+            continue
+        qty = _stock_qty(ctx, line["item"], line["qty"], line.get("unit"))
+        words = f"{service.qty_text(qty)} put away into"
+        got["card_rows"] = [*got.get("card_rows", []), _bin_row(ctx, line["item"], place, place.qty + qty, words)]
+        out.append((line["item"], got["warehouse"], place, qty))
+    return out
+
+
 def preview_receive(ctx: Ctx, inp: ReceiveInput) -> dict:
     for n, ln in enumerate(inp.lines, 1):
         refuse_unfilled(ln.model_dump(), LOT_UNIT_FIELDS, line=n)
-    out = service.preview_receive(ctx, inp.posting_date, _receive_values(ctx, inp.lines))
-    return {**out, "read_set": _rows(out["read_set"])}
+    values = _receive_values(ctx, inp.lines)
+    out = service.preview_receive(ctx, inp.posting_date, values)
+    rows = {tuple(r) for r in out["read_set"]}
+    for _, _, place, _ in _put_away(ctx, values, out["lines"]):
+        rows.update(place.read_set)
+    return {**out, "read_set": _rows(sorted(rows))}
 
 
 def receive_in(ctx: Ctx, inp: ReceiveInput) -> dict:
     for n, ln in enumerate(inp.lines, 1):
         refuse_unfilled(ln.model_dump(), LOT_UNIT_FIELDS, line=n)
-    return service.receive_in(ctx, inp.voucher_type, inp.voucher, inp.posting_date,
-                              _receive_values(ctx, inp.lines))
+    values = _receive_values(ctx, inp.lines)
+    out = service.receive_in(ctx, inp.voucher_type, inp.voucher, inp.posting_date, values)
+    for item_id, warehouse_id, place, qty in _put_away(ctx, values, out["lines"]):
+        follow(ctx, item_id, warehouse_id, place, qty)
+    return out
+
+
+def _taken_from(ctx: Ctx, inp: ReturnOutInput, unit: str | None) -> tuple[str, str, LineBin | None, Decimal]:
+    """The return's item and warehouse, the bin its goods leave (required where bins of the warehouse hold the
+    item) and its stock quantity; more than the bin holds is refused."""
+    original = service.original_receipt(ctx, inp.original.voucher, inp.original.line, inp.lot, inp.serial)
+    item_id, warehouse_id = original["item_id"], original["warehouse_id"]
+    place = line_bin(ctx, item_id, warehouse_id, inp.bin, required=True, into=False, field="bin")
+    qty = _stock_qty(ctx, item_id, inp.qty, unit)
+    check_taken(ctx, item_id, warehouse_id, place, qty)
+    return item_id, warehouse_id, place, qty
+
+
+def _bin_left(ctx: Ctx, out: dict, item_id: str, place: LineBin | None, qty: Decimal) -> None:
+    if place is not None:
+        out["card_rows"] = [*out.get("card_rows", []),
+                            _bin_row(ctx, item_id, place, place.qty - qty, f"{service.qty_text(qty)} out of")]
 
 
 def preview_return_out(ctx: Ctx, inp: ReturnOutInput) -> dict:
     refuse_unfilled(inp.model_dump(), ("lot", "unit"))
+    unit = _return_unit(ctx, inp)
     out = service.preview_return_out(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty,
-                                     lot=inp.lot, unit=_return_unit(ctx, inp), serial=inp.serial)
-    return {**out, "read_set": _rows(out["read_set"])}
+                                     lot=inp.lot, unit=unit, serial=inp.serial)
+    item_id, _, place, qty = _taken_from(ctx, inp, unit)
+    _bin_left(ctx, out, item_id, place, qty)
+    rows = {tuple(r) for r in out["read_set"]} | set(place.read_set if place is not None else ())
+    return {**out, "read_set": _rows(sorted(rows))}
 
 
 def return_out(ctx: Ctx, inp: ReturnOutInput) -> dict:
     refuse_unfilled(inp.model_dump(), ("lot", "unit"))
-    return service.return_out(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
-                              inp.original.line, inp.qty, lot=inp.lot, unit=_return_unit(ctx, inp),
-                              serial=inp.serial)
+    unit = _return_unit(ctx, inp)
+    out = service.return_out(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
+                             inp.original.line, inp.qty, lot=inp.lot, unit=unit, serial=inp.serial)
+    # the service locked the head and wrote the entry; the bins read now cannot move under this return
+    item_id, warehouse_id, place, qty = _taken_from(ctx, inp, unit)
+    _bin_left(ctx, out, item_id, place, qty)
+    follow(ctx, item_id, warehouse_id, place, -qty)
+    return out
 
 
 PREVIEW_RECEIVE = Service("preview_receive", "read", ReceiveInput, PreviewReceiveOut, preview_receive)

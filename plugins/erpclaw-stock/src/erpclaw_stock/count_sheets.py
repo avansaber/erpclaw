@@ -5,7 +5,10 @@ compares it with what the books hold now in the plan's warehouse, and posts
 each difference at book cost, as a physical count does. A gain where the
 books hold none takes the line's rate. Lines of the plan that were not
 counted post nothing; the entry still closes the plan. When nothing differs,
-the card posts nothing and still closes the plan.
+the card posts nothing and still closes the plan. The plan freezes the
+warehouse; where bins of the warehouse hold an item, a line counts one bin:
+its books are the bin's quantity now, and the bin's quantity moves with the
+difference.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ from erpclaw_core.money import fmt_qty
 
 from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
+from .bin_rule import LineBin, at_bin, follow, line_bin
 from .count_plans import find_count_plan
 from .count_stock import next_stock_count_number
 from .entry_posting import EntryPostingError, entry_posting_lines
@@ -64,6 +68,8 @@ class CountSheetLine(Input):
     scan: str | None = Field(default=None, min_length=1, max_length=64)
     lot: str | None = Field(default=None, min_length=1, max_length=60)
     unit: str | None = Field(default=None, min_length=1, max_length=20)
+    bin: str | None = Field(default=None, min_length=1, max_length=40,
+                            description="The bin counted, only if the owner named one.")
     quantity: SheetCounted
     rate: Number | None = None
 
@@ -99,6 +105,8 @@ class SheetObservation:
     supplied_rate: Decimal | None
     planned_qty: Decimal | None
     planned_seq: int | None
+    bin: LineBin | None = None  # the counted bin, None where the line counts the warehouse
+    warehouse_qty: Decimal | None = None  # the warehouse's books before the difference
 
 
 @dataclass
@@ -372,18 +380,22 @@ def _same_head(first: s.Pair, later: s.Pair) -> None:
 
 def _count_one(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot_id: str | None,
                counted_stock: Decimal, counted_unit: Decimal | None, rate: Decimal | None,
-               unit: str | None, number: int, when: dt.date, index: int, lock: bool) -> SheetObservation:
-    """One sheet line in the plan's warehouse, with the physical count's math."""
+               unit: str | None, number: int, when: dt.date, index: int, lock: bool,
+               bin_said: str | None = None) -> SheetObservation:
+    """One sheet line in the plan's warehouse, with the physical count's math. A line with a bin counts the bin:
+    its books are what the bin holds now."""
+    pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
+    # the head is locked now, so the bins read below cannot move under this count
+    place = line_bin(ctx, item["id"], warehouse["id"], bin_said, required=True, into=True,
+                     field=f"lines.{index}.bin")
+    books_qty, warehouse_qty = (pair.qty if place is None else place.qty), pair.qty
     if _serial_marked(item):
-        pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
-        if counted_stock != pair.qty:
+        if counted_stock != books_qty:
             raise Refusal(f"{item['name']} is tracked by serial number: write off or receive each serial "
                           "number instead.", "serial_count_unsupported", field=f"lines.{index}.quantity")
-        return SheetObservation(number, item, lot_id, None, unit, pair, pair.qty, counted_stock,
-                                counted_unit, ZERO, None, None, rate, None, None)
-    pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
-    books_qty = pair.qty
-    difference = counted_stock - pair.qty
+        return SheetObservation(number, item, lot_id, None, unit, pair, books_qty, counted_stock,
+                                counted_unit, ZERO, None, None, rate, None, None, place, warehouse_qty)
+    difference = counted_stock - books_qty
     move, rate_used = None, None
     if difference < 0:
         [move] = s._issue_moves(ctx, [{"item": item["id"], "warehouse": warehouse["id"],
@@ -422,7 +434,7 @@ def _count_one(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot_id: str |
             s._apply(pair, move)
     _attach_lot_unit(move, lot_id, unit, counted_unit)
     return SheetObservation(number, item, lot_id, None, unit, pair, books_qty, counted_stock,
-                            counted_unit, difference, move, rate_used, rate, None, None)
+                            counted_unit, difference, move, rate_used, rate, None, None, place, warehouse_qty)
 
 
 def _attach_lot_unit(move: s.Move | None, lot_id: str | None, unit: str | None,
@@ -447,10 +459,10 @@ def _attach_lot_unit(move: s.Move | None, lot_id: str | None, unit: str | None,
             pass
 
 
-def _lot_label(item_name: str, lot_number: str | None) -> str:
+def _lot_label(item_name: str, lot_number: str | None, place: LineBin | None = None) -> str:
     if lot_number:
-        return f"{item_name} lot {lot_number}"
-    return item_name
+        return at_bin(f"{item_name} lot {lot_number}", place)
+    return at_bin(item_name, place)
 
 
 def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetPlan:
@@ -496,13 +508,15 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
             else:
                 text = (f"{item['name']} appears twice in that count sheet; "
                         "give one figure for it.")
+            if line.bin is not None:
+                text += " A sheet takes one bin of an item; count its other bins with a stock count."
             raise Refusal(text, "count_duplicate")
         seen.add(key)
         counted_stock = _to_stock_qty(ctx, item, line.quantity, unit, index)
         counted_unit = line.quantity if unit is not None else None
         number = index + 1
         row = _count_one(ctx, pairs, item, warehouse, lot_id, counted_stock, counted_unit,
-                         line.rate, unit, number, when, index, lock)
+                         line.rate, unit, number, when, index, lock, bin_said=line.bin)
         row.lot_number = lot_number
         match = None
         for cand in planned:
@@ -519,6 +533,8 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
                      ("stock_warehouse", warehouse["id"]), ("account", row.pair.account)})
         if row.pair.head is not None:
             rows.add(("stock_head", row.pair.head["id"]))
+        if row.bin is not None:
+            rows.update(row.bin.read_set)
         if row.move is not None:
             accounts[row.pair.account] = s._inventory_account_row(ctx, row.pair.account,
                                                                   warehouse["name"])
@@ -528,8 +544,9 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
         if row.planned_qty is not None and row.planned_seq is not None:
             current = row.pair.head["last_seq"] if row.pair.head is not None else 0
             if current != row.planned_seq:
+                books_now = row.books_qty if row.bin is None else row.warehouse_qty
                 warnings.append(f"{row.item['name']} moved since the plan: planned "
-                                f"{fmt_qty(row.planned_qty)}, books now {fmt_qty(row.books_qty)}.")
+                                f"{fmt_qty(row.planned_qty)}, books now {fmt_qty(books_now)}.")
     matched = set()
     for row in observations:
         for cand in planned:
@@ -625,7 +642,7 @@ def preview_sheet(ctx: Ctx, inp: RecordCountSheet) -> Preview:
     matched = [row for row in plan.observations if row.move is None]
     shown = [row for row in plan.observations if row.move is not None] if fold else plan.observations
     for row in shown:
-        label = _lot_label(row.item["name"], row.lot_number)
+        label = _lot_label(row.item["name"], row.lot_number, row.bin)
         books_text = _quantity_text(row.books_qty)
         counted_text = _quantity_text(row.counted)
         diff_text = _quantity_text(row.difference)
@@ -650,7 +667,7 @@ def preview_sheet(ctx: Ctx, inp: RecordCountSheet) -> Preview:
     for row in plan.observations:
         if row.move is None:
             continue
-        label = f"Difference {_lot_label(row.item['name'], row.lot_number)}"
+        label = f"Difference {_lot_label(row.item['name'], row.lot_number, row.bin)}"
         text = f"{sh.amount(row.move.value)} {ctx.currency}{_difference_words(row, ctx.currency, sh)}"
         sh.line(label, text)
     if plan.moves:
@@ -715,8 +732,11 @@ def commit_sheet(ctx: Ctx, inp: RecordCountSheet, key: str) -> Result:
             line_values["unit"] = row.unit_name
         if _has_column(t.voucher_line, "unit_qty"):
             line_values["unit_qty"] = s.qty_text(row.counted_unit_qty) if row.counted_unit_qty is not None else None
+        if row.bin is not None:
+            line_values["bin_id"] = row.bin.bin_id
         ctx.conn.execute(t.voucher_line.insert().values(**line_values))
         s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
+        follow(ctx, row.item["id"], row.pair.wh["id"], row.bin, row.difference)
     if plan.lines:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.lines, operation_key=key)
     sh = Shown(ctx.currency)

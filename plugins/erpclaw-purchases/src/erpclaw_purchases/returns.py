@@ -55,7 +55,6 @@ class ReturnLineInput(Input):
     lot: str | None = Field(default=None, max_length=200, description="The lot, if the owner named one.")
     serial: str | None = Field(default=None, max_length=200, description="The serial, if the owner named one.")
     unit: str | None = Field(default=None, max_length=200, description="The unit, if the owner named one.")
-    bin: str | None = Field(default=None, max_length=200, description="The bin, if the owner named one.")
     scan: str | None = Field(default=None, max_length=200, description="The scan, if the owner named one.")
 
     @model_validator(mode="after")
@@ -160,7 +159,7 @@ def _request(ctx: Ctx, inp: ReturnToSupplierInput) -> ReturnRequest:
     for pos, entry in enumerate(inp.lines):
         qty = _parse_qty(entry.quantity, f"lines.{pos}.quantity")
         extra = {k: v for k, v in (("lot", entry.lot), ("serial", entry.serial), ("unit", entry.unit),
-                                           ("bin", entry.bin), ("scan", entry.scan)) if v is not None}
+                                           ("scan", entry.scan)) if v is not None}
         if entry.line is not None:
             hit = [ln for ln in lines if ln["line_no"] == entry.line]
             if not hit:
