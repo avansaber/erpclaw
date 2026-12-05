@@ -41,8 +41,8 @@ log = logging.getLogger(__name__)
 
 # The plugin interface this engine offers: the manifest schema (with services, uses and the declarations), the
 # loader's refusals, Contract's fields, the service declaration and registration, call_service and
-# Ctx.register_check. The names it freezes are on the contract page (core/plugin_contract.md) and in
-# tests/contracts/plugin/v5/; a change that breaks a plugin is a new version.
+# Ctx.register_check. The names it freezes are in tests/contracts/plugin/v5/; a change that breaks a plugin is a
+# new version.
 PLUGIN_CONTRACT = "plugin/5"
 GROUP = "erpclaw.plugins"
 MESSAGE_SLOTS = {"deliver_message", "send_message"}

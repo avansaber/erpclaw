@@ -17,11 +17,12 @@ from erpclaw_core.manifest import DIGEST_OPTIONAL, ServiceDecl
 from erpclaw_core.plugins import REGISTRY, Plugin, PluginRefused, Registry, _check_set, owed_sources
 
 ENGINE = Path(__file__).resolve().parents[2]
-CORE_BACKSTOP = ENGINE / "packages/erpclaw-core/src/erpclaw_core/migrations/versions/0034_bill_reversal_source.py"
+PAYABLE_BACKSTOP = ENGINE / ("plugins/erpclaw-purchases/src/erpclaw_purchases/migrations/versions/"
+                                 "purchases_0005_orders_receipts.py")
 SALES_BACKSTOP = ENGINE / "plugins/erpclaw-sales/src/erpclaw_sales/migrations/versions/sales_0005_discount.py"
 
 PAYABLE = {"opening", "stock_goods_received", "stock_goods_received:reversal", "supplier_payment",
-           "supplier_payment:reversal", "supplier_bill", "supplier_bill:reversal"}
+           "supplier_payment:reversal", "supplier_bill", "supplier_bill:reversal", "supplier_credit"}
 ITEMS = {"stock_goods_received", "opening", "supplier_bill"}
 RECEIVABLE = {"opening", "sales_invoice", "sales_payment", "sales_payment:reversal", "sales_credit_note",
               "sales_invoice:reversal", "sales_discount", "sales_write_off", "sales_refund"}
@@ -47,7 +48,8 @@ def test_each_owner_declares_the_lists_the_engine_held():
     assert _by_owner("payable") == {
         "core": {("opening", True), ("supplier_payment", False), ("supplier_payment:reversal", False)},
         "stock": {("stock_goods_received", True), ("stock_goods_received:reversal", False)},
-        "purchases": {("supplier_bill", True), ("supplier_bill:reversal", False)}}
+        "purchases": {("supplier_bill", True), ("supplier_bill:reversal", False),
+                      ("supplier_credit", False)}}
     assert _by_owner("receivable") == {
         "core": {("opening", False)},
         "sales": {(v, False) for v in ("sales_invoice", "sales_invoice:reversal", "sales_payment",
@@ -76,7 +78,7 @@ def test_a_registry_bound_for_one_contract_leaves_the_declared_lists_whole(monke
 
 
 def test_the_database_backstops_hold_the_same_types_beside_the_opening_rule():
-    assert _backstop(CORE_BACKSTOP, "erpclaw_payable_source") == PAYABLE - {"opening"}
+    assert _backstop(PAYABLE_BACKSTOP, "erpclaw_payable_source") == PAYABLE - {"opening"}
     assert _backstop(SALES_BACKSTOP, "erpclaw_receivable_source") == RECEIVABLE - {"opening"}
 
 

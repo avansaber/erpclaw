@@ -39,7 +39,9 @@
             "warehouse": "@wh:main",
             "name": "Main Warehouse",
             "qty": "0",
-            "value": "0.00"
+            "value": "0.00",
+            "reserved": "0",
+            "available": "0"
           }
         ]
       }

@@ -136,6 +136,7 @@ class PaymentPlan:
     functional_owed_after: Decimal | None = None
     exchange: dict | None = None
     books: str = ""
+    skipped: tuple[Item, ...] = ()
 
     def posting_lines(self) -> list[ledger.Line]:
         if self.rate is None:
@@ -413,9 +414,11 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
         prior.append(PriorAllocation(allocation["id"], payment["id"], amount, payment["status"]))
         dependencies.update({("supplier_payment_allocation", allocation["id"]),
                              ("supplier_payment", payment["id"])})
-    if original - _sum(ctx, live, item_currency) != outstanding:
+    # What the item still owes is its original less its live payments and less what supplier credits took off it.
+    credit, functional_credit = payables.credited(ctx, key, item_currency)
+    if original - _sum(ctx, live, item_currency) - credit != outstanding:
         raise Refusal("A delivery's outstanding amount does not match its stored live allocations.", "payment_source")
-    if functional_original - _sum(ctx, live_functional) != functional_outstanding:
+    if functional_original - _sum(ctx, live_functional) - functional_credit != functional_outstanding:
         raise Refusal("A delivery's outstanding amount does not match its stored live allocations.", "payment_source")
     return Item(key, source, number, when, original, outstanding, posting["id"], line["account_id"], tuple(prior),
                 row["source_type"], row.get("opening_sequence") or 0, item_currency, rate_value,
@@ -488,6 +491,7 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
         history_count += len(item.prior_allocations)
         items.append(item)
     items.sort(key=lambda item: (item.posting_date, item.source_number, item.opening_sequence, item.id))
+    held_ids = {row["id"] for row in rows if payables.is_held(row, paid_on)}
     eligible = [item for item in items if item.posting_date <= paid_on]
     if not eligible:
         raise Refusal(f"{supplier['name']}'s deliveries are all dated after {paid_on.isoformat()}, the payment's "
@@ -513,6 +517,19 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
     if amount > total:
         raise Refusal(f"{supplier['name']} is owed {fmt(total, payment_currency)}; the payment is "
                       f"{fmt(amount, payment_currency)}. Pay what is owed, or less.", "payment_above_owed")
+    held_in = [item for item in items_in if item.id in held_ids]
+    if held_in and len(held_in) == len(items_in):
+        numbers = ", ".join(item.source_number for item in held_in)
+        raise Refusal(f"Every open bill of {supplier['name']} is on hold: {numbers}. Release one first.",
+                      "bills_on_hold", next_action="release_bill")
+    unheld = _sum(ctx, (item.outstanding for item in items_in if item.id not in held_ids), payment_currency)
+    if held_in and amount > unheld:
+        names = ", ".join(item.source_number for item in held_in)
+        waiting = f"{names} is on hold." if len(held_in) == 1 else f"{names} are on hold."
+        raise Refusal(f"{supplier['name']} is owed {fmt(total, payment_currency)}, of which "
+                      f"{fmt(unheld, payment_currency)} is not on hold; the payment is "
+                      f"{fmt(amount, payment_currency)}. {waiting}", "payment_above_unheld",
+                      next_action="release_bill")
     upto = _sum(ctx, (item.outstanding for item in eligible_in), payment_currency)
     if amount > upto:
         raise Refusal(f"{supplier['name']} is owed {fmt(upto, payment_currency)} for deliveries up to "
@@ -520,6 +537,8 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
                       "payment_above_eligible")
     left, allocations = amount, []
     for item in eligible_in:
+        if item.id in held_ids:
+            continue
         if left == 0:
             break
         take = min(left, item.outstanding)
@@ -588,7 +607,8 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
     plan = PaymentPlan(request, supplier, bank, payable, amount, total, upto, total - amount, tuple(items),
                        tuple(allocations), tuple(sorted(dependencies)), mode, external, codes,
                        payment_currency, rate, rate_spelling, rate_date, custom,
-                       functional_amount, functional_owed_after, exchange, ctx.currency)
+                       functional_amount, functional_owed_after, exchange, ctx.currency,
+                       skipped=tuple(held_in))
     ledger.check_post(ctx, paid_on, PAYMENT, None, plan.posting_lines())
     return plan
 
@@ -619,6 +639,8 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
             sh.line(f"Applied to {allocation.item.source_number}",
                     f"{sh.amount(allocation.amount)} of {sh.amount(allocation.item.outstanding)} owed; "
                     f"{sh.amount(allocation.outstanding_after)} remains")
+        for skipped in plan.skipped:
+            sh.line(f"Skipped {skipped.source_number}", sh.amount(skipped.outstanding))
         sh.line("Total still owed", sh.amount(plan.owed_after))
     else:
         for allocation in plan.allocations:
@@ -641,6 +663,11 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
                     sh.line("Exchange loss", f"{sh.amount(gain)} {ctx.currency}")
                 else:
                     sh.line("Exchange gain", f"{sh.amount(-gain)} {ctx.currency}")
+        for skipped in plan.skipped:
+            out_foreign = fmt(skipped.outstanding, plan.currency)
+            out_functional = sh.amount(skipped.functional_outstanding or Decimal(0))
+            sh.line(f"Skipped {skipped.source_number}",
+                    f"{out_foreign} {plan.currency} = {out_functional} {ctx.currency}")
         foreign_owed = fmt(plan.owed_after, plan.currency)
         functional_owed = sh.amount(plan.functional_owed_after or Decimal(0))
         sh.line("Total still owed", f"{foreign_owed} {plan.currency} = {functional_owed} {ctx.currency}")

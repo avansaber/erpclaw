@@ -22,6 +22,7 @@ from .codes import ensure_unique_code, next_code, peek_code
 from .common import Ctx, Refusal, audit
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
 from .masters import _near, _norm, _same_name, create_item, find_item
+from .money import fmt_qty
 from .party_contracts import ListMasters
 from .plugins import call_service
 
@@ -495,6 +496,25 @@ def _item_display(item: dict) -> str:
     return item.get("name") or ""
 
 
+def _refuse_tracking_with_stock(ctx: Ctx, row: dict, marks: list[str]) -> None:
+    """Refuses switching a tracking mark on while the item holds stock: the units already on hand came in with no
+    serial number or lot, so the mark would claim what they do not carry. The core asks the stock plugin's on-hand
+    read; with no stock plugin in these books, or an item it does not keep, the switch goes on as before."""
+    if not marks:
+        return
+    try:
+        held = call_service(ctx, "core", "stock.stock_on_hand", {"item": row["id"]})["warehouses"]
+    except Refusal as rf:
+        if rf.code in ("plugin_not_enabled", "not_stock_item"):
+            return
+        raise
+    on_hand = sum((Decimal(w["qty"]) for w in held), Decimal(0))
+    if on_hand > 0:
+        qty = fmt_qty(on_hand)
+        raise Refusal(f"{row['name']} has {qty} on hand, so it cannot start tracking {' and '.join(marks)}. "
+                      "Move or count the stock out first.", "tracking_with_stock", item=row["name"], on_hand=qty)
+
+
 def _change_item_plan(ctx: Ctx, inp: ChangeItem) -> tuple[dict, dict, dict | None, dict | None]:
     """The item row, the changed columns with their new values, a near name for a rename, and the new
     replacement row when one is named. ``changes['code']`` is ``AUTO`` when the next code is wanted."""
@@ -597,6 +617,9 @@ def _change_item_plan(ctx: Ctx, inp: ChangeItem) -> tuple[dict, dict, dict | Non
             and new_shelf is not None and new_min > new_shelf:
         raise Refusal("min_shelf_life_days: must not be above shelf life.", "invalid_field",
                       field="min_shelf_life_days")
+    _refuse_tracking_with_stock(ctx, row, [what for what, on in (("serial numbers", new_serial and not old_serial),
+                                                                 ("lots", new_lot_tracked and not old_lot_tracked))
+                                           if on])
     if new_lot_tracked != old_lot_tracked:
         changes["lot_tracked"] = new_lot_tracked
     if new_lot_required != old_lot_required:

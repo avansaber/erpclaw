@@ -2,6 +2,8 @@
 
 The original posting, never today's counter-account role, owns its reversal.
 No numbering, replacement voucher, schema extension or generic COGS inference.
+A move's cancel shows the move's own lines, each going back from the target
+to the source at the value it moved with.
 """
 from __future__ import annotations
 
@@ -22,14 +24,16 @@ from erpclaw_core.money import fmt_qty
 from . import service as s, tables as t
 
 NAME = "cancel_stock_movement"
-KINDS = {"opening": "stock_opening", "count": "stock_count", "write_off": "stock_write_off"}
-LABELS = {"opening": "opening stock", "count": "stock count", "write_off": "stock write-off"}
+KINDS = {"opening": "stock_opening", "count": "stock_count", "write_off": "stock_write_off", "move": "stock_move"}
+LABELS = {"opening": "opening stock", "count": "stock count", "write_off": "stock write-off", "move": "stock move"}
 ZERO = Decimal(0)
 
 
 class CancelStockMovement(Input):
     document: str = Field(min_length=1, max_length=40)
-    date: dt.date  # the owner's reversal date, never inferred from the original
+    date: dt.date | None = Field(
+        default=None, description="The reversal date from the owner's words; left out, today. "
+                                  "Never taken from the original.")
 
 
 @dataclass
@@ -46,6 +50,7 @@ class CancellationPlan:
     mode: str
     external: str | None
     codes: dict[str, str]
+    move: dict | None = None  # a move's own row: its source and target
 
 
 def plan_cancellation(ctx: Ctx, inp: CancelStockMovement, *, lock: bool = False) -> CancellationPlan:
@@ -60,14 +65,21 @@ def plan_cancellation(ctx: Ctx, inp: CancelStockMovement, *, lock: bool = False)
         raise Refusal("Reverse that delivery with reverse goods received, so its settlement is reversed with it.",
                       "goods_received_reversal_required")
     if kind not in KINDS:
-        raise Refusal("Only an opening stock, stock count or stock write-off is cancelled here.", "stock_cancel_kind")
-    if inp.date < voucher["posting_date"]:
+        raise Refusal("Only an opening stock, stock count, stock write-off or stock move is cancelled here.",
+                      "stock_cancel_kind")
+    when = inp.date or ctx.today
+    if when < voucher["posting_date"]:
         raise Refusal("A reversal cannot be dated before the document it reverses.", "reversal_before_original")
-    period = ledger.open_period(ctx, inp.date)
+    period = ledger.open_period(ctx, when)
     vtype = KINDS[kind]
     try:
-        moves = s._reverse_moves(ctx, vtype, voucher["id"], inp.date, lock=lock)
+        moves = s._reverse_moves(ctx, vtype, voucher["id"], when, lock=lock)
     except Refusal as exc:
+        if kind == "move" and exc.code == "already_reversed":
+            raise Refusal(f"{voucher['number']} is already cancelled.", "already_cancelled") from None
+        if kind == "move" and exc.code == "not_latest":
+            raise Refusal("Stock has moved since this move; move it back instead.", "not_latest",
+                          **{k: v for k, v in exc.data.items() if k != "points_to"}) from None
         if exc.code == "not_latest":
             raise Refusal(f"Stock has moved since this {LABELS[kind]}; make a new count to correct it.",
                           "not_latest", **{k: v for k, v in exc.data.items() if k != "points_to"}) from None
@@ -82,7 +94,7 @@ def plan_cancellation(ctx: Ctx, inp: CancelStockMovement, *, lock: bool = False)
         # gross original lines. Only individually zero-valued moves need none.
         raise Refusal("That stock document moved value but its original posting is missing; "
                       "the books need checking before it can be cancelled.", "stock_posting_missing")
-    lines = ledger.check_reverse(ctx, posting["id"], inp.date) if posting is not None else []
+    lines = ledger.check_reverse(ctx, posting["id"], when) if posting is not None else []
     rows = {("company", ctx.company_id), ("stock_voucher", voucher["id"]),
             ("fiscal_year", period["fiscal_year_id"]), ("fiscal_period", period["id"])}
     items, accounts = {}, {}
@@ -118,8 +130,36 @@ def plan_cancellation(ctx: Ctx, inp: CancelStockMovement, *, lock: bool = False)
             m.account_map.c.company_id == ctx.company_id, m.account_map.c.external_system == external,
             m.account_map.c.account_id.in_(ids)
         )).scalars())
-    return CancellationPlan(voucher, vtype, inp.date, moves, posting, lines, items, accounts,
-                            sorted(rows), mode, external, codes)
+    move = None
+    if kind == "move":
+        move = dict(ctx.conn.execute(select(t.move).where(
+            t.move.c.company_id == ctx.company_id, t.move.c.voucher_id == voucher["id"])).mappings().one())
+    return CancellationPlan(voucher, vtype, when, moves, posting, lines, items, accounts,
+                            sorted(rows), mode, external, codes, move)
+
+
+def _back(plan: CancellationPlan) -> dict[int, list[s.Move]]:
+    """A move's lines as its cancel returns them: by line, the mirrors that bring the goods back to the source."""
+    back: dict[int, list[s.Move]] = {}
+    for mv in plan.moves:
+        if mv.direction == "in":
+            back.setdefault(mv.line_no, []).append(mv)
+    return dict(sorted(back.items()))
+
+
+def _move_lines(ctx: Ctx, sh: Shown, plan: CancellationPlan) -> None:
+    """A move's cancel in the move's shape: one line for each of its lines, then the total."""
+    source = s.warehouse(ctx, plan.move["source_warehouse_id"])["name"]
+    target = s.warehouse(ctx, plan.move["target_warehouse_id"])["name"]
+    total = ZERO
+    for returning in _back(plan).values():
+        item = plan.items[returning[0].pair.item["item_id"]]
+        qty = sum((mv.qty for mv in returning), ZERO)
+        value = sum((mv.value for mv in returning), ZERO)
+        total += value
+        sh.line(item["name"], f"{sh.quantity(fmt_qty(qty))} {item['unit']} back from {target} to {source}: "
+                f"{sh.amount(value)} {ctx.currency}")
+    sh.line("Total", f"{sh.amount(total)} {ctx.currency}")
 
 
 def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
@@ -129,12 +169,15 @@ def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
     original_date = plan.voucher["posting_date"]
     sh.line("Original date", f"{original_date.day} {original_date:%b %Y}")
     sh.line("Reversal date", f"{plan.date.day} {plan.date:%b %Y}")
-    for mv in plan.moves:
-        item = plan.items[mv.pair.item["item_id"]]
-        action = "restore" if mv.direction == "in" else "remove"
-        sh.line(item["name"], f"{mv.pair.wh['name']}: {action} {fmt_qty(mv.qty)} {item['unit']}, "
-                f"value {sh.amount(mv.value)} {ctx.currency}; afterward {fmt_qty(mv.qty_after)} {item['unit']}, "
-                f"value {sh.amount(mv.value_after)} {ctx.currency}")
+    if plan.move is not None:
+        _move_lines(ctx, sh, plan)
+    else:
+        for mv in plan.moves:
+            item = plan.items[mv.pair.item["item_id"]]
+            action = "restore" if mv.direction == "in" else "remove"
+            sh.line(item["name"], f"{mv.pair.wh['name']}: {action} {fmt_qty(mv.qty)} {item['unit']}, "
+                    f"value {sh.amount(mv.value)} {ctx.currency}; afterward {fmt_qty(mv.qty_after)} {item['unit']}, "
+                    f"value {sh.amount(mv.value_after)} {ctx.currency}")
     if not plan.lines:
         sh.line("Accounting destination", "No ledger posting")
         sh.book("The original stock movements had zero book cost; no ledger posting is reversed.")
@@ -147,6 +190,9 @@ def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
             mapped = f" (external account {plan.codes[line.account_id]})" if plan.mode == "external" else ""
             sh.book(f"{account['number']} {account['name']}{mapped}: {side} {sh.amount(value)} {ctx.currency}")
     sh.line("Original document", "Kept unchanged; linked reversal entries record this cancellation.")
+    if inp.date is None:
+        iso = plan.date.isoformat()
+        sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
     return Preview(card, token)
@@ -174,7 +220,8 @@ def commit_cancellation(ctx: Ctx, inp: CancelStockMovement, key: str) -> Result:
     if plan.posting is not None:
         ledger.reverse(ctx, plan.posting["id"], plan.date)
     sh = Shown(ctx.currency)
-    amount = sh.amount(sum((mv.value for mv in plan.moves), ZERO), "value", plan.voucher["number"])
+    returned = plan.moves if plan.move is None else [mv for mv in plan.moves if mv.direction == "in"]
+    amount = sh.amount(sum((mv.value for mv in returned), ZERO), "value", plan.voucher["number"])
     return Result(f"Cancelled {plan.voucher['number']} with reversal entries dated {plan.date.day} {plan.date:%b %Y}; "
                   f"{amount} {ctx.currency} of stock value is reversed.",
                   {"voucher_type": reversal_type, "voucher_id": vid, "number": plan.voucher["number"],
@@ -194,6 +241,6 @@ def find_cancellation(ctx: Ctx, key: str) -> Result | None:
                   [Amount(**a) for a in result.get("amounts", [])])
 
 
-CONTRACT = WriteContract(NAME, "stock", "write", "Cancel an opening stock, stock count or stock write-off at its original value.",
+CONTRACT = WriteContract(NAME, "stock", "write", "Cancel an opening stock, stock count, stock write-off or stock move at its original value.",
     CancelStockMovement, preview=preview_cancellation, commit=commit_cancellation, find_by_operation_key=find_cancellation,
     read_set=cancellation_read_set, planned=None, amounts=("value",), moves_money=True)

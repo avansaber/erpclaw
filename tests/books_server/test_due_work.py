@@ -190,12 +190,22 @@ def test_past_hour_without_company():
 
 def test_collect_calls_registered_services_and_writes_nothing(engine, monkeypatch):
     _both_due(engine, monkeypatch)
-    assert [name for name, _ in due_work.due_work_services()] == ["sales.back_ordered_lines", "sales.due_work"]
+    assert [name for name, _ in due_work.due_work_services()] == [
+        "bank_feeds.due_work", "payments.due_work", "purchases.due_work", "purchases.reorder_due_work",
+        "sales.back_ordered_lines", "sales.due_work"]
     before, approvals_before = picture(engine), _approvals(engine)
     collected = due_work.collect(engine, date(2026, 12, 4))
     assert collected == {
         "total": 4,
-        "services": [{"service": "sales.back_ordered_lines", "count": 0, "summary": ""},
+        "services": [{"service": "bank_feeds.due_work", "count": 0,
+                      "summary": "No bank lines to import."},
+                     {"service": "payments.due_work", "count": 0,
+                      "summary": "No payment results to post."},
+                     {"service": "purchases.due_work", "count": 0,
+                      "summary": "No purchase work is due."},
+                     {"service": "purchases.reorder_due_work", "count": 0,
+                      "summary": "No items sit at or under their reorder level."},
+                     {"service": "sales.back_ordered_lines", "count": 0, "summary": ""},
                      {"service": "sales.due_work", "count": 4,
                       "summary": "3 recurring invoices and 1 payment reminder are due."}]}
     assert changed(before, picture(engine)) == {}

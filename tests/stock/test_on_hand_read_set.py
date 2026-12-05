@@ -8,8 +8,9 @@ def test_on_hand_includes_stock_item_read_set(monkeypatch):
     ctx = SimpleNamespace(currency="USD")
     monkeypatch.setattr(service, "stock_item", lambda ctx, item: {"id": "stock-item-id"})
     monkeypatch.setattr(service, "warehouse", lambda ctx, wh: {"id": wh, "name": "Main"})
-    monkeypatch.setattr(service, "on_hand", lambda ctx, item, wh: (0, 0))
-    monkeypatch.setattr(service, "head", lambda ctx, item, wh: None)
+    monkeypatch.setattr(service, "stock_heads", lambda ctx, item, wh: [])
+    monkeypatch.setattr("erpclaw_stock.reservations.free_quantity",
+                        lambda ctx, item, wh=None: {"warehouses": [], "read_set": []})
     result = service.stock_on_hand(ctx, "item-id", "warehouse-id")
     assert result["read_set"] == [["stock_item", "stock-item-id"]]
 

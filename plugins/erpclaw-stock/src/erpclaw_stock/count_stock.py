@@ -3,6 +3,12 @@
 Every observation is retained in the approved card/args and every counted head
 in its read set. Only differences become movement/voucher rows; line numbers
 retain their original positions. No zero direction or schema extension is used.
+
+A line may name a lot, a unit or a scan instead of only typing the item. The
+counted figure and the rate are in the line's unit; the difference is in stock
+units. Each line of a lot-tracked item counts one lot or the untracked rest; a
+difference on a serial-tracked item is refused. The count sheet reuses the one
+count line below.
 """
 from __future__ import annotations
 
@@ -22,12 +28,15 @@ from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.numbering import next_number
+from erpclaw_core.units import stock_quantity
 
 from . import service as s, tables as t
+from .barcodes import resolve_barcode, scan_line
 from .entry_posting import EntryPostingError, entry_posting_lines
+from .lots import find_lot, lots_on_hand
 from .opening_stock import Number
-from .valuation import _rounded
-from .write_off import holder_warehouse
+from .valuation import _rounded, receipt_value
+from .write_off import carry_move_extras, holder_warehouse
 
 NAME = "record_stock_count"
 VOUCHER = "stock_count"
@@ -50,10 +59,17 @@ Counted = Annotated[Decimal, BeforeValidator(_counted)]
 
 
 class CountLine(Input):
-    item: str = Field(min_length=1, max_length=200)
+    item: str | None = Field(default=None, min_length=1, max_length=200)
     warehouse: str | None = Field(default=None, min_length=1, max_length=140)
     counted: Counted
     rate: Number | None = None
+    scan: str | None = Field(default=None, min_length=1, max_length=64,
+                             description="The barcode text scanned for this line.")
+    lot: str | None = Field(default=None, min_length=1, max_length=60,
+                            description="The lot or batch number on the goods, only if the owner named one.")
+    unit: str | None = Field(default=None, min_length=1, max_length=20,
+                             description="The unit the counted figure and the rate are in, e.g. box. "
+                                         "Leave out for the item's stock unit.")
 
 
 class RecordStockCount(Input):
@@ -67,11 +83,14 @@ class CountObservation:
     item: dict
     pair: s.Pair
     books_qty: Decimal
-    counted: Decimal
+    counted: Decimal  # in stock units; `unit_qty` keeps the figure as said
     difference: Decimal
     move: s.Move | None
     rate_used: Decimal | None
     supplied_rate: Decimal | None
+    lot: dict | None = None  # the counted lot row, None for the rest or an untracked item
+    unit: str | None = None  # the line's unit, None for the stock unit
+    unit_qty: Decimal | None = None  # the counted figure as said, in the line's unit
 
 
 @dataclass
@@ -95,71 +114,220 @@ def _same_head(first: s.Pair, later: s.Pair) -> None:
         raise Refusal("Stock changed while this count was being prepared; ask again.", "stale")
 
 
-def _rate_question(item: dict, pair: s.Pair, gain: Decimal, index: int) -> Refusal:
+def _rate_question(item: dict, pair: s.Pair, gain: Decimal, index: int, *,
+                   unit: str | None = None, unit_qty: Decimal | None = None) -> Refusal:
     # Use exact stored labels; never guess a singular form from a plural name.
     each = item["unit"].casefold() == "each"
-    question = f"What did you pay for {'them' if each else 'it'} per {item['name'] if each else item['unit']}?"
+    per = unit if unit is not None else (item["name"] if each else item["unit"])
+    question = f"What did you pay for {'them' if each else 'it'} per {per}?"
+    shown = fmt_qty(unit_qty) if unit is not None else fmt_qty(gain)
     return Refusal(f"{pair.wh['name']} holds no {item['name']} on the books, so there is no cost to value the "
-                   f"{fmt_qty(gain)} found at. {question}", "rate_missing", field=f"lines.{index}.rate")
+                   f"{shown} found at. {question}", "rate_missing", field=f"lines.{index}.rate")
 
 
-def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountPlan:
-    when = inp.date or ctx.today
-    period = ledger.open_period(ctx, when)
-    observations, moves, accounts, seen = [], [], {}, set()
-    rows = {("company", ctx.company_id), ("fiscal_year", period["fiscal_year_id"]), ("fiscal_period", period["id"])}
-    for index, line in enumerate(inp.lines):
-        item = masters.find_item(ctx, line.item)
-        if item["kind"] != "stock":
-            raise Refusal(f"{item['name']} is a service item, so it cannot have a stock count.", "item_not_stock")
-        try:
-            wh = holder_warehouse(ctx, item, line.warehouse)
-        except Refusal as exc:
-            if exc.code.startswith("warehouse_"):
-                exc.data["field"] = f"lines.{index}.warehouse"
-            raise
-        key = (item["id"], wh["id"])
-        if key in seen:
-            raise Refusal(f"{item['name']} in {wh['name']} appears twice in that count; give one figure for it.", "count_duplicate")
-        seen.add(key)
-        pair = s._pair(ctx, {}, item["id"], wh["id"], when, lock=lock)
-        books_qty, difference = pair.qty, line.counted - pair.qty
-        number, move, rate_used = index + 1, None, None
-        if difference < 0:
-            [move] = s._issue_moves(ctx, [{"item": item["id"], "warehouse": wh["id"], "qty": -difference}],
-                                    when, lock=lock, first_line=number)
-            _same_head(pair, move.pair)
-            pair = move.pair
-        elif difference > 0:
-            if pair.qty == 0:
-                if line.rate is None:
-                    raise _rate_question(item, pair, difference, index)
-                rate_used = line.rate
-                move = s._receipt_move(ctx, item["id"], wh["id"], difference, rate_used, when, lock=lock)
+def _lot_choices(hands) -> tuple[list[str], list[dict]]:
+    """Lots on hand as refusal choices, earliest expiry first."""
+    ordered = sorted(hands, key=lambda h: (h.expiry or dt.date.max, h.number))
+    labels = [f"Lot {h.number} ({fmt_qty(h.qty)} on hand)" for h in ordered]
+    return labels, [{"label": label, "ref": h.number} for label, h in zip(labels, ordered)]
+
+
+def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dict | None, counted: Decimal,
+                   rate: Decimal | None, unit: str | None, number: int, when: dt.date, index: int,
+                   unit_qty: Decimal | None = None, *, lock: bool = False) -> CountObservation:
+    """One count line with resolved inputs against the books now: the pair's
+    books (or the lot's, or the untracked rest), the counted figure in stock
+    units, and the loss or gain at book cost. `lot` is the counted lot's row,
+    None for the rest or an untracked item; `unit` with `unit_qty` is the
+    line's unit and the figure as said. `pairs` carries the voucher's running
+    pairs across lines; `number` is the line number and `index` scopes the
+    refusal fields."""
+    if lot is not None and not item.get("lot_tracked"):
+        raise Refusal(f"{item['name']} is not tracked by lot, so it takes no lot number ({lot['number'].strip()}).",
+                      "lot_not_tracked", field=f"lines.{index}.lot", item=item["name"], lot=lot["number"].strip())
+    hands = []
+    if item.get("lot_tracked") or lot is not None:
+        hands = [h for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0]
+        if lot is None and hands:
+            options, choices = _lot_choices(hands)
+            raise Refusal(f"{item['name']} needs a lot number on each count line.", "lot_required",
+                          field=f"lines.{index}.lot", item=item["name"], options=options, choices=choices)
+    pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
+    if lot is not None:
+        hand = next((h for h in hands if h.lot_id == lot["id"]), None)
+        books_qty = hand.qty if hand is not None else ZERO
+    elif item.get("lot_tracked"):
+        books_qty = max(pair.qty - sum((h.qty for h in hands), ZERO), ZERO)
+    else:
+        books_qty = pair.qty
+    difference = counted - books_qty
+    if difference != 0 and item.get("serial_tracked"):
+        raise Refusal(f"{item['name']} is tracked by serial number: write off or receive each serial number instead.",
+                      "serial_count_unsupported", field=f"lines.{index}.counted")
+    move, rate_used = None, None
+    if difference < 0:
+        request = {"item": item["id"], "warehouse": warehouse["id"], "qty": -difference}
+        if lot is not None:
+            request["lot"] = lot["number"]
+        [move] = s._issue_moves(ctx, [request], when, lock=lock, first_line=number, sale=False)
+        _same_head(pair, move.pair)
+        pair = move.pair
+        carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
+    elif difference > 0:
+        if pair.qty == 0:
+            if rate is None:
+                raise _rate_question(item, pair, difference, index, unit=unit, unit_qty=unit_qty)
+            rate_used = rate
+            if unit is None and lot is None:
+                move = s._receipt_move(ctx, item["id"], warehouse["id"], difference, rate_used, when, lock=lock)
                 _same_head(pair, move.pair)
                 pair = move.pair
                 move.line_no = number
             else:
-                value = _rounded(pair.value, difference, pair.qty, ctx.currency)
+                gain_unit = unit_qty if unit is not None else difference
+                value = receipt_value(gain_unit, rate_used, ctx.currency)
                 if value == 0:
-                    raise Refusal(f"That count gain is worth less than {s.smallest_unit(ctx.currency)} at book cost.",
+                    raise Refusal(f"That receipt is worth less than {s.smallest_unit(ctx.currency)} at that rate.",
                                   "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
+                fresh = s._pair(ctx, {}, item["id"], warehouse["id"], when, lock=lock)
+                _same_head(pair, fresh)
+                pair = fresh
                 move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
                 if move.layer:
-                    move.merge_into = s._merge_target(pair, difference, value)
+                    move.merge_into = s._merge_target(pair, difference, value,
+                                                      lot["id"] if lot is not None else None)
                 s._apply(pair, move)
-        rows.update({("item", item["id"]), ("stock_item", pair.item["id"]),
-                     ("stock_warehouse", wh["id"]), ("account", pair.account)})
-        if pair.head is not None:
-            rows.add(("stock_head", pair.head["id"]))
-        if move is not None:
-            accounts[pair.account] = s._inventory_account_row(ctx, pair.account, wh["name"])
-            moves.append(move)
-        observations.append(CountObservation(number, item, pair, books_qty, line.counted, difference, move,
-                                             rate_used, line.rate))
-    if not moves:
-        matches = "; ".join(f"{fmt_qty(row.counted)} {row.item['name']} in {row.pair.wh['name']}" for row in observations)
-        raise Refusal(f"The count matches the books: {matches}. Nothing to adjust.", "count_matches")
+            carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
+        else:
+            value = _rounded(pair.value, difference, pair.qty, ctx.currency)
+            if value == 0:
+                raise Refusal(f"That count gain is worth less than {s.smallest_unit(ctx.currency)} at book cost.",
+                              "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
+            move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
+            if move.layer:
+                move.merge_into = s._merge_target(pair, difference, value,
+                                                  lot["id"] if lot is not None else None)
+            s._apply(pair, move)
+            carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
+    return CountObservation(number, item, pair, books_qty, counted, difference, move, rate_used, rate,
+                            lot=lot, unit=unit, unit_qty=unit_qty)
+
+
+def _resolve_line_lot(ctx: Ctx, item: dict, wh: dict, lot: str | None, index: int) -> dict | None:
+    """The counted lot's row: a lot on an untracked item is refused, and a lot
+    that is not this item's is unknown, with its lots as choices. A count
+    makes no lot; found goods of a new lot are received."""
+    if lot is not None and not item.get("lot_tracked"):
+        raise Refusal(f"{item['name']} is not tracked by lot, so it takes no lot number ({lot.strip()}).",
+                      "lot_not_tracked", field=f"lines.{index}.lot", item=item["name"], lot=lot.strip())
+    if not item.get("lot_tracked") or lot is None:
+        return None
+    try:
+        row = find_lot(ctx, item["id"], lot)
+    except Refusal as exc:
+        if exc.code != "lot_unknown":
+            raise
+        row = None
+    if row is not None:
+        return dict(row)
+    options, choices = _lot_choices([h for h in lots_on_hand(ctx, item["id"], wh["id"]) if h.qty > 0])
+    raise Refusal(f"Lot {lot.strip()} is not a lot of {item['name']}. "
+                  "Receive found goods of a new lot instead of counting them.", "lot_unknown",
+                  field=f"lines.{index}.lot", item=item["name"], lot=lot.strip(),
+                  options=options, choices=choices)
+
+
+def _resolve_line_counted(ctx: Ctx, item: dict, counted: Decimal, unit: str | None,
+                          index: int) -> tuple[Decimal, str | None, Decimal | None]:
+    """The counted figure as (stock units, unit, as said). The difference is
+    in stock units; a figure that converts to nothing counts as nothing found."""
+    if unit is None or unit.strip() == "":
+        return counted, None, None
+    try:
+        out = stock_quantity(ctx, item, counted, unit.strip())
+    except Refusal as exc:
+        if exc.code != "uom_rounds_to_zero":
+            exc.data["field"] = f"lines.{index}.unit"
+            raise
+        return ZERO, unit.strip(), counted
+    return out.stock_quantity, unit.strip(), counted
+
+
+def count_line(ctx: Ctx, pairs: dict, seen: set, rows: set, line: CountLine, index: int,
+               when: dt.date, *, lock: bool = False) -> CountObservation:
+    """One raw count line against the books now: the item by name or by scan,
+    its warehouse, its lot and its unit, one line for each item, warehouse and
+    lot, then the pair's books (or the lot's, or the untracked rest), the
+    counted figure and the loss or gain at book cost. `pairs` carries the
+    voucher's running pairs across lines, `seen` its duplicate keys, `rows`
+    its read-set rows. The count sheet calls this for each of its lines."""
+    if line.item is None and line.scan is None:
+        raise Refusal("Name the item or scan its barcode.", "item_or_scan_required", field=f"lines.{index}.item")
+    if line.scan is not None:
+        if line.item is None and line.unit is None:
+            try:
+                found = resolve_barcode(ctx, line.scan)
+            except Refusal as exc:
+                exc.data.setdefault("field", f"lines.{index}.scan")
+                raise
+            item, unit_name = found["item"], found["unit"]
+        else:
+            named = masters.find_item(ctx, line.item) if line.item is not None else None
+            try:
+                found = scan_line(ctx, line.scan, named, line.unit, f"lines.{index}.scan")
+            except Refusal as exc:
+                exc.data.setdefault("field", f"lines.{index}.scan")
+                raise
+            item, unit_name = found["item"], found["unit"]
+    else:
+        item = masters.find_item(ctx, line.item)
+        unit_name = line.unit
+    if item["kind"] != "stock":
+        raise Refusal(f"{item['name']} is a service item, so it cannot have a stock count.", "item_not_stock")
+    try:
+        wh = holder_warehouse(ctx, item, line.warehouse)
+    except Refusal as exc:
+        if exc.code.startswith("warehouse_"):
+            exc.data["field"] = f"lines.{index}.warehouse"
+        raise
+    lot_row = _resolve_line_lot(ctx, item, wh, line.lot, index)
+    counted_stock, unit, unit_qty = _resolve_line_counted(ctx, item, line.counted, unit_name, index)
+    number = index + 1
+    key = (item["id"], wh["id"], lot_row["id"] if lot_row is not None else None)
+    if key in seen:
+        if lot_row is None:
+            text = f"{item['name']} in {wh['name']} appears twice in that count; give one figure for it."
+        else:
+            text = (f"{item['name']} lot {lot_row['number']} in {wh['name']} appears twice in that count; "
+                    "give one figure for it.")
+        raise Refusal(text, "count_duplicate")
+    seen.add(key)
+    row = _count_resolved(ctx, pairs, item, wh, lot_row, counted_stock, line.rate, unit, number, when, index,
+                          unit_qty, lock=lock)
+    rows.update({("item", item["id"]), ("stock_item", row.pair.item["id"]),
+                 ("stock_warehouse", wh["id"]), ("account", row.pair.account)})
+    if row.pair.head is not None:
+        rows.add(("stock_head", row.pair.head["id"]))
+    return row
+
+
+@dataclass
+class CountPosting:
+    lines: list[ledger.Line]
+    accounts: dict[str, dict]
+    mode: str
+    external: str | None
+    codes: dict[str, str]
+
+
+def count_posting(ctx: Ctx, moves: list[s.Move], when: dt.date, rows: set) -> CountPosting:
+    """The stock-adjustment posting for count moves: each move's inventory
+    account and the adjustment counter, the gross lines, and the external
+    mapping when the books stage their journal outside. Adds the counter and
+    map rows to `rows`. The count sheet posts through this too."""
+    accounts: dict[str, dict] = {}
+    for mv in moves:
+        accounts[mv.pair.account] = s._inventory_account_row(ctx, mv.pair.account, mv.pair.wh["name"])
     counter = ledger.account_by_type(ctx, "stock_adjustment")
     accounts[counter["id"]] = counter
     rows.add(("account", counter["id"]))
@@ -179,7 +347,59 @@ def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountP
             m.account_map.c.company_id == ctx.company_id, m.account_map.c.external_system == external,
             m.account_map.c.account_id.in_(ids)
         )).scalars())
-    return CountPlan(when, dict(period), observations, moves, accounts, lines, sorted(rows), mode, external, codes)
+    return CountPosting(lines, accounts, mode, external, codes)
+
+
+def write_count_lines(ctx: Ctx, voucher_id: str, observations: list[CountObservation], when: dt.date) -> None:
+    """The voucher lines and entries of counted observations with a move; a
+    matching line stays in the approved args, card and read set only. The
+    count sheet writes its lines through this too."""
+    for row in observations:
+        if row.move is None:
+            continue  # retained in approved args/card/readset, never a fake in/out row
+        mv = row.move
+        values = dict(id=new_id(), company_id=ctx.company_id, voucher_id=voucher_id, line_no=row.number,
+                      item_id=row.item["id"], warehouse_id=row.pair.wh["id"], currency=ctx.currency,
+                      qty_moved=s.qty_text(mv.qty), counted_qty=s.qty_text(row.counted),
+                      books_qty=s.qty_text(row.books_qty),
+                      rate=s.qty_text(row.rate_used) if row.rate_used is not None else None,
+                      direction=mv.direction, value=mv.value)
+        if row.lot is not None and "lot_id" in t.voucher_line.c:
+            values["lot_id"] = row.lot["id"]
+        if row.unit is not None and "unit" in t.voucher_line.c:
+            values["unit"] = row.unit
+            values["unit_qty"] = s.qty_text(row.unit_qty)
+        ctx.conn.execute(t.voucher_line.insert().values(**values))
+        s._entry_id(ctx, mv, when, VOUCHER, voucher_id)
+
+
+def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountPlan:
+    when = inp.date or ctx.today
+    period = ledger.open_period(ctx, when)
+    observations, moves, seen = [], [], set()
+    pairs: dict = {}
+    rows = {("company", ctx.company_id), ("fiscal_year", period["fiscal_year_id"]), ("fiscal_period", period["id"])}
+    for index, line in enumerate(inp.lines):
+        row = count_line(ctx, pairs, seen, rows, line, index, when, lock=lock)
+        if row.move is not None:
+            moves.append(row.move)
+        observations.append(row)
+    if not moves:
+        matches = "; ".join(f"{fmt_qty(row.counted)} {row.item['name']}{_lot_bit(row)} in {row.pair.wh['name']}"
+                            for row in observations)
+        raise Refusal(f"The count matches the books: {matches}. Nothing to adjust.", "count_matches")
+    posting = count_posting(ctx, moves, when, rows)
+    return CountPlan(when, dict(period), observations, moves, posting.accounts, posting.lines, sorted(rows),
+                     posting.mode, posting.external, posting.codes)
+
+
+def _lot_bit(row: CountObservation) -> str:
+    """The lot the observation counted, for a card line or a match sentence."""
+    if row.lot is not None:
+        return f" lot {row.lot['number']}"
+    if row.item.get("lot_tracked"):
+        return " (no lot)"
+    return ""
 
 
 def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
@@ -190,12 +410,22 @@ def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
     for row in plan.observations:
         difference = ("+" if row.difference > 0 else "") + fmt_qty(row.difference)
         value = row.move.value if row.move is not None else ZERO
-        text = f"{row.pair.wh['name']}: books {fmt_qty(row.books_qty)}, counted {fmt_qty(row.counted)}, "
+        where = row.pair.wh["name"]
+        if row.lot is not None:
+            where += f": lot {row.lot['number']}"
+        elif row.item.get("lot_tracked"):
+            where += ": no lot"
+        if row.unit is None:
+            counted_bit = f"counted {fmt_qty(row.counted)}"
+        else:
+            counted_bit = f"counted {fmt_qty(row.unit_qty)} {row.unit} ({fmt_qty(row.counted)} {row.item['unit']})"
+        text = f"{where}: books {fmt_qty(row.books_qty)}, {counted_bit}, "
         text += f"difference {difference} {row.item['unit']}, value {sh.amount(value)} {ctx.currency}"
         if row.move is None:
             text += "; no adjustment"
         elif row.rate_used is not None:
-            text += f" at owner cost {sh.unit_price(row.rate_used)} {ctx.currency} per {row.item['unit']}"
+            per = row.unit if row.unit is not None else row.item["unit"]
+            text += f" at owner cost {sh.unit_price(row.rate_used)} {ctx.currency} per {per}"
         elif row.difference > 0:
             text += "; average cost on hand"
         else:
@@ -225,6 +455,12 @@ def count_read_set(ctx: Ctx, inp: RecordStockCount) -> list[tuple[str, str]]:
     return plan_count(ctx, inp).read_set
 
 
+def next_stock_count_number(ctx: Ctx, posting_date: dt.date) -> str:
+    """The next number of the shared stock-count series (physical counts and count sheets are one series).
+    The only caller of next_number with "SC"."""
+    return next_number(ctx, "SC", posting_date)
+
+
 def commit_count(ctx: Ctx, inp: RecordStockCount, key: str) -> Result:
     s.authorize(ctx, None, NAME)
     plan = plan_count(ctx, inp, lock=True)
@@ -232,19 +468,10 @@ def commit_count(ctx: Ctx, inp: RecordStockCount, key: str) -> Result:
     voucher_id = new_id()
     if plan.lines:
         ledger.check_post(ctx, plan.date, VOUCHER, voucher_id, plan.lines)
-    number = next_number(ctx, "SC", plan.date)
+    number = next_stock_count_number(ctx, plan.date)
     ctx.conn.execute(t.voucher.insert().values(id=voucher_id, company_id=ctx.company_id,
         kind="count", number=number, posting_date=plan.date, reason=None, created_at=now()))
-    for row in plan.observations:
-        if row.move is None:
-            continue  # retained in approved args/card/readset, never a fake in/out row
-        mv = row.move
-        ctx.conn.execute(t.voucher_line.insert().values(id=new_id(), company_id=ctx.company_id,
-            voucher_id=voucher_id, line_no=row.number, item_id=row.item["id"], warehouse_id=row.pair.wh["id"],
-            currency=ctx.currency, qty_moved=s.qty_text(mv.qty), counted_qty=s.qty_text(row.counted),
-            books_qty=s.qty_text(row.books_qty), rate=s.qty_text(row.rate_used) if row.rate_used is not None else None,
-            direction=mv.direction, value=mv.value))
-        s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
+    write_count_lines(ctx, voucher_id, plan.observations, plan.date)
     if plan.lines:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.lines, operation_key=key)
     sh = Shown(ctx.currency)

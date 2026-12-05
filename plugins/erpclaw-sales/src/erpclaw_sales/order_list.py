@@ -72,12 +72,9 @@ def _money_text(value, currency: str) -> str:
     return format(quantize(to_decimal(value), currency), "f")
 
 
-def _qty(value) -> Decimal:
-    return to_decimal(value or 0)
-
-
 def _lines(ctx: Ctx, order: dict) -> tuple[list[dict], Decimal]:
-    """The live lines' figures: ordered, delivered and invoiced quantities, and what is still due."""
+    """The live lines' figures: ordered, delivered and invoiced quantities, what is still due, and what was
+    delivered before the move (the one delivered rule counts it in delivered)."""
     state = ss.order_state(ctx, order)
     items = ss.items_by_id(ctx, {ln["item_id"] for ln in state.lines})
     rows, net = [], Decimal("0")
@@ -85,8 +82,8 @@ def _lines(ctx: Ctx, order: dict) -> tuple[list[dict], Decimal]:
         ordered = to_decimal(ln["quantity"])
         delivered = state.delivered[ln["id"]]
         invoiced = state.invoiced[ln["id"]]
-        pre = _qty(ln.get("delivered_before_move"))
-        due = ordered - delivered - pre
+        pre = state.pre_move[ln["id"]]
+        due = ordered - delivered
         net += to_decimal(ln["amount"])
         rows.append({"line": ln["line_no"], "item": items[ln["item_id"]]["name"],
                      "ordered": fmt_qty(ordered), "delivered": fmt_qty(delivered),

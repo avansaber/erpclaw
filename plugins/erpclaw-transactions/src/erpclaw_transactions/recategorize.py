@@ -186,6 +186,9 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     if src["account_type"] == "stock":
         raise Refusal(f"{src['number']} {src['name']} can only be changed by stock actions: "
                       "goods received, opening stock, a stock count.", "stock_account")
+    if src["account_type"] == "stock_received_not_billed":
+        raise Refusal("2300 Stock Received Not Billed changes only through receipts, bills, returns and "
+                      "supplier credits.", "stock_account")
     dst = find_account(ctx, inp.account)
     if dst["account_type"] in CONTROL_TYPES:
         if dst["account_type"] == "receivable":
@@ -196,6 +199,9 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     if dst["account_type"] == "stock":
         raise Refusal(f"{dst['number']} {dst['name']} can only be changed by stock actions: "
                       "goods received, opening stock, a stock count.", "stock_account")
+    if dst["account_type"] == "stock_received_not_billed":
+        raise Refusal("2300 Stock Received Not Billed changes only through receipts, bills, returns and "
+                      "supplier credits.", "stock_account")
     if dst["id"] == src["id"]:
         raise Refusal(f"{inp.voucher} line {line_no} is already on {dst['number']} {dst['name']}.",
                       "same_account")

@@ -186,8 +186,12 @@ def test_source_allowlist_matches_frozen0015_without_importing_migration():
     definition = next(n.value for n in tree.body if isinstance(n, ast.Assign)
                       and any(isinstance(t, ast.Name) and t.id == "PAYABLE_SOURCES" for t in n.targets))
     frozen = ast.literal_eval(definition)
-    # 0034, the latest backstop, read as text too: its voucher_type list keeps 0015's and adds the bill's sources
-    sql = next(n.value for n in ast.walk(ast.parse((versions / "0034_bill_reversal_source.py").read_text()))
+    # purchases_0005, the latest backstop, read as text too: its voucher_type list keeps 0015's and adds the
+    # bill's sources and the supplier credit
+    engine = Path(__file__).resolve().parents[2]
+    backstop = engine / ("plugins/erpclaw-purchases/src/erpclaw_purchases/migrations/versions/"
+                         "purchases_0005_orders_receipts.py")
+    sql = next(n.value for n in ast.walk(ast.parse(backstop.read_text()))
                if isinstance(n, ast.Constant) and isinstance(n.value, str) and "voucher_type IN (" in n.value)
     latest = ast.literal_eval(sql.split("voucher_type IN (", 1)[1].split(")", 1)[0] + ",")
     assert latest[:len(frozen)] == frozen

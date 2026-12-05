@@ -12,7 +12,7 @@ import pytest
 from erpclaw_books_server import app as app_mod
 from erpclaw_books_server.settings import StartupRefused, one_line
 from erpclaw_core import approvals, connector_keys
-from erpclaw_core.plugins import REGISTRY, record_disabled
+from erpclaw_core.plugins import REGISTRY, record_disabled, uninstall_plugin
 from erpclaw_core.secrets import SecretValue
 
 from keys_support import (assert_clean, clean_books_env, dump_books, key_entry, keys_document,
@@ -55,6 +55,7 @@ def test_value_stays_out_of_everywhere_it_must_not_reach(engine, monkeypatch, ca
 def test_value_stays_out_of_the_switch_on_card(engine, monkeypatch, capsys, sentinel, _connectors):
     clean_books_env(monkeypatch)
     with engine.begin() as conn:
+        uninstall_plugin(conn, "payments")  # new books install the real connector; the card needs it off
         record_disabled(conn, _connectors.plugins["payments"])
     monkeypatch.setattr(app_mod.db, "make_engine", lambda *args, **kwargs: engine)
     fd = pipe_document(keys_document(key_entry("payments", "stripe_restricted_key", sentinel)))

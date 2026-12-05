@@ -76,7 +76,7 @@ def test_prepare_file_checks_size_type_and_content():
     assert e.value.code == "file_type_refused"
     with pytest.raises(Refusal) as e:
         files.prepare_file(b"")
-    assert e.value.code == "file_size_refused"
+    assert e.value.code == "file_empty"
     with pytest.raises(Refusal) as e:
         files.prepare_file(b"x" * (files.MAX_SIZE + 1))
     assert e.value.code == "file_size_refused"

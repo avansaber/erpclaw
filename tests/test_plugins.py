@@ -272,9 +272,11 @@ def test_a_code_change_with_the_same_version_and_manifest_refuses_the_books(engi
 
 def test_a_disabled_plugin_stops_its_operations_and_keeps_its_history(engine):
     with engine.begin() as conn:
+        disable_plugin(conn, "warehouse")
         disable_plugin(conn, "reports")
         disable_plugin(conn, "sales_documents")
         disable_plugin(conn, "year_end")
+        disable_plugin(conn, "payments")
         disable_plugin(conn, "sales")
     with engine.connect() as conn:
         assert "sales" not in enabled_plugins(conn)
@@ -287,9 +289,11 @@ def test_a_disabled_plugin_stops_its_operations_and_keeps_its_history(engine):
 
 def test_install_needs_dependencies_enabled_in_the_same_books(engine):
     with engine.begin() as conn:
+        disable_plugin(conn, "warehouse")
         disable_plugin(conn, "reports")
         disable_plugin(conn, "sales_documents")
         disable_plugin(conn, "year_end")
+        disable_plugin(conn, "payments")
         disable_plugin(conn, "sales")
     needy = plug("needy", depends={"sales": ">=0.0.1"})
     with engine.begin() as conn:
@@ -311,9 +315,11 @@ def test_disable_and_uninstall_are_refused_while_a_dependent_is_installed(engine
 
 def test_uninstall_is_refused_while_postings_depend_on_the_plugin(engine):
     with engine.begin() as conn:
+        uninstall_plugin(conn, "warehouse")
         uninstall_plugin(conn, "reports")
         uninstall_plugin(conn, "sales_documents")
         uninstall_plugin(conn, "year_end")
+        uninstall_plugin(conn, "payments")
     with engine.begin() as conn:
         with pytest.raises(Refusal, match="posted documents in these books depend on it"):
             uninstall_plugin(conn, "sales")

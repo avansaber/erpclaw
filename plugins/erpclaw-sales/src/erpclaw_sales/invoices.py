@@ -31,6 +31,7 @@ from erpclaw_core.textkey import text_key
 
 from . import attachments as at
 from . import discounts as d
+from . import pay_links as pl
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -305,6 +306,13 @@ def _line_tax_names(inp: CreateInvoice, order: dict | None, count: int) -> list[
     return [[n.strip() for n in (li.taxes or []) if n.strip()] for li in inp.items]
 
 
+def _stock_fields(inp: CreateInvoice) -> list[dict]:
+    """Each invoice line's lot, serial, expired-lot tick and reservation, as named: the card shows them, and the
+    commit issues each line with the same ones."""
+    return [ss.named_fields(lot=li.lot, serial=li.serial, use_expired_lot=li.use_expired_lot,
+                            reservation=li.reservation) for li in inp.items]
+
+
 def _resolve_currency_rate(ctx: Ctx, inp: CreateInvoice) -> tuple[str, Decimal | None, str | None,
                                                                  dt.date | None, bool]:
     """The invoice's currency and rate: the books currency with no rate when home; a foreign invoice carries its
@@ -387,8 +395,7 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
         except Refusal as refusal:
             refusal.data["field"] = f"items.{i}.dimensions"
             raise
-    field_sets = [ss.named_fields(lot=li.lot, serial=li.serial, use_expired_lot=li.use_expired_lot,
-                                 reservation=li.reservation) for li in inp.items]
+    field_sets = _stock_fields(inp)
     if not inp.submit and any(field_sets):
         raise Refusal("A draft invoice cannot keep a lot, a serial number, the expired-lot tick or a reservation. "
                       "Send the invoice submitted, or leave the field out.", "stock_fields_draft")
@@ -674,7 +681,8 @@ def commit_invoice(ctx: Ctx, inp: CreateInvoice, key: str) -> Result:
                          discount_percent=inp.discount_percent, discount_amount=inp.discount_amount,
                          line_taxes=_line_tax_names(inp, plan.order, len(plan.priced)),
                          currency=plan.currency, rate_spelling=plan.rate_spelling,
-                         tags=[li.dimensions for li in inp.items] if not plan.order else None)
+                         tags=[li.dimensions for li in inp.items] if not plan.order else None,
+                         stock_fields=_stock_fields(inp) if not plan.order else None)
     return _invoice_result(ctx, r["number"], cust["name"], r["total"], r["due"], r["submitted"], r["email_to"],
                            r["currency"], r["rate"], r["functional_total"])
 
@@ -1009,8 +1017,10 @@ def preview_cancel(ctx: Ctx, inp: CancelInvoice) -> Preview:
             sh.warning(w)
     for w in ask_before_cancel(ctx, "sales", inv.get("made_by"), "sales_invoice", inv["id"], inv["number"]):
         sh.warning(w)
+    link_words = pl.note(ctx, sh, [inv["number"]], "cancelled")
     sh.title("Cancel a sales invoice")
-    return Preview(sh.card(), _token(inv["id"], inv["status"], inv["outstanding"], plan.reversal_date))
+    return Preview(sh.card(), _token(inv["id"], inv["status"], inv["outstanding"], plan.reversal_date,
+                                     *link_words))
 
 
 def read_set_cancel(ctx: Ctx, inp) -> list[tuple[str, str]]:
@@ -1047,6 +1057,7 @@ def commit_cancel(ctx: Ctx, inp: CancelInvoice, key: str) -> Result:
     inv = plan.document
     ask_before_cancel(ctx, "sales", inv.get("made_by"), "sales_invoice", inv["id"], inv["number"])
     s.cancel_invoice(ctx, plan, key)
+    pl.switch_off(ctx, [inv["number"]], "cancelled")
     inv = ctx.conn.execute(select(t.invoice).where(t.invoice.c.id == plan.document["id"])).mappings().one()
     return _cancel_text(ctx, dict(inv))
 

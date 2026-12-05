@@ -8,7 +8,7 @@ posting of a number (so `resolve_posting` finds it). One read service,
 through the registry, never this module.
 
 Only movements with a stock voucher row are answered: opening stock, counts,
-write-offs and goods received. A bare stock receipt carries its caller's
+write-offs, goods received and moves. A bare stock receipt carries its caller's
 voucher id with no row of ours, so its pairs stay silent and its callers keep
 the existing fallback.
 """
@@ -24,7 +24,7 @@ from . import tables as t
 
 # Each voucher kind, with the voucher type its posting carries.
 KINDS = {"opening": "stock_opening", "count": "stock_count", "write_off": "stock_write_off",
-         "goods_received": "stock_goods_received"}
+         "goods_received": "stock_goods_received", "move": "stock_move"}
 TYPES = {v: k for k, v in KINDS.items()}
 
 

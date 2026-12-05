@@ -32,6 +32,7 @@ from erpclaw_core.textkey import text_key
 from . import addresses as ad
 from . import attachments as at
 from . import discounts as d
+from . import price_lists
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -61,7 +62,9 @@ def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
         item_allows(ctx, item, "sell", field=f"items.{n}.item")
         lines.append((item, li.quantity))
     ss.guard(ctx, [item for item, _ in lines])
-    priced, net = s.price_lines(ctx, lines)  # each line at the item's rate; the discount lowers the total only
+    # each line at the customer's list rate when its list prices it, else at the item's rate; the discount
+    # lowers the total only
+    priced, net = s.price_lines(ctx, lines, customer_id=cust["id"])
     dpct, damt, total = d.creation_discount(ctx, net, inp.discount_percent, inp.discount_amount)
     avail = [ss.available(ctx, p.item) if ss.is_stock(p.item) else None for p in priced]
     return cust, priced, net, dpct, damt, total, avail, ad.shipping_row(ctx, cust["id"])
@@ -73,8 +76,12 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
     sh.line("Customer", customer_label(ctx, cust))
     if ship is not None:
         sh.line("Ship to", ad.address_text(ship))
-    for p, a in zip(priced, avail):
+    for k, (p, a) in enumerate(zip(priced, avail)):
         sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}")
+        if p.price_list is not None:  # a line at the standard rate names no list
+            sh.filled(f"items.{k}.price_list", p.price_list, "customer_price_list",
+                      f"{p.price_list}: you did not send items.{k}.price_list, and {cust['name']} is on the "
+                      f"{p.price_list} price list.")
         if a is not None:  # the shortfall is stated before approval; the order keeps the full quantity
             gap = p.quantity - a
             sh.line("Stock", f"{fmt_qty(a)} available, {fmt_qty(gap)} short" if gap > 0 else f"{fmt_qty(a)} available")
@@ -97,7 +104,7 @@ def read_set_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> list[tuple[str, str
             *[("item", p.item["id"]) for p in priced]]
     if ship is not None:
         rows.append(("sales_customer_address", ship["id"]))
-    return rows
+    return rows + price_lists.price_read_rows(ctx, cust["id"], [p.item["id"] for p in priced])
 
 
 def _order_result(ctx: Ctx, order: dict) -> Result:

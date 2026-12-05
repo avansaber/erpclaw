@@ -22,6 +22,7 @@ from erpclaw_core.money import canonical, fmt, fmt_qty, fmt_rate, quantize, to_d
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, enabled_plugins
 
+from . import price_lists
 from . import tables as t
 
 PAYMENT_TERMS_DAYS = 30
@@ -49,16 +50,20 @@ class PricedLine:
     rate: Decimal
     amount: Decimal
     text: str | None = None  # a line with no item: its line text, shown where an item name goes
+    price_list: str | None = None  # the list that priced the line, else None (a given rate or the item's own)
 
 
 def price_lines(ctx: Ctx, lines: list[tuple[dict | None, Decimal]],
                 rates: list[Decimal | None] | None = None,
                 currency: str | None = None,
-                line_accounts: list[dict | None] | None = None) -> tuple[list[PricedLine], Decimal]:
-    """Each line at the item's rate, or at the rates given (an order's, or the rates a foreign invoice states:
-    there is no list price in foreign money). Amounts round at the invoice currency's scale. A line with no item
-    is `(None, amount)` with its entry in `line_accounts` (`{"account": row, "note": text or None}`): quantity 1,
-    rate and amount the rounded amount, its text the note or the account's name."""
+                line_accounts: list[dict | None] | None = None,
+                customer_id: str | None = None) -> tuple[list[PricedLine], Decimal]:
+    """Each line at the rate given for it, else at the customer's price list rate for the item when the call
+    names a customer whose list prices it, else at the item's rate. (An order's rates, or the rates a foreign
+    invoice states: there is no list price in foreign money.) Amounts round at the invoice currency's scale.
+    A line with no item is `(None, amount)` with its entry in `line_accounts`
+    (`{"account": row, "note": text or None}`): quantity 1, rate and amount the rounded amount, its text the
+    note or the account's name."""
     ccy = currency or ctx.currency
     out = []
     for n, (item, qty) in enumerate(lines):
@@ -74,8 +79,13 @@ def price_lines(ctx: Ctx, lines: list[tuple[dict | None, Decimal]],
         q = to_decimal(qty)
         if q <= 0:
             raise Refusal(f"The quantity for {item['name']} must be more than zero.", "bad_quantity")
-        rate = to_decimal(rates[n] if rates is not None and rates[n] is not None else item["standard_rate"])
-        out.append(PricedLine(item, q, rate, quantize(q * rate, ccy)))
+        if rates is not None and rates[n] is not None:
+            rate, priced_by = to_decimal(rates[n]), None
+        elif customer_id is not None:
+            rate, priced_by = price_lists.list_rate(ctx, customer_id, item["id"])
+        else:
+            rate, priced_by = to_decimal(item["standard_rate"]), None
+        out.append(PricedLine(item, q, rate, quantize(q * rate, ccy), price_list=priced_by))
     return out, sum((x.amount for x in out), Decimal("0"))
 
 
@@ -682,7 +692,8 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict | None, Deci
                    line_accounts: list[dict | None] | None = None,
                    due: date | None = None,
                    opening: dict | None = None,
-                   made_by: str | None = None) -> dict:
+                   made_by: str | None = None,
+                   stock_fields: list[dict] | None = None) -> dict:
     """Save the invoice as a draft with its lines, then, unless a draft was asked for, submit it in the
     same transaction (the database admits lines only into a draft). A stock line keeps the id of the warehouse the
     owner named, if any (`warehouses`: resolved ids, never the owner's words). From an order, the lines are what its deliveries hold uninvoiced, worked out under the order's
@@ -702,7 +713,9 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict | None, Deci
     its text in the note; its credit posts to its own account. A sent `due` date wins over every rule. `opening`
     (`{"original_date": date, "old_number": str}`) marks an opening invoice and stores both. `made_by` names the
     plugin that made the invoice; its audit row is `make_invoice` with the maker in its detail instead of
-    `submit_invoice`."""
+    `submit_invoice`. `stock_fields` is, in line order, the lot, serial, expired-lot tick and reservation each line
+    named (as `stock_sales.named_fields` gives them; an order's lines take none): the submission issues each line
+    with them, as its card showed: the named serial, from the named lot, through the named reservation."""
     from . import stock_sales as ss
     from . import discounts as discounts
 
@@ -776,7 +789,10 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict | None, Deci
     if cover is not None:
         ss.record_order_cover(ctx, cover, line_ids)
     if submit:
-        submit_draft(ctx, inv_id, None, audited=False, invoice_tax=tax if has_tax_rows(tax) else None)
+        named = {} if stock_fields is None else {
+            lid: fields for lid, fields in zip(line_ids, stock_fields, strict=True) if fields}
+        submit_draft(ctx, inv_id, None, audited=False, invoice_tax=tax if has_tax_rows(tax) else None,
+                     line_fields=named)
     elif has_tax_rows(tax):
         store_tax_lines(ctx, "sales_invoice", inv_id, posting_date, "sales_invoice_line",
                         [(n, lid, tax.by_no[n]) for n, lid in enumerate(line_ids, 1)], "out",
@@ -941,14 +957,15 @@ def invoice_posting_lines(ctx: Ctx, customer_id: str, total, untaxed=None, taxes
 
 
 def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: bool = True,
-                 invoice_tax: InvoiceTax | None = None) -> dict:
+                 invoice_tax: InvoiceTax | None = None, line_fields: dict[str, dict] | None = None) -> dict:
     """Submit a draft, in the caller's transaction and under the chain-head lock: lock and re-read the draft
     and its lines, issue its stock lines (from the warehouse named, or the one chosen now, recorded in
     sales_invoice_issue), post it with their cost, then set it submitted with its outstanding, refused if the row
     changed. `invoice_tax` is the computed plan on the create-and-submit path (its link and report rows are
     stored after the posting); a later submit reads the stored rows and never recomputes. Each sales leg
     carries its stored line's tags, read back from the line's set, and a line with no item credits its own
-    stored account."""
+    stored account. `line_fields` holds, by line id, the lot, serial, expired-lot tick and reservation each line
+    named, which its issue carries (the create-and-submit path only: a stored draft keeps none)."""
     from . import stock_sales as ss
 
     ledger.lock_chain(ctx)  # the ledger's lock order: the chain head first
@@ -960,7 +977,8 @@ def submit_draft(ctx: Ctx, inv_id: str, operation_key: str | None, *, audited: b
     if invoice_tax is None:
         invoice_tax = read_stored_tax(ctx, "sales_invoice", inv["id"], inv["total"])
     lines = check_draft(ctx, inv, invoice_tax)
-    stock = ss.issue(ctx, "sales_invoice", inv["id"], inv["posting_date"], ss.draft_issues(ctx, lines))
+    stock = ss.issue(ctx, "sales_invoice", inv["id"], inv["posting_date"],
+                     ss.draft_issues(ctx, lines, line_fields))
     untaxed = invoice_tax.untaxed if invoice_tax is not None and invoice_tax.by_tax else None
     taxes = invoice_tax.by_tax if invoice_tax is not None else None
     inv_ccy = inv["currency"] or ctx.currency

@@ -13,14 +13,10 @@ from collections.abc import Collection
 from erpclaw_core.common import Refusal
 
 # Each pass-through field: what it waits for, and the words of its refusal. Table order is refusal order:
-# the first set field of a line is the one refused. Lots, expiry, units and the expired-lot tick are in ERPClaw, so the
-# service reads them and they are no longer refused here.
+# the first set field of a line is the one refused. Lots, expiry, units, the expired-lot tick, the serial, the first
+# serial, the serial count, the scan and the reservation are in ERPClaw, so the seams read them and they are no
+# longer refused here.
 FIELDS = {
-    "serial": ("serials", "Serial numbers"),
-    "first_serial": ("serials", "Serial ranges"),
-    "serial_count": ("serials", "Serial ranges"),
-    "scan": ("barcodes", "Barcode scans"),
-    "reservation": ("reservations", "Reservations"),
     "bin": ("bins", "Bins"),
 }
 

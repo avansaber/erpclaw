@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 
@@ -22,15 +22,17 @@ from sqlalchemy import func, select
 from erpclaw_core import ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.money import MINOR_UNITS, canonical, fmt_qty, quantize
+from erpclaw_core.money import MINOR_UNITS, MoneyError, canonical, fmt_qty, quantize, to_amount
 
 from . import tables as t
 from .setup_names import warehouse_name
 from .valuation import Group, fifo_take, moving_average_cost, receipt_value, return_cost
 
 from . import lots as lotmod
+from . import serials
 
 ZERO = Decimal(0)
+ONE = Decimal(1)
 QTY_PLACES = 4
 POINTS_TO_CREDIT_NOTE = "a credit note (return_in)"
 
@@ -273,7 +275,7 @@ def live_entries(entries: list[dict]) -> list[dict]:
 
 def fifo_groups(ctx: Ctx, item_id: str, warehouse_id: str) -> list[Group]:
     """The pair's FIFO groups, oldest first, each with what it still holds: its layers less its takes plus its
-    give-backs. Nothing is stored twice."""
+    give-backs, and each receipt layer's value with its live value entries. Nothing is stored twice."""
     layers = ctx.conn.execute(select(t.layer, t.entry.c.seq).join(t.entry, t.entry.c.id == t.layer.c.entry_id).where(
         t.layer.c.company_id == ctx.company_id, t.layer.c.item_id == item_id,
         t.layer.c.warehouse_id == warehouse_id).order_by(t.entry.c.seq)).mappings().all()
@@ -288,6 +290,14 @@ def fifo_groups(ctx: Ctx, item_id: str, warehouse_id: str) -> list[Group]:
             sign = -1 if r["kind"] == "take" else 1
             held[r["group_id"]][0] += sign * r["qty"]
             held[r["group_id"]][1] += sign * r["value"]
+        by_entry = {r["entry_id"]: r["group_id"] for r in layers}
+        entries = [dict(x) for x in ctx.conn.execute(select(t.entry).where(
+            t.entry.c.company_id == ctx.company_id, t.entry.c.item_id == item_id,
+            t.entry.c.warehouse_id == warehouse_id)).mappings()]
+        for adj in [x for x in live_entries(entries) if x["direction"] == "adj"]:
+            gid = by_entry.get(adj.get("against_entry_id") or "")
+            if gid is not None and gid in held:
+                held[gid][1] += adj["value"]
     return [Group(gid, qty, value) for gid, (qty, value) in held.items()]
 
 
@@ -334,6 +344,69 @@ def _short(ctx: Ctx, item_id: str, warehouse_id: str, qty: Decimal, have: Decima
                    "insufficient_stock", warehouse=warehouse_id, on_hand=qty_text(have))
 
 
+def _short_available(pair: Pair, qty: Decimal, free: Decimal) -> Refusal:
+    """An issue with no reservation above the free stock: refused with the free figure."""
+    shown = free if free > 0 else ZERO
+    return Refusal(f"{pair.wh['name']} holds {qty_text(pair.qty)} of that item, {qty_text(shown)} of them free; "
+                   f"{qty_text(qty)} were asked.", "short_available", warehouse=pair.wh["id"],
+                   free=qty_text(shown))
+
+
+def _reserve_line(ctx: Ctx, line: dict, qty: Decimal, p: Pair, claimed: dict | None) -> str | None:
+    """The second check in the issue path, after the physical check: the reservation the line uses, or none.
+
+    A line with a reservation: it exists and is open, of the same item and warehouse, and the quantity is not
+    above its open rest. A line with none: refused when it would take stock promised to others, that is a
+    quantity above the free figure. `claimed` carries the voucher so far: each pair's reserved total read once
+    (`held`), and what its earlier lines already used (`taken` by reservation, `pair_taken` by pair), so two
+    lines of one voucher cannot use the same promised units twice. `claimed` is None for a movement that is not
+    an issue (a count, a write-off, a move between warehouses): those record what happened to the goods and
+    take no reservation, so nothing is checked."""
+    from .reservations import _rest_of, find_reservation, free_quantity
+
+    if claimed is None:
+        return None
+    named = (line.get("reservation") or "").strip() or None
+    if named is not None:
+        found = find_reservation(ctx, named)
+        rest = _rest_of(ctx, found) - claimed["taken"].get(found["id"], ZERO)
+        if rest <= 0:
+            raise Refusal(f"{found['number']} has nothing still open.", "reservation_closed",
+                          reservation=found["number"])
+        if found["item_id"] != p.item["item_id"] or found["warehouse_id"] != p.wh["id"]:
+            wanted = f"{company_item(ctx, found['item_id'])['name']} in {warehouse(ctx, found['warehouse_id'])['name']}"
+            have = f"{company_item(ctx, p.item['item_id'])['name']} in {p.wh['name']}"
+            raise Refusal(f"{found['number']} reserves {wanted}; this line issues {have}.",
+                          "reservation_mismatch", reservation=found["number"])
+        if qty > rest:
+            raise Refusal(f"Only {qty_text(rest)} of {found['number']} are still open; {qty_text(qty)} were asked.",
+                          "reservation_short", reservation=found["number"], open=qty_text(rest),
+                          asked=qty_text(qty))
+        claimed["taken"][found["id"]] = claimed["taken"].get(found["id"], ZERO) + qty
+        key = (p.item["item_id"], p.wh["id"])
+        claimed["pair_taken"][key] = claimed["pair_taken"].get(key, ZERO) + qty
+        return found["id"]
+    key = (p.item["item_id"], p.wh["id"])
+    if key not in claimed["held"]:
+        claimed["held"][key] = free_quantity(ctx, p.item["item_id"], p.wh["id"])["warehouses"][0]["reserved"]
+    free = p.qty - claimed["held"][key] + claimed["pair_taken"].get(key, ZERO)
+    if qty > free:
+        raise _short_available(p, qty, free)
+    return None
+
+
+def _issue_reservation_rows(ctx: Ctx, pairs) -> list[tuple[str, str]]:
+    """The reservation rows of each pair the voucher moves, for the issue's read set: a row that lands or is
+    used after the card was shown ends the card instead of promising the same units twice."""
+    rows = set()
+    for p in pairs:
+        for row_id in ctx.conn.execute(select(t.reservation.c.id).where(
+                t.reservation.c.company_id == ctx.company_id, t.reservation.c.item_id == p.item["item_id"],
+                t.reservation.c.warehouse_id == p.wh["id"])).scalars():
+            rows.add(("stock_reservation", row_id))
+    return sorted(rows)
+
+
 @dataclass
 class Pair:
     """One (item, warehouse) as a voucher moves it: the head before, and what the voucher's movements so far left."""
@@ -345,6 +418,7 @@ class Pair:
     value: Decimal
     groups: list[Group] = field(default_factory=list)
     group_lots: dict = field(default_factory=dict)
+    serial_tracked: bool = False  # the item's serial mark, read once with the pair
 
 
 def _pair(ctx: Ctx, pairs: dict, item_id: str, warehouse_id: str, posting_date: date, *, lock: bool,
@@ -356,7 +430,7 @@ def _pair(ctx: Ctx, pairs: dict, item_id: str, warehouse_id: str, posting_date: 
         groups = fifo_groups(ctx, item_id, warehouse_id) if item["method"] == "fifo" else []
         lots_map = _group_lot_map(ctx, item_id, warehouse_id) if item["method"] == "fifo" else {}
         pairs[key] = Pair(item, wh, inventory_account(ctx, wh), h, *((h["qty"], h["value"]) if h else (ZERO, ZERO)),
-                          groups, lots_map)
+                          groups, lots_map, serials.tracked(ctx, item_id))
     p = pairs[key]
     if dated:
         check_date(ctx, posting_date, p.head)  # validate the period and the pair's movement date
@@ -387,11 +461,14 @@ class Move:
     unit: str | None = None
     unit_qty: Decimal | None = None
     warning: str | None = None
+    serial_id: str | None = None  # a unit with a serial: always one of quantity 1
+    serial_number: str | None = None
+    reservation_id: str | None = None  # the reservation the line uses up, or none
 
 
 def _apply(p: Pair, mv: Move) -> None:
     """Move the pair's running state by one movement, so the next line of the same voucher sees it."""
-    sign = 1 if mv.direction == "in" else -1
+    sign = 1 if mv.direction in ("in", "adj") else -1
     p.qty += sign * mv.qty
     p.value += sign * mv.value
     mv.qty_after, mv.value_after = p.qty, p.value
@@ -410,12 +487,21 @@ def _apply(p: Pair, mv: Move) -> None:
 
 
 def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool, first_line: int = 1,
-                   sale: bool = True) -> list[Move]:
+                   sale: bool = True, reserved: bool = False) -> list[Move]:
+    """The out movements of a voucher's lines. `reserved`: the issue services' second check runs on each line
+    (its reservation, or the free figure when it names none)."""
     pairs: dict = {}
+    claimed = {"held": {}, "taken": {}, "pair_taken": {}} if reserved else None
     moves = []
+    units: dict[int, tuple[str, str]] = {}  # each line's named serial: (serial id, number)
     for n, line in enumerate(lines, first_line):
         qty = parse_qty(line.get("qty"))  # validate the positive quantity
         p = _pair(ctx, pairs, line["item"], line["warehouse"], posting_date, lock=lock)
+        unit = _issue_serial(ctx, p, line, qty, dict(units.values()))
+        if unit is not None:
+            units[n] = unit[:2]
+            if unit[2] is not None:
+                line = {**line, "lot": unit[2]}  # a serial of a lot comes out of its own lot
         lot_field = (line.get("lot") or "").strip()
         tick_field = bool(line.get("use_expired_lot"))
         try:
@@ -425,11 +511,14 @@ def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
         if marks is None or (not marks.tracked and not lot_field and not tick_field):
             if qty > p.qty:
                 raise _short(ctx, line["item"], line["warehouse"], qty, p.qty)
+            claimed_id = _reserve_line(ctx, line, qty, p, claimed)
             if p.item["method"] == "fifo":
                 takes = fifo_take(p.groups, qty, ctx.currency)
-                mv = Move(p, "out", qty, sum((v for _, _, v in takes), ZERO), n, takes=takes)
+                mv = Move(p, "out", qty, sum((v for _, _, v in takes), ZERO), n, takes=takes,
+                          reservation_id=claimed_id)
             else:
-                mv = Move(p, "out", qty, moving_average_cost(p.qty, p.value, qty, ctx.currency), n)
+                mv = Move(p, "out", qty, moving_average_cost(p.qty, p.value, qty, ctx.currency), n,
+                          reservation_id=claimed_id)
             _apply(p, mv)
             moves.append(mv)
             continue
@@ -439,11 +528,14 @@ def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
                 raise _short(ctx, line["item"], line["warehouse"], qty, p.qty)
             item_name = company_item(ctx, line["item"])["name"]
             lotmod.check_allowed(item_name, marks, line.get("lot"), None)
+            claimed_id = _reserve_line(ctx, line, qty, p, claimed)
             if p.item["method"] == "fifo":
                 takes = fifo_take(p.groups, qty, ctx.currency)
-                mv = Move(p, "out", qty, sum((v for _, _, v in takes), ZERO), n, takes=takes)
+                mv = Move(p, "out", qty, sum((v for _, _, v in takes), ZERO), n, takes=takes,
+                          reservation_id=claimed_id)
             else:
-                mv = Move(p, "out", qty, moving_average_cost(p.qty, p.value, qty, ctx.currency), n)
+                mv = Move(p, "out", qty, moving_average_cost(p.qty, p.value, qty, ctx.currency), n,
+                          reservation_id=claimed_id)
             _apply(p, mv)
             moves.append(mv)
             continue
@@ -453,6 +545,7 @@ def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
         picks = lotmod.pick_lots(
             ctx, line["item"], item_name, line["warehouse"], p.wh["name"], qty,
             line.get("lot"), posting_date, bool(line.get("use_expired_lot")), sale, marks, p.qty)
+        claimed_id = _reserve_line(ctx, line, qty, p, claimed)
         if p.item["method"] == "fifo":
             for pick in picks:
                 if pick.lot_id is not None:
@@ -463,7 +556,8 @@ def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
                         subset = p.groups
                 takes = fifo_take(subset, pick.qty, ctx.currency)
                 mv = Move(p, "out", pick.qty, sum((v for _, _, v in takes), ZERO), n, takes=takes,
-                          lot_id=pick.lot_id, lot_number=pick.number, lot_expiry=pick.expiry)
+                          lot_id=pick.lot_id, lot_number=pick.number, lot_expiry=pick.expiry,
+                          reservation_id=claimed_id)
                 _apply(p, mv)
                 moves.append(mv)
         else:
@@ -480,12 +574,46 @@ def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
                     if cost > left_cost:
                         cost = left_cost
                 mv = Move(p, "out", pick.qty, cost, n, lot_id=pick.lot_id,
-                          lot_number=pick.number, lot_expiry=pick.expiry)
+                          lot_number=pick.number, lot_expiry=pick.expiry, reservation_id=claimed_id)
                 _apply(p, mv)
                 moves.append(mv)
                 left_cost -= cost
                 left_qty -= pick.qty
+    for mv in moves:  # a named serial is one unit, so its line is one move
+        if mv.line_no in units:
+            mv.serial_id, mv.serial_number = units[mv.line_no]
     return moves
+
+
+def _issue_serial(ctx: Ctx, p: Pair, line: dict, qty: Decimal, taken: dict[str, str]) -> tuple | None:
+    """An issue line's serial, checked before the line moves: a named serial is one unit, on hand in the line's
+    warehouse and not taken by an earlier line; a marked item's line that names none takes only from the stock held
+    before the mark was set (the head less the serials on hand). The named serial as (id, number, its lot's
+    number), or none."""
+    wanted = serials.given(line.get("serial"))
+    if wanted is None and not p.serial_tracked:
+        return None
+    name = company_item(ctx, line["item"])["name"]
+    serials.check_allowed(name, p.serial_tracked, wanted)
+    here = {sid: h for sid, h in serials.on_hand(ctx, line["item"], p.wh["id"]).items() if sid not in taken}
+    if wanted is None:
+        if p.qty >= qty > p.qty - len(here):  # more than the rest; more than the head is short, as any item
+            raise serials.required(name, sorted(h["number"] for h in here.values()))
+        return None
+    serials.quantity_one(wanted, qty)
+    sid = next((s for s, h in here.items() if serials.normalize(h["number"]) == serials.normalize(wanted)), None)
+    if sid is None:
+        if serials.normalize(wanted) in {serials.normalize(n) for n in taken.values()}:
+            raise Refusal(f"{wanted} is on this document twice.", "serial_not_on_hand", serial=wanted)
+        raise serials.not_on_hand(ctx, line["item"], wanted, p.wh["id"])
+    number, lot_id = here[sid]["number"], here[sid]["lot_id"]
+    lot_number = None if lot_id is None else ctx.conn.execute(select(t.lot.c.number).where(
+        t.lot.c.company_id == ctx.company_id, t.lot.c.id == lot_id)).scalar_one()
+    named = (line.get("lot") or "").strip()
+    if named and (lot_number is None or lotmod.normalize(lot_number) != lotmod.normalize(named)):
+        rest = f"; it is in lot {lot_number}." if lot_number is not None else "."
+        raise Refusal(f"{number} is not in lot {named}{rest}", "serial_not_on_hand", serial=number, lot=named)
+    return sid, number, lot_number
 
 
 def _merge_target(p: Pair, qty: Decimal, value: Decimal, lot_id: str | None = None) -> str | None:
@@ -507,14 +635,14 @@ def ledger_lines(ctx: Ctx, moves: list[Move], *, srnb: bool = False,
                  inventory_only: bool = False) -> list[dict]:
     """One line per account: cost of goods sold first, then the inventory accounts, then (a receipt) stock received
     not billed; a zero amount gives no line. Amounts at the company currency's scale. `inventory_only`: the
-    inventory accounts alone (a receipt's debits, a return out's credit); the document's owner posts its own
-    counter line."""
+    inventory accounts alone (a receipt's debits, a return out's credit, a value entry's debits); the document's
+    owner posts its own counter line."""
     cogs = inv = None
     net: dict[str, Decimal] = {}
     for mv in moves:
         if mv.value == 0:
             continue
-        sign = 1 if mv.direction == "in" else -1
+        sign = 1 if mv.direction in ("in", "adj") else -1
         net[mv.pair.account] = net.get(mv.pair.account, ZERO) + sign * mv.value
         if inventory_only:
             continue
@@ -688,6 +816,8 @@ def _entry_id(ctx: Ctx, mv: Move, posting_date: date, voucher_type: str, voucher
         qty_after=qty_text(mv.qty_after), value_after=quantize(mv.value_after, ctx.currency),
         voucher_type=voucher_type, voucher_id=voucher_id, line_no=mv.line_no,
         against_entry_id=mv.against, reverses_entry_id=mv.reverses, created_at=now())
+    if mv.serial_id is not None:
+        base["serial_id"] = mv.serial_id
     use_clause = False
     if mv.lot_id is not None or mv.unit is not None:
         try:
@@ -714,7 +844,8 @@ def _entry_id(ctx: Ctx, mv: Move, posting_date: date, voucher_type: str, voucher
             sa_column("direction"), sa_column("qty"), sa_column("value"), sa_column("qty_after"),
             sa_column("value_after"), sa_column("voucher_type"), sa_column("voucher_id"),
             sa_column("line_no"), sa_column("against_entry_id"), sa_column("reverses_entry_id"),
-            sa_column("created_at"), sa_column("lot_id"), sa_column("unit"), sa_column("unit_qty"))
+            sa_column("created_at"), sa_column("lot_id"), sa_column("unit"), sa_column("unit_qty"),
+            sa_column("serial_id"))
         if mv.lot_id is not None:
             base["lot_id"] = mv.lot_id
         if mv.unit is not None:
@@ -830,17 +961,22 @@ def _issue_costs(ctx: Ctx, moves: list[Move], lines: list[dict], first_line: int
                         line["card_rows"] = rows
             except Exception:
                 pass
+        numbered = [mv for mv in group if mv.serial_number is not None]
+        if numbered:
+            unit_word = company_item(ctx, numbered[0].pair.item["item_id"]).get("unit") or "unit"
+            line["card_rows"] = [*line.get("card_rows", []),
+                                 *(serials.issue_row(mv.serial_number, unit_word) for mv in numbered)]
         out.append(line)
     return out
 
 
 def preview_issue(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
-    moves = _issue_moves(ctx, lines, posting_date, lock=False)
-    pairs = {id(mv.pair): mv.pair for mv in moves}.values()
-    heads = sorted({("stock_head", p.head["id"]) for p in pairs if p.head is not None})
+    moves = _issue_moves(ctx, lines, posting_date, lock=False, reserved=True)
+    pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
+    heads = {("stock_head", p.head["id"]) for p in pairs if p.head is not None}
     return {"lines": _issue_costs(ctx, moves, lines, 1),
             "ledger_lines": ledger_lines(ctx, moves),
-            "read_set": heads}
+            "read_set": sorted(heads | set(_issue_reservation_rows(ctx, pairs)))}
 
 
 def next_line(ctx: Ctx, voucher_type: str, voucher_id: str) -> int:
@@ -856,10 +992,16 @@ def issue(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, line
           trusted: Trusted | None = None) -> dict:
     authorize(ctx, trusted, "issue")
     first = next_line(ctx, voucher_type, voucher_id)
-    moves = _issue_moves(ctx, lines, posting_date, lock=True, first_line=first)
-    check_fresh(ctx, list({id(mv.pair): mv.pair for mv in moves}.values()), trusted=trusted)
+    moves = _issue_moves(ctx, lines, posting_date, lock=True, first_line=first, reserved=True)
+    pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
+    check_fresh(ctx, pairs, _issue_reservation_rows(ctx, pairs), trusted=trusted)
     out = ledger_lines(ctx, moves)
     ids = [_entry_id(ctx, mv, posting_date, voucher_type, voucher_id) for mv in moves]
+    for mv, eid in zip(moves, ids):
+        if mv.reservation_id is not None:
+            ctx.conn.execute(t.reservation_use.insert().values(
+                id=new_id(), company_id=ctx.company_id, reservation_id=mv.reservation_id, entry_id=eid,
+                qty=qty_text(mv.qty), created_at=now()))
     contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
     return {"lines": _issue_costs(ctx, moves, lines, first), "ledger_lines": out, "entry_ids": ids}
 
@@ -870,10 +1012,11 @@ def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: boo
                    first_line: int = 1) -> list[Move]:
     """Receipt lines as `_receipt_move` values them, over all the lines with one shared map of pairs (as
     `_issue_moves`), so a second line of one pair sees the first. A line with no warehouse goes where the
-    goods-received destination sends it."""
+    goods-received destination sends it. A line of serials is one move of quantity 1 for each serial."""
     from .goods_received import _destination
     pairs: dict = {}
     moves = []
+    seen: dict[str, set[str]] = {}  # each item's serials on the receipt's lines so far
     for n, line in enumerate(lines, first_line):
         qty_text_in = line.get("qty")
         rate_text_in = line.get("rate")
@@ -897,6 +1040,14 @@ def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: boo
         warn = res.warning
         if not lock and res.filled_number is not None and res.lot_id is None:
             lot_number = res.filled_number
+        got = serials.receipt_numbers(ctx, line["item"], item_row["name"], qty, serial=line.get("serial"),
+                                      first_serial=line.get("first_serial"), serial_count=line.get("serial_count"),
+                                      seen=seen.setdefault(line["item"], set()), create=lock,
+                                      is_tracked=p.serial_tracked)
+        if got.numbers:
+            moves.extend(_serial_receipt_moves(ctx, p, got, value, n, lot_id=lot_id, lot_number=lot_number,
+                                               lot_expiry=lot_expiry, warning=warn))
+            continue
         mv = Move(p, "in", qty, value, n, layer=p.item["method"] == "fifo",
                   lot_id=lot_id, lot_number=lot_number, lot_expiry=lot_expiry,
                   unit=unit_name, unit_qty=unit_qty, warning=warn)
@@ -952,10 +1103,46 @@ def _receive_line(ctx: Ctx, mv: Move) -> dict:
     return out
 
 
+def _serial_receipt_moves(ctx: Ctx, p: Pair, got: serials.ReceiptSerials, value: Decimal, line_no: int, *,
+                          lot_id: str | None = None, lot_number: str | None = None, lot_expiry: object | None = None,
+                          warning: str | None = None) -> list[Move]:
+    """A receipt line of serials into one pair: one move of quantity 1 for each serial, under the line's number,
+    the line's value shared between them at the currency's scale; each unit is a FIFO layer of its own. The
+    serials come from `serials.receipt_numbers`."""
+    moves = []
+    for i, (number, share) in enumerate(zip(got.numbers, serials.shares(value, len(got.numbers), ctx.currency))):
+        mv = Move(p, "in", ONE, share, line_no, layer=p.item["method"] == "fifo", lot_id=lot_id,
+                  lot_number=lot_number, lot_expiry=lot_expiry, warning=warning if i == 0 else None,
+                  serial_id=got.ids[i] if got.ids else None, serial_number=number)
+        if mv.layer:
+            mv.merge_into = _merge_target(p, ONE, share, lot_id)
+        _apply(p, mv)
+        moves.append(mv)
+    return moves
+
+
+def _receive_lines(ctx: Ctx, moves: list[Move]) -> list[dict]:
+    """One received line for each input line: a line of serials shows as one line, its units together, with one
+    row for its serials."""
+    by_line: dict[int, list[Move]] = {}
+    for mv in moves:
+        by_line.setdefault(mv.line_no, []).append(mv)
+    out = []
+    for group in by_line.values():
+        line = _receive_line(ctx, replace(group[0], qty=sum((mv.qty for mv in group), ZERO),
+                                          value=sum((mv.value for mv in group), ZERO)))
+        received = [mv.serial_number for mv in group if mv.serial_number is not None]
+        if received:
+            unit_word = company_item(ctx, group[0].pair.item["item_id"]).get("unit") or "unit"
+            line["card_rows"] = [*line.get("card_rows", []), serials.range_row(received, unit_word)]
+        out.append(line)
+    return out
+
+
 def preview_receive(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
     moves = _receive_moves(ctx, lines, posting_date, lock=False)
     pairs = {id(mv.pair): mv.pair for mv in moves}.values()
-    out: dict = {"lines": [_receive_line(ctx, mv) for mv in moves],
+    out: dict = {"lines": _receive_lines(ctx, moves),
                  "ledger_lines": ledger_lines(ctx, moves, inventory_only=True),
                  "read_set": sorted({("stock_head", p.head["id"]) for p in pairs if p.head is not None})}
     warns = [mv.warning for mv in moves if mv.warning]
@@ -972,7 +1159,7 @@ def receive_in(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date,
     out = ledger_lines(ctx, moves, inventory_only=True)
     ids = [_entry_id(ctx, mv, posting_date, voucher_type, voucher_id) for mv in moves]
     contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
-    res: dict = {"lines": [_receive_line(ctx, mv) for mv in moves], "ledger_lines": out, "entry_ids": ids}
+    res: dict = {"lines": _receive_lines(ctx, moves), "ledger_lines": out, "entry_ids": ids}
     warns = [mv.warning for mv in moves if mv.warning]
     if warns:
         res["warnings"] = warns
@@ -1022,7 +1209,31 @@ def _entry_unit(ctx: Ctx, entry_id: str) -> tuple[str | None, Decimal | None]:
     return row["unit"], row["unit_qty"]
 
 
-def original_issue(ctx: Ctx, voucher_id: str, line_no: int, lot: str | None = None) -> dict:
+def _serial_original(ctx: Ctx, rows: list, serial: str | None, verb: str) -> dict | None:
+    """The entry of a document line that a return names by its serial: one the line issued (or received, for a
+    return out); a line of serials that names none is refused with its serials as choices. None when the line holds
+    no serials and names none."""
+    wanted = serials.given(serial)
+    first = rows[0]
+    name = company_item(ctx, first["item_id"])["name"]
+    serials.check_allowed(name, serials.tracked(ctx, first["item_id"]), wanted)
+    numbered = {r["serial_id"]: r for r in rows if r["serial_id"] is not None}
+    if wanted is None and not numbered:
+        return None
+    names = serials.numbers(ctx, list(numbered))
+    if wanted is None:
+        raise serials.required(name, sorted(names.values()))
+    sid = next((sid for sid, number in names.items() if serials.normalize(number) == serials.normalize(wanted)),
+               None)
+    if sid is None:
+        label = serials.document(ctx, first["voucher_type"], first["voucher_id"])
+        raise Refusal(f"{wanted} was not {verb} on line {first['line_no']} of {label}.", "serial_not_on_line",
+                      serial=wanted, line=first["line_no"], choices=serials.choices(sorted(names.values())))
+    return {**numbered[sid], "_serial": names[sid], "_lot_id": numbered[sid]["lot_id"]}
+
+
+def original_issue(ctx: Ctx, voucher_id: str, line_no: int, lot: str | None = None,
+                   serial: str | None = None) -> dict:
     e = t.entry
     rows = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.voucher_id == voucher_id,
                                             e.c.line_no == line_no, e.c.direction == "out",
@@ -1030,6 +1241,9 @@ def original_issue(ctx: Ctx, voucher_id: str, line_no: int, lot: str | None = No
     if not rows:
         raise Refusal("There is no stock issue for that document line to take goods back against.",
                       "no_original_issue", voucher=voucher_id, line=line_no)
+    named = _serial_original(ctx, rows, serial, "issued")
+    if named is not None:
+        return named
     if (lot or "").strip():
         try:
             item_id = rows[0]["item_id"]
@@ -1089,6 +1303,13 @@ def original_issue(ctx: Ctx, voucher_id: str, line_no: int, lot: str | None = No
                   "no_original_issue", voucher=voucher_id, line=line_no)
 
 
+def _serial_row(ctx: Ctx, out: dict, mv: Move) -> None:
+    """A return's card row for its serial, after its lot's."""
+    if mv.serial_number is not None:
+        unit_word = company_item(ctx, mv.pair.item["item_id"]).get("unit") or "unit"
+        out["card_rows"] = [*out.get("card_rows", []), serials.issue_row(mv.serial_number, unit_word)]
+
+
 def returned_against(ctx: Ctx, issue_id: str) -> tuple[Decimal, Decimal]:
     """What has come back against an issue so far: its returns, less any return since reversed."""
     e = t.entry
@@ -1104,6 +1325,8 @@ def _return_move(ctx: Ctx, original: dict, posting_date: date, qty_value: object
     if original["reverses_entry_id"] is not None or ctx.conn.execute(select(t.entry.c.id).where(
             t.entry.c.reverses_entry_id == original["id"])).first():
         raise Refusal("That issue has been reversed; nothing can come back against it.", "issue_reversed")
+    if original.get("_serial") is not None:
+        serials.quantity_one(original["_serial"], qty)
     p = _pair(ctx, {}, original["item_id"], original["warehouse_id"], posting_date, lock=lock)
     back_qty, back_value = returned_against(ctx, original["id"])
     if back_qty + qty > original["qty"]:  # never return more than the original issue
@@ -1113,14 +1336,14 @@ def _return_move(ctx: Ctx, original: dict, posting_date: date, qty_value: object
     cost = return_cost(original["qty"], original["value"], back_qty, back_value, qty, ctx.currency)
     lot_id = original.get("_lot_id") or _entry_lot_id(ctx, original["id"])
     mv = Move(p, "in", qty, cost, 1, against=original["id"], layer=p.item["method"] == "fifo",
-              lot_id=lot_id)
+              lot_id=lot_id, serial_id=original.get("serial_id"), serial_number=original.get("_serial"))
     _apply(p, mv)  # a return keeps its own group: it never merges into an open group
     return mv
 
 
 def preview_return(ctx: Ctx, posting_date: date, voucher_id: str, line_no: int, qty: object,
-                   lot: str | None = None) -> dict:
-    original = original_issue(ctx, voucher_id, line_no, lot)
+                   lot: str | None = None, serial: str | None = None) -> dict:
+    original = original_issue(ctx, voucher_id, line_no, lot, serial)
     mv = _return_move(ctx, original, posting_date, qty, lock=False)
     out: dict = {"cost": money_text(mv.value, ctx.currency), "ledger_lines": ledger_lines(ctx, [mv]),
                  "currency": ctx.currency,
@@ -1138,13 +1361,15 @@ def preview_return(ctx: Ctx, posting_date: date, voucher_id: str, line_no: int, 
                 out["card_rows"] = lotmod.lot_card_rows(picks, unit_word)
         except Exception:
             pass
+    _serial_row(ctx, out, mv)
     return out
 
 
 def return_in(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, original_voucher: str,
-              line_no: int, qty: object, *, trusted: Trusted | None = None, lot: str | None = None) -> dict:
+              line_no: int, qty: object, *, trusted: Trusted | None = None, lot: str | None = None,
+              serial: str | None = None) -> dict:
     authorize(ctx, trusted, "return_in")
-    original = original_issue(ctx, original_voucher, line_no, lot)
+    original = original_issue(ctx, original_voucher, line_no, lot, serial)
     mv = _return_move(ctx, original, posting_date, qty, lock=True)
     check_fresh(ctx, [mv.pair], [("stock_ledger_entry", original["id"])], trusted=trusted)
     out = ledger_lines(ctx, [mv])
@@ -1165,25 +1390,32 @@ def return_in(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, 
                 res["card_rows"] = lotmod.lot_card_rows(picks, unit_word)
         except Exception:
             pass
+    _serial_row(ctx, res, mv)
     return res
 
 
 # ---------------------------------------------------------------- returns out (goods sent back against a receipt)
 
-def original_receipt(ctx: Ctx, voucher_id: str, line_no: int, lot: str | None = None) -> dict:
+def original_receipt(ctx: Ctx, voucher_id: str, line_no: int, lot: str | None = None,
+                     serial: str | None = None) -> dict:
     """The receipt entry a return out goes back against: direction `in`, no `against_entry_id`, not a reversal's
     mirror, and not an opening, count or write-off entry (those never come back through a document). What is left
-    is a goods-received line, an internal receipt line, or a line the goods-in pair wrote under its owner's voucher."""
+    is a goods-received line, an internal receipt line, or a line the goods-in pair wrote under its owner's voucher.
+    A line of serials holds one entry for each serial: the return names the one it sends back."""
     e = t.entry
-    row = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.voucher_id == voucher_id,
-                                           e.c.line_no == line_no, e.c.direction == "in",
-                                           e.c.against_entry_id.is_(None), e.c.reverses_entry_id.is_(None),
-                                           e.c.voucher_type.notin_(("stock_opening", "stock_count",
-                                                                     "stock_write_off")))).mappings().first()
-    if row is None:
+    rows = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.voucher_id == voucher_id,
+                                            e.c.line_no == line_no, e.c.direction == "in",
+                                            e.c.against_entry_id.is_(None), e.c.reverses_entry_id.is_(None),
+                                            e.c.voucher_type.notin_(("stock_opening", "stock_count",
+                                                                      "stock_write_off"))).order_by(e.c.seq)
+                            ).mappings().all()
+    if not rows:
         raise Refusal("There is no stock receipt for that document line to return goods against.",
                       "no_original_receipt", voucher=voucher_id, line=line_no)
-    out = dict(row)
+    named = _serial_original(ctx, rows, serial, "received")
+    if named is not None:
+        return named
+    out = dict(rows[0])
     if (lot or "").strip():
         try:
             marks = lotmod.item_marks(ctx, out["item_id"])
@@ -1256,6 +1488,10 @@ def _return_out_move(ctx: Ctx, original: dict, posting_date: date, qty_value: ob
     if original["reverses_entry_id"] is not None or ctx.conn.execute(select(t.entry.c.id).where(
             t.entry.c.reverses_entry_id == original["id"])).first():
         raise Refusal("That receipt has been reversed; nothing can go back against it.", "receipt_reversed")
+    if original.get("_serial") is not None:  # one unit, still on hand where it came in
+        serials.quantity_one(original["_serial"], qty)
+        if original["serial_id"] not in serials.on_hand(ctx, original["item_id"], original["warehouse_id"]):
+            raise serials.not_on_hand(ctx, original["item_id"], original["_serial"], original["warehouse_id"])
     p = _pair(ctx, {}, original["item_id"], original["warehouse_id"], posting_date, lock=lock)
     back_qty, _ = returned_against(ctx, original["id"])
     if back_qty + qty > original["qty"]:  # never send back more than the receipt brought in
@@ -1283,13 +1519,14 @@ def _return_out_move(ctx: Ctx, original: dict, posting_date: date, qty_value: ob
         cost = p.value if qty == p.qty else min(receipt_cost, p.value)
         mv = Move(p, "out", qty, cost, 1, against=original["id"],
                   lot_id=lot_id, unit=unit_name, unit_qty=unit_qty)
+    mv.serial_id, mv.serial_number = original.get("serial_id"), original.get("_serial")
     _apply(p, mv)
     return mv, receipt_cost
 
 
 def preview_return_out(ctx: Ctx, posting_date: date, voucher_id: str, line_no: int, qty: object,
-                       lot: str | None = None, unit: str | None = None) -> dict:
-    original = original_receipt(ctx, voucher_id, line_no, lot)
+                       lot: str | None = None, unit: str | None = None, serial: str | None = None) -> dict:
+    original = original_receipt(ctx, voucher_id, line_no, lot, serial)
     mv, receipt_cost = _return_out_move(ctx, original, posting_date, qty, lock=False, lot=lot, unit=unit)
     out: dict = {"cost": money_text(mv.value, ctx.currency), "receipt_cost": money_text(receipt_cost, ctx.currency),
                  "ledger_lines": ledger_lines(ctx, [mv], inventory_only=True), "currency": ctx.currency,
@@ -1316,14 +1553,15 @@ def preview_return_out(ctx: Ctx, posting_date: date, voucher_id: str, line_no: i
             pass
     if rows:
         out["card_rows"] = rows
+    _serial_row(ctx, out, mv)
     return out
 
 
 def return_out(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, original_voucher: str,
                line_no: int, qty: object, *, trusted: Trusted | None = None,
-               lot: str | None = None, unit: str | None = None) -> dict:
+               lot: str | None = None, unit: str | None = None, serial: str | None = None) -> dict:
     authorize(ctx, trusted, "return_out")
-    original = original_receipt(ctx, original_voucher, line_no, lot)
+    original = original_receipt(ctx, original_voucher, line_no, lot, serial)
     mv, receipt_cost = _return_out_move(ctx, original, posting_date, qty, lock=True, lot=lot, unit=unit)
     check_fresh(ctx, [mv.pair], [("stock_ledger_entry", original["id"])], trusted=trusted)
     out = ledger_lines(ctx, [mv], inventory_only=True)
@@ -1353,16 +1591,18 @@ def return_out(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date,
             pass
     if rows:
         res["card_rows"] = rows
+    _serial_row(ctx, res, mv)
     return res
 
 
 
 # ---------------------------------------------------------------- receipts (the stock plugin's own voucher)
 
-def _receipt_move(ctx: Ctx, item_id: str, warehouse_id: str, qty_value: object, rate_value: object | None,
-                  posting_date: date, *, lock: bool, lot_id: str | None = None,
-                  unit: str | None = None, unit_qty: object | None = None,
-                  value: Decimal | None = None, pairs: dict | None = None) -> Move:
+def _receipt_amount(ctx: Ctx, item_id: str, qty_value: object, rate_value: object | None, *,
+                    unit: str | None, unit_qty: object | None,
+                    value: Decimal | None) -> tuple[Decimal, Decimal, Decimal | None]:
+    """A receipt's stock quantity, its value, and its quantity in the line's unit: at a given value, or the
+    quantity times the rate in the line's unit."""
     if value is not None:
         qty = parse_qty(qty_value)
         use_value = value
@@ -1380,17 +1620,60 @@ def _receipt_move(ctx: Ctx, item_id: str, warehouse_id: str, qty_value: object, 
         use_value = receipt_value(qty_in, rate, ctx.currency)
         if converted is not None and unit_qty is None:
             unit_qty = qty_in
-    p = _pair(ctx, {} if pairs is None else pairs, item_id, warehouse_id, posting_date, lock=lock)
-    if use_value == 0:
+    uq = parse_qty(unit_qty) if unit_qty is not None and not isinstance(unit_qty, Decimal) else unit_qty
+    return qty, use_value, uq
+
+
+def _worth_something(ctx: Ctx, value: Decimal) -> None:
+    if value == 0:
         raise Refusal(f"That receipt is worth less than {smallest_unit(ctx.currency)} at that rate.",
                       "receipt_below_minor_unit", unit=smallest_unit(ctx.currency))
-    uq = parse_qty(unit_qty) if unit_qty is not None and not isinstance(unit_qty, Decimal) else unit_qty
+
+
+def _receipt_move(ctx: Ctx, item_id: str, warehouse_id: str, qty_value: object, rate_value: object | None,
+                  posting_date: date, *, lock: bool, lot_id: str | None = None,
+                  unit: str | None = None, unit_qty: object | None = None,
+                  value: Decimal | None = None, pairs: dict | None = None,
+                  serial_id: str | None = None, serial_number: str | None = None) -> Move:
+    """One receipt move at a rate or at a given value, with a lot and a unit; with a serial, one unit of it (a
+    serial received again goes through `serials.receipt_numbers` first; a serial moved between warehouses keeps
+    the id its issue gave)."""
+    qty, use_value, uq = _receipt_amount(ctx, item_id, qty_value, rate_value, unit=unit, unit_qty=unit_qty,
+                                         value=value)
+    p = _pair(ctx, {} if pairs is None else pairs, item_id, warehouse_id, posting_date, lock=lock)
+    _worth_something(ctx, use_value)
+    if serial_number is not None:
+        serials.quantity_one(serial_number, qty)
     mv = Move(p, "in", qty, use_value, 1, layer=p.item["method"] == "fifo",
-              lot_id=lot_id, unit=unit, unit_qty=uq)
+              lot_id=lot_id, unit=unit, unit_qty=uq, serial_id=serial_id, serial_number=serial_number)
     if mv.layer:
         mv.merge_into = _merge_target(p, qty, use_value, lot_id)
     _apply(p, mv)
     return mv
+
+
+def _receipt_moves(ctx: Ctx, item_id: str, warehouse_id: str, qty_value: object, rate_value: object | None,
+                   posting_date: date, *, lock: bool, lot_id: str | None = None,
+                   unit: str | None = None, unit_qty: object | None = None,
+                   value: Decimal | None = None, pairs: dict | None = None,
+                   received: serials.ReceiptSerials | None = None, line_no: int = 1) -> list[Move]:
+    """One receipt line as its moves, valued as `_receipt_move` values them. Without serials: its one move. With a
+    list of serials (new numbers from `serials.receipt_numbers`, with their rows on a commit; or numbers already
+    on hand that a move carries over, with their ids): one move of quantity 1 for each, the line's value shared
+    between them at the currency's scale. The count of serials is the line's stock quantity."""
+    if received is None or not received.numbers:
+        mv = _receipt_move(ctx, item_id, warehouse_id, qty_value, rate_value, posting_date, lock=lock,
+                           lot_id=lot_id, unit=unit, unit_qty=unit_qty, value=value, pairs=pairs)
+        mv.line_no = line_no
+        return [mv]
+    qty, use_value, _ = _receipt_amount(ctx, item_id, qty_value, rate_value, unit=unit, unit_qty=unit_qty,
+                                        value=value)
+    if qty != len(received.numbers):
+        raise Refusal(f"{len(received.numbers)} serials do not match the quantity {fmt_qty(qty)}.",
+                      "serial_count_mismatch", count=str(len(received.numbers)), quantity=fmt_qty(qty))
+    p = _pair(ctx, {} if pairs is None else pairs, item_id, warehouse_id, posting_date, lock=lock)
+    _worth_something(ctx, use_value)
+    return _serial_receipt_moves(ctx, p, received, use_value, line_no, lot_id=lot_id)
 
 
 def receive(ctx: Ctx, voucher_id: str, item_id: str, warehouse_id: str, qty: object, rate: object,
@@ -1446,7 +1729,8 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
             keep_lot = _entry_lot_id(ctx, r["id"])
             keep_unit, keep_uqty = _entry_unit(ctx, r["id"])
             mv = Move(p, "in" if r["direction"] == "out" else "out", r["qty"], r["value"], r["line_no"],
-                      reverses=r["id"], original=r, lot_id=keep_lot, unit=keep_unit, unit_qty=keep_uqty)
+                      reverses=r["id"], original=r, lot_id=keep_lot, unit=keep_unit, unit_qty=keep_uqty,
+                      serial_id=r.get("serial_id"))
             if p.item["method"] == "fifo":
                 if r["direction"] == "out":  # a reversed issue gives each take back to its group
                     mv.give_backs = [(x["group_id"], x["qty"], x["value"]) for x in ctx.conn.execute(
@@ -1537,26 +1821,45 @@ def reverse_movements(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_dat
 # ---------------------------------------------------------------- reads
 
 def stock_on_hand(ctx: Ctx, item_id: str, warehouse_id: str | None = None) -> dict:
+    from .reservations import free_quantity
+
     item = stock_item(ctx, item_id)
     whs = [warehouse(ctx, warehouse_id)] if warehouse_id else warehouses(ctx)
+    heads = {h["warehouse_id"]: h for h in stock_heads(ctx, item_id, warehouse_id)}
+    found = free_quantity(ctx, item_id, warehouse_id)
+    held = {row["warehouse_id"]: row for row in found["warehouses"]}
     out = []
     read_set = [["stock_item", item["id"]]]
     for w in whs:
-        qty, value = on_hand(ctx, item_id, w["id"])
-        current_head = head(ctx, item_id, w["id"])
+        current_head = heads.get(w["id"])
+        qty, value = (ZERO, ZERO) if current_head is None else (current_head["qty"], current_head["value"])
         if current_head is not None:
             read_set.append(["stock_head", current_head["id"]])
+        pair = held.get(w["id"])
+        reserved = pair["reserved"] if pair is not None else ZERO
+        free = pair["free"] if pair is not None else qty
         out.append({"warehouse": w["id"], "name": w["name"], "qty": qty_text(qty),
-                    "value": money_text(value, ctx.currency), "currency": ctx.currency})
+                    "value": money_text(value, ctx.currency), "currency": ctx.currency,
+                    "reserved": qty_text(reserved), "available": qty_text(free)})
+    read_set += [list(row) for row in found["read_set"] if row[0] == "stock_reservation"]
     return {"warehouses": out, "read_set": read_set}
 
 
 def choose_warehouse(ctx: Ctx, item_id: str, qty_value: object, warehouse_id: str | None = None,
-                   lot: str | None = None) -> dict:
+                   lot: str | None = None, serial: str | None = None) -> dict:
     """The warehouse an issue line takes from when the owner named none: the item's default if it holds enough,
-    else the company's default if it does, else the one that does; several: the engine asks; none: short."""
+    else the company's default if it does, else the one that does; several: the engine asks; none: short. With a
+    serial, the warehouse that holds it."""
     item = stock_item(ctx, item_id)
     qty = parse_qty(qty_value)
+    wanted = serials.given(serial)
+    if wanted is not None:
+        serials.check_allowed(company_item(ctx, item_id)["name"], serials.tracked(ctx, item_id), wanted)
+        serials.quantity_one(wanted, qty)
+        state = serials.status(ctx, wanted, item_id)
+        if state is None or state["status"] != "on_hand" or warehouse_id not in (None, state["warehouse_id"]):
+            raise serials.not_on_hand(ctx, item_id, wanted, warehouse_id)
+        return {"chosen": {"warehouse": state["warehouse_id"], "qty": "1"}}
     whs = warehouses(ctx)
     if (lot or "").strip():
         marks = lotmod.item_marks(ctx, item_id)
@@ -1588,6 +1891,145 @@ def choose_warehouse(ctx: Ctx, item_id: str, qty_value: object, warehouse_id: st
     return {"short": [{"warehouse": w["id"], "qty": qty_text(held[w["id"]])} for w in whs]}
 
 
+# ---------------------------------------------------------------- value-only entries
+
+def _parse_add_value(ctx: Ctx, raw: object) -> Decimal:
+    """A value above zero at the books currency scale, or the refusal naming it."""
+    try:
+        val = to_amount(raw, ctx.currency)
+    except MoneyError:
+        raise Refusal(f"The value {raw!r} is not an amount.", "bad_amount", value=raw) from None
+    if val <= 0:
+        raise Refusal(f"The value {raw!r} must be more than zero.", "bad_amount", value=raw)
+    return val
+
+
+def _receipt_entry_for_value(ctx: Ctx, entry_id: object) -> tuple[dict, str]:
+    """The receipt entry a value line names: an incoming entry with no against entry, no mirror, of a goods
+    receipt, the goods-in pair or the internal receipt, not reversed, of an item valued by FIFO or moving
+    average."""
+    e = t.entry
+    row = None
+    if isinstance(entry_id, str) and entry_id:
+        row = ctx.conn.execute(select(e).where(
+            e.c.company_id == ctx.company_id, e.c.id == entry_id)).mappings().first()
+    if row is None:
+        raise Refusal("There is no stock receipt entry to add value to.", "no_original_receipt",
+                      entry=entry_id)
+    entry = dict(row)
+    if entry["direction"] != "in" or entry["against_entry_id"] is not None \
+            or entry["reverses_entry_id"] is not None:
+        raise Refusal("There is no stock receipt entry to add value to.", "no_original_receipt",
+                      entry=entry["id"])
+    if entry["voucher_type"] in ("stock_opening", "stock_count", "stock_write_off"):
+        raise Refusal("There is no stock receipt entry to add value to.", "no_original_receipt",
+                      entry=entry["id"])
+    if ctx.conn.execute(select(e.c.id).where(e.c.reverses_entry_id == entry["id"])).first():
+        raise Refusal("That receipt has been reversed; no value can be added to it.", "receipt_reversed",
+                      entry=entry["id"])
+    srow = ctx.conn.execute(select(t.stock_item).where(
+        t.stock_item.c.company_id == ctx.company_id,
+        t.stock_item.c.item_id == entry["item_id"])).mappings().first()
+    method = srow["method"] if srow is not None else ""
+    if method not in ("fifo", "moving_average"):
+        raise Refusal("That item's valuation method cannot take a value entry.", "cost_method_unsupported",
+                      item=entry["item_id"], method=method)
+    return entry, method
+
+
+def _value_moves(ctx: Ctx, posting_date: date, lines: list[dict], *, lock: bool,
+                 first_line: int = 1) -> tuple[list[Move], list[dict], Decimal]:
+    """Each value line as a value-only move over one shared map of pairs, so a second line of one pair sees
+    the first. A line names the receipt entry and the value above zero it gains."""
+    if not lines:
+        raise Refusal("A value entry needs at least one line.", "bad_amount")
+    pairs: dict = {}
+    moves: list[Move] = []
+    receipts: list[dict] = []
+    total = ZERO
+    for n, line in enumerate(lines, first_line):
+        entry, _ = _receipt_entry_for_value(ctx, line.get("entry"))
+        val = _parse_add_value(ctx, line.get("value"))
+        p = _pair(ctx, pairs, entry["item_id"], entry["warehouse_id"], posting_date, lock=lock)
+        mv = Move(p, "adj", ZERO, val, n, against=entry["id"])
+        _apply(p, mv)
+        moves.append(mv)
+        receipts.append(entry)
+        total += val
+    return moves, receipts, total
+
+
+def _value_posting_lines(ctx: Ctx, ledger_out: list[dict]) -> list[dict]:
+    """The inventory lines as a card shows them: number and name, debit and credit, no party."""
+    out = []
+    for ln in ledger_out:
+        acc = ctx.conn.execute(select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.id == ln["account"])).mappings().one()
+        out.append({"account_number": acc["number"], "account_name": acc["name"],
+                    "debit": ln["debit"], "credit": ln["credit"], "party": ""})
+    return out
+
+
+def _value_card_rows(ctx: Ctx, moves: list[Move]) -> list[dict]:
+    """One card row for each value line: the item and warehouse, and the value it gains."""
+    rows = []
+    for mv in moves:
+        item = company_item(ctx, mv.pair.item["item_id"])
+        rows.append({"label": f"{item['name']} in {mv.pair.wh['name']}",
+                     "value": f"{money_text(mv.value, ctx.currency)} {ctx.currency}"})
+    return rows
+
+
+def preview_add_value(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
+    """What a value entry would post, without writing: the inventory debits, the rows its card binds (the
+    heads and the receipt entries), and the card's rows."""
+    moves, receipts, total = _value_moves(ctx, posting_date, lines, lock=False, first_line=1)
+    pairs = {id(mv.pair): mv.pair for mv in moves}.values()
+    heads = [("stock_head", p.head["id"]) for p in pairs if p.head is not None]
+    entries = [("stock_ledger_entry", r["id"]) for r in receipts]
+    out = ledger_lines(ctx, moves, inventory_only=True)
+    return {"total": money_text(total, ctx.currency), "currency": ctx.currency,
+            "ledger_lines": out, "lines": _value_posting_lines(ctx, out),
+            "read_set": sorted(heads + entries), "card_rows": _value_card_rows(ctx, moves)}
+
+
+def add_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, lines: list[dict], *,
+              trusted: Trusted | None = None) -> dict:
+    """Raise receipt entries' value with no quantity: one value-only entry for each line, against its receipt
+    entry, the pair's next sequence, the quantity after unchanged and the value after raised. The head's value
+    grows; under FIFO the receipt group's value grows too, so the next take carries it. The inventory debits
+    alone; the voucher's owner posts its own counter line."""
+    if trusted is not None:
+        authorize(ctx, trusted, "add_value")
+    first = next_line(ctx, voucher_type, voucher_id)
+    moves, receipts, total = _value_moves(ctx, posting_date, lines, lock=True, first_line=first)
+    pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
+    check_fresh(ctx, pairs, [("stock_ledger_entry", r["id"]) for r in receipts], trusted=trusted)
+    out = ledger_lines(ctx, moves, inventory_only=True)
+    ids = [_entry_id(ctx, mv, posting_date, voucher_type, voucher_id) for mv in moves]
+    contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
+    return {"total": money_text(total, ctx.currency), "currency": ctx.currency,
+            "ledger_lines": out, "entry_ids": ids}
+
+
+def receipt_on_hand(ctx: Ctx, entry_id: str) -> Decimal:
+    """The quantity of a receipt line still on hand: under FIFO the rest of the receipt's own layer group;
+    under moving average the head's quantity now, never more than the received quantity."""
+    entry, method = _receipt_entry_for_value(ctx, entry_id)
+    if method == "fifo":
+        group_id = ctx.conn.execute(select(t.layer.c.group_id).where(
+            t.layer.c.entry_id == entry["id"])).scalar_one_or_none()
+        if group_id is None:
+            return ZERO
+        for g in fifo_groups(ctx, entry["item_id"], entry["warehouse_id"]):
+            if g.id == group_id:
+                return g.qty if g.qty > 0 else ZERO
+        return ZERO
+    heads = stock_heads(ctx, entry["item_id"], entry["warehouse_id"])
+    have = heads[0]["qty"] if heads else ZERO
+    return have if have < entry["qty"] else entry["qty"]
+
+
 # ---------------------------------------------------------------- verification
 
 def verify_stock(ctx: Ctx) -> list[str]:
@@ -1603,8 +2045,10 @@ def verify_stock(ctx: Ctx) -> list[str]:
                                                        t.head.c.warehouse_id == w["id"])).mappings():
             rows = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.item_id == h["item_id"],
                                                     e.c.warehouse_id == w["id"]).order_by(e.c.seq)).mappings().all()
-            qty = sum(((r["qty"] if r["direction"] == "in" else -r["qty"]) for r in rows), ZERO)
-            value = sum(((r["value"] if r["direction"] == "in" else -r["value"]) for r in rows), ZERO)
+            qty = sum([r["qty"] if r["direction"] == "in" else
+                       (-r["qty"] if r["direction"] == "out" else ZERO) for r in rows], ZERO)
+            value = sum([r["value"] if r["direction"] in ("in", "adj") else -r["value"]
+                         for r in rows], ZERO)
             if [r["seq"] for r in rows] != list(range(1, len(rows) + 1)) or (qty, value) != (h["qty"], h["value"]) \
                     or (rows and rows[-1]["seq"] != h["last_seq"]):
                 problems.append(f"head {h['id']} does not match its entries")

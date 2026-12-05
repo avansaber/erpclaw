@@ -189,9 +189,10 @@ def test_5_bank_off_falls_back(fresh):
         "lines": [{"account": "Electricity", "amount": "250.00"}]}, owner))
     _approve(engine, owner, door.act(engine, "create_invoice", {
         "customer": "Bright Dental", "items": [{"item": "Cleaning", "quantity": "1"}]}, owner))
-    from erpclaw_core.plugins import disable_plugin
+    from erpclaw_core.plugins import disable_plugin, enable_plugin
 
     with engine.begin() as conn:
+        disable_plugin(conn, "bank_feeds")  # it depends on bank, so it goes off first
         disable_plugin(conn, "bank")
     # Unnamed paths fall back to today's rule: three live bank leaves refuse.
     for action, fields in (
@@ -205,3 +206,6 @@ def test_5_bank_off_falls_back(fresh):
     card = door.act(engine, "pay_supplier", {
         "supplier": "City Power", "amount": "10.00", "pay_from": "1100"}, owner)
     assert card["kind"] == "card", card
+    with engine.begin() as conn:
+        enable_plugin(conn, "bank")
+        enable_plugin(conn, "bank_feeds")  # back on after bank, which it needs

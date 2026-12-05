@@ -3,13 +3,13 @@
 Created by the plugin's own migration branch (`migrations/versions/`), to the
 core books rules: every reference to a company-owned row is a composite key
 with `company_id`; one GL account serves at most one bank account; one live
-use of an IBAN per company. A statement is one imported file for one bank
-account; its lines carry the statement's currency through their key. Statement
-money is signed (deposits positive, withdrawals negative), so its columns
-carry the currency's scale check and no sign check.
+use of an IBAN per company. A statement is one imported file, or one feed
+import, for one bank account; its lines carry the statement's currency
+through their key. Statement money is signed (deposits positive, withdrawals
+negative), so its columns carry the currency's scale check and no sign check.
 """
-from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer,
-                        String, Table, Text, UniqueConstraint)
+from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index,
+                        Integer, String, Table, Text, UniqueConstraint, text)
 
 from erpclaw_core.db import APPEND, MoneyText, Runtime, metadata, scale_check
 
@@ -35,14 +35,26 @@ detail = Table(
 detail.info["owner"] = "bank"
 detail.info["runtime"] = Runtime(insert=True, update=("is_default",))
 
-STATEMENT_FORMATS = "format in ('csv','ofx','qbo')"
+STATEMENT_FORMATS = "format in ('csv','ofx','qbo','feed')"
 STATEMENT_STATUS = "status in ('draft','reconciled','cancelled')"
 STATEMENT_LINE_STATUS = "status in ('unmatched','matched')"
+RULE_TEXT_MATCH = "text_match in ('contains','not_contains','regex')"
+RULE_DIRECTION = "direction in ('in','out','any')"
+RULE_ENTRY_KIND = "entry_kind in ('expense','transfer','payment')"
+RULE_PRIORITY = "priority >= 1"
+RULE_MIN_MAX = ("min_amount IS NULL OR max_amount IS NULL "
+                "OR CAST(min_amount AS NUMERIC) <= CAST(max_amount AS NUMERIC)")
 
 
 def _signed(table: str, column: str) -> CheckConstraint:
     """A signed money column's only check: the currency's exact scale."""
     return CheckConstraint(scale_check(column, "currency"), name=f"ck_{table}_{column}_scale")
+
+
+def _bound(table: str, column: str) -> CheckConstraint:
+    """A rule bound: a plain decimal of at most 2 places, never negative."""
+    return CheckConstraint(rf"{column} ~ '^(0|[1-9][0-9]*)(\.[0-9]{{1,2}})?$'",
+                           name=f"ck_{table}_{column}")
 
 
 statement = Table(
@@ -51,7 +63,7 @@ statement = Table(
     Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
     Column("account_id", String(36), nullable=False),
     Column("name", String(200), nullable=False),
-    Column("format", String(3), nullable=False),
+    Column("format", String(4), nullable=False),
     Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
     Column("statement_date", Date, nullable=False),
     Column("start_balance", MoneyText, nullable=True),
@@ -90,6 +102,7 @@ statement_line = Table(
     Column("party_id", String(36), nullable=True),
     Column("status", String(10), nullable=False),
     Column("ofx_info", Text, nullable=True),
+    Column("feed_line_id", String(200), nullable=True),
     ForeignKeyConstraint(["company_id", "statement_id", "currency"],
                          ["bank_statement.company_id", "bank_statement.id", "bank_statement.currency"],
                          name="fk_bank_statement_line_statement"),
@@ -99,10 +112,11 @@ statement_line = Table(
     UniqueConstraint("statement_id", "line_no", name="uq_bank_statement_line_no"),
     CheckConstraint(STATEMENT_LINE_STATUS, name="ck_bank_statement_line_status"),
     _signed("bank_statement_line", "amount"),
+    Index("ix_bank_statement_line_feed", "company_id", "feed_line_id"),
 )
 
 statement.info["owner"] = "bank"
-statement.info["runtime"] = Runtime(insert=True, update=("status",))
+statement.info["runtime"] = Runtime(insert=True, update=("status", "line_count", "total_amount", "statement_date"))
 statement_line.info["owner"] = "bank"
 statement_line.info["runtime"] = Runtime(insert=True, update=("status",))
 
@@ -153,3 +167,41 @@ link.info["owner"] = "bank"
 link.info["runtime"] = Runtime(insert=True, delete=True)
 run.info["owner"] = "bank"
 run.info["runtime"] = Runtime(insert=True, delete=True)
+
+rule = Table(
+    "bank_rule", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("name", String(60), nullable=False),
+    Column("priority", Integer, nullable=False),
+    Column("active", Boolean, nullable=False, server_default="true"),
+    Column("text_match", String(12), nullable=False, server_default="contains"),
+    Column("text", String(200), nullable=True),
+    Column("min_amount", String(40), nullable=True),
+    Column("max_amount", String(40), nullable=True),
+    Column("direction", String(3), nullable=False, server_default="any"),
+    Column("entry_kind", String(10), nullable=False),
+    Column("account_id", String(36), nullable=True),
+    Column("party_id", String(36), nullable=True),
+    Column("memo", String(200), nullable=False, server_default=text("''")),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
+                         name="fk_bank_rule_account"),
+    ForeignKeyConstraint(["company_id", "party_id"], ["party.company_id", "party.id"],
+                         name="fk_bank_rule_party"),
+    UniqueConstraint("company_id", "id", name="uq_bank_rule_company_id"),
+    UniqueConstraint("company_id", "name", name="uq_bank_rule_name"),
+    UniqueConstraint("company_id", "priority", name="uq_bank_rule_priority"),
+    CheckConstraint(RULE_TEXT_MATCH, name="ck_bank_rule_text_match"),
+    _bound("bank_rule", "min_amount"),
+    _bound("bank_rule", "max_amount"),
+    CheckConstraint(RULE_MIN_MAX, name="ck_bank_rule_min_max"),
+    CheckConstraint(RULE_DIRECTION, name="ck_bank_rule_direction"),
+    CheckConstraint(RULE_ENTRY_KIND, name="ck_bank_rule_entry_kind"),
+    CheckConstraint(RULE_PRIORITY, name="ck_bank_rule_priority"),
+)
+
+rule.info["owner"] = "bank"
+rule.info["runtime"] = Runtime(insert=True, update=("active", "text_match", "text", "min_amount",
+                                                    "max_amount", "direction", "entry_kind",
+                                                    "account_id", "party_id", "memo"))

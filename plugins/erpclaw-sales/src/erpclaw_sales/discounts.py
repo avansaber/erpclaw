@@ -30,6 +30,7 @@ from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import MoneyError, fmt, fmt_qty, quantize, to_amount, to_decimal
 
+from . import pay_links as pl
 from . import service as s
 from . import tables as t
 
@@ -260,11 +261,12 @@ def preview_discount(ctx: Ctx, inp: ApplyInvoiceDiscount) -> Preview:
         iso = plan.when.isoformat()
         sh.filled("date", iso, "today",
                   f"{iso}: you did not send date, so today is used.")
+    link_words = pl.note(ctx, sh, [plan.invoice["number"]], "changed")
     sh.book(f"Discounts Given +{sh.amount(plan.discount)}")
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.discount)}")
     sh.title("Grant an invoice discount")
     return Preview(sh.card(), _token(plan.invoice["id"], plan.invoice["status"], plan.invoice["outstanding"],
-                                     plan.when, plan.discount, plan.percent, inp.reason))
+                                     plan.when, plan.discount, plan.percent, inp.reason, *link_words))
 
 
 def read_set_discount(ctx: Ctx, inp: ApplyInvoiceDiscount) -> list[tuple[str, str]]:
@@ -288,6 +290,7 @@ def _discount_result(ctx: Ctx, number: str, customer: str, discount: Decimal, ou
 def commit_discount(ctx: Ctx, inp: ApplyInvoiceDiscount, key: str) -> Result:
     plan = _discount_plan(ctx, inp)
     apply_discount(ctx, plan, key, inp.reason)
+    pl.switch_off(ctx, [plan.invoice["number"]], "changed")
     return _discount_result(ctx, plan.invoice["number"], plan.customer["name"], plan.discount, plan.outstanding)
 
 

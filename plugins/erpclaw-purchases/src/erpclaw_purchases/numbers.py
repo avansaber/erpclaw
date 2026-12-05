@@ -18,9 +18,11 @@ from sqlalchemy import select
 from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Service, ServiceModel
 
+from . import order_tables as ot
 from . import tables as t
 
 VOUCHER_TYPE = "supplier_bill"
+RECEIPT_TYPE = "purchase_receipt"
 
 
 class VoucherPair(ServiceModel):
@@ -50,9 +52,10 @@ class VoucherNumbersOut(ServiceModel):
 
 
 def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:
-    """Each asked bill pair's BILL number, and the one bill posting the asked
-    number names. A pair of another type, or with no bill row, stays out; a
-    number no bill carries answers no posting."""
+    """Each asked bill pair's BILL number and each asked purchase receipt
+    pair's PRN number, and the one bill or receipt posting the asked number
+    names. A pair of another type, or with no bill or receipt row, stays
+    out; a number neither carries answers no posting."""
     numbers: list[dict] = []
     ids = list(dict.fromkeys(p.voucher_id for p in inp.pairs if p.voucher_type == VOUCHER_TYPE))
     if ids:
@@ -64,6 +67,17 @@ def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:
             if pair.voucher_type == VOUCHER_TYPE and pair.voucher_id in found:
                 numbers.append({"voucher_type": VOUCHER_TYPE, "voucher_id": pair.voucher_id,
                                 "number": found[pair.voucher_id]})
+    receipt_ids = list(dict.fromkeys(
+        p.voucher_id for p in inp.pairs if p.voucher_type == RECEIPT_TYPE))
+    if receipt_ids:
+        receipts = {row.id: row.number for row in ctx.conn.execute(
+            select(ot.purchase_receipt.c.id, ot.purchase_receipt.c.number).where(
+                ot.purchase_receipt.c.company_id == ctx.company_id,
+                ot.purchase_receipt.c.id.in_(receipt_ids))).all()}
+        for pair in inp.pairs:
+            if pair.voucher_type == RECEIPT_TYPE and pair.voucher_id in receipts:
+                numbers.append({"voucher_type": RECEIPT_TYPE, "voucher_id": pair.voucher_id,
+                                "number": receipts[pair.voucher_id]})
     posting = None
     if inp.number is not None:
         row_id = ctx.conn.execute(select(t.purchase_bill.c.id).where(
@@ -71,6 +85,12 @@ def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:
             t.purchase_bill.c.number == inp.number)).scalar_one_or_none()
         if row_id is not None:
             posting = {"voucher_type": VOUCHER_TYPE, "voucher_id": row_id}
+        else:
+            receipt_id = ctx.conn.execute(select(ot.purchase_receipt.c.id).where(
+                ot.purchase_receipt.c.company_id == ctx.company_id,
+                ot.purchase_receipt.c.number == inp.number)).scalar_one_or_none()
+            if receipt_id is not None:
+                posting = {"voucher_type": RECEIPT_TYPE, "voucher_id": receipt_id}
     return {"numbers": numbers, "posting": posting}
 
 

@@ -31,6 +31,7 @@ from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
 
+from . import pay_links as pl
 from . import service as s
 from . import tables as t
 
@@ -197,11 +198,12 @@ def preview_writeoff(ctx: Ctx, inp: WriteOffInvoice) -> Preview:
         value = format(plan.writeoff, "f")
         sh.filled("amount", value, "full_outstanding",
                   f"{value}: you did not send amount, so the full outstanding is used.")
+    link_words = pl.note(ctx, sh, [plan.invoice["number"]], "written off")
     sh.book(f"Bad Debt Expense +{sh.amount(plan.writeoff)}")
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.writeoff)}")
     sh.title("Write off a bad debt")
     return Preview(sh.card(), _token(plan.invoice["id"], plan.invoice["status"], plan.invoice["outstanding"],
-                                     plan.when, plan.writeoff, inp.reason))
+                                     plan.when, plan.writeoff, inp.reason, *link_words))
 
 
 def read_set_writeoff(ctx: Ctx, inp: WriteOffInvoice) -> list[tuple[str, str]]:
@@ -225,6 +227,7 @@ def _writeoff_result(ctx: Ctx, number: str, customer: str, written_off: Decimal,
 def commit_writeoff(ctx: Ctx, inp: WriteOffInvoice, key: str) -> Result:
     plan = _writeoff_plan(ctx, inp)
     apply_writeoff(ctx, plan, key, inp.reason)
+    pl.switch_off(ctx, [plan.invoice["number"]], "written off")
     return _writeoff_result(ctx, plan.invoice["number"], plan.customer["name"], plan.writeoff, plan.outstanding)
 
 

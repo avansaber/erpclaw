@@ -312,6 +312,21 @@ def is_csv(data: bytes | bytearray) -> bool:
     return "," in first or "\t" in first
 
 
+def is_csv_name(name: str | None) -> bool:
+    """Whether a file's name ends in `.csv`, in any case ("customers.CSV" too)."""
+    return isinstance(name, str) and name[-4:].lower() == ".csv"
+
+
+def csv_name_text(data: bytes | bytearray) -> str | None:
+    """The text of bytes held as a CSV for their `.csv` name, without a leading byte-order mark: UTF-8 with no NUL
+    character (bytes with NUL characters are UTF-16 or binary, not text). None when the bytes are not such text."""
+    try:
+        text, _ = csv_text(data)
+    except UnicodeDecodeError:
+        return None
+    return None if "\x00" in text else text
+
+
 def sniff_media_type(data: bytes | bytearray) -> str:
     """The type the first bytes name: PDF, PNG or JPEG. Anything else is refused, whatever the file's name says."""
     head = bytes(data[:64])
@@ -380,16 +395,25 @@ def strip_jpeg_metadata(data: bytes | bytearray) -> bytes:
     raise _jpeg_refused()  # ended with no image data
 
 
-def prepare_file(data: bytes | bytearray, *, csv: bool = False) -> tuple[str, bytes]:
+def _empty() -> Refusal:
+    log.warning("file_empty: the file holds nothing")
+    return Refusal(say("file_empty"), "file_empty")
+
+
+def prepare_file(data: bytes | bytearray, *, csv: bool = False, name: str | None = None) -> tuple[str, bytes]:
     """Bytes from outside, made storable: the type its first bytes name, EXIF gone from a JPEG, a PDF with active
-    content refused. The store's size rule applies (the upload route already capped the body while reading it).
-    With `csv`, bytes whose first bytes name no PDF, PNG or JPEG but that read as CSV text are held as `text/csv`,
-    unchanged; any other such bytes are refused naming all four types."""
+    content refused. A file of no bytes is refused as empty; the store's size cap applies (the upload route already
+    capped the body while reading it). With `csv`, bytes whose first bytes name no PDF, PNG or JPEG are held as
+    `text/csv`, unchanged, when they read as CSV text (`is_csv`), or when the file's `name` ends in `.csv` and the
+    bytes are UTF-8 text (`csv_name_text`): a CSV of one column has no comma. Such a `.csv` file holding only blank
+    space is refused as empty; any other such bytes are refused naming all four types."""
     if not isinstance(data, (bytes, bytearray)):
         log.warning("file_not_bytes: data must be bytes, not %s", type(data).__name__)
         raise Refusal(say("file_not_bytes"), "file_not_bytes")
     raw = bytes(data)
-    if not 0 < len(raw) <= MAX_SIZE:
+    if not raw:
+        raise _empty()
+    if len(raw) > MAX_SIZE:
         log.warning("file_size_refused: size=%d; allowed=1..%d bytes", len(raw), MAX_SIZE)
         raise Refusal(say("file_size_refused"), "file_size_refused")
     if csv:
@@ -397,6 +421,11 @@ def prepare_file(data: bytes | bytearray, *, csv: bool = False) -> tuple[str, by
             media = sniff_media_type(raw)
         except Refusal:
             if is_csv(raw):
+                return CSV_TYPE, raw
+            text = csv_name_text(raw) if is_csv_name(name) else None
+            if text is not None:
+                if not text.strip():
+                    raise _empty() from None
                 return CSV_TYPE, raw
             log.warning("file_type_refused: the bytes name no held type")
             raise Refusal(CSV_REFUSED_TEXT, "file_type_refused") from None

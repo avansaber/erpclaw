@@ -51,6 +51,8 @@ class Recording:
                      if row["payment_id"] == params["payment_id_1"]])
         elif table == "supplier_payment": rows = [self.payments[params["id_1"]]] if params["id_1"] in self.payments else []
         elif table == "account_map": rows = self.mappings
+        # No plugin is installed in these books, so no plugin's reader of supplier credits is asked.
+        elif table == "plugin_install": rows = []
         else: raise AssertionError(f"Unexpected read: {table}")
         if statement._limit_clause is not None: rows = rows[:statement._limit_clause.value]
         return Rows(rows)
@@ -262,6 +264,8 @@ def test_read_set_covers_future_items_original_postings_lines_accounts_and_perio
             ("fiscal_period","period"),("fiscal_year","year"),("supplier_payable","later"),
             ("posting","post-later"),("ledger_entry","inventory-one"),("ledger_entry","payable-one")} <= rows
     for q in world.conn.queries:
+        if next(iter(q.selected_columns)).table.name == "plugin_install":
+            continue  # which plugins these books have is books-wide, not a company's
         params=q.compile().params
         assert any(k.startswith("company_id") and v=="co" for k,v in params.items())
 

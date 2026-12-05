@@ -2,6 +2,50 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.3.1 (2026-12-05)
+
+### Fixed
+
+- Bank lines from a bank feed now join the account's open draft statement, instead of making a statement of their own.
+- The results card of online payments lists its payments, fees, refunds and payouts in the same order every time.
+- A one-column CSV file can now be uploaded for moving in. An empty file is refused with "The file is empty."
+- On a supplier bill, each value the books fill in now names the right line.
+- The receive card always names its warehouse, also when every unit is rejected, and it warns about ordered units that have not arrived (rejected units count as arrived).
+- An invoice that uses an expired lot, as its card showed, can now be approved.
+- Serial numbers or lots cannot be switched on for an item that still has stock: move or count the stock out first.
+- Cancelling a stock movement with no date takes today's date, and the card names it.
+- Every way of submitting a supplier bill now updates its purchase order's status, so a fully billed order is closed.
+- An unknown price list now offers your price lists, and a bank line moved to the statement's own account names that account.
+- A change to a sales order names each line that leaves the order, and shows a kept line's quantity as old → new.
+- A value the books refuse while reading your request, such as a reorder quantity of zero, is now answered with the refusal and what to fix, not with an error.
+- An invoice, delivery or receipt of an item with serial numbers is no longer refused with "That card's amounts do not match its lines"; the card's serial row shows how many units it covers.
+- An invoice of an item with serial numbers now issues the serial that its card showed.
+- A supplier bill that had a supplier credit can now be paid.
+
+## 3.3 (2026-12-04)
+
+### Added
+
+- Purchase orders: order goods or services from a supplier for delivery later; change an order's lines, dates and notes (the number stays, the revision grows); cancel an untouched order; close orders. Each order is a document you can open as text, a web page or a PDF and email to the supplier. You can record the supplier's confirmation, see the sent orders still unconfirmed, and list the open order lines with what is still due and what is late.
+- Receiving against an order: receive the goods with rejected quantities kept out of stock, cancel a receipt that no bill or return names yet, read any receipt, and send goods back to the supplier against a receipt.
+- Matching supplier bills: a bill's lines are matched to the order and the receipt, within the tolerances you set (quantity and price percents, and whether a bill needs an order and a receipt). A service bill can be attached to a service order. A discrepancy list shows the order lines whose received, billed, returned or credited quantities differ from the order.
+- Supplier credits: record which items and how many units come off a bill; the amounts are worked out for you and applied to what you owe the supplier.
+- Hold a supplier bill so payments skip it, and release it again.
+- Four purchasing reports: open purchase orders, one order's status (ordered, received, billed and paid), each supplier's purchase history, and goods received but not yet billed.
+- Warehouses: add a warehouse with its inventory account, rename it or make it the default, and list the warehouses with the value on hand. Move stock between warehouses at book cost, and ask another warehouse for goods with a store request.
+- Barcodes on items (with a box code's unit), item categories such as Fasteners / Metric, and a catalog of the items you sell with their price and what is on hand.
+- Lots, expiry dates and serial numbers: an item can track lots or serials and carry a shelf life; goods received, counts and write-offs take lots, serials, units and scans. You can trace a lot from receipt to sale, and see where one serial number is and every move it made.
+- Stock counts: plan a count of a warehouse (the books' figures are frozen for it), then record the count sheet; the differences post at book cost.
+- Stock views: stock on hand by item and warehouse with what is reserved, what is available and its value; each warehouse's stock value beside its inventory account; and the daily line names the lots that expire within thirty days or have expired.
+- Reservations: reserve stock for a job or an order, and release it. Stock promised to others is never issued.
+- Reorder levels: set when an item in a warehouse needs reordering and how much to order, see the items at or under their level, and a daily line names them. You can turn the proposals into purchase orders, one for each warehouse and preferred supplier.
+- Landed cost: spread a freight charge over goods receipts; the share still on hand raises the stock value, and the share already sold stays in the freight expense account.
+- Price lists: set rates on price lists, give a customer a price list, and list the rates. Orders and invoices for that customer take its rate when a line names none, and say which list it came from.
+- Returns against a delivery: take delivered goods that are not invoiced yet back into stock.
+- Moving in: bring your open sales orders from your old books.
+- Online payments: set up Stripe and PayPal (the clearing, fees and chargebacks accounts) and test each key's permissions. Make a pay link for an open invoice (a Stripe card link, or a PayPal invoice); the link goes in the invoice mail and on the invoice, and any change to the invoice switches the link off. The books check Stripe for new payments, refunds, disputes and payouts, and PayPal for new payments, and one card posts them with their fees.
+- Bank feeds: fetch your bank lines from a SimpleFIN Bridge account (at most four fetches a day), tie each provider account to a bank account of your books, and import the lines into a draft statement. Bank rules propose the entry for a kind of line, and an unmatched line can be posted as an expense, a transfer or a payment.
+
 ## 3.2 (2026-12-03)
 
 ### Added

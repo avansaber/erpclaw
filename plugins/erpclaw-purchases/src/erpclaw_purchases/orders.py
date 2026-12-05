@@ -1,0 +1,472 @@
+"""Purchase orders: one card to order goods or services from a supplier.
+
+The public boundary resolves owner names to company records. The commit runs
+inside its own approved card, and core owns the transaction and outcome.
+An order posts nothing: it is a promise, not a debt. Code fills in a missing
+line rate from the item's standard rate and a missing expected date from the
+delivery date, and computes every figure.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import datetime as dt
+from datetime import date
+from decimal import Decimal
+import hashlib
+import json
+from typing import Annotated
+
+from pydantic import BeforeValidator, Field, WithJsonSchema
+from sqlalchemy import select
+
+from erpclaw_core import accounts, dimensions, ledger, masters
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
+from erpclaw_core.contracts import ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
+from erpclaw_core.declarations import ToolPlace
+from erpclaw_core.items import item_allows
+from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.numbering import next_number
+from erpclaw_core.plugins import call_service, enabled_plugins
+
+from . import order_tables as ot
+from .bills import NO_TAX_NOTICE
+from .suppliers import is_supplier_blocked as is_held, refuse_if_blocked
+
+NAME = "create_purchase_order"
+BOOK_LINE = "Nothing posts to the books: an order is a promise, not a debt."
+PLANNED_STOCK = "Buying into stock isn't available yet."
+SPECIAL_LEAVES = ("6810", "6820", "6900")
+
+
+def _no_float(value):
+    """Refuse floats and bools before Pydantic could coerce them to Decimal."""
+    if isinstance(value, (float, bool)):
+        raise ValueError("amounts and quantities must be exact (text or integer), never floating point")
+    return value
+
+
+Number = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
+                   WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
+
+# A percent as the model sends it: a JSON number or exact text, never a float. The schema documents 0-100;
+# the plan refuses out-of-range values with bad_discount, never invalid_field.
+Discount = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, decimal_places=4),
+                     WithJsonSchema({"type": "number", "minimum": 0, "maximum": 100})]
+
+
+class PurchaseOrderLineInput(ContractInput):
+    item: str = Field(max_length=200, description="Item name exactly as the owner said it.")
+    quantity: Number = Field(description="How many, exactly as the owner said.")
+    rate: Number | None = Field(
+        default=None,
+        description=("The unit rate in books currency as decimal text, for example 30.00; "
+                     "leave out to use the item's standard rate."))
+    discount_percent: Discount | None = Field(default=None, description="Percent off this line, e.g. 10.")
+    account: str | None = Field(
+        default=None, max_length=200,
+        description=("The expense account for a service line, as the owner named it: its name in the owner's words "
+                     "(e.g. rent), or its number if the owner said one. Never send the number and the name together. "
+                     "You may choose the expense account that fits the owner's words; the card shows it."))
+    expected_date: dt.date | None = Field(
+        default=None, description="When this line should arrive (ISO); leave out for the delivery date.")
+    description: str | None = Field(default=None, max_length=500,
+                                    description="What the line is for, in the owner's words.")
+    dimensions: dict[str, str] | None = Field(
+        default=None, description="The tags for this line, kind name to value name, at most 5.")
+    taxes: list[str] | None = Field(
+        default=None, max_length=5,
+        description=("The taxes on this line, each exactly as the owner said it. "
+                     "Leave out when the owner named no tax."))
+
+
+class CreatePurchaseOrder(ContractInput):
+    supplier: str = Field(max_length=200, description="Supplier name exactly as the owner said it.")
+    delivery_date: dt.date = Field(description="When the supplier should deliver (ISO).")
+    lines: list[PurchaseOrderLineInput] = Field(min_length=1, max_length=20)
+    terms_note: str | None = Field(default=None, max_length=500, description=(
+        "Payment terms in the owner's words, only if said."))
+    delivery_note: str | None = Field(default=None, max_length=500, description=(
+        "Delivery instructions in the owner's words, only if said."))
+    requester: str | None = Field(default=None, max_length=120, description=(
+        "Who asked for this order, only if said."))
+    supplier_ref: str | None = Field(default=None, max_length=60, description=(
+        "The supplier's own reference, only if said."))
+
+
+@dataclass(frozen=True)
+class ResolvedLine:
+    item_id: str
+    quantity: Decimal
+    rate: Decimal
+    discount: Decimal | None = None
+    discount_spelling: str | None = None
+    account_id: str | None = None
+    expected_date: date | None = None
+    description: str | None = None
+    dimensions: dict[str, str] | None = None
+    taxes: tuple[str, ...] = ()
+    filled_rate: bool = False
+    filled_expected: bool = False
+
+
+@dataclass(frozen=True)
+class OrderRequest:
+    supplier_id: str
+    delivery_date: date
+    lines: tuple[ResolvedLine, ...]
+    terms_note: str | None = None
+    delivery_note: str | None = None
+    requester: str | None = None
+    supplier_ref: str | None = None
+
+
+@dataclass
+class PlannedLine:
+    item: dict
+    quantity: Decimal
+    rate: Decimal
+    discount: Decimal | None
+    discount_spelling: str | None
+    gross: Decimal
+    amount: Decimal
+    account: dict | None
+    expected_date: date
+    description: str | None
+    tags: dict
+    taxes: tuple[str, ...]
+    filled_rate: bool
+    filled_expected: bool
+
+
+@dataclass
+class OrderPlan:
+    request: OrderRequest
+    supplier: dict
+    order_date: date
+    lines: list[PlannedLine]
+    untaxed: Decimal
+    tax_total: Decimal
+    total: Decimal
+    by_tax: tuple
+    read_set: list[tuple[str, str]]
+
+
+def _check_expense(account: dict) -> None:
+    if account["is_group"] or account["frozen"] or account["root_type"] != "expense" \
+            or account["number"] in SPECIAL_LEAVES:
+        raise Refusal(f"{account['number']} {account['name']} is not a usable expense account.",
+                      "account_not_expense")
+
+
+def check_line_account(ctx: Ctx, item: dict, said: str | None, field_path: str) -> dict | None:
+    """A service line's expense account, resolved; a stock line names none."""
+    if item.get("kind") == "stock":
+        if said is not None and said.strip():
+            raise Refusal(f"{item['name']} is a stock item, so its line names no account.",
+                          "account_on_stock_line", field=field_path)
+        return None
+    if said is None or not said.strip():
+        raise Refusal(f"{item['name']} is a service item, so its line names an expense account.",
+                      "account_missing", field=field_path)
+    try:
+        account = accounts.find_account(ctx, said)
+    except Refusal as exc:
+        exc.data["field"] = field_path
+        raise
+    _check_expense(account)
+    return account
+
+
+def _discount_spelling(value: Decimal) -> str:
+    if value == 0:
+        return "0"
+    return format(value.normalize(), "f")
+
+
+def _check_discount(raw: Decimal, field_path: str) -> tuple[Decimal, str]:
+    """A discount from 0 to below 100 with at most 2 places, with its stored spelling."""
+    value = to_decimal(raw)
+    places = -value.as_tuple().exponent if isinstance(value.as_tuple().exponent, int) \
+        and value.as_tuple().exponent < 0 else 0
+    if not value.is_finite() or value < 0 or value >= 100 or places > 2:
+        raise Refusal("A discount is 0 to below 100 percent, with at most 2 decimal places.", "bad_discount",
+                      field=field_path)
+    return value, _discount_spelling(value)
+
+
+def _kept(value: str | None) -> str | None:
+    """Free text as typed, or None when nothing was sent."""
+    return value.strip() if value and value.strip() else None
+
+
+def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
+    supplier = masters.find_supplier(ctx, inp.supplier)
+    if is_held(supplier, ctx.today):
+        refuse_if_blocked(supplier, ctx.today, "no order can be made")
+    currency = supplier.get("currency") or ctx.currency
+    if currency != ctx.currency:
+        raise Refusal(f"Orders in {currency} are not in ERPClaw yet.", "order_currency_unsupported")
+    found = []
+    for n, line in enumerate(inp.lines):
+        try:
+            item = masters.find_item(ctx, line.item)
+        except Refusal as exc:
+            exc.data["field"] = f"lines.{n}.item"
+            raise
+        item_allows(ctx, item, "buy", field=f"lines.{n}.item")
+        found.append(item)
+    if any(item.get("kind") == "stock" for item in found) and "stock" not in enabled_plugins(ctx.conn):
+        raise Refusal(PLANNED_STOCK, "planned", capability="planned.stock")
+    resolved = []
+    for n, (line, item) in enumerate(zip(inp.lines, found)):
+        account = check_line_account(ctx, item, line.account, f"lines.{n}.account")
+        discount = spelling = None
+        if line.discount_percent is not None:
+            discount, spelling = _check_discount(line.discount_percent, f"lines.{n}.discount_percent")
+        if line.rate is not None:
+            rate, filled_rate = to_decimal(line.rate), False
+        else:
+            rate, filled_rate = to_decimal(item["standard_rate"]), True
+        taxes = tuple(name.strip() for name in (line.taxes or []) if name.strip())
+        resolved.append(ResolvedLine(
+            item["id"], to_decimal(line.quantity), rate, discount, spelling,
+            account["id"] if account is not None else None,
+            line.expected_date or inp.delivery_date,
+            line.description.strip() if line.description else None,
+            dict(line.dimensions) if line.dimensions else None, taxes, filled_rate,
+            line.expected_date is None))
+    return OrderRequest(supplier["id"], inp.delivery_date, tuple(resolved),
+                        _kept(inp.terms_note), _kept(inp.delivery_note), _kept(inp.requester),
+                        _kept(inp.supplier_ref))
+
+
+def line_amount(quantity: Decimal, rate: Decimal, discount: Decimal | None, currency: str) -> tuple[Decimal, Decimal]:
+    """A line's gross and net: round(quantity x rate), less round(gross x discount / 100)."""
+    gross = quantize(to_decimal(quantity) * to_decimal(rate), currency)
+    if not discount:
+        return gross, gross
+    return gross, gross - quantize(gross * to_decimal(discount) / 100, currency)
+
+
+@dataclass(frozen=True)
+class OrderTaxLine:
+    """One order line's tax inputs: its net amount, its quantity and the taxes named on it."""
+
+    net: Decimal
+    quantity: Decimal
+    taxes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class OrderTax:
+    """An order's tax figures: untaxed, the tax total and one row per tax
+    (tax_id, name, base, amount), by tax name."""
+
+    untaxed: Decimal
+    tax_total: Decimal
+    by_tax: tuple = ()
+
+
+def compute_order_tax(ctx: Ctx, lines: list[OrderTaxLine], order_date: date, currency: str) -> OrderTax:
+    """An order's tax figures through the tax service: untaxed, the tax total
+    and one row per tax. A purchase order is a purchase document, as a bill
+    is. With no tax on any line the untaxed is the lines' net and the tax
+    total is zero; a named tax with the tax plugin off is the planned reply."""
+    try:
+        tax_out = call_service(ctx, "purchases", "tax.compute", {
+            "customer_id": None, "document": "bill", "date": order_date.isoformat(), "currency": currency,
+            "lines": [{"line": n, "net": format(line.net, "f"),
+                       "quantity": format(line.quantity, "f"), "taxes": list(line.taxes)}
+                      for n, line in enumerate(lines, 1)]})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        if any(line.taxes for line in lines):
+            raise Refusal("Tax on purchase orders is not switched on in these books.", "planned",
+                          capability="planned.tax") from None
+        untaxed = quantize(sum((line.net for line in lines), Decimal(0)), currency)
+        return OrderTax(untaxed, quantize(Decimal(0), currency), ())
+    if not any(out["taxes"] for out in tax_out["lines"]):
+        untaxed = quantize(sum((line.net for line in lines), Decimal(0)), currency)
+        return OrderTax(untaxed, quantize(Decimal(0), currency), ())
+    agg: dict[str, dict] = {}
+    for out in tax_out["lines"]:
+        for entry in out["taxes"]:
+            row = agg.setdefault(entry["tax_id"], {"tax_id": entry["tax_id"], "name": entry["tax"],
+                                                   "base": Decimal(0), "amount": Decimal(0)})
+            row["base"] += quantize(to_decimal(entry["base"]), currency)
+            row["amount"] += quantize(to_decimal(entry["amount"]), currency)
+    by_tax = tuple(agg[key] for key in sorted(agg, key=lambda key: agg[key]["name"]))
+    untaxed = sum((quantize(to_decimal(out["base"]), currency) for out in tax_out["lines"]), Decimal(0))
+    untaxed = quantize(untaxed, currency)
+    tax_total = quantize(sum((entry["amount"] for entry in by_tax), Decimal(0)), currency)
+    return OrderTax(untaxed, tax_total, by_tax)
+
+
+def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
+    found = ctx.conn.execute(select(m.party).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == request.supplier_id)).mappings().first()
+    if found is None:
+        raise Refusal("That supplier does not exist in this company.", "supplier_unknown")
+    supplier = dict(found)
+    order_date = ctx.today
+    currency = ctx.currency
+    planned = []
+    rows = {("company", ctx.company_id), ("party", supplier["id"]),
+            ("fiscal_period", ledger.find_period(ctx, order_date)["id"])}
+    for n, line in enumerate(request.lines):
+        hit = ctx.conn.execute(select(m.item).where(
+            m.item.c.company_id == ctx.company_id, m.item.c.id == line.item_id)).mappings().first()
+        if hit is None:
+            raise Refusal("That item does not exist in this company.", "item_unknown")
+        item = dict(hit)
+        rows.add(("item", item["id"]))
+        try:
+            tags = dimensions.validate(ctx, line.dimensions)
+        except Refusal as exc:
+            exc.data["field"] = f"lines.{n}.dimensions"
+            raise
+        for value in tags.values():
+            rows.add(("dimension_value", value["id"]))
+        account = None
+        if line.account_id is not None:
+            row = ctx.conn.execute(select(m.account).where(
+                m.account.c.company_id == ctx.company_id,
+                m.account.c.id == line.account_id)).mappings().first()
+            if row is None:
+                raise Refusal(f"I can't find an account called '{line.account_id}'.", "account_unknown")
+            account = dict(row)
+            _check_expense(account)
+            rows.add(("account", account["id"]))
+        gross, amount = line_amount(line.quantity, line.rate, line.discount, currency)
+        planned.append(PlannedLine(item, to_decimal(line.quantity), to_decimal(line.rate), line.discount,
+                                   line.discount_spelling, gross, amount, account, line.expected_date,
+                                   line.description, tags, line.taxes, line.filled_rate, line.filled_expected))
+    taxed = compute_order_tax(
+        ctx, [OrderTaxLine(line.amount, line.quantity, line.taxes) for line in planned],
+        order_date, currency)
+    for entry in taxed.by_tax:
+        rows.add(("tax_rate", entry["tax_id"]))
+    total = quantize(taxed.untaxed + taxed.tax_total, currency)
+    return OrderPlan(request, supplier, order_date, planned, taxed.untaxed, taxed.tax_total, total,
+                     taxed.by_tax, sorted(rows))
+
+
+def preview_order(ctx: Ctx, request: OrderRequest) -> Preview:
+    plan = plan_order(ctx, request)
+    sh = Shown(ctx.currency)
+    sh.title("Create a purchase order")
+    sh.line("Supplier", plan.supplier["name"])
+    sh.line("Delivery date", f"{request.delivery_date:%d %b %Y}")
+    for line in plan.lines:
+        rate = sh.unit_price(line.rate)
+        amount = sh.amount(line.amount)
+        if line.discount:
+            value = (f"{fmt_qty(line.quantity)} x {rate} less {line.discount_spelling}% = {amount}")
+        else:
+            value = f"{fmt_qty(line.quantity)} x {rate} = {amount}"
+        if line.description:
+            value += f", {line.description}"
+        if line.tags:
+            value += f"; tags {dimensions.card_tags({k: v['name'] for k, v in line.tags.items()})}"
+        sh.line(line.item["name"], value)
+    if plan.by_tax:
+        sh.line("Untaxed", f"{sh.amount(plan.untaxed)} {ctx.currency}")
+        for entry in plan.by_tax:
+            sh.line("Tax", f"{entry['name']} on {sh.amount(entry['base'])} = {sh.amount(entry['amount'])}")
+    else:
+        sh.line("Tax", NO_TAX_NOTICE)
+    sh.line("Total", f"{sh.amount(plan.total)} {ctx.currency}")
+    if plan.supplier.get("payment_days") is not None:
+        sh.line("Payment terms", f"{plan.supplier['payment_days']} days")
+    sh.book(BOOK_LINE)
+    for n, line in enumerate(plan.lines):
+        if line.filled_rate:
+            shown = fmt_rate(line.rate, ctx.currency).replace(",", "")
+            sh.filled(f"lines.{n}.rate", shown, "standard_rate",
+                      f"{shown}: you did not send lines.{n}.rate, so the item's standard rate is used.")
+        if line.filled_expected:
+            iso = line.expected_date.isoformat()
+            sh.filled(f"lines.{n}.expected_date", iso, "delivery_date",
+                      f"{iso}: you did not send lines.{n}.expected_date, so the delivery date is used.")
+    card = sh.card()
+    token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()
+                           ).hexdigest()
+    return Preview(card, token, needs=ApprovalNeeds(amount=plan.total))
+
+
+def order_read_set(ctx: Ctx, request: OrderRequest) -> list[tuple[str, str]]:
+    return plan_order(ctx, request).read_set
+
+
+def _order_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, delivery_date: date) -> Result:
+    sh = Shown(ctx.currency)
+    shown = sh.amount(total, "total", number)
+    return Result(f"Saved purchase order {number} for {supplier_name}: {shown}, "
+                  f"for delivery by {delivery_date:%d %b %Y}.",
+                  {"number": number, "total": str(total)}, [shown], sh.amounts)
+
+
+def commit_order(ctx: Ctx, request: OrderRequest, operation_key: str) -> Result:
+    plan = plan_order(ctx, request)
+    number = next_number(ctx, "PO", plan.order_date)
+    oid = new_id()
+    ctx.conn.execute(ot.purchase_order.insert().values(
+        id=oid, company_id=ctx.company_id, number=number, supplier_id=request.supplier_id,
+        order_date=plan.order_date, delivery_date=request.delivery_date, currency=ctx.currency,
+        untaxed=plan.untaxed, tax=plan.tax_total, total=plan.total,
+        payment_days=plan.supplier.get("payment_days"), terms_note=request.terms_note,
+        delivery_note=request.delivery_note, requester=request.requester, supplier_ref=request.supplier_ref,
+        status="submitted", revision=1, operation_key=operation_key, created_at=now()))
+    for n, (line, resolved) in enumerate(zip(plan.lines, request.lines), 1):
+        ctx.conn.execute(ot.purchase_order_line.insert().values(
+            id=new_id(), company_id=ctx.company_id, order_id=oid, currency=ctx.currency, line_no=n,
+            item_id=line.item["id"], description=line.description, quantity=line.quantity, rate=line.rate,
+            discount_percent=line.discount_spelling, amount=line.amount,
+            account_id=line.account["id"] if line.account is not None else None,
+            expected_date=line.expected_date,
+            dimension_set_id=dimensions.set_for(ctx, resolved.dimensions)))
+    audit(ctx, "create_purchase_order", "purchase_order", oid,
+          detail={"number": number, "total": str(plan.total)})
+    return _order_result(ctx, number, plan.supplier["name"], plan.total, request.delivery_date)
+
+
+def order_by_key(ctx: Ctx, key: str) -> Result | None:
+    row = ctx.conn.execute(select(ot.purchase_order).where(
+        ot.purchase_order.c.operation_key == key)).mappings().first()
+    if row is None:
+        return None
+    row = dict(row)
+    name = ctx.conn.execute(select(m.party.c.name).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == row["supplier_id"])).scalar_one_or_none()
+    return _order_result(ctx, row["number"], name or row["supplier_id"], row["total"], row["delivery_date"])
+
+
+def preview(ctx: Ctx, inp: CreatePurchaseOrder) -> Preview:
+    return preview_order(ctx, _request(ctx, inp))
+
+
+def read_set(ctx: Ctx, inp: CreatePurchaseOrder) -> list[tuple[str, str]]:
+    return order_read_set(ctx, _request(ctx, inp))
+
+
+def commit(ctx: Ctx, inp: CreatePurchaseOrder, key: str) -> Result:
+    return commit_order(ctx, _request(ctx, inp), key)
+
+
+CREATE_PURCHASE_ORDER = WriteContract(
+    NAME, "purchases", "write",
+    "Order goods or services from a supplier, for delivery later.",
+    CreatePurchaseOrder, preview=preview, commit=commit, read_set=read_set,
+    find_by_operation_key=order_by_key,
+    moves_money=True, amounts=("total",), planned=None)
+
+CONTRACTS = [CREATE_PURCHASE_ORDER]
+
+# The tax call above runs under the plugin's own optional use of the tax
+# service, named once there; naming it again here is refused at import.
+DECLARES = {
+    "tool_areas": {NAME: ToolPlace(area="purchase_orders", place=10)},
+    "approval_amounts": [NAME],
+}

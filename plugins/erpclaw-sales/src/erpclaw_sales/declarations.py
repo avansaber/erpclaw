@@ -47,7 +47,7 @@ TOOL_AREAS = {
     "list_due_reminders": ToolPlace(area="reminders", place=60),
 }
 
-SERIES = ["INV", "CN", "PAY", "REF", "REC", "SO", "DN"]
+SERIES = ["INV", "CN", "PAY", "REF", "REC", "SO", "DN", "SR"]
 
 # The documents that may carry files: an invoice and a recurring invoice (the quote is sales_quotes' own)
 ATTACHMENT_TYPES = ["sales_invoice", "sales_recurring"]
@@ -62,6 +62,8 @@ POSTING_TYPES = {
     "sales_discount": PostingType(moves="movable"),
     "sales_write_off": PostingType(moves="movable"),
     "sales_refund": PostingType(moves="movable"),
+    "sales_return": PostingType(moves="protected", label="a sales return",
+                                undo="post a journal entry that moves it back"),
 }
 
 RIGHTS = {"cancel_invoice": "reverse", "reverse_payment": "reverse", "write_off_invoice": "reverse"}
@@ -76,3 +78,6 @@ DUE_WORK = [DueWork(service="due_work",
 OWED_SOURCES = [OwedSource(vtype, "receivable")
                 for vtype in ("sales_invoice", "sales_invoice:reversal", "sales_payment", "sales_payment:reversal",
                               "sales_credit_note", "sales_discount", "sales_write_off", "sales_refund")]
+
+# The voucher type the return posts under, joined by the package init without a change there.
+DECLARES = {"voucher_types": ["sales_return"]}

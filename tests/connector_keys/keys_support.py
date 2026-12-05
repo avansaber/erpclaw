@@ -117,11 +117,12 @@ def bank_feeds_connector():
 
 
 def plant(monkeypatch, *extra):
-    """The real loaded set plus the planted plugins, as the loader, the key store and the switch-on card see it."""
+    """The real loaded set plus the planted plugins, as the loader, the key store and the switch-on card see it.
+    A planted plugin the real set already loads is left out, so the fill never holds a name twice."""
     from erpclaw_core import plugin_switch, plugins
 
     plugins.load_plugins()
-    registry = fill_with(*extra)
+    registry = fill_with(*(p for p in extra if p.name not in plugins.REGISTRY.plugins))
     monkeypatch.setattr(plugins, "REGISTRY", registry)
     monkeypatch.setattr(plugin_switch, "REGISTRY", registry)
     return registry

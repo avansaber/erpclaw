@@ -1,9 +1,9 @@
 """The hold takes CSV text while a plugin enabled in the books reads it.
 
 A UTF-8 file with a comma or a tab in its first line is held as `text/csv`,
-bytes unchanged; any other text is refused, naming all four types while CSV
-is on and the three document types while it is off. The file store itself
-never takes CSV.
+bytes unchanged; any other text under a name not ending in `.csv` is refused,
+naming all four types while CSV is on and the three document types while it
+is off. The file store itself never takes CSV.
 """
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def test_other_text_is_refused_naming_all_four_types(engine, monkeypatch):
     for data in others:
         with engine.begin() as conn:
             with pytest.raises(Refusal) as caught:
-                core_uploads.hold(company_ctx(conn), "owner", "lines.csv", data)
+                core_uploads.hold(company_ctx(conn), "owner", "lines.txt", data)
         assert caught.value.code == "file_type_refused"
         assert str(caught.value) == files.CSV_REFUSED_TEXT
 

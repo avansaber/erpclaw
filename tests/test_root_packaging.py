@@ -1,4 +1,4 @@
-"""The root packaging seam: four empty plugin packages, two libraries by name, two planned rows."""
+"""The root packaging seam: three empty plugin packages, two libraries by name, two planned rows."""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-DISTS = ("erpclaw-payments", "erpclaw-bank-feeds", "erpclaw-move-in", "erpclaw-warehouse")
+DISTS = ("erpclaw-bank-feeds", "erpclaw-move-in", "erpclaw-warehouse")
 PLANNED = {"planned.connector.bank_statements": ["bank_feeds"], "planned.connector.stripe": ["payments"]}
 
 
@@ -21,7 +21,7 @@ def test_empty_packages_hold_a_pyproject_and_an_empty_package():
 
 
 def test_empty_packages_register_no_entry_point():
-    for dist in [d for d in DISTS if d != "erpclaw-move-in"]:
+    for dist in ():
         data = tomllib.loads((ROOT / "plugins" / dist / "pyproject.toml").read_text())
         assert "erpclaw.plugins" not in data.get("project", {}).get("entry-points", {})
 

@@ -1,12 +1,15 @@
 """A sales line names its lot, serial, expired-lot tick and reservation.
 
-A serial or a reservation on an invoice, delivery or credit-note line of a
-stock item, and a lot on a credit-note line, is refused before anything is
-written, as not in ERPClaw yet; a lot on an invoice or delivery line is read
-by stock, so on an item not tracked by lot it is refused `lot_not_tracked`,
-and the tick on such an item makes the card as before; a field on a service
-line, and a field on a draft invoice, is refused by sales itself; and a line
-with no field works, and posts, as before.
+A lot on a credit-note line is refused before anything is written, as not in
+ERPClaw yet; a lot on an invoice or delivery line is read by stock, so on an
+item not tracked by lot it is refused `lot_not_tracked`, and the tick on such
+an item makes the card as before; a serial on an invoice, delivery or
+credit-note line is read by stock, so on an item not tracked by serial number
+it is refused `serial_not_tracked`; a reservation on an invoice or delivery
+line is read by stock, so one no reservation holds is refused
+`reservation_unknown`; a field on a service line, and a field on a draft
+invoice, is refused by sales itself; and a line with no field works, and
+posts, as before.
 """
 from __future__ import annotations
 
@@ -36,9 +39,8 @@ CREDIT_SERIAL_WORDS = "The serial number that comes back, only when the owner na
 DRAFT_WORDS = ("A draft invoice cannot keep a lot, a serial number, the expired-lot tick or a reservation. "
                "Send the invoice submitted, or leave the field out.")
 
-REFUSAL_WORDS = {"serial": "Serial numbers on stock lines are not in ERPClaw yet.",
-                 "reservation": "Reservations on stock lines are not in ERPClaw yet."}
 NOT_TRACKED_WORDS = "Copper Wire is not tracked by lot, so it takes no lot number (B-12)."
+SERIAL_NOT_TRACKED_WORDS = "Copper Wire is not tracked by serial number, so it takes none (S-1)."
 CREDIT_LOT_REFUSAL = "Lot numbers on customer returns are not in ERPClaw yet."
 
 
@@ -90,19 +92,26 @@ def _invoice(b: Books, items: list) -> str:
 
 # ---------------------------------------------------------------- an invoice line's fields
 
-@pytest.mark.parametrize("field, value", [("serial", "S-1"), ("reservation", "R-7")])
 @pytest.mark.parametrize("warehouse", [None, "Main"])
-def test_an_invoice_line_field_is_refused_and_writes_nothing(stocked, field, value, warehouse):
-    line = {"item": "Copper Wire", "quantity": 2, field: value}
+def test_an_invoice_line_unknown_reservation_is_refused_and_writes_nothing(stocked, warehouse):
+    line = {"item": "Copper Wire", "quantity": 2, "reservation": "R-7"}
     if warehouse is not None:
         line["warehouse"] = warehouse
     refused = _refused(stocked, "create_invoice", {"customer": "Acme Corporation", "items": [line]})
-    assert refused.code == "stock_field_unsupported"
-    assert refused.message == REFUSAL_WORDS[field]
-    if warehouse is None and field == "serial":
-        assert refused.data == {"field": field}  # the warehouse choice refuses first
-    else:
-        assert refused.data == {"field": field, "line": 1}  # the issue refuses, naming its line
+    assert refused.code == "reservation_unknown"
+    assert refused.message == "I can't find a reservation called 'R-7'."
+    assert refused.data == {}  # the issue refuses
+
+
+@pytest.mark.parametrize("warehouse", [None, "Main"])
+def test_an_invoice_line_serial_on_an_item_without_serials_is_refused_and_writes_nothing(stocked, warehouse):
+    line = {"item": "Copper Wire", "quantity": 2, "serial": "S-1"}
+    if warehouse is not None:
+        line["warehouse"] = warehouse
+    refused = _refused(stocked, "create_invoice", {"customer": "Acme Corporation", "items": [line]})
+    assert refused.code == "serial_not_tracked"
+    assert refused.message == SERIAL_NOT_TRACKED_WORDS
+    assert refused.data == {"item": "Copper Wire", "serial": "S-1"}
 
 
 @pytest.mark.parametrize("warehouse", [None, "Main"])
@@ -132,20 +141,28 @@ def test_an_invoice_line_tick_on_an_item_without_lots_makes_the_card(stocked, wa
 
 # ---------------------------------------------------------------- a delivery line's fields
 
-@pytest.mark.parametrize("field, value", [("serial", "S-1"), ("reservation", "R-7")])
 @pytest.mark.parametrize("warehouse", [None, "Main"])
-def test_a_delivery_line_field_is_refused_and_writes_nothing(stocked, field, value, warehouse):
+def test_a_delivery_line_unknown_reservation_is_refused_and_writes_nothing(stocked, warehouse):
     order = _order(stocked)
-    line = {"item": "Copper Wire", "quantity": 2, field: value}
+    line = {"item": "Copper Wire", "quantity": 2, "reservation": "R-7"}
     if warehouse is not None:
         line["warehouse"] = warehouse
     refused = _refused(stocked, "deliver_order", {"order": order, "items": [line]})
-    assert refused.code == "stock_field_unsupported"
-    assert refused.message == REFUSAL_WORDS[field]
-    if warehouse is None and field == "serial":
-        assert refused.data == {"field": field}  # the warehouse choice refuses first
-    else:
-        assert refused.data == {"field": field, "line": 1}  # the issue refuses, naming its line
+    assert refused.code == "reservation_unknown"
+    assert refused.message == "I can't find a reservation called 'R-7'."
+    assert refused.data == {}  # the issue refuses
+
+
+@pytest.mark.parametrize("warehouse", [None, "Main"])
+def test_a_delivery_line_serial_on_an_item_without_serials_is_refused_and_writes_nothing(stocked, warehouse):
+    order = _order(stocked)
+    line = {"item": "Copper Wire", "quantity": 2, "serial": "S-1"}
+    if warehouse is not None:
+        line["warehouse"] = warehouse
+    refused = _refused(stocked, "deliver_order", {"order": order, "items": [line]})
+    assert refused.code == "serial_not_tracked"
+    assert refused.message == SERIAL_NOT_TRACKED_WORDS
+    assert refused.data == {"item": "Copper Wire", "serial": "S-1"}
 
 
 @pytest.mark.parametrize("warehouse", [None, "Main"])
@@ -175,14 +192,13 @@ def test_a_delivery_line_tick_on_an_item_without_lots_makes_the_card(stocked, wa
 
 # ---------------------------------------------------------------- a credit-note line's fields
 
-@pytest.mark.parametrize("field, value", [("serial", "S-1")])
-def test_a_credit_note_line_field_is_refused_and_writes_nothing(stocked, field, value):
+def test_a_credit_note_line_serial_on_an_item_without_serials_is_refused_and_writes_nothing(stocked):
     number = _invoice(stocked, [{"item": "Copper Wire", "quantity": 2}])
     refused = _refused(stocked, "create_credit_note",
-                       {"invoice": number, "items": [{"item": "Copper Wire", "quantity": 1, field: value}]})
-    assert refused.code == "stock_field_unsupported"
-    assert refused.message == REFUSAL_WORDS[field]
-    assert refused.data == {"field": field}  # the return refuses
+                       {"invoice": number, "items": [{"item": "Copper Wire", "quantity": 1, "serial": "S-1"}]})
+    assert refused.code == "serial_not_tracked"
+    assert refused.message == SERIAL_NOT_TRACKED_WORDS
+    assert refused.data == {"item": "Copper Wire", "serial": "S-1"}  # the return refuses
 
 
 def test_a_credit_note_line_lot_is_refused_and_writes_nothing(stocked):

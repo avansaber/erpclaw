@@ -1,6 +1,8 @@
 """The pay-link slot: no filler is no link, a filler's link comes back, and a bad answer is a fault."""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from erpclaw_core.common import company_ctx
@@ -29,6 +31,21 @@ def filler_plugin(answer) -> Plugin:
                         voucher_types=[], capabilities=Capabilities(network=[], files=[]), metrics=[])
     return Plugin(manifest=manifest, kind="business-module", slots={"payment_link": fill},
                   artifact_digest="0" * 64)
+
+
+@pytest.fixture(autouse=True)
+def loaded_fillers_leave_the_slot(engine, monkeypatch):
+    """Each loaded plugin that fills the pay-link slot leaves it for one test, so a planted filler is the only one:
+    a copy of that plugin without the slot takes its place in the registry, with its tables and all else it
+    declares, and monkeypatch puts the plugin back after the test. The test books are made first, so they and
+    the templates they come from record the loaded plugin, never the copy."""
+    for name in list(REGISTRY.slots.get("payment_link", {})):
+        loaded = REGISTRY.plugins[name]
+        slots = {k: v for k, v in loaded.manifest.slots.items() if k != "payment_link"}
+        monkeypatch.setitem(REGISTRY.plugins, name, dataclasses.replace(
+            loaded, manifest=loaded.manifest.model_copy(update={"slots": slots}),
+            slots={k: fn for k, fn in loaded.slots.items() if k != "payment_link"}))
+        monkeypatch.delitem(REGISTRY.slots["payment_link"], name)
 
 
 def install_filler(monkeypatch, engine, plugin: Plugin) -> None:

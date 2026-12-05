@@ -1,0 +1,232 @@
+"""Two reads over the stock on hand: the stock list, and stock value against the ledger.
+
+`list_stock` shows one row for each item and warehouse that holds stock, with on hand, reserved, available and
+value; with a lot filter it shows one row for each lot held instead, and when a single item is shown it ends with
+a total. `stock_vs_books` sets each warehouse's stock value beside the balance of its inventory account.
+"""
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal
+
+from pydantic import Field
+from sqlalchemy import select
+
+from erpclaw_core import ledger, masters
+from erpclaw_core import models as m
+from erpclaw_core.common import Ctx, Refusal
+from erpclaw_core.contracts import Amount, Contract, Input, Result
+from erpclaw_core.declarations import ToolPlace
+from erpclaw_core.money import fmt, fmt_qty
+
+from . import service as s
+from .lots import find_lot, lots_on_hand, normalize
+from .reservations import free_quantity
+from .service import money_text
+
+PAGE_SIZE = 50
+ZERO = Decimal(0)
+QUANTITY = "quantity"
+
+
+class ListStock(Input):
+    item: str | None = Field(default=None, min_length=1, max_length=200,
+                             description="Only items whose code or name matches this text.")
+    warehouse: str | None = Field(default=None, max_length=140,
+                                  description="Only this warehouse.")
+    lot: str | None = Field(default=None, min_length=1, max_length=60,
+                            description="Only this lot number.")
+    page: int = Field(default=1, ge=1, le=1000000,
+                      description="Page number; the first page is 1.")
+
+
+class StockVsBooks(Input):
+    pass
+
+
+def _items(ctx: Ctx) -> dict[str, dict]:
+    return {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id)).mappings()}
+
+
+def _matching_items(items: dict[str, dict], text: str) -> set[str]:
+    """The items whose code holds the text or whose name matches it, as the item list matches its query."""
+    return {iid for iid, row in items.items()
+            if masters.filter_matches(text, name=row["name"], code=row.get("code"))}
+
+
+def _head_rows(ctx: Ctx, items: dict[str, dict], by_warehouse: dict[str, dict],
+               wanted_items: set[str] | None, wanted_warehouse: str | None) -> list[dict]:
+    rows = []
+    for h in s.stock_heads(ctx):
+        if h["qty"] <= 0 or h["warehouse_id"] not in by_warehouse or h["item_id"] not in items:
+            continue
+        if wanted_warehouse is not None and h["warehouse_id"] != wanted_warehouse:
+            continue
+        if wanted_items is not None and h["item_id"] not in wanted_items:
+            continue
+        item = items[h["item_id"]]
+        rows.append({"item_id": h["item_id"], "item_name": item["name"], "unit": item["unit"],
+                     "warehouse_id": h["warehouse_id"], "warehouse_name": by_warehouse[h["warehouse_id"]]["name"],
+                     "lot": None, "on_hand": h["qty"], "value": h["value"]})
+    return rows
+
+
+def _lot_rows(ctx: Ctx, items: dict[str, dict], by_warehouse: dict[str, dict],
+              wanted_items: set[str] | None, wanted_warehouse: str | None, lot_text: str) -> list[dict]:
+    """One row for each item, warehouse and lot held under the named lot: quantities and values come from the
+    lots on hand of each pair; only lots still held are shown."""
+    want_items = [iid for iid in items if wanted_items is None or iid in wanted_items]
+    want_warehouses = [wid for wid in by_warehouse if wanted_warehouse is None or wid == wanted_warehouse]
+    rows = []
+    for item_id in want_items:
+        try:
+            lot_row = find_lot(ctx, item_id, lot_text)
+        except Refusal as exc:
+            if exc.code == "lot_unknown":
+                continue
+            if exc.code != "lot_ambiguous":
+                raise
+            want = normalize(lot_text)
+            for warehouse_id in want_warehouses:
+                for hand in lots_on_hand(ctx, item_id, warehouse_id):
+                    if normalize(hand.number) != want or hand.qty <= 0:
+                        continue
+                    item = items[item_id]
+                    rows.append({"item_id": item_id, "item_name": item["name"], "unit": item["unit"],
+                                 "warehouse_id": warehouse_id,
+                                 "warehouse_name": by_warehouse[warehouse_id]["name"],
+                                 "lot": hand.number, "on_hand": hand.qty, "value": hand.value})
+            continue
+        for warehouse_id in want_warehouses:
+            for hand in lots_on_hand(ctx, item_id, warehouse_id):
+                if hand.lot_id != lot_row["id"] or hand.qty <= 0:
+                    continue
+                item = items[item_id]
+                rows.append({"item_id": item_id, "item_name": item["name"], "unit": item["unit"],
+                             "warehouse_id": warehouse_id,
+                             "warehouse_name": by_warehouse[warehouse_id]["name"],
+                             "lot": hand.number, "on_hand": hand.qty, "value": hand.value})
+    return rows
+
+
+def _free_map(ctx: Ctx, item_ids: set[str]) -> dict[tuple[str, str], dict]:
+    """The free-stock rows by item and warehouse, from the one free-stock figure."""
+    out = {}
+    for item_id in item_ids:
+        for row in free_quantity(ctx, item_id)["warehouses"]:
+            out[(item_id, row["warehouse_id"])] = row
+    return out
+
+
+def _row_text(row: dict, currency: str, reserved: Decimal, available: Decimal) -> tuple[str, str, str, str]:
+    """A row's four shown figures: on hand, reserved and available as exact quantities, value at money scale."""
+    return fmt_qty(row["on_hand"]), fmt_qty(reserved), fmt_qty(available), fmt(row["value"], currency)
+
+
+def list_stock(ctx: Ctx, inp: ListStock) -> Result:
+    warehouses = s.warehouses(ctx)
+    by_warehouse = {w["id"]: w for w in warehouses}
+    items = _items(ctx)
+    wanted_warehouse = (masters._match(warehouses, inp.warehouse, "warehouse")["id"]
+                        if inp.warehouse is not None else None)
+    wanted_items = _matching_items(items, inp.item) if inp.item is not None else None
+    if inp.lot is not None:
+        rows = _lot_rows(ctx, items, by_warehouse, wanted_items, wanted_warehouse, inp.lot)
+        held: dict[tuple[str, str], dict] = {}
+    else:
+        rows = _head_rows(ctx, items, by_warehouse, wanted_items, wanted_warehouse)
+        held = _free_map(ctx, {r["item_id"] for r in rows})
+    rows.sort(key=lambda r: (r["item_name"], by_warehouse[r["warehouse_id"]]["position"], r["lot"] or ""))
+    count = len(rows)
+    if count == 0:
+        return Result("No stock on hand.", {"count": 0, "page": inp.page})
+    currency = ctx.currency
+    lines, figures, amounts = [], [], []
+    for row in rows[(inp.page - 1) * PAGE_SIZE:inp.page * PAGE_SIZE]:
+        # A reservation names an item and a warehouse, never a lot: a lot row keeps reserved zero with
+        # its own on hand free, and the pair's own row carries the pair's figures.
+        pair = held.get((row["item_id"], row["warehouse_id"]))
+        kept, free = (pair["reserved"], pair["free"]) if pair is not None else (ZERO, row["on_hand"])
+        on_hand, reserved, available, value = _row_text(row, currency, kept, free)
+        where = f"{row['item_name']} @ {row['warehouse_name']}"
+        if row["lot"] is not None:
+            where += f" lot {row['lot']}"
+        lines.append(f"{where}: {on_hand} {row['unit']} on hand, {reserved} reserved, "
+                     f"{available} available, {value} {currency}")
+        figures += [on_hand, reserved, available, value]
+        amounts += [Amount("on_hand", where, on_hand, currency, kind=QUANTITY),
+                    Amount("reserved", where, reserved, currency, kind=QUANTITY),
+                    Amount("available", where, available, currency, kind=QUANTITY),
+                    Amount("value", where, money_text(row["value"], currency), currency)]
+    if inp.page * PAGE_SIZE < count:
+        lines.append(f"Page {inp.page} of {(count + PAGE_SIZE - 1) // PAGE_SIZE}; ask for page {inp.page + 1} "
+                     "to see more")
+    elif not lines:
+        lines.append(f"Page {inp.page} is past the last page")
+    if inp.lot is None and len({r["item_id"] for r in rows}) == 1:
+        total_qty = sum((r["on_hand"] for r in rows), ZERO)
+        total_value = sum((r["value"] for r in rows), ZERO)
+        shown_qty, shown_value = fmt_qty(total_qty), fmt(total_value, currency)
+        lines.append(f"TOTAL: {shown_qty} {rows[0]['unit']} on hand, {shown_value} {currency}")
+        figures += [shown_qty, shown_value]
+        amounts += [Amount("on_hand", "TOTAL", shown_qty, currency, kind=QUANTITY),
+                    Amount("value", "TOTAL", money_text(total_value, currency), currency)]
+    return Result("\n".join(lines), {"count": count, "page": inp.page}, figures, amounts)
+
+
+def stock_vs_books(ctx: Ctx, inp: StockVsBooks) -> Result:
+    warehouses = s.warehouses(ctx)
+    if not warehouses:
+        return Result("No warehouses.", {"count": 0})
+    currency = ctx.currency
+    worth: dict[str, Decimal] = {}
+    for h in s.stock_heads(ctx):
+        worth[h["warehouse_id"]] = worth.get(h["warehouse_id"], ZERO) + h["value"]
+    lines, figures, amounts = [], [], []
+    for w in warehouses:
+        stock_value = worth.get(w["id"], ZERO)
+        balance = ledger.balance(ctx, w["account_id"], date.max)
+        gap = balance - stock_value
+        shown_ledger, shown_value, shown_gap = (fmt(balance, currency), fmt(stock_value, currency),
+                                               fmt(gap, currency))
+        lines.append(f"{w['name']}: ledger {shown_ledger} {currency}, stock value {shown_value} {currency}, "
+                     f"gap {shown_gap} {currency}")
+        figures += [shown_ledger, shown_value, shown_gap]
+        amounts += [Amount("ledger", w["name"], money_text(balance, currency), currency),
+                    Amount("stock_value", w["name"], money_text(stock_value, currency), currency),
+                    Amount("gap", w["name"], money_text(gap, currency), currency)]
+    by_account: dict[str, list[dict]] = {}
+    for w in warehouses:
+        by_account.setdefault(w["account_id"], []).append(w)
+    for account_id, group in by_account.items():
+        if len(group) < 2:
+            continue
+        account = dict(ctx.conn.execute(select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.id == account_id)).mappings().one())
+        balance = ledger.balance(ctx, account_id, date.max)
+        combined = sum((worth.get(w["id"], ZERO) for w in group), ZERO)
+        gap = balance - combined
+        names = ", ".join(w["name"] for w in group)
+        lines.append(f"Account {account['number']} {account['name']} ({names}): ledger {fmt(balance, currency)} "
+                     f"{currency}, stock value {fmt(combined, currency)} {currency}, gap {fmt(gap, currency)} "
+                     f"{currency}")
+        figures += [fmt(balance, currency), fmt(combined, currency), fmt(gap, currency)]
+    return Result("\n".join(lines), {"count": len(warehouses)}, figures, amounts)
+
+
+LIST_STOCK = Contract(
+    "list_stock", "stock", "read",
+    "Show stock on hand by item and warehouse, with reserved, available and value. "
+    "Filter by item text, warehouse or lot.",
+    ListStock, run=list_stock, amounts=("on_hand", "reserved", "available", "value"))
+
+STOCK_VS_BOOKS = Contract(
+    "stock_vs_books", "stock", "read",
+    "Set each warehouse's stock value beside the balance of its inventory account.",
+    StockVsBooks, run=stock_vs_books, amounts=("ledger", "stock_value", "gap"))
+
+CONTRACTS = [LIST_STOCK, STOCK_VS_BOOKS]
+
+DECLARES = {"tool_areas": {"list_stock": ToolPlace(area="stock_setup", place=40),
+                           "stock_vs_books": ToolPlace(area="stock_counts", place=40)}}

@@ -1,6 +1,6 @@
 """Every first-party manifest declares what the fixed lists say today: the contract version and tier of each of
-the 23 manifests, the 15 tool areas with their words and tools in order, the 20 number series with their owners, the
-21 posting types with their state and words, and the 15 rights. Today's lists are written here as literals."""
+the 24 manifests, the 15 tool areas with their words and tools in order, the 21 number series with their owners, the
+22 posting types with their state and words, and the 15 rights. Today's lists are written here as literals."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,7 +15,7 @@ ENGINE = Path(__file__).resolve().parents[1]
 
 DEFAULT = ("sales", "sales_quotes", "sales_documents", "purchases", "expenses", "chart", "journal", "transfer",
            "transactions", "year_end", "export", "bank", "tax", "currency", "reports", "stock", "move_in")
-OPTIONAL = ("email", "email_folder", "exchange_rates", "manufacturing", "usa")
+OPTIONAL = ("bank_feeds", "email", "email_folder", "exchange_rates", "manufacturing", "payments", "usa", "warehouse")
 
 # key, words, place, owner
 AREAS = [
@@ -25,10 +25,18 @@ AREAS = [
     ("recurring", "invoices that repeat on a schedule", 40, "sales"),
     ("reminders", "payment reminders", 50, "sales"),
     ("purchases", "suppliers, their bills, expenses and payments to suppliers", 60, "purchases"),
+    ("purchase_orders", "Purchase orders, receipts, returns and what suppliers still owe.", 65, "purchases"),
+    ("reorder", "Reorder levels, the items at or under them and the purchase orders that refill them.", 67,
+     "purchases"),
     ("stock", "goods received, stock counts and write-offs", 70, "stock"),
+    ("stock_counts", "stock counts: count plans, count sheets, stock value against the ledger", 72, "stock"),
     ("stock_setup", "warehouses, barcodes, item categories and the catalog; "
      "stock by item, warehouse, lot and serial", 74, "stock"),
+    ("warehouse", "pick lists and packages in a warehouse", 76, "warehouse"),
     ("bank", "bank and cash accounts, statements, reconciling, transfers", 80, "bank"),
+    ("payments", "online payments: pay links on invoices, the payments, refunds, disputes and payouts of Stripe, "
+     "and the payments of PayPal", 84, "payments"),
+    ("bank_feeds", "bank lines from your bank through SimpleFIN, without a file", 86, "bank_feeds"),
     ("tax", "tax rates, tax-exempt customers, payments to the tax office", 90, "tax"),
     ("ledger", "journal entries, the chart of accounts, ledger lines, exchange rates", 100, "journal"),
     ("year_end", "year end, locked periods, the export for the tax preparer", 110, "year_end"),
@@ -62,6 +70,7 @@ TOOLS = [
     ("set_billing_address", "customers_items", 40, "sales"),
     ("set_ship_to_address", "customers_items", 45, "sales"),
     ("get_customer_statement", "customers_items", 50, "sales_documents"),
+    ("set_customer_price_list", "customers_items", 50, "sales"),
     ("add_item", "customers_items", 60, "core"),
     ("change_item", "customers_items", 70, "core"),
     ("list_items", "customers_items", 80, "core"),
@@ -81,6 +90,9 @@ TOOLS = [
     ("cancel_sales_order", "quotes_orders", 120, "sales"),
     ("get_sales_order_document", "quotes_orders", 130, "sales_documents"),
     ("get_delivery_note_document", "quotes_orders", 140, "sales_documents"),
+    ("set_item_price", "quotes_orders", 140, "sales"),
+    ("list_item_prices", "quotes_orders", 150, "sales"),
+    ("record_sales_return", "quotes_orders", 1000, "sales"),
     ("create_recurring_invoice", "recurring", 10, "sales"),
     ("change_recurring_invoice", "recurring", 20, "sales"),
     ("end_recurring_invoice", "recurring", 30, "sales"),
@@ -109,19 +121,56 @@ TOOLS = [
     ("list_suppliers", "purchases", 110, "core"),
     ("set_supplier_bank", "purchases", 120, "purchases"),
     ("get_supplier", "purchases", 130, "purchases"),
+    ("hold_bill", "purchases", 140, "purchases"),
+    ("release_bill", "purchases", 150, "purchases"),
+    ("set_match_tolerances", "purchases", 500, "purchases"),
+    ("cover_bill_with_order", "purchases", 510, "purchases"),
+    ("record_supplier_credit", "purchases", 600, "purchases"),
+    ("create_purchase_order", "purchase_orders", 10, "purchases"),
+    ("get_purchase_order", "purchase_orders", 20, "purchases"),
+    ("list_purchase_orders", "purchase_orders", 30, "purchases"),
+    ("list_open_purchase_lines", "purchase_orders", 40, "purchases"),
+    ("list_unconfirmed_orders", "purchase_orders", 50, "purchases"),
+    ("record_order_confirmation", "purchase_orders", 60, "purchases"),
+    ("change_purchase_order", "purchase_orders", 70, "purchases"),
+    ("cancel_purchase_order", "purchase_orders", 80, "purchases"),
+    ("close_purchase_orders", "purchase_orders", 90, "purchases"),
+    ("get_purchase_order_document", "purchase_orders", 100, "purchases"),
+    ("email_purchase_order", "purchase_orders", 110, "purchases"),
+    ("receive_purchase_order", "purchase_orders", 120, "purchases"),
+    ("cancel_purchase_receipt", "purchase_orders", 130, "purchases"),
+    ("get_goods_receipt", "purchase_orders", 140, "purchases"),
+    ("list_goods_receipts", "purchase_orders", 150, "purchases"),
+    ("return_to_supplier", "purchase_orders", 160, "purchases"),
+    ("list_supplier_returns", "purchase_orders", 170, "purchases"),
+    ("get_discrepancy_report", "purchase_orders", 500, "purchases"),
+    ("set_reorder_level", "reorder", 10, "purchases"),
+    ("list_reorder_proposals", "reorder", 20, "purchases"),
+    ("order_from_proposals", "reorder", 30, "purchases"),
     ("record_goods_received", "stock", 10, "stock"),
     ("reverse_goods_received", "stock", 20, "stock"),
     ("record_opening_stock", "stock", 30, "stock"),
     ("record_stock_count", "stock", 40, "stock"),
     ("write_off_stock", "stock", 50, "stock"),
     ("cancel_stock_movement", "stock", 60, "stock"),
+    ("move_stock", "stock", 70, "stock"),
     ("request_stock", "stock", 80, "stock"),
     ("get_stock_request", "stock", 90, "stock"),
     ("set_item_category", "stock", 100, "stock"),
     ("list_catalog", "stock", 110, "stock"),
+    ("reserve_stock", "stock", 120, "stock"),
+    ("release_reservation", "stock", 130, "stock"),
+    ("add_landed_cost", "stock", 1200, "stock"),
+    ("list_landed_costs", "stock", 1210, "stock"),
+    ("plan_stock_count", "stock_counts", 20, "stock"),
+    ("record_count_sheet", "stock_counts", 30, "stock"),
+    ("stock_vs_books", "stock_counts", 40, "stock"),
     ("add_warehouse", "stock_setup", 10, "stock"),
     ("change_warehouse", "stock_setup", 20, "stock"),
     ("list_warehouses", "stock_setup", 30, "stock"),
+    ("list_stock", "stock_setup", 40, "stock"),
+    ("trace_lot", "stock_setup", 50, "stock"),
+    ("get_serial", "stock_setup", 60, "stock"),
     ("add_barcode", "stock_setup", 70, "stock"),
     ("remove_barcode", "stock_setup", 80, "stock"),
     ("add_bank_account", "bank", 10, "bank"),
@@ -131,6 +180,22 @@ TOOLS = [
     ("reconcile_account", "bank", 50, "bank"),
     ("explain_difference", "bank", 60, "bank"),
     ("record_transfer", "bank", 70, "transfer"),
+    ("post_line_entry", "bank", 80, "bank"),
+    ("add_bank_rule", "bank", 90, "bank"),
+    ("change_bank_rule", "bank", 100, "bank"),
+    ("list_bank_rules", "bank", 110, "bank"),
+    ("set_up_payments", "payments", 10, "payments"),
+    ("make_pay_link", "payments", 20, "payments"),
+    ("check_payments", "payments", 30, "payments"),
+    ("post_provider_results", "payments", 40, "payments"),
+    ("list_provider_results", "payments", 50, "payments"),
+    ("list_pay_links", "payments", 60, "payments"),
+    ("test_payment_keys", "payments", 70, "payments"),
+    ("bind_feed_account", "bank_feeds", 20, "bank_feeds"),
+    ("import_feed_lines", "bank_feeds", 30, "bank_feeds"),
+    ("fetch_bank_lines", "bank_feeds", 700, "bank_feeds"),
+    ("list_feed_lines", "bank_feeds", 710, "bank_feeds"),
+    ("test_bank_feed_key", "bank_feeds", 720, "bank_feeds"),
     ("add_tax_rate", "tax", 10, "tax"),
     ("change_tax_rate", "tax", 20, "tax"),
     ("list_tax_rates", "tax", 30, "tax"),
@@ -174,13 +239,17 @@ TOOLS = [
     ("movein_verify", "move_in", 90, "move_in"),
     ("movein_sign_off", "move_in", 100, "move_in"),
     ("movein_status", "move_in", 110, "move_in"),
+    ("import_movein_open_order", "move_in", 1500, "move_in"),
 ]
 
 # series, owner
 SERIES = {"JE": "core", "OP": "core", "SPAY": "core", "INV": "sales", "CN": "sales", "PAY": "sales",
-          "REF": "sales", "REC": "sales", "SO": "sales", "DN": "sales", "SC": "stock", "GR": "stock",
+          "REF": "sales", "REC": "sales", "SO": "sales", "DN": "sales", "SR": "sales", "SC": "stock", "GR": "stock",
           "OS": "stock", "SW": "stock", "REQ": "stock", "RSV": "stock", "LC": "stock", "LOT": "stock",
-          "TPAY": "tax", "TREF": "tax", "EXP": "expenses", "BILL": "purchases", "EST": "sales_quotes", "TR": "transfer"}
+          "CP": "stock", "MV": "stock",
+          "TPAY": "tax", "TREF": "tax", "EXP": "expenses", "BILL": "purchases", "PO": "purchases",
+          "PRN": "purchases", "RTN": "purchases", "PCN": "purchases", "EST": "sales_quotes", "TR": "transfer",
+          "PK": "warehouse", "PKG": "warehouse"}
 
 # type, owner, moves, label, undo, undo_action, source, direct_lines_move
 POSTING_TYPES = [
@@ -190,6 +259,8 @@ POSTING_TYPES = [
      "that invoice", True),
     ("sales_payment", "sales", "protected", "a payment", "reverse the payment", "reverse_payment",
      "that payment", True),
+    ("sales_return", "sales", "protected", "a sales return", "post a journal entry that moves it back",
+     None, None, False),
     ("tax_payment", "tax", "protected", "a tax payment", "reverse the tax payment", "reverse_tax_payment",
      None, False),
     ("stock_goods_received", "stock", "protected", "a goods receipt", "reverse the goods receipt",
@@ -200,7 +271,11 @@ POSTING_TYPES = [
      "cancel_stock_movement", None, False),
     ("stock_write_off", "stock", "protected", "a stock movement", "cancel the stock movement",
      "cancel_stock_movement", None, False),
+    ("stock_move", "stock", "protected", "a stock move", "cancel the stock movement",
+     "cancel_stock_movement", "that stock move", False),
     ("stock_landed_cost", "stock", "protected", "a landed cost", "post a journal entry that moves it back",
+     None, None, False),
+    ("supplier_credit", "purchases", "protected", "a supplier credit", "record a new bill for the amount",
      None, None, False),
     ("opening", "core", "movable", None, None, None, "the opening position", False),
     ("sales_credit_note", "sales", "movable", None, None, None, "that credit note", False),
@@ -213,8 +288,16 @@ POSTING_TYPES = [
     ("stock_receipt", "stock", "movable", None, None, None, None, False),
     ("supplier_expense", "expenses", "movable", None, None, None, None, False),
     ("supplier_bill", "purchases", "movable", None, None, None, None, False),
+    ("purchase_receipt", "purchases", "protected", "a purchase receipt", "cancel the purchase receipt",
+     "cancel_purchase_receipt", "that receipt", False),
+    ("purchase_return", "purchases", "protected", "a supplier return", "receive the goods again against the order",
+     None, None, False),
     ("mfg_completion", "manufacturing", "movable", None, None, None, None, False),
     ("transfer", "transfer", "movable", None, None, None, None, False),
+    ("provider_fee", "payments", "protected", "a provider fee", "record a journal entry that reverses it", None,
+     "that payment result", False),
+    ("provider_chargeback", "payments", "protected", "a chargeback", "record a journal entry that reverses it",
+     None, "that payment result", False),
 ]
 
 # contract, owner, right
@@ -230,6 +313,10 @@ RIGHTS = [
     ("reverse_goods_received", "stock", "reverse"),
     ("reverse_tax_payment", "tax", "reverse"),
     ("cancel_bill", "purchases", "reverse"),
+    ("cancel_purchase_order", "purchases", "reverse"),
+    ("cancel_purchase_receipt", "purchases", "reverse"),
+    ("return_to_supplier", "purchases", "reverse"),
+    ("record_supplier_credit", "purchases", "reverse"),
     ("cancel_sales_order", "sales", "reverse"),
     ("close_year", "year_end", "close_period"),
     ("lock_periods", "year_end", "close_period"),
@@ -254,7 +341,7 @@ def test_every_first_party_manifest_names_the_current_plugin_contract():
 
 
 def test_the_default_plugins_are_the_seventeen_and_no_connector_is_one():
-    assert len(DEFAULT) == 17 and len(OPTIONAL) == 5
+    assert len(DEFAULT) == 17 and len(OPTIONAL) == 8
     manifests = _manifests()
     assert {n for n, m in manifests.items() if m.tier == "default"} == set(DEFAULT)
     assert {n for n, m in manifests.items() if m.tier == "optional"} == set(OPTIONAL) | {"core"}
@@ -266,7 +353,7 @@ def test_the_default_plugins_are_the_seventeen_and_no_connector_is_one():
 
 
 def test_the_declared_areas_are_the_fifteen_with_their_words_and_places():
-    assert len(AREAS) == 15
+    assert len(AREAS) == 21
     got = [(a.key, a.words, a.place, owner) for owner, m in _manifests().items() for a in m.areas]
     assert sorted(got) == sorted(AREAS)
 
@@ -275,7 +362,7 @@ def test_the_declared_tool_places_are_the_hundred_tools_in_order():
     got = [(tool, place.area, place.place, owner)
            for owner, m in _manifests().items() for tool, place in m.tool_areas.items()]
     assert sorted(got) == sorted(TOOLS)
-    assert len({owner for _, _, _, owner in TOOLS}) == 18
+    assert len({owner for _, _, _, owner in TOOLS}) == 20
     by_area: dict = {}
     for tool, area, place, _ in TOOLS:
         by_area.setdefault(area, []).append((place, tool))
@@ -313,7 +400,7 @@ def test_the_declared_posting_types_keep_todays_state_and_words():
 
 
 def test_the_declared_rights_are_the_fifteen():
-    assert len(RIGHTS) == 16
+    assert len(RIGHTS) == 20
     got = [(c, owner, r) for owner, m in _manifests().items() for c, r in m.rights.items()]
     assert sorted(got) == sorted(RIGHTS)
 

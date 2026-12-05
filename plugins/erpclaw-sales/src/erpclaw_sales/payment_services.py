@@ -33,6 +33,7 @@ from erpclaw_core.makers import card_plugin
 from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
 from erpclaw_core.previews import PostingLine, PreviewBase, require_bank_or_clearing
 
+from . import pay_links as pl
 from . import payments as pm
 from . import refunds as rf
 from . import service as s
@@ -248,6 +249,7 @@ def make_customer_payment(ctx: Ctx, inp: CustomerPaymentIn) -> dict:
     """Write the planned customer payment, numbered PAY, inside the caller's approved card."""
     plan = _payment_plan(ctx, inp)
     made = s.record_payment(ctx, plan, None)
+    pl.switch_off(ctx, [inv["number"] for inv, _ in plan.allocations], "paid another way")
     audit(ctx, "make_customer_payment", "sales_payment", made["id"],
           detail={"number": made["number"], "calling_plugin": card_plugin(ctx)})
     return {"payment_id": made["id"], "number": made["number"], "allocations": _allocations_out(plan),

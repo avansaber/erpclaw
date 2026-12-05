@@ -24,6 +24,7 @@ from erpclaw_core.money import MoneyError, to_amount
 from erpclaw_core.payables import paying_account
 
 from . import tables as t
+from . import rule_match
 from .matcher import BooksLine, Proposal, StatementLine, propose_matches
 
 CARD_CAP = 20
@@ -399,6 +400,47 @@ def _signed_shown(shown: str, value: Decimal) -> str:
     return f"+{shown}" if value >= 0 else shown
 
 
+def _rule_proposals(ctx: Ctx, unmatched: list[StmtLine]) -> list[tuple[int, str, str, str]]:
+    """Each unmatched line's rule proposal as (line number, rule name, kind,
+    card value). Empty when no line meets a rule."""
+    out: list[tuple[int, str, str, str]] = []
+    for line in unmatched:
+        found = rule_match.propose(ctx, {"amount": line.amount, "description": line.description,
+                                         "line_no": line.line_no, "id": line.id})
+        if not isinstance(found, dict):
+            continue
+        rule_name = found.get("rule")
+        kind = found.get("entry_kind")
+        if not isinstance(rule_name, str) or not rule_name.strip():
+            continue
+        if kind not in ("expense", "transfer", "payment"):
+            continue
+        if kind == "payment":
+            party_id = found.get("party_id")
+            if not isinstance(party_id, str) or not party_id:
+                continue
+            row = ctx.conn.execute(select(m.party.c.name).where(
+                m.party.c.company_id == ctx.company_id,
+                m.party.c.id == party_id)).first()
+            if row is None:
+                continue
+            prep = "from" if line.amount >= 0 else "to"
+            out.append((line.line_no, rule_name.strip(), kind,
+                        f"line {line.line_no}: payment {prep} {row[0]}"))
+            continue
+        account_id = found.get("account_id")
+        if not isinstance(account_id, str) or not account_id:
+            continue
+        row = ctx.conn.execute(select(m.account.c.number, m.account.c.name).where(
+            m.account.c.company_id == ctx.company_id,
+            m.account.c.id == account_id)).first()
+        if row is None:
+            continue
+        out.append((line.line_no, rule_name.strip(), kind,
+                    f"line {line.line_no}: {kind} to {row[0]} {row[1]}"))
+    return out
+
+
 def preview_reconcile_account(ctx: Ctx, inp: ReconcileAccount) -> Preview:
     plan = _plan(ctx, inp)
     sh = Shown(ctx.currency)
@@ -434,15 +476,24 @@ def preview_reconcile_account(ctx: Ctx, inp: ReconcileAccount) -> Preview:
         sh.line("Unmatched", f"Line {line.line_no} {stmt}{desc}: {UNMATCHED_TAIL}")
     if len(plan.unmatched) > CARD_CAP:
         sh.line("Unmatched", f"\u2026and {len(plan.unmatched) - CARD_CAP} more")
+    found_rules = _rule_proposals(ctx, plan.unmatched)
+    for _, rule_name, _, value in found_rules[:CARD_CAP]:
+        sh.line(f"Rule {rule_name} proposes", value)
+    if len(found_rules) > CARD_CAP:
+        sh.line("Rule proposes", f"\u2026and {len(found_rules) - CARD_CAP} more")
     sh.book(BOOKS_LINE)
     sh.title(f"Reconcile {plan.account['number']} {plan.account['name']}")
-    return Preview(sh.card(), _token(
+    parts: list = [
         plan.account["id"], plan.statement["id"], plan.statement_date.isoformat(),
         plan.closing, plan.start, plan.books_total, plan.statement_total, plan.difference,
         [(k.line_no, format(k.stmt_amount, "f"), k.ref, format(k.allocate, "f")) for k in plan.kept],
         [(p.line_no, p.ref, p.allocate, p.cleared) for p in plan.proposals],
         sorted((no, format(value, "f")) for no, value in plan.remainders.items()),
-        [line.line_no for line in plan.unmatched], plan.to_match_ids))
+        [line.line_no for line in plan.unmatched], plan.to_match_ids,
+    ]
+    if found_rules:
+        parts.append([(no, rule, kind, value) for no, rule, kind, value in found_rules])
+    return Preview(sh.card(), _token(*parts))
 
 
 def read_set_reconcile_account(ctx: Ctx, inp: ReconcileAccount) -> list[tuple[str, str]]:
@@ -452,11 +503,14 @@ def read_set_reconcile_account(ctx: Ctx, inp: ReconcileAccount) -> list[tuple[st
         t.statement, t.statement.c.id == t.statement_line.c.statement_id).where(
         t.statement.c.company_id == ctx.company_id,
         t.statement.c.account_id == plan.account["id"])).scalars())
+    rule_ids = list(ctx.conn.execute(select(t.rule.c.id).where(
+        t.rule.c.company_id == ctx.company_id)).scalars())
     return ([("company", ctx.company_id), ("account", plan.account["id"]),
              ("bank_statement", plan.statement["id"])]
             + [("bank_statement_line", line.id) for line in plan.stmt_lines]
             + [("ledger_entry", cand.entry_id) for cand in plan.candidates]
-            + [("bank_line_link", lid) for lid in link_ids])
+            + [("bank_line_link", lid) for lid in link_ids]
+            + [("bank_rule", rid) for rid in rule_ids])
 
 
 def _posted_text(number: str, name: str, day: date, closing: Decimal,

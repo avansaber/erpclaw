@@ -80,7 +80,6 @@ def test_the_shipped_list_names_only_fields_of_tools(monkeypatch):
     entries = [line.split("#", 1)[0].strip() for line in
                held.SHIPPED_FIELDS_FILE.read_text(encoding="utf-8").splitlines()]
     entries = [entry for entry in entries if entry]
-    assert entries
     expected: dict[str, dict[str, str]] = {}
     for entry in entries:
         found = ENTRY.match(entry)

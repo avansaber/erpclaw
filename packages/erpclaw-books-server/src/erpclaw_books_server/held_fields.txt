@@ -1,12 +1,2 @@
 # The settings this release holds back: one <tool>.<field> a line, then the setting in words. Empty: every setting ships.
-# 3.2 records no lot, serial or shelf-life setting on an item yet: stock does not use them until a later release.
-add_item.lot_tracked lot tracking
-add_item.lot_required_on lot required on
-add_item.serial_tracked serial tracking
-add_item.shelf_life_days shelf life in days
-add_item.min_shelf_life_days minimum shelf life in days
-change_item.lot_tracked lot tracking
-change_item.lot_required_on lot required on
-change_item.serial_tracked serial tracking
-change_item.shelf_life_days shelf life in days
-change_item.min_shelf_life_days minimum shelf life in days
+# 3.3 holds no setting back.

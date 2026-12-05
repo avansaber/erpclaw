@@ -142,7 +142,8 @@ def test_read_calling_out_at_a_page_load_is_left_out(engine, monkeypatch, caplog
             collected = due_work.collect(engine, date(2026, 12, 4))
     assert line == "3 recurring invoices and 1 payment reminder are due today."
     assert [item["service"] for item in collected["services"]] == [
-        "fetchprobe.probe_tally", "sales.back_ordered_lines", "sales.due_work"]
+        "bank_feeds.due_work", "fetchprobe.probe_tally", "payments.due_work", "purchases.due_work",
+        "purchases.reorder_due_work", "sales.back_ordered_lines", "sales.due_work"]
     assert "fetchprobe.probe_live" in caplog.text and "outside_closed" in caplog.text
     assert owner["name"] == "owner"
 

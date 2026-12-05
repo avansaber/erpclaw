@@ -170,18 +170,31 @@ def order_document_model(data: dict) -> DocumentModel:
 
 def delivery_data(ctx: Ctx, delivery: dict) -> dict:
     """One delivery as stored: its order, its customer and the order's
-    ship-to row, and one line for each delivery line in the order's line order."""
+    ship-to row, and one line for each delivery line in the order's line order. A line taken back in full
+    or in part carries its returned quantity; a return prints through the delivery note."""
     order_t, dline, oline = _table("sales_order"), _table("sales_delivery_line"), _table("sales_order_line")
     order = ctx.conn.execute(select(order_t).where(
         order_t.c.company_id == ctx.company_id, order_t.c.id == delivery["order_id"])).mappings().one()
     rows = ctx.conn.execute(
-        select(dline.c.quantity, m.item.c.name.label("item_name"))
+        select(dline.c.id, dline.c.quantity, m.item.c.name.label("item_name"))
         .join(oline, (oline.c.company_id == dline.c.company_id) & (oline.c.id == dline.c.order_line_id))
         .join(m.item, (m.item.c.company_id == oline.c.company_id) & (m.item.c.id == oline.c.item_id))
         .where(dline.c.company_id == ctx.company_id, dline.c.delivery_id == delivery["id"])
         .order_by(oline.c.line_no, dline.c.id)).mappings()
-    lines = [{"line": n, "item": r["item_name"], "quantity": fmt_qty(to_decimal(r["quantity"]))}
-             for n, r in enumerate(rows, start=1)]
+    rows = list(rows)
+    back: dict[str, Decimal] = {}
+    if rows:
+        rline = _table("sales_return_line")
+        for r in ctx.conn.execute(select(rline.c.delivery_line_id, rline.c.qty).where(
+                rline.c.company_id == ctx.company_id,
+                rline.c.delivery_line_id.in_([r["id"] for r in rows]))).all():
+            back[r.delivery_line_id] = back.get(r.delivery_line_id, ZERO) + to_decimal(r.qty)
+    lines = []
+    for n, r in enumerate(rows, start=1):
+        line: dict = {"line": n, "item": r["item_name"], "quantity": fmt_qty(to_decimal(r["quantity"]))}
+        if back.get(r["id"], ZERO) > 0:
+            line["returned"] = fmt_qty(back[r["id"]])
+        lines.append(line)
     return {"number": delivery["number"], "posting_date": delivery["posting_date"], "order": order["number"],
             "currency": order["currency"], "customer": _customer_row(ctx, order["customer_id"]),
             "billing": billing_address(ctx, order["customer_id"]),
@@ -190,12 +203,22 @@ def delivery_data(ctx: Ctx, delivery: dict) -> dict:
 
 def delivery_document_model(data: dict) -> DocumentModel:
     """The delivery's stored dict as the hub model: a table of item and
-    quantity, no money."""
+    quantity, with a returned column when any line was taken back, no money."""
     customer = data["customer"]
     party = Party(label="Customer", name=customer["name"], address=_hub_address(data["billing"]))
-    table = Table(columns=[TableColumn(key="item", title="Item", width=7),
-                           TableColumn(key="quantity", title="Quantity", width=2, align="right")],
-                  rows=[{"item": ln["item"], "quantity": ln["quantity"]} for ln in data["lines"]])
+    columns = [TableColumn(key="item", title="Item", width=7),
+               TableColumn(key="quantity", title="Quantity", width=2, align="right")]
+    if any("returned" in ln for ln in data["lines"]):
+        columns.append(TableColumn(key="returned", title="Returned", width=2, align="right"))
+    rows = []
+    for ln in data["lines"]:
+        row = {"item": ln["item"], "quantity": ln["quantity"]}
+        if "returned" in ln:
+            row["returned"] = ln["returned"]
+        elif len(columns) > 2:
+            row["returned"] = "0"
+        rows.append(row)
+    table = Table(columns=columns, rows=rows)
     reference = f"{data['number']}, dated {data['posting_date']:%d %b %Y}, for order {data['order']}."
     return DocumentModel(kind="delivery_note", template=DELIVERY_TEMPLATE, title="Delivery Note",
                          number=data["number"], date=data["posting_date"], currency=data["currency"],
@@ -275,10 +298,16 @@ def get_delivery_note_document(ctx: Ctx, inp: DeliveryNoteDocument) -> Result:
     number = data["number"]
     sh = Shown(data["currency"])
     figures = [sh.quantity(ln["quantity"], "quantity", f"line {ln['line']}") for ln in data["lines"]]
-    shown = ", ".join(f"line {ln['line']} {ln['item']} {qty}" for ln, qty in zip(data["lines"], figures))
+    for ln in data["lines"]:
+        if "returned" in ln:
+            sh.quantity(ln["returned"], "returned", f"line {ln['line']}")
+    shown = ", ".join(
+        f"line {ln['line']} {ln['item']} {qty}" + (f" ({ln['returned']} returned)" if "returned" in ln else "")
+        for ln, qty in zip(data["lines"], figures))
     out = {"number": number, "order": data["order"], "customer": data["customer"]["name"],
            "date": data["posting_date"].isoformat(), "ship_to": address_text(data["ship_to"]),
-           "lines": [{"line": ln["line"], "item": ln["item"], "quantity": ln["quantity"]} for ln in data["lines"]],
+           "lines": [{k: ln[k] for k in ("line", "item", "quantity", "returned") if k in ln}
+                     for ln in data["lines"]],
            "parties": party_data(model)}
     if inp.format == "html":
         out["html"] = render_html(model, branding(ctx))
@@ -299,7 +328,7 @@ ORDER_CONTRACT = Contract(
 DELIVERY_CONTRACT = Contract(
     "get_delivery_note_document", "sales_documents", "read",
     "Show one delivery note as a document, in text, self-contained html, or a PDF link.",
-    DeliveryNoteDocument, run=get_delivery_note_document, amounts=("quantity",))
+    DeliveryNoteDocument, run=get_delivery_note_document, amounts=("quantity", "returned"))
 
 CONTRACTS = [ORDER_CONTRACT, DELIVERY_CONTRACT]
 

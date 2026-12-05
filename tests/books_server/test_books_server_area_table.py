@@ -56,6 +56,8 @@ def _expected_lines() -> list[str]:
             by_area.get(key, []),
             key=lambda item: (item[0], order.get(item[1], len(order))))]
         if tools:
+            # No line for a declared area with no placed tools yet: the index holds one line for each
+            # area that has offered tools.
             lines.append(areas.index_line(key, tools))
     return lines
 
