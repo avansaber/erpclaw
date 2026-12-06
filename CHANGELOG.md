@@ -2,6 +2,13 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.4.3 (2026-12-06)
+
+### Fixed
+
+- A count sheet line that names a bin but no lot, for an item that has stock in lots, now counts only the stock outside the lots in the warehouse; the bin you name takes the difference, and a loss is no longer taken from the lots.
+- A stock count or a count sheet with two lines of the same item that both differ from the books, such as two lots both short, no longer fails; each difference is posted.
+
 ## 3.4.2 (2026-12-06)
 
 ### Fixed
