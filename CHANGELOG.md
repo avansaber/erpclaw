@@ -2,6 +2,14 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.4.2 (2026-12-06)
+
+### Fixed
+
+- A count sheet line that names no lot and no bin, for an item that has stock in lots, now counts only the stock outside the lots, so a loss is no longer taken from the lots.
+- A second landed cost on another receipt of the same item no longer counts the units still on hand again: those units go to the newest receipts first, across every landed cost.
+- A supplier bill line that a landed cost used can no longer get an item from a purchase order, so a later supplier credit cannot take that cost back from expenses while the stock keeps it.
+
 ## 3.4.1 (2026-12-06)
 
 ### Fixed

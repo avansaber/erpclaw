@@ -1947,6 +1947,10 @@ def _parse_add_value(ctx: Ctx, raw: object) -> Decimal:
     return val
 
 
+# Incoming entries that are not receipts a value line can name.
+_NOT_RECEIPTS = ("stock_opening", "stock_count", "stock_write_off")
+
+
 def _receipt_entry_for_value(ctx: Ctx, entry_id: object) -> tuple[dict, str]:
     """The receipt entry a value line names: an incoming entry with no against entry, no mirror, of a goods
     receipt, the goods-in pair or the internal receipt, not reversed, of an item valued by FIFO or moving
@@ -1964,7 +1968,7 @@ def _receipt_entry_for_value(ctx: Ctx, entry_id: object) -> tuple[dict, str]:
             or entry["reverses_entry_id"] is not None:
         raise Refusal("There is no stock receipt entry to add value to.", "no_original_receipt",
                       entry=entry["id"])
-    if entry["voucher_type"] in ("stock_opening", "stock_count", "stock_write_off"):
+    if entry["voucher_type"] in _NOT_RECEIPTS:
         raise Refusal("There is no stock receipt entry to add value to.", "no_original_receipt",
                       entry=entry["id"])
     if ctx.conn.execute(select(e.c.id).where(e.c.reverses_entry_id == entry["id"])).first():
@@ -2055,42 +2059,70 @@ def add_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, 
             "ledger_lines": out, "entry_ids": ids}
 
 
-def receipts_on_hand(ctx: Ctx, entry_ids: list[str]) -> dict[str, Decimal]:
-    """The quantity of each receipt line still on hand, by entry id, each unit on hand counted once. For each
-    item and warehouse the head's quantity now is handed to the newest receipt line first (FIFO uses up the
-    oldest units first), each line taking no more than it received, until none is left; an older line takes
-    only what the newer ones left. Under FIFO a line also takes no more than its own layer group still holds,
-    and two lines of one group share that group's rest. The same rule holds under moving average and FIFO."""
-    by_pair: dict[tuple[str, str], list[tuple[dict, str]]] = {}
-    for entry_id in dict.fromkeys(entry_ids):
-        entry, method = _receipt_entry_for_value(ctx, entry_id)
-        by_pair.setdefault((entry["item_id"], entry["warehouse_id"]), []).append((entry, method))
+def _receipt_lines_newest_first(ctx: Ctx, item_id: str, warehouse_id: str):
+    """Every receipt line of the item and warehouse that a value line can name, newest first: an incoming
+    entry with no against entry, no mirror, not an opening, count or write-off, and not reversed."""
+    e, rev = t.entry, t.entry.alias("reversal")
+    reversed_ = select(rev.c.id).where(rev.c.company_id == ctx.company_id,
+                                       rev.c.reverses_entry_id == e.c.id).exists()
+    return ctx.conn.execute(select(e).where(
+        e.c.company_id == ctx.company_id, e.c.item_id == item_id, e.c.warehouse_id == warehouse_id,
+        e.c.direction == "in", e.c.against_entry_id.is_(None), e.c.reverses_entry_id.is_(None),
+        e.c.voucher_type.not_in(_NOT_RECEIPTS), ~reversed_).order_by(e.c.seq.desc())).mappings().all()
+
+
+def _hand_out_on_hand(ctx: Ctx, item_id: str, warehouse_id: str, method: str, rows) -> dict[str, Decimal]:
+    """The head's quantity now handed to the receipt lines in the order given (newest first), each line
+    taking no more than it received, until none is left. Under FIFO a line also takes no more than its own
+    layer group still holds, and two lines of one group share that group's rest."""
+    heads = stock_heads(ctx, item_id, warehouse_id)
+    left = heads[0]["qty"] if heads else ZERO
+    group_left: dict[str, Decimal] = {}
+    if method == "fifo":
+        group_left = {g.id: g.qty for g in fifo_groups(ctx, item_id, warehouse_id)}
     out: dict[str, Decimal] = {}
-    for (item_id, warehouse_id), rows in by_pair.items():
-        heads = stock_heads(ctx, item_id, warehouse_id)
-        left = heads[0]["qty"] if heads else ZERO
-        group_left: dict[str, Decimal] = {}
-        if any(method == "fifo" for _, method in rows):
-            group_left = {g.id: g.qty for g in fifo_groups(ctx, item_id, warehouse_id)}
-        for entry, method in sorted(rows, key=lambda row: row[0]["seq"], reverse=True):
-            take = min(entry["qty"], left)
-            group_id = None
-            if method == "fifo":
-                group_id = ctx.conn.execute(select(t.layer.c.group_id).where(
-                    t.layer.c.entry_id == entry["id"])).scalar_one_or_none()
-                take = min(take, group_left.get(group_id, ZERO)) if group_id is not None else ZERO
-            take = take if take > 0 else ZERO
-            out[entry["id"]] = take
-            left -= take
-            if group_id is not None:
-                group_left[group_id] -= take
+    for entry in rows:
+        if left <= 0:
+            break
+        take = min(entry["qty"], left)
+        group_id = None
+        if method == "fifo":
+            group_id = ctx.conn.execute(select(t.layer.c.group_id).where(
+                t.layer.c.entry_id == entry["id"])).scalar_one_or_none()
+            take = min(take, group_left.get(group_id, ZERO)) if group_id is not None else ZERO
+        take = take if take > 0 else ZERO
+        out[entry["id"]] = take
+        left -= take
+        if group_id is not None:
+            group_left[group_id] -= take
     return out
 
 
+def receipts_on_hand(ctx: Ctx, entry_ids: list[str]) -> dict[str, Decimal]:
+    """The quantity of each receipt line still on hand, by entry id, each unit on hand counted once over every
+    receipt line of the item and warehouse, not only the lines asked for. For each item and warehouse the
+    head's quantity now is handed to all its receipt lines, newest first (FIFO uses up the oldest units
+    first), each line taking no more than it received, until none is left; an older line takes only what the
+    newer ones left. So a landed cost over one receipt finds on hand only what a newer receipt did not take,
+    and two landed costs over two receipts count no unit twice. Under FIFO a line also takes no more than its
+    own layer group still holds, and two lines of one group share that group's rest. The same rule holds under
+    moving average and FIFO."""
+    by_pair: dict[tuple[str, str], str] = {}
+    for entry_id in dict.fromkeys(entry_ids):
+        entry, method = _receipt_entry_for_value(ctx, entry_id)
+        by_pair[(entry["item_id"], entry["warehouse_id"])] = method
+    held: dict[str, Decimal] = {}
+    for (item_id, warehouse_id), method in by_pair.items():
+        held.update(_hand_out_on_hand(ctx, item_id, warehouse_id, method,
+                                      _receipt_lines_newest_first(ctx, item_id, warehouse_id)))
+    return {entry_id: held.get(entry_id, ZERO) for entry_id in dict.fromkeys(entry_ids)}
+
+
 def receipt_on_hand(ctx: Ctx, entry_id: str) -> Decimal:
-    """The quantity of one receipt line still on hand: the head's quantity now, never more than the received
-    quantity, and under FIFO never more than the rest of the receipt's own layer group."""
-    return receipts_on_hand(ctx, [entry_id])[entry_id]
+    """The quantity of one receipt line still on hand, read alone: the head's quantity now, never more than the
+    received quantity, and under FIFO never more than the rest of the receipt's own layer group."""
+    entry, method = _receipt_entry_for_value(ctx, entry_id)
+    return _hand_out_on_hand(ctx, entry["item_id"], entry["warehouse_id"], method, [entry]).get(entry["id"], ZERO)
 
 
 # ---------------------------------------------------------------- verification
