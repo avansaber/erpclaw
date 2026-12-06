@@ -6,9 +6,11 @@ each difference at book cost, as a physical count does. A gain where the
 books hold none takes the line's rate. Lines of the plan that were not
 counted post nothing; the entry still closes the plan. When nothing differs,
 the card posts nothing and still closes the plan. The plan freezes the
-warehouse; where bins of the warehouse hold an item, a line counts one bin:
-its books are the bin's quantity now, and the bin's quantity moves with the
-difference.
+warehouse; where bins of the warehouse hold an item, a line names one bin,
+and the bin's quantity moves with the difference. A line of a lot, or the
+line with no lot of an item whose lots hold stock, still counts that stock
+in the warehouse; any other line counts the bin, whose quantity now is its
+books.
 """
 from __future__ import annotations
 
@@ -33,11 +35,11 @@ from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
 from .bin_rule import LineBin, at_bin, follow, line_bin
 from .count_plans import find_count_plan
-from .count_stock import check_bins_taken, lot_in_bin_words, next_stock_count_number
+from .count_stock import check_bins_taken, count_loss, lot_in_bin_words, next_stock_count_number
 from .entry_posting import EntryPostingError, entry_posting_lines
 from .lots import lots_on_hand
 from .opening_stock import Number
-from .valuation import _rounded, fifo_take, moving_average_cost, receipt_value
+from .valuation import _rounded, receipt_value
 
 NAME = "record_count_sheet"
 VOUCHER = "stock_count"
@@ -108,6 +110,7 @@ class SheetObservation:
     planned_seq: int | None
     bin: LineBin | None = None  # the counted bin, None where the line counts the warehouse
     warehouse_qty: Decimal | None = None  # the warehouse's books before the difference
+    outside_lots: bool = False  # the line counts the stock held outside any lot, as the plan's line with no lot
 
 
 @dataclass
@@ -385,45 +388,45 @@ def _count_one(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot_id: str |
                bin_said: str | None = None, lot_number: str | None = None) -> SheetObservation:
     """One sheet line in the plan's warehouse, with the physical count's math. A line with a lot counts that lot in
     the warehouse: its books are what the lot holds there, and the difference moves that lot only. Bins hold the
-    item, not the lot, so where bins hold the item the named bin takes the difference. A line with a bin and no lot
-    counts the bin: its books are what the bin holds now. A line with no lot and no bin, for an item tracked by lot,
-    counts the stock held outside any lot, as the plan's line with no lot does: its books are the warehouse less what
-    the lots hold, and a loss leaves that stock, never a lot."""
+    item, not the lot, so where bins hold the item the named bin takes the difference. A line with no lot, for an
+    item tracked by lot, counts the stock held outside any lot, as the plan's line with no lot does: its books are
+    the warehouse less what the lots hold, and a loss leaves that stock, never a lot. Where its lots hold stock and
+    the line names a bin, the bin takes the difference, as for a lot. Any other line with a bin counts the bin: its
+    books are what the bin holds now. `pairs` carries the running pairs of the count's lines, so that each move of
+    one item takes the next entry number of that item's books; every line's books are the books before the count,
+    which the running pair's head still holds."""
     pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
     # the head is locked now, so the bins read below cannot move under this count
     place = line_bin(ctx, item["id"], warehouse["id"], bin_said, required=True, into=True,
                      field=f"lines.{index}.bin")
-    warehouse_qty = pair.qty
+    warehouse_qty = pair.head["qty"] if pair.head is not None else ZERO
     outside_lots = False
+    held = ZERO
+    if lot_id is None and item.get("lot_tracked"):
+        held = sum((h.qty for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0), ZERO)
     if lot_id is not None:
         hands = lots_on_hand(ctx, item["id"], warehouse["id"])
         books_qty = next((h.qty for h in hands if h.lot_id == lot_id and h.qty > 0), ZERO)
+    elif item.get("lot_tracked") and (place is None or held > 0):
+        books_qty = max(warehouse_qty - held, ZERO)
+        outside_lots = True
     elif place is not None:
         books_qty = place.qty
-    elif item.get("lot_tracked"):
-        held = sum((h.qty for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0), ZERO)
-        books_qty = max(pair.qty - held, ZERO)
-        outside_lots = True
     else:
-        books_qty = pair.qty
+        books_qty = warehouse_qty
     if _serial_marked(item):
         if counted_stock != books_qty:
             raise Refusal(f"{item['name']} is tracked by serial number: write off or receive each serial "
                           "number instead.", "serial_count_unsupported", field=f"lines.{index}.quantity")
         return SheetObservation(number, item, lot_id, None, unit, pair, books_qty, counted_stock,
-                                counted_unit, ZERO, None, None, rate, None, None, place, warehouse_qty)
+                                counted_unit, ZERO, None, None, rate, None, None, place, warehouse_qty,
+                                outside_lots)
     difference = counted_stock - books_qty
     move, rate_used = None, None
-    if difference < 0 and outside_lots:
-        move = _loss_outside_lots(ctx, pair, -difference, number)
-    elif difference < 0:
-        request = {"item": item["id"], "warehouse": warehouse["id"], "qty": -difference}
-        if lot_id is not None:
-            request["lot"] = lot_number
+    if difference < 0:
         # a counted lot's loss leaves that lot as found, expired or not: a count is not a sale
-        [move] = s._issue_moves(ctx, [request], when, lock=lock, first_line=number, sale=lot_id is None)
-        _same_head(pair, move.pair)
-        pair = move.pair
+        move = count_loss(ctx, pair, -difference, number, lot_id, when, lock=lock,
+                          outside_lots=lot_id is None and bool(item.get("lot_tracked")))
     elif difference > 0:
         if pair.qty == 0:
             if rate is None:
@@ -441,7 +444,7 @@ def _count_one(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot_id: str |
                 s._apply(pair, move)
             else:
                 move = s._receipt_move(ctx, item["id"], warehouse["id"], difference, rate_used,
-                                       when, lock=lock)
+                                       when, lock=lock, pairs=pairs)
                 _same_head(pair, move.pair)
                 pair = move.pair
                 move.line_no = number
@@ -456,20 +459,8 @@ def _count_one(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot_id: str |
             s._apply(pair, move)
     _attach_lot_unit(move, lot_id, unit, counted_unit)
     return SheetObservation(number, item, lot_id, None, unit, pair, books_qty, counted_stock,
-                            counted_unit, difference, move, rate_used, rate, None, None, place, warehouse_qty)
-
-
-def _loss_outside_lots(ctx: Ctx, pair: s.Pair, qty: Decimal, number: int) -> s.Move:
-    """A count's loss from the stock held outside any lot, never from a lot: under FIFO it takes the groups that carry
-    no lot, oldest first; under moving average, the pair's average cost. The loss is at most the line's books, the
-    warehouse less its lots, so that stock always holds it."""
-    if pair.item["method"] == "fifo":
-        takes = fifo_take([g for g in pair.groups if pair.group_lots.get(g.id) is None], qty, ctx.currency)
-        move = s.Move(pair, "out", qty, sum((v for _, _, v in takes), ZERO), number, takes=takes)
-    else:
-        move = s.Move(pair, "out", qty, moving_average_cost(pair.qty, pair.value, qty, ctx.currency), number)
-    s._apply(pair, move)
-    return move
+                            counted_unit, difference, move, rate_used, rate, None, None, place, warehouse_qty,
+                            outside_lots)
 
 
 def _attach_lot_unit(move: s.Move | None, lot_id: str | None, unit: str | None,
@@ -580,7 +571,8 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
         if row.planned_qty is not None and row.planned_seq is not None:
             current = row.pair.head["last_seq"] if row.pair.head is not None else 0
             if current != row.planned_seq:
-                books_now = row.books_qty if row.bin is None or row.lot_id is not None else row.warehouse_qty
+                books_now = (row.books_qty if row.bin is None or row.lot_id is not None or row.outside_lots
+                             else row.warehouse_qty)
                 warnings.append(f"{row.item['name']} moved since the plan: planned "
                                 f"{fmt_qty(row.planned_qty)}, books now {fmt_qty(books_now)}.")
     matched = set()

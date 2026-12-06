@@ -38,7 +38,7 @@ from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
 from .entry_posting import EntryPostingError, entry_posting_lines
 from .lots import find_lot, lots_on_hand
 from .opening_stock import Number
-from .valuation import _rounded, receipt_value
+from .valuation import _rounded, fifo_take, moving_average_cost, receipt_value
 from .write_off import carry_move_extras, holder_warehouse
 
 NAME = "record_stock_count"
@@ -171,7 +171,9 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
     elif place is not None:
         books_qty = place.qty
     elif item.get("lot_tracked"):
-        books_qty = max(pair.qty - sum((h.qty for h in hands), ZERO), ZERO)
+        # the books before the count: the running pair may already carry the moves of this count's lot lines
+        before = pair.head["qty"] if pair.head is not None else ZERO
+        books_qty = max(before - sum((h.qty for h in hands), ZERO), ZERO)
     else:
         books_qty = pair.qty
     difference = counted - books_qty
@@ -180,12 +182,8 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
                       "serial_count_unsupported", field=f"lines.{index}.counted")
     move, rate_used = None, None
     if difference < 0:
-        request = {"item": item["id"], "warehouse": warehouse["id"], "qty": -difference}
-        if lot is not None:
-            request["lot"] = lot["number"]
-        [move] = s._issue_moves(ctx, [request], when, lock=lock, first_line=number, sale=False)
-        _same_head(pair, move.pair)
-        pair = move.pair
+        move = count_loss(ctx, pair, -difference, number, lot["id"] if lot is not None else None, when,
+                          lock=lock, outside_lots=bool(item.get("lot_tracked")))
         carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
     elif difference > 0:
         if pair.qty == 0:
@@ -193,7 +191,8 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
                 raise _rate_question(item, pair, difference, index, unit=unit, unit_qty=unit_qty)
             rate_used = rate
             if unit is None and lot is None:
-                move = s._receipt_move(ctx, item["id"], warehouse["id"], difference, rate_used, when, lock=lock)
+                move = s._receipt_move(ctx, item["id"], warehouse["id"], difference, rate_used, when, lock=lock,
+                                       pairs=pairs)
                 _same_head(pair, move.pair)
                 pair = move.pair
                 move.line_no = number
@@ -203,9 +202,6 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
                 if value == 0:
                     raise Refusal(f"That receipt is worth less than {s.smallest_unit(ctx.currency)} at that rate.",
                                   "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
-                fresh = s._pair(ctx, {}, item["id"], warehouse["id"], when, lock=lock)
-                _same_head(pair, fresh)
-                pair = fresh
                 move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
                 if move.layer:
                     move.merge_into = s._merge_target(pair, difference, value,
@@ -225,6 +221,31 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
             carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
     return CountObservation(number, item, pair, books_qty, counted, difference, move, rate_used, rate,
                             lot=lot, unit=unit, unit_qty=unit_qty, bin=place)
+
+
+def count_loss(ctx: Ctx, pair: s.Pair, qty: Decimal, number: int, lot_id: str | None, when: dt.date, *,
+               lock: bool, outside_lots: bool) -> s.Move:
+    """A count's loss on the count's own running pair, which every line of the item and warehouse shares: each move
+    of one item on one count takes the next entry number of that pair and sees what the lines before it moved. The
+    books are read again first, as an issue reads them, and a count whose books moved between the two reads is
+    refused as stale, so that it never mixes two snapshots of them. A
+    named lot's loss comes out of that lot; with no lot named, `outside_lots` (an item tracked by lot) takes it from
+    the stock held outside any lot, never a lot. Under FIFO it takes those groups, oldest first (any group of an item
+    without lots, or of books whose groups carry no lot marks, as an issue does); under moving average, the pair's
+    average cost. The loss is at most the line's books, so the stock it comes out of always holds it. The count sheet
+    takes its losses through this too."""
+    _same_head(pair, s._pair(ctx, {}, pair.item["item_id"], pair.wh["id"], when, lock=lock))
+    if pair.item["method"] == "fifo":
+        groups = pair.groups
+        if (lot_id is not None or outside_lots) and pair.group_lots:
+            groups = [g for g in pair.groups if pair.group_lots.get(g.id) == lot_id]
+        takes = fifo_take(groups, qty, ctx.currency)
+        move = s.Move(pair, "out", qty, sum((v for _, _, v in takes), ZERO), number, takes=takes, lot_id=lot_id)
+    else:
+        move = s.Move(pair, "out", qty, moving_average_cost(pair.qty, pair.value, qty, ctx.currency), number,
+                      lot_id=lot_id)
+    s._apply(pair, move)
+    return move
 
 
 def _resolve_line_lot(ctx: Ctx, item: dict, wh: dict, lot: str | None, index: int) -> dict | None:
