@@ -34,7 +34,7 @@ from erpclaw_core.units import stock_quantity
 
 from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
-from .bin_rule import LineBin, at_bin, follow, line_bin
+from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
 from .entry_posting import EntryPostingError, entry_posting_lines
 from .lots import find_lot, lots_on_hand
 from .opening_stock import Number
@@ -164,11 +164,12 @@ def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dic
     # the head is locked now, so the bins read below cannot move under this count
     place = line_bin(ctx, item["id"], warehouse["id"], bin_said, required=True, into=True,
                      field=f"lines.{index}.bin")
-    if place is not None:
-        books_qty = place.qty
-    elif lot is not None:
+    if lot is not None:
+        # a lot is counted in the warehouse; bins hold the item, not the lot, so the named bin takes the difference
         hand = next((h for h in hands if h.lot_id == lot["id"]), None)
         books_qty = hand.qty if hand is not None else ZERO
+    elif place is not None:
+        books_qty = place.qty
     elif item.get("lot_tracked"):
         books_qty = max(pair.qty - sum((h.qty for h in hands), ZERO), ZERO)
     else:
@@ -404,6 +405,7 @@ def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountP
         if row.move is not None:
             moves.append(row.move)
         observations.append(row)
+    check_bins_taken(ctx, observations)
     if not moves:
         matches = "; ".join(f"{fmt_qty(row.counted)} {row.item['name']}{_lot_bit(row)} in {_place(row)}"
                             for row in observations)
@@ -413,9 +415,32 @@ def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountP
                      posting.mode, posting.external, posting.codes)
 
 
+def check_bins_taken(ctx: Ctx, observations: list) -> None:
+    """Refuse a count whose losses take more out of a bin than it holds, in the bin move's own words, before
+    anything is written. Lots of one item may share a bin, so their losses in it add up. The count sheet checks
+    its lines through this too."""
+    taken: dict[tuple[str, str, str], tuple[LineBin, Decimal]] = {}
+    for row in observations:
+        if row.bin is not None and row.difference < 0:
+            key = (row.item["id"], row.pair.wh["id"], row.bin.bin_id)
+            taken[key] = (row.bin, taken.get(key, (row.bin, ZERO))[1] - row.difference)
+    for (item_id, warehouse_id, _), (place, qty) in taken.items():
+        check_taken(ctx, item_id, warehouse_id, place, qty)
+
+
 def _place(row: CountObservation) -> str:
-    """Where the observation counted: the warehouse, or the bin of it."""
-    return row.pair.wh["name"] if row.bin is None else f"bin {row.bin.code} of {row.pair.wh['name']}"
+    """Where the observation counted: the warehouse, or the bin of it. A lot is counted in the warehouse."""
+    if row.bin is None or row.lot is not None:
+        return row.pair.wh["name"]
+    return f"bin {row.bin.code} of {row.pair.wh['name']}"
+
+
+def lot_in_bin_words(lot_number: str, counted: Decimal, warehouse_name: str, bin_code: str,
+                     difference: Decimal) -> str:
+    """The card's words for a lot counted where bins hold the item: the lot is counted in the warehouse, and the
+    named bin takes the difference. The count sheet says it the same way."""
+    signed = ("+" if difference > 0 else "") + fmt_qty(difference)
+    return f"{lot_number}: {fmt_qty(counted)} in {warehouse_name}; {bin_code} takes the difference of {signed}."
 
 
 def _lot_bit(row: CountObservation) -> str:
@@ -460,6 +485,9 @@ def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
         if row.supplied_rate is not None and row.rate_used is None:
             text += "; the supplied rate is not used for this adjustment"
         sh.line(at_bin(row.item["name"], row.bin), text)
+        if row.lot is not None and row.bin is not None:
+            sh.line(f"Bin {row.bin.code}", lot_in_bin_words(row.lot["number"], row.counted, row.pair.wh["name"],
+                                                            row.bin.code, row.difference))
     if not plan.lines:
         sh.line("Accounting destination", "No ledger posting")
         sh.book("Stock quantities change at zero book cost; nothing posts to the ledger.")

@@ -2,6 +2,21 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.4.1 (2026-12-06)
+
+### Fixed
+
+- A credit note on an invoice with a discount now gives back the discounted price, also for an invoice made from a discounted sales order.
+- A credit note on an invoice whose prices include tax now gives back the price that was paid, not the price with the tax added again.
+- Recurring invoices with a percent discount are now made on their due day; before, the whole run of due invoices was refused.
+- A stock count or a count sheet that names a lot now counts that lot only, and a loss is taken from that lot at its cost. In a warehouse with bins, the bin you name takes the difference.
+- A landed cost over several receipts now counts each unit still on hand once, so its receipts no longer put the same units into the stock value twice.
+- A card payment in another currency now posts its fee and any chargeback in your books' currency at the payment's rate, and its card shows each amount in its own currency.
+- A purchase receipt or a return given in another unit, such as boxes, now counts and values the order's units.
+- A supplier bill that a landed cost used can no longer be cancelled. The refusal names the landed cost, and says that ERPClaw cannot undo a landed cost yet.
+- Two or more taxes included in one price now share one base, so the income and each tax on the line are right.
+- Moving in open invoices or bills no longer posts a row to a customer or supplier whose name only comes close to the name in the file. The card lists those rows, and you say which party each one means.
+
 ## 3.4 (2026-12-05)
 
 ### Added

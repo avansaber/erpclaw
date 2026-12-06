@@ -877,8 +877,10 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
             dpct, damt, total = s.creation_discount_ccy(ctx, net, inp.discount_percent, inp.discount_amount,
                                                         inv_ccy)
     else:
-        dpct = to_decimal(sched["discount_percent"]) if sched["discount_percent"] is not None else None
-        damt = to_decimal(sched["discount_amount"]) if sched["discount_amount"] is not None else None
+        # a kept percent takes its money off the lines as they now stand, as each run's invoice does
+        dpct = _run_discount(sched)[0]
+        damt = (_run_discount_money(ctx, sched, net, inv_ccy)
+                if sched["discount_percent"] is not None or sched["discount_amount"] is not None else None)
         total = net - (damt or Decimal(0))
     discounted = [p.amount - share for p, share in zip(
         priced, s.split_discount(ctx, [p.amount for p in priced], damt or Decimal(0), inv_ccy))]
@@ -1466,6 +1468,27 @@ class RunPlan:
     posting_lines: list | None = None
     files: list | None = None
     files_total: int = 0
+    discount: Decimal = Decimal(0)
+
+
+def _run_discount(sched: dict) -> tuple[Decimal | None, Decimal | None]:
+    """The one kind of discount a run's invoice is given, as the schedule states it: its percent when it
+    stores one (the invoice works out the money off its own net), else its fixed amount; (percent, amount)."""
+    if sched["discount_percent"] is not None:
+        return to_decimal(sched["discount_percent"]), None
+    if sched["discount_amount"] is not None:
+        return None, to_decimal(sched["discount_amount"])
+    return None, None
+
+
+def _run_discount_money(ctx: Ctx, sched: dict, net: Decimal, inv_ccy: str) -> Decimal:
+    """The money off a run's invoice, worked out from `_run_discount` as the invoice works it out."""
+    percent, amount = _run_discount(sched)
+    if inv_ccy == ctx.currency:
+        _, money, _ = d.creation_discount(ctx, net, percent, amount)
+    else:
+        _, money, _ = s.creation_discount_ccy(ctx, net, percent, amount, inv_ccy)
+    return money or Decimal(0)
 
 
 def _plan_run(ctx: Ctx, due: DueRow, email_state) -> RunPlan:
@@ -1496,15 +1519,17 @@ def _plan_run(ctx: Ctx, due: DueRow, email_state) -> RunPlan:
     inv_ccy = sched["currency"]
     home = inv_ccy == ctx.currency
     priced, net = s.price_lines(ctx, lines, rates, inv_ccy)
-    dpct = to_decimal(sched["discount_percent"]) if sched["discount_percent"] is not None else None
-    damt = to_decimal(sched["discount_amount"]) if sched["discount_amount"] is not None else None
+    try:
+        damt = _run_discount_money(ctx, sched, net, inv_ccy)
+    except Refusal as exc:
+        return RunPlan(due, cannot=exc.message)
     discounted = [p.amount - share for p, share in zip(
-        priced, s.split_discount(ctx, [p.amount for p in priced], damt or Decimal(0), inv_ccy))]
+        priced, s.split_discount(ctx, [p.amount for p in priced], damt, inv_ccy))]
     try:
         tax = s.plan_invoice_tax(ctx, cust["id"], priced, post_day, discounted, tax_names, inv_ccy)
     except Refusal as exc:
         return RunPlan(due, cannot=exc.message)
-    total = tax.total if tax.by_tax else net - (damt or Decimal(0))
+    total = tax.total if tax.by_tax else net - damt
     rate_spelling = None
     if not home:
         try:
@@ -1553,7 +1578,7 @@ def _plan_run(ctx: Ctx, due: DueRow, email_state) -> RunPlan:
     if sched["attach_files"]:
         files = core_attachments.files_for(ctx, "sales_recurring", sched["id"])
     plan = RunPlan(due, priced, net, total, tax, rate_spelling, stock, email_to, email_note, None, posting,
-                   files, sum(f["size"] for f in files))
+                   files, sum(f["size"] for f in files), discount=damt)
     return plan
 
 
@@ -1684,11 +1709,9 @@ def preview_make(ctx: Ctx, inp: MakeDue) -> Preview:
                     sh.book(f"{item['name']} +{sh.amount(item['amount'])}")
             else:
                 assert plan.rate_spelling is not None
-                sched_row = plan.due.sched
-                damt = to_decimal(sched_row["discount_amount"]) if sched_row["discount_amount"] else Decimal(0)
                 discounted = [p.amount - share for p, share in zip(
                     plan.priced or [], s.split_discount(
-                        ctx, [p.amount for p in plan.priced or []], damt, inv_ccy))]
+                        ctx, [p.amount for p in plan.priced or []], plan.discount, inv_ccy))]
                 taxed_by_no = plan.tax.by_no if plan.tax and plan.tax.by_tax else None
                 credits = s.sale_leg_bases(discounted, taxed_by_no,
                                            list(range(1, len(plan.priced or []) + 1)))
@@ -1877,14 +1900,12 @@ def commit_make(ctx: Ctx, inp: MakeDue, key: str) -> Result:
         sched_files = (ctx.extra.get("recurring_files") or {}).get(sched["id"], []) \
             if sched["attach_files"] else []
         manual_mail = send and bool(sched_files)
+        run_percent, run_amount = _run_discount(sched)
         created = s.create_invoice(
             ctx, r.customer, lines, r.post_day, submit=bool(sched["submit"]),
             email=(send and not manual_mail),
             operation_key=None, sender=None if manual_mail else use_sender, email_check=check_email,
-            rates=rates, discount_percent=to_decimal(sched["discount_percent"])
-            if sched["discount_percent"] is not None else None,
-            discount_amount=to_decimal(sched["discount_amount"])
-            if sched["discount_amount"] is not None else None,
+            rates=rates, discount_percent=run_percent, discount_amount=run_amount,
             line_taxes=taxes, currency=sched["currency"], rate_spelling=plan.rate_spelling,
             recurring_run_id=run_id)
         copied: list = []

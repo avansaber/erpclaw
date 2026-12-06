@@ -150,7 +150,7 @@ def test_declarations():
     declared = _results.DECLARES
     assert declared["uses"] == ["sales.preview_customer_payment", "sales.make_customer_payment",
                                 "sales.preview_customer_refund", "sales.make_customer_refund",
-                                "transfer.preview_transfer?", "transfer.make_transfer?"]
+                                "transfer.preview_transfer?", "transfer.make_transfer?", "currency.lookup_rate?"]
     assert declared["voucher_types"] == ["provider_fee", "provider_chargeback"]
     assert declared["approval_amounts"] == ["post_provider_results"]
     place = declared["tool_areas"]["post_provider_results"]

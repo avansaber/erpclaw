@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from erpclaw_core import ledger, masters
 from erpclaw_core import models as m
+from erpclaw_core import units as core_units
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import (Amount, Input as ContractInput, Preview, Result, Shown, WriteContract)
 from erpclaw_core.declarations import PostingType, ToolPlace
@@ -34,7 +35,9 @@ from .progress import (find_order, line_of, line_progress, lock_order, net_rate,
 NAME = "receive_purchase_order"
 VOUCHER = "purchase_receipt"
 
-PASS_FIELDS = ("lot", "serial", "expiry", "unit", "first_serial", "serial_count")
+# The unit is not passed on: purchases turns a said unit into the order line's unit first, so stock
+# values each line at the order's rate for each of those units.
+PASS_FIELDS = ("lot", "serial", "expiry", "first_serial", "serial_count")
 
 
 def _decimal_text(value):
@@ -85,6 +88,20 @@ class ResolvedLine:
     rate: Decimal
     reason: str | None
     passed: dict
+    said: SaidUnit | None = None
+
+
+@dataclass(frozen=True)
+class SaidUnit:
+    """A line said in another unit than the order line's: the unit and the quantities as said, kept only
+    for the card's words; the line's own quantities are in the order line's unit."""
+    unit: str
+    order_unit: str
+    received: Decimal
+    rejected: Decimal
+
+    def words(self, said: Decimal, qty: Decimal) -> str:
+        return f"{fmt_qty(said)} {self.unit} ({fmt_qty(qty)} {self.order_unit})"
 
 
 @dataclass(frozen=True)
@@ -247,6 +264,20 @@ def _pass_fields(line: ReceiptLineInput) -> dict:
     return out
 
 
+def _said_unit(item: dict, unit: str | None, received: Decimal,
+                rejected: Decimal) -> SaidUnit | None:
+    """The line's said unit when it is not the order line's own: an order line is in the item's stock unit."""
+    said = unit.strip() if isinstance(unit, str) else None
+    if not said or said == item["unit"]:
+        return None
+    return SaidUnit(said, item["unit"], received, rejected)
+
+
+def _order_quantity(ctx: Ctx, item: dict, qty: Decimal, unit: str) -> Decimal:
+    """A quantity said in `unit`, in the order line's unit, as stock would convert it."""
+    return core_units.stock_quantity(ctx, item, qty, unit).stock_quantity
+
+
 def _request(ctx: Ctx, inp: ReceivePurchaseOrderInput) -> ReceiptRequest:
     order = find_order(ctx, inp.order)
     if order["status"] == "cancelled":
@@ -297,6 +328,10 @@ def _request(ctx: Ctx, inp: ReceivePurchaseOrderInput) -> ReceiptRequest:
         if rejected < 0 or rejected > received:
             raise Refusal(f"{item['name']}: rejected {fmt_qty(rejected)} is more than received "
                           f"{fmt_qty(received)}.", "bad_rejected")
+        said = _said_unit(item, line.unit, received, rejected)
+        if said is not None:
+            received = _order_quantity(ctx, item, received, said.unit)
+            rejected = _order_quantity(ctx, item, rejected, said.unit) if rejected else Decimal(0)
         accepted = received - rejected
         rate = net_rate(order_line)
         rows = progress.get(order_line["line_no"], {})
@@ -312,7 +347,7 @@ def _request(ctx: Ctx, inp: ReceivePurchaseOrderInput) -> ReceiptRequest:
         accepted_by_line[order_line["id"]] = total_for_line
         reason = line.reason.strip() if isinstance(line.reason, str) and line.reason.strip() else None
         resolved.append(ResolvedLine(order_line, item, received, rejected, accepted, rate, reason,
-                                     _pass_fields(line)))
+                                     _pass_fields(line), said))
     receipt_date = inp.date or ctx.today
     if receipt_date > ctx.today:
         raise Refusal("A receipt can't be dated in the future.", "future_date")
@@ -465,16 +500,20 @@ def preview_receipt(ctx: Ctx, request: ReceiptRequest) -> Preview:
     for resolved, planned in zip(plan.request.lines, plan.lines):
         rate_text = sh.unit_price(resolved.rate)
         value_text = sh.amount(planned.value)
-        sh.line(resolved.item["name"],
-                f"{fmt_qty(resolved.accepted)} accepted at {rate_text} = {value_text}")
+        said = resolved.said
+        accepted_words = fmt_qty(resolved.accepted) if said is None else said.words(
+            said.received - said.rejected, resolved.accepted)
+        rejected_words = fmt_qty(resolved.rejected) if said is None else said.words(
+            said.rejected, resolved.rejected)
+        sh.line(resolved.item["name"], f"{accepted_words} accepted at {rate_text} = {value_text}")
         if resolved.rejected > 0:
             rejected_text = sh.amount(planned.rejected_value)
             if resolved.reason:
                 sh.line(f"Rejected {resolved.item['name']}",
-                        f"{fmt_qty(resolved.rejected)} rejected: {rejected_text} ({resolved.reason})")
+                        f"{rejected_words} rejected: {rejected_text} ({resolved.reason})")
             else:
                 sh.line(f"Rejected {resolved.item['name']}",
-                        f"{fmt_qty(resolved.rejected)} rejected: {rejected_text}")
+                        f"{rejected_words} rejected: {rejected_text}")
         for card_row in planned.card_rows:
             if isinstance(card_row, dict):
                 sh.line(str(card_row.get("label", "")), str(card_row.get("value", "")))

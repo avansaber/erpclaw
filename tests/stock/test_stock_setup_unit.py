@@ -154,7 +154,7 @@ def test_original_fixture_coverage_and_success_shapes_are_exact():
     assert len(cases) == 22
     assert {case["service"] for case in cases} == SERVICES
     definitions = {s.name: s for s in stock.SERVICES}
-    assert len(definitions) == 40
+    assert len(definitions) == 41
     assert set(definitions) == {
         "stock_on_hand", "choose_warehouse", "preview_issue", "issue", "preview_return", "return_in",
         "preview_reverse", "reverse_movements", "list_warehouses", "preview_create_warehouse",
@@ -162,7 +162,7 @@ def test_original_fixture_coverage_and_success_shapes_are_exact():
         "write_position_stock", "preview_opening_stock", "make_opening_stock", "voucher_numbers",
         "preview_receive", "receive_in", "preview_return_out", "return_out", "goods_receipts",
         "count_sheet_model", "move_note_model", "due_work", "free_quantity", "stock_outflow", "resolve_barcode",
-        "item_barcodes",
+        "item_barcodes", "landed_costs_of_bill",
         "find_bin", "bin_quantities", "preview_bin_move", "move_bin_stock", "preview_make_bin", "make_bin",
         "preview_change_bin", "change_bin", "lots_on_hand", "serials_on_hand",
     }

@@ -11,6 +11,7 @@ from erpclaw_core.common import Refusal
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import service as s
 from erpclaw_stock import count_sheets as o
+from erpclaw_stock.lots import LotHand
 from erpclaw_stock.valuation import Group
 
 D = Decimal
@@ -31,6 +32,17 @@ def lot_world(monkeypatch):
     qty, value = D(100), D("500.00")
     head = dict(id="head-jar", qty=qty, value=value, last_date=dt.date(2026, 1, 1),
                 last_seq=3)
+    # lot A-77 holds the whole 100 in the warehouse, as its one FIFO group below does
+    monkeypatch.setattr(o, "lots_on_hand",
+                        lambda ctx, iid, wid: [LotHand("lot-a77", "A-77", None, qty, value, 3)])
+    issue = s._issue_moves
+
+    def lot_issue(ctx, lines, when, **kwargs):
+        # a loss leaves the counted lot only; these books read no lot marks, so it is taken from the one group
+        assert [line.get("lot") for line in lines] == ["A-77"]
+        return issue(ctx, [{k: v for k, v in line.items() if k != "lot"} for line in lines], when, **kwargs)
+
+    monkeypatch.setattr(s, "_issue_moves", lot_issue)
     plan_row = dict(id="plan-1", number="CP-2026-00001", warehouse_id="wh",
                     plan_date=TODAY)
     planned = [dict(id="pl-1", plan_id="plan-1", line_no=1, item_id="jar",

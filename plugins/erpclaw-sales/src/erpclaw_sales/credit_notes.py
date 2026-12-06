@@ -86,12 +86,15 @@ def _credit_plan(ctx: Ctx, inp: CreateCreditNote) -> ss.CreditPlan:
     so_far = ss.credited(ctx, [ln["id"] for _, ln in numbered])
     picked = [(cl.number, cl.invoice_line, cl.qty) for cl in plan.lines]
     overlay = s.plan_credit_tax(ctx, inv, picked, so_far)
-    plan.untaxed = plan.total  # type: ignore[attr-defined]  # the net credit, before its tax
+    for cl, inside in zip(plan.lines, overlay.inside, strict=True):
+        cl.inside = inside
+    # the net credit before its tax: each line's amount less the price-included tax already inside it
+    plan.untaxed = plan.total - sum(overlay.inside, Decimal(0))  # type: ignore[attr-defined]
     plan.line_taxes = overlay.lines  # type: ignore[attr-defined]  # per credit line, in pick order
     plan.by_tax = overlay.by_tax  # type: ignore[attr-defined]  # per tax, ordered by name
     if not overlay.by_tax:
         return plan
-    taxed_total = plan.total + overlay.total
+    taxed_total = plan.total + overlay.excluded  # an included tax is inside plan.total, never added on top
     owed = to_decimal(inv["outstanding"])
     if taxed_total > owed:
         raise Refusal(f"{inv['number']} owes {owed} now; a credit of {taxed_total} would leave money owed to "

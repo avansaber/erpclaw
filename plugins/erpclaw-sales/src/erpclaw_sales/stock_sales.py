@@ -26,7 +26,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, enabled_plugins
 
 from . import tables as t
-from .service import AR, SALES, invoice_lines, live_allocations, next_credit_note_number
+from .service import AR, SALES, invoice_lines, live_allocations, next_credit_note_number, split_discount
 
 ZERO = Decimal(0)
 PLANNED_STOCK = "Selling from stock isn't available yet."
@@ -964,6 +964,7 @@ class CreditLine:
     qty: Decimal
     amount: Decimal
     parts: list[Part]
+    inside: Decimal = ZERO  # the price-included tax inside `amount`, which its sales figure leaves out
 
 
 @dataclass
@@ -1003,8 +1004,8 @@ def credit_tag_maps(ctx: Ctx, plan: CreditPlan) -> list[dict | None]:
 
 def returns_legs(ctx: Ctx, plan: CreditPlan, figure) -> list[ledger.Line]:
     """The note's returns debits: one per tag group of the credited lines in pick order, each its lines'
-    credited amounts, the last taking the difference when the amounts' sum differs from the figure. One
-    group keeps the figure, so an untagged credit stays today's single debit."""
+    credited amounts less the price-included tax inside them, the last taking the difference when the amounts'
+    sum differs from the figure. One group keeps the figure, so an untagged credit stays today's single debit."""
     maps = credit_tag_maps(ctx, plan)
     if not any(maps):
         return [ledger.Line(plan.returns_account["id"], debit=figure)]
@@ -1017,7 +1018,7 @@ def returns_legs(ctx: Ctx, plan: CreditPlan, figure) -> list[ledger.Line]:
             order.append(key)
             sums[key] = Decimal(0)
             firsts[key] = n
-        sums[key] += to_decimal(cl.amount)
+        sums[key] += to_decimal(cl.amount) - cl.inside
     if len(order) == 1:
         return [ledger.Line(plan.returns_account["id"], debit=figure, dimensions=maps[firsts[order[0]]])]
     diff = to_decimal(figure) - sum(sums.values(), Decimal(0))
@@ -1098,6 +1099,18 @@ def invoice_lines_numbered(ctx: Ctx, inv: dict) -> list[tuple[int, dict]]:
     return list(enumerate(invoice_lines(ctx, inv["id"]), 1))
 
 
+def discounted_nets(ctx: Ctx, inv: dict, numbered: list[tuple[int, dict]]) -> dict[str, Decimal]:
+    """Each invoice line's net less its share of the invoice's discount, keyed by the line's id: the shares the
+    invoice's posting took (`split_discount` over every line in its order, the stored money off), so what a credit
+    note takes back adds up to the invoice's total. An invoice from a discounted order stores its share of the
+    order's discount as its money off, so it splits the same way. No discount leaves each line its net."""
+    lines = [ln for _, ln in numbered]
+    shares = split_discount(ctx, [to_decimal(ln["amount"]) for ln in lines],
+                            to_decimal(inv["discount_amount"]) if inv["discount_amount"] is not None else ZERO,
+                            inv["currency"] or ctx.currency)
+    return {ln["id"]: to_decimal(ln["amount"]) - share for ln, share in zip(lines, shares)}
+
+
 def _line_label(ctx: Ctx, n: int, ln: dict, item: dict, left: Decimal, sh_rate: str, where: str | None) -> str:
     frm = f" from {where}" if where else ""
     return (f"line {n}: {fmt_qty(to_decimal(ln['quantity']))} x {item['name']} @ {sh_rate}{frm}, "
@@ -1130,9 +1143,9 @@ def plan_stock_return(ctx: Ctx, when: date, parts: list[Part], *, voucher_type: 
 def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None, dict]] | None,
                 when: date) -> CreditPlan:
     """What a credit note takes back: each line against one invoice line (asked when the item is on several), at
-    that line's rate, its amount allocated cumulatively; its stock back against the issues it left by, at their
-    cost; never more than the invoice still owes (no refund, no credit balance). Each asked line carries the lot
-    and serial it named, or none."""
+    that line's rate, its amount allocated cumulatively from the line's net less its share of the invoice's
+    discount; its stock back against the issues it left by, at their cost; never more than the invoice still owes
+    (no refund, no credit balance). Each asked line carries the lot and serial it named, or none."""
     if inv["status"] not in ("submitted", "partly_paid", "paid"):
         what = {"draft": "a draft, so nothing is owed on it", "cancelled": "cancelled",
                 "credited": "already credited in full"}.get(inv["status"], inv["status"])
@@ -1148,6 +1161,7 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
                       "or write it off instead.", "credit_line_without_item")
     items = items_by_id(ctx, {ln["item_id"] for _, ln in numbered})
     so_far = credited(ctx, [ln["id"] for _, ln in numbered])
+    nets = discounted_nets(ctx, inv, numbered)
     left = {ln["id"]: to_decimal(ln["quantity"]) - so_far[ln["id"]][0] for _, ln in numbered}
     picked: list[tuple[int, dict, Decimal, dict]] = []
     if asked is None:  # everything: every line in full, each against itself
@@ -1183,7 +1197,7 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
     split_used: dict[tuple[str, int], Decimal] = {}  # per issue, what earlier picked lines already take
     every_part: list[Part] = []
     for n, ln, qty, fields in picked:
-        q_inv, l_amt = to_decimal(ln["quantity"]), to_decimal(ln["amount"])
+        q_inv, l_amt = to_decimal(ln["quantity"]), nets[ln["id"]]
         before_q = so_far[ln["id"]][0] + taken.get(ln["id"], ZERO)
         before_a = so_far[ln["id"]][1] + sum((c.amount for c in lines if c.invoice_line["id"] == ln["id"]), ZERO)
         amount = quantize(l_amt * (before_q + qty) / q_inv, ctx.currency) - before_a  # cumulative (round(L x C/Q))

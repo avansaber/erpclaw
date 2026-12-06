@@ -19,6 +19,7 @@ from pydantic import Field, model_validator
 from sqlalchemy import select
 
 from erpclaw_core import ledger, models as m
+from erpclaw_core import units as core_units
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import PostingType, ToolPlace
@@ -80,6 +81,7 @@ class AskedLine:
     qty: Decimal
     reason: str | None
     extra: dict
+    said: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,45 @@ def _receipt_lines(ctx: Ctx, receipt_id: str) -> list[dict]:
         purchase_receipt_line.c.company_id == ctx.company_id,
         purchase_receipt_line.c.receipt_id == receipt_id).order_by(
         purchase_receipt_line.c.line_no)).mappings()]
+
+
+def _scan_unit(ctx: Ctx, scan: str, item: dict, unit: str | None) -> str | None:
+    """The unit a scanned line is said in: the line's own, else the scan's (a piece code is in the stock
+    unit). None when stock must judge the scan in its own words: an unknown code, a code of another item,
+    or a scan in another unit than the line's."""
+    try:
+        found = _stock(ctx, "resolve_barcode", {"text": scan})
+        if (found.get("item") or {}).get("id") != item["id"]:
+            return None
+        of_scan = found.get("unit") or item["unit"]
+        if unit is None:
+            return of_scan
+        if (core_units.stock_quantity(ctx, item, Decimal(1), unit).factor
+                != core_units.stock_quantity(ctx, item, Decimal(1), of_scan).factor):
+            return None
+    except Refusal:
+        return None
+    return unit
+
+
+def _in_order_unit(ctx: Ctx, item: dict, qty: Decimal, unit: str | None, scan: str | None,
+                   extra: dict) -> tuple[Decimal, dict, str | None]:
+    """The line's quantity in the receipt's unit (an order line is in the item's stock unit), the fields
+    stock gets with it, and the card's words for a quantity said in another unit ("1 box (12 each)").
+    Stock gets the quantity in the receipt's unit and no other unit, so it takes it back at the receipt's
+    cost for each of those units."""
+    said = unit
+    if scan is not None:
+        said = _scan_unit(ctx, scan, item, unit)
+        if said is None:
+            return qty, extra, None
+    if said is None:
+        return qty, extra, None
+    stock_qty = core_units.stock_quantity(ctx, item, qty, said).stock_quantity
+    rest = {k: v for k, v in extra.items() if k not in ("unit", "scan")}
+    if said == item["unit"]:
+        return stock_qty, rest, None
+    return stock_qty, rest, f"{fmt_qty(qty)} {said} ({fmt_qty(stock_qty)} {item['unit']})"
 
 
 def _request(ctx: Ctx, inp: ReturnToSupplierInput) -> ReturnRequest:
@@ -183,8 +224,11 @@ def _request(ctx: Ctx, inp: ReturnToSupplierInput) -> ReturnRequest:
                               field="line", choices=[{"label": lb, "ref": ln["line_no"]}
                                                      for lb, ln in zip(labels, on)])
             resolved = on[0]
+        unit = (entry.unit or "").strip() or None
+        scan = (entry.scan or "").strip() or None
+        qty, extra, said = _in_order_unit(ctx, resolved["_item"], qty, unit, scan, extra)
         asked.append(AskedLine(resolved, resolved["_item"]["id"], resolved["_item"]["name"],
-                               resolved["_item"].get("unit") or "", qty, entry.reason, extra))
+                               resolved["_item"].get("unit") or "", qty, entry.reason, extra, said))
     return ReturnRequest(receipt, tuple(asked), when, filled)
 
 
@@ -312,6 +356,8 @@ def _preview_card(ctx: Ctx, plan: ReturnPlan) -> Preview:
     sh.line("Date", _show(plan.request.when))
     for item in plan.lines:
         value = f"{sh.amount(item.receipt_cost)} {ctx.currency}"
+        if item.asked.said:
+            value = f"{item.asked.said}: {value}"
         if item.asked.reason:
             value += f", {item.asked.reason}"
         sh.line(item.asked.item_name, value)
@@ -493,5 +539,6 @@ DECLARES: dict = {
     "posting_types": {VOUCHER: PostingType(moves="protected", label="a supplier return",
                                            undo="receive the goods again against the order",
                                            undo_action=None, source=None, direct_lines_move=False)},
-    "uses": ["stock.preview_return_out?", "stock.return_out?", "stock.stock_on_hand?"],
+    "uses": ["stock.preview_return_out?", "stock.return_out?", "stock.stock_on_hand?",
+             "stock.resolve_barcode?"],
 }

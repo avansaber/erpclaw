@@ -8,7 +8,8 @@ account. When every line is sold, nothing posts and the voucher still
 records the link. A `GR` number resolves through stock's own goods-receipt
 read; a purchase receipt number through the document numbers over the
 receipt entries' own pairs. The bill comes only through the purchases
-plugin's declared bill-lines service.
+plugin's declared bill-lines service. A read service gives the purchases
+plugin the landed costs that name a bill, so it can refuse to cancel one.
 """
 from __future__ import annotations
 
@@ -25,7 +26,8 @@ from sqlalchemy import select
 from erpclaw_core import integration, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Service, ServiceModel,
+                                     Shown, WriteContract)
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.document_numbers import numbers_for
 from erpclaw_core.money import MoneyError, fmt, fmt_qty, share_of, to_amount, to_decimal
@@ -36,7 +38,7 @@ from erpclaw_core.plugins import call_service
 from . import service as s
 from . import tables as t
 from .goods_receipts import GoodsReceiptsIn, goods_receipts
-from .service import add_value, money_text, preview_add_value, receipt_on_hand
+from .service import add_value, money_text, preview_add_value, receipts_on_hand
 from .traces import document_numbers
 
 NAME = "add_landed_cost"
@@ -326,12 +328,9 @@ def plan_landed_cost(ctx: Ctx, inp: AddLandedCost) -> LandedPlan:
         done += base
         row.share = share_of(charge, done, whole, taken, ctx.currency)
         taken += row.share
+    held = receipts_on_hand(ctx, [row.entry["id"] for row in lines])
     for row in lines:
-        row.on_hand = receipt_on_hand(ctx, row.entry["id"])
-        if row.on_hand > row.received:
-            # Two receipts at one rate share a FIFO group, whose rest can top one
-            # line's received quantity; a line never has more on hand than it received.
-            row.on_hand = row.received
+        row.on_hand = held[row.entry["id"]]
         row.on_hand_share = share_of(row.share, row.on_hand, row.received, ZERO, ctx.currency)
         row.sold_share = row.share - row.on_hand_share
     to_stock = sum((row.on_hand_share for row in lines), ZERO)
@@ -517,8 +516,29 @@ LIST_LANDED_COSTS = Contract(
     "List landed-cost vouchers: each receipt line's share, what went to stock and what stayed in freight.",
     ListLandedCosts, run=run_list_landed_costs, amounts=("share", "on_hand_share", "sold_share"))
 
+
+class LandedCostsOfBillIn(ServiceModel):
+    bill: str  # the bill's number as issued, e.g. BILL-2026-00001
+
+
+class LandedCostsOfBillOut(ServiceModel):
+    numbers: list[str]
+
+
+def landed_costs_of_bill(ctx: Ctx, inp: LandedCostsOfBillIn) -> dict:
+    """The numbers of this company's landed costs that name the bill, in number order. The bill matches by
+    plain equality with the number each landed cost stored from the purchases plugin's own reading."""
+    found = ctx.conn.execute(select(t.landed_cost.c.number).where(
+        t.landed_cost.c.company_id == ctx.company_id,
+        t.landed_cost.c.bill_number == inp.bill).order_by(t.landed_cost.c.number)).scalars()
+    return {"numbers": list(found)}
+
+
+LANDED_COSTS_OF_BILL = Service("landed_costs_of_bill", "read", LandedCostsOfBillIn, LandedCostsOfBillOut,
+                               landed_costs_of_bill)
+
 CONTRACTS = [ADD_LANDED_COST, LIST_LANDED_COSTS]
-SERVICES: list = []
+SERVICES = [LANDED_COSTS_OF_BILL]
 
 DECLARES = {
     "tool_areas": {NAME: ToolPlace(area="stock", place=1200),

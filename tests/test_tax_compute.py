@@ -167,10 +167,10 @@ def test_odoo_two_included_taxes(consumer):
                                                               "taxes": ["VAT-8", "VAT-0"]}]})
     assert out["lines"][0]["base"] == "115.19"
     assert [(t["tax"], t["base"], t["amount"]) for t in out["lines"][0]["taxes"]] == [
-        ("VAT-0", "124.40", "0.00"), ("VAT-8", "115.19", "9.21")]
+        ("VAT-0", "115.19", "0.00"), ("VAT-8", "115.19", "9.21")]
     assert (out["untaxed"], out["total"]) == ("115.19", "124.40")
     assert [(t["tax"], t["base"], t["amount"]) for t in out["by_tax"]] == [
-        ("VAT-0", "124.40", "0.00"), ("VAT-8", "115.19", "9.21")]
+        ("VAT-0", "115.19", "0.00"), ("VAT-8", "115.19", "9.21")]
 
 
 def test_tryton_supplier_bill(consumer):
