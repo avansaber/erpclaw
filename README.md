@@ -19,9 +19,21 @@ A real conversation on new books, with the default model:
   <img src="docs/images/first-invoice.gif" width="860" alt="The ERPClaw chat page. The owner asks for an invoice to Acme Ltd for 3 hours of consulting at 150 dollars an hour. A card shows the invoice with its line and its total, 450.00, and the buttons Yes, go ahead, No and Change something. The owner clicks Yes, go ahead. Then the owner asks who owes money, and ERPClaw answers that Acme Ltd owes 450.00.">
 </p>
 
+## On a Mac: the app
+
+On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. The app holds the books, their database and the chat. You do not install anything else. You need access to an AI model (see First start).
+
+- **Download:** [ERPClaw for Mac 1.1.1](https://github.com/avansaber/erpclaw/releases/tag/mac-1.1.1) (ERPClaw-1.1.1-19.dmg, 193 MB).
+- **You need:** macOS 13 or later, and a Mac with an Apple M1 chip or a later one. To check: open the Apple menu, then About This Mac.
+- **Apple checked the file** for malicious software (notarization). It is signed by AvanSaber Inc.
+- **To check the download** (optional): in Terminal, `shasum -a 256 ~/Downloads/ERPClaw-1.1.1-19.dmg` must print `30e964fdadea7062fb46c2b39feb49e80d9f91924814d5d492e5667fa08721f1` and then the file name.
+- **Install:** open the file, and drag ERPClaw to Applications. If macOS asks whether to open an app from the internet, click Open.
+- **First start:** ERPClaw asks for your AI model: its address, its protocol, the model name and, if your provider needs one, an API key. Then it asks for your company name, your currency and a folder for daily backups. Creating the books can take several minutes. Then you allow the address of your model. On Home, click New session to start a chat.
+- **Your books stay on your Mac.** What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. Payment links and bank feeds send data only when you use them. Read the [privacy policy](https://www.erpclaw.ai/privacy/).
+
 ## Is this guide for you?
 
-This guide installs ERPClaw on your own computer. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose, and to no other place.
+This guide installs ERPClaw on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose, and to no other place.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
