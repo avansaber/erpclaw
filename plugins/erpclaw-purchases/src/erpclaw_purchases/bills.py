@@ -1040,10 +1040,22 @@ def live_bill_payments(ctx: Ctx, payable_id: str) -> list[dict]:
                supplier_payment.c.status == "posted").order_by(supplier_payment.c.number)).mappings()]
 
 
+def landed_costs_of_bill(ctx: Ctx, number: str) -> list[str]:
+    """The landed costs that spread this bill's freight over stock, through
+    stock's read service; none when the stock plugin is off in these books."""
+    try:
+        return call_service(ctx, "purchases", "stock.landed_costs_of_bill", {"bill": number})["numbers"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return []
+
+
 def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) -> BillCancelPlan:
     """Every refusal a bill cancellation raises, without writing: already
     cancelled, a draft (delete it instead), a future or pre-bill date,
-    a bill that took over a goods receipt, payments standing, a touched
+    a bill that took over a goods receipt, a supplier credit, a landed cost
+    that used it, payments standing, a touched
     payable, or a posting the books refuse to mirror. The takeover check
     runs before the posting lookup, so a taxed takeover bill with its own
     tax posting still refuses here instead of reversing only its tax."""
@@ -1091,6 +1103,11 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
         word = "credit" if len(credited) == 1 else "credits"
         raise Refusal(f"{bill['number']} has supplier {word} {', '.join(credited)}; it cannot be cancelled in "
                       "ERPClaw yet.", "bill_has_credit")
+    landed = landed_costs_of_bill(ctx, bill["number"])
+    if landed:
+        word = "landed cost" if len(landed) == 1 else "landed costs"
+        raise Refusal(f"{bill['number']} is used by {word} {', '.join(landed)}, so it cannot be cancelled. "
+                      "ERPClaw cannot undo a landed cost yet.", "bill_in_landed_cost")
     original = ledger.posting_for_voucher(ctx, VOUCHER, bill["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)
     period = dict(ledger.open_period(ctx, when))

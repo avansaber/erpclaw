@@ -180,16 +180,11 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
                 raise Refusal("A fixed-amount tax on a foreign document is not in ERPClaw yet.",
                               "foreign_fixed_tax_unsupported")
         net = quantize(ln.net, currency)
-        bases: dict[str, Decimal] = {}
-        amounts: dict[str, Decimal] = {}
-        for version in taxes:
-            if version["price_included"]:
-                bases[version["id"]], amounts[version["id"]] = _included(net, ln.quantity, version, currency)
-        line_base = net - sum(amounts.values(), Decimal(0))
+        line_base, amounts = _included(net, ln.quantity, [v for v in taxes if v["price_included"]], currency)
         rows = []
         for version in taxes:
             if version["id"] in amounts:
-                base, amount = bases[version["id"]], amounts[version["id"]]
+                base, amount = line_base, amounts[version["id"]]
             else:
                 base, amount = line_base, _excluded(line_base, ln.quantity, version, currency)
                 amounts[version["id"]] = amount
@@ -220,12 +215,24 @@ def _untaxed(ctx: Ctx, inp: ComputeIn, currency: str) -> dict:
     return {"lines": out_lines, "untaxed": untaxed, "by_tax": [], "total": untaxed}
 
 
-def _included(net: Decimal, quantity: Decimal, version: dict, currency: str) -> tuple[Decimal, Decimal]:
-    """A price-included tax: base = (net - fixed) / (1 + rate / 100), amount = net - base."""
-    rate = Decimal(version["rate"]) if version["type"] == "percent" else Decimal(0)
-    fixed = Decimal(version["fixed_amount"]) * quantity if version["type"] == "fixed" else Decimal(0)
-    base = quantize((net - fixed) / (1 + rate / 100), currency)
-    return base, net - base
+def _included(net: Decimal, quantity: Decimal, versions: list[dict],
+              currency: str) -> tuple[Decimal, dict[str, Decimal]]:
+    """The taxes included in a line's price, in the line's order, share one base: base = (net - the fixed
+    amounts) / (1 + the sum of the percent rates / 100), rounded. Each percent tax is the base times its rate
+    and each fixed one its amount times the quantity, rounded; the rounding rest goes to the last included tax
+    whose rate is not 0 (a 0% tax stays at 0.00), so the included taxes add up to net - base. Returns the base
+    and each tax's amount by version id."""
+    if not versions:
+        return net, {}
+    rates = sum((Decimal(v["rate"]) for v in versions if v["type"] == "percent"), Decimal(0))
+    fixed = sum((Decimal(v["fixed_amount"]) * quantity for v in versions if v["type"] == "fixed"), Decimal(0))
+    base = quantize((net - fixed) / (1 + rates / 100), currency)
+    amounts = {v["id"]: quantize(base * Decimal(v["rate"]) / 100 if v["type"] == "percent"
+                                 else Decimal(v["fixed_amount"]) * quantity, currency) for v in versions}
+    takers = [v for v in versions if v["type"] != "percent" or Decimal(v["rate"]) != 0]
+    if takers:  # only 0% taxes: the base is the net itself and there is no rest
+        amounts[takers[-1]["id"]] += net - base - sum(amounts.values(), Decimal(0))
+    return base, amounts
 
 
 def _excluded(base: Decimal, quantity: Decimal, version: dict, currency: str) -> Decimal:

@@ -83,12 +83,12 @@ def test_no_module_declares_anything_today():
     # modules declare their contracts, areas, series and places; the count sheet, landed-cost and move modules
     # also declare approval amounts; the landed-cost module also declares its purchases use; the move module
     # also declares a voucher type and a posting type; the count sheet document and move note modules declare
-    # their read services and documents; the barcode service and item barcode modules declare their read services; the bin module its read and write services; the lot services module its two read services; the reservations module declares two series, a voucher type and a
+    # their read services and documents; the barcode service, item barcode and landed-cost modules declare their read services; the bin module its read and write services; the lot services module its two read services; the reservations module declares two series, a voucher type and a
     # posting type; the lot module declares its series.
     assert {c.name: c.effect for c in found.contracts} == BARCODES | CATALOG | COUNT_PLANS | COUNT_SHEET_WRITE | LANDED | MOVES | RESERVATIONS | {
         "request_stock": "write", "get_stock_request": "read"} | STOCK_VIEWS | TRACES | WAREHOUSES
     assert [s.name for s in found.services] == ["resolve_barcode", *BIN_SERVICES, "count_sheet_model", "stock_outflow", "due_work", "item_barcodes",
-                                                      *LOT_SERVICES, "move_note_model", "free_quantity"]
+                                                      "landed_costs_of_bill", *LOT_SERVICES, "move_note_model", "free_quantity"]
     assert set(found.declares) == {"areas", "series", "voucher_types", "posting_types", "tool_areas",
                                    "approval_amounts", "documents", "due_work", "uses"}
     assert found.declares["areas"] == [COUNT_PLAN_AREA, WAREHOUSE_AREA]
@@ -108,9 +108,11 @@ def test_today_inventory_joins_unchanged():
     places = {"request_stock": ToolPlace(area="stock", place=80),
               "get_stock_request": ToolPlace(area="stock", place=90)}
     assert [s.name for s in collected["services"]] == [s.name for s in stock._BASE_SERVICES] + [
-        "resolve_barcode", *BIN_SERVICES, "count_sheet_model", "stock_outflow", "due_work", "item_barcodes", *LOT_SERVICES, "move_note_model", "free_quantity"]
+        "resolve_barcode", *BIN_SERVICES, "count_sheet_model", "stock_outflow", "due_work", "item_barcodes", "landed_costs_of_bill", *LOT_SERVICES, "move_note_model",
+        "free_quantity"]
     assert {s.name for s in stock.SERVICES} == KNOWN_SERVICES | {"count_sheet_model", "due_work", "free_quantity",
-                                                                "stock_outflow", "resolve_barcode", "item_barcodes"} | set(BIN_SERVICES) | set(LOT_SERVICES)
+                                                                "stock_outflow", "resolve_barcode", "item_barcodes",
+                                                                "landed_costs_of_bill"} | set(BIN_SERVICES) | set(LOT_SERVICES)
     assert [c.name for c in collected["contracts"]] == [c.name for c in stock._BASE_CONTRACTS] + list(
         BARCODES) + list(CATALOG) + list(COUNT_PLANS) + list(COUNT_SHEET_WRITE) + list(LANDED) + list(MOVES) + list(RESERVATIONS) + list(requests) + list(STOCK_VIEWS) + list(TRACES) + list(WAREHOUSES)
     assert {c.name: c.effect for c in collected["contracts"]} == KNOWN_CONTRACTS | BARCODES | CATALOG | COUNT_PLANS | COUNT_SHEET_WRITE | LANDED | MOVES | RESERVATIONS | requests | STOCK_VIEWS | TRACES | WAREHOUSES
@@ -182,7 +184,8 @@ def test_planted_module_joins_and_removal_removes_it():
         COUNT_PLANS) | set(COUNT_SHEET_WRITE) | set(LANDED) | set(MOVES) | set(RESERVATIONS) | {"request_stock", "get_stock_request"} | set(STOCK_VIEWS) | set(TRACES) | set(
         WAREHOUSES)
     assert {s.name for s in plain["services"]} == KNOWN_SERVICES | {"count_sheet_model", "due_work",
-                                                                   "free_quantity", "stock_outflow", "resolve_barcode", "item_barcodes"} | set(
+                                                                   "free_quantity", "stock_outflow", "resolve_barcode", "item_barcodes",
+                                                                   "landed_costs_of_bill"} | set(
         BIN_SERVICES) | set(LOT_SERVICES)
     assert "planted_contract" not in plain["tool_areas"]
     assert "PL" not in plain["series"] and "planted_voucher" not in plain["voucher_types"]

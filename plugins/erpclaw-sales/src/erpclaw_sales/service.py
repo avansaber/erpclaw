@@ -472,12 +472,16 @@ def exempt_row_id(ctx: Ctx, customer_id: str) -> str | None:
 class CreditTax:
     """The tax a credit note takes off: per credit line (`lines`, in pick order), per tax (`by_tax`, ordered by
     name) and the tax total. Each credited line copies its invoice line's stored taxes, pro-rated by quantity
-    with cumulative rounding, so partial credits add to the invoice line's tax exactly."""
+    with cumulative rounding, so partial credits add to the invoice line's tax exactly. `inside` is, per credit
+    line in pick order, the price-included tax already inside its amount; `excluded` is the tax added on top
+    (the total less every line's included tax), as an invoice's."""
     lines: list
     by_tax: list
     total: Decimal
     stored_ids: list
     rate_ids: list
+    inside: list = field(default_factory=list)
+    excluded: Decimal = Decimal(0)
 
 
 def _charged_tax_ids(ctx: Ctx, inv: dict) -> set[str] | None:
@@ -501,6 +505,12 @@ def _charged_tax_ids(ctx: Ctx, inv: dict) -> set[str] | None:
     return {tid for tid, aid in liabilities.items() if aid in posted}
 
 
+def _no_credit_tax(picked: list) -> CreditTax:
+    """A credit with no tax to take off: an empty slot and nothing included for each pick."""
+    return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [],
+                     [Decimal(0) for _ in picked], Decimal(0))
+
+
 def plan_credit_tax(ctx: Ctx, inv: dict, picked: list, so_far: dict) -> CreditTax:
     """What a credit note takes off in tax: for each pick (position, invoice line, quantity), its invoice
     line's stored taxes pro-rated by quantity, less what earlier credit notes (and this note's earlier lines)
@@ -508,15 +518,15 @@ def plan_credit_tax(ctx: Ctx, inv: dict, picked: list, so_far: dict) -> CreditTa
     charged are credited, no more."""
     line_table = metadata.tables.get("tax_line")
     if line_table is None:
-        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+        return _no_credit_tax(picked)
     stored = [dict(r) for r in ctx.conn.execute(select(line_table).where(
         line_table.c.company_id == ctx.company_id, line_table.c.voucher_type == "sales_invoice",
         line_table.c.voucher_id == inv["id"])).mappings()]
     if not stored:
-        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+        return _no_credit_tax(picked)
     charged = _charged_tax_ids(ctx, inv)
     if not charged:
-        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+        return _no_credit_tax(picked)
     rate_table = metadata.tables.get("tax_rate")
     names = dict(ctx.conn.execute(select(rate_table.c.id, rate_table.c.name).where(
         rate_table.c.company_id == ctx.company_id)).all()) if rate_table is not None else {}
@@ -529,7 +539,7 @@ def plan_credit_tax(ctx: Ctx, inv: dict, picked: list, so_far: dict) -> CreditTa
             "tax_id": row["tax_rate_id"], "name": names.get(row["tax_rate_id"], row["tax_rate_id"]),
             "base": to_decimal(row["base"]), "amount": to_decimal(row["amount"])})
     if not any(per_line.values()):
-        return CreditTax([TaxedLine(Decimal(0), []) for _ in picked], [], Decimal(0), [], [])
+        return _no_credit_tax(picked)
     credited_base: dict[tuple[str, str], Decimal] = {}
     credited_tax: dict[tuple[str, str], Decimal] = {}
     cn, cnl = t.credit_note, t.credit_note_line
@@ -566,8 +576,14 @@ def plan_credit_tax(ctx: Ctx, inv: dict, picked: list, so_far: dict) -> CreditTa
         slot.sort(key=lambda item: item["name"])
         out.append(TaxedLine(sum((item["base"] for item in slot[:1]), Decimal(0)), slot))
     by_tax = _by_tax(out)
-    return CreditTax(out, by_tax, sum((item["amount"] for item in by_tax), Decimal(0)),
-                     sorted(r["id"] for r in stored), sorted({i["tax_id"] for i in by_tax}))
+    total = sum((item["amount"] for item in by_tax), Decimal(0))
+    # a price-included tax is already inside the credited line's amount: it is taken out of the sales figure,
+    # never added on top of it
+    included = _price_included(ctx, sorted({item["tax_id"] for slot in out for item in slot.taxes}))
+    inside = [sum((item["amount"] for item in slot.taxes if included.get(item["tax_id"])), Decimal(0))
+              for slot in out]
+    return CreditTax(out, by_tax, total, sorted(r["id"] for r in stored), sorted({i["tax_id"] for i in by_tax}),
+                     inside, total - sum(inside, Decimal(0)))
 
 
 def next_credit_note_number(ctx: Ctx, posting_date: date) -> str:

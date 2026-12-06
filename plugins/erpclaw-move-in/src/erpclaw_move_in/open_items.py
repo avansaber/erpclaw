@@ -17,7 +17,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from sqlalchemy import select
 
 from erpclaw_core import ledger, masters
@@ -29,12 +29,13 @@ from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import canonical
 from erpclaw_core.plugins import call_service
 from erpclaw_core.setup import books_start
+from erpclaw_core.textkey import text_key
 
 from .batches import check_new_file, record, refuse_if_signed_off
 from .card import CARD_ROWS, SOURCE_DESCRIPTION, column_map_field, file_field, head, rows
 from .column_map import DATE, DECIMAL, TEXT, DateFormat, FieldSpec, Vocabulary, add_party, check_map
 from .column_map import parse_row, resolve_date_format
-from .csv_file import parse
+from .csv_file import MAX_ROWS, parse
 from .held import HeldFile, held_file
 
 INVOICES = "invoices"
@@ -83,6 +84,9 @@ NO_DATE_REASON = {"en": "Each open item posts on the books' start with its dates
 DATE_FORMAT_DESCRIPTION = ("The CSV date format, e.g. %Y-%m-%d. Leave this out unless the person names it; "
                            "the books use the books date order.")
 
+# The party-map word that adds the file's name as a new party.
+NEW_PARTY = "new"
+
 # Service refusals that are about the call, not the row: they reach the card unchanged, never as a row.
 _PASSTHROUGH = frozenset({"plugin_not_enabled", "undeclared_service", "service_input", "service_output"})
 
@@ -104,9 +108,19 @@ def _vocabulary(side: str) -> Vocabulary:
 _VOCABULARY = {INVOICES: _vocabulary(INVOICES), BILLS: _vocabulary(BILLS)}
 
 
+class PartyMapEntry(Input):
+    """One name of the file and the party it means: a party's name in the books, or "new"."""
+
+    file_name: str = Field(min_length=1, max_length=200,
+                           description="A name exactly as the file writes it.")
+    party: str = Field(min_length=1, max_length=200,
+                       description='The party that name means, as the books name it, or "new" to add '
+                                   "the file's name as a new one.")
+
+
 class ImportOpenInvoices(Input):
-    """One open-invoices file: the held file, its source, the column map, and whether the card adds
-    the customers the file names and the books lack."""
+    """One open-invoices file: the held file, its source, the column map, whether the card adds
+    the customers the file names and the books lack, and which customer a file name means."""
 
     file: str = file_field()
     source: Literal["spreadsheet"] = Field(default="spreadsheet", description=SOURCE_DESCRIPTION)
@@ -114,6 +128,23 @@ class ImportOpenInvoices(Input):
     create_missing: bool = Field(default=False,
                                  description="True adds a customer the file names and the books lack.")
     date_format: str | None = Field(default=None, max_length=40, description=DATE_FORMAT_DESCRIPTION)
+    party_map: list[PartyMapEntry] = Field(
+        default_factory=list, max_length=MAX_ROWS,
+        description='Which customer a name of the file means: the file\'s name and the customer\'s '
+                    'name, or "new" to add the file\'s name as a new customer. Leave this out unless '
+                    "the person names it.")
+
+    @field_validator("party_map")
+    @classmethod
+    def one_entry_per_name(cls, entries: list[PartyMapEntry]) -> list[PartyMapEntry]:
+        """Each file name once in the map: two entries for one name leave the party unsaid."""
+        seen: set[str | None] = set()
+        for entry in entries:
+            key = text_key(entry.file_name)
+            if key in seen:
+                raise ValueError(f"the party map names {entry.file_name} twice")
+            seen.add(key)
+        return entries
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Each open item posts on the books' start, so the call takes no date."""
@@ -125,6 +156,11 @@ class ImportOpenBills(ImportOpenInvoices):
 
     create_missing: bool = Field(default=False,
                                  description="True adds a supplier the file names and the books lack.")
+    party_map: list[PartyMapEntry] = Field(
+        default_factory=list, max_length=MAX_ROWS,
+        description='Which supplier a name of the file means: the file\'s name and the supplier\'s '
+                    'name, or "new" to add the file\'s name as a new supplier. Leave this out unless '
+                    "the person names it.")
 
 
 @dataclass
@@ -141,8 +177,10 @@ class BookLine:
 
 @dataclass
 class PlannedRow:
-    """One file row planned: its typed values, the party (none when the card will add it), and the
-    books lines from its service preview, or built as the service would post them."""
+    """One file row planned: its typed values, the party (none when the card will add it, or when
+    the file's name only comes near a party's name), the party's own name when it differs from the
+    file's, the near party's name, and the books lines from its service preview, or built as the
+    service would post them."""
 
     number: int
     party_name: str
@@ -154,6 +192,8 @@ class PlannedRow:
     note: str | None
     books: list[BookLine]
     read_entries: list[tuple[str, str]]
+    books_name: str | None = None
+    near: str | None = None
 
 
 @dataclass
@@ -172,6 +212,7 @@ class OpenItemsPlan:
     total: Decimal
     newcomers: list[str]
     clearing: dict
+    near: list[PlannedRow]
 
 
 def _day(value: date) -> str:
@@ -259,15 +300,52 @@ def _newcomer_books(spec: dict, control: dict, clearing: dict, party_name: str,
             BookLine(clear.number, clear.name, None, "credit", amount)]
 
 
-def _resolve_party(ctx: Ctx, spec: dict, party_name: str, number: int, create_missing: bool) -> dict | None:
-    """The row's party, or none when the card will add it. Unknown without the tick, and ambiguous
-    always, refuse with the row."""
+@dataclass
+class Resolved:
+    """A row's party: the party when the row posts to it, nothing when the card adds the file's
+    name, or the near party's name when the file's name only comes near it."""
+
+    party: dict | None = None
+    near: str | None = None
+
+
+def _mapped(party_map: list[PartyMapEntry], party_name: str) -> str | None:
+    """The party the map names for a file name, compared by the text's stored key."""
+    key = text_key(party_name)
+    for entry in party_map:
+        if text_key(entry.file_name) == key:
+            return entry.party
+    return None
+
+
+def _resolve_party(ctx: Ctx, spec: dict, party_name: str, number: int, create_missing: bool,
+                   party_map: list[PartyMapEntry]) -> Resolved:
+    """The row's party. The row posts to a party when the file's name is that party's name by its
+    stored key. Otherwise the party map decides: a party's name, or "new". Without it, a name that
+    only comes near one party's name is near, never posted; unknown adds it with the tick, else
+    refuses with the row; ambiguous refuses with the row."""
     find = masters.find_customer if spec["party"] == "customer" else masters.find_supplier
+    parties = masters.customers(ctx) if spec["party"] == "customer" else masters.suppliers(ctx)
+    key = text_key(party_name)
+    equal = [party for party in parties if text_key(party["name"]) == key]
+    if len(equal) == 1:
+        return Resolved(party=equal[0])
+    mapped = _mapped(party_map, party_name)
+    if mapped is None or equal:
+        try:
+            party = find(ctx, party_name)
+        except Refusal as exc:
+            if exc.code == f"{spec['party']}_unknown" and create_missing:
+                return Resolved()
+            raise Refusal(_row_text(number, exc.message), "import_row", field="file") from None
+        if text_key(party["name"]) == key:  # one of several equal names, the file's exactly
+            return Resolved(party=party)
+        return Resolved(near=party["name"])
+    if text_key(mapped) == NEW_PARTY:
+        return Resolved()
     try:
-        return find(ctx, party_name)
+        return Resolved(party=find(ctx, mapped))
     except Refusal as exc:
-        if exc.code == f"{spec['party']}_unknown" and create_missing:
-            return None
         raise Refusal(_row_text(number, exc.message), "import_row", field="file") from None
 
 
@@ -297,8 +375,11 @@ def _plan_row(ctx: Ctx, inp: ImportOpenInvoices, spec: dict, vocabulary: Vocabul
     if currency and currency.upper() != ctx.currency:
         raise Refusal(f"Row {row.number}: {currency} is not the books' currency ({ctx.currency}); "
                       "enter this open item by hand.", "import_row", field="file")
-    party = _resolve_party(ctx, spec, party_name, row.number, inp.create_missing)
-    if party is None:
+    resolved = _resolve_party(ctx, spec, party_name, row.number, inp.create_missing, inp.party_map)
+    party = resolved.party
+    if resolved.near is not None:
+        party_id = None
+    elif party is None:
         if party_name not in newcomers:
             newcomers.append(party_name)
         party_id = None
@@ -320,16 +401,22 @@ def _plan_row(ctx: Ctx, inp: ImportOpenInvoices, spec: dict, vocabulary: Vocabul
     seen_old.add(dup_key)
     due = values.get("due_date")
     note = values.get("note")
-    if party_id is None:
-        books = _newcomer_books(spec, control, clearing, party_name, amount)
+    books_name = None
+    if resolved.near is not None:  # nothing posts until the owner says which party the name means
+        books: list[BookLine] = []
         entries: list[tuple[str, str]] = []
+    elif party_id is None:
+        books = _newcomer_books(spec, control, clearing, party_name, amount)
+        entries = []
     else:
         out = _call_preview(ctx, spec, _service_input(spec, party_id, amount, note, due, original,
                                                       old_number, ctx.currency), row.number)
         books = _preview_books(out)
         entries = _preview_read_entries(out)
+        if party["name"] != party_name:
+            books_name = party["name"]
     return PlannedRow(row.number, party_name, party_id, old_number, original, due, amount, note,
-                      books, entries)
+                      books, entries, books_name, resolved.near)
 
 
 def _plan(ctx: Ctx, inp: ImportOpenInvoices, side: str) -> OpenItemsPlan:
@@ -360,8 +447,9 @@ def _plan(ctx: Ctx, inp: ImportOpenInvoices, side: str) -> OpenItemsPlan:
         planned_rows.append(_plan_row(ctx, inp, spec, vocabulary, parsed.header, mapping, row,
                                       date_format, control, clearing, seen_old, newcomers))
     total = sum((planned.amount for planned in planned_rows), Decimal(0))
+    near = [planned for planned in planned_rows if planned.near is not None]
     return OpenItemsPlan(side, held, parsed.header, parsed.rows, mapping, filled, period, start,
-                         planned_rows, total, newcomers, clearing)
+                         planned_rows, total, newcomers, clearing, near)
 
 
 def _book_line(sh: Shown, currency: str, line: BookLine) -> None:
@@ -390,6 +478,27 @@ def _books(sh: Shown, ctx: Ctx, plan: OpenItemsPlan) -> None:
         sh.book(f"{number} {name}: {side} {sh.amount(value)} {ctx.currency} ({span})")
 
 
+def _near_text(spec: dict, planned: PlannedRow) -> str:
+    """One near name on the card: the row, the file's name and the near party's name."""
+    return f"Row {planned.number}: {planned.party_name} is near the {spec['party']} {planned.near}."
+
+
+def _refuse_near(spec: dict, plan: OpenItemsPlan) -> None:
+    """A file name that only comes near a party's name never posts: the first such row refuses, with
+    its two ways on as choices, the near party's name and the file's name as a new party."""
+    if not plan.near:
+        return
+    planned = plan.near[0]
+    text = (f"Row {planned.number}: {planned.party_name} is not a {spec['party']}'s name, but it is "
+            f"near {planned.near}. Is it {planned.near}, or a new {spec['party']}?")
+    if len(plan.near) > 1:
+        text += f" The card lists {len(plan.near)} near names."
+    new = f"add {planned.party_name} as new"
+    raise Refusal(text, "party_near_match", options=[planned.near, new], field="party_map",
+                  file_name=planned.party_name,
+                  choices=[{"label": planned.near, "ref": planned.near}, {"label": new, "ref": NEW_PARTY}])
+
+
 def _card(ctx: Ctx, inp: ImportOpenInvoices, plan: OpenItemsPlan) -> Shown:
     """The card of a planned file: the frame's lines, the rows with their amounts and dates, the
     total, where each document posts, the books lines, and the parties the card will add."""
@@ -402,12 +511,17 @@ def _card(ctx: Ctx, inp: ImportOpenInvoices, plan: OpenItemsPlan) -> Shown:
 
     def _render(row) -> str:
         planned = by_number[row.number]
-        text = f"{planned.party_name}, {planned.old_number} of {_day(planned.original_date)}"
+        name = planned.party_name
+        if planned.books_name is not None:
+            name = f"{name} as {planned.books_name}"
+        text = f"{name}, {planned.old_number} of {_day(planned.original_date)}"
         if planned.due_date is not None:
             text += f", due {_day(planned.due_date)}"
         return f"{sh.amount(planned.amount)} {ctx.currency}: {text}"
 
     rows(sh, list(plan.parsed_rows), _render)
+    for planned in plan.near:
+        sh.line("Near names", _near_text(spec, planned))
     sh.line("Total", f"{sh.amount(plan.total)} {ctx.currency}")
     sh.line("Posts", f"Each {spec['document']} posts on {_day(plan.start)}, when these books start, "
                      f"against {plan.clearing['number']} {plan.clearing['name']}, and keeps its own date, "
@@ -448,7 +562,7 @@ def _read_set(ctx: Ctx, inp: ImportOpenInvoices, side: str) -> list[tuple[str, s
     seen = {("company", ctx.company_id), ("fiscal_period", plan.period["id"])}
     for planned in plan.rows:
         seen.update(planned.read_entries)
-    if plan.newcomers:
+    if plan.newcomers or plan.near:
         parties = masters.customers(ctx) if side == INVOICES else masters.suppliers(ctx)
         seen.update(("party", row["id"]) for row in parties)
     return sorted(seen)
@@ -489,6 +603,7 @@ def _commit(ctx: Ctx, inp: ImportOpenInvoices, key: str, side: str) -> Result:
     spec = _SIDE[side]
     ledger.lock_chain(ctx)
     plan = _plan(ctx, inp, side)
+    _refuse_near(spec, plan)
     made: dict[str, str] = {}
     for name in plan.newcomers:
         made[name] = add_party(ctx, spec["party"], name, file=plan.held.name)
