@@ -2,6 +2,21 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.4.4 (2026-12-09)
+
+### Added
+
+- Give a bin a barcode of its own with add_barcode. Wherever a line names a bin, the bin's barcode works too, and a bin's barcode scanned where an item is expected is refused with the bin's name.
+- A purchase receipt can put each line away into a bin, and a return to the supplier can name the bin the goods leave. A return with no bin now takes the stock outside bins when that covers it, instead of stopping while other bins hold the item.
+
+### Fixed
+
+- Bins can no longer hold more of an item than the warehouse has.
+- A sales invoice refused because the goods are in a bin now says to move them out of the bin first.
+- A count sheet line that names one bin now says when its plan counted the whole warehouse.
+- Moving in open invoices or bills now asks which party a near name means on the card, before you approve it.
+- A refund or a chargeback of an invoice paid by hand now says why it cannot post, instead of waiting for ever.
+
 ## 3.4.3 (2026-12-06)
 
 ### Fixed

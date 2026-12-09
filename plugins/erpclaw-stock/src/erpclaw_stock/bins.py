@@ -47,13 +47,38 @@ def _code(code: str | None) -> str:
     return said
 
 
+def reserved_code(said: str, field: str = "code") -> None:
+    """Refuse the word for stock in no bin as a code a bin field would read."""
+    if same_text(said, UNASSIGNED):
+        raise Refusal(f"{UNASSIGNED} is the word for stock in no bin. Choose another code.", "bin_code_reserved",
+                      field=field)
+
+
+def bin_barcodes(ctx: Ctx, warehouse_id: str) -> list[dict]:
+    """The barcodes of the warehouse's bins, by code: each code with its bin's id and code."""
+    rows = ctx.conn.execute(select(t.barcode.c.code, t.bin.c.id, t.bin.c.code.label("bin_code")).join(
+        t.bin, (t.bin.c.company_id == t.barcode.c.company_id) & (t.bin.c.id == t.barcode.c.bin_id)).where(
+        t.barcode.c.company_id == ctx.company_id, t.bin.c.warehouse_id == warehouse_id)).mappings()
+    return sorted((dict(r) for r in rows), key=lambda r: r["code"])
+
+
+def _by_barcode(ctx: Ctx, rows: list[dict], said: str) -> list[dict]:
+    """The bin among `rows` whose barcode is this code exactly; a barcode of a bin elsewhere names none of them."""
+    bin_id = ctx.conn.execute(select(t.barcode.c.bin_id).where(
+        t.barcode.c.company_id == ctx.company_id, t.barcode.c.code == said)).scalar_one_or_none()
+    return [r for r in rows if bin_id is not None and r["id"] == bin_id]
+
+
 def find_bin(ctx: Ctx, warehouse_id: str, code: str) -> dict:
     """The warehouse's bin with this code: the stored code exactly, else the one code that is the same text but for
-    case and spacing. None is refused as bin_unknown, naming the warehouse's codes."""
+    case and spacing, else the bin of the warehouse whose barcode is this code exactly. None is refused as
+    bin_unknown, naming the warehouse's codes."""
     wh = s.warehouse(ctx, warehouse_id)
     said = _code(code)
     rows = _bins(ctx, warehouse_id)
     hit = [r for r in rows if r["code"] == said] or [r for r in rows if same_text(r["code"], said)]
+    if not hit:
+        hit = _by_barcode(ctx, rows, said)
     if len(hit) == 1:
         return {**hit[0], "warehouse_name": wh["name"]}
     codes = [r["code"] for r in rows]
@@ -157,7 +182,7 @@ def move_bin_stock(ctx: Ctx, item_id: str, warehouse_id: str, from_bin: str | No
     """Make the move the preview checked, inside the commit of an approved card that declares it, the head locked
     first and every row it read compared with the card's. Only the bin rows change: no ledger line, no entry, no
     change of the head. A bin row this commit changes counts as moved, so a second move in the same commit reads
-    it as it now is."""
+    it as it now is. The commit's bins guard checks the pair before the commit ends."""
     s.authorize(ctx, None, "move_bin_stock")
     plan = preview_bin_move(ctx, item_id, warehouse_id, from_bin, to_bin, quantity, out=out, lock=True)
     s.check_fresh(ctx, [], plan["read_set"])
@@ -175,25 +200,35 @@ def move_bin_stock(ctx: Ctx, item_id: str, warehouse_id: str, from_bin: str | No
                                                         t.bin_stock.c.id == place["row"]).values(
                 qty=s.qty_text(place["after"])))
         moved.add(("stock_bin_stock", place["row"]))
+    into_bins = (plan["quantity"] if plan["to"] is not None and plan["to"]["bin"] is not None else ZERO) \
+        - (plan["quantity"] if plan["from"]["bin"] is not None else ZERO)
+    s.note_bin_move(ctx, item_id, warehouse_id, plan["on_hand"], into_bins)  # for the commit's bins guard
     return plan
 
 
-def _code_free(wh: dict, rows: list[dict], code: str, but: str | None = None) -> None:
+def _code_free(ctx: Ctx, wh: dict, rows: list[dict], code: str, but: str | None = None) -> None:
+    """Refuse a code another bin of the warehouse has, or the barcode of another bin of the warehouse: a bin field
+    reads bin codes before bin barcodes, so a scan of that bin's label would name this bin."""
     for row in rows:
         if row["id"] != but and same_text(row["code"], code):
             raise Refusal(f"{wh['name']} already has a bin {row['code']}.", "bin_exists", bin=row["code"],
                           warehouse=wh["name"])
+    for row in bin_barcodes(ctx, wh["id"]):
+        if row["id"] != but and same_text(row["code"], code):
+            raise Refusal(f"{row['code']} is the barcode of bin {row['bin_code']} in {wh['name']}. Choose another "
+                          "code.", "bin_exists", bin=row["bin_code"], warehouse=wh["name"])
 
 
 def preview_make_bin(ctx: Ctx, warehouse_id: str, code: str, kind: str = "bin") -> dict:
-    """Check a new bin without writing: the warehouse exists, the code is new in it, the kind is one of the kinds."""
+    """Check a new bin without writing: the warehouse exists, the code is new in it and no bin's barcode there, the
+    kind is one of the kinds."""
     wh = s.warehouse(ctx, warehouse_id)
     said = _code(code)
     if kind not in t.BIN_KINDS:
         raise Refusal(f"A bin's kind is one of {', '.join(t.BIN_KINDS)}.", "bin_kind", options=list(t.BIN_KINDS),
                       field="kind")
     rows = _bins(ctx, warehouse_id)
-    _code_free(wh, rows, said)
+    _code_free(ctx, wh, rows, said)
     return {"warehouse": wh, "code": said, "kind": kind,
             "read_set": [("stock_warehouse", wh["id"])] + [("stock_bin", r["id"]) for r in rows]}
 
@@ -211,15 +246,15 @@ def make_bin(ctx: Ctx, warehouse_id: str, code: str, kind: str = "bin") -> dict:
 
 def preview_change_bin(ctx: Ctx, warehouse_id: str, bin_id: str, code: str | None = None,
                        active: bool | None = None) -> dict:
-    """Check a new code or a new active mark without writing: a new code is new in the warehouse, and a bin that
-    holds stock cannot be made inactive."""
+    """Check a new code or a new active mark without writing: a new code is new in the warehouse and no other bin's
+    barcode there, and a bin that holds stock cannot be made inactive."""
     wh = s.warehouse(ctx, warehouse_id)
     row = _bin(ctx, warehouse_id, bin_id)
     rows = _bins(ctx, warehouse_id)
     said = _code(code) if code is not None else None
     new_code = None
     if said is not None and said != row["code"]:
-        _code_free(wh, rows, said, but=row["id"])
+        _code_free(ctx, wh, rows, said, but=row["id"])
         new_code = said
     held = [dict(r) for r in ctx.conn.execute(select(t.bin_stock.c.id, t.bin_stock.c.qty, m.item.c.name).join(
         m.item, m.item.c.id == t.bin_stock.c.item_id).where(

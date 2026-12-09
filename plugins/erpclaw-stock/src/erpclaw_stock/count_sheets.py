@@ -10,7 +10,8 @@ warehouse; where bins of the warehouse hold an item, a line names one bin,
 and the bin's quantity moves with the difference. A line of a lot, or the
 line with no lot of an item whose lots hold stock, still counts that stock
 in the warehouse; any other line counts the bin, whose quantity now is its
-books.
+books. Where such a line counts one bin while its plan line holds the whole
+warehouse, the card says how much of the plan's figure lies outside that bin.
 """
 from __future__ import annotations
 
@@ -491,6 +492,24 @@ def _lot_label(item_name: str, lot_number: str | None, place: LineBin | None = N
     return at_bin(item_name, place)
 
 
+def _bin_only_words(row: SheetObservation, planned: list[dict]) -> str | None:
+    """The card's words for a line that counts one bin while its plan line holds the whole warehouse: the plan froze
+    the warehouse, so its figure takes in the stock in other bins and in no bin, which the line does not count. None
+    for any other line: a line with no bin, a lot's line, the line of the stock outside lots, a line the plan does not
+    hold, a plan line that holds only the stock outside lots, and a bin that holds all the warehouse has."""
+    if row.bin is None or row.lot_id is not None or row.outside_lots or row.planned_qty is None:
+        return None
+    if any(cand.get("item_id") == row.item["id"] and cand.get("lot_id") for cand in planned):
+        return None  # the plan's line with no lot is then the stock outside lots, not the whole warehouse
+    rest = (row.warehouse_qty if row.warehouse_qty is not None else ZERO) - row.books_qty
+    if rest <= 0:
+        return None
+    verb = "is" if rest == 1 else "are"
+    return (f"This line counts bin {row.bin.code} only ({fmt_qty(row.books_qty)} on the books). The plan's "
+            f"{fmt_qty(row.planned_qty)} is the whole warehouse: {fmt_qty(rest)} {verb} in other bins or in no bin, "
+            "and this sheet does not count them.")
+
+
 def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetPlan:
     plan_row, planned, warehouse, entered = _read_plan(ctx, inp.plan.strip())
     if entered is not None:
@@ -575,6 +594,9 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
                              else row.warehouse_qty)
                 warnings.append(f"{row.item['name']} moved since the plan: planned "
                                 f"{fmt_qty(row.planned_qty)}, books now {fmt_qty(books_now)}.")
+        bin_only = _bin_only_words(row, planned)
+        if bin_only is not None:
+            warnings.append(bin_only)
     matched = set()
     for row in observations:
         for cand in planned:

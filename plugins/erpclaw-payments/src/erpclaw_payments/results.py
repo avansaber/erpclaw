@@ -211,6 +211,7 @@ class _Entry:
     lost: _Lost | None = None
     payout: _Payout | None = None
     target: dict | None = None
+    by_hand: bool = False
 
 
 @dataclass
@@ -347,10 +348,44 @@ def _payment_day(ctx: Ctx, finding: dict):
         t.finding.c.staged_at)).scalars().first()
 
 
+def _paid_result(ctx: Ctx, finding: dict) -> bool:
+    """Whether a paid result of a refund's or a chargeback's charge is staged or posted."""
+    if not finding.get("charge_id"):
+        return False
+    return ctx.conn.execute(select(t.finding.c.id).where(
+        t.finding.c.company_id == ctx.company_id, t.finding.c.provider == finding["provider"],
+        t.finding.c.kind == "paid", t.finding.c.charge_id == finding["charge_id"],
+        t.finding.c.state.in_(("staged", "posted")))).first() is not None
+
+
+def _paid_by_hand(ctx: Ctx, finding: dict) -> bool:
+    """Whether a refund's or a chargeback's invoice was paid by another payment, recorded by hand: no
+    paid result of its charge is staged or posted, and nothing is open on the invoice any more. Its
+    payment then never posts from the staged results, so the row would wait for ever."""
+    invoice = _invoice_of(finding)
+    if not invoice or _paid_result(ctx, finding):
+        return False
+    out = call_service(ctx, CALLER, OPEN_INVOICES, {"as_of": ctx.today.isoformat()})
+    return all(row["invoice"] != invoice for row in out["invoices"])
+
+
+def _hand_paid(finding: dict, what: str) -> _Entry:
+    """A refund or a chargeback of an invoice paid by hand: left out, and it stays staged, since no
+    payment of these results posted it and no tool records the refund or the chargeback by hand."""
+    entry = _left_out(finding, f"{_invoice_of(finding)}: Its payment was recorded by hand, so ERPClaw cannot "
+                               f"post this {what} from the staged results, and cannot record it by hand yet. "
+                               "It stays in the staged results.")
+    entry.by_hand = True
+    return entry
+
+
 def _refund_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
-    """A staged refund: against its posted payment, or waiting while the payment is not posted."""
+    """A staged refund: against its posted payment, waiting while the payment is not posted, or left out
+    when the invoice was paid by hand."""
     pay_number = _posted_payment(ctx, finding)
     if not pay_number:
+        if _paid_by_hand(ctx, finding):
+            return _hand_paid(finding, "refund")
         amount = _text(_scaled(finding["amount"], finding["currency"]), finding["currency"])
         what = _invoice_of(finding) or f"{amount} {finding['currency']}"
         return _Entry(finding, "waiting", label="Refund", words=f"{what}: waits for its payment.")
@@ -370,6 +405,8 @@ def _lost_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
     if currency != ctx.currency:
         paid_on = _payment_day(ctx, finding)
         if paid_on is None:
+            if _paid_by_hand(ctx, finding):
+                return _hand_paid(finding, "chargeback")
             what = _invoice_of(finding) or f"{_text(amount, currency)} {currency}"
             return _Entry(finding, "waiting", label="Chargeback", words=f"{what}: waits for its payment.")
     when = finding["occurred_on"]
@@ -469,6 +506,8 @@ def _plan(ctx: Ctx, inp: PostProviderResults) -> _Plan:
             raise _currency_refusal(ctx, skipped[0])
         if unset:
             raise Refusal(next(iter(unset.values())), "payments_not_set_up")
+        if entries and all(entry.by_hand for entry in entries):
+            raise Refusal(" ".join(entry.words for entry in entries), "nothing_to_post")
         raise Refusal("There is nothing to post: no staged payment result can post today.", "nothing_to_post")
     total = quantize(sum((_books_amount(ctx, entry) for entry in posting), Decimal("0")), ctx.currency)
     pending = [{"arrival": entry.finding["arrival_on"].isoformat(),

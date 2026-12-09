@@ -4,9 +4,9 @@ the stock rows, return the inventory lines, and register the pre-commit comparis
 lines in its own single posting. Receipt lines carry lot, expiry, unit, the serial, the first serial and the serial
 count; return lines carry lot, unit and the serial. A set scan is resolved before the service: it must name the
 line's item, and its unit is the line's when the line names none. A receipt line may name a bin of the warehouse it
-goes to, and its goods are put away into it; a return line names the bin its goods leave where bins of the
-warehouse hold the item. The bin's quantity moves with the entry, after the service wrote it, in the same commit;
-the calling plugin declares the bin move among its uses.
+goes to, and its goods are put away into it; a return line names the bin its goods leave, or with none leaves the
+stock outside bins, which must cover it while bins of the warehouse hold the item. The bin's quantity moves with the
+entry, after the service wrote it, in the same commit; the calling plugin declares the bin move among its uses.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from erpclaw_core.contracts import Service, ServiceModel
 from . import CardRow, LedgerLine, Omitting, OriginalLine
 from . import service
 from .barcodes import scan_line
-from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
+from .bin_rule import LineBin, at_bin, check_outside, check_taken, follow, line_bin
 from .lots import convert_quantity
 from .pass_through import refuse_unfilled
 
@@ -200,15 +200,20 @@ def receive_in(ctx: Ctx, inp: ReceiveInput) -> dict:
     return out
 
 
-def _taken_from(ctx: Ctx, inp: ReturnOutInput, unit: str | None) -> tuple[str, str, LineBin | None, Decimal]:
-    """The return's item and warehouse, the bin its goods leave (required where bins of the warehouse hold the
-    item) and its stock quantity; more than the bin holds is refused."""
+def _taken_from(ctx: Ctx, inp: ReturnOutInput, unit: str | None, *,
+                written: bool) -> tuple[str, str, LineBin | None, Decimal, list[tuple[str, str]]]:
+    """The return's item and warehouse, the bin its goods leave, its stock quantity and the bin rows read. More than
+    the named bin holds is refused; with no bin named, the goods leave the stock outside bins, which must cover them
+    while bins of the warehouse hold the item (`check_outside`; `written`: the service already wrote the entry)."""
     original = service.original_receipt(ctx, inp.original.voucher, inp.original.line, inp.lot, inp.serial)
     item_id, warehouse_id = original["item_id"], original["warehouse_id"]
-    place = line_bin(ctx, item_id, warehouse_id, inp.bin, required=True, into=False, field="bin")
+    place = line_bin(ctx, item_id, warehouse_id, inp.bin, required=False, into=False, field="bin")
     qty = _stock_qty(ctx, item_id, inp.qty, unit)
-    check_taken(ctx, item_id, warehouse_id, place, qty)
-    return item_id, warehouse_id, place, qty
+    if place is not None:
+        check_taken(ctx, item_id, warehouse_id, place, qty)
+        return item_id, warehouse_id, place, qty, list(place.read_set)
+    rows = check_outside(ctx, item_id, warehouse_id, qty, {"field": "bin"}, written=written)
+    return item_id, warehouse_id, None, qty, rows
 
 
 def _bin_left(ctx: Ctx, out: dict, item_id: str, place: LineBin | None, qty: Decimal) -> None:
@@ -222,9 +227,9 @@ def preview_return_out(ctx: Ctx, inp: ReturnOutInput) -> dict:
     unit = _return_unit(ctx, inp)
     out = service.preview_return_out(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty,
                                      lot=inp.lot, unit=unit, serial=inp.serial)
-    item_id, _, place, qty = _taken_from(ctx, inp, unit)
+    item_id, _, place, qty, read = _taken_from(ctx, inp, unit, written=False)
     _bin_left(ctx, out, item_id, place, qty)
-    rows = {tuple(r) for r in out["read_set"]} | set(place.read_set if place is not None else ())
+    rows = {tuple(r) for r in out["read_set"]} | set(read)
     return {**out, "read_set": _rows(sorted(rows))}
 
 
@@ -234,7 +239,7 @@ def return_out(ctx: Ctx, inp: ReturnOutInput) -> dict:
     out = service.return_out(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
                              inp.original.line, inp.qty, lot=inp.lot, unit=unit, serial=inp.serial)
     # the service locked the head and wrote the entry; the bins read now cannot move under this return
-    item_id, warehouse_id, place, qty = _taken_from(ctx, inp, unit)
+    item_id, warehouse_id, place, qty, _ = _taken_from(ctx, inp, unit, written=True)
     _bin_left(ctx, out, item_id, place, qty)
     follow(ctx, item_id, warehouse_id, place, -qty)
     return out

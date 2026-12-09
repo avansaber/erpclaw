@@ -105,7 +105,9 @@ def test_stand_in_model_calls_add_and_remove_a_barcode(books):
     offered = {tool["function"]["name"]: tool["function"] for tool in server.requests[0]["tools"]}
     add = offered["books_add_barcode"]["parameters"]
     assert add["properties"]["code"]["type"] == "string"
-    assert sorted(add["required"]) == ["code", "item"]
+    # The code is the one field every add needs: it names an item, or a bin with its warehouse.
+    assert add["required"] == ["code"]
+    assert {"item", "bin", "warehouse", "unit", "type"} <= set(add["properties"])
     assert offered["books_remove_barcode"]["parameters"]["required"] == ["code"]
     assert texts == [f"Added barcode {CODE} to Widget.", f"Removed barcode {CODE} from Widget."]
     assert present == [CODE, None]

@@ -2,7 +2,8 @@
 
 A credit refuses a bill that is not submitted, a bill in another currency, a line with no item (the account and
 amount form), and more units than the line billed less what is credited already. A bill that a credit names, or
-whose item an allocation lowered, refuses its cancel while credits cannot be cancelled.
+whose item an allocation lowered, refuses its cancel while credits cannot be cancelled; the refusal sends the
+owner to another credit only when a credit can still take back part of an item line.
 """
 from __future__ import annotations
 
@@ -34,6 +35,16 @@ def test_more_than_billed_less_credited_is_refused_with_both_figures(shop):
                                                                       {"bill_line": 1, "quantity": "4"}]},
              "credit_above_billed")
 
+
+
+def test_a_bill_credited_in_full_refuses_its_cancel_without_sending_to_another_credit(shop):
+    _order, receipt, bill = received_and_billed(shop)
+    shop.send_back(receipt, "10")
+    shop.post("record_supplier_credit", {"bill": bill, "lines": [{"item": BOARD, "quantity": "10"}]})
+    _refused(shop, "record_supplier_credit", {"bill": bill, "lines": [{"item": BOARD, "quantity": "1"}]},
+             "credit_above_billed")
+    out = _refused(shop, "cancel_bill", {"bill": bill}, "bill_has_credit")
+    assert out["text"] == f"{bill} has supplier credit PCN-2026-00001; it cannot be cancelled in ERPClaw yet."
 
 def test_a_line_with_no_item_is_not_credited(shop):
     bill = shop.bill({"supplier": ELM, "lines": [{"account": "Electricity", "amount": "50.00"}]})
@@ -71,7 +82,7 @@ def test_a_bill_with_a_credit_refuses_its_cancel(shop):
     shop.post("record_supplier_credit", {"bill": first, "lines": [{"item": BOARD, "quantity": "2"}]})
     out = _refused(shop, "cancel_bill", {"bill": first}, "bill_has_credit")
     assert out["text"] == (f"{first} has supplier credit PCN-2026-00001; it cannot be cancelled in "
-                           "ERPClaw yet.")
+                           "ERPClaw yet. To take back more of it, record another supplier credit for its item lines.")
     out = _refused(shop, "cancel_bill", {"bill": second}, "bill_has_credit")
     assert out["text"] == (f"{second} has supplier credit PCN-2026-00001; it cannot be cancelled in "
                            "ERPClaw yet.")

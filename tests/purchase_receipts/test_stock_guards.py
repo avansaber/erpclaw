@@ -44,7 +44,7 @@ def test_bin_line_is_refused_with_nothing_written(books):
         "order": number,
         "lines": [{"item": BOARD, "received": "2", "bin": "A-1"}]}, owner)
     assert refused["kind"] == "refusal", refused
-    assert refused["code"] == "invalid_field" and refused["field"] == "lines.0.bin"
+    assert refused["code"] == "bin_unknown" and refused["field"] == "lines.0.bin"
     with eng.connect() as conn:
         entries_after = conn.execute(select(func.count()).select_from(m.ledger_entry)).scalar()
     assert entries_after == entries_before

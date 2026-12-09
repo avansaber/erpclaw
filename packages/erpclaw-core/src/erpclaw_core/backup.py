@@ -109,8 +109,33 @@ def _tables(versions: set[str]) -> list:
 
 
 def books_tables(conn: Connection) -> list:
-    """The tables of the books `conn` reads, from their own version rows."""
-    return _tables(set(conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).scalars()))
+    """The tables of the books `conn` reads, from their own version rows: only those their catalog holds, so books
+    before a migration that adds a table do not name it. A column a pending migration adds is not checked here;
+    backup() refuses such books."""
+    present = set(inspect(conn).get_table_names())
+    return [t for t in _tables(set(conn.execute(text(f"SELECT version_num FROM {VERSION_TABLE}")).scalars()))
+            if t.name in present]
+
+
+NEEDS_UPDATE = "These books need an update first. Back them up with backup_reflect.backup before the update."
+NEWER_BOOKS = "These books are newer than this ERPClaw. Update ERPClaw first."
+
+
+def _check_shape(conn: Connection, versions: set[str], tables: list) -> None:
+    """Refuse books at a revision this engine does not know, and books that lack a table or a column this engine
+    reads from them (the tables of the branches they hold). A branch behind whose tables and columns are this
+    engine's is backed up as before; restore decides what such a backup needs. backup_reflect, which backs up
+    books before an update from their own schema, imports this module at its top: it is imported here, inside."""
+    from . import backup_reflect
+
+    core, chains = backup_reflect.chains()
+    if versions - set(core).union(*chains.values()):
+        raise BackupRefused(NEWER_BOOKS)
+    present = {name: {c["name"] for c in columns}
+               for (_, name), columns in inspect(conn).get_multi_columns().items()}
+    for t in tables:
+        if t.name not in present or {c.name for c in t.columns} - present[t.name]:
+            raise BackupRefused(NEEDS_UPDATE)
 
 
 def _versions(lines: list[str]) -> set[str]:
@@ -268,6 +293,7 @@ def backup(engine: Engine, path: Path) -> dict:
     try:
         versions = _dump(conn, VERSION_TABLE)  # which plugin branches these books hold, in the same snapshot
         tables = _tables(_versions(versions))
+        _check_shape(conn, _versions(versions), tables)  # before any folder is made
         unknown = set(inspect(conn).get_table_names()) - _known_names(_versions(versions))
         if unknown:
             raise BackupRefused(f"the database holds tables this engine does not know: {', '.join(sorted(unknown))}")

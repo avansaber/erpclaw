@@ -2,7 +2,9 @@
 one of those bins.
 
 A line that takes goods out of a warehouse, or counts them, is refused as `bin_required` without a bin while bins of
-that warehouse hold the item; the refusal names the bins that hold stock. A line that brings goods in may name a bin
+that warehouse hold the item; the refusal names the bins that hold stock. A return out to a supplier is the one line
+that takes goods out without a bin: it takes the stock outside bins when that covers it (`check_outside`), as a
+delivery does. A line that brings goods in may name a bin
 to put them away into; without one its quantity stays unassigned (the head less the bins). A warehouse with no bins,
 or whose bins hold none of the item, works as it always did. The named bin's quantity moves with the line's entry in
 the same commit, after it, through the bin move; every bin figure and check is the bin module's, applied here to a
@@ -85,6 +87,26 @@ def _required(ctx: Ctx, item_id: str, warehouse_id: str, where: dict, *, outside
     return Refusal(f"{item['name']} in {found['warehouse']['name']} is in {word} {places}; only "
                    f"{s.qty_text(outside)} {item['unit']} are outside a bin. {way}", "bin_required", **data,
                    outside=s.qty_text(outside), **where)
+
+
+RETURN_WAY = "Name the bin the goods leave from."
+
+
+def check_outside(ctx: Ctx, item_id: str, warehouse_id: str, qty: Decimal, where: dict, *,
+                  written: bool) -> list[tuple[str, str]]:
+    """A return out that names no bin takes stock outside bins, the head less the bins, when that covers it; while
+    bins of the warehouse hold the item and it does not, it is refused as `bin_required`, naming the bins and the
+    way: name the bin. Before the return's entry is written, the quantity must fit in that rest. After it is
+    written (`written`), the entry has already taken the quantity from the head, so the bins must hold no more than
+    the head: the rest before was what is outside now plus the quantity. Gives the rows the figures came from,
+    for the card's read set; none where no bin holds the item."""
+    found = bin_quantities(ctx, item_id, warehouse_id)
+    if sum((p["qty"] for p in found["bins"]), ZERO) <= 0:
+        return []
+    outside = found["unassigned"]["qty"] + (qty if written else ZERO)
+    if qty > outside:
+        raise _required(ctx, item_id, warehouse_id, where, outside=max(outside, ZERO), way=RETURN_WAY)
+    return [tuple(r) for r in found["read_set"]]
 
 
 def check_taken(ctx: Ctx, item_id: str, warehouse_id: str, lb: LineBin | None, qty: Decimal) -> None:

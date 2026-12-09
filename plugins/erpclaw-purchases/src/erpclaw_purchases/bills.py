@@ -27,7 +27,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, enabled_plugins
 
 from . import bill_goods
-from . import credits
+from . import credits, submit
 from . import tables as t
 from .bill_tax import input_tax_lines
 from .match import read_settings as _read_settings
@@ -1051,6 +1051,20 @@ def landed_costs_of_bill(ctx: Ctx, number: str) -> list[str]:
         return []
 
 
+def _more_to_credit(ctx: Ctx, bill: dict) -> bool:
+    """Whether another supplier credit can take back more of the bill: a bill in the books' currency,
+    with no tax, and an item line that its credits have not taken back in full. A credit refuses
+    every other bill, so only then may a refusal send the owner to record one."""
+    if (bill.get("currency") or ctx.currency) != ctx.currency:
+        return False
+    taxed, _ = submit._stored_taxes(ctx, bill["id"])
+    if any(to_decimal(row["amount"]) != 0 for row in taxed):
+        return False
+    lines = [line for line in submit.bill_lines(ctx, bill["id"]) if line["item_id"] is not None]
+    taken = credits._credited_before(ctx, [line["id"] for line in lines])
+    return any(to_decimal(line["quantity"]) > taken[line["id"]]["quantity"] for line in lines)
+
+
 def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) -> BillCancelPlan:
     """Every refusal a bill cancellation raises, without writing: already
     cancelled, a draft (delete it instead), a future or pre-bill date,
@@ -1101,13 +1115,15 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
     credited = credits.credits_on_bill(ctx, bill)
     if credited:
         word = "credit" if len(credited) == 1 else "credits"
-        raise Refusal(f"{bill['number']} has supplier {word} {', '.join(credited)}; it cannot be cancelled in "
-                      "ERPClaw yet.", "bill_has_credit")
+        text = f"{bill['number']} has supplier {word} {', '.join(credited)}; it cannot be cancelled in ERPClaw yet."
+        if _more_to_credit(ctx, bill):
+            text += " To take back more of it, record another supplier credit for its item lines."
+        raise Refusal(text, "bill_has_credit")
     landed = landed_costs_of_bill(ctx, bill["number"])
     if landed:
         word = "landed cost" if len(landed) == 1 else "landed costs"
         raise Refusal(f"{bill['number']} is used by {word} {', '.join(landed)}, so it cannot be cancelled. "
-                      "ERPClaw cannot undo a landed cost yet.", "bill_in_landed_cost")
+                      "ERPClaw cannot undo a landed cost or correct this bill yet.", "bill_in_landed_cost")
     original = ledger.posting_for_voucher(ctx, VOUCHER, bill["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)
     period = dict(ledger.open_period(ctx, when))

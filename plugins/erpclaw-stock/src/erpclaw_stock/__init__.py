@@ -326,7 +326,7 @@ def choose_warehouse(ctx, inp: ChooseIn) -> dict:
 def preview_issue(ctx, inp: IssueIn) -> dict:
     for n, ln in enumerate(inp.lines, 1):
         refuse_unfilled(ln.model_dump(), (), line=n)
-    out = service.preview_issue(ctx, inp.posting_date, [ln.model_dump() for ln in inp.lines])
+    out = service.preview_issue(ctx, inp.posting_date, [ln.model_dump() for ln in inp.lines], inp.voucher_type)
     return {**out, "read_set": _rows(out["read_set"])}
 
 

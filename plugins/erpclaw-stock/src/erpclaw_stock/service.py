@@ -486,16 +486,99 @@ def _apply(p: Pair, mv: Move) -> None:
         p.groups = [Group(g.id, g.qty + mv.qty, g.value + mv.value) if g.id == mv.merge_into else g for g in p.groups]
 
 
-def _bins_hold(ctx: Ctx, p: Pair) -> Decimal:
-    """What the bins of the pair's warehouse hold of its item, together; zero where no bin holds it."""
+def held_in_bins(ctx: Ctx, item_id: str, warehouse_id: str) -> Decimal:
+    """What the bins of the warehouse hold of the item, together; zero where no bin holds it."""
     bins = list(ctx.conn.execute(select(t.bin.c.id).where(t.bin.c.company_id == ctx.company_id,
-                                                          t.bin.c.warehouse_id == p.wh["id"])).scalars())
+                                                          t.bin.c.warehouse_id == warehouse_id)).scalars())
     if not bins:
         return ZERO
     held = ctx.conn.execute(select(t.bin_stock.c.qty).where(
-        t.bin_stock.c.company_id == ctx.company_id, t.bin_stock.c.item_id == p.item["item_id"],
+        t.bin_stock.c.company_id == ctx.company_id, t.bin_stock.c.item_id == item_id,
         t.bin_stock.c.bin_id.in_(bins))).scalars()
     return sum((Decimal(q) for q in held), ZERO)
+
+
+def _bins_hold(ctx: Ctx, p: Pair) -> Decimal:
+    """What the bins of the pair's warehouse hold of its item, together; zero where no bin holds it."""
+    return held_in_bins(ctx, p.item["item_id"], p.wh["id"])
+
+
+# ---------------------------------------------------------------- the bins guard: bins never hold more than the warehouse
+
+BINS_CHECK = "stock:bins_above_stock"
+
+
+def note_head_before(ctx: Ctx, item_id: str, warehouse_id: str, qty: Decimal) -> None:
+    """Keep the pair's head quantity as the commit first changes the pair: as the writer read it under the head
+    lock, before any change of this commit. A second call for the pair keeps the first figure."""
+    ctx.extra.setdefault("stock_heads_before", {}).setdefault((item_id, warehouse_id), qty)
+
+
+def note_bin_move(ctx: Ctx, item_id: str, warehouse_id: str, on_hand: Decimal, into_bins: Decimal) -> None:
+    """A bin move of this commit: the pair's head as the move read it under the head lock, and what the move added
+    to the bins of the warehouse together (below zero: took out of them). Bin quantities change only through the
+    bin move, and only under the head lock, so the bins before the commit are the bins at its end less what its
+    moves added."""
+    note_head_before(ctx, item_id, warehouse_id, on_hand)
+    added = ctx.extra.setdefault("stock_bins_added", {})
+    added[(item_id, warehouse_id)] = added.get((item_id, warehouse_id), ZERO) + into_bins
+    watch_bins(ctx, item_id, warehouse_id)
+
+
+def watch_bins(ctx: Ctx, item_id: str, warehouse_id: str) -> None:
+    """The commit lowered the pair's head or moved one of its bins, either of which can leave the bins holding more
+    than the warehouse: register the bins guard, once per commit. Inside an approved commit it registers there; a
+    trusted write registers it on its Trusted (`authorize` keeps it), whose caller runs it before it commits. A
+    warehouse with no bins holds nothing in bins, so it needs no guard: a bin that gains stock later in the commit
+    does so through the bin move, which registers it."""
+    changed = ctx.extra.setdefault("stock_bins_changed", [])
+    if (item_id, warehouse_id) not in changed:
+        changed.append((item_id, warehouse_id))
+    if ctx.conn.execute(select(t.bin.c.id).where(t.bin.c.company_id == ctx.company_id,
+                                                 t.bin.c.warehouse_id == warehouse_id).limit(1)).first() is None:
+        return
+    trusted = ctx.extra.get("stock_trusted")
+    if trusted is not None:
+        trusted.checks.setdefault(BINS_CHECK, check_bins_above_stock)
+        return
+    from erpclaw_core import approval_scope
+
+    if approval_scope._can_register(ctx):
+        ctx.register_check(BINS_CHECK, check_bins_above_stock)
+
+
+def check_bins_above_stock(ctx: Ctx) -> None:
+    """Before the commit ends: for each pair it changed, the bins hold no more than the warehouse has. Only a commit
+    that makes the excess (what the bins hold beyond the head) larger than it was before the commit is refused, so
+    books that already hold an excess are not locked. The excess before is the head as the commit first read it
+    under the lock, against the bins less what the commit's own bin moves added."""
+    heads_before = ctx.extra.get("stock_heads_before", {})
+    added = ctx.extra.get("stock_bins_added", {})
+    for key in ctx.extra.get("stock_bins_changed", []):
+        h = head(ctx, *key)
+        held = held_in_bins(ctx, *key)
+        now = h["qty"] if h else ZERO
+        excess = held - now
+        before = held - added.get(key, ZERO) - heads_before.get(key, now)
+        if excess > 0 and excess > before:
+            item, wh = company_item(ctx, key[0]), warehouse(ctx, key[1])
+            raise Refusal(f"The bins of {wh['name']} would hold more {item['name']} than the warehouse has, so "
+                          "nothing was saved. Move the goods out of the bin first.", "bins_above_stock",
+                          item=item["name"], warehouse=wh["name"])
+
+
+def bins_words(ctx: Ctx, moves: list[Move]) -> list[str]:
+    """The words a stock cancel card adds where bins of a reversal's warehouse hold its item: goods a reversal
+    gives back go to the stock outside bins, and goods it takes out leave it, the bins keeping what they hold."""
+    words = []
+    for mv in moves:
+        if held_in_bins(ctx, mv.pair.item["item_id"], mv.pair.wh["id"]) <= 0:
+            continue
+        said = ("The goods go back to stock outside bins." if mv.direction == "in" else
+                "The goods leave stock outside bins; the bins keep what they hold.")
+        if said not in words:
+            words.append(said)
+    return words
 
 
 def check_outside_bins(ctx: Ctx, p: Pair, qty: Decimal, seen: dict, where: dict, *, from_bins: Decimal = ZERO,
@@ -519,12 +602,22 @@ def check_outside_bins(ctx: Ctx, p: Pair, qty: Decimal, seen: dict, where: dict,
     seen[key] = held - from_bins
 
 
+ISSUE_WAYS = {"sales_invoice": "Move it out of the bin first, then make the invoice."}
+
+
+def issue_way(voucher_type: str | None) -> str | None:
+    """The way out an issue's `bin_required` names, by the issuing voucher's type: an invoice cannot pick, so it
+    moves the goods out of the bin first; any other (a delivery) by default a pick list or a move out of the bin."""
+    return ISSUE_WAYS.get(voucher_type or "")
+
+
 def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool, first_line: int = 1,
-                   sale: bool = True, reserved: bool = False, outside_bins: bool = False) -> list[Move]:
+                   sale: bool = True, reserved: bool = False, outside_bins: bool = False,
+                   way: str | None = None) -> list[Move]:
     """The out movements of a voucher's lines. `reserved`: the issue services' second check runs on each line
     (its reservation, or the free figure when it names none). `outside_bins`: the issue services' bin check runs on
-    each line, which takes from the unassigned rest but for its `from_bins` part (`check_outside_bins`); the
-    quantity lines of stock's own documents name their bin instead (the bin rule)."""
+    each line, which takes from the unassigned rest but for its `from_bins` part (`check_outside_bins`), its
+    refusal naming `way`; the quantity lines of stock's own documents name their bin instead (the bin rule)."""
     pairs: dict = {}
     claimed = {"held": {}, "taken": {}, "pair_taken": {}} if reserved else None
     binned: dict | None = {} if outside_bins else None
@@ -536,7 +629,7 @@ def _issue_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
         if binned is not None and qty <= p.qty:  # more than the head is short, as any item
             said = line.get("from_bins")
             check_outside_bins(ctx, p, qty, binned, {"line": n},
-                               from_bins=min(parse_qty(said, field="from_bins"), qty) if said else ZERO)
+                               from_bins=min(parse_qty(said, field="from_bins"), qty) if said else ZERO, way=way)
         unit = _issue_serial(ctx, p, line, qty, dict(units.values()))
         if unit is not None:
             units[n] = unit[:2]
@@ -804,6 +897,7 @@ def authorize(ctx: Ctx, trusted: Trusted | None, write: str) -> None:
         if ctx.extra.get("commit") or approval_scope._related_issued(ctx):
             raise ValueError("a trusted write never runs under an approval's commit flag")
         ledger.lock_chain(ctx)  # preserve chain-first order for the explicit bootstrap path
+        ctx.extra["stock_trusted"] = trusted  # where the write's bins guard registers (`watch_bins`)
         return
     approval_id = approvals.committing(ctx)
     card = ctx.conn.execute(select(m.approval.c.contract).where(
@@ -952,6 +1046,8 @@ def _fifo_rows(ctx: Ctx, mv: Move, eid: str) -> None:
 
 def _move_head(ctx: Ctx, p: Pair, seq: int, mv: Move, posting_date: date) -> None:
     qty, value = qty_text(mv.qty_after), quantize(mv.value_after, ctx.currency)
+    was = p.head["qty"] if p.head is not None else ZERO  # as read under the head lock, or as this commit left it
+    note_head_before(ctx, p.item["item_id"], p.wh["id"], was)
     if p.head is None:  # a pair's first movement: under the chain head's lock, so no insert race
         hid = new_id()
         ctx.conn.execute(t.head.insert().values(id=hid, company_id=ctx.company_id, item_id=p.item["item_id"],
@@ -963,6 +1059,8 @@ def _move_head(ctx: Ctx, p: Pair, seq: int, mv: Move, posting_date: date) -> Non
                                                                           last_date=posting_date))
     p.head = head(ctx, p.item["item_id"], p.wh["id"])
     ctx.extra.setdefault("stock_heads_moved", set()).add(("stock_head", hid))
+    if mv.qty_after < was:  # a head that goes up never leaves the bins holding more than the warehouse
+        watch_bins(ctx, p.item["item_id"], p.wh["id"])
 
 
 # ---------------------------------------------------------------- issues
@@ -1010,8 +1108,9 @@ def _issue_costs(ctx: Ctx, moves: list[Move], lines: list[dict], first_line: int
     return out
 
 
-def preview_issue(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
-    moves = _issue_moves(ctx, lines, posting_date, lock=False, reserved=True, outside_bins=True)
+def preview_issue(ctx: Ctx, posting_date: date, lines: list[dict], voucher_type: str | None = None) -> dict:
+    moves = _issue_moves(ctx, lines, posting_date, lock=False, reserved=True, outside_bins=True,
+                         way=issue_way(voucher_type))
     pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
     heads = {("stock_head", p.head["id"]) for p in pairs if p.head is not None}
     return {"lines": _issue_costs(ctx, moves, lines, 1),
@@ -1032,7 +1131,8 @@ def issue(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, line
           trusted: Trusted | None = None) -> dict:
     authorize(ctx, trusted, "issue")
     first = next_line(ctx, voucher_type, voucher_id)
-    moves = _issue_moves(ctx, lines, posting_date, lock=True, first_line=first, reserved=True, outside_bins=True)
+    moves = _issue_moves(ctx, lines, posting_date, lock=True, first_line=first, reserved=True, outside_bins=True,
+                         way=issue_way(voucher_type))
     pairs = list({id(mv.pair): mv.pair for mv in moves}.values())
     check_fresh(ctx, pairs, _issue_reservation_rows(ctx, pairs), trusted=trusted)
     out = ledger_lines(ctx, moves)
@@ -2119,10 +2219,10 @@ def receipts_on_hand(ctx: Ctx, entry_ids: list[str]) -> dict[str, Decimal]:
 
 
 def receipt_on_hand(ctx: Ctx, entry_id: str) -> Decimal:
-    """The quantity of one receipt line still on hand, read alone: the head's quantity now, never more than the
-    received quantity, and under FIFO never more than the rest of the receipt's own layer group."""
-    entry, method = _receipt_entry_for_value(ctx, entry_id)
-    return _hand_out_on_hand(ctx, entry["item_id"], entry["warehouse_id"], method, [entry]).get(entry["id"], ZERO)
+    """The quantity of one receipt line still on hand, by the same rule as receipts_on_hand: the head's quantity
+    now handed to every receipt line of the item and warehouse, newest first, so a unit a newer receipt holds is
+    never counted again on this one. A reversed receipt is refused."""
+    return receipts_on_hand(ctx, [entry_id])[entry_id]
 
 
 # ---------------------------------------------------------------- verification
