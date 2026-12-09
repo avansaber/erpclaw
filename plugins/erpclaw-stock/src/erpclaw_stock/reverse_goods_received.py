@@ -155,6 +155,8 @@ def preview_reverse_goods_received(ctx: Ctx, request: ReverseGoodsReceived) -> P
         item = plan.items[move.pair.item["item_id"]]
         sh.line(item["name"], f"Remove {fmt_qty(move.qty)} {item['unit']} from {move.pair.wh['name']}: "
                 f"{sh.amount(move.value)} {ctx.currency}; {fmt_qty(move.qty_after)} {item['unit']} remain.")
+    for said in s.bins_words(ctx, plan.moves):  # only where bins hold the item: the bins keep what they hold
+        sh.line("Bins", said)
     sh.line("Total reversed", f"{sh.amount(plan.total)} {ctx.currency}")
     if plan.payable is not None:
         sh.line("Delivery payable", f"{sh.amount(plan.payable['outstanding'])} {ctx.currency} outstanding becomes "

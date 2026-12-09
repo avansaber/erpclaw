@@ -1,5 +1,5 @@
-"""What of a receipt stays on hand: under FIFO its own group, under moving average the
-head now capped at what it brought in.
+"""What of a receipt stays on hand: the head now handed to every receipt line, newest
+first, each taking no more than it brought in, and under FIFO no more than its own group.
 """
 from __future__ import annotations
 
@@ -47,8 +47,22 @@ def test_average_on_hand_never_above_received(engine):
     receive(books, books["widget"], "10", "12.00")
     assert on_hand(books, first["entry_ids"][0]) == D("10")
     sell(books, books["widget"], "5")
-    assert on_hand(books, first["entry_ids"][0]) == D("10")
+    assert on_hand(books, first["entry_ids"][0]) == D("5")
     check_ok(books)
+
+
+def test_one_receipt_reads_as_all_receipts(engine):
+    for method in ("fifo", "moving_average"):
+        books = make_books(engine, method)
+        _, older = receive(books, books["widget"], "10", "12.00")
+        _, newer = receive(books, books["widget"], "10", "12.00")
+        sell(books, books["widget"], "5")
+        ids = [older["entry_ids"][0], newer["entry_ids"][0]]
+        with books["engine"].connect() as conn:
+            together = stock.receipts_on_hand(ctx_of(conn, books), ids)
+        assert together == {ids[0]: D("5"), ids[1]: D("10")}, method
+        assert [on_hand(books, entry_id) for entry_id in ids] == [D("5"), D("10")], method
+        check_ok(books)
 
 
 def test_on_hand_zero_when_all_sold(engine):

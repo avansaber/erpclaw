@@ -1,4 +1,4 @@
-"""Item and bin barcodes: stick a printed code on a stock item, remove a code, and resolve a scan.
+"""Item and bin barcodes: stick a printed code on a stock item or a bin, remove a code, and resolve a scan.
 
 One company holds one owner for each code: an item or a bin. Many codes may name
 one item: a code for a single piece, a code for a box with its unit, a supplier
@@ -20,7 +20,10 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
+from erpclaw_core.text import same_text
 
+from . import service as s
+from .bins import CODE_MAX, _bins, find_bin, reserved_code
 from .tables import barcode, warehouse
 from .tables import bin as bin_table
 
@@ -92,6 +95,14 @@ def _item_name(ctx: Ctx, item_id: str) -> str:
     return row or ""
 
 
+def _owner_name(ctx: Ctx, row: dict) -> str:
+    """What a barcode row names, in words: its item's name, or "bin B1 in Main Warehouse"."""
+    if row["bin_id"] is not None:
+        found = _bin_of(ctx, row["bin_id"])
+        return f"bin {found['code']} in {found['warehouse_name']}"
+    return _item_name(ctx, row["item_id"])
+
+
 def _unit_plan(ctx: Ctx, item: dict, said: str | None) -> tuple[str | None, str | None]:
     """The stored unit name and the card's conversion note, or (None, None) when
     the code names no unit. The unit must be one of the item's category: an
@@ -110,13 +121,19 @@ def _unit_plan(ctx: Ctx, item: dict, said: str | None) -> tuple[str | None, str 
     return stored, f"1 {stored} = {factor} {converted.stock_unit}"
 
 
-def resolve_barcode(ctx: Ctx, text: str) -> dict:
+def resolve_barcode(ctx: Ctx, text: str, field: str | None = None) -> dict:
     """The item and unit for a scanned code. The text matches exactly after
-    trimming, nothing else. No match is refused as unknown."""
+    trimming, nothing else. No match is refused as unknown; a bin's code names
+    no item, so it is refused as a mismatch, with `field` when one is given."""
     code = text.strip()
     row = _barcode_row(ctx, code) if code else None
     if row is None:
         raise Refusal(f"No barcode {code} is in these books.", "scan_unknown")
+    if row["bin_id"] is not None:
+        found = _bin_of(ctx, row["bin_id"])
+        where = {} if field is None else {"field": field}
+        raise Refusal(f"Scan {code} is bin {found['code']} of {found['warehouse_name']}, not an item.",
+                      "scan_mismatch", **where)
     item = ctx.conn.execute(select(m.item).where(
         m.item.c.company_id == ctx.company_id, m.item.c.id == row["item_id"])).mappings().first()
     if item is None:
@@ -169,8 +186,8 @@ def scan_line(ctx: Ctx, scan: str, item_row: dict | None, unit: str | None, fiel
     caller passes the line's already resolved item row, or None when the line
     names no item, and the line's unit, or None. A piece code is in the item's
     stock unit. When the line's item or unit differs from the scan's, the line
-    is refused as a mismatch, with `field`."""
-    found = resolve_barcode(ctx, scan)
+    is refused as a mismatch, with `field`, as is a bin's code."""
+    found = resolve_barcode(ctx, scan, field)
     item, code = found["item"], found["code"]
     if item_row is not None and item_row["id"] != item["id"]:
         raise Refusal(f"Scan {code} is {item['name']}, not {item_row['name']}.", "scan_mismatch", field=field)
@@ -204,72 +221,129 @@ def _committed(ctx: Ctx, key: str, name: str) -> Result | None:
 class AddBarcode(Input):
     code: str = Field(min_length=1, max_length=64,
                       description="The barcode as printed, e.g. 5901234123457.")
-    item: str = Field(min_length=1, max_length=200,
-                      description="The name of the stock item this code names.")
+    item: str | None = Field(default=None, min_length=1, max_length=200,
+                             description="The name of the stock item this code names. Left out for a bin's code.")
+    bin: str | None = Field(default=None, min_length=1, max_length=40,
+                            description="The code of the bin this code names, with its warehouse. Left out for an "
+                            "item's code.")
+    warehouse: str | None = Field(default=None, min_length=1, max_length=140,
+                                  description="The warehouse of the bin. Left out for an item's code.")
     type: Kind | None = Field(default=None, description="EAN-13, EAN-8, UPC-A, CODE-39 or plain. "
                              "Left out, it is read from the code.")
     unit: str | None = Field(default=None, min_length=1, max_length=20,
-                             description="A unit of the item category for a box code. Left out for a piece code.")
+                             description="A unit of the item category for a box code. Left out for a piece code "
+                             "and for a bin's code.")
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         return True
 
 
-def _plan_add(ctx: Ctx, inp: AddBarcode) -> tuple[dict, str, bool, str | None, str | None]:
-    """The resolved item, the kind, whether the kind was read from the code, the
-    stored unit and the card's conversion note for it."""
+def _target(inp: AddBarcode) -> str:
+    """What the code is for: "item", or "bin" for a bin and its warehouse. Exactly one of the two."""
+    item, place = inp.item is not None, inp.bin is not None or inp.warehouse is not None
+    if item == place or (place and (inp.bin is None or inp.warehouse is None)):
+        raise Refusal("Name an item, or a bin and its warehouse, not both.", "barcode_target", field="item")
+    if place and inp.unit is not None:
+        raise Refusal("A bin's barcode has no unit.", "barcode_target", field="unit")
+    return "bin" if place else "item"
+
+
+def _bin_code_checks(code: str) -> None:
+    """A bin's code is read by every bin field, which stops at the bin code's length and keeps the word for stock in
+    no bin."""
+    if len(code) > CODE_MAX:
+        raise Refusal(f"A bin's barcode has at most {CODE_MAX} characters, as a bin field reads no more; {code} has "
+                      f"{len(code)}.", "bin_code_long", field="code")
+    reserved_code(code)
+
+
+def _plan_bin(ctx: Ctx, inp: AddBarcode, code: str) -> dict:
+    """The bin a bin's code names, found as every bin field finds it, with its words "bin B1 in Main Warehouse". A
+    code that is the code of another bin of that warehouse is refused, naming that bin: a bin field reads bin codes
+    before bin barcodes, so the barcode would name that bin."""
+    wh = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    found = find_bin(ctx, wh["id"], inp.bin)
+    for other in _bins(ctx, wh["id"]):
+        if other["id"] != found["id"] and same_text(other["code"], code):
+            raise Refusal(f"{code} is already the code of bin {other['code']} in {wh['name']}.", "barcode_exists",
+                          field="code")
+    return {"id": found["id"], "code": found["code"], "name": f"bin {found['code']} in {wh['name']}"}
+
+
+def _plan_add(ctx: Ctx, inp: AddBarcode) -> dict:
+    """The code and its kind, whether the kind was read from the code, and what it
+    names: the resolved item with the stored unit and the card's conversion note
+    for it, or the bin."""
+    target = _target(inp)
     code = inp.code.strip()
     kind = inp.type if inp.type is not None else detect_kind(code)
-    filled = inp.type is None
+    plan = {"code": code, "kind": kind, "filled": inp.type is None, "item": None, "bin": None,
+            "unit": None, "note": None}
     check_code(kind, code)
+    if target == "bin":
+        _bin_code_checks(code)
     existing = _barcode_row(ctx, code)
     if existing is not None:
-        owner = _item_name(ctx, existing["item_id"])
-        raise Refusal(f"{code} is already the barcode of {owner}.", "barcode_exists", field="code")
+        raise Refusal(f"{code} is already the barcode of {_owner_name(ctx, existing)}.", "barcode_exists",
+                      field="code")
+    if target == "bin":
+        return {**plan, "bin": _plan_bin(ctx, inp, code)}
     item = masters.find_item(ctx, inp.item)
     if item["kind"] != "stock":
         raise Refusal(f"{item['name']} is not kept in stock, so it cannot hold a barcode.", "item_not_stock")
     stored_unit, note = _unit_plan(ctx, item, inp.unit)
-    return item, kind, filled, stored_unit, note
+    return {**plan, "item": item, "unit": stored_unit, "note": note}
+
+
+def _add_rows(ctx: Ctx, plan: dict) -> list[tuple[str, str]]:
+    """The rows an add card binds: the company and the item, or the bin, so a rename before the commit is caught."""
+    if plan["bin"] is not None:
+        return sorted({("company", ctx.company_id), ("stock_bin", plan["bin"]["id"])})
+    return sorted({("company", ctx.company_id), ("item", plan["item"]["id"])})
 
 
 def preview_add_barcode(ctx: Ctx, inp: AddBarcode) -> Preview:
-    item, kind, filled, stored_unit, note = _plan_add(ctx, inp)
-    code = inp.code.strip()
+    plan = _plan_add(ctx, inp)
+    code, kind = plan["code"], plan["kind"]
     sh = Shown(ctx.currency)
     sh.title("Add a barcode")
-    sh.line("Barcode", f"{code} ({kind})")
-    sh.line("Item", item["name"])
-    if stored_unit is not None:
-        sh.line("Unit", f"{stored_unit} ({note})")
+    if plan["bin"] is not None:
+        sh.line("Barcode", f"{code} ({kind}) for {plan['bin']['name']}")
+    else:
+        sh.line("Barcode", f"{code} ({kind})")
+        sh.line("Item", plan["item"]["name"])
+    if plan["unit"] is not None:
+        sh.line("Unit", f"{plan['unit']} ({plan['note']})")
     sh.book(NOTHING_POSTED)
-    if filled:
+    if plan["filled"]:
         sh.filled("type", kind, "read_from_code", f"{kind}: read from the code.")
     card = sh.card()
-    rows = sorted({("company", ctx.company_id), ("item", item["id"])})
-    return Preview(card, _token(card.as_dict(), rows))
+    return Preview(card, _token(card.as_dict(), _add_rows(ctx, plan)))
 
 
 def read_set_add_barcode(ctx: Ctx, inp: AddBarcode) -> list[tuple[str, str]]:
-    item = _plan_add(ctx, inp)[0]
-    return sorted({("company", ctx.company_id), ("item", item["id"])})
+    return _add_rows(ctx, _plan_add(ctx, inp))
 
 
 def commit_add_barcode(ctx: Ctx, inp: AddBarcode, key: str) -> Result:
-    item, kind, _, stored_unit, _ = _plan_add(ctx, inp)
-    code = inp.code.strip()
+    plan = _plan_add(ctx, inp)
+    code, kind, place, item = plan["code"], plan["kind"], plan["bin"], plan["item"]
     bid = new_id()
+    target = {"bin_id": place["id"]} if place is not None else {"item_id": item["id"], "unit": plan["unit"]}
     inserted = ctx.conn.execute(pg_insert(barcode).values(
-        id=bid, company_id=ctx.company_id, code=code, kind=kind,
-        item_id=item["id"], unit=stored_unit, created_at=now(),
+        id=bid, company_id=ctx.company_id, code=code, kind=kind, created_at=now(), **target,
     ).on_conflict_do_nothing(constraint="uq_stock_barcode_code").returning(barcode.c.id)).first()
+    name = place["name"] if place is not None else item["name"]
     if inserted is None:  # another approval took the code since the preview
         owner_row = _barcode_row(ctx, code)
-        owner = _item_name(ctx, owner_row["item_id"]) if owner_row else item["name"]
-        raise Refusal(f"{code} is already the barcode of {owner}.", "barcode_exists", field="code")
+        taken = _owner_name(ctx, owner_row) if owner_row else name
+        raise Refusal(f"{code} is already the barcode of {taken}.", "barcode_exists", field="code")
+    if place is not None:
+        audit(ctx, ADD_NAME, "stock_barcode", bid, detail={"code": code, "kind": kind, "bin": name})
+        return Result(f"Added barcode {code} to {name}.", {"code": code, "bin": name})
     audit(ctx, ADD_NAME, "stock_barcode", bid,
-          detail={"code": code, "kind": kind, "item": item["name"], "unit": stored_unit})
-    return Result(f"Added barcode {code} to {item['name']}.", {"code": code, "item": item["name"]})
+          detail={"code": code, "kind": kind, "item": name, "unit": plan["unit"]})
+    return Result(f"Added barcode {code} to {name}.", {"code": code, "item": name})
 
 
 def find_add_barcode(ctx: Ctx, key: str) -> Result | None:
@@ -278,7 +352,8 @@ def find_add_barcode(ctx: Ctx, key: str) -> Result | None:
 
 ADD_BARCODE = WriteContract(
     ADD_NAME, "stock", "write",
-    "Add a barcode to a stock item, with its type and, for a box code, its unit. It posts nothing.",
+    "Add a barcode to a stock item, with its type and, for a box code, its unit; or to a bin of a warehouse. "
+    "It posts nothing.",
     AddBarcode, preview=preview_add_barcode, commit=commit_add_barcode,
     find_by_operation_key=find_add_barcode, read_set=read_set_add_barcode,
     moves_money=False, no_date_reason={"en": "adding a barcode posts nothing."})

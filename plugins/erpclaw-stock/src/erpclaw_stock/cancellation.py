@@ -178,6 +178,8 @@ def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
             sh.line(item["name"], f"{mv.pair.wh['name']}: {action} {fmt_qty(mv.qty)} {item['unit']}, "
                     f"value {sh.amount(mv.value)} {ctx.currency}; afterward {fmt_qty(mv.qty_after)} {item['unit']}, "
                     f"value {sh.amount(mv.value_after)} {ctx.currency}")
+    for said in s.bins_words(ctx, plan.moves):  # only where bins hold the item: the bins stay as they are
+        sh.line("Bins", said)
     if not plan.lines:
         sh.line("Accounting destination", "No ledger posting")
         sh.book("The original stock movements had zero book cost; no ledger posting is reversed.")

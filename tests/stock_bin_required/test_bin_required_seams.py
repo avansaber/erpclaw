@@ -1,6 +1,6 @@
 """The goods-in pair takes a bin. A receipt line puts its goods away into the bin it names, and a line with none
-leaves them unassigned; a return out of a warehouse whose bins hold the item names the bin its goods leave. The
-bin's quantity follows the entry in the caller's own commit. A caller that does not declare the bin move among its
+leaves them unassigned; a return out of a warehouse whose bins hold the item names the bin its goods leave, unless
+the stock outside bins covers it. The bin's quantity follows the entry in the caller's own commit. A caller that does not declare the bin move among its
 uses cannot put goods away: its card does not commit and nothing is saved.
 
 The worked example: 100 widgets at 12.00 in Main Warehouse, 60 of them in bin A-01.
@@ -61,15 +61,16 @@ def test_a_receipt_line_puts_its_goods_away_and_one_without_a_bin_stays_unassign
 def test_a_return_out_names_the_bin_its_goods_leave(b, engine, monkeypatch):
     install(monkeypatch, engine, consumer.plugin())
     _receive(b, "rc-2", _line(b, "10", bin="A-01"))
+    put(b, "Widget", "40", "A-01")  # nothing outside a bin, so a return with no bin has nothing to take
     back = {"voucher": "sb-1", "posting_date": DAY.isoformat(), "original_voucher": "rc-2", "original_line": 1,
             "qty": "3"}
     no = _refused(b, "send_binned_goods_back", back)
     assert (no.code, no.data["field"], no.data["bins"]) == ("bin_required", "bin", ["A-01"])
     shown, out = approved(b, "send_binned_goods_back", **back, bin="A-01")
-    assert lines(shown, "Widget @ A-01") == [["Widget @ A-01", "3 out of bin A-01, 67 unit there after"]]
+    assert lines(shown, "Widget @ A-01") == [["Widget @ A-01", "3 out of bin A-01, 107 unit there after"]]
     assert out.data["out"]["cost"] == "36.00"
     assert b.head("Widget", "Main Warehouse") == (D("107"), D("1284.00"))
-    assert places(b, "Widget") == {"A-01": D("67"), "unassigned": D("40")}
+    assert places(b, "Widget") == {"A-01": D("107"), "unassigned": D("0")}
     b.verify()
 
 

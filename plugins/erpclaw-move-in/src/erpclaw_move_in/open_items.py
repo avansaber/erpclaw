@@ -478,21 +478,15 @@ def _books(sh: Shown, ctx: Ctx, plan: OpenItemsPlan) -> None:
         sh.book(f"{number} {name}: {side} {sh.amount(value)} {ctx.currency} ({span})")
 
 
-def _near_text(spec: dict, planned: PlannedRow) -> str:
-    """One near name on the card: the row, the file's name and the near party's name."""
-    return f"Row {planned.number}: {planned.party_name} is near the {spec['party']} {planned.near}."
-
-
 def _refuse_near(spec: dict, plan: OpenItemsPlan) -> None:
-    """A file name that only comes near a party's name never posts: the first such row refuses, with
-    its two ways on as choices, the near party's name and the file's name as a new party."""
+    """A file name that only comes near a party's name never posts and never shows a card: the first
+    such row refuses, on the card and at the commit alike, with its two ways on as choices, the near
+    party's name and the file's name as a new party."""
     if not plan.near:
         return
     planned = plan.near[0]
     text = (f"Row {planned.number}: {planned.party_name} is not a {spec['party']}'s name, but it is "
             f"near {planned.near}. Is it {planned.near}, or a new {spec['party']}?")
-    if len(plan.near) > 1:
-        text += f" The card lists {len(plan.near)} near names."
     new = f"add {planned.party_name} as new"
     raise Refusal(text, "party_near_match", options=[planned.near, new], field="party_map",
                   file_name=planned.party_name,
@@ -520,8 +514,6 @@ def _card(ctx: Ctx, inp: ImportOpenInvoices, plan: OpenItemsPlan) -> Shown:
         return f"{sh.amount(planned.amount)} {ctx.currency}: {text}"
 
     rows(sh, list(plan.parsed_rows), _render)
-    for planned in plan.near:
-        sh.line("Near names", _near_text(spec, planned))
     sh.line("Total", f"{sh.amount(plan.total)} {ctx.currency}")
     sh.line("Posts", f"Each {spec['document']} posts on {_day(plan.start)}, when these books start, "
                      f"against {plan.clearing['number']} {plan.clearing['name']}, and keeps its own date, "
@@ -536,8 +528,10 @@ def _card(ctx: Ctx, inp: ImportOpenInvoices, plan: OpenItemsPlan) -> Shown:
 
 def _preview(ctx: Ctx, inp: ImportOpenInvoices, side: str) -> Preview:
     """The card and its token, which binds the file's bytes: another file dropped under the same
-    name makes the card stale. The approval amount is the file's total."""
+    name makes the card stale. The approval amount is the file's total. A near name refuses here as
+    it does at the commit, so no card shows or counts a row that cannot post."""
     plan = _plan(ctx, inp, side)
+    _refuse_near(_SIDE[side], plan)
     sh = _card(ctx, inp, plan)
     card = sh.card()
     token = hashlib.sha256(

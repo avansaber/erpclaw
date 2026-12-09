@@ -1,17 +1,24 @@
 """Near names: an open item posts to a customer only when the file's name is that customer's name.
 
 A file name that only comes near a customer's name ("Browne Ltd" beside "Brown & Co") is never
-posted silently: the card lists it under "Near names", the approval refuses with the two ways on,
-and the party map says which customer the file name means, or that it is a new one.
+posted silently: the card refuses with the two ways on, with the same code and words as the
+commit, and the party map says which customer the file name means, or that it is a new one.
 """
 from __future__ import annotations
 
+import pytest
+
 from erpclaw_core import masters
-from erpclaw_core.common import company_ctx
+from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.plugins import REGISTRY, load_plugins
 
+from erpclaw_move_in.open_items import ImportOpenBills, ImportOpenInvoices
+
 from open_items_helpers import (BILL_MAP, BILLS, INVOICE_MAP, INVOICES, approve, batches, hold_csv,
-                                ledger_lines, prepare, propose, run)
+                                ledger_lines, open_items_module, prepare, propose, refuse, run)
+
+NEAR_TEXT = ("Row 2: Browne Ltd is not a customer's name, but it is near Brown & Co. "
+             "Is it Brown & Co, or a new customer?")
 
 NEAR_CSV = ("Cust,Old,Orig,Due,Amt\n"
             "Browne Ltd,QB-301,2025-12-10,2026-01-09,120.00\n")
@@ -39,27 +46,63 @@ def _lines(card_dict: dict, label: str) -> list[str]:
     return [text for each_label, text in card_dict["lines"] if each_label == label]
 
 
-def test_preview_lists_the_row_under_near_names_beside_the_customer(engine):
-    _books_with_brown(engine)
-    card = propose(engine, INVOICES, _args())
-    assert card.status == "card", card.text
-    assert _lines(card.card, "Near names") == [
-        "Row 2: Browne Ltd is near the customer Brown & Co."]
-    assert not any("Brown & Co" in line for line in card.card["books"]), card.card["books"]
+def _commit_refusal(engine, side: str, args: dict) -> Refusal:
+    """The commit's own refusal for the same file, called straight, with nothing kept."""
+    module = open_items_module()
+    commit = (module.commit_import_open_invoices if side == INVOICES
+              else module.commit_import_open_bills)
+    model = ImportOpenInvoices if side == INVOICES else ImportOpenBills
+    with pytest.raises(Refusal) as caught:
+        with engine.begin() as conn:
+            commit(company_ctx(conn), model(**args), "near")
+    return caught.value
 
 
-def test_commit_refuses_a_near_name_with_both_choices(engine):
+def _same_refusal(card: Refusal, commit: Refusal) -> None:
+    assert (card.code, card.message, card.options, card.data) == (
+        commit.code, commit.message, commit.options, commit.data)
+
+
+def test_card_refuses_a_near_name_with_both_choices(engine):
     _books_with_brown(engine)
     before = ledger_lines(engine)
-    card = propose(engine, INVOICES, _args())
-    assert card.status == "card", card.text
-    out = approve(engine, card)
-    assert out.status == "refused", (out.status, out.text)
-    assert out.data["code"] == "party_near_match"
-    assert out.data["options"] == ["Brown & Co", "add Browne Ltd as new"]
+    caught = refuse(engine, INVOICES, _args())
+    assert caught.code == "party_near_match"
+    assert caught.message == NEAR_TEXT
+    assert caught.options == ["Brown & Co", "add Browne Ltd as new"]
+    assert caught.data["field"] == "party_map"
+    assert caught.data["file_name"] == "Browne Ltd"
+    assert caught.data["choices"] == [{"label": "Brown & Co", "ref": "Brown & Co"},
+                                      {"label": "add Browne Ltd as new", "ref": "new"}]
     assert ledger_lines(engine) == before
     assert batches(engine) == []
     assert "Browne Ltd" not in _customer_names(engine)
+
+
+def test_card_and_commit_refuse_a_near_name_with_the_same_code_and_words(engine):
+    _books_with_brown(engine)
+    before = ledger_lines(engine)
+    caught = refuse(engine, INVOICES, _args())
+    _same_refusal(caught, _commit_refusal(engine, INVOICES, _args()))
+    assert ledger_lines(engine) == before
+    assert batches(engine) == []
+    assert "Browne Ltd" not in _customer_names(engine)
+
+
+def test_card_with_two_near_names_refuses_on_the_first_and_counts_no_card(engine):
+    prepare(engine)
+    run(engine, "add_customer", {"name": "Brown & Co"})
+    hold_csv(engine, "owner", "two.csv", ("Cust,Old,Orig,Due,Amt\n"
+                                         "Hooli,QB-300,2025-12-10,2026-01-09,50.00\n"
+                                         "Browne Ltd,QB-301,2025-12-10,2026-01-09,120.00\n"
+                                         "Browne Ltd,QB-302,2025-12-11,2026-01-10,80.00\n").encode())
+    caught = refuse(engine, INVOICES, _args(file="two.csv"))
+    assert caught.code == "party_near_match"
+    assert caught.message == ("Row 3: Browne Ltd is not a customer's name, but it is near Brown & Co. "
+                              "Is it Brown & Co, or a new customer?")
+    assert "The card lists" not in caught.message
+    assert caught.options == ["Brown & Co", "add Browne Ltd as new"]
+    _same_refusal(caught, _commit_refusal(engine, INVOICES, _args(file="two.csv")))
 
 
 def test_party_map_to_the_customer_posts_to_it_and_the_card_shows_both_names(engine):
@@ -127,14 +170,12 @@ def test_a_near_supplier_name_asks_and_the_party_map_answers(engine):
                                          "Initech Suply,B-901,2025-12-10,2026-01-09,75.00\n").encode())
     args = {"file": "sup.csv", "source": "spreadsheet", "column_map": dict(BILL_MAP)}
     before = ledger_lines(engine)
-    card = propose(engine, BILLS, args)
-    assert card.status == "card", card.text
-    assert _lines(card.card, "Near names") == [
-        "Row 2: Initech Suply is near the supplier Initech Supply."]
-    out = approve(engine, card)
-    assert out.status == "refused", (out.status, out.text)
-    assert out.data["code"] == "party_near_match"
-    assert out.data["options"] == ["Initech Supply", "add Initech Suply as new"]
+    caught = refuse(engine, BILLS, args)
+    assert caught.code == "party_near_match"
+    assert caught.message == ("Row 2: Initech Suply is not a supplier's name, but it is near "
+                              "Initech Supply. Is it Initech Supply, or a new supplier?")
+    assert caught.options == ["Initech Supply", "add Initech Suply as new"]
+    _same_refusal(caught, _commit_refusal(engine, BILLS, args))
     assert ledger_lines(engine) == before
     card = propose(engine, BILLS, {**args, "party_map": [
         {"file_name": "Initech Suply", "party": "Initech Supply"}]})

@@ -4,7 +4,8 @@ A return names a purchase receipt (`PRN-`) and takes part of its accepted lines 
 through the stock plugin's return pair. It debits stock received not billed by the receipt cost,
 credits inventory by what left stock, and posts the gap between the two to the price variance
 account. It moves no payable: the supplier credit is a second card. An orderless goods receipt
-(`GR-`) has its own undo instead.
+(`GR-`) has its own undo instead. A line may name the bin its goods leave; a line with none takes the
+stock outside bins, which must cover the item's lines with no bin together.
 """
 from __future__ import annotations
 
@@ -57,6 +58,8 @@ class ReturnLineInput(Input):
     serial: str | None = Field(default=None, max_length=200, description="The serial, if the owner named one.")
     unit: str | None = Field(default=None, max_length=200, description="The unit, if the owner named one.")
     scan: str | None = Field(default=None, max_length=200, description="The scan, if the owner named one.")
+    bin: str | None = Field(default=None, max_length=40, description=(
+        "The bin the goods leave from, if the owner named one."))
 
     @model_validator(mode="after")
     def _item_or_line(self):
@@ -200,7 +203,7 @@ def _request(ctx: Ctx, inp: ReturnToSupplierInput) -> ReturnRequest:
     for pos, entry in enumerate(inp.lines):
         qty = _parse_qty(entry.quantity, f"lines.{pos}.quantity")
         extra = {k: v for k, v in (("lot", entry.lot), ("serial", entry.serial), ("unit", entry.unit),
-                                           ("scan", entry.scan)) if v is not None}
+                                           ("scan", entry.scan), ("bin", entry.bin)) if v is not None}
         if entry.line is not None:
             hit = [ln for ln in lines if ln["line_no"] == entry.line]
             if not hit:
@@ -255,6 +258,72 @@ def _summed(raw: list[dict]) -> dict[str, Decimal]:
     return {a: v for a, v in net.items() if v != 0}
 
 
+def _bin_field(error: Refusal, pos: int) -> None:
+    """Stock names the bin field of the one line it got; on the card it is the return line's own."""
+    if error.data.get("field") == "bin":
+        error.data["field"] = f"lines.{pos}.bin"
+
+
+def _stock_line(ctx: Ctx, service: str, payload: dict, pos: int) -> dict:
+    try:
+        return _stock(ctx, service, payload)
+    except Refusal as error:
+        _bin_field(error, pos)
+        raise
+
+
+def _named_bin(asked: AskedLine) -> bool:
+    return bool((asked.extra.get("bin") or "").strip())
+
+
+def _pair_bins(ctx: Ctx, item_id: str, head_row: str, warehouses: list[str]) -> dict | None:
+    """The bin figures of the warehouse whose stock head of the item is this row: stock names the head a return
+    takes from in its read set, and the bin figures name it in theirs."""
+    for warehouse_id in warehouses:
+        found = _stock(ctx, "bin_quantities", {"item": item_id, "warehouse": warehouse_id})
+        if ["stock_head", head_row] in found["read_set"]:
+            return found
+    return None
+
+
+def _outside_bins(ctx: Ctx, request: ReturnRequest, heads: list[str | None],
+                  warehouses: dict[str, list[str]]) -> set[tuple[str, str]]:
+    """Return lines that name no bin take the stock outside bins of their warehouse. Stock checks each line on its
+    own; two or more such lines of one item and warehouse must fit there together, so the commit, which writes the
+    lines one after another, cannot refuse what the card allowed. The first line that goes past it is refused as
+    `bin_required`, in stock's words. Gives the rows the figures came from."""
+    groups: dict[tuple[str, str], list[int]] = {}
+    for pos, asked in enumerate(request.asked):
+        if heads[pos] is not None and not _named_bin(asked):
+            groups.setdefault((asked.item_id, heads[pos]), []).append(pos)
+    rows: set[tuple[str, str]] = set()
+    for (item_id, head_row), positions in groups.items():
+        if len(positions) < 2:
+            continue
+        found = _pair_bins(ctx, item_id, head_row, warehouses[item_id])
+        if found is None:
+            continue
+        rows.update(tuple(r) for r in found["read_set"])
+        held = [b for b in found["bins"] if to_decimal(b["qty"]) > 0]
+        if not held:
+            continue
+        outside, taken = to_decimal(found["unassigned_qty"]), _ZERO
+        for pos in positions:
+            asked = request.asked[pos]
+            taken += asked.qty
+            if taken <= outside:
+                continue
+            unit = asked.unit
+            places = ", ".join(f"{b['code']} ({b['qty']} {unit})" for b in held)
+            word = "bin" if len(held) == 1 else "bins"
+            left = fmt_qty(max(outside, _ZERO))
+            raise Refusal(f"{asked.item_name} in {found['warehouse_name']} is in {word} {places}; only {left} {unit} "
+                          "are outside a bin. Name the bin the goods leave from.", "bin_required",
+                          item=asked.item_name, warehouse=found["warehouse_name"], bins=[b["code"] for b in held],
+                          outside=left, field=f"lines.{pos}.bin")
+    return rows
+
+
 def plan_return(ctx: Ctx, request: ReturnRequest, *, lock: bool = False) -> ReturnPlan:
     receipt = _fresh_receipt(ctx, request.receipt["id"], lock=lock)
     if receipt["status"] == "cancelled":
@@ -292,23 +361,26 @@ def plan_return(ctx: Ctx, request: ReturnRequest, *, lock: bool = False) -> Retu
     stock_lines = _stock_line_numbers(lines)
     srnb = ledger.account_by_type(ctx, "stock_received_not_billed")
     variance = ledger.account_by_type(ctx, "purchase_price_variance")
-    planned, read_set, on_hand = [], set(), {}
-    for asked in request.asked:
+    planned, read_set, on_hand, heads, stocked = [], set(), {}, [], {}
+    for pos, asked in enumerate(request.asked):
         lid = asked.receipt_line["id"]
         payload = {"voucher_type": VOUCHER, "voucher": "preview",
                    "posting_date": request.when.isoformat(),
                    "original": {"voucher": receipt["id"], "line": stock_lines[lid]},
                    "qty": fmt_qty(asked.qty), **asked.extra}
-        out = _stock(ctx, "preview_return_out", payload)
+        out = _stock_line(ctx, "preview_return_out", payload, pos)
         if asked.item_id not in on_hand:
             held = _stock(ctx, "stock_on_hand", {"item": asked.item_id})
             on_hand[asked.item_id] = (sum((to_decimal(w["qty"]) for w in held["warehouses"]), _ZERO),
                                       [tuple(r) for r in held["read_set"]])
+            stocked[asked.item_id] = [w["warehouse"] for w in held["warehouses"] if to_decimal(w["qty"]) > 0]
         total_held, held_rows = on_hand[asked.item_id]
         read_set.update(tuple(r) for r in out["read_set"])
         read_set.update(held_rows)
+        heads.append(next((r[1] for r in out["read_set"] if r[0] == "stock_head"), None))
         planned.append(PlannedLine(asked, to_decimal(out["receipt_cost"]), to_decimal(out["cost"]),
                                    out["ledger_lines"], out.get("card_rows") or [], total_held - asked.qty))
+    read_set.update(_outside_bins(ctx, request, heads, stocked))
     total = sum((p.receipt_cost for p in planned), _ZERO)
     cost = sum((p.cost for p in planned), _ZERO)
     inventory = _summed([ln for p in planned for ln in p.ledger_lines])
@@ -411,12 +483,12 @@ def commit(ctx: Ctx, inp: ReturnToSupplierInput, key: str) -> Result:
         total=plan.total, operation_key=key, created_at=now()))
     stock_lines = _stock_line_numbers(_receipt_lines(ctx, plan.receipt["id"]))
     outs = []
-    for item in plan.lines:
+    for pos, item in enumerate(plan.lines):
         payload = {"voucher_type": VOUCHER, "voucher": rid, "posting_date": request.when.isoformat(),
                    "original": {"voucher": plan.receipt["id"],
                                 "line": stock_lines[item.asked.receipt_line["id"]]},
                    "qty": fmt_qty(item.asked.qty), **item.asked.extra}
-        outs.append(_stock(ctx, "return_out", payload))
+        outs.append(_stock_line(ctx, "return_out", payload, pos))
     receipt_total = sum((to_decimal(o["receipt_cost"]) for o in outs), _ZERO)
     cost_total = sum((to_decimal(o["cost"]) for o in outs), _ZERO)
     inventory = _summed([ln for o in outs for ln in o["ledger_lines"]])
@@ -539,6 +611,7 @@ DECLARES: dict = {
     "posting_types": {VOUCHER: PostingType(moves="protected", label="a supplier return",
                                            undo="receive the goods again against the order",
                                            undo_action=None, source=None, direct_lines_move=False)},
+    # the bin move a return out of a bin makes is declared once for the plugin, with the receipt's (receipts.py)
     "uses": ["stock.preview_return_out?", "stock.return_out?", "stock.stock_on_hand?",
-             "stock.resolve_barcode?"],
+             "stock.resolve_barcode?", "stock.bin_quantities?"],
 }

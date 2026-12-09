@@ -3,7 +3,8 @@
 The card resolves the order and its lines, refuses service lines and
 over-receipts, asks stock for the inventory lines and posts them with one
 line to stock received not billed. Rejected units post nothing and stay
-out of stock.
+out of stock. A line may name a bin of its warehouse: stock puts the
+line's accepted goods away into it.
 """
 from __future__ import annotations
 
@@ -36,8 +37,9 @@ NAME = "receive_purchase_order"
 VOUCHER = "purchase_receipt"
 
 # The unit is not passed on: purchases turns a said unit into the order line's unit first, so stock
-# values each line at the order's rate for each of those units.
-PASS_FIELDS = ("lot", "serial", "expiry", "first_serial", "serial_count")
+# values each line at the order's rate for each of those units. The bin is: stock puts the line's accepted
+# goods away into it.
+PASS_FIELDS = ("lot", "serial", "expiry", "first_serial", "serial_count", "bin")
 
 
 def _decimal_text(value):
@@ -68,6 +70,8 @@ class ReceiptLineInput(ContractInput):
     first_serial: str | None = Field(default=None, max_length=200, description="The first serial, only if said.")
     serial_count: str | int | None = Field(
         default=None, max_length=40, description="The serial count, only if said.")
+    bin: str | None = Field(
+        default=None, max_length=40, description="The bin the accepted goods are put away into, only if said.")
 
 
 class ReceivePurchaseOrderInput(ContractInput):
@@ -207,6 +211,17 @@ def _default_warehouse(ctx: Ctx, request: ReceiptRequest) -> dict:
     name = found.get("name", "")
     return {"id": found.get("warehouse") or found.get("id"), "value": name, "why": why,
             "text": f"{name}: {text}"}
+
+
+def _own_line(error: Refusal, request: ReceiptRequest) -> None:
+    """A stock refusal on a line names stock's own 1-based line, counting only the lines with goods accepted (the
+    lines stock gets); make it name the receipt's own line, and a bin field the receipt line's bin field."""
+    sent = [index for index, resolved in enumerate(request.lines) if resolved.accepted > 0]
+    n = error.data.get("line")
+    if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(sent):
+        error.data["line"] = sent[n - 1] + 1
+        if error.data.get("field") == "bin":
+            error.data["field"] = f"lines.{sent[n - 1]}.bin"
 
 
 def _stock_preview(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
@@ -377,7 +392,11 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
     ledger_lines: list = []
     stock_read: list[tuple[str, str]] = []
     if stock_in:
-        out = _stock_preview(ctx, request.receipt_date, stock_in)
+        try:
+            out = _stock_preview(ctx, request.receipt_date, stock_in)
+        except Refusal as error:
+            _own_line(error, request)
+            raise
         answered = out.get("lines", [])
         if len(answered) != len(stock_in):
             raise Refusal("The stock service answered with a different number of lines, "
@@ -575,7 +594,11 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
     receipt_id = new_id()
     entry_ids: list[str] = []
     if stock_in:
-        out = _stock_receive(ctx, receipt_id, request.receipt_date, stock_in)
+        try:
+            out = _stock_receive(ctx, receipt_id, request.receipt_date, stock_in)
+        except Refusal as error:
+            _own_line(error, request)
+            raise
         answered = out.get("lines", [])
         if len(answered) != len(stock_in):
             raise Refusal("The stock service answered with a different number of lines, "
@@ -661,6 +684,6 @@ DECLARES = {
     "posting_types": {VOUCHER: PostingType(
         moves="protected", label="a purchase receipt", undo="cancel the purchase receipt",
         undo_action="cancel_purchase_receipt", source="that receipt")},
-    "uses": ["stock.preview_receive?", "stock.receive_in?", "stock.list_warehouses?"],
+    "uses": ["stock.preview_receive?", "stock.receive_in?", "stock.list_warehouses?", "stock.move_bin_stock?"],
     "tool_areas": {NAME: ToolPlace(area="purchase_orders", place=120)},
 }

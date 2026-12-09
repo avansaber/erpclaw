@@ -126,7 +126,8 @@ def _plan(ctx: Ctx, inp: CoverBillWithOrder) -> CoverPlan:
     if landed:
         word = "landed cost" if len(landed) == 1 else "landed costs"
         raise Refusal(f"{bill['number']} is used by {word} {', '.join(landed)}, so its lines cannot be "
-                      "covered with an order. ERPClaw cannot undo a landed cost yet.", "bill_in_landed_cost")
+                      "covered with an order. ERPClaw cannot undo a landed cost or correct this bill yet.",
+                      "bill_in_landed_cost")
     order = progress.find_order(ctx, inp.order)
     supplier_name = _supplier_name(ctx, bill["supplier_id"])
     if order["supplier_id"] != bill["supplier_id"]:

@@ -60,6 +60,9 @@ def test_cancel_card_refuses_a_bill_a_landed_cost_used(engine):
         propose(engine, cid, {"bill": "BILL-2026-00001"}, "cancel_bill")
     assert caught.value.code == "bill_in_landed_cost", (caught.value.code, caught.value.message)
     assert "LC-2026-00001" in caught.value.message, caught.value.message
+    assert caught.value.message == (
+        "BILL-2026-00001 is used by landed cost LC-2026-00001, so it cannot be cancelled. "
+        "ERPClaw cannot undo a landed cost or correct this bill yet.")
     assert _books_state(engine, cid) == before
     check_ok(engine, cid)
 
@@ -75,6 +78,7 @@ def test_cancel_commit_refuses_once_a_landed_cost_used_the_bill(engine):
     assert out.status != "committed", (out.status, out.text)
     assert (out.data or {}).get("code") == "bill_in_landed_cost", (out.status, out.text, out.data)
     assert "LC-2026-00001" in out.text, out.text
+    assert "ERPClaw cannot undo a landed cost or correct this bill yet." in out.text, out.text
     assert _books_state(engine, cid) == before
     check_ok(engine, cid)
 
