@@ -273,7 +273,7 @@ class _Check:
         Returns the staged entry, or None when nothing counts."""
         row = self.existing(provider, finding.object_id)
         if row is None:
-            if finding.kind == "dispute_won":
+            if finding.kind in ("dispute_won", "payout_failed"):
                 return None
             invoice, link_id = finding.invoice, None
             if invoice is None and finding.charge_id is not None:
@@ -295,6 +295,10 @@ class _Check:
                     "currency": finding.currency, "arrival_on": finding.arrival_on}
         if finding.kind == "dispute_won":
             if row["state"] != "closed":
+                self.refresh(row, state="closed")
+            return None
+        if finding.kind == "payout_failed":
+            if row["state"] == "staged":
                 self.refresh(row, state="closed")
             return None
         if row["kind"] == finding.kind:

@@ -30,6 +30,7 @@ from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
 from erpclaw_core.previews import require_bank_or_clearing
 
+from . import repeats
 from . import tables as t
 from . import rule_match
 
@@ -334,12 +335,30 @@ def _book_lines(service_lines: list) -> list[tuple[str, str, str, Decimal]]:
     return rows
 
 
-def _digest_text(ctx: Ctx, plan: LinePlan, service_out: dict) -> str:
+def _repeat_of(ctx: Ctx, plan: LinePlan) -> str | None:
+    """The stored line this line may repeat, if any.
+
+    The same test as the imports, over every statement of the account, any
+    status, but never the line itself. A warning only: two like lines may
+    still be two real bank lines.
+    """
+    stored = repeats.stored_lines(ctx, plan.account["id"],
+                                  plan.line["line_date"], plan.line["line_date"])
+    for cand in stored:
+        if cand.id == plan.line["id"]:
+            continue
+        if repeats.may_repeat(plan.line["line_date"], plan.signed, plan.line["description"],
+                              cand.day, cand.amount, cand.text):
+            return f"{cand.name} line {cand.line_no}"
+    return None
+
+
+def _digest_text(ctx: Ctx, plan: LinePlan, service_out: dict, repeat_of: str | None) -> str:
     body = {"account": plan.account["id"], "statement": plan.statement["id"],
             "line": plan.line["id"], "amount": format(plan.signed, "f"), "currency": ctx.currency,
             "kind": plan.kind, "to_account": plan.to_account["id"] if plan.to_account else None,
             "party": plan.party_row["id"] if plan.party_row else None, "memo": plan.memo_text,
-            "service": service_out}
+            "repeat_of": repeat_of, "service": service_out}
     return json.dumps(body, sort_keys=True, default=str)
 
 
@@ -347,7 +366,11 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
     plan = _resolve(ctx, inp)
     preview_name, _, arg = _service_input(ctx, plan)
     out = call_service(ctx, CALLER, preview_name, arg)
+    repeat_of = _repeat_of(ctx, plan)
     sh = Shown(ctx.currency)
+    if repeat_of is not None:
+        sh.warning(f"Line {plan.line['line_no']} of {plan.statement['name']} may repeat "
+                   f"{repeat_of}. Post it only if it is a separate bank line.")
     for entry in plan.filled:
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
     if plan.kind in ("expense", "transfer"):
@@ -364,7 +387,7 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
     for number, name, side, amount in _book_lines(out["lines"]):
         sh.book(f"{number} {name}: {side} {sh.amount(amount)} {ctx.currency}")
     sh.title("Post a bank line entry")
-    return Preview(sh.card(), _token(_digest_text(ctx, plan, out)),
+    return Preview(sh.card(), _token(_digest_text(ctx, plan, out, repeat_of)),
                    needs=ApprovalNeeds(amount=plan.absolute))
 
 

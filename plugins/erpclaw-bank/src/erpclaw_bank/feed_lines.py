@@ -29,8 +29,8 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Money, Service, ServiceModel
 from erpclaw_core.previews import CardRow
-from erpclaw_core.text import same_text
 
+from . import repeats
 from . import tables as t
 
 
@@ -69,15 +69,6 @@ class TakeFedLinesOut(ServiceModel):
     statement: str
     added: int = Field(ge=0)
     skipped: int = Field(ge=0)
-
-
-@dataclass
-class StoredLine:
-    name: str
-    line_no: int
-    day: dt.date
-    amount: Decimal
-    text: str
 
 
 @dataclass
@@ -124,35 +115,6 @@ def _open_statement(ctx: Ctx, account_id: str) -> dict | None:
     return dict(row) if row is not None else None
 
 
-def _stored_ids(ctx: Ctx, account_id: str, wanted: set[str]) -> set[str]:
-    """The wanted provider ids already stored for the account."""
-    if not wanted:
-        return set()
-    rows = ctx.conn.execute(select(t.statement_line.c.feed_line_id)
-                            .join(t.statement,
-                                  t.statement.c.id == t.statement_line.c.statement_id)
-                            .where(t.statement.c.company_id == ctx.company_id,
-                                   t.statement.c.account_id == account_id,
-                                   t.statement_line.c.feed_line_id.in_(sorted(wanted)))
-                            .distinct()).scalars()
-    return {value for value in rows if value}
-
-
-def _stored_lines(ctx: Ctx, account_id: str) -> list[StoredLine]:
-    rows = ctx.conn.execute(select(t.statement.c.name, t.statement.c.created_at,
-                                   t.statement.c.id,
-                                   t.statement_line.c.line_no, t.statement_line.c.line_date,
-                                   t.statement_line.c.amount, t.statement_line.c.description)
-                            .join(t.statement,
-                                  t.statement.c.id == t.statement_line.c.statement_id)
-                            .where(t.statement.c.company_id == ctx.company_id,
-                                   t.statement.c.account_id == account_id)
-                            .order_by(t.statement.c.created_at, t.statement.c.id,
-                                      t.statement_line.c.line_no)).all()
-    return [StoredLine(name=row.name, line_no=row.line_no, day=row.line_date,
-                       amount=row.amount, text=row.description) for row in rows]
-
-
 def _read_set(ctx: Ctx, account_id: str) -> list[list[str]]:
     statement_ids = list(ctx.conn.execute(select(t.statement.c.id).where(
         t.statement.c.company_id == ctx.company_id,
@@ -168,12 +130,6 @@ def _read_set(ctx: Ctx, account_id: str) -> list[list[str]]:
             + [["bank_statement_line", lid] for lid in line_ids])
 
 
-def _match(day: dt.date, amount: Decimal, text: str,
-           other_day: dt.date, other_amount: Decimal, other_text: str) -> bool:
-    return (amount == other_amount and abs((day - other_day).days) <= 3
-            and same_text(text, other_text))
-
-
 def _plan(ctx: Ctx, inp: FeedLinesIn) -> FedPlan:
     account = _account(ctx, inp.account_id)
     for fed in inp.lines:
@@ -185,23 +141,16 @@ def _plan(ctx: Ctx, inp: FeedLinesIn) -> FedPlan:
         name = open_statement["name"]
     else:
         name = f"feed-{account['number']}-{_feed_count(ctx, inp.account_id) + 1}"
-    stored = _stored_ids(ctx, inp.account_id, {fed.line_id for fed in inp.lines})
-    kept = _stored_lines(ctx, inp.account_id)
+    stored = repeats.stored_provider_ids(ctx, inp.account_id, {fed.line_id for fed in inp.lines})
+    days = [fed.date for fed in inp.lines]
+    kept = repeats.stored_lines(ctx, inp.account_id, min(days), max(days))
     lines: list[tuple[str, str | None, bool]] = []
     for index, fed in enumerate(inp.lines):
         skipped = fed.line_id in stored
-        repeat: str | None = None
-        for cand in kept:
-            if _match(fed.date, fed.amount.value, fed.description,
-                      cand.day, cand.amount, cand.text):
-                repeat = f"{cand.name} line {cand.line_no}"
-                break
-        if repeat is None:
-            for earlier_pos, earlier in enumerate(inp.lines[:index]):
-                if _match(fed.date, fed.amount.value, fed.description,
-                          earlier.date, earlier.amount.value, earlier.description):
-                    repeat = f"line {earlier_pos + 1}"
-                    break
+        earlier = [(pos + 1, other.date, other.amount.value, other.description)
+                   for pos, other in enumerate(inp.lines[:index])]
+        repeat = repeats.find_repeat(fed.date, fed.amount.value, fed.description,
+                                     kept, earlier)
         lines.append((fed.line_id, repeat, skipped))
     return FedPlan(account, name, open_statement, lines, _read_set(ctx, inp.account_id))
 

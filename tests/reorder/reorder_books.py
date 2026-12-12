@@ -60,32 +60,37 @@ def due_line(b: Books, on: date | None = None):
     return reorder.ReorderDueWorkOut.model_validate(out).model_dump(mode="json")
 
 
-def plant_open_line(b: Books, item: str, warehouse: str, quantity: str, rate: str) -> dict:
-    """A submitted order with a line naming the warehouse and goods still due: the order card's own commit
-    for the order and its first line, then a planted second line row with the warehouse fixed. The card's
-    line names no warehouse, so only the planted line counts as inflow."""
+def plant_open_line(b: Books, item: str, quantity: str, rate: str) -> dict:
+    """A submitted order with one open line that names no warehouse, as the order card wrote lines
+    before they carried one: the order and the line go in as rows, so the line keeps no warehouse."""
     from datetime import date as _date
 
     from sqlalchemy import select
 
     from erpclaw_core.common import new_id as _new_id
+    from erpclaw_core.common import now as _now
+    from erpclaw_core.money import quantize as _quantize
+    from erpclaw_core.money import to_decimal as _to_decimal
+    from erpclaw_core.numbering import next_number as _next_number
 
-    _, out = b.run("create_purchase_order", supplier="Elm Bearing Foundry",
-                   delivery_date="2026-11-20", lines=[{"item": item, "quantity": quantity,
-                                                       "rate": rate}])
+    qty, unit = _to_decimal(quantity), _to_decimal(rate)
     with b.engine.begin() as conn:
-        order = dict(conn.execute(select(ot.purchase_order).where(
-            ot.purchase_order.c.company_id == b.company,
-            ot.purchase_order.c.number == out.data["number"])).mappings().one())
-        first = dict(conn.execute(select(ot.purchase_order_line).where(
-            ot.purchase_order_line.c.company_id == b.company,
-            ot.purchase_order_line.c.order_id == order["id"])).mappings().one())
+        ctx = b.ctx(conn)
+        total = _quantize(qty * unit, ctx.currency)
+        oid = _new_id()
+        conn.execute(ot.purchase_order.insert().values(
+            id=oid, company_id=b.company, number=_next_number(ctx, "PO", DAY),
+            supplier_id=b.ids["Elm Bearing Foundry"], order_date=DAY,
+            delivery_date=_date(2026, 11, 20), currency=ctx.currency,
+            untaxed=total, tax=_quantize(_to_decimal(0), ctx.currency), total=total,
+            status="submitted", revision=1, created_at=_now()))
         conn.execute(ot.purchase_order_line.insert().values(
-            id=_new_id(), company_id=b.company, order_id=order["id"], currency=first["currency"],
-            line_no=2, item_id=first["item_id"], quantity=first["quantity"], rate=first["rate"],
-            amount=first["amount"], warehouse_id=b.ids[warehouse],
+            id=_new_id(), company_id=b.company, order_id=oid, currency=ctx.currency,
+            line_no=1, item_id=b.ids[item], quantity=qty, rate=unit, amount=total,
             expected_date=_date(2026, 11, 20)))
-    return order
+        return dict(conn.execute(select(ot.purchase_order).where(
+            ot.purchase_order.c.company_id == b.company,
+            ot.purchase_order.c.id == oid)).mappings().one())
 
 
 def refused(b: Books, contract: str, fields: dict) -> Refusal:

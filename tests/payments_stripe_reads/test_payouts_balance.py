@@ -19,7 +19,7 @@ CURSOR = "1794700800"
 DAY = 1794700800
 
 
-def test_payouts_skip_failed_and_canceled(engine, fake_call, store, shapes):
+def test_payouts_failed_and_canceled_close(engine, fake_call, store, shapes):
     store(
         HOST,
         "GET-v1-payouts-gte-1794700800-n1.json",
@@ -35,9 +35,15 @@ def test_payouts_skip_failed_and_canceled(engine, fake_call, store, shapes):
     )
     with engine.connect() as conn:
         page = stripe_reads.read(company_ctx(conn), "payouts", CURSOR, DAY, Watch(invoices=(), charges=()))
-    assert [f.object_id for f in page.findings] == ["po_own_11", "po_own_12"]
+    assert [(f.object_id, f.kind) for f in page.findings] == [
+        ("po_own_11", "payout"),
+        ("po_own_12", "payout"),
+        ("po_own_13", "payout_failed"),
+        ("po_own_14", "payout_failed"),
+    ]
+    assert [f.amount for f in page.findings[2:]] == [Decimal("70.00"), Decimal("80.00")]
     assert page.seen == {"payouts": 4}
-    assert page.cursor == "1794701040"
+    assert page.cursor == "1794700860"
     first = page.findings[0]
     assert first.kind == "payout"
     assert first.invoice is None
@@ -45,6 +51,26 @@ def test_payouts_skip_failed_and_canceled(engine, fake_call, store, shapes):
     assert first.amount == Decimal("116.22")
     assert first.occurred_on == date(2026, 11, 15)
     assert first.arrival_on == date(2026, 11, 16)
+
+
+def test_paid_payouts_that_have_arrived_move_the_cursor_to_the_newest(
+        engine, fake_call, store, shapes):
+    store(
+        HOST,
+        "GET-v1-payouts-gte-1794700800-n1.json",
+        shapes.listing(
+            "/v1/payouts",
+            [
+                shapes.payout("po_own_41", 1794700860, 1794700800, 11622),
+                shapes.payout("po_own_42", 1794700920, 1794614400, 5000),
+            ],
+        ),
+    )
+    with engine.connect() as conn:
+        page = stripe_reads.read(company_ctx(conn), "payouts", CURSOR, DAY, Watch(invoices=(), charges=()))
+    assert [f.object_id for f in page.findings] == ["po_own_41", "po_own_42"]
+    assert all(f.kind == "payout" for f in page.findings)
+    assert page.cursor == "1794700920"
 
 
 def test_jpy_payout(engine, fake_call, store, shapes):

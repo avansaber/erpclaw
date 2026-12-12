@@ -78,6 +78,10 @@ class PurchaseOrderLineInput(ContractInput):
         default=None, max_length=5,
         description=("The taxes on this line, each exactly as the owner said it. "
                      "Leave out when the owner named no tax."))
+    warehouse: str | None = Field(
+        default=None, max_length=140,
+        description=("The warehouse the goods go to, as the owner named it; "
+                     "leave out for the item's own warehouse."))
 
 
 class CreatePurchaseOrder(ContractInput):
@@ -108,6 +112,9 @@ class ResolvedLine:
     taxes: tuple[str, ...] = ()
     filled_rate: bool = False
     filled_expected: bool = False
+    warehouse_id: str | None = None
+    warehouse_name: str | None = None
+    warn_no_warehouse: bool = False
 
 
 @dataclass(frozen=True)
@@ -137,6 +144,9 @@ class PlannedLine:
     taxes: tuple[str, ...]
     filled_rate: bool
     filled_expected: bool
+    warehouse_id: str | None = None
+    warehouse_name: str | None = None
+    warn_no_warehouse: bool = False
 
 
 @dataclass
@@ -176,6 +186,43 @@ def check_line_account(ctx: Ctx, item: dict, said: str | None, field_path: str) 
         raise
     _check_expense(account)
     return account
+
+
+def match_warehouse(ctx: Ctx, said: str, field_path: str) -> dict:
+    """The warehouse the owner named, through stock's warehouse list, with the receipt's match
+    and words: the name folded, else the name as typed; unknown names ask with every warehouse."""
+    rows = call_service(ctx, "purchases", "stock.list_warehouses", {}).get("warehouses", [])
+    want = masters.normalise_name(said)
+    hits = [w for w in rows if masters.normalise_name(w.get("name", "")) == want]
+    if len(hits) == 1:
+        return hits[0]
+    exact = [w for w in rows if w.get("name") == said]
+    if len(exact) == 1:
+        return exact[0]
+    labels = [w.get("name", "") for w in rows]
+    asked = "; ".join(labels) if labels else "no warehouses"
+    raise Refusal(f"There is no warehouse called '{said}'. Which one: {asked}?", "warehouse_unknown",
+                  options=labels, field=field_path,
+                  choices=[{"label": name, "ref": name} for name in labels])
+
+
+def resolve_line_warehouse(ctx: Ctx, item: dict, said: str | None, field_path: str
+                           ) -> tuple[str | None, str | None, bool]:
+    """A stock line's warehouse as (id, name, warn): the named one resolved, else the item's
+    receipt warehouse. A service line names none. Warn when neither names one and the books
+    hold two or more warehouses, so the card says the line counts in no proposal."""
+    if item.get("kind") != "stock":
+        if said is not None and said.strip():
+            raise Refusal(f"{item['name']} is a service item, so its line names no warehouse.",
+                          "warehouse_on_service_line", field=field_path)
+        return None, None, False
+    if said is not None and said.strip():
+        found = match_warehouse(ctx, said.strip(), field_path)
+        return found.get("warehouse") or found.get("id"), found.get("name"), False
+    out = call_service(ctx, "purchases", "stock.receipt_warehouse", {"item": item["id"]})
+    if out.get("warehouse") is not None:
+        return out["warehouse"], out.get("name"), False
+    return None, None, len(out.get("warehouses", [])) >= 2
 
 
 def _discount_spelling(value: Decimal) -> str:
@@ -221,6 +268,8 @@ def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
     resolved = []
     for n, (line, item) in enumerate(zip(inp.lines, found)):
         account = check_line_account(ctx, item, line.account, f"lines.{n}.account")
+        warehouse_id, warehouse_name, warn = resolve_line_warehouse(
+            ctx, item, line.warehouse, f"lines.{n}.warehouse")
         discount = spelling = None
         if line.discount_percent is not None:
             discount, spelling = _check_discount(line.discount_percent, f"lines.{n}.discount_percent")
@@ -235,7 +284,7 @@ def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
             line.expected_date or inp.delivery_date,
             line.description.strip() if line.description else None,
             dict(line.dimensions) if line.dimensions else None, taxes, filled_rate,
-            line.expected_date is None))
+            line.expected_date is None, warehouse_id, warehouse_name, warn))
     return OrderRequest(supplier["id"], inp.delivery_date, tuple(resolved),
                         _kept(inp.terms_note), _kept(inp.delivery_note), _kept(inp.requester),
                         _kept(inp.supplier_ref))
@@ -342,7 +391,10 @@ def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
         gross, amount = line_amount(line.quantity, line.rate, line.discount, currency)
         planned.append(PlannedLine(item, to_decimal(line.quantity), to_decimal(line.rate), line.discount,
                                    line.discount_spelling, gross, amount, account, line.expected_date,
-                                   line.description, tags, line.taxes, line.filled_rate, line.filled_expected))
+                                   line.description, tags, line.taxes, line.filled_rate, line.filled_expected,
+                                   line.warehouse_id, line.warehouse_name, line.warn_no_warehouse))
+        if line.warehouse_id is not None:
+            rows.add(("stock_warehouse", line.warehouse_id))
     taxed = compute_order_tax(
         ctx, [OrderTaxLine(line.amount, line.quantity, line.taxes) for line in planned],
         order_date, currency)
@@ -359,6 +411,9 @@ def preview_order(ctx: Ctx, request: OrderRequest) -> Preview:
     sh.title("Create a purchase order")
     sh.line("Supplier", plan.supplier["name"])
     sh.line("Delivery date", f"{request.delivery_date:%d %b %Y}")
+    houses = sorted({line.warehouse_name for line in plan.lines if line.warehouse_name})
+    if houses:
+        sh.line("Warehouse", ", ".join(houses))
     for line in plan.lines:
         rate = sh.unit_price(line.rate)
         amount = sh.amount(line.amount)
@@ -381,6 +436,10 @@ def preview_order(ctx: Ctx, request: OrderRequest) -> Preview:
     if plan.supplier.get("payment_days") is not None:
         sh.line("Payment terms", f"{plan.supplier['payment_days']} days")
     sh.book(BOOK_LINE)
+    for line in plan.lines:
+        if line.warn_no_warehouse:
+            sh.warning(f"No warehouse is named for {line.item['name']}, and these books have no default "
+                       "warehouse, so reorder proposals do not count this line.")
     for n, line in enumerate(plan.lines):
         if line.filled_rate:
             shown = fmt_rate(line.rate, ctx.currency).replace(",", "")
@@ -425,7 +484,7 @@ def commit_order(ctx: Ctx, request: OrderRequest, operation_key: str) -> Result:
             item_id=line.item["id"], description=line.description, quantity=line.quantity, rate=line.rate,
             discount_percent=line.discount_spelling, amount=line.amount,
             account_id=line.account["id"] if line.account is not None else None,
-            expected_date=line.expected_date,
+            warehouse_id=resolved.warehouse_id, expected_date=line.expected_date,
             dimension_set_id=dimensions.set_for(ctx, resolved.dimensions)))
     audit(ctx, "create_purchase_order", "purchase_order", oid,
           detail={"number": number, "total": str(plan.total)})
@@ -469,4 +528,5 @@ CONTRACTS = [CREATE_PURCHASE_ORDER]
 DECLARES = {
     "tool_areas": {NAME: ToolPlace(area="purchase_orders", place=10)},
     "approval_amounts": [NAME],
+    "uses": ["stock.receipt_warehouse?"],
 }

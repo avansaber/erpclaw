@@ -2,7 +2,9 @@
 
 The mirror of aged receivables for suppliers: submitted bills joined to their
 payable item, plus opening and delivery payable items counted as bills dated at
-their posting date. Read with SELECT only. Nothing posts.
+their posting date. Supplier credits dated on or before the date lower each
+item, and what no counted item took is a row of its own. Read with SELECT
+only, plus the purchases read of those credits. Nothing posts.
 
 Every figure is books money: a bill in another currency counts at its open
 amount in the books (`functional_outstanding`), its own figure named beside
@@ -10,6 +12,7 @@ it, so the total is what the payable account holds.
 """
 from __future__ import annotations
 
+import datetime as dt
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -20,6 +23,7 @@ from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
+from erpclaw_core.plugins import call_service
 
 from erpclaw_reports import shared
 
@@ -131,8 +135,20 @@ def build(ctx: Ctx, inp) -> Result:
             continue
         live_items.append(row)
 
+    # What each supplier credit dated on or before the date took off each payable item, once for the report.
+    credit_args: dict = {"as_of": as_of.isoformat()}
+    if supplier is not None:
+        credit_args["supplier_id"] = supplier["id"]
+    credits = call_service(ctx, "reports", "purchases.supplier_credits", credit_args)["credits"]
+    credited: dict[str, Decimal] = {}
+    for credit in credits:
+        for take in credit["taken"]:
+            credited[take["payable_id"]] = credited.get(take["payable_id"], ZERO) + to_decimal(take["amount"])
+    live_ids = {row["id"] for row in live_items}
+
     # Each payable's open amount at the date is its total less what stood against it on it: allocations of
-    # payments posted on or before it and not reversed by then, in its own currency and in books money.
+    # payments posted on or before it and not reversed by then, in its own currency and in books money,
+    # and supplier credits dated on or before it, in books money on both figures.
     pay_q = select(supplier_payment.c.id).where(supplier_payment.c.company_id == ctx.company_id,
                                                 supplier_payment.c.posting_date <= as_of)
     if supplier is not None:
@@ -154,8 +170,9 @@ def build(ctx: Ctx, inp) -> Result:
     detail = []
     for row in live_items:
         taken, taken_functional = paid.get(row["id"], [ZERO, ZERO])
-        own = to_decimal(row["amount"]) - taken
-        out = to_decimal(row["functional_amount"]) - taken_functional
+        credit_taken = credited.get(row["id"], ZERO)
+        own = to_decimal(row["amount"]) - taken - credit_taken
+        out = to_decimal(row["functional_amount"]) - taken_functional - credit_taken
         if own == 0 and out == 0:
             continue
         age_date = row["due_date"] or row["posting_date"]
@@ -182,6 +199,30 @@ def build(ctx: Ctx, inp) -> Result:
             "_out": out,
             "_due": row["due_date"],
             "_posting": row["posting_date"],
+        })
+    for credit in credits:
+        total_credit = to_decimal(credit["total"])
+        used = sum((to_decimal(take["amount"]) for take in credit["taken"]
+                    if take["payable_id"] in live_ids), ZERO)
+        rest = total_credit - used
+        if rest <= 0:
+            continue
+        credit_date = dt.date.fromisoformat(credit["credit_date"])
+        age_days = (as_of - credit_date).days
+        out = -rest
+        detail.append({
+            "supplier": credit["supplier"],
+            "bill": credit["number"],
+            "source_type": "supplier_credit",
+            "kind": "unallocated_credit",
+            "due_date": None,
+            "posting_date": credit["credit_date"],
+            "age_days": age_days,
+            "outstanding": _money(out, ctx.currency),
+            "bucket": _bucket(age_days),
+            "_out": out,
+            "_due": None,
+            "_posting": credit_date,
         })
     detail.sort(key=lambda d: (-d["age_days"], -d["_out"], d["bill"]))
 
@@ -221,6 +262,10 @@ def build(ctx: Ctx, inp) -> Result:
     for d in visible:
         shown = sh.amount(d["_out"], "outstanding", d["bill"])
         figures.append(shown)
+        if d.get("kind") == "unallocated_credit":
+            lines.append(f"  {d['bill']} {d['supplier']}  {shown} unallocated credit from "
+                         f"{d['_posting']:%d %b %Y}")
+            continue
         if "_own_shown" in d:
             shown = f"{shown} ({d['_own_shown']})"
         if d["age_days"] > 0:
@@ -242,8 +287,9 @@ def build(ctx: Ctx, inp) -> Result:
     sub: dict[str, Decimal] = {}
     for d in detail:
         sub[d["supplier"]] = sub.get(d["supplier"], ZERO) + d["_out"]
-    rows = [{k: d[k] for k in ("supplier", "bill", "old_number", "source_type", "due_date", "posting_date", "age_days",
-                               "outstanding", "bucket", "transaction_currency", "transaction_outstanding")
+    rows = [{k: d[k] for k in ("supplier", "bill", "old_number", "source_type", "kind", "due_date",
+                               "posting_date", "age_days", "outstanding", "bucket",
+                               "transaction_currency", "transaction_outstanding")
              if k in d} for d in detail]
     data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
             "supplier": supplier_name, "total": _money(total, ctx.currency),

@@ -219,9 +219,7 @@ def commit_return(ctx: Ctx, inp: RecordSalesReturn, key: str) -> Result:
     cost = ss.ZERO
     for n, line in enumerate(plan.lines, 1):
         p = line.part
-        out = ss.stock(ctx, "return_in", voucher_type="sales_return", voucher=rid,
-                       posting_date=plan.when.isoformat(), original={"voucher": p.voucher_id, "line": p.stock_line},
-                       qty=fmt_qty(p.qty), **ss.named_fields(lot=p.lot, serial=p.serial))
+        out = ss.return_part(ctx, "sales_return", rid, plan.when, p)
         stock_lines += ss.lines_of(out["ledger_lines"])
         cost += to_decimal(out["cost"])
         ctx.conn.execute(t.return_line.insert().values(

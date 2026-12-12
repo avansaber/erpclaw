@@ -60,7 +60,7 @@ def test_all_rejected_names_the_only_warehouse(books):
     assert all(row["value"] != "" for row in card["rows"] if row["label"] == "Warehouse")
     assert {p["field"]: p["value"] for p in card["filled_in"]} == {
         "date": TODAY, "warehouse": WAREHOUSE}
-    assert _filled_warehouse(card)[0]["why"] == "only_one"
+    assert _filled_warehouse(card)[0]["why"] == "order"
     assert found["Total"]["amounts"] == ["0.00"]
     assert found["Received"]["value"] == "0 of 10 received, 3 rejected, 7 still missing"
     assert [w for w in card["warnings"] if "still missing" in w] == [
@@ -92,7 +92,7 @@ def test_all_rejected_among_several_takes_the_company_default(books):
     card = _all_rejected(eng, owner, number)
     assert rows(card)["Warehouse"]["value"] == WAREHOUSE
     filled = _filled_warehouse(card)
-    assert [(p["value"], p["why"]) for p in filled] == [(WAREHOUSE, "stock_default")]
+    assert [(p["value"], p["why"]) for p in filled] == [(WAREHOUSE, "order")]
 
 
 def test_all_rejected_takes_the_order_lines_warehouse(books):
@@ -151,7 +151,7 @@ def test_part_rejected_lines_keep_the_stock_choice(books):
         {"item": WIRE, "received": "1", "rejected": "1", "reason": "cut short"}])
     assert rows(card)["Warehouse"]["value"] == WAREHOUSE
     filled = _filled_warehouse(card)
-    assert [(p["value"], p["why"]) for p in filled] == [(WAREHOUSE, "stock_default")]
+    assert [(p["value"], p["why"]) for p in filled] == [(WAREHOUSE, "order")]
     assert [w for w in card["warnings"] if "still missing" in w] == [
         "4 of Circuit Board still missing", "3 of Copper Wire still missing"]
     posted = door.approve(eng, card["card_id"], card["digest"], owner)

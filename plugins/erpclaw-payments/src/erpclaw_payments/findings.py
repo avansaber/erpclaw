@@ -21,7 +21,7 @@ from erpclaw_core.dates import day_of_timestamp
 class Finding:
     """One staged provider event: a payment, refund, dispute or payout."""
 
-    kind: str  # paid, refund, dispute_opened, dispute_lost, dispute_won, payout
+    kind: str  # paid, refund, dispute_opened, dispute_lost, dispute_won, payout, payout_failed
     object_id: str  # the provider's id of the session, refund, dispute or payout
     charge_id: str | None  # the provider's charge, for card events
     invoice: str | None  # the invoice number the provider holds, from its metadata

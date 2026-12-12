@@ -11,7 +11,8 @@ then on the supplier's other open items, oldest first, held ones left out. Whate
 supplier's credit, and the supplier's next bills take it first, through `takes_for` and `apply_takes`.
 
 The read service `payable_credits` gives what the credits took off one payable item, from their allocations, so
-the supplier payment checks count it beside the payments.
+the supplier payment checks count it beside the payments. The read service `supplier_credits` lists the credits
+dated on or before a date, with what each took off each payable item, so dated reads count them.
 """
 from __future__ import annotations
 
@@ -213,6 +214,69 @@ def payable_credits(ctx: Ctx, inp: PayableCreditsIn) -> dict:
     taken = canonical(quantize(sum((to_decimal(amount) for _, amount in found), Decimal(0)), ctx.currency),
                       ctx.currency)
     return {"amount": taken, "functional_amount": taken}
+
+
+class SupplierCreditsIn(ServiceModel):
+    as_of: dt.date
+    supplier_id: str | None = Field(default=None)
+
+
+class SupplierCreditTaken(ServiceModel):
+    payable_id: str
+    amount: str
+
+
+class SupplierCreditRow(ServiceModel):
+    number: str
+    supplier_id: str
+    supplier: str
+    credit_date: dt.date
+    total: str
+    taken: list[SupplierCreditTaken]
+
+
+class SupplierCreditsOut(ServiceModel):
+    credits: list[SupplierCreditRow]
+
+
+def supplier_credits(ctx: Ctx, inp: SupplierCreditsIn) -> dict:
+    """Each supplier credit dated on or before the date, with its number, supplier, date, total and what it took
+    off each payable item. A credit stands from its own date; no tool reverses one, so the date alone decides.
+    Books money only: an allocation in another currency is refused."""
+    c = ot.supplier_credit
+    q = (select(c.c.id, c.c.number, c.c.supplier_id, c.c.credit_date, c.c.total,
+                m.party.c.name.label("supplier_name"))
+         .select_from(c.join(m.party, (m.party.c.company_id == c.c.company_id)
+                                    & (m.party.c.id == c.c.supplier_id)))
+         .where(c.c.company_id == ctx.company_id, c.c.credit_date <= inp.as_of)
+         .order_by(c.c.credit_date, c.c.number))
+    if inp.supplier_id is not None:
+        q = q.where(c.c.supplier_id == inp.supplier_id)
+    rows = list(ctx.conn.execute(q).mappings())
+    if not rows:
+        return {"credits": []}
+    a = ot.supplier_credit_allocation
+    allocs = list(ctx.conn.execute(select(
+        a.c.credit_id, a.c.payable_id, a.c.currency, a.c.amount).where(
+        a.c.company_id == ctx.company_id,
+        a.c.credit_id.in_([r["id"] for r in rows]))).mappings())
+    if any(r["currency"] != ctx.currency for r in allocs):
+        raise Refusal("A supplier credit's allocation is not in the books currency.", "payment_source")
+    by_credit: dict[str, list[dict]] = {}
+    for r in allocs:
+        by_credit.setdefault(r["credit_id"], []).append({
+            "payable_id": r["payable_id"],
+            "amount": format(quantize(to_decimal(r["amount"]), ctx.currency), "f")})
+    for takes in by_credit.values():
+        takes.sort(key=lambda e: e["payable_id"])
+    return {"credits": [{
+        "number": r["number"],
+        "supplier_id": r["supplier_id"],
+        "supplier": r["supplier_name"],
+        "credit_date": r["credit_date"].isoformat(),
+        "total": format(quantize(to_decimal(r["total"]), ctx.currency), "f"),
+        "taken": by_credit.get(r["id"], []),
+    } for r in rows]}
 
 
 def credits_on_bill(ctx: Ctx, bill: dict) -> list[str]:
@@ -622,7 +686,9 @@ CONTRACT = WriteContract(
 CONTRACTS = [CONTRACT]
 
 # The reader the supplier payment check asks: what credits took off one payable item (payables.credited).
-SERVICES = [Service(payables.CREDITS_READ, "read", PayableCreditsIn, PayableCreditsOut, payable_credits)]
+# The dated reader: each credit dated on or before a date, with what each took off each item.
+SERVICES = [Service(payables.CREDITS_READ, "read", PayableCreditsIn, PayableCreditsOut, payable_credits),
+            Service("supplier_credits", "read", SupplierCreditsIn, SupplierCreditsOut, supplier_credits)]
 
 DECLARES = {
     "tool_areas": {NAME: ToolPlace(area="purchases", place=600)},
