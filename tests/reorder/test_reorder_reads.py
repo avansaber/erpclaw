@@ -5,7 +5,7 @@ from __future__ import annotations
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.plugins import REGISTRY, load_plugins
 
-from reorder_books import amounts, fresh, plant_open_line, proposals, set_level
+from reorder_books import amounts, fresh, proposals, set_level
 
 
 def test_plain_and_top_up_suggestions(engine):
@@ -110,7 +110,8 @@ def test_open_inflow_covers_the_gap(engine):
     b.run("create_invoice", customer="Acme Corporation",
           items=[{"item": "Gizmo", "quantity": "85", "rate": "60.00"}])
     assert amounts(proposals(b))[2] == ("suggested", "Gizmo @ Main Warehouse", "105")
-    plant_open_line(b, "Gizmo", "Main Warehouse", "60", "40.00")
+    b.run("create_purchase_order", supplier="Elm Bearing Foundry", delivery_date="2026-11-20",
+          lines=[{"item": "Gizmo", "quantity": "60", "rate": "40.00"}])
     found = proposals(b)
     assert found.data == {"count": 1}
     assert amounts(found) == [

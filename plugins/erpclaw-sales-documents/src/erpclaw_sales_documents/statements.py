@@ -4,7 +4,7 @@ Ported from ERPNext Customer Ledger Summary
 (`customer_ledger_summary.py`): each line contributes debit minus credit
 (:282); opening is the sum before from-date (:285-286); buckets are opening,
 invoiced, paid, return and closing (:266-283). This port uses exact decimal
-text throughout and reads the sales tables only.
+text throughout and reads the sales tables and core's hand opening items.
 
 Two currencies are never added: each document counts in its own
 currency, at that currency's scale. A customer whose documents are in one
@@ -33,7 +33,7 @@ ZERO = Decimal("0")
 
 
 def _table(name: str):
-    """A sales table through core's shared metadata: a plugin never imports
+    """A table through core's shared metadata: a plugin never imports
     another plugin's package. Looked up late, so the import order of the
     plugins cannot matter."""
     return metadata.tables[name]
@@ -104,6 +104,32 @@ def _writeoffs(ctx: Ctx, customer_id: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _discounts(ctx: Ctx, customer_id: str) -> list[dict]:
+    """Discounts granted after submit on the customer's invoices, each with its
+    invoice's number. A discounted invoice cannot be cancelled, so each row stands."""
+    disc, inv = _table("sales_invoice_discount"), _table("sales_invoice")
+    rows = ctx.conn.execute(select(
+        disc.c.posting_date, disc.c.amount, disc.c.currency, inv.c.number.label("number"))
+        .join(inv, inv.c.id == disc.c.invoice_id)
+        .where(disc.c.company_id == ctx.company_id,
+               inv.c.customer_id == customer_id)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def _openings(ctx: Ctx, customer_id: str) -> list[dict]:
+    """The hand opening items of the customer: each counts at its full amount,
+    never its open rest, since the payments that settled it are rows of their own."""
+    op = _table("customer_opening_receivable")
+    rows = ctx.conn.execute(select(op).where(
+        op.c.company_id == ctx.company_id, op.c.customer_id == customer_id)).mappings().all()
+    out = []
+    for r in rows:
+        row = dict(r)
+        row["number"] = row["old_reference"] or row["source_number"]
+        out.append(row)
+    return out
+
+
 def _default_from(ctx: Ctx, customer_id: str, to_eff: dt.date, include_paid: bool) -> dt.date:
     """The first date covered when none was sent: the first open item's date,
     or, when paid items were asked for too, the first item's date."""
@@ -111,7 +137,11 @@ def _default_from(ctx: Ctx, customer_id: str, to_eff: dt.date, include_paid: boo
         inv = _table("sales_invoice")
         dates = [r["posting_date"] for r in ctx.conn.execute(select(inv.c.posting_date).where(
             inv.c.company_id == ctx.company_id, inv.c.customer_id == customer_id,
-            inv.c.status.in_(OPEN_INVOICE))).all()]
+            inv.c.status.in_(OPEN_INVOICE))).mappings().all()]
+        op = _table("customer_opening_receivable")
+        dates += [r["posting_date"] for r in ctx.conn.execute(select(op.c.posting_date).where(
+            op.c.company_id == ctx.company_id, op.c.customer_id == customer_id,
+            op.c.status == "open")).mappings().all()]
         if dates:
             first = min(dates)
             return first if first <= to_eff else to_eff
@@ -122,6 +152,8 @@ def _default_from(ctx: Ctx, customer_id: str, to_eff: dt.date, include_paid: boo
     dates += [r["posting_date"] for r in _credit_notes(ctx, customer_id)]
     dates += [r["posting_date"] for r in _refunds(ctx, customer_id)]
     dates += [r["posting_date"] for r in _writeoffs(ctx, customer_id)]
+    dates += [r["posting_date"] for r in _discounts(ctx, customer_id)]
+    dates += [r["posting_date"] for r in _openings(ctx, customer_id)]
     if not dates:
         return to_eff
     first = min(dates)
@@ -129,11 +161,13 @@ def _default_from(ctx: Ctx, customer_id: str, to_eff: dt.date, include_paid: boo
 
 
 # Each kind of document: its rows' money column and its sign on the balance.
-# Invoices and refunds add; payments, credit notes and write-offs subtract.
-KINDS = ("invoices", "payments", "notes", "refunds", "writeoffs")
+# Invoices, refunds and hand opening items add; payments, credit notes,
+# write-offs and discounts subtract.
+KINDS = ("invoices", "payments", "notes", "refunds", "writeoffs", "discounts", "openings")
 COLUMN = {"invoices": "total", "payments": "amount", "notes": "total", "refunds": "amount",
-          "writeoffs": "amount"}
-SIGN = {"invoices": 1, "payments": -1, "notes": -1, "refunds": 1, "writeoffs": -1}
+          "writeoffs": "amount", "discounts": "amount", "openings": "amount"}
+SIGN = {"invoices": 1, "payments": -1, "notes": -1, "refunds": 1, "writeoffs": -1,
+        "discounts": -1, "openings": 1}
 ROWS_SHOWN = 50
 
 
@@ -152,10 +186,11 @@ def _block(currency: str, docs: dict[str, list[dict]], from_eff: dt.date, to_eff
              "amount": _q(currency, SIGN[k] * to_decimal(r[COLUMN[k]]))}
             for k in KINDS for r in inside[k]]
     rows.sort(key=lambda r: (r["date"], r["number"]))
-    return {"currency": currency, "opening": opening, "invoiced": sums["invoices"],
+    return {"currency": currency, "opening": opening,
+            "invoiced": _q(currency, sums["invoices"] + sums["openings"]),
             "paid": sums["payments"], "returns": sums["notes"], "refunds": sums["refunds"],
-            "writeoffs": sums["writeoffs"], "closing": closing, "rows": rows,
-            "has_rows": bool(rows)}
+            "writeoffs": sums["writeoffs"], "discounts": sums["discounts"],
+            "closing": closing, "rows": rows, "has_rows": bool(rows)}
 
 
 def _render(block: dict, name: str, head: str, from_eff: dt.date, to_eff: dt.date
@@ -182,8 +217,8 @@ def _render(block: dict, name: str, head: str, from_eff: dt.date, to_eff: dt.dat
     paid_text = sh.amount(block["paid"], "amount", "paid")
     figures += [invoiced_text, paid_text]
     totals = f"Invoiced {invoiced_text}, paid {paid_text}"
-    for key, what, label in (("returns", "returns", "returns"), ("refunds", "refunds", "refunds"),
-                             ("writeoffs", "writeoffs", "write-offs")):
+    for key, what, label in (("returns", "returns", "returns"), ("discounts", "discounts", "discounts"),
+                             ("refunds", "refunds", "refunds"), ("writeoffs", "writeoffs", "write-offs")):
         if block[key] != zero:
             text = sh.amount(block[key], "amount", what)
             figures.append(text)
@@ -197,7 +232,7 @@ def _render(block: dict, name: str, head: str, from_eff: dt.date, to_eff: dt.dat
             "closing": format(block["closing"], "f"),
             "rows": [{"date": r["date"].isoformat(), "number": r["number"],
                       "amount": format(r["amount"], "f")} for r in shown_rows]}
-    for key in ("returns", "refunds", "writeoffs"):
+    for key in ("returns", "discounts", "refunds", "writeoffs"):
         if block[key] != zero:
             data[key] = format(block[key], "f")
     return parts, figures, sh, data
@@ -214,7 +249,8 @@ def get_customer_statement(ctx: Ctx, inp: CustomerStatement) -> Result:
 
     docs = {"invoices": _invoices(ctx, cust["id"]), "payments": _payments(ctx, cust["id"]),
             "notes": _credit_notes(ctx, cust["id"]), "refunds": _refunds(ctx, cust["id"]),
-            "writeoffs": _writeoffs(ctx, cust["id"])}
+            "writeoffs": _writeoffs(ctx, cust["id"]), "discounts": _discounts(ctx, cust["id"]),
+            "openings": _openings(ctx, cust["id"])}
     # Each currency of a document up to the to date; the books currency first.
     seen = {r["currency"] for k in KINDS for r in docs[k] if r["posting_date"] <= to_eff}
     order = sorted(seen, key=lambda c: (c != ctx.currency, c))

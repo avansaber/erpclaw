@@ -598,8 +598,8 @@ def credit_taxed(ctx: Ctx, plan, operation_key: str | None) -> dict:
     It writes what `stock_sales.credit` writes (the credit note, its lines, one return per issue, the
     outstanding conditional on the read) but posts the mirror of a taxed invoice — sales debit for the
     untaxed credit, one liability debit per tax, receivable credit for the whole — then stores the
-    negated link and report rows. Untaxed credits keep calling `stock_sales.credit` untouched; no
-    stock file changes here, so the taxed path lives here."""
+    negated link and report rows. The stock returns go through the shared `stock_sales.return_part`
+    call, as the untaxed commit's do; only the mirror posting and the stored tax rows live here."""
     from . import stock_sales as ss
 
     inv = plan.invoice
@@ -621,9 +621,7 @@ def credit_taxed(ctx: Ctx, plan, operation_key: str | None) -> dict:
         slot = plan.line_taxes[k - 1] if getattr(plan, "line_taxes", None) else None
         stored.append((k, lid, slot))
         for p in cl.parts:
-            out = ss.stock(ctx, "return_in", voucher_type="sales_credit_note", voucher=cid,
-                           posting_date=plan.when.isoformat(),
-                           original={"voucher": p.voucher_id, "line": p.stock_line}, qty=fmt_qty(p.qty))
+            out = ss.return_part(ctx, "sales_credit_note", cid, plan.when, p)
             stock_lines += ss.lines_of(out["ledger_lines"])
             ctx.conn.execute(t.credit_note_return.insert().values(
                 id=new_id(), company_id=ctx.company_id, credit_note_line_id=lid, currency=ctx.currency,

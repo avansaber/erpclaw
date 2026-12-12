@@ -62,6 +62,7 @@ SERVICE_MONEY = {
     "move_note_model": (),
     "due_work": (),
     "free_quantity": (),
+    "receipt_warehouse": (),
     "stock_outflow": (),
     "resolve_barcode": (),
     "item_barcodes": (),
@@ -128,7 +129,8 @@ def test_public_output_inventory_matches_manifest():
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
     assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {
         "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
-        "move_note_model", "due_work", "free_quantity", "stock_outflow", "resolve_barcode", "item_barcodes",
+        "move_note_model", "due_work", "free_quantity", "receipt_warehouse", "stock_outflow", "resolve_barcode",
+        "item_barcodes",
         "landed_costs_of_bill", "find_bin",
         "preview_make_bin", "make_bin", "preview_change_bin", "change_bin", "lots_on_hand", "serials_on_hand"}
     assert {name: MANIFEST.contracts[name] for name in DELIVERIES} == {"record_goods_received": "write"}

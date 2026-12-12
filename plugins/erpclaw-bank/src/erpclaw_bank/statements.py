@@ -8,6 +8,7 @@ imported. No party matching on import: `party_id` stays null in 3.0.
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import hashlib
 import json
 import re
@@ -22,9 +23,11 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.money import MoneyError, canonical, to_amount
+from erpclaw_core.money import MoneyError, canonical, fmt, to_amount
 from erpclaw_core.payables import paying_account
+from erpclaw_core.text import same_text
 
+from . import repeats
 from . import tables as t
 from .parsers import StatementParseError, _HEADER_TO_COLUMN, parse_csv, parse_ofx
 
@@ -34,6 +37,14 @@ CARD_LINE_CAP = 20
 MAX_BYTES = 200_000
 
 BOOKS_LINE = "Nothing is posted; this only stores a draft statement."
+
+
+class SkipEntry(Input):
+    date: dt.date = Field(description="The line's date, e.g. 2026-11-05.")
+    amount: str = Field(min_length=1, max_length=40,
+                        description="The line's signed amount, e.g. -45.50.")
+    description: str = Field(max_length=500,
+                             description="The line's text as the provider gives it.")
 
 
 class ImportStatement(Input):
@@ -50,6 +61,9 @@ class ImportStatement(Input):
         default=None, max_length=3, description="The CSV delimiter. Leave this out unless the person names it; the books use a comma.")
     decimal_point: str | None = Field(
         default=None, max_length=3, description="The CSV decimal separator. Leave this out unless the person names it; the books use a point.")
+    skip: list[SkipEntry] | None = Field(
+        default=None, max_length=50,
+        description="Lines to leave out, each by its date, signed amount and text.")
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Importing a statement posts nothing, so it takes no date."""
@@ -81,6 +95,16 @@ class ImportedLine:
     number: str | None
     reference: str | None
     info_text: str  # the JSON of the parsed info dict
+    repeat: str | None = None  # the line it may repeat, in the rule's words
+
+
+@dataclass
+class AlreadyImportedLine:
+    position: int  # 1-based, in file order
+    day: date
+    amount: Decimal  # at the books scale
+    description: str
+    where: str  # the first stored line with its number or reference
 
 
 @dataclass
@@ -97,6 +121,8 @@ class StatementPlan:
     imported: list[ImportedLine]
     skipped: int
     total: Decimal
+    left_out: list[ImportedLine]
+    already: list[AlreadyImportedLine]
     # The CSV date format the books filled in, its why code and its text; None when sent or not CSV.
     date_format: str | None = None
     date_format_why: str | None = None
@@ -176,6 +202,37 @@ def _balance(ctx: Ctx, label: str, text: str | None) -> Decimal | None:
                       "bad_amount", field="content") from None
 
 
+def _skip_positions(ctx: Ctx, inp: ImportStatement,
+                    every: list[tuple[int, date, Decimal, str]]) -> set[int]:
+    """The file positions the skip entries leave out.
+
+    An entry leaves out every file line with its date, its amount and the
+    same text. A line already imported by its number or reference still
+    counts as a match, so an entry that matches only such lines is not
+    refused.
+    """
+    left: set[int] = set()
+    for seq, entry in enumerate(inp.skip or [], 1):
+        try:
+            wanted = to_amount(entry.amount, ctx.currency, allow_negative=True)
+        except MoneyError:
+            raise Refusal(f"Skip entry {seq} amount '{entry.amount}' is not a plain "
+                          f"amount in {ctx.currency}.", "bad_amount",
+                          field="skip") from None
+        hits = [position for position, day, amount, text in every
+                if day == entry.date and amount == wanted
+                and same_text(entry.description, text)]
+        if not hits:
+            text = entry.description.strip()
+            named = f"{entry.date.isoformat()} {format(wanted, 'f')}"
+            if text:
+                named += f" {text}"
+            raise Refusal(f"No line of {inp.file_name} is {named}.", "skip_unknown",
+                          field="skip")
+        left.update(hits)
+    return left
+
+
 def _plan(ctx: Ctx, inp: ImportStatement) -> StatementPlan:
     """Everything the card shows and the commit writes, in check order."""
     account = paying_account(ctx, inp.account, field="account")
@@ -239,24 +296,35 @@ def _plan(ctx: Ctx, inp: ImportStatement) -> StatementPlan:
     if dup is not None:
         raise Refusal(f"This file was already imported as {dup.name}.",
                       "statement_already_imported", field="file_name")
-    stored = ctx.conn.execute(
-        select(t.statement_line.c.number, t.statement_line.c.reference)
-        .join(t.statement, t.statement.c.id == t.statement_line.c.statement_id)
-        .where(t.statement.c.company_id == ctx.company_id,
-               t.statement.c.account_id == account["id"])).all()
-    have_numbers = {row.number for row in stored if row.number is not None}
-    have_references = {row.reference for row in stored if row.reference is not None}
+    have_numbers, have_references = repeats.stored_id_hits(ctx, account["id"])
     imported: list[ImportedLine] = []
+    already: list[AlreadyImportedLine] = []
+    every: list[tuple[int, date, Decimal, str]] = []
     skipped = 0
     for position, (line, day, amount) in enumerate(zip(parsed.lines, days, amounts), 1):
-        if (line.number is not None and line.number in have_numbers) or \
-                (line.reference is not None and line.reference in have_references):
+        every.append((position, day, amount, line.description))
+        where = None
+        if line.number is not None and line.number in have_numbers:
+            where = have_numbers[line.number]
+        elif line.reference is not None and line.reference in have_references:
+            where = have_references[line.reference]
+        if where is not None:
             skipped += 1
+            already.append(AlreadyImportedLine(position, day, amount, line.description, where))
             continue
         imported.append(ImportedLine(
             position, day, amount, line.description, line.number, line.reference,
             json.dumps(line.info, sort_keys=True)))
+    left_positions = _skip_positions(ctx, inp, every)
+    stored = repeats.stored_lines(ctx, account["id"], min(days), max(days))
+    for line in imported:
+        earlier = [(pos, when, value, text) for pos, when, value, text in every
+                   if pos < line.position]
+        line.repeat = repeats.find_repeat(line.day, line.amount, line.description,
+                                          stored, earlier)
     # The end first: the file states it; an OFX start is the end less the file's lines.
+    # A line left out by skip counts in the check, because the file holds it; a
+    # line already imported by its number or reference stays out, as before.
     end = _balance(ctx, "End balance", parsed.end_balance)
     start = _balance(ctx, "Start balance", parsed.start_balance)
     if start is not None and end is not None:
@@ -267,23 +335,47 @@ def _plan(ctx: Ctx, inp: ImportStatement) -> StatementPlan:
             raise Refusal(f"Start {shown(start)} plus lines {shown(running)} is "
                           f"{shown(start + running)}, but the file says {shown(end)}.",
                           "statement_out_of_balance", field="content")
-    if not imported:
+    kept = [line for line in imported if line.position not in left_positions]
+    left_out = [line for line in imported if line.position in left_positions]
+    if not kept:
+        if left_out:
+            raise Refusal(f"Every line of {inp.file_name} is already imported or left out.",
+                          "statement_nothing_new", field="file_name")
         raise Refusal(f"Every line of {inp.file_name} is already imported.",
                       "statement_nothing_new", field="file_name")
-    total = _plain_zero(sum((line.amount for line in imported), Decimal(0)))
+    total = _plain_zero(sum((line.amount for line in kept), Decimal(0)))
     if parsed.end_date is not None:
         statement_date = date.fromisoformat(parsed.end_date)
     else:
-        statement_date = max(line.day for line in imported)
+        statement_date = max(line.day for line in kept)
     return StatementPlan(account, inp.file_name, ext, sha, statement_date,
                          _plain_zero(start) if start is not None else None, parsed.start_balance,
                          _plain_zero(end) if end is not None else None, parsed.end_balance,
-                         imported, skipped, total, *(filled or (None, None, None)))
+                         kept, skipped, total, left_out, already, *(filled or (None, None, None)))
 
 
 def _posted_text(name: str, count: int, total: str, number: str, acc_name: str) -> str:
     return (f"Imported {_lines_word(count)} from {name} into {number} {acc_name}. "
             f"Total {total}.")
+
+
+_EARLIER = re.compile(r"line (\d+)")
+
+
+def _repeat_words(repeat: str) -> str:
+    """The line a possible repeat may repeat, in the card's words: a stored
+    line by its statement and line number, an earlier line of this file by
+    its place in the file."""
+    if _EARLIER.fullmatch(repeat) is not None:
+        return f"{repeat} of this file"
+    return repeat
+
+
+def _line_words(position: int, day: date, shown: str, description: str) -> str:
+    words = f"Line {position} {day.isoformat()} {shown}"
+    if description:
+        words += f" {description}"
+    return words
 
 
 def preview_import_statement(ctx: Ctx, inp: ImportStatement) -> Preview:
@@ -309,10 +401,37 @@ def preview_import_statement(ctx: Ctx, inp: ImportStatement) -> Preview:
     if len(plan.imported) > CARD_LINE_CAP:
         sh.line("More", f"…and {len(plan.imported) - CARD_LINE_CAP} more")
     sh.line("Skipped", f"{plan.skipped} already imported")
+    for line in plan.already[:CARD_LINE_CAP]:
+        value = _line_words(line.position, line.day, sh.amount(line.amount), line.description)
+        sh.line("Already imported", f"{value} is already imported as {line.where}.")
+    if len(plan.already) > CARD_LINE_CAP:
+        sh.line("Already imported", f"…and {len(plan.already) - CARD_LINE_CAP} more")
+    flagged = sorted(
+        [line for line in [*plan.imported, *plan.left_out] if line.repeat is not None],
+        key=lambda line: line.position)
+    left_positions = {line.position for line in plan.left_out}
+    for line in flagged[:CARD_LINE_CAP]:
+        value = _line_words(line.position, line.day, sh.amount(line.amount), line.description)
+        ending = "left out" if line.position in left_positions else "it will be imported"
+        sh.line("Possible repeat",
+                f"{value} may repeat {_repeat_words(line.repeat)}: {ending}.")
+    if len(flagged) > CARD_LINE_CAP:
+        sh.line("Possible repeat", f"…and {len(flagged) - CARD_LINE_CAP} more")
+    for line in plan.left_out:
+        sh.line("Left out",
+                _line_words(line.position, line.day, sh.amount(line.amount), line.description))
+    warned = [line for line in flagged if line.position not in left_positions]
+    for line in warned[:CARD_LINE_CAP]:
+        words = _line_words(line.position, line.day, fmt(line.amount, ctx.currency),
+                            line.description)
+        sh.warning(f"{words} may repeat {_repeat_words(line.repeat)} and will import.")
+    if len(warned) > CARD_LINE_CAP:
+        sh.warning(f"{len(warned) - CARD_LINE_CAP} more lines may repeat a stored line "
+                   "and will import.")
     if plan.start is not None and plan.end is not None:
         sh.line("Start balance", f"{sh.amount(plan.start)}")
         sh.line("End balance", f"{sh.amount(plan.end)}")
-        running = sum((line.amount for line in plan.imported), Decimal(0))
+        running = sum((line.amount for line in [*plan.imported, *plan.left_out]), Decimal(0))
         sh.line("Balance check",
                 f"{sh.amount(plan.start)} + {sh.amount(running)} = {sh.amount(plan.start + running)}, matches")
     sh.book(BOOKS_LINE)
@@ -322,7 +441,12 @@ def preview_import_statement(ctx: Ctx, inp: ImportStatement) -> Preview:
         plan.total, len(plan.imported), plan.start_text, plan.end_text, plan.skipped,
         plan.date_format, plan.date_format_why,
         [(line.position, line.day.isoformat(), line.amount, line.description,
-          line.number, line.reference, line.info_text) for line in plan.imported]))
+          line.number, line.reference, line.info_text, line.repeat) for line in plan.imported],
+        [(line.position, line.day.isoformat(), line.amount, line.description,
+          line.number, line.reference, line.info_text, line.repeat) for line in plan.left_out],
+        [(line.position, line.day.isoformat(), line.amount, line.description, line.where)
+         for line in plan.already],
+        [(entry.date.isoformat(), entry.amount, entry.description) for entry in (inp.skip or [])]))
 
 
 def read_set_import_statement(ctx: Ctx, inp: ImportStatement) -> list[tuple[str, str]]:

@@ -5,8 +5,9 @@ order then, with an optional maximum, order multiple, demand window and preferre
 lists the levels at or under their point with what is available and what to order; the daily line
 counts them for the shared run. A read proposes and the run only reminds: no order is made here.
 
-Stock is reached only through its declared services: the free figure, the past outflow, and the
-warehouse list. The open inflow comes from the order follow read's `open_lines`.
+Stock is reached only through its declared services: the free figure, the past outflow, the
+warehouse list, and the receipt warehouse. The open inflow comes from the order follow read's
+`open_lines`: each line counts in its stored warehouse, or where the receipt warehouse puts it.
 """
 from __future__ import annotations
 
@@ -319,6 +320,15 @@ def _round_up(need: Decimal, multiple: Decimal) -> Decimal:
     return units * multiple
 
 
+def _receipt_warehouse_of(ctx: Ctx, item_id: str, cache: dict[str, str | None]) -> str | None:
+    """The item's receipt warehouse id, asked once per item in one read: where a line that names
+    no warehouse counts."""
+    if item_id not in cache:
+        out = call_service(ctx, "purchases", "stock.receipt_warehouse", {"item": item_id})
+        cache[item_id] = out.get("warehouse")
+    return cache[item_id]
+
+
 def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
     """The levels at or under their point, by item then warehouse: each with its names, its available (the
     free figure plus the open inflow of its open order lines), the suggested order, and the demand figures
@@ -340,10 +350,19 @@ def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
             m.party.c.id, m.party.c.name).where(
             m.party.c.company_id == ctx.company_id, m.party.c.id.in_(sorted(supplier_ids)))).mappings()}
     out = []
+    lines_by_item: dict[str, list[dict]] = {}
+    fallback: dict[str, str | None] = {}
     for lv in sorted(levels, key=lambda r: (items[r["item_id"]]["name"], warehouses[r["warehouse_id"]]["name"])):
         free, free_rows = _free_of(ctx, lv["item_id"], lv["warehouse_id"])
-        inflow = sum((ln["open"] for ln in open_lines(ctx, item_id=lv["item_id"],
-                                                      warehouse_id=lv["warehouse_id"])), ZERO)
+        if lv["item_id"] not in lines_by_item:
+            lines_by_item[lv["item_id"]] = open_lines(ctx, item_id=lv["item_id"])
+        inflow = ZERO
+        for ln in lines_by_item[lv["item_id"]]:
+            if ln["warehouse"] is not None:
+                if ln["warehouse"] == lv["warehouse_id"]:
+                    inflow += ln["open"]
+            elif _receipt_warehouse_of(ctx, lv["item_id"], fallback) == lv["warehouse_id"]:
+                inflow += ln["open"]
         available = free + inflow
         level = to_decimal(lv["level"])
         if available > level:
@@ -356,6 +375,8 @@ def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
             suggested = qty + (level - available)
         else:
             suggested = qty
+        if suggested <= 0:
+            continue
         daily, cover = None, None
         if lv["demand_days"] is not None:
             # The window is its whole days ending on the day asked: a 30-day window counts that day and

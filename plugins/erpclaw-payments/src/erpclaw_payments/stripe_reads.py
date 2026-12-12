@@ -234,8 +234,6 @@ def _payout_findings(objects: list, ctx) -> list[Finding]:
         status = payout.get("status")
         if not isinstance(status, str):
             raise answer_bad()
-        if status in ("failed", "canceled"):
-            continue
         pid = payout.get("id")
         total = payout.get("amount")
         currency = payout.get("currency")
@@ -244,9 +242,10 @@ def _payout_findings(objects: list, ctx) -> list[Finding]:
             raise answer_bad()
         amount = amount_from_minor(total, currency, allow_negative=False, require_positive=True)
         arrival = company_day(ctx, _as_int(arrival_raw))
+        kind = "payout_failed" if status in ("failed", "canceled") else "payout"
         out.append(
             Finding(
-                kind="payout",
+                kind=kind,
                 object_id=pid,
                 charge_id=None,
                 invoice=None,
@@ -307,6 +306,24 @@ def _oldest_open(objects: list) -> int | None:
     return best
 
 
+def _oldest_unsettled_payout(objects: list, ctx, today_start: int) -> int | None:
+    best: int | None = None
+    check_day = company_day(ctx, today_start)
+    for obj in objects:
+        status = obj.get("status")
+        if status in ("pending", "in_transit"):
+            stamp = _as_int(obj.get("created"))
+            if best is None or stamp < best:
+                best = stamp
+        elif status == "paid":
+            arrival = company_day(ctx, _as_int(obj.get("arrival_date")))
+            if arrival > check_day:
+                stamp = _as_int(obj.get("created"))
+                if best is None or stamp < best:
+                    best = stamp
+    return best
+
+
 def read(ctx, resource: str, cursor, today_start, watch: Watch) -> Page:
     """Read one resource from its cursor and return its page of findings."""
     if resource not in RESOURCES:
@@ -342,6 +359,13 @@ def read(ctx, resource: str, cursor, today_start, watch: Watch) -> Page:
             opened = _oldest_open(objects)
             if opened is not None:
                 nxt = str(opened)
+            else:
+                newest = _newest(objects)
+                nxt = str(newest) if newest is not None else cursor_text
+        elif resource == "payouts":
+            unsettled = _oldest_unsettled_payout(objects, ctx, today_start)
+            if unsettled is not None:
+                nxt = str(unsettled)
             else:
                 newest = _newest(objects)
                 nxt = str(newest) if newest is not None else cursor_text

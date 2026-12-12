@@ -32,7 +32,7 @@ from . import order_tables as ot
 from . import progress as pg
 from . import tables as t
 from .orders import (PLANNED_STOCK, Discount, Number, OrderTaxLine, PurchaseOrderLineInput,
-                     check_line_account, compute_order_tax, line_amount)
+                     check_line_account, compute_order_tax, line_amount, resolve_line_warehouse)
 
 CHANGE_NAME = "change_purchase_order"
 CANCEL_NAME = "cancel_purchase_order"
@@ -178,6 +178,9 @@ class AddedLine:
     filled_rate: bool
     filled_expected: bool
     index: int
+    warehouse_id: str | None = None
+    warehouse_name: str | None = None
+    warn_no_warehouse: bool = False
 
 
 @dataclass
@@ -276,6 +279,8 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
             raise Refusal(PLANNED_STOCK, "planned", capability="planned.stock")
         for n, (line, item) in enumerate(zip(inp.add_lines, found)):
             account = check_line_account(ctx, item, line.account, f"add_lines.{n}.account")
+            warehouse_id, warehouse_name, warn = resolve_line_warehouse(
+                ctx, item, line.warehouse, f"add_lines.{n}.warehouse")
             discount = spelling = None
             if line.discount_percent is not None:
                 discount, spelling = _check_discount(line.discount_percent, f"add_lines.{n}.discount_percent")
@@ -295,7 +300,7 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
                                    line.expected_date or order["delivery_date"],
                                    _kept_text(line.description),
                                    dict(line.dimensions) if line.dimensions else None, tags, filled_rate,
-                                   line.expected_date is None, n))
+                                   line.expected_date is None, n, warehouse_id, warehouse_name, warn))
     kept_nos = [n for n in sorted(by_no) if n not in removed]
     if not kept_nos and not added:
         raise Refusal(f"{number} keeps at least one line.", "order_needs_line")
@@ -334,6 +339,8 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
     for line in added:
         if line.account_id is not None:
             rows.add(("account", line.account_id))
+        if line.warehouse_id is not None:
+            rows.add(("stock_warehouse", line.warehouse_id))
         for value in line.tags.values():
             rows.add(("dimension_value", value["id"]))
     return ChangePlan(order, _supplier_name(ctx, order["supplier_id"]), stored, by_no, names, merged,
@@ -455,6 +462,8 @@ def _change_rows(sh: Shown, plan: ChangePlan) -> bool:
             value += f", {line.description}"
         if line.tags:
             value += f"; tags {dimensions.card_tags({k: v['name'] for k, v in line.tags.items()})}"
+        if line.warehouse_name:
+            value += f"; warehouse {line.warehouse_name}"
         sh.line("Add", value)
         changed = True
     if plan.delivery_date != order["delivery_date"]:
@@ -484,6 +493,10 @@ def preview_change(ctx: Ctx, inp: ChangePurchaseOrder) -> Preview:
     sh.book(BOOK_LINE)
     if order["sent_at"] is not None:
         sh.warning(f"The supplier was sent revision {order['revision']}; mail the order again.")
+    for line in plan.added:
+        if line.warn_no_warehouse:
+            sh.warning(f"No warehouse is named for {line.item['name']}, and these books have no default "
+                       "warehouse, so reorder proposals do not count this line.")
     for line in plan.added:
         if line.filled_rate:
             shown = fmt_rate(line.rate, ctx.currency).replace(",", "")
@@ -546,7 +559,8 @@ def commit_change(ctx: Ctx, inp: ChangePurchaseOrder, key: str) -> Result:
                 id=new_id(), company_id=ctx.company_id, order_id=order["id"], currency=order["currency"],
                 line_no=line["line_no"], item_id=line["item_id"], description=line["description"],
                 quantity=line["quantity"], rate=line["rate"], discount_percent=line["discount_spelling"],
-                amount=line["amount"], account_id=added.account_id, expected_date=line["expected_date"],
+                amount=line["amount"], account_id=added.account_id, warehouse_id=added.warehouse_id,
+                expected_date=line["expected_date"],
                 dimension_set_id=dimensions.set_for(ctx, added.dimensions)))
         elif line["line_no"] in touched:
             ctx.conn.execute(ot.purchase_order_line.update().where(

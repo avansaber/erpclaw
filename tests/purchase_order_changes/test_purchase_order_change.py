@@ -59,7 +59,7 @@ def test_change_grows_revision_and_keeps_number(books, shop):
     assert rows["Line 1 quantity"]["value"] == "6 → 8"
     assert rows["Line 2 rate"]["value"] == "18.00 → 19.00"
     assert rows["Line 2 rate"]["amounts"] == ["18.00", "19.00"]
-    assert rows["Add"]["value"] == "1 x Motor Housing Unit @ 120.00 = 120.00"
+    assert rows["Add"]["value"] == "1 x Motor Housing Unit @ 120.00 = 120.00; warehouse Main Warehouse"
     assert rows["Add"]["amounts"] == ["120.00", "120.00"]
     assert rows["Delivery date"]["value"] == "20 Nov 2026 → 25 Nov 2026"
     assert rows["Old total"]["amounts"] == ["252.00"]

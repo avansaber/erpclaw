@@ -21,6 +21,7 @@ from sqlalchemy import select
 
 from erpclaw_core import masters
 from erpclaw_core import models as m
+from erpclaw_core import payables
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.declarations import Report
@@ -94,18 +95,25 @@ def _books(ctx: Ctx, value: Decimal, currency: str, bill: dict) -> Decimal:
 
 def _paid_by_bill(ctx: Ctx, bills: dict[str, dict]) -> dict[str, Decimal]:
     """What payments have paid on each bill, in books money: on each of the bill's payable items, the
-    allocations of the payments still standing (the bills module's `live_bill_payments`). A credit is no
-    payment and never counts."""
+    allocations of the payments still standing (the bills module's `live_bill_payments`). The items are the
+    bill's own and the goods receipt item it took over, which keeps the receipt's source and carries the
+    bill's number. A credit is no payment and never counts."""
     if not bills:
         return {}
-    item = supplier_payable
+    item, bill = supplier_payable, purchase_bill
+    own = select(item.c.id, item.c.source_id.label("bill_id"), item.c.currency).where(
+        item.c.company_id == ctx.company_id, item.c.source_type == VOUCHER, item.c.source_id.in_(list(bills)))
+    # Matched as list_bills matches it: the receipt source, the bill's number, its company and its supplier.
+    taken = select(item.c.id, bill.c.id.label("bill_id"), item.c.currency).select_from(bill.join(
+        item, (item.c.company_id == bill.c.company_id) & (item.c.supplier_id == bill.c.supplier_id)
+        & (item.c.source_type == payables.DELIVERY) & (item.c.source_number == bill.c.number))).where(
+        bill.c.company_id == ctx.company_id, bill.c.id.in_(list(bills)))
     out: dict[str, Decimal] = {}
-    for r in ctx.conn.execute(select(item.c.id, item.c.source_id, item.c.currency).where(
-            item.c.company_id == ctx.company_id, item.c.source_type == VOUCHER,
-            item.c.source_id.in_(list(bills)))).mappings():
-        paid = sum((to_decimal(a["amount"]) for a in live_bill_payments(ctx, r["id"])), ZERO)
-        out[r["source_id"]] = out.get(r["source_id"], ZERO) + _books(ctx, paid, r["currency"],
-                                                                      bills[r["source_id"]])
+    for query in (own, taken):
+        for r in ctx.conn.execute(query).mappings():
+            paid = sum((to_decimal(a["amount"]) for a in live_bill_payments(ctx, r["id"])), ZERO)
+            out[r["bill_id"]] = out.get(r["bill_id"], ZERO) + _books(ctx, paid, r["currency"],
+                                                                      bills[r["bill_id"]])
     return out
 
 

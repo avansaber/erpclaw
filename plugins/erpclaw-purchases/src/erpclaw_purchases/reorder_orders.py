@@ -104,7 +104,8 @@ def plan_proposal_orders(ctx: Ctx, inp: OrderFromProposals) -> ProposalOrders:
     for group in sorted(groups.values(), key=lambda g: (g[0]["warehouse"], g[0]["supplier"])):
         request = OrderRequest(group[0]["supplier_id"], inp.delivery_date, tuple(
             ResolvedLine(row["item_id"], row["suggested"], to_decimal(items[row["item_id"]]["standard_rate"]),
-                         expected_date=inp.delivery_date, filled_rate=True, filled_expected=True)
+                         expected_date=inp.delivery_date, filled_rate=True, filled_expected=True,
+                         warehouse_id=row["warehouse_id"], warehouse_name=row["warehouse"])
             for row in group))
         plan = plan_order(ctx, request)
         refuse_if_blocked(plan.supplier, ctx.today, "no order can be made")

@@ -384,8 +384,9 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
         if resolved.accepted > 0:
             one: dict = {"item": resolved.order_line["item_id"], "qty": fmt_qty(resolved.accepted),
                          "rate": format(resolved.rate, "f")}
-            if request.warehouse_id is not None:
-                one["warehouse"] = request.warehouse_id
+            line_warehouse = request.warehouse_id or resolved.order_line.get("warehouse_id")
+            if line_warehouse is not None:
+                one["warehouse"] = line_warehouse
             one.update(resolved.passed)
             stock_in.append(one)
     stock_lines: list = [None] * len(request.lines)
@@ -495,8 +496,14 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
         filled = {"value": defaulted["value"], "why": defaulted["why"], "text": defaulted["text"]}
     elif request.warehouse_id is None and len(names) == 1:
         name = next(iter(names))
-        filled = {"value": name, "why": "stock_default",
-                  "text": f"{name}: you did not name a warehouse, so the stock choice is used."}
+        accepted = [resolved for resolved in request.lines if resolved.accepted > 0]
+        took = {resolved.order_line.get("warehouse_id") for resolved in accepted}
+        if accepted and took == ids:
+            filled = {"value": name, "why": "order",
+                      "text": f"{name}: you did not name a warehouse, so the order's is used."}
+        else:
+            filled = {"value": name, "why": "stock_default",
+                      "text": f"{name}: you did not name a warehouse, so the stock choice is used."}
     header_id = next(iter(ids)) if len(ids) == 1 else None
     return ReceiptPlan(request, period, srnb, accounts, planned, stock_lines, total, posting,
                        sorted(rows), ordered, received_now, rejected_now, missing, warnings, filled,
@@ -587,8 +594,9 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
         if resolved.accepted > 0:
             one: dict = {"item": resolved.order_line["item_id"], "qty": fmt_qty(resolved.accepted),
                          "rate": format(resolved.rate, "f")}
-            if request.warehouse_id is not None:
-                one["warehouse"] = request.warehouse_id
+            line_warehouse = request.warehouse_id or resolved.order_line.get("warehouse_id")
+            if line_warehouse is not None:
+                one["warehouse"] = line_warehouse
             one.update(resolved.passed)
             stock_in.append(one)
     receipt_id = new_id()

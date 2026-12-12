@@ -2,6 +2,24 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.4.5 (2026-12-10)
+
+### Added
+
+- A purchase order line for stock can name the warehouse its goods go to, also a line you add when you change the order. A line that names none takes the item's own warehouse.
+- Importing a bank statement file can leave lines out with skip, each named by its date, amount and text.
+
+### Fixed
+
+- Aged payables and the bills export now take supplier credits off what a bill owes. In aged payables, the part of a credit that no bill has taken shows as a row of its own, so the total matches what you owe your suppliers.
+- The customer statement now shows discounts given after an invoice and what the customer owed when your books started, as you entered it in your opening position, so it closes at what the customer owes.
+- A credit note with tax for an item with serial numbers now takes the serial its card showed back into stock. Before, its approval was refused.
+- Reorder proposals now count what is already on order, so an item you have ordered is no longer proposed again. An order made from the proposals keeps each line's warehouse, and receiving an order with no warehouse named puts the goods in the warehouse its lines name.
+- A statement file that holds a bank line already stored from the feed, from another file or earlier in the same file now shows it on the card as a possible repeat, and you can leave it out with skip. Posting an unmatched bank line that may repeat another one now warns on its card.
+- A payout that fails or is canceled after a check first read it no longer posts to your bank account. The check now reads a payout again until it has arrived.
+- Closing the year now compares the stock with every inventory account, not only account 1300, and a refusal names each account it read.
+- The bills export now shows what a bill that took over a goods receipt still owes after its payments, and the supplier purchase history and purchase order status count the payments on such bills.
+
 ## 3.4.4 (2026-12-09)
 
 ### Added

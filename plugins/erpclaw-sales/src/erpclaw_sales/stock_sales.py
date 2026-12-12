@@ -1255,6 +1255,17 @@ def _line_warehouse(ctx: Ctx, inv: dict, ln: dict) -> str | None:
     return next((w["name"] for w in holdings(ctx, item) if w["warehouse"] == wh), None)
 
 
+def return_part(ctx: Ctx, voucher_type: str, voucher_id: str, when: date, part: Part) -> dict:
+    """One part back into stock against the issue it left by, with the lot and serial the part names.
+
+    The one stock return of the sales plugin: every commit that takes goods back — the untaxed and
+    taxed credit notes, the sales return — calls stock's return here, so the approval takes back the
+    same unit the card previewed. Stock's output is handed back unchanged."""
+    return stock(ctx, "return_in", voucher_type=voucher_type, voucher=voucher_id,
+                 posting_date=when.isoformat(), original={"voucher": part.voucher_id, "line": part.stock_line},
+                 qty=fmt_qty(part.qty), **named_fields(lot=part.lot, serial=part.serial))
+
+
 def credit(ctx: Ctx, plan: CreditPlan, operation_key: str | None) -> dict:
     """The credit note, its lines and their stock back (one return per issue), its posting, and the invoice's
     outstanding (conditional on the outstanding read): no payment, refund or allocation row. The number first,
@@ -1275,9 +1286,7 @@ def credit(ctx: Ctx, plan: CreditPlan, operation_key: str | None) -> dict:
             invoice_line_id=cl.invoice_line["id"], item_id=cl.item["id"], quantity=cl.qty,
             rate=cl.invoice_line["rate"], amount=cl.amount))
         for p in cl.parts:
-            out = stock(ctx, "return_in", voucher_type="sales_credit_note", voucher=cid,
-                        posting_date=plan.when.isoformat(), original={"voucher": p.voucher_id, "line": p.stock_line},
-                        qty=fmt_qty(p.qty), **named_fields(lot=p.lot, serial=p.serial))
+            out = return_part(ctx, "sales_credit_note", cid, plan.when, p)
             stock_lines += lines_of(out["ledger_lines"])
             ctx.conn.execute(t.credit_note_return.insert().values(
                 id=new_id(), company_id=ctx.company_id, credit_note_line_id=lid, currency=ctx.currency,

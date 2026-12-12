@@ -78,6 +78,7 @@ class State:
     stock_off: bool
     stock_value: Decimal | None
     inventory_balance: Decimal | None
+    inventory_accounts: list  # (number, name) of every stock-role leaf read, in number order, frozen included
     stock_read_set: list
     balances: list
     frozen_nonzero: list
@@ -155,6 +156,7 @@ def evaluate(ctx: Ctx, label: int) -> State:
     stock_item_ids = list(ctx.conn.execute(select(stock_items.c.item_id).where(
         stock_items.c.company_id == ctx.company_id).order_by(stock_items.c.item_id)).scalars().all())
     stock_off, stock_value, inventory_balance, stock_read_set = False, None, None, []
+    inventory_accounts: list = []
     if stock_item_ids:
         try:
             total = Decimal("0")
@@ -167,7 +169,13 @@ def evaluate(ctx: Ctx, label: int) -> State:
             if exc.code != "plugin_not_enabled":
                 raise
             stock_off = True
-        inventory_balance = ledger.balance(ctx, ledger.account_by_number(ctx, "1300")["id"], date.max)
+        # Every stock-role leaf, frozen included: `account_by_type` refuses on
+        # these very books and leaves frozen accounts out, so it is not used.
+        stock_rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.account_type == "stock",
+            m.account.c.is_group.is_(False)).order_by(m.account.c.number)).mappings()]
+        inventory_balance = sum((ledger.balance(ctx, r["id"], date.max) for r in stock_rows), Decimal("0"))
+        inventory_accounts = [(r["number"], r["name"]) for r in stock_rows]
 
     # The books amounts (the functional columns), as `ledger.close_year` sums and posts them: the card the owner
     # approves shows the closing lines the books will get, a foreign line at its books amount.
@@ -189,7 +197,7 @@ def evaluate(ctx: Ctx, label: int) -> State:
 
     return State(label, fy, periods, locked, first_unlocked, earlier_open, next_label, re_rows, re_account,
                  chain_bad_seq, trial_diff, drafts, drafts_total, stock_item_ids, stock_off, stock_value,
-                 inventory_balance, stock_read_set, balances, frozen_nonzero, net)
+                 inventory_balance, inventory_accounts, stock_read_set, balances, frozen_nonzero, net)
 
 
 def _retained_figure(state: State) -> str:
@@ -289,7 +297,18 @@ def refusal_for(state: State, currency: str) -> Refusal | None:
         if state.stock_off:
             return Refusal(STOCK_OFF, "stock_mismatch")
         assert state.stock_value is not None and state.inventory_balance is not None
-        return Refusal(f"Stock on hand is worth {fmt(state.stock_value, currency)} but 1300 Inventory says "
+        worth = fmt(state.stock_value, currency)
+        if not state.inventory_accounts:
+            return Refusal(f"Stock on hand is worth {worth} but no account holds the inventory role; "
+                           f"give your inventory account that role, then close.", "stock_mismatch")
+        names = [f"{number} {name}" for number, name in state.inventory_accounts]
+        if len(names) == 1:
+            who, verb = names[0], "says"
+        elif len(names) == 2:
+            who, verb = f"the inventory accounts {names[0]} and {names[1]}", "say"
+        else:
+            who, verb = f"the inventory accounts {', '.join(names[:-1])} and {names[-1]}", "say"
+        return Refusal(f"Stock on hand is worth {worth} but {who} {verb} "
                        f"{fmt(state.inventory_balance, currency)}; resolve the difference, then close.",
                        "stock_mismatch")
     return None
