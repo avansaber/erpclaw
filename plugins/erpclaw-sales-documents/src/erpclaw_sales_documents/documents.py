@@ -12,6 +12,10 @@ document's own currency at that currency's scale, and the text and the html
 name that currency once ("Amounts in EUR."): a foreign document never
 reads as books money.
 
+A credit note that was undone carries one line under its title, "Undone on
+05 Nov 2026.", the date of its reversal posting; its figures stay as they
+were. A credit note that stands carries none.
+
 One document model feeds the text, the html and the PDF: the read builds
 it from the books, maps it to the documents hub's model, and the hub renders
 each form with the company's branding. The PDF layout shows the company and
@@ -119,6 +123,32 @@ def _add_pay_link(ctx: Ctx, stored: dict, data: dict) -> None:
     found = _confirmed_link(ctx, stored)
     if found is not None:
         data["pay_link"] = {"provider": found["provider"], "url": found["url"]}
+
+
+PAY_LINK_NOTE = "payments.pay_link_note"
+
+
+def _pay_link_note(ctx: Ctx, stored: dict) -> str:
+    """The payments plugin's words for the invoice's paid pay link whose posting the owner undid, for the owner
+    beside the document, never in it; empty for any other kind, with no such link, or with payments off."""
+    if stored.get("kind") != "invoice":
+        return ""
+    try:
+        out = call_service(ctx, "sales_documents", PAY_LINK_NOTE, {"invoice": stored["number"]})
+    except Refusal as refusal:
+        if refusal.code != "plugin_not_enabled":
+            raise
+        return ""
+    return out.get("words") or ""
+
+
+def _with_note(ctx: Ctx, stored: dict, text: str, data: dict) -> str:
+    """The read's text and data with the pay link's words, when the invoice has them."""
+    note = _pay_link_note(ctx, stored)
+    if not note:
+        return text
+    data["pay_link_note"] = note
+    return f"{text} {note}"
 
 
 # The word each kind's PDF file name starts with.
@@ -346,6 +376,17 @@ def _stored_taxes(ctx: Ctx, voucher_type: str, voucher_id: str) -> tuple[list[di
     return taxes, out["currency"]
 
 
+def _undone_on(ctx: Ctx, note_id: str) -> dt.date | None:
+    """The date of the credit note's undo (its reversal posting), None while
+    the note stands."""
+    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
+    return ctx.conn.execute(select(reversal.c.posting_date).join(
+        original, (original.c.company_id == reversal.c.company_id)
+        & (original.c.id == reversal.c.reverses_posting_id)).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == "sales_credit_note",
+        original.c.voucher_id == note_id)).scalar()
+
+
 def _order_of_invoice(ctx: Ctx, invoice_id: str) -> str | None:
     """The number of the order whose deliveries the invoice's lines bill,
     None for an invoice not made from an order."""
@@ -465,6 +506,7 @@ def get_invoice_model(ctx: Ctx, said: str) -> dict:
             "billing": billing_address(ctx, note["customer_id"]),
             "number": note["number"], "posting_date": note["posting_date"],
             "due_date": None, "valid_till": None, "original_invoice": original,
+            "undone_on": _undone_on(ctx, note["id"]),
             "lines": lines, "subtotal": subtotal, "discount": None, "taxes": taxes,
             "tax_currency": tax_currency, "total": total,
             "paid": paid, "outstanding": outstanding, "currency": currency}
@@ -499,7 +541,8 @@ def get_estimate_model(ctx: Ctx, said: str) -> dict:
 
 def to_document_model(data: dict, link: Link | None = None) -> DocumentModel:
     """The stored dict as the hub model: its kind, title, number, date, parties,
-    references, lines and money. The company stays out; the branding carries it.
+    references, lines and money, and an undone credit note's line under the
+    title. The company stays out; the branding carries it.
     The caller gives the pay-link line, if the invoice has one shown."""
     kind = data["kind"]
     template = pdf_render.ESTIMATE_TEMPLATE if kind == "estimate" else pdf_render.INVOICE_TEMPLATE
@@ -523,6 +566,8 @@ def to_document_model(data: dict, link: Link | None = None) -> DocumentModel:
             references.append(f"Order {data['order']}.")
     terms = (terms_line(data["posting_date"], data["due_date"], bool(data.get("opening", False)))
              if kind == "invoice" else None)
+    undone_on = data.get("undone_on")
+    mark = f"Undone on {undone_on:%d %b %Y}." if undone_on is not None else None
     lines = _hub_lines(data["lines"])
     if kind == "estimate":
         money = MoneyBlock(subtotal=format(to_decimal(data["subtotal"]), "f"), taxes=[],
@@ -537,7 +582,7 @@ def to_document_model(data: dict, link: Link | None = None) -> DocumentModel:
                            due=format(to_decimal(data["outstanding"]), "f"))
     return DocumentModel(kind=kind, template=template, title=data["title"], number=data["number"],
                          date=data["posting_date"], currency=data["currency"], file_word=_FILE_WORDS[kind],
-                         parties=[party], references=references, terms=terms,
+                         mark=mark, parties=[party], references=references, terms=terms,
                          currency_line=kind in ("invoice", "credit_note"), lines=lines,
                          money=money, link=link, closing=True)
 
@@ -588,7 +633,7 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
                 "outstanding": format(stored["outstanding"], "f"), "due_date": due_date,
                 "parties": parties, "html": body}
         _add_pay_link(ctx, stored, data)
-        return Result(text, data, figures, sh.amounts)
+        return Result(_with_note(ctx, stored, text, data), data, figures, sh.amounts)
     text = hub_render_text(model, brand)
     total_text = sh.amount(stored["total"], "total", stored["number"])
     outstanding_text = sh.amount(stored["outstanding"], "outstanding", stored["number"])
@@ -600,7 +645,7 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
         link = pdf_url(stored["number"])
         text = f"{text} PDF: {link}."
         data["pdf_url"] = link
-    return Result(text, data, figures, sh.amounts)
+    return Result(_with_note(ctx, stored, text, data), data, figures, sh.amounts)
 
 
 def get_estimate_document(ctx: Ctx, inp: EstimateDocument) -> Result:

@@ -1080,9 +1080,13 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             if lock is not None:
                 await lock.acquire()
                 acquired = True
+            # A call that cannot show a card (the private server of one `erpclaw run`) gets a card that waits for
+            # the person on its page: the engine makes it with the waiting life, which the card's page then keeps.
+            waits_on_page = not can_show_link(ctx)
             try:
                 result = await anyio.to_thread.run_sync(
-                    door.act, engine, name, arguments, person, own_conversation)
+                    lambda: door.act(engine, name, arguments, person, own_conversation,
+                                     waits_on_page=waits_on_page))
             except Exception as exc:
                 return failure_result(name, exc), None
             grew = False

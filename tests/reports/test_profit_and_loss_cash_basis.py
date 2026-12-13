@@ -7,14 +7,17 @@ through the door with today set to its date, so the books hold real invoices, bi
 """
 from __future__ import annotations
 
+import re
 from datetime import date
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import select
 
 import service_plugins as sp
 from conftest import drop_everything, empty_books
 from erpclaw_core import db, door, ledger, setup
+from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.plugins import Plugin, disable_plugin, enabled_plugins, load_plugins
 from erpclaw_reports import GetReport, run_report
@@ -347,3 +350,239 @@ def test_a_foreign_bill_counts_its_books_share(books, no_outside_rates):
     october, november = _leaves(_pl(books, OCT, "cash")), _leaves(_pl(books, NOV, "cash"))
     assert october["6100"] == "55.00" and november["6100"] == "55.00"
     assert _leaves(_pl(books, OCT))["6100"] == "110.00"
+
+
+# ---------------------------------------------------------------- one set of books, document after document
+#
+# Each step plays its documents through the door and checks what they change in three answers: cash October,
+# cash November and accrual October. The books are shared, so a step's figures are what it adds to each answer.
+
+WATCHED = {"cash Oct": (OCT, "cash"), "cash Nov": (NOV, "cash"), "accrual Oct": (OCT, None)}
+GADGET, WAREHOUSE = "Gadget", "Main Warehouse"
+DEPOSITS = {"name": "Customer Deposits", "parent": "2000", "number": "2160"}
+OPENING_NOTE = ("A payment in this period was on an invoice or bill brought in from earlier books, so it adds "
+                "nothing here: its income or cost was in the earlier books.")
+
+
+def _answers(books) -> dict[str, dict]:
+    return {name: _pl(books, window, basis) for name, (window, basis) in WATCHED.items()}
+
+
+def _moved(before: dict, after: dict) -> dict[str, dict[str, str]]:
+    """Per watched answer, each leaf whose amount changed, number to the change."""
+    out: dict[str, dict[str, str]] = {}
+    for name in WATCHED:
+        was, now = _leaves(before[name]), _leaves(after[name])
+        out[name] = {number: format(Decimal(now.get(number, "0")) - Decimal(was.get(number, "0")), "f")
+                     for number in sorted(set(was) | set(now))
+                     if Decimal(now.get(number, "0")) != Decimal(was.get(number, "0"))}
+    return out
+
+
+def _profit_moved(before: dict, after: dict, name: str) -> Decimal:
+    return Decimal(after[name]["data"]["profit"]) - Decimal(before[name]["data"]["profit"])
+
+
+def _read(books, action, fields):
+    eng, owner, _ = books
+    res = door.act(eng, action, fields, owner)
+    assert res["kind"] == "read", res
+    return res
+
+
+def _opening_invoice(books, customer: str, old_number: str, amount: str) -> str:
+    """An invoice brought in from earlier books through the move-in import; its new number."""
+    from move_in_support import hold_csv
+
+    eng, owner, _ = books
+    hold_csv(eng, owner["name"], "open-invoices.csv", (
+        "Customer,Invoice No,Invoice Date,Due Date,Open Amount\n"
+        f"{customer},{old_number},2024-12-18,2025-01-17,{amount}\n").encode())
+    _approve(eng, owner, "import_movein_open_invoices", {
+        "file": "open-invoices.csv", "source": "spreadsheet",
+        "column_map": {"Customer": "customer", "Invoice No": "old_number", "Invoice Date": "original_date",
+                       "Due Date": "due_date", "Open Amount": "open_amount"}})
+    listed = _read(books, "list_invoices", {"customer": customer})
+    assert listed["data"]["count"] == 1, listed
+    (number,) = re.findall(r"INV-\d{4}-\d{5}", listed["text"])
+    return number
+
+
+def _invoice_on_accounts(books, monkeypatch, day: str, lines: dict[str, str]) -> str:
+    """An invoice whose lines post to the named income accounts, made by an app through the sales service."""
+    from tests.make_invoice import maker_plugin
+
+    eng, owner, _ = books
+    sp.install(monkeypatch, eng, maker_plugin.maker(with_check=False))
+    with eng.connect() as conn:
+        ctx = company_ctx(conn)
+        customer = conn.execute(select(m.party.c.id).where(
+            m.party.c.company_id == ctx.company_id, m.party.c.kind == "customer",
+            m.party.c.name == CUSTOMER)).scalar_one()
+        accounts = {number: ledger.account_by_number(ctx, number)["id"] for number in lines}
+    made = _on(books, day, maker_plugin.CARD, {"invoices": [{
+        "customer_id": customer, "posting_date": day,
+        "lines": [{"account_id": accounts[number], "amount": amount} for number, amount in lines.items()]}]})
+    (number,) = made["data"]["numbers"]
+    return number
+
+
+def _card_paid_then_charged_back(books, monkeypatch):
+    """An invoice of 20.00 paid by card in September, its charge lost in a dispute in October: the chargeback
+    20.00 and the dispute fee 12.00 post on the dispute's date."""
+    from tests.payments_results.results_support import plant_finding, plant_link, post_results
+
+    eng, owner, _ = books
+    card = door.act(eng, "switch_on_plugin", {"plugin": "payments"}, owner)
+    if card["kind"] == "card":
+        assert door.approve(eng, card["card_id"], card["digest"], owner)["kind"] == "posted"
+    _approve(eng, owner, "set_up_payments", {})
+    _approve(eng, owner, "add_customer", {"name": "Pied Piper"})
+    number = _on(books, "2026-09-15", "create_invoice", {
+        "customer": "Pied Piper", "items": [{"item": "Service", "quantity": "1", "rate": "20.00"}]})["data"]["number"]
+    link = plant_link(eng, "stripe", number, "Pied Piper", "20.00")
+    plant_finding(eng, "stripe", "paid", "cs_gadget", "20.00", charge="ch_gadget", link_id=link,
+                  invoice=number, occurred="2026-09-16")
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-09-16")
+    post_results(eng, owner)
+    plant_finding(eng, "stripe", "dispute_lost", "dp_gadget", "20.00", charge="ch_gadget", invoice=number,
+                  fee="12.00", occurred="2026-10-16")
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-10-16")
+    post_results(eng, owner)
+    monkeypatch.setenv("ERPCLAW_TODAY", TODAY)
+
+
+def test_each_document_counts_on_a_cash_basis_as_its_money_moves(books):
+    """Cases 2b, 6, 6b, 7, 9, 12, 16 and 16b of the cash-basis list, as steps on one set of books: two income
+    lines each take their share; an opening invoice's payment counts nothing and carries one note line in its
+    period only; a delivery and a stock invoice count their cost on their own date; a final netting a deposit
+    counts only as it is paid; a supplier credit counts no cost; and every dated posting counts the same on
+    both bases."""
+    eng, owner, monkeypatch = books
+    _approve(eng, owner, "add_customer", {"name": "Initech"})
+    _approve(eng, owner, "add_customer", {"name": "Hooli"})
+    _approve(eng, owner, "add_supplier", {"name": "City Power"})
+    _approve(eng, owner, "add_warehouse", {"name": WAREHOUSE})
+    _approve(eng, owner, "add_item", {
+        "name": GADGET, "price": "100.00", "unit": "each", "kind": "stock", "valuation_method": "fifo"})
+    _on(books, "2026-09-30", "record_opening_stock", {
+        "lines": [{"item": GADGET, "warehouse": WAREHOUSE, "quantity": "10", "rate": "30.00"}],
+        "date": "2026-09-30"})
+    # one Gadget delivered in September, before the watched months, for the return of the last step to take back
+    shipped = _on(books, "2026-09-30", "create_sales_order", {
+        "customer": "Hooli", "items": [{"item": GADGET, "quantity": "1"}],
+        "delivery_date": "2026-09-30"})["data"]["number"]
+    returned = _on(books, "2026-09-30", "deliver_order", {"order": shipped, "date": "2026-09-30"})["data"]["number"]
+
+    # 16: a payment on an invoice from earlier books counts nothing; the cash answer says why
+    before = _answers(books)
+    assert OPENING_NOTE not in before["cash Oct"]["text"]
+    opening = _opening_invoice(books, "Initech", "QB-501", "500.00")
+    _on(books, "2026-10-20", "record_payment", {
+        "customer": "Initech", "amount": "500.00", "date": "2026-10-20", "invoice": opening})
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {}, "cash Nov": {}, "accrual Oct": {}}
+    assert after["cash Oct"]["data"]["rows"] == [] and _figures(after["cash Oct"]) == (0, 0, 0)
+    assert OPENING_NOTE in after["cash Oct"]["text"].split("\n"), after["cash Oct"]["text"]
+
+    # 2b: two income lines on two accounts each take their share of every payment
+    before = after
+    two = _invoice_on_accounts(books, monkeypatch, "2026-10-05", {"4100": "300.00", "4130": "200.00"})
+    _pay(books, "2026-10-20", "200.00", two)
+    _pay(books, "2026-11-10", "300.00", two)
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {"4100": "120.00", "4130": "80.00"},
+                                     "cash Nov": {"4100": "180.00", "4130": "120.00"},
+                                     "accrual Oct": {"4100": "300.00", "4130": "200.00"}}
+
+    # 7: a delivered order counts its cost on the delivery date; its unpaid invoice counts no income
+    before = after
+    order = _on(books, "2026-10-01", "create_sales_order", {
+        "customer": CUSTOMER, "items": [{"item": GADGET, "quantity": "2"}],
+        "delivery_date": "2026-10-03"})["data"]["number"]
+    _on(books, "2026-10-03", "deliver_order", {"order": order, "date": "2026-10-03"})
+    _on(books, "2026-10-05", "create_invoice", {"customer": CUSTOMER, "order": order})
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {"5100": "60.00"}, "cash Nov": {},
+                                     "accrual Oct": {"4100": "200.00", "5100": "60.00"}}
+    assert _profit_moved(before, after, "cash Oct") == Decimal("-60.00")
+
+    # 6: a stock invoice counts its cost on its own date and its income as it is paid
+    before = after
+    stocked = _on(books, "2026-10-05", "create_invoice", {
+        "customer": CUSTOMER, "items": [{"item": GADGET, "quantity": "2", "warehouse": WAREHOUSE}]})["data"]["number"]
+    _pay(books, "2026-11-05", "100.00", stocked)
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {"5100": "60.00"}, "cash Nov": {"4100": "100.00"},
+                                     "accrual Oct": {"4100": "200.00", "5100": "60.00"}}
+    assert _profit_moved(before, after, "cash Oct") == Decimal("-60.00")
+    assert _profit_moved(before, after, "accrual Oct") == Decimal("140.00")
+
+    # 6b: a paid deposit counts nothing; the final netting it counts its goods by the share paid of its net total
+    before = after
+    _approve(eng, owner, "add_account", dict(DEPOSITS))
+    quote = _on(books, "2026-10-02", "create_estimate", {
+        "customer": CUSTOMER, "items": [{"item": "Service", "quantity": "20"}]})["data"]["number"]
+    held = _on(books, "2026-10-02", "request_deposit", {
+        "estimate": quote, "percent": "20", "account": "2160"})["data"]
+    assert held["total"] == "400.00", held
+    _pay(books, "2026-10-06", "400.00", held["number"])
+    final = _on(books, "2026-10-07", "convert_estimate", {"estimate": quote})["data"]
+    assert final["total"] == "1600.00", final
+    _pay(books, "2026-11-10", "800.00", final["number"])
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {}, "cash Nov": {"4100": "1000.00"},
+                                     "accrual Oct": {"4100": "2000.00"}}
+    assert ("counts the deposit money only as the final is paid" in after["cash Nov"]["text"]), after["cash Nov"]
+
+    # 9: a supplier credit counts no cost; the bill's cost counts as it is paid
+    before = after
+    _approve(eng, owner, "add_item", {"name": "Freight", "price": "100.00", "unit": "each", "kind": "service"})
+    purchase = _on(books, "2026-10-01", "create_purchase_order", {
+        "supplier": "City Power", "delivery_date": "2026-10-20",
+        "lines": [{"item": "Freight", "quantity": "10", "rate": "100.00", "account": "Electricity"}]})
+    bill = _on(books, "2026-10-01", "record_bill", {
+        "supplier": "City Power", "date": "2026-10-01",
+        "lines": [{"item": "Freight", "quantity": "10", "order": purchase["data"]["number"]}]})["data"]["number"]
+    _on(books, "2026-10-10", "record_supplier_credit", {
+        "bill": bill, "lines": [{"item": "Freight", "quantity": "2"}], "date": "2026-10-10"})
+    _on(books, "2026-11-05", "pay_supplier", {"supplier": "City Power", "amount": "800.00", "date": "2026-11-05"})
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {}, "cash Nov": {"6200": "800.00"},
+                                     "accrual Oct": {"6200": "800.00"}}
+
+    # 12: every dated posting counts on its date, the same on both bases; a refund, a transfer and a tax payment
+    # add no row
+    before = after
+    _on(books, "2026-10-12", "record_expense", {"amount": "50.00", "account": "6300", "date": "2026-10-12"})
+    _on(books, "2026-10-13", "record_journal", {"date": "2026-10-13", "lines": [
+        {"account": "6100", "debit": "25.00"}, {"account": CASH, "credit": "25.00"}]})
+    _on(books, "2026-10-14", "record_stock_count", {
+        "lines": [{"item": GADGET, "warehouse": WAREHOUSE, "counted": "6"}], "date": "2026-10-14"})
+    _on(books, "2026-10-14", "write_off_stock", {
+        "item": GADGET, "quantity": "1", "warehouse": WAREHOUSE, "reason": "damaged in handling",
+        "date": "2026-10-14"})
+    _card_paid_then_charged_back(books, monkeypatch)
+    _on(books, "2026-10-15", "record_sales_return", {
+        "delivery": returned, "items": [{"item": GADGET, "quantity": "1"}], "date": "2026-10-15"})
+    after = _answers(books)
+    dated = {"5100": "-30.00", "5200": "-30.00", "5210": "30.00", "6100": "25.00", "6300": "50.00",
+             "6310": "12.00", "6320": "20.00"}
+    assert _moved(before, after) == {"cash Oct": dated, "cash Nov": {}, "accrual Oct": dated}
+
+    before = after
+    _on(books, "2026-10-15", "record_payment", {"customer": "Hooli", "amount": "40.00", "date": "2026-10-15"})
+    _on(books, "2026-10-16", "refund_customer", {"customer": "Hooli", "amount": "40.00", "date": "2026-10-16"})
+    _approve(eng, owner, "add_cash_account", {})
+    _on(books, "2026-10-17", "record_transfer", {
+        "amount": "100.00", "source": CASH, "destination": "1110", "date": "2026-10-17"})
+    _approve(eng, owner, "add_tax_rate", {"name": "VAT", "kind": "sale", "rate": "10"})
+    _on(books, "2026-10-18", "record_tax_payment", {
+        "tax": "VAT", "amount": "10.00", "account": CASH, "date": "2026-10-18"})
+    after = _answers(books)
+    assert _moved(before, after) == {"cash Oct": {}, "cash Nov": {}, "accrual Oct": {}}
+
+    # 16b: the opening payment's note shows in its own period only
+    assert OPENING_NOTE in after["cash Oct"]["text"].split("\n"), after["cash Oct"]["text"]
+    assert OPENING_NOTE not in after["cash Nov"]["text"], after["cash Nov"]["text"]
+    assert after["cash Nov"]["data"]["rows"], after["cash Nov"]

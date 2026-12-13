@@ -1,8 +1,9 @@
 """The staged payment results: the gate read and the daily line's service.
 
 `list_provider_results` lists what the check staged and counts what a
-card could post today, and apart from it the refunds to record by hand
-and the results the check held for the owner's check (`held`). The
+card could post today, and apart from it the refunds to record by hand,
+the results the check held for the owner's check (`held`) and the paid
+pay links whose posting the owner undid (`posting_undone`). The
 `due_work` service counts those, the unconfirmed pay links, and each
 provider whose last check could not finish. Both name each pay link made
 before the currency fix that still asks Stripe for the wrong amount
@@ -23,6 +24,7 @@ from erpclaw_core.money import canonical, fmt
 
 from . import held as kept
 from . import old_links, payouts
+from . import posting_undone as undone
 from . import tables as t
 from .settings import PROVIDER_WORDS, PROVIDERS
 
@@ -116,6 +118,10 @@ def _held_words(count: int) -> str:
     return "1 payment result needs your check" if count == 1 else f"{count} payment results need your check"
 
 
+def _undone_words(count: int) -> str:
+    return "1 pay link needs your check" if count == 1 else f"{count} pay links need your check"
+
+
 def held_text(row: dict) -> str:
     """One held row in words: its invoice, when it names one, and its words."""
     return f"{row['invoice']}: {row['words']}" if row.get("invoice") else row["words"]
@@ -173,11 +179,20 @@ def run_list(ctx: Ctx, inp: ResultsInput) -> Result:
         data["held"] = [{"provider": row["provider"], "id": row["object"], "invoice": row.get("invoice"),
                          "words": row["words"]} for row in held]
     wrong = old_links.waiting(ctx) if inp.provider in (None, "stripe") else []
+    pay_links: list[dict] = []
     if wrong:
         # Made before the currency fix: each asks Stripe for the wrong amount until the owner closes it.
         text += " " + " ".join(link["words"] for link in wrong)
-        data["pay_links"] = [{"provider": link["provider"], "invoice": link["invoice"], "link": link["link"],
-                              "words": link["words"]} for link in wrong]
+        pay_links += [{"provider": link["provider"], "invoice": link["invoice"], "link": link["link"],
+                       "words": link["words"]} for link in wrong]
+    links = undone.waiting(ctx, provider=inp.provider)
+    if links:
+        # Paid at the provider, its posting undone: never posted again by itself, so each waits for the owner.
+        text += f" {_undone_words(len(links))}: " + " ".join(undone.words(paid) for paid in links)
+        pay_links += [{"provider": paid.provider, "invoice": paid.invoice, "id": paid.finding["object_id"],
+                       "undone_on": paid.on.isoformat(), "words": undone.words(paid)} for paid in links]
+    if pay_links:
+        data["pay_links"] = pay_links
     return Result(text=text, data=data, amounts=[result_amount(row) for row in rows])
 
 
@@ -200,12 +215,14 @@ class DueWorkOut(ServiceModel):
 def due_work_fn(ctx: Ctx, inp: DueWorkIn) -> dict:
     """Due payment work for the daily line: the staged results a card
     could post, the refunds to record by hand, the results the check held
-    for the owner's check, the pay links to confirm, and each provider
-    whose last check could not finish; then the words of each pay link
-    that asks Stripe for the wrong amount. Local only."""
+    for the owner's check, the paid pay links whose posting was undone, the
+    pay links to confirm, and each provider whose last check could not
+    finish; then the words of each pay link that asks Stripe for the wrong
+    amount. Local only."""
     as_of = inp.date or ctx.today
     results, hand = _counts(ctx, staged(ctx), as_of)
     held = len(kept.waiting(ctx))
+    paid_undone = len(undone.waiting(ctx))
     wrong = old_links.waiting(ctx)
     failed = kept.failed_checks(ctx)
     links = ctx.conn.execute(select(func.count()).select_from(t.link).where(
@@ -219,6 +236,8 @@ def due_work_fn(ctx: Ctx, inp: DueWorkIn) -> dict:
         parts.append(_by_hand_words(hand))
     if held:
         parts.append(_held_words(held))
+    if paid_undone:
+        parts.append(_undone_words(paid_undone))
     if links == 1:
         parts.append("1 pay link to confirm")
     elif links:
@@ -227,7 +246,7 @@ def due_work_fn(ctx: Ctx, inp: DueWorkIn) -> dict:
     sentences = [", ".join(parts) + "."] if parts else []
     sentences += [link["words"] for link in wrong]
     summary = " ".join(sentences) if sentences else "No payment results to post."
-    return {"count": results + hand + held + links + len(failed) + len(wrong), "summary": summary}
+    return {"count": results + hand + held + paid_undone + links + len(failed) + len(wrong), "summary": summary}
 
 
 DUE_WORK = Service("due_work", "read", DueWorkIn, DueWorkOut, due_work_fn)

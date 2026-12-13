@@ -2,6 +2,30 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.6.2 (2026-12-13)
+
+### Fixed
+
+- The full-screen chat refuses photos and PDFs before anything is sent. Send them from the chat page, where ERPClaw asks you first. The text of the message still goes. In 3.6 a photo or a PDF pasted or dragged into the full-screen chat went to the model's provider with no question; for a HEIC photo its file path went as text, and a photo of up to 2000 by 2000 pixels went with its Exif data (such as where it was taken).
+- The notes of 3.6 now say what 3.6 does: a pay link whose payment was undone is counted in the daily line among the pay links that need your check.
+
+## 3.6 (2026-12-13)
+
+### Fixed
+
+- A lost dispute on a card payment in another currency now posts at the rate the payment was booked at, with its dispute fee at the same rate. Before, it looked up the rate of the payment's day again, so once that day's rate was corrected, a chargeback of 1,000.00 GBP booked at 1.25 posted 1,270.00 USD at the new 1.27, not the 1,250.00 USD the payment put in. When you undid the card payment and recorded it again by hand, the chargeback takes the rate of the payment that stands.
+- A customer statement to a past day now counts each invoice, payment, credit note, refund, write-off and discount that stood on that day, also one cancelled or undone later, so it agrees with the ledger and aged receivables for that day. Before, such a document left every statement: a credit note of 280.00 of 20 Oct, undone on 10 Nov, was missing from a statement to 31 Oct, which closed 280.00 too high. A document that stood when the statement opens and was undone inside its dates shows its undo as a row of its own, its number followed by "undone"; one made and undone inside the dates leaves the statement.
+- The allocations.csv file of the books export no longer lists the invoices an undone payment was applied to, as if it still paid them; payments.csv still lists that payment, as cancelled. Before, an invoice of 500.00 that was paid, had its payment undone and was paid again showed 1,000.00 applied to it.
+- The undo card of a journal entry in another currency, and its result, now show each figure in the entry's own currency with the books' figure after it, such as "800.00 EUR (868.00 USD)". Before, the card showed 800.00 USD for a line that posts 868.00 USD. What the undo posts was already right.
+- A credit note that was undone now says so under its title, such as "Undone on 05 Nov 2026.", in the text, HTML and PDF of its document; its figures stay as they were. Before, nothing on the document said that it no longer counts.
+- A refund that may repeat one already in the books now shows a "Possible repeat" line on its card, naming the other refund with its number and date. refund_customer's card names each refund of the same payment and amount that stands; the payments card and record_hand_paid_refund's card name one of the same payment and amount recorded by hand, since two refunds that Stripe reported are two refunds. Before, no card warned, so a part refund recorded by hand and the same refund later posted from Stripe's results counted twice. It is a warning only: the card still posts when you approve it.
+- A pay link whose payment you undid stays paid, since the payment really happened at the provider and a reopened link could take it a second time, and it now says so. list_pay_links, the payments card, list_provider_results, the invoice document and the invoice's email card read "paid at the provider; its posting was undone on <date>", and the daily line counts it among the pay links that need your check, with the ways on: post it again with post_provider_results for the invoice (its fee stands and does not post again), refund it at the provider (a refund in full then posts nothing and closes, and a part refund waits until the payment is posted again), or close the link with close_provider_result and make a new one. Until you take one, make_pay_link makes no new link for the invoice. Before, the link read paid, with its address, while the invoice was owed again.
+- reconcile_account no longer offers an undone entry, or the entry that undid it, as a match for a bank statement line, and explain_difference leaves them out too. Before, a statement line could be matched to an entry that had been undone.
+- An undo refused because an account of the entry was merged or archived since, or because one of its tags is frozen, now says which: the account and the account it was merged into, with the day of the merge, or that it is archived, or the tag that is frozen. It also says the way on: an undo posts the exact mirror of the original lines, so record a journal entry by hand that reverses it on the accounts and tags in use now, or unfreeze the tag first and then undo.
+- The chat's "Waiting for your OK (N)" now counts the cards that wait for your OK: those another person prepared that you may approve, and your own that you may approve yourself. Before, it counted the cards you prepared, so with two people the one who approves saw 0, and a card that waits for another person counted for the person who made it.
+- The card an erpclaw run leaves on its page now stays open there for 24 hours instead of 10 minutes, and its page counts down from 24 hours; a card made in the web chat keeps its 10 minutes. It is still checked again before it saves: when what it read changes while it waits, such as the invoice it pays being paid by hand, a Yes posts nothing. While it waits, it counts in "Waiting for your OK (N)" like any card that waits.
+- The full-screen chat now sets up its conversation with the books and answers. Before, it stopped at "Failed to set up session" and no question reached the model. A card it prepares waits in the Books inbox, where a Yes posts it and the chat goes on with the result.
+
 ## 3.5.1 (2026-12-12)
 
 ### Fixed

@@ -23,7 +23,7 @@ MANIFEST = Manifest(
                "get_delivery_note_document": "read"}, calls=[],
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
-    uses=["sales.invoice_tax", "sales_quotes.get_estimate"],
+    uses=["sales.invoice_tax", "sales_quotes.get_estimate", "payments.pay_link_note?"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
     plugin_contract="plugin/5", tier="default",
     tool_areas={"get_invoice_document": ToolPlace(area="invoices", place=90),

@@ -11,6 +11,10 @@ account would go below zero by it. Undoing the move journal first lifts the refu
 
 An entry matched to a bank statement line leaves that line in the same commit: the line goes back to unmatched,
 and a reconciled statement reopens.
+
+The card and the result give the books' figures. An entry in another currency (a move of a foreign line) shows
+each figure in its own money with the books' figure after it, "800.00 EUR (868.00 USD)"; only the books' figure
+is a figure of the card.
 """
 from __future__ import annotations
 
@@ -18,6 +22,7 @@ import datetime as dt
 import hashlib
 import json
 from dataclasses import dataclass
+from decimal import Decimal
 
 from pydantic import Field
 from sqlalchemy import select
@@ -26,6 +31,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.money import fmt
 from erpclaw_core.plugins import REGISTRY, call_service
 
 NAME = "reverse_journal"
@@ -99,8 +105,29 @@ def _plan(ctx: Ctx, inp: ReverseJournal) -> UndoPlan:
     return UndoPlan(number, original, mirror, when, accounts)
 
 
-def _side(ln: ledger.Line) -> tuple[str, object]:
-    return ("debit", ln.debit) if ln.debit > 0 else ("credit", ln.credit)
+def _side(ln: ledger.Line) -> tuple[str, Decimal, Decimal]:
+    """The line's side, its figure in its own money and its figure in the books' money."""
+    if ln.debit > 0:
+        return "debit", ln.debit, ln.functional_debit
+    return "credit", ln.credit, ln.functional_credit
+
+
+def _total(ctx: Ctx, plan: UndoPlan) -> tuple[Decimal, str, Decimal]:
+    """The entry's figure in the books' money, and its currency and figure in it: the one currency every line is
+    in, else the books' own."""
+    books = sum((ln.functional_debit for ln in plan.mirror), ledger.ZERO)
+    currencies = {ln.currency or ctx.currency for ln in plan.mirror}
+    if len(currencies) != 1 or ctx.currency in currencies:
+        return books, ctx.currency, books
+    return books, currencies.pop(), sum((ln.debit for ln in plan.mirror), ledger.ZERO)
+
+
+def _figure(sh: Shown, ctx: Ctx, books: Decimal, currency: str, own: Decimal,
+            what: str | None = None, of: str | None = None) -> str:
+    """A figure in the books' money; in another currency, its own figure first: "800.00 EUR (868.00 USD)".
+    Only the books' figure is recorded: the card's and the result's figures are in the books' money."""
+    shown = f"{sh.amount(books, what, of)} {ctx.currency}"
+    return shown if currency == ctx.currency else f"{fmt(own, currency)} {currency} ({shown})"
 
 
 def preview_reverse_journal(ctx: Ctx, inp: ReverseJournal) -> Preview:
@@ -115,14 +142,13 @@ def preview_reverse_journal(ctx: Ctx, inp: ReverseJournal) -> Preview:
     if inp.date is None:
         iso = plan.when.isoformat()
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
-    total = sum((ln.debit for ln in plan.mirror), ledger.ZERO)
-    sh.line("Amount", f"{sh.amount(total)} {ctx.currency}")
+    sh.line("Amount", _figure(sh, ctx, *_total(ctx, plan)))
     if "bank" in REGISTRY.plugins:
         sh.line("Bank line", BANK_WORDS)
     for ln in plan.mirror:
         acc = plan.accounts[ln.account_id]
-        side, value = _side(ln)
-        sh.book(f"{acc['number']} {acc['name']}: {side} {sh.amount(value)} {ln.currency or ctx.currency}")
+        side, own, books = _side(ln)
+        sh.book(f"{acc['number']} {acc['name']}: {side} {_figure(sh, ctx, books, ln.currency or ctx.currency, own)}")
     sh.book(f"The original entries stay; reversing entries are added on {plan.when:%d %b %Y}.")
     lines = json.dumps([[ln.account_id, str(ln.debit), str(ln.credit)] for ln in plan.mirror])
     return Preview(sh.card(), _token(NAME, plan.original["id"], plan.when, lines))
@@ -149,11 +175,16 @@ def unlink_bank_line(ctx: Ctx, caller: str, voucher_type: str, voucher_id: str, 
             raise
 
 
-def _result(ctx: Ctx, number: str, total, when: dt.date) -> Result:
+def _result(ctx: Ctx, number: str, books: Decimal, currency: str, own: Decimal, when: dt.date) -> Result:
     sh = Shown(ctx.currency)
-    shown = f"{sh.amount(total, 'amount', number)} {ctx.currency}"
-    return Result(f"Undid journal {number} ({shown}), reversed on {when:%d %b %Y}; the original entries are kept.",
-                  {"number": number, "amount": format(total, "f")}, [shown], sh.amounts)
+    shown = _figure(sh, ctx, books, currency, own, "amount", number)
+    data = {"number": number, "amount": format(books, "f")}
+    undid = f"Undid journal {number} ({shown})"
+    if currency != ctx.currency:  # the figure has its own brackets
+        data.update(transaction_currency=currency, transaction_amount=format(own, "f"))
+        undid = f"Undid journal {number}: {shown}"
+    return Result(f"{undid}, reversed on {when:%d %b %Y}; the original entries are kept.",
+                  data, [shown], sh.amounts)
 
 
 def commit_reverse_journal(ctx: Ctx, inp: ReverseJournal, key: str) -> Result:
@@ -161,10 +192,10 @@ def commit_reverse_journal(ctx: Ctx, inp: ReverseJournal, key: str) -> Result:
     ledger.lock_chain(ctx)
     posted = ledger.reverse(ctx, plan.original["id"], plan.when)
     unlink_bank_line(ctx, CALLER, VOUCHER, plan.number, plan.number)
-    total = sum((ln.debit for ln in plan.mirror), ledger.ZERO)
+    books, currency, own = _total(ctx, plan)
     audit(ctx, NAME, "posting", plan.original["id"],
-          detail={"number": plan.number, "amount": format(total, "f"), "posting_id": posted.posting_id})
-    return _result(ctx, plan.number, total, plan.when)
+          detail={"number": plan.number, "amount": format(books, "f"), "posting_id": posted.posting_id})
+    return _result(ctx, plan.number, books, currency, own, plan.when)
 
 
 def reverse_journal_by_key(ctx: Ctx, key: str) -> Result | None:

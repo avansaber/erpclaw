@@ -7,7 +7,8 @@ digest covers all of them. Propose needs `draft`; a conversation holds at most
 one pending card, so a new card supersedes the conversation's pending one,
 whatever its operation, and says so. A card that waits for another person to
 approve it is parked: it lives longer and no other card or turn of its
-conversation ends it.
+conversation ends it. So is a card whose asking call cannot show it to its
+preparer (`waits_on_page`): it waits for that person on its page.
 
 A conversation's fence decides which turn may make or
 approve a card: a generation that only grows and a live token, set by
@@ -473,7 +474,7 @@ def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str
             principal: dict | None = None, company_id: str | None = None, request_card_token: str | None = None,
             replaces: str | None = None, date_source: dict | None = None, owner_words: str | None = None,
             *, ownership_check: Callable[[str], bool] | None = None,
-            business_date: date | None = None) -> Outcome:
+            business_date: date | None = None, waits_on_page: bool = False) -> Outcome:
     """Build the exact preview and its read set and store a pending card; writes no business row. Needs `draft`.
     In a conversation the new card supersedes the conversation's pending card, whatever its operation, and names it
     in `data["set_aside"]`; a person ends only that person's card: while another person's card still waits there, the
@@ -492,15 +493,17 @@ def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str
             if conn.execute(q.where(m.company.c.id == company_id) if company_id else q).first() is not None:
                 raise Refusal(own_books_say("books_not_set_up"), "books_not_set_up")
     return _propose(engine, contract, args, conversation_id, principal, company_id, request_card_token, replaces,
-                    date_source=date_source, owner_words=owner_words, business_date=business_date)
+                    date_source=date_source, owner_words=owner_words, business_date=business_date,
+                    waits_on_page=waits_on_page)
 
 
 def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: str | None, principal: dict | None,
              company_id: str | None, token: str | None, replaces: str | None, stale_of: dict | None = None,
              date_source: dict | None = None, owner_words: str | None = None,
-             business_date: date | None = None) -> Outcome:
+             business_date: date | None = None, waits_on_page: bool = False) -> Outcome:
     """`stale_of` is approve's stale path: the fresh card replaces that card, which the engine itself chose,
-    inherits its token and passes the fence like any tokened proposal."""
+    inherits its token and passes the fence like any tokened proposal. `waits_on_page`: the asking call cannot show
+    the card to its preparer, so it waits for that person on its page and is parked with the waiting life."""
     credentials.refuse([args, owner_words])
     registered = REGISTRY.contracts.get(contract.name)
     if registered is None:
@@ -517,6 +520,8 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         ctx = company_ctx(conn, company_id=company_id, business_date=business_date)
         who = pr.by_id(conn, who["id"])
         ctx.extra["preparer_id"] = who["id"]
+        if waits_on_page:  # the card's footer names the waiting life it is made with
+            ctx.extra["card_parked"] = True
         pr.require(conn, who, ctx.company_id, "draft")
         ensure_enabled(conn, REGISTRY.contract_plugin[contract.name], contract.name)
         pred_id = replaces or (stale_of or {}).get("id")
@@ -564,8 +569,8 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         set_aside = None
         if stale_of is not None:
             _end(conn, pred["id"], "superseded", _decision("superseded", FRESH, fresh_approval_id=new))
-        parked = waits_for_another(conn, who["id"], ctx.company_id, contract.name,
-                                   preview.get(approval_needs.CARD_KEY))
+        parked = waits_on_page or waits_for_another(conn, who["id"], ctx.company_id, contract.name,
+                                                    preview.get(approval_needs.CARD_KEY))
         if conversation_id is not None:  # one pending card per conversation, whatever its operation
             # A card parked for another person is outside the one: the new card is made beside it,
             # and only its answer, its own life or the recheck at approval ends it.

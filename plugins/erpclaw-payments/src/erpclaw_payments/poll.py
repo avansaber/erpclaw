@@ -280,7 +280,10 @@ class _Check:
 
     def mark_paid(self, link_id: str) -> None:
         """A paid finding pays its link when the link is made or unknown;
-        a link switched off stays off."""
+        a link switched off stays off. A paid link stays paid, also when
+        the owner undoes its payment's posting later: the payment happened
+        at the provider, and a reopened link could take it a second time
+        (`posting_undone` says so where the link shows)."""
         row = self.ctx.conn.execute(select(t.link).where(
             t.link.c.company_id == self.ctx.company_id,
             t.link.c.id == link_id)).mappings().first()

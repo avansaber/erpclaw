@@ -1,0 +1,501 @@
+diff --git a/packages/tui/src/component/prompt/erpclaw-no-photo.ts b/packages/tui/src/component/prompt/erpclaw-no-photo.ts
+new file mode 100644
+index 0000000000..90f1d90a6c
+--- /dev/null
++++ b/packages/tui/src/component/prompt/erpclaw-no-photo.ts
+@@ -0,0 +1,93 @@
++import { stat } from "node:fs/promises"
++import path from "node:path"
++import { normalizePastedFilepath, parsePastedFilepaths } from "./local-attachment"
++
++/**
++ * ERPClaw: the full-screen chat sends no photo. A photo goes to a model only from the chat page, which asks the person
++ * first, each time. So here an image joins no message: an image from the clipboard, a pasted or dragged image file
++ * path (a terminal pastes the path of a dragged file), and an image that comes back into the composer (a restored
++ * message, a draft, the prompt history) are each refused with these words, and the text of the message goes on alone.
++ * A PDF is a photo here (a scanned receipt is one to the person), so each of these ways refuses a PDF the same way.
++ */
++export const ERPCLAW_NO_PHOTO = "Photos are sent only from the chat page, where ERPClaw asks you first."
++
++// The name endings of photos: the images the composer reads and those a phone or a camera writes, and a PDF.
++const PHOTO_ENDINGS = new Set([
++  ".apng",
++  ".avif",
++  ".bmp",
++  ".dng",
++  ".gif",
++  ".heic",
++  ".heif",
++  ".ico",
++  ".jfif",
++  ".jpe",
++  ".jpeg",
++  ".jpg",
++  ".jxl",
++  ".pdf",
++  ".png",
++  ".svg",
++  ".svgz",
++  ".tif",
++  ".tiff",
++  ".webp",
++])
++
++// The label the composer gives the text of a pasted SVG file (its source as text).
++const SVG_PASTE_LABEL = /^\[SVG: /
++
++// The types of photos: any image, and a PDF.
++const PHOTO_TYPE = /^(image\/|application\/(x-)?pdf\b)/i
++
++export function erpclawPhotoName(name: string | undefined) {
++  return name !== undefined && PHOTO_ENDINGS.has(path.extname(name).toLowerCase())
++}
++
++/** Whether a type names a photo: what the clipboard holds, or the type of a `data:` address. */
++export function erpclawPhotoType(mime: string | undefined) {
++  return mime !== undefined && PHOTO_TYPE.test(mime.trim())
++}
++
++/**
++ * An attachment that is an image or a PDF: by the type of its `data:` address, or by its name, its path or its
++ * address.
++ */
++export function erpclawIsPhoto(file: { uri: string; name?: string; path?: string }) {
++  if (/^data:/i.test(file.uri) && erpclawPhotoType(file.uri.slice(5))) return true
++  return [file.name, file.path, file.uri.startsWith("data:") ? undefined : file.uri].some(erpclawPhotoName)
++}
++
++/** A pasted text that holds an image: the source of a pasted SVG file. */
++export function erpclawIsPhotoPaste(part: { source: { text: string } }) {
++  return SVG_PASTE_LABEL.test(part.source.text)
++}
++
++/** The attachments without their images and PDFs, and how many there were. */
++export function erpclawWithoutPhotos<T extends { uri: string; name?: string; path?: string }>(
++  files: T[] | undefined,
++): { files: T[] | undefined; refused: number } {
++  if (!files) return { files, refused: 0 }
++  const kept = files.filter((file) => !erpclawIsPhoto(file))
++  return { files: kept, refused: files.length - kept.length }
++}
++
++const isFile = (file: string) =>
++  stat(file).then(
++    (info) => info.isFile(),
++    () => false,
++  )
++
++/**
++ * Whether a paste names an image or a PDF file, read as the composer reads a paste: the whole paste as one path (a
++ * dragged file, a quoted or escaped path, a `file://` address), or several paths that each name a file (one image or
++ * PDF among them refuses the whole paste). A paste that names no file stays text, as before.
++ */
++export async function erpclawPastedPhoto(text: string, platform: string, exists = isFile) {
++  const one = normalizePastedFilepath(text, platform)
++  if (erpclawPhotoName(one) && (await exists(one))) return true
++  const paths = parsePastedFilepaths(text, platform)
++  if (paths.length <= 1 || !paths.some(erpclawPhotoName)) return false
++  return (await Promise.all(paths.map((file) => exists(file)))).every(Boolean)
++}
+diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
+index 03d7584670..40922e92e8 100644
+--- a/packages/tui/src/component/prompt/index.tsx
++++ b/packages/tui/src/component/prompt/index.tsx
+@@ -51,6 +51,13 @@ import { DialogSkill } from "../dialog-skill"
+ import { useConfig, useCursorStyle, useNewDesigns } from "../../config"
+ import { usePromptMove } from "./move"
+ import { promptFilesForServer, resolvePastedAttachments } from "./local-attachment"
++import {
++  ERPCLAW_NO_PHOTO,
++  erpclawIsPhotoPaste,
++  erpclawPastedPhoto,
++  erpclawPhotoType,
++  erpclawWithoutPhotos,
++} from "./erpclaw-no-photo"
+ import { locationKey, useData } from "../../context/data"
+ import { useLocation } from "../../context/location"
+ import { useArgs } from "../../context/args"
+@@ -210,6 +217,9 @@ export function Prompt(props: PromptProps) {
+   const cursorStyle = useCursorStyle()
+   const dialog = useDialog()
+   const toast = useToast()
++  // ERPClaw: an image or a PDF joins no message here; these words say where photos are sent (erpclaw-no-photo.ts).
++  // The toast store merges a new toast into the one it replaces, so the words clear its title and stand alone.
++  const refusePhoto = () => toast.show({ title: undefined, message: ERPCLAW_NO_PHOTO, variant: "warning" })
+   const status = createMemo(() => data.session.status(props.sessionID ?? ""))
+   const stash = usePromptStash()
+   const keymap = Keymap.use()
+@@ -479,11 +489,9 @@ export function Prompt(props: PromptProps) {
+           return enqueuePaste(async (changed) => {
+             const content = await clipboard.read()
+             if (changed()) return
+-            if (content?.mime.startsWith("image/")) {
+-              pasteAttachment({
+-                filename: "clipboard",
+-                uri: `data:${content.mime};base64,${content.data}`,
+-              })
++            // ERPClaw: an image or a PDF from the clipboard attaches nothing.
++            if (erpclawPhotoType(content?.mime)) {
++              refusePhoto()
+               return
+             }
+             if (content?.mime === "text/plain") {
+@@ -1122,6 +1130,9 @@ export function Prompt(props: PromptProps) {
+     if (!trimmed && (!props.sessionID || store.mode === "shell" || delivery === "queue"))
+       return delivery === "steer" ? (await props.onEmptySubmit?.()) === true : false
+     const exitWord = trimmed === "exit" || trimmed === "quit" || trimmed === ":q"
++    // ERPClaw: an image or a PDF that came back into the composer (a restored message, a draft, the prompt history) is
++    // not sent: the text goes on without it, its label stays as text, and the words show once.
++    let photos = 0
+     const inputText = expandTrackedPastedText(
+       store.prompt.text,
+       input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
+@@ -1129,6 +1140,10 @@ export function Prompt(props: PromptProps) {
+         if (ref?.type !== "pasted") return []
+         const part = store.prompt.pasted[ref.index]
+         if (!part) return []
++        if (erpclawIsPhotoPaste(part)) {
++          photos++
++          return []
++        }
+         return [{ start: extmark.start, end: extmark.end, text: part.text }]
+       }),
+       renderer.widthMethod,
+@@ -1181,7 +1196,14 @@ export function Prompt(props: PromptProps) {
+     // (which may have absorbed mid-flight typing). Failure paths restore the
+     // snapshot unless the user has started typing something new.
+     const currentMode = store.mode
+-    const entry = { ...store.prompt, mode: currentMode }
++    const withoutPhotos = erpclawWithoutPhotos(store.prompt.files)
++    const entry = {
++      ...store.prompt,
++      files: withoutPhotos.files,
++      pasted: store.prompt.pasted.filter((part) => !erpclawIsPhotoPaste(part)),
++      mode: currentMode,
++    }
++    if (trimmed && photos + withoutPhotos.refused > 0) refusePhoto()
+     if (trimmed) {
+       resetComposer()
+       props.onSubmit?.()
+@@ -1442,6 +1464,11 @@ export function Prompt(props: PromptProps) {
+   async function pasteInputText(text: string, changed: () => boolean) {
+     const normalizedText = stripAnsiSequences(text).replace(/\r\n?/g, "\n")
+     const pastedContent = normalizedText.trim()
++    // ERPClaw: a pasted or dragged image or PDF file path attaches nothing and stays out of the text.
++    if (await erpclawPastedPhoto(pastedContent, terminalEnvironment.platform)) {
++      refusePhoto()
++      return
++    }
+     const attachments = await resolvePastedAttachments(pastedContent, terminalEnvironment.platform)
+     if (changed()) return
+     if (attachments) {
+diff --git a/packages/tui/test/erpclaw-no-photo.test.tsx b/packages/tui/test/erpclaw-no-photo.test.tsx
+new file mode 100644
+index 0000000000..5b31c993db
+--- /dev/null
++++ b/packages/tui/test/erpclaw-no-photo.test.tsx
+@@ -0,0 +1,304 @@
++import { afterAll, expect, mock, test } from "bun:test"
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
++import os from "node:os"
++import path from "node:path"
++import { pathToFileURL } from "node:url"
++
++// The system clipboard of the screen under test: what a copied photo or a copied text puts there.
++let clipboard: { mime: string; data: string } | undefined
++const realClipboard = await import("../src/clipboard")
++mock.module("../src/clipboard", () => ({
++  ...realClipboard,
++  createTuiClipboard: () => ({
++    read: async () => clipboard,
++    write: async () => {},
++    dispose: async () => {},
++  }),
++}))
++
++const { createAppFixture } = await import("./fixture/app")
++const { agent, model, session } = await import("./fixture/local")
++const { directory, json } = await import("./fixture/tui-client")
++const { saveDraft, takeDraft } = await import("../src/component/prompt/draft-stash")
++
++const WORDS = "Photos are sent only from the chat page, where ERPClaw asks you first."
++/**
++ * Whether the frame shows the words alone in their toast: it wraps them in its box, so its lines are read from its own
++ * column, and its close mark stands on their first line (no title above them).
++ */
++function shows(frame: string) {
++  const lines = frame.split("\n")
++  const row = lines.findIndex((line) => line.includes(WORDS.slice(0, 10)))
++  if (row < 0) return false
++  const column = lines[row]!.indexOf(WORDS.slice(0, 10))
++  const box = lines.slice(row, row + 4).map((line) => line.slice(column).split("\u2503")[0]!)
++  if (!/\sx\s*$/.test(box[0]!)) return false
++  const words = box.map((line) => line.replace(/\s+x\s*$/, ""))
++  return words.join(" ").replace(/\s+/g, " ").includes(WORDS)
++}
++
++// A JPEG with an Exif block (a camera's), a PNG, a HEIC and an SVG: each one a photo on this computer.
++const JPEG = Buffer.concat([
++  Buffer.from("ffd8ffe1001a457869660000", "hex"),
++  Buffer.from("GPS 51.5 N 0.12 W Acme Corporation receipt"),
++  Buffer.from("ffd9", "hex"),
++])
++const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("IHDR receipt pixels from a phone")])
++const HEIC = Buffer.concat([Buffer.from("000000186674797068656963", "hex"), Buffer.from("heic receipt pixels")])
++const SVG = '<svg xmlns="http://www.w3.org/2000/svg"><text>Receipt total 12.50 Acme</text></svg>'
++// A scanned receipt as a PDF: a photo to the person, so it goes only from the chat page too.
++const PDF = Buffer.concat([Buffer.from("%PDF-1.4\n"), Buffer.from("scanned receipt Acme Hardware total 87.40")])
++const PDF_TEXT = "scanned receipt Acme Hardware"
++
++const folder = mkdtempSync(path.join(os.tmpdir(), "erpclaw-no-photo-"))
++const file = (name: string, content: Buffer | string) => {
++  const full = path.join(folder, name)
++  writeFileSync(full, content)
++  return full
++}
++const jpeg = file("receipt.jpg", JPEG)
++const spaced = file("Acme receipt.JPG", JPEG)
++const heic = file("IMG_0042.HEIC", HEIC)
++const svg = file("receipt.svg", SVG)
++const second = file("second.png", PNG)
++const pdf = file("scan.pdf", PDF)
++const spacedPdf = file("Acme hardware scan.PDF", PDF)
++const secondPdf = file("second-scan.pdf", PDF)
++afterAll(() => rmSync(folder, { recursive: true, force: true }))
++
++/** Everything about a photo that must never be in a request: its bytes, as base64 or as text, and its path. */
++function leaks(body: string) {
++  const found: string[] = []
++  for (const bytes of [JPEG, PNG, HEIC, Buffer.from(SVG)]) {
++    if (body.includes(bytes.toString("base64"))) found.push("base64 bytes")
++  }
++  for (const text of ["Acme Corporation receipt", "IHDR receipt", "heic receipt", "Receipt total 12.50", folder]) {
++    if (body.includes(text)) found.push(text)
++  }
++  if (/data:image\//i.test(body)) found.push("data:image")
++  return found
++}
++
++/** Everything about a PDF that must never be in a request: its bytes, as base64 or as text, its name and its path. */
++function pdfLeaks(body: string) {
++  const found: string[] = []
++  if (body.includes(PDF.toString("base64"))) found.push("base64 bytes")
++  for (const text of [PDF_TEXT, "%PDF", "scan.pdf", "hardware scan", "second-scan", folder]) {
++    if (body.toLowerCase().includes(text.toLowerCase())) found.push(text)
++  }
++  if (/data:application\/(x-)?pdf/i.test(body)) found.push("data:application/pdf")
++  return found
++}
++
++/** The full-screen chat on one session, with each message it sends to the chat server kept. */
++async function chat() {
++  const sessionID = `ses_photo_${crypto.randomUUID()}`
++  const sent: string[] = []
++  const setup = await createAppFixture({
++    args: { sessionID },
++    width: 160,
++    fetch: async (url, request) => {
++      const location = { directory }
++      if (url.pathname === "/api/agent") return json({ location, data: [agent("erpclaw")] })
++      if (url.pathname === "/api/model") return json({ location, data: [model("Photo Model")] })
++      if (url.pathname === `/api/session/${sessionID}`) return json({ data: session(sessionID, undefined, "erpclaw") })
++      if (url.pathname.endsWith("/message") || url.pathname.endsWith("/inbox")) return json({ data: [], cursor: {} })
++      if (url.pathname.endsWith("/prompt")) {
++        sent.push(await request.text())
++        return json({ data: {} })
++      }
++    },
++  })
++  await setup.ready
++  await setup.waitForFrame((frame) => frame.includes("Photo Model"))
++  const text = () => setup.renderer.currentFocusedEditor?.plainText ?? ""
++  const words = () => setup.waitForFrame((frame) => shows(frame))
++  const send = async () => {
++    const before = sent.length
++    setup.mockInput.pressEnter()
++    await setup.waitFor(() => sent.length > before)
++    return JSON.parse(sent[sent.length - 1]!) as { text: string; files?: unknown[] }
++  }
++  return { setup, sessionID, sent, text, words, send, [Symbol.asyncDispose]: () => setup[Symbol.asyncDispose]() }
++}
++
++test("an image from the clipboard is refused with the words, and the text goes alone", async () => {
++  takeDraft(undefined)
++  await using screen = await chat()
++  await screen.setup.mockInput.typeText("Lunch with Acme, 12.50")
++  await screen.setup.waitFor(() => screen.text() === "Lunch with Acme, 12.50")
++  clipboard = { mime: "image/png", data: PNG.toString("base64") }
++  screen.setup.mockInput.pressKey("v", { ctrl: true })
++  await screen.words()
++  expect(screen.text()).toBe("Lunch with Acme, 12.50")
++  expect(screen.text()).not.toContain("[Image")
++
++  const body = await screen.send()
++  expect(body.text).toBe("Lunch with Acme, 12.50")
++  expect(body.files ?? []).toEqual([])
++  expect(leaks(screen.sent.join("\n"))).toEqual([])
++  clipboard = undefined
++})
++
++test.each([
++  ["a pasted path", jpeg],
++  ["a dragged file's quoted path with a space", `'${spaced}'`],
++  ["a dragged file's escaped path with a space", spaced.replaceAll(" ", "\\ ")],
++  ["a dragged file's address", pathToFileURL(jpeg).href],
++  ["a HEIC photo's path", heic],
++  ["an SVG image's path (its text)", svg],
++  ["two photo paths", `${jpeg} ${second}`],
++])("%s is refused with the words, and the text goes alone", async (_kind, pasted) => {
++  takeDraft(undefined)
++  await using screen = await chat()
++  await screen.setup.mockInput.typeText("Taxi to the airport ")
++  await screen.setup.waitFor(() => screen.text() === "Taxi to the airport ")
++  await screen.setup.mockInput.pasteBracketedText(pasted)
++  await screen.words()
++  expect(screen.text()).toBe("Taxi to the airport ")
++
++  const body = await screen.send()
++  expect(body.text).toBe("Taxi to the airport ")
++  expect(body.files ?? []).toEqual([])
++  expect(leaks(screen.sent.join("\n"))).toEqual([])
++})
++
++test("a copied photo path pasted from the clipboard is refused too", async () => {
++  takeDraft(undefined)
++  await using screen = await chat()
++  await screen.setup.mockInput.typeText("Hotel ")
++  await screen.setup.waitFor(() => screen.text() === "Hotel ")
++  clipboard = { mime: "text/plain", data: jpeg }
++  screen.setup.mockInput.pressKey("v", { ctrl: true })
++  await screen.words()
++  expect(screen.text()).toBe("Hotel ")
++  const body = await screen.send()
++  expect(body.text).toBe("Hotel ")
++  expect(leaks(screen.sent.join("\n"))).toEqual([])
++  clipboard = undefined
++})
++
++test("an image or a PDF that comes back into the composer is not sent; the text still goes", async () => {
++  // A restored message (an undo) lands in the session's draft with its images as bytes, as the prompt history does.
++  takeDraft(undefined)
++  const sessionID = `ses_photo_${crypto.randomUUID()}`
++  const text = "[Image 1] [PDF 1] [SVG: receipt.svg] Fuel 40.00"
++  saveDraft(sessionID, {
++    prompt: {
++      text,
++      files: [
++        {
++          uri: `data:image/jpeg;base64,${JPEG.toString("base64")}`,
++          name: "receipt.jpg",
++          mention: { start: 0, end: 9, text: "[Image 1]" },
++        },
++        {
++          uri: `data:application/pdf;base64,${PDF.toString("base64")}`,
++          name: "receipt-scan.pdf",
++          mention: { start: 10, end: 17, text: "[PDF 1]" },
++        },
++        // An image whose address names no image type still counts by its name.
++        { uri: `data:application/octet-stream;base64,${HEIC.toString("base64")}`, name: "IMG_0042.HEIC" },
++      ],
++      agents: [],
++      skills: [],
++      pasted: [{ text: SVG, source: { start: 18, end: 36, text: "[SVG: receipt.svg]" } }],
++    },
++    cursor: Infinity,
++  })
++  const sent: string[] = []
++  await using setup = await createAppFixture({
++    args: { sessionID },
++    width: 160,
++    fetch: async (url, request) => {
++      const location = { directory }
++      if (url.pathname === "/api/agent") return json({ location, data: [agent("erpclaw")] })
++      if (url.pathname === "/api/model") return json({ location, data: [model("Photo Model")] })
++      if (url.pathname === `/api/session/${sessionID}`) return json({ data: session(sessionID, undefined, "erpclaw") })
++      if (url.pathname.endsWith("/message") || url.pathname.endsWith("/inbox")) return json({ data: [], cursor: {} })
++      if (url.pathname.endsWith("/prompt")) {
++        sent.push(await request.text())
++        return json({ data: {} })
++      }
++    },
++  })
++  await setup.ready
++  await setup.waitForFrame((frame) => frame.includes("Photo Model"))
++  await setup.waitFor(() => setup.renderer.currentFocusedEditor?.plainText === text)
++  setup.mockInput.pressEnter()
++  await setup.waitFor(() => sent.length > 0)
++  await setup.waitForFrame((frame) => shows(frame))
++  const body = JSON.parse(sent[0]!) as { text: string; files?: { uri: string; name?: string }[] }
++  expect(body.text).toBe(text)
++  expect(leaks(sent.join("\n"))).toEqual([])
++  // The PDF there is a photo too: it is left out with the images, and nothing of it goes.
++  expect(body.files ?? []).toEqual([])
++  expect(pdfLeaks(sent.join("\n"))).toEqual([])
++})
++
++type Screen = Awaited<ReturnType<typeof chat>>
++
++test.each([
++  ["the paste key", (screen: Screen) => screen.setup.mockInput.pressKey("v", { ctrl: true })],
++  // Both paste marks with nothing between them, in one piece, as a terminal sends them.
++  [
++    "the empty paste some terminals send for it",
++    (screen: Screen) => screen.setup.mockInput.pressKeys(["\x1b[200~\x1b[201~"]),
++  ],
++])("a PDF from the clipboard by %s is refused with the words, and the text goes alone", async (_kind, paste) => {
++  takeDraft(undefined)
++  await using screen = await chat()
++  await screen.setup.mockInput.typeText("Paint and brushes ")
++  await screen.setup.waitFor(() => screen.text() === "Paint and brushes ")
++  clipboard = { mime: "application/pdf", data: PDF.toString("base64") }
++  await paste(screen)
++  await screen.words()
++  expect(screen.text()).toBe("Paint and brushes ")
++  expect(screen.text()).not.toContain("[PDF")
++
++  const body = await screen.send()
++  expect(body.text).toBe("Paint and brushes ")
++  expect(body.files ?? []).toEqual([])
++  expect(pdfLeaks(screen.sent.join("\n"))).toEqual([])
++  clipboard = undefined
++})
++
++test.each([
++  ["a pasted PDF's path", pdf],
++  ["a dragged PDF's quoted path with a space", `'${spacedPdf}'`],
++  ["a dragged PDF's escaped path with a space", spacedPdf.replaceAll(" ", "\\ ")],
++  ["a dragged PDF's address", pathToFileURL(pdf).href],
++  ["two PDF paths", `${pdf} ${secondPdf}`],
++  ["a PDF and a photo pasted together", `${pdf} ${jpeg}`],
++  ["a photo's address and a PDF's quoted path pasted together", `${pathToFileURL(second).href} '${spacedPdf}'`],
++])("%s is refused whole with the words, and the text goes alone", async (_kind, pasted) => {
++  takeDraft(undefined)
++  await using screen = await chat()
++  await screen.setup.mockInput.typeText("Shelf brackets ")
++  await screen.setup.waitFor(() => screen.text() === "Shelf brackets ")
++  await screen.setup.mockInput.pasteBracketedText(pasted)
++  await screen.words()
++  expect(screen.text()).toBe("Shelf brackets ")
++
++  const body = await screen.send()
++  expect(body.text).toBe("Shelf brackets ")
++  expect(body.files ?? []).toEqual([])
++  expect(pdfLeaks(screen.sent.join("\n"))).toEqual([])
++  expect(leaks(screen.sent.join("\n"))).toEqual([])
++})
++
++test("a copied PDF path pasted from the clipboard is refused too", async () => {
++  takeDraft(undefined)
++  await using screen = await chat()
++  await screen.setup.mockInput.typeText("Screws ")
++  await screen.setup.waitFor(() => screen.text() === "Screws ")
++  clipboard = { mime: "text/plain", data: pdf }
++  screen.setup.mockInput.pressKey("v", { ctrl: true })
++  await screen.words()
++  expect(screen.text()).toBe("Screws ")
++  const body = await screen.send()
++  expect(body.text).toBe("Screws ")
++  expect(body.files ?? []).toEqual([])
++  expect(pdfLeaks(screen.sent.join("\n"))).toEqual([])
++  clipboard = undefined
++})

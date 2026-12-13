@@ -13,6 +13,9 @@ all: then the whole amount stays as credit on the customer. A refund names the
 sales payment the provider refunded: when the amount fits the payment's own
 credit it is today's refund of that credit, else the payment is reversed so
 the invoice owes its share again, and the rest is recorded as a new payment.
+The refund's preview names each standing refund of the same payment and the
+same amount (`possible_repeats`), for the caller's card: a refund recorded by
+hand may be the provider's one recorded twice.
 """
 from __future__ import annotations
 
@@ -115,12 +118,20 @@ class CustomerRefundIn(ServiceModel):
     reference: str | None = Field(default=None, max_length=140)
 
 
+class RefundRepeat(ServiceModel):
+    """A standing refund of the same payment and the same amount: its number, its date, and the payment's number."""
+    number: str
+    date: date
+    payment: str
+
+
 class PreviewRefundOut(_Omitting, PreviewBase):
     path: Literal["credit", "reversal"]
     invoice: str | None = None
     status_after: str | None = None
     rest: str | None = None
     lines: list[BookLineOut] = []
+    possible_repeats: list[RefundRepeat] | None = None
 
 
 class MakeRefundOut(_Omitting):
@@ -311,12 +322,7 @@ class _RefundPlan:
 def _refund_standing(ctx: Ctx):
     """The refund allocation's refund still stands: its posting has no reversal posting (a reversed refund no
     longer counts as refunded)."""
-    original, reversal = m.posting.alias("refund_posting"), m.posting.alias("refund_reversal")
-    return ~select(reversal.c.id).select_from(original.join(
-        reversal, (reversal.c.company_id == original.c.company_id)
-        & (reversal.c.reverses_posting_id == original.c.id))).where(
-        original.c.company_id == ctx.company_id, original.c.voucher_type == "sales_refund",
-        original.c.voucher_id == t.refund_allocation.c.refund_id).exists()
+    return rf.standing(ctx, t.refund_allocation.c.refund_id)
 
 
 def _earlier_refunds(ctx: Ctx, payment_id: str) -> Decimal:
@@ -442,16 +448,18 @@ def _reversal_lines(plan: _RefundPlan) -> list:
 def preview_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:
     """What refunding the sales payment would write, without writing: every check of the write runs."""
     plan = _refund_plan(ctx, inp)
+    repeats = [{"number": repeat.number, "date": repeat.when.isoformat(), "payment": repeat.payment}
+               for repeat in rf.possible_repeats(ctx, [plan.pay], plan.amount)] or None
     if plan.path == "credit":
         assert plan.credit is not None
         return {"path": "credit", "lines": _lines_out(ctx, plan.credit.posting_lines()),
-                "read_set": _rows(_refund_read_set(ctx, plan))}
+                "read_set": _rows(_refund_read_set(ctx, plan)), "possible_repeats": repeats}
     return {"path": "reversal",
             "invoice": plan.invoice_after["number"] if plan.invoice_after is not None else None,
             "status_after": plan.status_after,
             "rest": format(to_decimal(plan.rest_plan.amount), "f") if plan.rest_plan is not None else None,
             "lines": _lines_out(ctx, _reversal_lines(plan)),
-            "read_set": _rows(_refund_read_set(ctx, plan))}
+            "read_set": _rows(_refund_read_set(ctx, plan)), "possible_repeats": repeats}
 
 
 def make_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:

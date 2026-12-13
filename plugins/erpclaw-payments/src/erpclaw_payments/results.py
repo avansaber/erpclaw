@@ -20,6 +20,12 @@ money with no rate; in a third currency it is held (`held`). The card shows
 each held row with its words and never posts it; the owner records it by
 hand and closes it with close_provider_result.
 
+A refund of a payment that a refund of the same amount recorded by hand
+already took credit from may be that one recorded twice: the card names the
+hand refund, its number and date, on a "Possible repeat" line, and still
+posts it when approved. A refund another staged row of the provider posted
+is the provider's own and is never named.
+
 A part refund of a payment applied in full reverses the payment and records
 the rest as a new payment. The payment's staged row then names the new one,
 so a later refund of the same payment posts against it. Two refunds of one
@@ -34,6 +40,13 @@ A payout posts only once it is final (`payouts`): one the provider can
 still fail is shown with words and waits. A posted payout the provider then
 shows failed is reversed with words: a transfer from the bank it went to
 back to clearing, dated today.
+
+A paid pay link whose payment's posting the owner undid (`posting_undone`) is
+never posted again by itself: the card shows it with words. Only a card for
+its invoice posts it again, on the provider's day, without its fee, which
+stands. A refund of it posts nothing, since the books hold no payment: in full,
+or once the owner closed the link, it closes on the card; a part refund waits
+for the payment to be posted again.
 """
 from __future__ import annotations
 
@@ -50,6 +63,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, now
 from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.db import metadata
 from erpclaw_core.declarations import PostingType, ToolPlace
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.payables import paying_account
@@ -57,6 +71,7 @@ from erpclaw_core.plugins import call_service
 
 from . import held as kept
 from . import old_links, payouts
+from . import posting_undone as undone
 from . import settings as pay_settings
 from . import tables as t
 from .links import issued_number
@@ -78,7 +93,7 @@ RATE_LOOKUP = "currency.lookup_rate"
 FEE_ROLE = "provider_fees"
 CHARGEBACK_ROLE = "provider_chargebacks"
 METHOD = "card"
-POSTS = ("paid", "on_account", "refund", "lost", "payout", "payout_back")
+POSTS = ("paid", "on_account", "again", "refund", "lost", "payout", "payout_back")
 KIND_LABEL = {"paid": "Payment", "refund": "Refund", "dispute_lost": "Chargeback", "payout": "Payout",
               "payout_failed": "Payout failed"}
 
@@ -219,6 +234,7 @@ class _Refund:
     lines: list[BookLine]
     read: list[tuple[str, str]]
     paid_row: str | None = None  # the charge's paid row, which names the payment
+    repeats: list[dict] = field(default_factory=list)  # the hand refunds it may repeat (`_repeats`)
 
 
 @dataclass
@@ -273,6 +289,7 @@ class _Entry:
     back: _Back | None = None
     target: dict | None = None
     by_hand: bool = False
+    undone: undone.Undone | None = None  # a payment posted again, whose earlier posting the owner undid
 
 
 @dataclass
@@ -290,6 +307,7 @@ class _Plan:
     held: list[dict] = field(default_factory=list)  # the held rows: shown with their words, never posted
     settling: list[dict] = field(default_factory=list)  # the payouts that arrived and are not final yet
     links: list[dict] = field(default_factory=list)  # the pay links that ask Stripe for the wrong amount
+    undone: list = field(default_factory=list)  # the paid links whose posting was undone, shown with their words
 
 
 def _left_out(finding: dict, words: str) -> _Entry:
@@ -352,6 +370,46 @@ def _payout_fields(ctx: Ctx, finding: dict, clearing: dict, bank: dict) -> dict:
             "date": when.isoformat(), "memo": f"{_display(finding['provider'])} payout {finding['object_id']}"}
 
 
+def _payment_preview(ctx: Ctx, finding: dict, customer: dict, clearing: dict) -> tuple[dict, str, str | None]:
+    """The sales payment preview of a paid result: (its answer, its mode, the notice when it stays as credit).
+    Against its invoice, or on account when the invoice is not open; any other refusal is raised."""
+    try:
+        out = call_service(ctx, CALLER, SALES_PREVIEW_PAYMENT,
+                           _payment_fields(finding, customer["id"], clearing, "invoice"))
+        return out, "invoice", None
+    except Refusal as exc:
+        if exc.code != "invoice_not_open":
+            raise
+        out = call_service(ctx, CALLER, SALES_PREVIEW_PAYMENT,
+                           _payment_fields(finding, customer["id"], clearing, "on_account"))
+        amount = _scaled(finding["amount"], finding["currency"])
+        said = exc.message.rstrip().rstrip(".")
+        return out, "on_account", (f"{said}, so the payment of {_text(amount, finding['currency'])} stays as credit "
+                                   f"on {customer['name']}")
+
+
+def _again_entry(ctx: Ctx, paid: undone.Undone, clearing: dict) -> _Entry:
+    """A paid result whose posting the owner undid, posted again on a card for its invoice: its payment only, on
+    the provider's day; its fee stands and is not posted again."""
+    finding = paid.finding
+    customer = ctx.conn.execute(select(m.party).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == paid.link["customer_id"])).mappings().first()
+    if customer is None:
+        return _left_out(finding, f"{paid.invoice}: its customer is no longer in the books.")
+    customer = dict(customer)
+    try:
+        out, mode, notice = _payment_preview(ctx, finding, customer, clearing)
+        rate = _rate_on(ctx, finding["currency"], finding["occurred_on"])
+    except Refusal as exc:
+        return _left_out(finding, exc.message)
+    posted = _Paid(customer, clearing, mode,
+                   [(alloc["number"], to_decimal(alloc["amount"])) for alloc in out.get("allocations") or []],
+                   to_decimal(out.get("unallocated") or 0), _book_lines(out), _read_rows(out), Decimal(0), None,
+                   notice, rate)
+    return _Entry(finding, "again", label="Payment posted again", words=undone.link_words(paid), paid=posted,
+                  undone=paid)
+
+
 def _paid_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
     """A staged payment: against its invoice, or on account when the invoice is not open."""
     link = None
@@ -367,24 +425,10 @@ def _paid_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
     if customer is None:
         return _left_out(finding, f"{invoice}: its customer is no longer in the books.")
     customer = dict(customer)
-    amount = _scaled(finding["amount"], finding["currency"])
-    notice = None
     try:
-        out = call_service(ctx, CALLER, SALES_PREVIEW_PAYMENT,
-                           _payment_fields(finding, customer["id"], clearing, "invoice"))
-        mode = "invoice"
+        out, mode, notice = _payment_preview(ctx, finding, customer, clearing)
     except Refusal as exc:
-        if exc.code != "invoice_not_open":
-            return _left_out(finding, exc.message)
-        try:
-            out = call_service(ctx, CALLER, SALES_PREVIEW_PAYMENT,
-                               _payment_fields(finding, customer["id"], clearing, "on_account"))
-        except Refusal as again:
-            return _left_out(finding, again.message)
-        mode = "on_account"
-        said = exc.message.rstrip().rstrip(".")
-        notice = (f"{said}, so the payment of {_text(amount, finding['currency'])} stays as credit "
-                  f"on {customer['name']}")
+        return _left_out(finding, exc.message)
     fee_account = None
     try:
         rate = _rate_on(ctx, finding["currency"], finding["occurred_on"])
@@ -427,13 +471,27 @@ def _follow_payment(ctx: Ctx, finding: dict, pay_number: str, out: dict) -> None
 
 
 def _payment_day(ctx: Ctx, finding: dict):
-    """The day of the payment a chargeback belongs to: its charge's paid result, else None."""
+    """The day of the payment a chargeback belongs to: its charge's paid result, else None. A paid result whose
+    payment the owner undid is no payment: the chargeback then takes the payment standing on the invoice."""
     if not finding.get("charge_id"):
         return None
     return ctx.conn.execute(select(t.finding.c.occurred_on).where(
         t.finding.c.company_id == ctx.company_id, t.finding.c.provider == finding["provider"],
-        t.finding.c.kind == "paid", t.finding.c.charge_id == finding["charge_id"]).order_by(
-        t.finding.c.staged_at)).scalars().first()
+        t.finding.c.kind == "paid", t.finding.c.charge_id == finding["charge_id"],
+        t.finding.c.state != "undone").order_by(t.finding.c.staged_at)).scalars().first()
+
+
+def _posted_rate(ctx: Ctx, finding: dict) -> Decimal | None:
+    """The rate the posted payment of a chargeback's charge was booked at, as the books hold it; None while that
+    payment is not posted (a paid row staged on the same card posts at the day's rate, which it then looks up).
+    A rate of the day corrected after the payment posted never moves the chargeback off the payment's own rate."""
+    paid = _posted_paid(ctx, finding)
+    if paid is None or not paid["posted_ref"]:
+        return None
+    pay = metadata.tables["sales_payment"]
+    rate = ctx.conn.execute(select(pay.c.rate).where(
+        pay.c.company_id == ctx.company_id, pay.c.number == paid["posted_ref"])).scalar()
+    return to_decimal(rate) if rate is not None else None
 
 
 def _paid_result(ctx: Ctx, finding: dict) -> bool:
@@ -575,11 +633,50 @@ def _no_result_words(ctx: Ctx, finding: dict) -> str:
             "It stays in the staged results until then.")
 
 
+def _repeats(ctx: Ctx, out: dict) -> list[dict]:
+    """The refunds of the same payment and amount the refund service names (`possible_repeats`), but those a staged
+    row of a provider posted: two refunds the provider reported are two refunds. What is left was recorded by hand,
+    and may be this refund recorded twice."""
+    said = out.get("possible_repeats") or []
+    if not said:
+        return []
+    posted = set(ctx.conn.execute(select(t.finding.c.posted_ref).where(
+        t.finding.c.company_id == ctx.company_id, t.finding.c.kind == "refund", t.finding.c.state == "posted",
+        t.finding.c.posted_ref.in_([repeat["number"] for repeat in said]))).scalars())
+    return [repeat for repeat in said if repeat["number"] not in posted]
+
+
+def _repeat_text(repeat: dict) -> str:
+    """A hand refund this refund may repeat: its number and date, and the payment both come off."""
+    return (f"refund {repeat['number']} of {_close_day(repeat['date'])} already refunds the same amount of "
+            f"{repeat['payment']}")
+
+
+def _undone_refund(finding: dict, gone: undone.Undone) -> _Entry:
+    """A refund of a payment whose posting the owner undid: the books hold no payment, so nothing posts. In full,
+    or once the link is refunded or closed, it closes on the card; a part refund waits for the payment to be posted
+    again, and then posts against it as any refund does."""
+    invoice = _invoice_of(finding) or gone.invoice
+    currency = finding["currency"]
+    amount = _scaled(finding["amount"], currency)
+    if gone.state == undone.OPEN and amount < _scaled(gone.finding["amount"], gone.finding["currency"]):
+        return _Entry(finding, "waiting", label="Refund",
+                      words=f"{invoice}: its payment's posting was undone on {undone.day(gone.on)}; this refund "
+                            f"posts once the payment is posted again with {NAME} for invoice {invoice}.")
+    return _Entry(finding, "closes", label="Refund", undone=gone,
+                  words=f"{invoice}: {_text(amount, currency)} {currency} refunded at {_display(finding['provider'])}; "
+                        f"its payment's posting was undone on {undone.day(gone.on)}, so nothing posts, and this "
+                        "refund closes.")
+
+
 def _refund_entry(ctx: Ctx, finding: dict, clearing: dict, refunding: dict[str, str]) -> _Entry:
     """A staged refund: against its posted payment, waiting while the payment is not posted, or left out
     when the invoice was paid by hand, or when it names no invoice and no paid result of its charge stands.
     `refunding` holds each payment an earlier refund of this card refunds, with that refund's id: a second
     refund of the same payment waits for the next card, since its figures depend on the first one's."""
+    gone = undone.of_charge(ctx, finding)
+    if gone is not None:
+        return _undone_refund(finding, gone)
     paid = _posted_paid(ctx, finding)
     pay_number = paid["posted_ref"] if paid is not None else None
     if pay_number and pay_number in refunding:
@@ -602,17 +699,19 @@ def _refund_entry(ctx: Ctx, finding: dict, clearing: dict, refunding: dict[str, 
     except Refusal as exc:
         return _left_out(finding, exc.message)
     return _Entry(finding, "refund", refund=_Refund(clearing, pay_number, out.get("status_after"),
-                                                    _book_lines(out), _read_rows(out), paid["id"]))
+                                                    _book_lines(out), _read_rows(out), paid["id"],
+                                                    _repeats(ctx, out)))
 
 
 def _lost_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
     """A lost dispute: the chargeback with its dispute fee, at its payment's rate; the invoice stays paid. In
     another currency the payment is its charge's paid result, else the one payment recorded by hand on the
-    invoice, at that payment's own date and rate."""
+    invoice, at that payment's own date and stored rate: a posted payment's rate is read from the books, never
+    looked up again (`_posted_rate`)."""
     currency = finding["currency"]
     amount = _scaled(finding["amount"], currency)
     paid_on = None
-    hand_rate: Decimal | None = None
+    stored_rate: Decimal | None = None
     if currency != ctx.currency:
         paid_on = _payment_day(ctx, finding)
         if paid_on is None:
@@ -624,12 +723,14 @@ def _lost_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
             if payment is None:
                 return _hand_paid(ctx, finding, "chargeback", state)
             paid_on = _dt.date.fromisoformat(str(payment["date"]))
-            hand_rate = to_decimal(payment["rate"])
+            stored_rate = to_decimal(payment["rate"])
+        else:
+            stored_rate = _posted_rate(ctx, finding)
     when = finding["occurred_on"]
     fee_account = None
     try:
-        if hand_rate is not None:
-            rate = hand_rate
+        if stored_rate is not None:
+            rate = stored_rate
         else:
             rate = _rate_on(ctx, currency, paid_on) if paid_on is not None else None
         fee, fee_currency, fee_rate, fee_row = _fee_of(ctx, finding, rate)
@@ -755,18 +856,29 @@ def _plan(ctx: Ctx, inp: PostProviderResults) -> _Plan:
     unset: dict[str, str] = {}
     entries: list[_Entry] = []
     refunding: dict[str, str] = {}  # each payment a refund of this card refunds, with that refund's id
-    for finding in rows:
-        provider, kind = finding["provider"], finding["kind"]
-        if kind == "dispute_opened":
-            entries.append(_Entry(finding, "dispute_opened"))
-            continue
+
+    def setting_of(provider: str) -> dict | None:
         if provider not in settings:
             try:
                 settings[provider] = pay_settings.setting(ctx, provider)
             except Refusal as exc:
                 settings[provider] = None
                 unset[provider] = exc.message
-        setting = settings[provider]
+        return settings[provider]
+
+    # A paid link whose posting the owner undid is posted again only by a card for its invoice, never by itself.
+    gone = undone.waiting(ctx, issued_number(inp.invoice) if inp.invoice and inp.invoice.strip() else None)
+    if inp.invoice is not None and inp.invoice.strip():
+        for paid in gone:
+            setting = setting_of(paid.provider)
+            entries.append(_again_entry(ctx, paid, _account(ctx, setting["clearing_account_id"]))
+                           if setting is not None else _left_out(paid.finding, unset[paid.provider]))
+    for finding in rows:
+        provider, kind = finding["provider"], finding["kind"]
+        if kind == "dispute_opened":
+            entries.append(_Entry(finding, "dispute_opened"))
+            continue
+        setting = setting_of(provider)
         if setting is None:
             entries.append(_left_out(finding, unset[provider]))
             continue
@@ -785,14 +897,18 @@ def _plan(ctx: Ctx, inp: PostProviderResults) -> _Plan:
         else:
             entries.append(_payout_entry(ctx, finding, clearing,
                                          bank or _account(ctx, setting["payout_account_id"])))
+    # The links this card posts again or whose refund it closes are done with; the others show with their words.
+    taken = {entry.undone.finding["id"] for entry in entries
+             if entry.undone is not None and entry.action in ("again", "closes")}
+    gone = [paid for paid in gone if paid.finding["id"] not in taken]
     posting = [entry for entry in entries if entry.action in POSTS]
-    if not posting:
+    if not posting and not any(entry.action == "closes" for entry in entries):
         skipped = [entry for entry in entries if entry.action == "skipped"]
         if skipped:
             raise _currency_refusal(ctx, skipped[0])
         if unset:
             raise Refusal(next(iter(unset.values())), "payments_not_set_up")
-        waiting = [held_text(row) for row in held]
+        waiting = [held_text(row) for row in held] + [undone.words(paid) for paid in gone]
         if (entries or held) and all(entry.by_hand for entry in entries):
             raise Refusal(" ".join([*(entry.words for entry in entries), *waiting, *links]), "nothing_to_post")
         settles = [_settling_sentence(entry.finding) for entry in entries if entry.action == "settling"]
@@ -814,12 +930,12 @@ def _plan(ctx: Ctx, inp: PostProviderResults) -> _Plan:
     for entry in posting:
         if entry.payout is not None and all(b["id"] != entry.payout.bank["id"] for b in banks):
             banks.append(entry.payout.bank)
-    read = _read_set(ctx, entries, settings, held) + [("pay_link", link["id"]) for link in wrong]
-    token = _token(ctx, inp, entries, settings, total, held)
+    read = _read_set(ctx, entries, settings, held, gone) + [("pay_link", link["id"]) for link in wrong]
+    token = _token(ctx, inp, entries, settings, total, held, gone)
     if links:
         token = _hash([token, *links])
     return _Plan(entries, read, token, total, len(posting), pending, _owing(ctx, entries), banks, held, settling,
-                 wrong)
+                 wrong, gone)
 
 
 def _rate_of(entry: _Entry) -> Decimal | None:
@@ -838,12 +954,16 @@ def _books_amount(ctx: Ctx, entry: _Entry) -> Decimal:
 
 
 def _read_set(ctx: Ctx, entries: list[_Entry], settings: dict[str, dict | None],
-              held: list[dict]) -> list[tuple[str, str]]:
-    """The staged rows, the held rows and kept fees, the settings, the accounts and each service preview's rows."""
+              held: list[dict], gone: list) -> list[tuple[str, str]]:
+    """The staged rows, the held rows and kept fees, the paid links whose posting was undone, the settings, the
+    accounts and each service preview's rows."""
     read: list[tuple[str, str]] = [("company", ctx.company_id)]
     for entry in entries:
         read.append(("pay_finding", entry.finding["id"]))
+        if entry.undone is not None:
+            read += [("pay_link", entry.undone.link["id"]), ("pay_finding", entry.undone.finding["id"])]
     read += [("pay_provider_state", row["row_id"]) for row in held]
+    read += [row for paid in gone for row in (("pay_link", paid.link["id"]), ("pay_finding", paid.finding["id"]))]
     for entry in entries:
         posts = entry.paid if entry.paid is not None else entry.lost
         if posts is not None and posts.fee_row is not None:
@@ -877,9 +997,10 @@ def _read_set(ctx: Ctx, entries: list[_Entry], settings: dict[str, dict | None],
 
 
 def _token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], settings: dict[str, dict | None],
-           total: Decimal, held: list[dict]) -> str:
+           total: Decimal, held: list[dict], gone: list) -> str:
     parts: list = [inp.invoice or "", inp.bank_account or ""]
     parts += [part for row in held for part in (row["row_id"], row["words"])]
+    parts += [part for paid in gone for part in (paid.finding["id"], paid.payment, undone.words(paid))]
     for provider in sorted(settings):
         setting = settings[provider]
         parts += [provider, setting["clearing_account_id"] if setting else "",
@@ -889,6 +1010,8 @@ def _token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], settings: 
         parts += [finding["id"], finding["kind"], finding["amount"], finding.get("fee"),
                   finding.get("invoice_number"), finding.get("occurred_on"), finding.get("arrival_on"),
                   entry.action, entry.words, finding["currency"], _rate_of(entry)]
+        if entry.undone is not None:
+            parts += [entry.undone.finding["id"], entry.undone.payment, entry.undone.on]
         if entry.paid is not None:
             parts += [entry.paid.mode, entry.paid.unallocated, entry.paid.allocations]
             parts += [entry.paid.fee, entry.paid.fee_currency, entry.paid.fee_rate]
@@ -898,6 +1021,7 @@ def _token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], settings: 
         if entry.refund is not None:
             parts += [entry.refund.pay_number, entry.refund.status_after]
             parts += [_line_part(line) for line in entry.refund.lines]
+            parts += [repeat["number"] for repeat in entry.refund.repeats]
         if entry.payout is not None:
             parts += [entry.payout.bank["id"]] + [_line_part(line) for line in entry.payout.lines]
         if entry.back is not None:
@@ -957,11 +1081,21 @@ def _paid_rows(sh: Shown, ctx: Ctx, plan: _Plan, entry: _Entry) -> None:
     currency = finding["currency"]
     amount = _scaled(finding["amount"], currency)
     invoice = _invoice_of(finding)
-    if entry.action == "on_account":
-        sh.line("Payment on account", f"{paid.customer['name']}: {_shown(sh, ctx, amount, currency, paid.rate)}")
+    again = entry.undone
+    if again is not None:
+        sh.line("Payment posted again",
+                f"{invoice} ({paid.customer['name']}): {_shown(sh, ctx, amount, currency, paid.rate)}, paid at "
+                f"{_display(finding['provider'])} on {undone.day(finding['occurred_on'])}; its posting "
+                f"{again.payment} was undone on {undone.day(again.on)}")
+    if paid.mode == "on_account":
+        if again is None:
+            sh.line("Payment on account",
+                    f"{paid.customer['name']}: {_shown(sh, ctx, amount, currency, paid.rate)}")
         sh.warning(paid.notice)
     else:
-        sh.line("Payment", f"{invoice} ({paid.customer['name']}): {_shown(sh, ctx, amount, currency, paid.rate)}")
+        if again is None:
+            sh.line("Payment",
+                    f"{invoice} ({paid.customer['name']}): {_shown(sh, ctx, amount, currency, paid.rate)}")
         for number, applied in paid.allocations:
             owing = plan.owing.get(number, applied)
             after = "paid" if applied >= owing else "partly paid"
@@ -975,6 +1109,10 @@ def _paid_rows(sh: Shown, ctx: Ctx, plan: _Plan, entry: _Entry) -> None:
                                    f"{paid.customer['name']}")
     for line in paid.lines:
         sh.book(_book_text(line, ctx.currency, sh))
+    fee = undone.fee_posted(ctx, finding) if again is not None else None
+    if fee is not None:
+        sh.line("Fee", f"{invoice}: the {_display(finding['provider'])} fee of {sh.amount(fee)} {ctx.currency} "
+                       "stands as posted; it is not posted again")
     if paid.fee_account is not None:
         sh.line("Fee", f"{invoice}: {_shown(sh, ctx, paid.fee, paid.fee_currency, paid.fee_rate)}, "
                        f"to {_display(finding['provider'])}")
@@ -997,6 +1135,9 @@ def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
             shown = _shown(sh, ctx, _scaled(finding["amount"], finding["currency"]), finding["currency"], None)
             text = f"{invoice or refund.pay_number}: {shown}"
             sh.line("Refund", f"{text}, now {words}" if words else text)
+            for repeat in refund.repeats:
+                sh.line("Possible repeat", f"{invoice or refund.pay_number}: {_repeat_text(repeat)}. "
+                                           "Post this refund only if it is a second one.")
             for line in refund.lines:
                 sh.book(_book_text(line, currency, sh))
         elif entry.lost is not None:
@@ -1043,6 +1184,8 @@ def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
         sh.line("Cannot be taken" if cannot else "Needs your check", held_text(row))
     for link in plan.links:
         sh.line("Pay link to close", link["words"])
+    for paid in plan.undone:
+        sh.line("Pay link", undone.words(paid))
     for bank in plan.banks:
         sh.filled("payout_account", _label(bank), "payout_account",
                   f"{_label(bank)}: the account this card's payouts go to.")
@@ -1111,14 +1254,28 @@ def commit_post(ctx: Ctx, inp: PostProviderResults, key: str) -> Result:
         elif entry.back is not None:
             out = call_service(ctx, CALLER, TRANSFER_MAKE, _payout_back_fields(ctx, finding, entry.back))
             _mark_posted(ctx, finding, out["number"])
+        elif entry.action == "closes":
+            t.set_finding(ctx.conn, finding["id"], finding["kind"], finding["amount"], finding.get("fee"),
+                          finding.get("arrival_on"), "closed", finding.get("posted_ref"), finding.get("posted_at"),
+                          finding.get("link_id"), finding.get("invoice_number"))
+            audit(ctx, NAME, "pay_finding", finding["id"],
+                  detail={"refund": finding["object_id"], "closed": "its payment's posting was undone"})
     return _result(ctx, plan)
 
 
 def _result(ctx: Ctx, plan: _Plan) -> Result:
-    """The posted answer: how many results posted, and which payouts still arrive."""
+    """The posted answer: how many results posted, which refunds closed with nothing posted, and which payouts
+    still arrive."""
     sh = Shown(ctx.currency)
+    closed = [f"Closed the {_display(entry.finding['provider'])} refund {entry.finding['object_id']} of "
+              f"{_invoice_of(entry.finding) or entry.undone.invoice}: its payment's posting was undone, so nothing "
+              "posts for it." for entry in plan.entries if entry.action == "closes"]
+    if not plan.posted:
+        return Result(" ".join(closed), {"posted": 0, "pending": plan.pending, "closed": len(closed)})
     shown = f"{sh.amount(plan.total, 'total')} {ctx.currency}"
     text = f"Posted {plan.posted} provider result{'s' if plan.posted != 1 else ''} totalling {shown}."
+    if closed:
+        text += " " + " ".join(closed)
     if plan.pending:
         count = len(plan.pending)
         text += f" {count} payout{'s arrive' if count != 1 else ' arrives'} later."

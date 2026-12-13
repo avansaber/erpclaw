@@ -260,10 +260,11 @@ def _do_read(engine, contract, inp, action: str, fields: dict, principal) -> dic
 
 
 def _do_change(engine, contract, fields: dict, action: str, principal,
-               conversation_id) -> dict:
+               conversation_id, waits_on_page: bool = False) -> dict:
     try:
         outcome = approvals.propose(engine, contract, fields, conversation_id,
-                                    principal=principal, ownership_check=lambda _id: True)
+                                    principal=principal, ownership_check=lambda _id: True,
+                                    waits_on_page=waits_on_page)
     except Refusal as error:
         return _refusal_from_raised(engine, action, error, principal, contract)
     except ValidationError as error:
@@ -321,8 +322,11 @@ def _refuse_resend_unless_owner(engine, action: str, principal) -> dict | None:
     return _refusal(action, "owner_only", "Only the owner may send a message again.")
 
 
-def act(engine, capability: str, fields: dict, principal, conversation_id: str | None = None) -> dict:
-    """Answer a read at once, or return a card for a change. Never raises for a business reason."""
+def act(engine, capability: str, fields: dict, principal, conversation_id: str | None = None, *,
+        waits_on_page: bool = False) -> dict:
+    """Answer a read at once, or return a card for a change. Never raises for a business reason. With
+    `waits_on_page` (the asking call cannot show a card), a card waits for its preparer on its page and lives the
+    waiting life of a card that waits."""
     _check_start(engine)
     if _needs_person(principal):
         return _refusal(capability, "no_person", _no_person_text())
@@ -354,7 +358,7 @@ def act(engine, capability: str, fields: dict, principal, conversation_id: str |
         return _refusal_from_raised(engine, capability, error, principal, contract)
     if contract.effect == "read":
         return _do_read(engine, contract, inp, capability, fields, principal)
-    return _do_change(engine, contract, fields, capability, principal, conversation_id)
+    return _do_change(engine, contract, fields, capability, principal, conversation_id, waits_on_page)
 
 
 def _lookup(engine, card_id: str):

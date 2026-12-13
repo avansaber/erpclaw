@@ -18,6 +18,7 @@ from erpclaw_core.plugins import call_service
 
 PREVIEW_SWITCH_OFF = "payments.preview_switch_off_link"
 SWITCH_OFF = "payments.switch_off_link"
+NOTE = "payments.pay_link_note"
 
 PROVIDER_TITLES = {"stripe": "Stripe", "paypal": "PayPal"}
 
@@ -68,3 +69,16 @@ def invoice_link(ctx: Ctx, invoice_id: str) -> dict | None:
     """The invoice's confirmed pay link through the core slot, None when the
     invoice has none or the payments plugin fills nothing."""
     return link_for(ctx, invoice_id)
+
+
+def link_note(ctx: Ctx, number: str) -> str:
+    """The payments plugin's words for the invoice's paid pay link whose
+    posting the owner undid, for the owner's card; empty with no such link or
+    with the payments plugin off."""
+    try:
+        out = call_service(ctx, "sales", NOTE, {"invoice": number})
+    except Refusal as refusal:
+        if refusal.code != "plugin_not_enabled":
+            raise
+        return ""
+    return out.get("words") or ""

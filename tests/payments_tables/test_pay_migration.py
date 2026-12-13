@@ -8,9 +8,9 @@ from conftest import drop_everything, empty_books
 
 TABLES = ("pay_setting", "pay_link", "pay_provider_state", "pay_finding")
 # The branch's head. Its base makes the four tables; the revisions after it (the Stripe results staged at the old
-# scale, closed with words; the kind of a posted payout that failed; the state of a link closed by its own card) make
-# none, so the books' version row names the head, not the base.
-HEAD = "payments_0004"
+# scale, closed with words; the kind of a posted payout that failed; the state of a link closed by its own card;
+# the undone state) make none, so the books' version row names the head, not the base.
+HEAD = "payments_0005"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -33,12 +33,12 @@ def test_branch_base_lists_four_tables():
 
     scripts = branch_scripts(versions_dir())
     assert [(s.revision, s.down_revision) for s in scripts] == [
-        (HEAD, "payments_0003"), ("payments_0003", "payments_0002"), ("payments_0002", "payments_0001"),
-        ("payments_0001", None)]
+        (HEAD, "payments_0004"), ("payments_0004", "payments_0003"), ("payments_0003", "payments_0002"),
+        ("payments_0002", "payments_0001"), ("payments_0001", None)]
     script = scripts[-1]
     assert set(script.branch_labels) == {"payments"}
     assert script.module.creates == TABLES
-    assert [s.module.creates for s in scripts[:-1]] == [(), (), ()]
+    assert [s.module.creates for s in scripts[:-1]] == [(), (), (), ()]
 
 
 def test_migration_on_empty_books_makes_four_tables():

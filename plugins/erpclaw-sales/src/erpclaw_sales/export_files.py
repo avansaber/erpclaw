@@ -151,12 +151,15 @@ def _payments(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]
 
 
 def _allocations(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
+    """The allocations of the payments still standing, as `live_allocations` reads them: an undone payment's
+    allocations are history and leave the file (the payments file still lists the payment, as cancelled)."""
     alloc, pay, inv = t.allocation, t.payment, t.invoice
     rows = ctx.conn.execute(select(
         pay.c.number.label("payment"), inv.c.number.label("invoice"), alloc.c.currency,
         cast(alloc.c.amount, Text).label("amount")).select_from(alloc.join(
             pay, (pay.c.company_id == alloc.c.company_id) & (pay.c.id == alloc.c.payment_id)).join(
             inv, (inv.c.company_id == alloc.c.company_id) & (inv.c.id == alloc.c.invoice_id))).where(
-        alloc.c.company_id == ctx.company_id, pay.c.posting_date >= lo, pay.c.posting_date <= hi
+        alloc.c.company_id == ctx.company_id, pay.c.posting_date >= lo, pay.c.posting_date <= hi,
+        pay.c.status == "submitted"
     ).order_by(pay.c.number, inv.c.number)).mappings().all()
     return ALLOCATION_HEADER, [dict(row) for row in rows]

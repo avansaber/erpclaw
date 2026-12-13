@@ -9,7 +9,8 @@ journal: the mirror would put the line back on its old account while the moved a
 the old account would go below zero by it.
 
 A transfer matched to a bank statement line leaves that line in the same commit: the line goes back to
-unmatched, and a reconciled statement reopens.
+unmatched, and a reconciled statement reopens. A payout the payments plugin posted as this transfer reads undone
+from the same commit.
 """
 from __future__ import annotations
 
@@ -143,6 +144,20 @@ def _unlink_bank_line(ctx: Ctx, number: str) -> None:
             raise
 
 
+def _undo_provider_rows(ctx: Ctx, number: str) -> None:
+    """A payout the results card posted as this transfer reads undone, in the approved commit. A host without the
+    payments plugin skips this; books with it off have no such row."""
+    from erpclaw_core.approvals import committing
+
+    if "payments" not in REGISTRY.plugins or committing(ctx) is None:
+        return
+    try:
+        call_service(ctx, CALLER, "payments.document_undone", {"voucher_type": VOUCHER_TYPE, "number": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+
+
 def _result(ctx: Ctx, number: str, total, when: dt.date) -> Result:
     sh = Shown(ctx.currency)
     shown = f"{sh.amount(total, 'amount', number)} {ctx.currency}"
@@ -155,6 +170,7 @@ def commit_reverse_transfer(ctx: Ctx, inp: ReverseTransfer, key: str) -> Result:
     ledger.lock_chain(ctx)
     posted = ledger.reverse(ctx, plan.original["id"], plan.when)
     _unlink_bank_line(ctx, plan.number)
+    _undo_provider_rows(ctx, plan.number)
     total = sum((ln.debit for ln in plan.mirror), ledger.ZERO)
     audit(ctx, NAME, VOUCHER_TYPE, plan.original["id"],
           detail={"number": plan.number, "amount": format(total, "f"), "posting_id": posted.posting_id})

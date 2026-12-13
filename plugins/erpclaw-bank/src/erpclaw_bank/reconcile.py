@@ -218,6 +218,20 @@ def _first_candidates(ctx: Ctx, account_id: str, window_end: date) -> list[dict]
     return [dict(r) for r in ctx.conn.execute(query).mappings()]
 
 
+def _standing(ctx: Ctx, rows: list[dict]) -> list[dict]:
+    """The candidate books lines that stand: a line of a posting that was undone, or of the reversal that undid it,
+    is never offered to a statement line. The pair still counts in the books total, where it nets to zero."""
+    ids = list({r["posting_id"] for r in rows})
+    if not ids:
+        return rows
+    p = m.posting
+    undone = set(ctx.conn.execute(select(p.c.reverses_posting_id).where(
+        p.c.company_id == ctx.company_id, p.c.reverses_posting_id.in_(ids))).scalars())
+    undoing = set(ctx.conn.execute(select(p.c.id).where(
+        p.c.company_id == ctx.company_id, p.c.id.in_(ids), p.c.reverses_posting_id.is_not(None))).scalars())
+    return [r for r in rows if r["posting_id"] not in undone and r["posting_id"] not in undoing]
+
+
 def _stmt_lines(ctx: Ctx, statement_id: str) -> list[StmtLine]:
     rows = ctx.conn.execute(select(t.statement_line).where(
         t.statement_line.c.statement_id == statement_id).order_by(
@@ -319,6 +333,7 @@ def _plan(ctx: Ctx, inp: ReconcileAccount) -> ReconcilePlan:
                            key=lambda r: (r["posting_date"], r["seq"], r["line_no"]))
     else:
         cand_rows = _first_candidates(ctx, account["id"], window_end)
+    cand_rows = _standing(ctx, cand_rows)
     stmt_lines = _stmt_lines(ctx, statement["id"])
     by_no = {line.line_no: line for line in stmt_lines}
     by_id = {line.id: line for line in stmt_lines}
@@ -629,6 +644,7 @@ def run_explain_difference(ctx: Ctx, inp: ExplainDifference) -> Result:
                            key=lambda r: (r["posting_date"], r["seq"], r["line_no"]))
     else:
         cand_rows = _first_candidates(ctx, account["id"], window_end)
+    cand_rows = _standing(ctx, cand_rows)
     stmt_lines = _stmt_lines(ctx, statement["id"])
     statement_total = sum((line.amount for line in stmt_lines), Decimal(0))
     allocated = _allocated_map(ctx, list({r["posting_id"] for r in cand_rows}))

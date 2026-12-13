@@ -1801,5 +1801,20 @@ def reverse_payment(ctx: Ctx, plan: Reversal, operation_key: str | None = None, 
     return {"number": pay["number"]}
 
 
+def undo_provider_rows(ctx: Ctx, voucher_type: str, number: str) -> None:
+    """A card payment or refund the payments plugin posted as this document reads undone, in the approved commit of
+    the owner's own undo (never inside a payments card, whose refund reverses a payment itself). A host without
+    the payments plugin skips this; books with it off have no such row."""
+    from erpclaw_core.approvals import committing
+    from erpclaw_core.plugins import REGISTRY
+    if "payments" not in REGISTRY.plugins or committing(ctx) is None:
+        return
+    try:
+        call_service(ctx, "sales", "payments.document_undone", {"voucher_type": voucher_type, "number": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+
+
 def customer_name(ctx: Ctx, customer_id: str) -> str:
     return ctx.conn.execute(select(m.party.c.name).where(m.party.c.id == customer_id)).scalar_one()

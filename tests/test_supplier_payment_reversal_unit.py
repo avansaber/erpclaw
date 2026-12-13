@@ -92,8 +92,8 @@ def world(monkeypatch):
     c.data={
       "company":[dict(id="co",name="Synthetic books",currency="USD")],
       "party":[dict(id="supplier",company_id="co",name="Copperline Metals",kind="supplier")],
-      "account":[dict(id="ap",company_id="co",number="2199",name="Original payable",account_type="payable",frozen=False,is_group=False),
-                 dict(id="bank",company_id="co",number="1199",name="Original bank",account_type="bank",frozen=False,is_group=False)],
+      "account":[dict(id="ap",company_id="co",number="2199",name="Original payable",account_type="payable",frozen=False,is_group=False,merged_into_id=None),
+                 dict(id="bank",company_id="co",number="1199",name="Original bank",account_type="bank",frozen=False,is_group=False,merged_into_id=None)],
       "fiscal_period":[dict(id="old-period",company_id="co",start_date=date(2026,4,1),end_date=date(2026,4,30),status="closed",fiscal_year_id="year"),
                        dict(id="period",company_id="co",start_date=date(2026,5,1),end_date=date(2026,5,31),status="open",fiscal_year_id="year")],
       "fiscal_year":[dict(id="year",company_id="co",start_date=date(2026,1,1),end_date=date(2026,12,31),status="open")],
@@ -279,10 +279,11 @@ def test_real_check_reverse_refuses_already_linked_posting(world):
     refuse(world,"already_reversed")
 
 
-@pytest.mark.parametrize("field",["frozen","is_group"])
-def test_mirror_checks_precede_card(world,field):
+@pytest.mark.parametrize("field,code",[("frozen","frozen_account"),("is_group","bad_account")])
+def test_mirror_checks_precede_card(world,field,code):
+    # An archived (frozen) account is refused with words that say so, before the card; a group account as before.
     row(world,"account","bank")[field]=True
-    refuse(world,"bad_account")
+    refuse(world,code)
 
 
 def test_posting_cap_precedes_shared_unbounded_mirror_read(world,monkeypatch):

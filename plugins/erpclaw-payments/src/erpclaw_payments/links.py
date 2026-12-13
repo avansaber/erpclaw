@@ -3,6 +3,10 @@
 Making a link moves no money. The preview writes nothing and calls out to no
 one. The commit inserts one row with its idempotency key, then calls the
 provider once; the link's id and URL come from the provider's answer only.
+
+A paid link whose payment's posting the owner undid stays paid (`posting_undone`):
+the list says so with the owner's ways on, and the invoice takes no new link
+until one of them is taken.
 """
 from __future__ import annotations
 
@@ -20,7 +24,9 @@ from erpclaw_core.manifest import SlotDecl
 from erpclaw_core.money import canonical, fmt, to_decimal
 from erpclaw_core.plugins import call_service
 
-from . import old_links, providers
+from . import old_links
+from . import posting_undone as undone
+from . import providers
 from . import tables as t
 
 TERMS = ("One payment, by card only. The link switches off when the invoice is cancelled, credited or paid "
@@ -83,6 +89,8 @@ def _plan(ctx: Ctx, inp: MakePayLink) -> dict:
     live = _links_of(ctx, found["invoice"], LIVE)
     if live:
         raise _exists(found["invoice"], live[0]["provider"])
+    for paid in undone.waiting(ctx, found["invoice"]):
+        raise Refusal(undone.words(paid), "pay_link_paid_undone")
     if not providers.available(inp.provider):
         text = f"{providers.title(inp.provider)} pay links are not available here"
         others = [providers.title(name) for name in providers.PROVIDERS
@@ -188,17 +196,26 @@ def run_list_pay_links(ctx: Ctx, inp: ListPayLinks) -> Result:
     wrong = {link["id"]: link["words"] for link in old_links.waiting(ctx)}
     links, lines, amounts = [], [f"Pay links: {len(rows)}."], []
     for row in rows:
-        url = (row["url"] or "") if row["state"] in SHOWS_URL else ""
-        links.append({"provider": row["provider"], "invoice": row["invoice_number"], "state": row["state"],
-                      "amount": row["amount"], "currency": row["currency"], "url": url})
+        paid = undone.of_link(ctx, dict(row))
+        url = (row["url"] or "") if row["state"] in SHOWS_URL and paid is None else ""
+        entry = {"provider": row["provider"], "invoice": row["invoice_number"], "state": row["state"],
+                 "amount": row["amount"], "currency": row["currency"], "url": url}
         sh = Shown(row["currency"])
         shown = sh.amount(row["amount"], "value", row["invoice_number"])
         amounts.extend(sh.amounts)
-        lines.append(f"  {row['invoice_number']} {providers.title(row['provider'])} {row['state']} {shown} "
-                     f"{row['currency']}" + (f" {url}" if url else ""))
-        if row["id"] in wrong:  # made before the currency fix: it asks Stripe for the wrong amount
-            links[-1]["words"] = wrong[row["id"]]
-            lines.append(f"    {wrong[row['id']]}")
+        title = providers.title(row["provider"])
+        if paid is not None:
+            # Paid at the provider, its posting undone: no URL, so nothing invites a second payment.
+            entry.update(undone_on=paid.on.isoformat(), words=undone.words(paid))
+            line = f"  {row['invoice_number']} {title} {shown} {row['currency']}, {undone.state_words(paid)}."
+            lines.append(f"{line} {undone.ways(paid)}" if paid.state == undone.OPEN else line)
+        else:
+            lines.append(f"  {row['invoice_number']} {title} {row['state']} {shown} "
+                         f"{row['currency']}" + (f" {url}" if url else ""))
+            if row["id"] in wrong:  # made before the currency fix: it asks Stripe for the wrong amount
+                entry["words"] = wrong[row["id"]]
+                lines.append(f"    {wrong[row['id']]}")
+        links.append(entry)
     return Result("\n".join(lines), {"links": links}, [], amounts)
 
 

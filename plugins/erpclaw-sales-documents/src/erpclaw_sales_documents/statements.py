@@ -48,8 +48,8 @@ class CustomerStatement(Input):
         default=False, description="true only if the owner asked for paid items too.")
 
 
-# Invoices that count toward the balance: everything posted and not reversed.
-# Drafts owe nothing yet; cancelled invoices were reversed in full.
+# Invoices that count toward the balance: everything posted. Drafts owe nothing yet; a cancelled invoice counts
+# until the day of its cancel, as every other undone document does (`_undone_on`).
 STATEMENT_INVOICE = ("submitted", "partly_paid", "paid", "credited", "written_off")
 OPEN_INVOICE = ("submitted", "partly_paid")
 
@@ -64,69 +64,82 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
     return f"{sh.amount(v, what, of)} {sh.currency}"
 
 
+def _undone_on(ctx: Ctx, voucher_type: str) -> dict[str, dt.date]:
+    """Each document of the type whose posting a reversal undid, with the reversal's date. The document stands
+    until that day: a statement to an earlier day still shows it, as the ledger and aged receivables do."""
+    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
+    return dict(ctx.conn.execute(select(original.c.voucher_id, reversal.c.posting_date).join(
+        reversal, (reversal.c.company_id == original.c.company_id)
+        & (reversal.c.reverses_posting_id == original.c.id)).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == voucher_type)).all())
+
+
+def _dated(rows, undone: dict[str, dt.date], keep_id: bool = False) -> list[dict]:
+    """The rows, each with the day its undo was posted (`undone_on`, None while it stands)."""
+    out = []
+    for r in rows:
+        row = dict(r)
+        row["undone_on"] = undone.get(row["id"])
+        if not keep_id:
+            row.pop("id")
+        out.append(row)
+    return out
+
+
 def _invoices(ctx: Ctx, customer_id: str) -> list[dict]:
     inv = _table("sales_invoice")
-    return [dict(r) for r in ctx.conn.execute(select(inv).where(
+    undone = _undone_on(ctx, "sales_invoice")
+    rows = ctx.conn.execute(select(inv).where(
         inv.c.company_id == ctx.company_id, inv.c.customer_id == customer_id,
-        inv.c.status.in_(STATEMENT_INVOICE))).mappings()]
+        inv.c.status.in_((*STATEMENT_INVOICE, "cancelled")))).mappings()
+    return _dated([r for r in rows if r["status"] != "cancelled" or r["id"] in undone], undone, keep_id=True)
 
 
 def _payments(ctx: Ctx, customer_id: str) -> list[dict]:
+    """The payments received; a reversed one counts until the day of its reversal."""
     pay = _table("sales_payment")
-    return [dict(r) for r in ctx.conn.execute(select(pay).where(
+    undone = _undone_on(ctx, "sales_payment")
+    rows = ctx.conn.execute(select(pay).where(
         pay.c.company_id == ctx.company_id, pay.c.customer_id == customer_id,
-        pay.c.status == "submitted")).mappings()]
-
-
-def _reversed(ctx: Ctx, voucher_type: str) -> set[str]:
-    """The documents of the type whose posting has a reversal posting: an undone credit note, refund,
-    write-off or discount leaves the statement, as a reversed payment does."""
-    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
-    return set(ctx.conn.execute(select(original.c.voucher_id).join(
-        reversal, (reversal.c.company_id == original.c.company_id)
-        & (reversal.c.reverses_posting_id == original.c.id)).where(
-        original.c.company_id == ctx.company_id, original.c.voucher_type == voucher_type)).scalars())
+        pay.c.status.in_(("submitted", "cancelled")))).mappings()
+    return _dated([r for r in rows if r["status"] == "submitted" or r["id"] in undone], undone, keep_id=True)
 
 
 def _credit_notes(ctx: Ctx, customer_id: str) -> list[dict]:
     note = _table("sales_credit_note")
-    undone = _reversed(ctx, "sales_credit_note")
-    return [dict(r) for r in ctx.conn.execute(select(note).where(
+    return _dated(ctx.conn.execute(select(note).where(
         note.c.company_id == ctx.company_id,
-        note.c.customer_id == customer_id)).mappings() if r["id"] not in undone]
+        note.c.customer_id == customer_id)).mappings(), _undone_on(ctx, "sales_credit_note"), keep_id=True)
 
 
 def _refunds(ctx: Ctx, customer_id: str) -> list[dict]:
     ref = _table("sales_refund")
-    undone = _reversed(ctx, "sales_refund")
-    return [dict(r) for r in ctx.conn.execute(select(ref).where(
+    return _dated(ctx.conn.execute(select(ref).where(
         ref.c.company_id == ctx.company_id, ref.c.customer_id == customer_id,
-        ref.c.status == "submitted")).mappings() if r["id"] not in undone]
+        ref.c.status == "submitted")).mappings(), _undone_on(ctx, "sales_refund"), keep_id=True)
 
 
 def _writeoffs(ctx: Ctx, customer_id: str) -> list[dict]:
     """Write-offs for the customer's invoices, each with its invoice's number."""
     wo, inv = _table("sales_write_off"), _table("sales_invoice")
-    undone = _reversed(ctx, "sales_write_off")
     rows = ctx.conn.execute(select(
         wo.c.id, wo.c.posting_date, wo.c.amount, wo.c.currency, inv.c.number.label("number"))
         .join(inv, inv.c.id == wo.c.invoice_id)
         .where(wo.c.company_id == ctx.company_id,
                inv.c.customer_id == customer_id)).mappings().all()
-    return [{k: v for k, v in r.items() if k != "id"} for r in rows if r["id"] not in undone]
+    return _dated(rows, _undone_on(ctx, "sales_write_off"))
 
 
 def _discounts(ctx: Ctx, customer_id: str) -> list[dict]:
-    """Discounts granted after submit on the customer's invoices, each with its
-    invoice's number. An undone discount leaves the statement, as an undone write-off does."""
+    """Discounts granted after submit on the customer's invoices, each with its invoice's number; an undone
+    discount counts until the day of its undo."""
     disc, inv = _table("sales_invoice_discount"), _table("sales_invoice")
-    undone = _reversed(ctx, "sales_discount")
     rows = ctx.conn.execute(select(
         disc.c.id, disc.c.posting_date, disc.c.amount, disc.c.currency, inv.c.number.label("number"))
         .join(inv, inv.c.id == disc.c.invoice_id)
         .where(disc.c.company_id == ctx.company_id,
                inv.c.customer_id == customer_id)).mappings().all()
-    return [{k: v for k, v in r.items() if k != "id"} for r in rows if r["id"] not in undone]
+    return _dated(rows, _undone_on(ctx, "sales_discount"))
 
 
 def _openings(ctx: Ctx, customer_id: str) -> list[dict]:
@@ -190,14 +203,25 @@ def _block(currency: str, docs: dict[str, list[dict]], from_eff: dt.date, to_eff
     def total(kind: str, rows: list[dict]) -> Decimal:
         return _q(currency, sum((to_decimal(r[COLUMN[kind]]) for r in rows), ZERO))
 
-    before = {k: [r for r in docs[k] if r["posting_date"] < from_eff] for k in KINDS}
-    inside = {k: [r for r in docs[k] if from_eff <= r["posting_date"] <= to_eff] for k in KINDS}
+    def stands(r: dict, before: dt.date) -> bool:  # posted, and not undone, before the day
+        return r["posting_date"] < before and not (r.get("undone_on") is not None and r["undone_on"] < before)
+
+    after_to = to_eff + dt.timedelta(days=1) if to_eff < dt.date.max else to_eff
+    before = {k: [r for r in docs[k] if stands(r, from_eff)] for k in KINDS}
+    inside = {k: [r for r in docs[k] if from_eff <= r["posting_date"] and stands(r, after_to)] for k in KINDS}
+    # A document that stood at the opening and was undone inside the dates: its undo is a row of its own. One
+    # posted and undone inside the dates leaves the statement with its undo.
+    undos = {k: [r for r in docs[k] if r.get("undone_on") is not None and r["posting_date"] < from_eff
+                 and from_eff <= r["undone_on"] <= to_eff] for k in KINDS}
     opening = _q(currency, sum((SIGN[k] * total(k, before[k]) for k in KINDS), ZERO))
-    sums = {k: total(k, inside[k]) for k in KINDS}
+    sums = {k: _q(currency, total(k, inside[k]) - total(k, undos[k])) for k in KINDS}
     closing = _q(currency, opening + sum((SIGN[k] * sums[k] for k in KINDS), ZERO))
     rows = [{"date": r["posting_date"], "number": r["number"],
              "amount": _q(currency, SIGN[k] * to_decimal(r[COLUMN[k]]))}
             for k in KINDS for r in inside[k]]
+    rows += [{"date": r["undone_on"], "number": f"{r['number']} undone",
+              "amount": _q(currency, -SIGN[k] * to_decimal(r[COLUMN[k]]))}
+             for k in KINDS for r in undos[k]]
     rows.sort(key=lambda r: (r["date"], r["number"]))
     return {"currency": currency, "opening": opening,
             "invoiced": _q(currency, sums["invoices"] + sums["openings"]),

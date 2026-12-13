@@ -1,6 +1,6 @@
 """A planted payments plugin for the sales pay-link tests: it keeps links in memory, fills the
-pay-link slot, and declares the two switch-off services. Nothing here ships: it is registered for
-one test and installed only into the test books."""
+pay-link slot, and declares the two switch-off services, the undone document's service and the pay link
+note. Nothing here ships: it is registered for one test and installed only into the test books."""
 from __future__ import annotations
 
 import hashlib
@@ -88,13 +88,42 @@ def switch_off_link(ctx: Ctx, inp: SwitchOffIn) -> dict:
     return {"switched_off": True, "provider": row["provider"], "confirmed": row["confirmed"]}
 
 
+class UndoneIn(ServiceModel):
+    voucher_type: str = Field(max_length=40)
+    number: str = Field(min_length=1, max_length=60)
+
+
+class UndoneOut(ServiceModel):
+    rows: int = Field(ge=0)
+
+
+def document_undone(ctx: Ctx, inp: UndoneIn) -> dict:
+    """No planted link names a posted provider row: nothing reads undone."""
+    return {"rows": 0}
+
+
+class NoteIn(ServiceModel):
+    invoice: str = Field(max_length=40)
+
+
+class NoteOut(ServiceModel):
+    words: str = ""
+
+
+def pay_link_note(ctx: Ctx, inp: NoteIn) -> dict:
+    """No planted link is a paid one whose payment's posting was undone: no words."""
+    return {"words": ""}
+
+
 SERVICES = [Service("preview_switch_off_link", "read", SwitchOffIn, PreviewSwitchOffOut,
                     preview_switch_off_link),
-            Service("switch_off_link", "write", SwitchOffIn, SwitchOffOut, switch_off_link)]
+            Service("switch_off_link", "write", SwitchOffIn, SwitchOffOut, switch_off_link),
+            Service("document_undone", "write", UndoneIn, UndoneOut, document_undone),
+            Service("pay_link_note", "read", NoteIn, NoteOut, pay_link_note)]
 
 
 def plugin(loaded: Plugin | None = None) -> Plugin:
-    """The stand-in, with its two switch-off services. In the loaded payments plugin's place it keeps that
+    """The stand-in, with its services. In the loaded payments plugin's place it keeps that
     plugin's tables and their migrations, as the loader asks of a plugin of that name."""
     owned = list(loaded.manifest.owned_tables) if loaded is not None else []
     return Plugin(manifest=manifest(NAME, version="0.0.1", depends={"sales": ">=0.0.1"}, owned_tables=owned,
