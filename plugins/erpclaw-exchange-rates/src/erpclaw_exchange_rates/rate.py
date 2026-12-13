@@ -1,4 +1,4 @@
-"""Reference exchange rates from Frankfurter, read-only."""
+"""Reference exchange rates from Frankfurter, read-only: the read tool, and the one service that fetches."""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,7 +9,7 @@ from pydantic import BeforeValidator, Field
 
 from erpclaw_core import outside
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Contract, Input, Result
+from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel
 
 
 def _upper(value):
@@ -36,11 +36,21 @@ def _display(iso: str) -> str:
     return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
 
 
-def run_rate(ctx: Ctx, inp: RateInput) -> Result:
-    if inp.base == inp.quote:
-        raise Refusal("Base and quote are the same currency, so there is no rate to fetch.", "same_currency")
-    if inp.date is not None and inp.date > ctx.today:
-        raise Refusal("That date is in the future, so there is no rate for it.", "future_date")
+class ReferenceIn(ServiceModel):
+    base: Code = Field(min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
+    quote: Code = Field(min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
+    date: dt.date | None = None
+
+
+class ReferenceOut(ServiceModel):
+    rate: str = Field(min_length=1, max_length=60)
+    date: dt.date
+    host: str = Field(min_length=1, max_length=200)
+
+
+def reference_rate_fn(ctx: Ctx, inp: ReferenceIn) -> dict:
+    """The one fetch of a reference rate: the latest published, or that of a date. Refused
+    `rate_not_published` when the reply holds no usable rate and date."""
     if inp.date is None:
         url = "https://api.frankfurter.dev/v1/latest"
         key = f"{inp.base}-{inp.quote}-latest"
@@ -57,10 +67,20 @@ def run_rate(ctx: Ctx, inp: RateInput) -> Result:
     if not isinstance(value, Decimal) or not value.is_finite() or not isinstance(as_of, str):
         raise Refusal(f"Frankfurter published no rate for {inp.quote}.", "rate_not_published")
     try:
-        shown = _display(as_of)
+        _display(as_of)
     except ValueError:
         raise Refusal(f"Frankfurter published no rate for {inp.quote}.", "rate_not_published") from None
-    rate = format(value, "f")
+    return {"rate": format(value, "f"), "date": as_of, "host": fetched.host}
+
+
+def run_rate(ctx: Ctx, inp: RateInput) -> Result:
+    if inp.base == inp.quote:
+        raise Refusal("Base and quote are the same currency, so there is no rate to fetch.", "same_currency")
+    if inp.date is not None and inp.date > ctx.today:
+        raise Refusal("That date is in the future, so there is no rate for it.", "future_date")
+    found = reference_rate_fn(ctx, ReferenceIn(base=inp.base, quote=inp.quote, date=inp.date))
+    rate, as_of = found["rate"], found["date"]
+    shown = _display(as_of)
     if inp.date is None:
         text = (f"1 {inp.base} is {rate} {inp.quote}. Reference rate of {shown}, "
                 "the latest published, from Frankfurter. It is not from your books.")
@@ -68,10 +88,13 @@ def run_rate(ctx: Ctx, inp: RateInput) -> Result:
         text = (f"1 {inp.base} is {rate} {inp.quote}. Reference rate of {shown}, "
                 "from Frankfurter. It is not from your books.")
     return Result(text, {"base": inp.base, "quote": inp.quote, "rate": rate, "date": as_of},
-                  source={"name": "Frankfurter", "host": fetched.host, "as_of": as_of})
+                  source={"name": "Frankfurter", "host": found["host"], "as_of": as_of})
 
 
 CONTRACT = Contract("get_exchange_rate", "exchange_rates", "read",
                     "Fetch the reference exchange rate for two currency codes from Frankfurter. "
                     "It is not from your books and is never posted.",
                     RateInput, run=run_rate, amounts=())
+
+
+SERVICES = [Service("reference_rate", "read", ReferenceIn, ReferenceOut, reference_rate_fn)]

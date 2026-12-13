@@ -1,12 +1,12 @@
-"""Currency seed: every ISO code from Odoo's base currency data, plus the core scale checks rebuilt.
+"""Currency seed: every ISO 4217 code with its minor units, plus the core scale checks rebuilt.
 
 Revision ID: 0028
 Revises: 0027
 Data class: schema
 
 Inserts every ISO code missing from the currency table (the 6-row seed is in
-0001), transcribed from odoo/addons/base/data/res_currency_data.xml with minor
-units from each record's rounding. Then drops and recreates each core scale
+0001), with minor units from each currency's rounding (the data file and its
+licence are listed in THIRD_PARTY_NOTICES.md). Then drops and recreates each core scale
 check with the same name and the widened SQL from db.scale_check.
 No downgrade: it holds books.
 """
@@ -21,7 +21,7 @@ branch_labels = None
 depends_on = None
 creates = ()
 
-# (code, name, minor_units), transcribed from Odoo's res_currency_data.xml.
+# (code, name, minor_units); the data file and its licence are listed in THIRD_PARTY_NOTICES.md.
 # The 6 rows from 0001 (EUR, GBP, INR, JPY, KWD, USD) are kept as they are.
 CURRENCIES = [
     ("AED", "United Arab Emirates dirham", 2),

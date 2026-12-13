@@ -4,7 +4,9 @@ The mirror of aged receivables for suppliers: submitted bills joined to their
 payable item, plus opening and delivery payable items counted as bills dated at
 their posting date. Supplier credits dated on or before the date lower each
 item, and what no counted item took is a row of its own. Read with SELECT
-only, plus the purchases read of those credits. Nothing posts.
+only, plus the purchases read of those credits. Nothing posts. With purchases
+off and no supplier credit posted, no credit exists, so the report runs on the
+core tables alone.
 
 Every figure is books money: a bill in another currency counts at its open
 amount in the books (`functional_outstanding`), its own figure named beside
@@ -19,13 +21,14 @@ from sqlalchemy import select
 
 from erpclaw_core import masters
 from erpclaw_core import models as m
-from erpclaw_core.common import Ctx
+from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
 from erpclaw_core.plugins import call_service
 
 from erpclaw_reports import shared
+from erpclaw_reports.builders.aged_receivables import revaluation_balances
 
 REPORT_NAME = "aged_payables"
 TITLE = "Aged payables"
@@ -75,6 +78,22 @@ def _posted(ctx: Ctx, voucher_type: str, as_of) -> set[str]:
     return set(ctx.conn.execute(select(p.c.voucher_id).where(
         p.c.company_id == ctx.company_id, p.c.voucher_type == voucher_type,
         p.c.posting_date <= as_of)).scalars())
+
+
+def _supplier_credits(ctx: Ctx, args: dict) -> list[dict]:
+    """The supplier credits through the purchases read. With purchases off, a credit exists only if one was posted:
+    with none posted in these books the list is empty; with one posted the purchases refusal stands (naming
+    purchases), so a credit that cannot be read never leaves a payable too high."""
+    try:
+        return call_service(ctx, "reports", "purchases.supplier_credits", args)["credits"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        if ctx.conn.execute(select(m.posting.c.id).where(
+                m.posting.c.company_id == ctx.company_id,
+                m.posting.c.voucher_type == "supplier_credit").limit(1)).first():
+            raise
+        return []
 
 
 def build(ctx: Ctx, inp) -> Result:
@@ -139,7 +158,7 @@ def build(ctx: Ctx, inp) -> Result:
     credit_args: dict = {"as_of": as_of.isoformat()}
     if supplier is not None:
         credit_args["supplier_id"] = supplier["id"]
-    credits = call_service(ctx, "reports", "purchases.supplier_credits", credit_args)["credits"]
+    credits = _supplier_credits(ctx, credit_args)
     credited: dict[str, Decimal] = {}
     for credit in credits:
         for take in credit["taken"]:
@@ -224,6 +243,23 @@ def build(ctx: Ctx, inp) -> Result:
             "_due": None,
             "_posting": credit_date,
         })
+    for row in revaluation_balances(ctx, "payable", as_of, supplier["id"] if supplier is not None else None):
+        # What an exchange revaluation still adds on the date, aged from the revaluation's date.
+        age_days = (as_of - row["date"]).days
+        detail.append({
+            "supplier": row["party"],
+            "bill": row["number"],
+            "source_type": "revaluation",
+            "kind": "revaluation",
+            "due_date": row["date"].isoformat(),
+            "posting_date": row["date"].isoformat(),
+            "age_days": age_days,
+            "outstanding": _money(row["balance"], ctx.currency),
+            "bucket": _bucket(age_days),
+            "_out": row["balance"],
+            "_due": row["date"],
+            "_posting": row["date"],
+        })
     detail.sort(key=lambda d: (-d["age_days"], -d["_out"], d["bill"]))
 
     buckets: dict[str, Decimal] = {b: ZERO for b in BUCKETS}
@@ -268,6 +304,9 @@ def build(ctx: Ctx, inp) -> Result:
             continue
         if "_own_shown" in d:
             shown = f"{shown} ({d['_own_shown']})"
+        if d.get("kind") == "revaluation":
+            lines.append(f"  {d['bill']} {d['supplier']}  {shown} exchange revaluation of {d['_posting']:%d %b %Y}")
+            continue
         if d["age_days"] > 0:
             age_phrase = f"{d['age_days']} days late"
         elif d["age_days"] == 0:

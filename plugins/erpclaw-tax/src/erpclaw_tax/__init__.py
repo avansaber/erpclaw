@@ -10,6 +10,7 @@ from . import numbers as numbers
 from . import payments as payments
 from . import rates as rates
 from . import report as report
+from . import sales_tax_report as sales_tax_report
 
 
 MANIFEST = Manifest(
@@ -26,6 +27,7 @@ MANIFEST = Manifest(
     capabilities=Capabilities(network=[], files=[]), metrics=["tax_owed"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in (*compute.SERVICES, numbers.SERVICE)],
     plugin_contract="plugin/5", tier="default", series=["TPAY", "TREF"],
+    reports=["sales_tax"],
     areas=[AreaDecl(key="tax", words="tax rates, tax-exempt customers, payments to the tax office", place=90)],
     tool_areas={"add_tax_rate": ToolPlace(area="tax", place=10),
                 "change_tax_rate": ToolPlace(area="tax", place=20),
@@ -39,6 +41,6 @@ MANIFEST = Manifest(
     rights={"reverse_tax_payment": "reverse"},
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[*rates.CONTRACTS, *payments.CONTRACTS],
-                metrics=[report.TAX_OWED],
+                metrics=[report.TAX_OWED], reports=[sales_tax_report.REPORT],
                 services=[*compute.SERVICES, numbers.SERVICE], title="Tax",
-                adds="Tax rates, customer tax exemptions, tax payments and the tax owed report.", sends="")
+                adds="Tax rates, customer tax exemptions, tax payments and the sales tax report.", sends="")

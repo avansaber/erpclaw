@@ -312,7 +312,7 @@ CHANGE_SALES_ORDER = WriteContract(
     "Change a sales order before anything is delivered: its lines, date or discount.",
     ChangeSalesOrder, preview=preview_change, commit=commit_change,
     find_by_operation_key=change_by_key, read_set=read_set_change, amounts=("total",),
-    moves_money=True)
+    moves_money=False)
 
 CONTRACTS = [CHANGE_SALES_ORDER]
 

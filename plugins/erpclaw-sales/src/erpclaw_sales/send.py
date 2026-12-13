@@ -1,9 +1,6 @@
 """Email a sales invoice to the customer on file.
 
-Ported from Odoo's invoice mail (`account_move` picks the template by move
-type: the invoice default, with a credit-note variant). Deliberate
-deviation: the subject and body do not follow Odoo's mail template; they
-follow the engine's own builder `service.invoice_email`, the same text the
+The mail's subject and body follow the engine's own builder `service.invoice_email`, the same text the
 creation card shows, scored line by line.
 
 Only invoices send in 3.0: a credit note, reminder or statement number is
@@ -35,6 +32,7 @@ from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
 from erpclaw_core.plugins import call_service
 
 from . import attachments as at
+from . import mail_setup
 from . import pay_links as pl
 from . import service as s
 from .addresses import customer_address
@@ -46,22 +44,6 @@ from .addresses import customer_address
 
 def _token(*parts) -> str:
     return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
-
-def _email_state(ctx: Ctx) -> tuple[bool, outbox.SenderSnapshot | None, bool]:
-    """The mail setup this card depends on: the SMTP path (the `send_message`
-    slot filled, the sender settings) and the folder path (the
-    `deliver_message` slot filled). A missing sender switches off email, not
-    the invoice."""
-    smtp_ok = outbox.slot_available(ctx.conn, "send_message")
-    try:
-        sender = outbox.sender(ctx)
-    except Refusal as refusal:
-        if refusal.code != "no_email_sender":
-            raise
-        sender = None
-    folder_ok = outbox.slot_available(ctx.conn, "deliver_message")
-    return smtp_ok, sender, folder_ok
 
 
 @dataclass
@@ -128,9 +110,9 @@ def _plan(ctx: Ctx, said: str, attach: bool, attach_pdf: bool = True) -> EmailPl
     if not cust["email"]:
         raise Refusal(f"{cust['name']} has no email address on file.", "email_missing",
                       next_action="change_customer")
-    smtp_ok, sender, folder_ok = _email_state(ctx)
-    if not ((smtp_ok and sender is not None) or folder_ok):
-        raise Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin")
+    state = outbox.mail_state(ctx)
+    mail_setup.check_mail(ctx, state)
+    smtp_ok, sender, folder_ok = state
     lines = s.invoice_lines(ctx, inv["id"])
     ids = [ln["item_id"] for ln in lines if ln["item_id"] is not None]
     items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
@@ -254,7 +236,7 @@ def commit_email(ctx: Ctx, inp: EmailInvoice, key: str) -> Result:
     approved = ctx.extra["sales_email_invoice"]
 
     def check_email() -> None:
-        if _email_state(ctx) != approved:
+        if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
             from erpclaw_core.approvals import _Changed
@@ -358,9 +340,9 @@ def _plan_estimate(ctx: Ctx, said: str, attach: bool, attach_pdf: bool = True) -
     if not cust["email"]:
         raise Refusal(f"{cust['name']} has no email address on file.", "email_missing",
                       next_action="change_customer")
-    smtp_ok, sender, folder_ok = _email_state(ctx)
-    if not ((smtp_ok and sender is not None) or folder_ok):
-        raise Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin")
+    state = outbox.mail_state(ctx)
+    mail_setup.check_mail(ctx, state)
+    smtp_ok, sender, folder_ok = state
     files = core_attachments.files_for(ctx, "sales_estimate", quote["id"]) if attach else []
     pdf = _render_pdf(ctx, quote["number"]) if attach_pdf else None
     total = at.check_mail_size(files, f"Quote {quote['number']}", pdf) if files else 0
@@ -443,7 +425,7 @@ def commit_estimate(ctx: Ctx, inp: EmailEstimate, key: str) -> Result:
     approved = ctx.extra["sales_email_estimate"]
 
     def check_email() -> None:
-        if _email_state(ctx) != approved:
+        if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
             from erpclaw_core.approvals import _Changed

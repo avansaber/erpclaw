@@ -16,6 +16,8 @@ def context(monkeypatch):
     monkeypatch.setattr(service, "role_account", lambda ctx, role: {
         "cost_of_goods_sold": "cogs", "stock_received_not_billed": "srnb"}[role])
     monkeypatch.setattr(service, "stock_inventory", lambda ctx: {"inv"})
+    # The bin words read the bins in the books; these checks stay on the contribution alone.
+    monkeypatch.setattr(service, "bins_words", lambda ctx, moves: [])
     return ctx
 
 

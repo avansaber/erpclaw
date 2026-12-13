@@ -66,7 +66,14 @@ def switch_on_plugin(request, engine):
     return ({"plugin": "manufacturing"}, "")
 
 
-NO_MONEY_UPDATES = {"change_item": {"item": ("name",)}}
+def switch_off_plugin(request, engine):
+    return ({"plugin": "manufacturing"}, "")
+
+
+NO_MONEY_UPDATES = {"change_item": {"item": ("name",)}, "add_item": {"item": None}}
+def add_item(request, engine):
+    return ({"name": "Maple Dowel", "price": "12.50", "unit": "each", "kind": "service"},
+            "Add Maple Dowel at 12.50 each as a service item.")
 
 
 def consent_hosted_model(request, engine):
@@ -78,7 +85,7 @@ def consent_hosted_model(request, engine):
 NO_MONEY_SCENARIOS = {"consent_hosted_model": consent_hosted_model, "change_customer": change_customer, "change_supplier": change_supplier,
                       "change_item": change_item, "add_customer": add_customer, "add_supplier": add_supplier, "add_cash_account": add_cash_account,
                       "set_up_company": set_up_company, "resend_message": resend_message,
-                      "switch_on_plugin": switch_on_plugin}
+                      "switch_on_plugin": switch_on_plugin, "switch_off_plugin": switch_off_plugin, "add_item": add_item}
 
 
 def record_opening_position(request, engine):
@@ -93,10 +100,6 @@ def record_opening_position(request, engine):
                             {"account": "Cash on Hand", "amount": "78.91"}]},
             "Record an opening position with 1234.56 in Bank and 78.91 in Cash on Hand.")
 
-
-def add_item(request, engine):
-    return ({"name": "Maple Dowel", "price": "12.50", "unit": "each", "kind": "service"},
-            "Add Maple Dowel at 12.50 each as a service item.")
 
 
 def _supplier_with_bill(engine, supplier: str, amount: str, day: str):
@@ -134,7 +137,7 @@ def reverse_supplier_payment(request, engine):
             f"Reverse supplier payment {out.data['number']}.")
 
 
-MONEY_SCENARIOS = {"record_opening_position": record_opening_position, "add_item": add_item,
+MONEY_SCENARIOS = {"record_opening_position": record_opening_position,
                    "pay_supplier": pay_supplier, "reverse_supplier_payment": reverse_supplier_payment}
 
 

@@ -1,9 +1,8 @@
 """Write off an invoice nobody will pay, in full or in part.
 
-Ported from Tryton's reconcile (`modules/account/move.py`): a nonzero
-remainder without a write-off method is refused; the write-off move carries
-an AR line for minus the amount and an expense line for the amount. Tryton
-computes with floats in places; this port uses exact decimal text throughout.
+A nonzero remainder without a write-off method is refused; the write-off
+move carries an AR line for minus the amount and an expense line for the
+amount, in exact decimal text throughout.
 
 The sale stands; an expense recognizes the loss. A full or part write-off
 posts Dr 6830 Bad Debt Expense against Cr 1200 with the customer as party,
@@ -110,6 +109,9 @@ def plan_writeoff(ctx: Ctx, said: str, amount, when: date) -> WriteOffPlan:
     """What writing off the invoice writes: the invoice must be submitted or partly paid, the amount
     defaults to the full outstanding and must be above zero and at most the outstanding."""
     inv = s.find_invoice(ctx, said)
+    from .deposits import refuse_deposit
+
+    refuse_deposit(ctx, inv)  # a written-off deposit would leave the netting with its money still held
     if inv["rate"] is not None:  # a foreign invoice keeps both figures; writing it off is not in 3.0
         raise Refusal("A write-off of a foreign invoice is not in ERPClaw yet.", "foreign_writeoff_unsupported")
     if inv["status"] not in ("submitted", "partly_paid"):

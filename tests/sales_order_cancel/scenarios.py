@@ -1,4 +1,4 @@
-"""Money-table scenario for cancelling a sales order: an order taken first, then cancelled; nothing posts."""
+"""Scenario for cancelling a sales order: an order taken first, then cancelled; nothing posts."""
 from __future__ import annotations
 
 
@@ -16,4 +16,6 @@ def cancel_sales_order(request, engine):
     return ({"order": number}, f"Cancel sales order {number}.")
 
 
-MONEY_SCENARIOS = {"cancel_sales_order": cancel_sales_order}
+NO_MONEY_SCENARIOS = {"cancel_sales_order": cancel_sales_order}
+
+NO_MONEY_UPDATES = {"cancel_sales_order": {"sales_order": None}}

@@ -1,7 +1,8 @@
-"""Stripe pay links: make one, switch one off, and list them.
+"""Stripe pay links: make one, switch one off, close one, and list them.
 
-One POST makes a link with its price inline; one POST switches a link off;
-one GET a page lists them. The link's id and URL come from Stripe's answer
+One POST makes a link with its price inline; one POST switches a link off,
+for a card that changes its invoice or for the link's own close card; one
+GET a page lists them. The link's id and URL come from Stripe's answer
 only, and no text of Stripe's reaches a refusal.
 """
 from __future__ import annotations
@@ -16,7 +17,8 @@ from erpclaw_core.connector_call import Answer, refusal_for
 
 from . import providers
 from . import tables as t
-from .findings import answer_bad, minor_from_amount, stripe_pages
+from .findings import answer_bad, stripe_pages
+from .stripe_currencies import minor_from_amount
 
 _PLUGIN = "payments"
 _KEY = "stripe_restricted_key"
@@ -40,6 +42,12 @@ def _refused(ans: Answer) -> Refusal | None:
     if refused is not None and refused.code == "provider_refused":
         return Refusal("Stripe refused the pay link; nothing was saved.", "provider_refused")
     return refused
+
+
+def check_amount(amount, currency: str) -> None:
+    """Refuse an amount Stripe cannot take, by Stripe's own rules: the pay link card says so before anything is
+    sent."""
+    minor_from_amount(amount, currency)
 
 
 def create(ctx: Ctx, row: dict) -> dict:
@@ -86,6 +94,37 @@ def switch_off(ctx: Ctx, provider_link_id: str) -> bool:
     except Refusal:
         return False
     return providers.switch_off_confirmed(ans.status)
+
+
+# Why Stripe did not switch a link off, by the refusal of its answer, in the owner's words.
+_NOT_CLOSED = {
+    "key_refused": "Stripe refused the books' key; check it in the ERPClaw app's settings",
+    "rate_limited": "Stripe is limiting calls right now; try again later",
+    "outside_no_answer": "Stripe did not answer; try again later",
+    "outside_unavailable": "Stripe could not be reached; try again later",
+    "no_key": "no Stripe key is set; add it in the ERPClaw app's settings",
+}
+
+
+def _not_closed(number: str, code: str) -> Refusal:
+    why = _NOT_CLOSED.get(code, "Stripe refused to switch it off")
+    return Refusal(f"The Stripe pay link for {number} is not closed: {why}. Nothing was changed in the books.", code)
+
+
+def close(ctx: Ctx, row: dict) -> None:
+    """Switch one Stripe link off for its close card (``active=false``, as the switch-off does). Returns when
+    Stripe confirms it (a 2xx, or a 404: Stripe has no such link); refuses with words for any other answer or none,
+    so the card changes nothing in the books. No text of Stripe's reaches the refusal."""
+    number, link_id = row["invoice_number"], row["provider_link_id"]
+    try:
+        ans = _post(ctx, f"{_LINKS_URL}/{quote(link_id, safe='')}", [("active", "false")],
+                    f"{row['idempotency_key']}-close")
+    except Refusal as exc:
+        raise _not_closed(number, exc.code) from None
+    if providers.switch_off_confirmed(ans.status):
+        return
+    refused = refusal_for(Answer(401, ans.data, ans.host, ans.fetched_at) if ans.status == 403 else ans)
+    raise _not_closed(number, refused.code if refused is not None else "outside_no_answer")
 
 
 def find_links(ctx: Ctx) -> list[dict]:

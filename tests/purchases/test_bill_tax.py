@@ -128,7 +128,7 @@ def test_bill_with_purchase_tax_posts_input_tax(books):
     assert len(links) == 1 and links[0]["owner_type"] == "bill_line"
 
 
-def test_tryton_supplier_vector_two_lines_one_taxed(books):
+def test_supplier_bill_two_lines_one_taxed(books):
     eng, owner = books
     _add_tax(eng, owner, "INPUT10", rate="10")
     card = door.act(eng, "record_bill", {

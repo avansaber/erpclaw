@@ -2,7 +2,9 @@
 
 One company holds one owner for each code: an item or a bin. Many codes may name
 one item: a code for a single piece, a code for a box with its unit, a supplier
-code. A scan matches the stored text exactly after trimming, nothing else.
+code. A code that a package holds is refused here for an item or a bin while the
+warehouse plugin is on, so one code never names a package and an item or a bin.
+A scan matches the stored text exactly after trimming, nothing else.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
+from erpclaw_core.plugins import call_service
 from erpclaw_core.text import same_text
 
 from . import service as s
@@ -29,6 +32,7 @@ from .tables import bin as bin_table
 
 ADD_NAME = "add_barcode"
 REMOVE_NAME = "remove_barcode"
+PACKAGE_SERVICE = "warehouse.package_by_barcode"
 NOTHING_POSTED = "Nothing is posted."
 
 GS1_LENGTHS = {"EAN-13": 13, "EAN-8": 8, "UPC-A": 12}
@@ -270,6 +274,18 @@ def _plan_bin(ctx: Ctx, inp: AddBarcode, code: str) -> dict:
     return {"id": found["id"], "code": found["code"], "name": f"bin {found['code']} in {wh['name']}"}
 
 
+def _package_holding(ctx: Ctx, code: str) -> str | None:
+    """The number of the package holding the code, through the warehouse plugin's declared read, or none. While
+    that plugin is off, no package check runs and none is held here."""
+    try:
+        found = call_service(ctx, "stock", PACKAGE_SERVICE, {"code": code})
+    except Refusal as exc:
+        if exc.code == "plugin_not_enabled":
+            return None
+        raise
+    return found["package"]
+
+
 def _plan_add(ctx: Ctx, inp: AddBarcode) -> dict:
     """The code and its kind, whether the kind was read from the code, and what it
     names: the resolved item with the stored unit and the card's conversion note
@@ -286,6 +302,10 @@ def _plan_add(ctx: Ctx, inp: AddBarcode) -> dict:
     if existing is not None:
         raise Refusal(f"{code} is already the barcode of {_owner_name(ctx, existing)}.", "barcode_exists",
                       field="code")
+    package = _package_holding(ctx, code)
+    if package is not None:
+        raise Refusal(f"{code} is already the barcode of package {package}.", "barcode_exists",
+                      field="code", package=package)
     if target == "bin":
         return {**plan, "bin": _plan_bin(ctx, inp, code)}
     item = masters.find_item(ctx, inp.item)
@@ -434,5 +454,6 @@ DECLARES = {
         ADD_NAME: ToolPlace(area="stock_setup", place=70),
         REMOVE_NAME: ToolPlace(area="stock_setup", place=80),
     },
+    "uses": ["warehouse.package_by_barcode?"],
 }
 

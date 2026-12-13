@@ -221,7 +221,7 @@ def _turn(chat_path: str, trial_dir: Path, cfg: dict, model: dict) -> list:
     from tests.support import chatdrive
 
     chat = chatdrive.Chat(chat_path=chat_path, books_url=__import__("tests.books_standin", fromlist=["url"]).url(),
-                          books_token="dummy-token-for-t498-test", books_today="2026-11-15",
+                          books_token="dummy-token", books_today="2026-11-15",
                           trial_dir=str(trial_dir), settings=cfg, keep_keys=())
     try:
         chat.start()

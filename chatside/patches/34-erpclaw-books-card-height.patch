@@ -1,0 +1,107 @@
+diff --git a/packages/app/src/session/requests/books-card-panel.tsx b/packages/app/src/session/requests/books-card-panel.tsx
+index f43c7e5d35..9beb26adc5 100644
+--- a/packages/app/src/session/requests/books-card-panel.tsx
++++ b/packages/app/src/session/requests/books-card-panel.tsx
+@@ -3,7 +3,7 @@
+ // The store (books-card.ts) holds the fetch, the answer and the
+ // poll; this file only draws it. The token never renders: it stays in
+ // the store's closures and in fetch paths only.
+-import { For, Show } from "solid-js"
++import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+ import {
+   BOOKS_CARD_FRESH_LINE,
+   BOOKS_CARD_QUESTION,
+@@ -30,6 +30,38 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+     if (state === "posted") return { border: "#3a5a4e", glow: "#dcfce7" }
+     return { border: "#d6d3cb", glow: "#f5f4f0" }
+   }
++  // The frame is capped to the window (see its style below): the head,
++  // rows and folds scroll inside it, and the buttons stay below the
++  // scroll area, always in view. The sign shows only while more of the
++  // scroll area sits below its fold; where everything fits, neither a
++  // scroll bar nor the sign shows and the card draws as before.
++  let scroller: HTMLDivElement | undefined
++  const [moreBelow, setMoreBelow] = createSignal(false)
++  const measureScroll = () => {
++    if (!scroller) {
++      setMoreBelow(false)
++      return
++    }
++    setMoreBelow(
++      scroller.scrollHeight > scroller.clientHeight + 4 &&
++        scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4,
++    )
++  }
++  const measureSoon = () => {
++    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => measureScroll())
++    else measureScroll()
++  }
++  createEffect(() => {
++    store.card()
++    rows()
++    measureSoon()
++  })
++  onMount(() => {
++    measureSoon()
++    const onResize = () => measureScroll()
++    window.addEventListener("resize", onResize)
++    onCleanup(() => window.removeEventListener("resize", onResize))
++  })
+ 
+   return (
+     <div
+@@ -45,6 +77,8 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+         "flex-direction": "column",
+         gap: "10px",
+         "min-inline-size": "0",
++        "box-sizing": "border-box",
++        "max-height": "calc(100dvh - 160px)",
+       }}
+     >
+       <Show when={store.loading() && !store.card() && !store.error()}>
+@@ -65,6 +99,20 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+       <Show when={store.card()}>
+         {(shown) => (
+           <>
++            <div
++              data-slot="books-card-scroll"
++              ref={(el) => {
++                scroller = el
++              }}
++              onScroll={measureScroll}
++              style={{
++                display: "flex",
++                "flex-direction": "column",
++                gap: "10px",
++                "min-height": "0",
++                "overflow-y": "auto",
++              }}
++            >
+             <div
+               data-slot="books-card-head"
+               style={{ display: "flex", "align-items": "flex-start", gap: "8px" }}
+@@ -138,7 +186,7 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+                 </For>
+               </ul>
+             </Show>
+-            <details data-slot="books-card-details">
++            <details data-slot="books-card-details" onClick={measureSoon}>
+               <summary style={{ "font-size": "13px", color: "#166534", cursor: "pointer" }}>Show details</summary>
+               <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "margin-top": "8px" }}>
+                 <div>
+@@ -200,6 +248,15 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+             <Show when={shown().state === "posted"}>
+               <BooksResultBlock card={shown()} />
+             </Show>
++            </div>
++            <Show when={moreBelow()}>
++              <p
++                data-slot="books-card-more-below"
++                style={{ "font-size": "12px", color: "#6b675c", margin: "0", "text-align": "right" }}
++              >
++                More below
++              </p>
++            </Show>
+             <Show when={shown().state === "waits" && shown().approvable !== false}>
+               <div data-slot="books-card-buttons" style={{ display: "flex", gap: "8px", "justify-content": "flex-end", "flex-wrap": "wrap" }}>
+                 <button

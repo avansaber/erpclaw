@@ -1,7 +1,7 @@
 """`open_fiscal_year`: open the next fiscal year with its twelve periods, on an approved card.
 
 Before this, only the set-up opened fiscal years (`setup.open_year`), so books set up in one year refused every
-posting dated after the last year they opened. ERPNext's rule (`fiscal_year.py`, `auto_create_fiscal_year`): the
+posting dated after the last year they opened. The rule: the
 next year starts the day after the last one ends. Here a year opens on a card, one at a time and in order: the year
 after the last one in the books, which is also the default when no year is sent. A year already in the books refuses
 (`year_exists`); any other year refuses (`year_gap`), naming the next one.
@@ -93,7 +93,7 @@ def plan(ctx: Ctx, year: int | None) -> YearPlan:
                       field="year", choices=[{"label": f"Fiscal year {label}", "ref": label}])
     month = _start_month(ctx)
     start, end = fiscal_year_bounds(label, month)
-    if start != last["end_date"] + dt.timedelta(days=1):  # ERPNext: the next year starts the day after the last ends
+    if start != last["end_date"] + dt.timedelta(days=1):  # the next year starts the day after the last ends
         raise Refusal(f"Fiscal year {label} would not start the day after fiscal year {last['label']} ends, on "
                       f"{_day(last['end_date'])}.", "year_gap")
     return YearPlan(label, start, end, _months(start), month, last, years)

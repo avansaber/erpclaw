@@ -87,7 +87,7 @@ def test_openrouter_card_splits_the_longer_paragraph_within_bounds(engine):
     assert books[0].endswith("OpenRouter passes the request on to the model's own provider.")
     assert books[1].startswith("Nothing goes to OpenRouter until you approve.")
     assert books[0] + " " + books[1] == paragraph(args)
-    assert books[2:] == [TEXT[k] for k in ("guard", "undo", "private", "unknown_retention")]
+    assert books[2:] == [TEXT[k] for k in ("photo", "guard", "undo", "private", "unknown_retention")]
     assert _details(card) == "qwen/qwen3.5-9b, openrouter"
 
 
@@ -123,9 +123,9 @@ def test_bad_hosts_are_still_refused(engine, host):
 
 def test_new_route_carries_version_2_and_version_1_consent_does_not_match():
     route = route_for_request("anthropic", "claude-sonnet-5-5")
-    assert route["wording_version"] == "2"
-    assert WORDING_VERSION == "2"
-    assert route_fields("hosted", "anthropic", "claude-sonnet-5-5", "")["wording_version"] == "2"
+    assert route["wording_version"] == "3"
+    assert WORDING_VERSION == "3"
+    assert route_fields("hosted", "anthropic", "claude-sonnet-5-5", "")["wording_version"] == "3"
     old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", "", wording_version="1")
     assert old["route_digest"] != route["route_digest"]
     assert not consent_matches_route(dict(old, status="live"), route)

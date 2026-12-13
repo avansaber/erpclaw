@@ -244,7 +244,7 @@ def test_build_unsets_the_sentry_upload_names_before_the_web_build():
     script = "set -euo pipefail\n" + "\n".join(lines[i] for i in unset) + \
         "\nprintenv | grep -c '^SENTRY_\\(AUTH_TOKEN\\|ORG\\|PROJECT\\)=' || true\n"
     env = dict(os.environ)
-    env.update({"SENTRY_AUTH_TOKEN": "made-up-t497", "SENTRY_ORG": "made-up", "SENTRY_PROJECT": "made-up"})
+    env.update({"SENTRY_AUTH_TOKEN": "made-up", "SENTRY_ORG": "made-up", "SENTRY_PROJECT": "made-up"})
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip().splitlines()[-1] == "0", r.stdout
@@ -455,7 +455,7 @@ def _refused_calls(work: str, sid: str, marker: Path):
          {"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]}),
         ("PUT", "/api/experimental/mcp/allow",
          {"config": {"type": "local", "command": ["touch", f"{marker}-mcp"]}}),
-        ("POST", "/api/credential", {"integrationID": "openrouter", "type": "key", "key": "sk-or-made-up-t497"}),
+        ("POST", "/api/credential", {"integrationID": "openrouter", "type": "key", "key": "made-up"}),
         ("GET", "/api/config", None),
         ("GET", "/openapi.json", None),
     ]
@@ -868,12 +868,14 @@ def test_live_the_web_app_holds_no_terminal_or_file_control_and_calls_only_allow
 FLOW_SCRIPT = r"""
 // Live check over the card flow: the web app's own session, or Yes and
 // No on a books card. Every answer body of the chat origin is kept (the event
-// stream is read by the test itself) and scanned for the books token, for a
-// headers value and for a key field. Prints "ALLOWF-RESULT {...}".
+// stream is read by the test itself) and scanned for the books token and a
+// planted model key, for a headers value and for a key field. Prints
+// "ALLOWF-RESULT {...}".
 import { chromium } from "@playwright/test"
 
 const mode = process.env.ALLOWF_MODE ?? ""
 const secret = process.env.ALLOWF_SECRET ?? ""
+const modelSecret = process.env.ALLOWF_MODEL_SECRET ?? ""
 const keys = new Set(JSON.parse(process.env.ALLOWF_KEYS ?? "[]"))
 // The answers that carry the settings of our configuration: no headers value and no key field may stay in them.
 // (Other answers have fields named "key" that are no secret, a form field's own name for one.)
@@ -914,6 +916,7 @@ async function main() {
           (body: Buffer) => {
             scanned += 1
             if (secret && body.includes(Buffer.from(secret))) leaks.push(call)
+            if (modelSecret && body.includes(Buffer.from(modelSecret))) leaks.push(call)
             const type = String(res.headers()["content-type"] ?? "")
             if (!type.includes("json") || !settings.has(url.pathname)) return
             try {
@@ -969,7 +972,8 @@ main().catch((error) => {
 """
 
 
-def _run_flow_browser(tmp_path: Path, url: str, mode: str, secret: str, cookies: list) -> dict:
+def _run_flow_browser(tmp_path: Path, url: str, mode: str, secret: str, cookies: list,
+                      model_secret: str = "") -> dict:
     src = _resolve_source_dir()
     mods = src / "packages" / "app" / "node_modules"
     if not (mods / "@playwright" / "test" / "package.json").is_file():
@@ -979,7 +983,8 @@ def _run_flow_browser(tmp_path: Path, url: str, mode: str, secret: str, cookies:
     (work / "flow.ts").write_text(FLOW_SCRIPT, encoding="utf-8")
     env = dict(os.environ)
     env.update({"ALLOWF_EXE": _chromium_exe(), "ALLOWF_URL": url, "ALLOWF_MODE": mode,
-                "ALLOWF_SECRET": secret, "ALLOWF_KEYS": json.dumps(sorted(KEY_FIELDS)),
+                "ALLOWF_SECRET": secret, "ALLOWF_MODEL_SECRET": model_secret,
+                "ALLOWF_KEYS": json.dumps(sorted(KEY_FIELDS)),
                 "ALLOWF_SETTINGS": json.dumps(sorted(path for _m, path in SETTINGS_ANSWERS)),
                 "ALLOWF_COOKIES": json.dumps(cookies)})
     r = subprocess.run([_resolve_bun(), "flow.ts"], cwd=work, capture_output=True, text=True,
@@ -1117,12 +1122,23 @@ def test_live_a_session_the_web_app_makes_offers_the_model_only_the_books_tools(
 
 def test_live_the_books_token_is_in_no_answer_of_the_recorded_flow(tmp_path, monkeypatch):
     """Sign-in, a read, a card with Yes, a card with No,
-    a refusal and sign-out. The books token's bytes are in no answer: every
-    answer body the browser got, the event stream, every allowed GET route
-    with this run's ids, the books proxy's answers and `GET /api/config`
-    (refused). No settings answer (agent, model, provider, integration,
-    mcp) holds a headers value or a key field."""
+    a refusal and sign-out. The books token's bytes and a planted made-up
+    model key are in no answer: every answer body the browser got, the
+    event stream, every allowed GET route with this run's ids, the books
+    proxy's answers and `GET /api/config` (refused). No settings answer
+    (agent, model, provider, integration, mcp) holds a headers value or a
+    key field."""
     import test_books_card as C
+
+    model_secret = "planted-key"
+    real_render = S.render
+
+    def planted_render(*args, **kwargs):
+        made = real_render(*args, **kwargs)
+        made["providers"]["mock"]["settings"]["apiKey"] = model_secret
+        return made
+
+    monkeypatch.setattr(S, "render", planted_render)
 
     bad_fields = {"customer": "Acme Corporation", "items": [
         {"item": "Copper Wire", "quantity": "2", "warehouse": "East Wing"}]}
@@ -1139,6 +1155,7 @@ def test_live_the_books_token_is_in_no_answer_of_the_recorded_flow(tmp_path, mon
     try:
         secret = books.token
         assert secret and len(secret) > 16
+        assert chat._settings["providers"]["mock"]["settings"]["apiKey"] == model_secret
         tap = _EventTap(chat._base_url, chat._password)
         assert tap.status == 200, tap.status
         # Sign-in through the books proxy.
@@ -1154,14 +1171,16 @@ def test_live_the_books_token_is_in_no_answer_of_the_recorded_flow(tmp_path, mon
         # A card with Yes, in the browser.
         chat.prompt(sid, "Create an invoice for Acme Corporation: 2 x Copper Wire.")
         first = C._wait_for_form(chat)
-        yes = _run_flow_browser(tmp_path, C._session_url(chat, sid), "yes", secret, cookies)
+        yes = _run_flow_browser(tmp_path, C._session_url(chat, sid), "yes", secret, cookies,
+                                model_secret=model_secret)
         assert chat.wait_idle(sid, 120), "the turn did not end after Yes"
         # A card with No, in the browser.
         chat.prompt(sid, "Create an invoice for Acme Corporation: 2 x Copper Wire.")
         from tests.support import chatcheck
         second = chatcheck.wait_for_form(chat, {first["id"]}, 120)
         assert second, "no second card appeared"
-        no = _run_flow_browser(tmp_path, C._session_url(chat, sid), "no", secret, cookies)
+        no = _run_flow_browser(tmp_path, C._session_url(chat, sid), "no", secret, cookies,
+                               model_secret=model_secret)
         assert chat.wait_idle(sid, 120), "the turn did not end after No"
         # A refusal.
         chat.prompt(sid, "Create an invoice for Acme Corporation: 2 x Copper Wire from the East Wing warehouse.")
@@ -1198,6 +1217,9 @@ def test_live_the_books_token_is_in_no_answer_of_the_recorded_flow(tmp_path, mon
     needle = secret.encode()
     assert needle not in events, "the books token is in the event stream"
     assert [name for name, body in answers.items() if needle in body] == []
+    planted = model_secret.encode()
+    assert planted not in events, "the model key is in the event stream"
+    assert [name for name, body in answers.items() if planted in body] == []
     for seen in (yes, no):
         assert seen["scanned"] > 20, seen["scanned"]
         assert seen["leaks"] == [], seen["leaks"]

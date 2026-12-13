@@ -129,7 +129,7 @@ def _never_moved(ctx: Ctx, item: dict, wh: dict, *, lock: bool) -> None:
 
 
 def _lot_refusal(item: dict) -> Refusal:
-    return Refusal(f"{item['name']} is tracked by lot; opening stock with lots comes later. "
+    return Refusal(f"{item['name']} is tracked by lot, and an opening stock balance takes no lot. "
                    "Receive it with its lots instead.", "opening_stock_lot")
 
 

@@ -288,7 +288,9 @@ def _parse_rate(value) -> Decimal:
     return Decimal(spelling)
 
 
-def _check_lines(ctx: Ctx, lines: list[Line]) -> list[Line]:
+def _check_lines(ctx: Ctx, lines: list[Line], *, closing: bool = False) -> list[Line]:
+    """`closing` is set only by `_post` for the year's closing entry: its own lines post on a frozen (archived
+    or merged) income or expense account; every other posting to a frozen account is refused."""
     from . import dimensions
 
     if len(lines) < 2:
@@ -302,7 +304,7 @@ def _check_lines(ctx: Ctx, lines: list[Line]) -> list[Line]:
         if acc["is_group"]:
             raise Refusal(f"{acc['number']} {acc['name']} is a group account; post to one of its accounts.",
                           "group_account")
-        if acc["frozen"]:
+        if acc["frozen"] and not (closing and acc["root_type"] in ("income", "expense")):
             raise Refusal(f"{acc['number']} {acc['name']} is frozen.", "frozen_account")
         need = {"receivable": "customer", "payable": "supplier"}.get(acc["account_type"])
         if need:
@@ -523,7 +525,7 @@ def _post(ctx: Ctx, posting_date: date, voucher_type: str, voucher_id: str, line
         open_period(ctx, posting_date, lock=True)
     else:
         _check_closing_target(ctx, closing, posting_date, voucher_type, voucher_id)
-    clean = _check_lines(ctx, lines)
+    clean = _check_lines(ctx, lines, closing=True) if closing is not None else _check_lines(ctx, lines)
     from .payables import check_payable_source
 
     check_payable_source(ctx, voucher_type, clean)
@@ -745,10 +747,6 @@ def close_year(ctx: Ctx, fiscal_year_id: str) -> PostingResult | None:
         bal = balances[aid]
         if bal == 0:
             continue
-        number, name, frozen = names[aid]
-        if frozen:
-            raise Refusal(f"{number} {name} is frozen and has a balance; the year cannot close past it.",
-                          "frozen_account")
         lines.append(Line(aid, credit=bal) if bal > 0 else Line(aid, debit=-bal))
     net = sum(balances.values(), ZERO)  # debit minus credit: negative is a profit
     if net != 0:

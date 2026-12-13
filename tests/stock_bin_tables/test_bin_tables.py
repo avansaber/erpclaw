@@ -161,7 +161,7 @@ def uniques(table) -> set:
 
 
 def test_new_table_policies_uniques_and_company_keys():
-    assert [table.name for table in t.TABLES[24:]] == ["stock_bin", "stock_bin_stock"]
+    assert [table.name for table in t.TABLES[24:26]] == ["stock_bin", "stock_bin_stock"]
     assert t.bin.info["owner"] == "stock" and t.bin_stock.info["owner"] == "stock"
     assert t.bin.info["runtime"].insert and not t.bin.info["runtime"].delete
     assert t.bin.info["runtime"].update == ("code", "active")

@@ -23,7 +23,7 @@ from erpclaw_core.contracts import Input, WriteContract, check_card_amounts
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import MANIFEST, PLUGIN
 from erpclaw_stock import cancellation, count_sheets, count_stock, goods_received, moves, opening_stock
-from erpclaw_stock import landed_cost, reverse_goods_received, service as stock, write_off
+from erpclaw_stock import landed_cost, landed_cost_reversal, reverse_goods_received, service as stock, write_off
 from erpclaw_stock.entry_posting import entry_posting_lines
 from service_plugins import install
 from stock_fixtures import Books, consumer
@@ -40,6 +40,7 @@ SERVICE_MONEY = {
     "preview_opening_stock": ("total", "details[].rate", "details[].value", "lines[].debit", "lines[].credit"),
     "make_opening_stock": ("total", "details[].rate", "details[].value", "lines[].debit", "lines[].credit"),
     "stock_on_hand": ("warehouses[].value",),
+    "stock_items": (),
     "choose_warehouse": (),
     "preview_issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
@@ -75,6 +76,7 @@ SERVICE_MONEY = {
     "make_bin": (),
     "preview_change_bin": (),
     "change_bin": (),
+    "warehouse_bins": (),
     "lots_on_hand": (),
     "serials_on_hand": (),
 }
@@ -110,6 +112,8 @@ CONTRACTS = {
     # A landed cost posts its on-hand share to stock; the list shows each line's split.
     "add_landed_cost": landed_cost,
     "list_landed_costs": None,
+    # A landed cost's reversal posts its on-hand share back from stock to freight.
+    "reverse_landed_cost": landed_cost_reversal,
     # The stock views post nothing; they show quantities, values and the gap to the books.
     "list_stock": None,
     "stock_vs_books": None,
@@ -128,11 +132,12 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name for c in PLUGIN.contracts} == set(CONTRACTS)
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
     assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {
-        "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
+        "stock_items", "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
         "move_note_model", "due_work", "free_quantity", "receipt_warehouse", "stock_outflow", "resolve_barcode",
         "item_barcodes",
         "landed_costs_of_bill", "find_bin",
-        "preview_make_bin", "make_bin", "preview_change_bin", "change_bin", "lots_on_hand", "serials_on_hand"}
+        "preview_make_bin", "make_bin", "preview_change_bin", "change_bin", "warehouse_bins", "lots_on_hand",
+        "serials_on_hand"}
     assert {name: MANIFEST.contracts[name] for name in DELIVERIES} == {"record_goods_received": "write"}
     assert goods_received.CONTRACT.effect == "write"
     assert (goods_received.CONTRACT.commit.__module__, goods_received.CONTRACT.commit.__name__) == (
@@ -156,7 +161,7 @@ def test_public_output_inventory_matches_manifest():
     plans = {"plan_stock_count": ()}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in plans} == plans
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in plans} == {
-        "plan_stock_count": True}
+        "plan_stock_count": False}
     traces = {"trace_lot": ("in", "out"), "get_serial": ("in", "out")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in traces} == traces
     views = {"list_stock": ("on_hand", "reserved", "available", "value"), "stock_vs_books": ("ledger", "stock_value", "gap")}
@@ -166,10 +171,11 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in reservations} == {
         "reserve_stock": False, "release_reservation": False}
     landed = {"add_landed_cost": ("charge", "to_stock", "stays_in_freight"),
-              "list_landed_costs": ("share", "on_hand_share", "sold_share")}
+              "list_landed_costs": ("share", "on_hand_share", "sold_share"),
+              "reverse_landed_cost": ("back_to_freight",)}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in landed} == landed
-    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name == "add_landed_cost"} == {
-        "add_landed_cost": True}
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in ("add_landed_cost", "reverse_landed_cost")} == {
+        "add_landed_cost": True, "reverse_landed_cost": True}
     assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | barcodes | plans | traces | views | reservations | landed | {
         "add_warehouse": (), "change_warehouse": ()}} == {("value",)}
 

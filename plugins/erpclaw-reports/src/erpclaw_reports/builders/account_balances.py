@@ -4,11 +4,7 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
-
-from erpclaw_core import masters
-from erpclaw_core import models as m
-from erpclaw_core.common import Ctx, Refusal
+from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.periods import fiscal_year_bounds, fiscal_year_of
 
@@ -19,16 +15,6 @@ TITLE = "Account balances"
 
 ALL_ROOTS = ("asset", "liability", "equity", "income", "expense")
 ZERO = Decimal("0")
-
-
-def _resolve_account(ctx: Ctx, said: str) -> dict:
-    rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
-        m.account.c.company_id == ctx.company_id).order_by(m.account.c.number)).mappings()]
-    numbered = [a for a in rows if said == a["number"] or masters._norm(said) ==
-                masters._norm(f"{a['number']} {a['name']}")]
-    if len(numbered) == 1:
-        return numbered[0]
-    return masters._match(rows, said, "account")
 
 
 def build(ctx: Ctx, inp) -> Result:
@@ -64,8 +50,9 @@ def build(ctx: Ctx, inp) -> Result:
     d = shared.depths(accounts)
 
     target = None
+    merged_source = None
     if inp.account is not None:
-        target = _resolve_account(ctx, inp.account)
+        target, merged_source = shared.resolve_account(ctx, inp.account)
         if target["root_type"] not in roots:
             target = None
             picked: list[dict] = []
@@ -81,6 +68,10 @@ def build(ctx: Ctx, inp) -> Result:
         picked = sorted([a for a in leaves if flipped.get(a["id"], ZERO) != 0],
                         key=lambda a: a["number"])
 
+    merge_text = ""
+    if merged_source is not None and target is not None and target["id"] != merged_source["id"]:
+        merge_text = shared.merge_line(merged_source, target)
+
     if target is not None:
         shown_accounts = picked
         leaf_scope = [target] if not target["is_group"] else [
@@ -91,6 +82,8 @@ def build(ctx: Ctx, inp) -> Result:
 
     if not shown_accounts:
         text = shared.zero_text()
+        if merge_text:
+            text = f"{text} {merge_text}"
         if capped and asked is not None:
             text = f"{text} Asked {asked:%d %b %Y}, answered as of today {as_of:%d %b %Y}."
         data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
@@ -118,6 +111,8 @@ def build(ctx: Ctx, inp) -> Result:
         figures.append(shown)
         side = "Dr" if a["normal_side"] == "debit" else "Cr"
         lines.append(f"  {a['number']} {a['name']}  {shown} {side}")
+    if merge_text:
+        lines.append(merge_text)
     tail_line = shared.tail(len(shown_accounts), len(visible))
     if tail_line:
         lines.append(tail_line)

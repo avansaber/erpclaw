@@ -12,11 +12,12 @@ Patch 18 (``18-erpclaw-books-list-rows.patch``, the read-card patch) also:
 - draws a books result of kind ``loaded`` (the loader's answer) as its card's Details part only,
    folded: no title, no text, no row of its own.
 
-No other patch changes, and no test that exists changes:
-``test_list_rows.py`` still pins the read card's files to patches 11
-and 18, and patch 18's file list (so the bun suite of these items,
+Patch 18's own items change no other patch. The read card's files are
+pinned to patches 11 and 18 in ``test_list_rows.py``, and to those two
+and the figures-once patch here: that patch draws each figure once and
+leaves the fold's rule as it is. The bun suite of these items,
 ``details_fold.test.ts`` beside this file, is copied into a patched
-copy of the pinned source when it runs, and is no part of a patch).
+copy of the pinned source when it runs, and is no part of a patch.
 
 The live check needs ``ERPCLAW_CHAT_PATH`` (the built program), the
 stand-in model and made-up books, with the books server's loader on.
@@ -110,7 +111,7 @@ def test_items_6_and_8_are_in_patch_18_and_no_other_patch():
         assert BUN_SUITE_NAME not in other.read_text(encoding="utf-8"), other.name
     touching = sorted(p.name for p in PATCHES.glob("*.patch")
                       if {RESULTS_TS, RESULTS_VIEW} & set(_patch_files(p)))
-    assert touching == [PATCH_11, PATCH.name], touching
+    assert touching == [PATCH_11, PATCH.name, "32-erpclaw-books-figures-once.patch"], touching
     assert BUN_SUITE.is_file(), BUN_SUITE
 
 

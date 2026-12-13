@@ -692,7 +692,7 @@ CHANGE_PURCHASE_ORDER = WriteContract(
     "The number stays, the revision grows.",
     ChangePurchaseOrder, preview=preview_change, commit=commit_change,
     find_by_operation_key=_by_key, read_set=read_set_change,
-    amounts=("total",), moves_money=True,
+    amounts=("total",), moves_money=False,
     no_date_reason={"en": "Changing an order posts nothing to the books."})
 CANCEL_PURCHASE_ORDER = WriteContract(
     CANCEL_NAME, "purchases", "write",

@@ -660,7 +660,7 @@ IMPORT_OPEN_INVOICES_CONTRACT = WriteContract(
     "Name the held file and the column map; approve one card per file.",
     ImportOpenInvoices, preview=preview_import_open_invoices, commit=commit_import_open_invoices,
     find_by_operation_key=open_invoices_by_key, read_set=read_set_import_open_invoices,
-    moves_money=True, no_date_reason=dict(NO_DATE_REASON), amounts=())
+    moves_money=True, no_date_reason=dict(NO_DATE_REASON), amounts=("total",))
 
 IMPORT_OPEN_BILLS_CONTRACT = WriteContract(
     "import_movein_open_bills", "move_in", "write",
@@ -669,7 +669,7 @@ IMPORT_OPEN_BILLS_CONTRACT = WriteContract(
     "the held file and the column map; approve one card per file.",
     ImportOpenBills, preview=preview_import_open_bills, commit=commit_import_open_bills,
     find_by_operation_key=open_bills_by_key, read_set=read_set_import_open_bills,
-    moves_money=True, no_date_reason=dict(NO_DATE_REASON), amounts=())
+    moves_money=True, no_date_reason=dict(NO_DATE_REASON), amounts=("total",))
 
 
 CONTRACTS = [IMPORT_OPEN_INVOICES_CONTRACT, IMPORT_OPEN_BILLS_CONTRACT]

@@ -21,6 +21,7 @@ TEXT = {
     "contributor_training": "The provider may use what is sent to improve its AI models.",
     "standard_training": "The provider says it does not use this to train its models",
     "third_party": "Your books include your customers' and suppliers' names and contact details. By continuing you confirm you may share them with the model's provider for this purpose.",
+    "photo": "A photo you add to a message, such as a receipt, is sent to the model's provider too, each time only after you say so.",
     "guard": "Passwords and keys in the usual formats are blocked before sending; give a key only in the secure field, never in the chat.",
     "undo": "You can stop this at any time in setup. What was already sent can't be recalled.",
     "private": "If you decline, the assistant cannot use this model with your books.",
@@ -97,8 +98,10 @@ PARAGRAPH = ("To answer you, {model} from {provider} reads the parts of your boo
              "that data. Nothing goes to {provider} until you approve. You can withdraw this consent at any time.")
 #: The consent wording version every new route carries. Version 2 names the
 #: model and its company by their display names; a consent given
-#: under version 1 no longer matches, so the owner is asked again.
-WORDING_VERSION = "2"
+#: under version 1 no longer matches, so the owner is asked again. Version 3
+#: adds the photo sentence: a consent given under version 2 no longer
+#: matches, so each person is asked once more.
+WORDING_VERSION = "3"
 
 #: Display names for the consent paragraph, keyed by the ids the route
 #: carries (rule 6: never the owner's words). Providers map to their company
@@ -182,8 +185,8 @@ def card_words(fields: dict) -> list[str]:
         # the paragraph's second sentence.
         sentences = first.split(". ")
         head = ". ".join(sentences[:3]) + "."
-        return [head, ". ".join(sentences[3:])] + words + [TEXT[k] for k in ("guard", "undo", "private")] + [retention]
-    return [first] + words + [TEXT[k] for k in ("guard", "undo", "private")] + [retention]
+        return [head, ". ".join(sentences[3:])] + words + [TEXT[k] for k in ("photo", "guard", "undo", "private")] + [retention]
+    return [first] + words + [TEXT[k] for k in ("photo", "guard", "undo", "private")] + [retention]
 
 
 def route_is_unknown(route) -> bool:

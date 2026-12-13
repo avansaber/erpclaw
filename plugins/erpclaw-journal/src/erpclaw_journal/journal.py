@@ -1,6 +1,6 @@
 """Manual journal entries: balanced hand-booked lines on any leaf accounts.
 
-The input shape and the card are the port (Tryton's post rules and ERPNext's
+The input shape and the card are this module's own (the posting rules and the
 row rules live in `ledger.post` already, so every money check below runs
 through `ledger.check_post` with the exact lines the commit will post; the
 preview refuses what `post` would refuse, and mints no number). Amounts
@@ -51,8 +51,8 @@ class JournalLine(Input):
 
 class RecordJournal(Input):
     date: dt.date | None = Field(default=None, description=(
-        "The posting date that the owner said, YYYY-MM-DD. "
-        "Leave empty only when the owner named no date and no period."))
+        "The posting date only if the owner said one or a period, YYYY-MM-DD. "
+        "Else leave it empty: today is used."))
     memo: str | None = Field(default=None, max_length=200, description="A short note stored on the entry.")
     lines: list[JournalLine] = Field(max_length=20)
 

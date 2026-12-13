@@ -101,10 +101,10 @@ def _preview(ctx, inp) -> Preview:
     return Preview(sh.card(), "t")
 
 
-def _write(name: str, money: bool) -> WriteContract:
+def _write(name: str, money: bool, amounts: tuple[str, ...] = ("total",)) -> WriteContract:
     return WriteContract(name, "extra", "write", "Planted.", _In, preview=_preview,
                          commit=lambda ctx, inp, key: Result("ok"), find_by_operation_key=lambda ctx, key: None,
-                         read_set=lambda ctx, inp: [], moves_money=money)
+                         read_set=lambda ctx, inp: [], moves_money=money, amounts=amounts)
 
 
 def _read(name: str) -> Contract:
@@ -124,10 +124,15 @@ def test_load_refuses_unknown_name_not_own_write_and_no_money_write():
         _fill(plug("extra", contracts=[_read("extra_list")], approval_amounts=["extra_list"]))
     with pytest.raises(PluginRefused, match="not one of its write contracts"):
         _fill(plug("extra", contracts=[_write("extra_money", True)], approval_amounts=["create_invoice"]))
-    with pytest.raises(PluginRefused, match="moves_money=False"):
-        _fill(plug("extra", contracts=[_write("extra_nomoney", False)], approval_amounts=["extra_nomoney"]))
+    # A listed write must declare an amount its card can require approval for, whether or not it moves money.
+    with pytest.raises(PluginRefused, match="declares no amount"):
+        _fill(plug("extra", contracts=[_write("extra_nomoney", False, ())], approval_amounts=["extra_nomoney"]))
+    with pytest.raises(PluginRefused, match="declares no amount"):
+        _fill(plug("extra", contracts=[_write("extra_money", True, ())], approval_amounts=["extra_money"]))
 
 
 def test_load_accepts_listed_money_write_and_empty_list():
     _fill(plug("extra", contracts=[_write("extra_money", True)], approval_amounts=["extra_money"]))
     _fill(plug("extra", contracts=[_write("extra_money", True)]))
+    # A write that posts nothing but declares an amount may be listed, as a sales order is.
+    _fill(plug("extra", contracts=[_write("extra_nomoney", False)], approval_amounts=["extra_nomoney"]))

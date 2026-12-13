@@ -92,8 +92,8 @@ STEPS = 2
 
 # Made-up secrets for the key filter checks. Obvious fakes, never shaped
 # like a real provider's key.
-FAKE_SK = "sk-test-t440-not-a-real-key-000"
-FAKE_BEARER = "test-t440-not-a-real-bearer-000"
+FAKE_SK = "sk-test-not-a-real-key-000"
+FAKE_BEARER = "test-not-a-real-bearer-000"
 FAKE_RUN = "aB3dE5fG7hJ9k" * 4
 
 

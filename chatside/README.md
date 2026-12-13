@@ -21,8 +21,8 @@ chatside/build.sh linux-x64
 chatside/build.sh --check
 ```
 
-`--src` keeps the opencode copy (default `~/v3/opencode-src`).
-`--out` keeps the program (default `~/v3/chat-builds`).
+`--src` keeps the opencode copy (for example `~/erpclaw-opencode-src`).
+`--out` keeps the program (for example `~/erpclaw-chat`).
 The program is `erpclaw-chat-<target>-<pin12>-p<n>`,
 with a `.sha256` file beside it.
 

@@ -348,7 +348,10 @@ def test_replace_with_one_changed_name(engine, company, monkeypatch):
     with pytest.raises(Refusal) as err:
         preview(engine, company, "replace", filed)
     assert err.value.code == "chart_replace_keeps"
-    assert "1100 is Bank in the books, not Bank Account" in err.value.message
+    assert err.value.message == (f"Row {pos + 2}: 1100 is Bank in the books, not Bank Account; replace keeps "
+                                 "every account as it is, so write the row as the books hold it.")
+    filed[pos] = {**filed[pos], "name": "Bank"}
+    preview(engine, company, "replace", filed)
 
 
 def test_replace_with_one_missing_account(engine, company, monkeypatch):
@@ -358,7 +361,7 @@ def test_replace_with_one_missing_account(engine, company, monkeypatch):
         preview(engine, company, "replace", filed)
     assert err.value.code == "chart_replace_keeps"
     assert err.value.message == ("6300 Office Supplies is in the books and not in the file; "
-                                 "replace keeps every account in this version.")
+                                 "replace keeps every account, so add its row to the file.")
 
 
 def test_replace_adds_the_files_new_rows(engine, company, monkeypatch):

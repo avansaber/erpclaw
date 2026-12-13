@@ -305,13 +305,17 @@ def test_list_with_no_files_says_so(engine):
     assert read["text"] == f"Invoice {inv['number']} has no files."
 
 
-def test_unknown_document_refuses_with_all_numbers_as_choices(engine):
+def test_unknown_document_refuses_with_the_newest_numbers_as_choices(engine):
     owner = _owner(engine)
-    inv = _invoice(engine)
+    from erpclaw_sales import tables as t
+
+    with engine.connect() as conn:
+        newest = conn.execute(select(t.invoice.c.number).order_by(
+            t.invoice.c.posting_date.desc(), t.invoice.c.number.desc()).limit(10)).scalars().all()
     refused = _refuse(engine, owner, "list_attachments", {"document": "INV-2026-00999"})
     assert refused["code"] == "invoice_unknown"
     labels = [c["label"] for c in refused["choices"]]
-    assert inv["number"] in labels
+    assert sorted(newest) == labels
     assert refused["choices"][0]["fields"] == {"document": labels[0]}
     refused = _refuse(engine, owner, "list_attachments", {"document": "EST-2026-00999"})
     assert refused["code"] == "estimate_unknown"

@@ -1,7 +1,6 @@
 """`lock_periods`: lock the books through the last day of a period, on an approved card.
 
-Odoo's lock date rule (`res.company` `fiscalyear_lock_date`): one date, and
-everything on or before it is locked. Here the date is a period's last day,
+A lock date: one date, and everything on or before it is locked. Here the date is a period's last day,
 and every open period of the company that ends on or before it becomes
 locked; nothing is posted.
 

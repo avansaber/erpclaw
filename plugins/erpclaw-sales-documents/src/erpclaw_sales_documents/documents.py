@@ -1,10 +1,9 @@
 """One invoice, credit note or estimate as a document, in text, self-contained html or PDF.
 
-Totals follow Tryton (`invoice.py:866-877`: untaxed is the line sum, total is
-untaxed plus tax; 5 at 40 plus 1 at 20 give untaxed 220.00 in
-`scenario_invoice.rst:163-168`). Titles follow Odoo
-(`report_invoice.xml:7-24`: Invoice, Draft Invoice, Cancelled Invoice, Credit
-Note, Draft Credit Note, Cancelled Credit Note). This port uses exact decimal
+Totals: untaxed is the line sum and the total is untaxed plus tax (5 at 40
+plus 1 at 20 give untaxed 220.00). Titles by kind and state: Invoice, Draft
+Invoice, Cancelled Invoice, Credit Note, Draft Credit Note, Cancelled Credit
+Note. The document uses exact decimal
 text throughout and shows one row for each stored tax rate, so the lines plus
 the tax equal the total; with no tax there is no tax row and no notice.
 
@@ -15,8 +14,8 @@ reads as books money.
 
 One document model feeds the text, the html and the PDF: the read builds
 it from the books, maps it to the documents hub's model, and the hub renders
-each form with the company's branding. The PDF layout fields are ported from
-ERPNext's "Sales Invoice Classic" and Odoo's `report_invoice_document`.
+each form with the company's branding. The PDF layout shows the company and
+customer blocks, the lines, the tax rows and the totals.
 """
 from __future__ import annotations
 
@@ -38,7 +37,7 @@ from erpclaw_core.documents import (Address, DocumentModel, Link, MoneyBlock, Pa
 from erpclaw_core.documents import render_html as hub_render_html
 from erpclaw_core.documents import render_pdf as hub_render_pdf
 from erpclaw_core.documents import render_text as hub_render_text
-from erpclaw_core.money import quantize, to_decimal
+from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.payment_link import link_for
 from erpclaw_core.plugins import call_service
 
@@ -365,19 +364,55 @@ def _order_of_invoice(ctx: Ctx, invoice_id: str) -> str | None:
 def get_invoice_model(ctx: Ctx, said: str) -> dict:
     """One invoice's or credit note's document model: every value the text,
     the html and the PDF render, figures exact, dates as dates. An unknown
-    number refuses `invoice_unknown`."""
+    number refuses `invoice_unknown` with the fitting documents as choices,
+    or the ten newest by date then number, each labelled as an invoice or a
+    credit note with its number, customer and total."""
     number = said.strip().upper()
     inv_t, note_t = _table("sales_invoice"), _table("sales_credit_note")
-    inv = ctx.conn.execute(select(inv_t).where(
-        inv_t.c.company_id == ctx.company_id)).mappings().all()
-    inv = next((dict(r) for r in inv if r["number"].upper() == number), None)
+    inv_rows = [dict(r) for r in ctx.conn.execute(select(inv_t).where(
+        inv_t.c.company_id == ctx.company_id)).mappings()]
+    note_rows = [dict(r) for r in ctx.conn.execute(select(note_t).where(
+        note_t.c.company_id == ctx.company_id)).mappings()]
+    inv = next((r for r in inv_rows if r["number"].upper() == number), None)
     note = None
     if inv is None:
-        rows = ctx.conn.execute(select(note_t).where(
-            note_t.c.company_id == ctx.company_id)).mappings().all()
-        note = next((dict(r) for r in rows if r["number"].upper() == number), None)
+        note = next((r for r in note_rows if r["number"].upper() == number), None)
     if inv is None and note is None:
-        raise Refusal(f"I can't find invoice '{said.strip()}'.", "invoice_unknown")
+        documents = [(r, "invoice") for r in inv_rows] + [(r, "credit_note") for r in note_rows]
+        stripped = said.strip()
+        tail = [(r, kind) for r, kind in documents
+                if stripped.isdigit() and r["number"].endswith(f"-{int(stripped):05d}")]
+        if len(tail) == 1:
+            found, kind = tail[0]
+            if kind == "invoice":
+                inv = found
+            else:
+                note = found
+        else:
+            if not documents:
+                raise Refusal(f"I can't find invoice '{said.strip()}'. "
+                              "The books have no invoices or credit notes.",
+                              "invoice_unknown", field="invoice")
+            if tail:
+                chosen = sorted(tail, key=lambda item: (item[0]["posting_date"], item[0]["number"]),
+                                reverse=True)
+            else:
+                chosen = sorted(documents,
+                                key=lambda item: (item[0]["posting_date"], item[0]["number"]),
+                                reverse=True)[:10]
+            names = {r["id"]: r["name"] for r in ctx.conn.execute(select(
+                m.party.c.id, m.party.c.name).where(
+                m.party.c.company_id == ctx.company_id,
+                m.party.c.id.in_([r["customer_id"] for r, _ in chosen]))).mappings()}
+            choices = []
+            for row, kind in chosen:
+                word = "Credit note" if kind == "credit_note" else "Invoice"
+                label = (f"{word} {row['number']} ({names.get(row['customer_id'], '')}, "
+                         f"{fmt(to_decimal(row['total']), row['currency'])} {row['currency']})")
+                choices.append({"label": label, "ref": {"invoice": row["number"]}})
+            raise Refusal(f"I can't find invoice '{said.strip()}'.", "invoice_unknown",
+                          options=[r["number"] for r, _ in chosen], field="invoice",
+                          choices=choices)
     if inv is not None:
         currency = inv["currency"]
         lines = _invoice_lines(ctx, inv["id"])

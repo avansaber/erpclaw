@@ -12,7 +12,7 @@ they skip): ``/`` answers with ERPClaw's title, the built script names
 the local ERPClaw icon (never the outside one), the icon itself is a
 PNG the build serves, the manifest names ERPClaw, a books call from a
 session on the web-serving ``serve`` carries the model route, ``serve``
-with no password (or an empty one) exits naming OPENCODE_SERVER_PASSWORD
+with no password (or an empty one) exits naming OPENCODE_PASSWORD
 and printing no value, ``serve`` with a password starts, and the private
 ``--stdio`` server still starts with no password (the terminal
 program's own path, which does not change).
@@ -184,7 +184,7 @@ def test_applied_tree_shows_erpclaw_titles_icon_and_refusal(applied_tree):
     assert len(raw) > 100, "the new icon is empty"
     process = (applied_tree / "packages/cli/src/server-process.ts").read_text(encoding="utf-8")
     assert 'options.mode === "default"' in process
-    assert "OPENCODE_SERVER_PASSWORD" in process
+    assert "OPENCODE_PASSWORD" in process
     assert "Refusing to start the chat server without a password" in process
 
 
@@ -227,8 +227,7 @@ def _start_serve(chat_path: str, trial_dir: str, password: str):
     """Start ``serve`` with no --hostname (the loopback default)."""
     env, work = _write_trial_settings(trial_dir)
     assert "OPENCODE_PASSWORD" not in env
-    assert "OPENCODE_SERVER_PASSWORD" not in env
-    env["OPENCODE_SERVER_PASSWORD"] = password
+    env["OPENCODE_PASSWORD"] = password
     port = _free_port()
     proc = subprocess.Popen(
         [chat_path, "serve", "--port", str(port)],
@@ -531,7 +530,7 @@ def _refusal_run(chat_path: str, trial_dir: str, extra_env: dict):
 def _assert_refusal(proc, decoy: str):
     combined = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode != 0, "serve started without a password"
-    assert "OPENCODE_SERVER_PASSWORD" in combined, \
+    assert "OPENCODE_PASSWORD" in combined, \
         f"the error names no setting: {combined[-1500:]}"
     assert decoy not in combined, "the error or the log prints a value"
     assert "server password" not in combined, \
@@ -572,7 +571,6 @@ def test_private_server_starts_with_no_password(tmp_path):
     chat_path = _resolve_chat_binary()
     env, work = _write_trial_settings(str(tmp_path / "trial"))
     assert "OPENCODE_PASSWORD" not in env
-    assert "OPENCODE_SERVER_PASSWORD" not in env
     proc = subprocess.Popen(
         [chat_path, "serve", "--stdio", "--port", "0"],
         env=env, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -609,5 +607,5 @@ def test_private_server_starts_with_no_password(tmp_path):
             _, stderr = proc.communicate(timeout=10)
         except Exception:
             stderr = ""
-        assert "OPENCODE_SERVER_PASSWORD" not in (stderr or ""), \
+        assert "OPENCODE_PASSWORD" not in (stderr or ""), \
             "the private server refused without a password"

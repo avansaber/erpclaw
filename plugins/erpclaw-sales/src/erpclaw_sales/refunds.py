@@ -1,9 +1,7 @@
 """Send money back to a customer from unallocated payment credit.
 
-Ported from ERPNext's payment entry (`payment_entry.py`): a Pay entry pays
-from the bank to the party account, and submit refuses unless the difference
-amount is zero. ERPNext computes with `flt` in places; this port uses exact
-decimal text throughout.
+A refund pays from the bank to the party account, and it is refused unless
+the difference amount is zero, in exact decimal text throughout.
 
 An overpayment or a cancelled visit leaves credit on the customer's
 submitted payments (`unallocated`). A refund posts Dr 1200 Accounts

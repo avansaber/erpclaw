@@ -12,7 +12,7 @@ from decimal import Decimal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import ledger, masters
+from erpclaw_core import accounts, ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Amount, Contract, Input, Result
@@ -175,6 +175,11 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
     return Result("\n".join(lines), {"count": count, "page": inp.page}, figures, amounts)
 
 
+def _followed_balance(ctx: Ctx, account_id: str) -> Decimal:
+    """The account's balance with every account merged into it."""
+    return sum((ledger.balance(ctx, aid, date.max) for aid in accounts.merged_ids(ctx, account_id)), ZERO)
+
+
 def stock_vs_books(ctx: Ctx, inp: StockVsBooks) -> Result:
     warehouses = s.warehouses(ctx)
     if not warehouses:
@@ -186,7 +191,7 @@ def stock_vs_books(ctx: Ctx, inp: StockVsBooks) -> Result:
     lines, figures, amounts = [], [], []
     for w in warehouses:
         stock_value = worth.get(w["id"], ZERO)
-        balance = ledger.balance(ctx, w["account_id"], date.max)
+        balance = _followed_balance(ctx, w["account_id"])
         gap = balance - stock_value
         shown_ledger, shown_value, shown_gap = (fmt(balance, currency), fmt(stock_value, currency),
                                                fmt(gap, currency))
@@ -204,7 +209,7 @@ def stock_vs_books(ctx: Ctx, inp: StockVsBooks) -> Result:
             continue
         account = dict(ctx.conn.execute(select(m.account).where(
             m.account.c.company_id == ctx.company_id, m.account.c.id == account_id)).mappings().one())
-        balance = ledger.balance(ctx, account_id, date.max)
+        balance = _followed_balance(ctx, account_id)
         combined = sum((worth.get(w["id"], ZERO) for w in group), ZERO)
         gap = balance - combined
         names = ", ".join(w["name"] for w in group)

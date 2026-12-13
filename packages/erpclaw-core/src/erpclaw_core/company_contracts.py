@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 
 from . import models as m
 from .common import Ctx, Refusal, audit, company_today, validate_time_zone
-from .contracts import Input, Preview, Result, Shown, WriteContract
+from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
 from .periods import fiscal_year_bounds, fiscal_year_of
 from .plugin_switch import _check_can_enable
 from .plugins import call_service, enable_plugin
@@ -338,6 +338,42 @@ def commit_company_profile(ctx: Ctx, inp: SetCompanyProfile, key: str) -> Result
         email=resolved["email"], phone=resolved["phone"], tax_number=resolved["tax_number"]))
     audit(ctx, "set_company_profile", "company", ctx.company_id, detail=dict(resolved))
     return Result(f"Saved the company profile of {ctx.company_name}.", {"name": ctx.company_name})
+
+
+# --- get_company_profile -------------------------------------------------------------------------
+
+
+class GetCompanyProfile(Input):
+    pass
+
+
+def run_get_company_profile(ctx: Ctx, inp: GetCompanyProfile) -> Result:
+    """The company row once: name, currency and books date from the context, the profile as stored."""
+    row = ctx.conn.execute(select(m.company).where(
+        m.company.c.id == ctx.company_id)).mappings().one()
+    data = {"name": ctx.company_name, "currency": ctx.currency, "today": ctx.today.isoformat()}
+    for column in PROFILE_COLUMNS:
+        data[column] = row[column]
+    address = "; ".join(part for part in (row["address_line1"], row["address_line2"]) if part)
+    lines = [f"Company: {ctx.company_name}",
+             f"Currency: {ctx.currency}",
+             f"Books date: {ctx.today.isoformat()}",
+             f"Address: {address or 'not given'}",
+             f"City: {row['city'] or 'not given'}",
+             f"Postcode: {row['postcode'] or 'not given'}",
+             f"Country: {row['country'] or 'not given'}",
+             f"Email: {row['email'] or 'not given'}",
+             f"Phone: {row['phone'] or 'not given'}",
+             f"Tax number: {row['tax_number'] or 'not given'}"]
+    return Result("\n".join(lines), data)
+
+
+GET_COMPANY_PROFILE = Contract("get_company_profile", "core", "read",
+              "Read which company these books are for: its name, currency, books date, and its profile "
+              "(address, contact and tax number). Use it when the owner asks which company the books "
+              "belong to or what currency they use.",
+              GetCompanyProfile, run=run_get_company_profile,
+              plain="read the company profile", planned_name="reading the company profile")
 
 
 # --- contracts -----------------------------------------------------------------------------------

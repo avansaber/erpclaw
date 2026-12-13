@@ -33,6 +33,7 @@ dependencies = [
   "erpclaw-bank-feeds",
   "erpclaw-move-in",
   "erpclaw-warehouse",
+  "erpclaw-approvals",
   "fpdf2==2.9.0",
   "python-stdnum==2.2",
   "pillow==13.0.0",
@@ -76,6 +77,7 @@ erpclaw-payments = { workspace = true }
 erpclaw-bank-feeds = { workspace = true }
 erpclaw-move-in = { workspace = true }
 erpclaw-warehouse = { workspace = true }
+erpclaw-approvals = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

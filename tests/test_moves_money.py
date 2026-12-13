@@ -1,10 +1,12 @@
-"""A write that says it moves no money is checked, not trusted: its own scenario, drafted and approved through the real
-card path, shows no amounts in its card's books section and leaves every money table except the statement drafts
-unchanged. Moves money means posts to the ledger: amounts elsewhere on the card only inform the owner, and a draft
+"""The money flag is checked both ways, not trusted. A write that says it moves no money: its own scenario, drafted
+and approved through the real card path, shows no amounts in its card's books section and leaves every money table
+except the statement drafts unchanged. A write that says it moves money: its MONEY_SCENARIOS case posts at least one
+ledger line. Moves money means posts to the ledger: amounts elsewhere on the card only inform the owner, and a draft
 statement, its lines, a proposed link and a reconcile checkpoint are not postings. The snapshot comes from the schema:
 every table of the books with a money column, and the ledger heads by name; the gate skips the draft tables for every
-action. A scenario lives in its plugin's tests (tests/<plugin>/scenarios.py, NO_MONEY_SCENARIOS), and a write that says
-it moves no money without one fails here."""
+action, and a no-money scenario may skip whole the document tables its write exists to store (NO_MONEY_UPDATES with
+no columns), never the ledger or a never-exempt table. A scenario lives in its plugin's tests
+(tests/<plugin>/scenarios.py, NO_MONEY_SCENARIOS or MONEY_SCENARIOS), and a write without its case fails here."""
 from __future__ import annotations
 
 import dataclasses
@@ -40,7 +42,9 @@ DRAFT_TABLES = ("bank_statement", "bank_statement_line", "bank_line_link", "bank
 def money_snapshot(engine, leave_out=None) -> dict[str, list[str]]:
     """Omit only columns declared by the write under test, so its non-money changes can pass.
 
-    Ledger-named tables stay whole, and without exclusions every row stays whole.
+    Ledger-named tables stay whole, and without exclusions every row stays whole. A table declared with no
+    columns (None) is left out whole: the write's own document rows, which it exists to store; the ledger, its
+    heads and every never-exempt table are still compared whole.
     """
     with engine.connect() as conn:
         tables = [t for t in bk.books_tables(conn)
@@ -48,7 +52,10 @@ def money_snapshot(engine, leave_out=None) -> dict[str, list[str]]:
                   or any(isinstance(c.type, (Money, MoneyText)) for c in t.columns)]
         snapshot = {}
         for table in tables:
-            excluded = (leave_out or {}).get(table.name, ()) if table.name not in LEDGER_NAMED else ()
+            if (leave_out or {}).get(table.name, ()) is None and table.name in leave_out \
+                    and table.name not in LEDGER_NAMED and table.name not in NEVER_EXEMPT:
+                continue
+            excluded = ((leave_out or {}).get(table.name) or ()) if table.name not in LEDGER_NAMED else ()
             rows = (json.loads(line) for line in bk._dump(conn, table))
             snapshot[table.name] = [json.dumps({k: v for k, v in row.items() if k not in excluded},
                                                separators=(",", ":"), ensure_ascii=False) for row in rows]
@@ -59,6 +66,8 @@ def money_snapshot(engine, leave_out=None) -> dict[str, list[str]]:
 # The draft is the status value, named; a voucher reference is the column, named, that holds a voucher's id (tax_line).
 DRAFT = "draft"
 VOUCHER_REFERENCES = ("voucher_id",)
+# the sales stock-cost tables: what moved at what cost, named so a removed row is never a draft's removal
+COST_TABLES = ("sales_invoice_issue", "sales_delivery_line", "sales_credit_note_return")
 # the tables whose removed rows are never accepted, whatever their status, named, never inferred: the ledger and its
 # heads, payables, receivables, bank, stock and allocations
 NEVER_EXEMPT = (*LEDGER_NAMED, "ledger_entry",
@@ -67,7 +76,7 @@ NEVER_EXEMPT = (*LEDGER_NAMED, "ledger_entry",
                 "stock_goods_received", "stock_item", "stock_layer", "stock_layer_take", "stock_ledger_entry",
                 "stock_voucher", "stock_voucher_line", "stock_warehouse",
                 "customer_opening_allocation", "sales_payment_allocation", "sales_refund_allocation",
-                "supplier_payment_allocation")
+                "supplier_payment_allocation", *COST_TABLES)
 
 
 def _removed_drafts_left_out(engine, before: dict[str, list[str]], after: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -133,6 +142,20 @@ def approve_leaves_money(engine, contract: Contract, args: dict, owner_words: st
     assert not changed, f"{contract.name} says it moves no money, and it changed {changed}"
 
 
+def approve_posts_a_ledger_line(engine, contract: Contract, args: dict, owner_words: str = "") -> None:
+    """Draft the card through the real path, approve it, and require a posting: the ledger grows by a line."""
+    card = approvals.propose(engine, contract, args, owner_words=owner_words or None)
+    assert card.status == "card", (card.status, card.text)
+    with engine.connect() as conn:
+        before = conn.execute(select(m.ledger_entry)).scalars().all()
+    out = approvals.approve(engine, card.approval_id, card.digest)
+    assert out.status == "committed", (out.status, out.text)
+    with engine.connect() as conn:
+        after = conn.execute(select(m.ledger_entry)).scalars().all()
+    assert len(after) > len(before), \
+        f"{contract.name} says it moves money, and its approval posted no ledger line"
+
+
 def _scenario_data(attribute) -> dict:
     found = {}
     for path in sorted(TESTS.glob("*/scenarios.py")):
@@ -151,12 +174,44 @@ def _scenario_updates() -> dict:
     return _scenario_data("NO_MONEY_UPDATES")
 
 
+def _money_scenarios() -> dict:
+    return _scenario_data("MONEY_SCENARIOS")
+
+
 NO_MONEY = sorted(c.name for c in REGISTRY.contracts.values() if c.effect != "read" and not moves_money(c)) \
     if REGISTRY.contracts else []
+MONEY = sorted(c.name for c in REGISTRY.contracts.values() if c.effect != "read" and moves_money(c)) \
+    if REGISTRY.contracts else []
+
+# the writes that store a document, a schedule, a send or an item and post nothing
+NONPOSTING = ("add_item", "create_estimate", "change_estimate", "create_sales_order",
+              "create_recurring_invoice", "change_recurring_invoice",
+              "send_due_reminders", "send_payment_reminder",
+              "cancel_sales_order", "change_sales_order", "set_item_price",
+              "create_purchase_order", "change_purchase_order", "order_from_proposals",
+              "import_movein_items", "import_movein_open_order", "import_movein_open_purchase_order",
+              "plan_stock_count")
 
 
 def test_every_write_that_moves_no_money_has_its_scenario():
     assert set(NO_MONEY) == set(_scenarios()), "a write that says it moves no money needs NO_MONEY_SCENARIOS"
+
+
+def test_every_write_that_moves_money_has_its_scenario():
+    assert set(MONEY) == set(_money_scenarios()), "a write that says it moves money needs MONEY_SCENARIOS"
+
+
+def test_the_nonposting_writes_say_they_move_no_money():
+    for name in NONPOSTING:
+        assert not moves_money(REGISTRY.contracts[name]), f"{name} says it moves money"
+        assert name in _scenarios(), f"{name} has no NO_MONEY_SCENARIOS case"
+        assert name not in _money_scenarios(), f"{name} still has a MONEY_SCENARIOS case"
+
+
+@pytest.mark.parametrize("name", MONEY)
+def test_every_write_that_moves_money_posts_a_ledger_line(request, engine, name):
+    args, words = _money_scenarios()[name](request, engine)
+    approve_posts_a_ledger_line(engine, REGISTRY.contracts[name], args, words)
 
 
 @pytest.mark.parametrize("name", NO_MONEY)
@@ -175,7 +230,9 @@ def test_the_snapshot_holds_the_ledger_its_documents_and_the_heads(engine):
 # --- planted writes that say they move no money --------------------------------------------------------------------
 
 class _Act(Input):
-    act: Literal["nothing", "post", "head", "item_rate", "item_unit", "payment_status"]
+    act: Literal["nothing", "post", "head", "item_rate", "item_unit", "payment_status",
+                 "issue_cost", "delivery_cost", "credit_return_cost"]
+    target: str = ""
 
 
 def _preview(ctx, inp) -> Preview:
@@ -206,6 +263,22 @@ def _commit(ctx, inp: _Act, key: str) -> Result:
         result = ctx.conn.execute(update(payment).where(payment.c.company_id == ctx.company_id,
                                   payment.c.status == "submitted").values(status="cancelled"))
         assert result.rowcount > 0
+    elif inp.act in ("issue_cost", "delivery_cost", "credit_return_cost"):
+        # the cost tables are append-only: a planted write inserts a second row at a planted cost
+        from erpclaw_core.common import new_id
+        from erpclaw_sales import tables as t
+
+        table = {"issue_cost": t.invoice_issue, "delivery_cost": t.delivery_line,
+                 "credit_return_cost": t.credit_note_return}[inp.act]
+        row = dict(ctx.conn.execute(select(table).where(table.c.id == inp.target)).mappings().one())
+        row["id"], row["cost"] = new_id(), Decimal("9.99")
+        if inp.act == "issue_cost":  # one issue per invoice line: the copy needs its own line
+            line = dict(ctx.conn.execute(select(t.invoice_line).where(
+                t.invoice_line.c.id == row["invoice_line_id"])).mappings().one())
+            line["id"], line["line_no"] = new_id(), 99
+            ctx.conn.execute(t.invoice_line.insert().values(**line))
+            row["invoice_line_id"] = line["id"]
+        ctx.conn.execute(table.insert().values(**row))
     return Result("Done.")
 
 
@@ -236,6 +309,73 @@ def test_a_write_that_says_it_moves_no_money_and_writes_the_ledger_fails(engine,
 def test_a_write_that_changes_item_money_or_ungranted_column_fails(engine, planted, act):
     with pytest.raises(AssertionError, match="item"):
         approve_leaves_money(engine, planted, {"act": act})
+
+
+def _plant_cost_rows(engine) -> dict[str, str]:
+    """One row in each sales stock-cost table, with the documents it belongs to; returns the row ids."""
+    from datetime import date, datetime, timezone
+
+    from erpclaw_core.common import new_id
+    from erpclaw_sales import tables as t
+
+    ids = {"issue_cost": new_id(), "delivery_cost": new_id(), "credit_return_cost": new_id()}
+    with engine.begin() as conn:
+        company = conn.execute(select(m.company.c.id)).scalar_one()
+        customer = conn.execute(select(m.party.c.id).where(m.party.c.name == "Hooli")).scalar_one()
+        item = conn.execute(select(m.item.c.id).where(m.item.c.name == "Copper Wire")).scalar_one()
+        invoice_id, line_id = new_id(), new_id()
+        conn.execute(t.invoice.insert().values(
+            id=invoice_id, company_id=company, number="PLANT-INV-1", customer_id=customer,
+            posting_date=date(2026, 10, 26), due_date=date(2026, 10, 26),
+            currency="USD", total=Decimal("10.00"), outstanding=Decimal("0.00"), functional_currency="USD",
+            functional_total=Decimal("10.00"), functional_outstanding=Decimal("0.00"), status="draft",
+            created_at=datetime.now(timezone.utc)))
+        conn.execute(t.invoice_line.insert().values(
+            id=line_id, company_id=company, invoice_id=invoice_id, currency="USD", item_id=item,
+            quantity=Decimal("1"), rate=Decimal("10.00"), amount=Decimal("10.00"), line_no=1))
+        conn.execute(t.invoice_issue.insert().values(
+            id=ids["issue_cost"], company_id=company, invoice_line_id=line_id, currency="USD",
+            warehouse_id="planted-warehouse", quantity=Decimal("1"), cost=Decimal("5.00"),
+            stock_entry_id="planted-entry", stock_line=1))
+        order_id, order_line_id, delivery_id = new_id(), new_id(), new_id()
+        conn.execute(t.order.insert().values(
+            id=order_id, company_id=company, number="PLANT-ORD-1", customer_id=customer,
+            posting_date=date(2026, 10, 26), delivery_date=date(2026, 10, 26), currency="USD",
+            total=Decimal("10.00"), status="submitted", created_at=datetime.now(timezone.utc)))
+        conn.execute(t.order_line.insert().values(
+            id=order_line_id, company_id=company, order_id=order_id, currency="USD", line_no=1,
+            item_id=item, quantity=Decimal("1"), rate=Decimal("10.00"), amount=Decimal("10.00")))
+        conn.execute(t.delivery.insert().values(
+            id=delivery_id, company_id=company, number="PLANT-DEL-1", order_id=order_id,
+            posting_date=date(2026, 10, 26), created_at=datetime.now(timezone.utc)))
+        conn.execute(t.delivery_line.insert().values(
+            id=ids["delivery_cost"], company_id=company, delivery_id=delivery_id,
+            order_line_id=order_line_id, currency="USD", warehouse_id=None, quantity=Decimal("1"),
+            cost=Decimal("5.00"), stock_entry_id=None, stock_line=None))
+        note_id, note_line_id = new_id(), new_id()
+        conn.execute(t.credit_note.insert().values(
+            id=note_id, company_id=company, number="PLANT-CN-1", invoice_id=invoice_id,
+            customer_id=customer, posting_date=date(2026, 10, 26), currency="USD",
+            total=Decimal("5.00"), created_at=datetime.now(timezone.utc)))
+        conn.execute(t.credit_note_line.insert().values(
+            id=note_line_id, company_id=company, credit_note_id=note_id, currency="USD", line_no=1,
+            invoice_line_id=line_id, item_id=item, quantity=Decimal("1"), rate=Decimal("5.00"), amount=Decimal("5.00")))
+        conn.execute(t.credit_note_return.insert().values(
+            id=ids["credit_return_cost"], company_id=company, credit_note_line_id=note_line_id,
+            currency="USD", original_voucher_type="planted", original_voucher_id=new_id(),
+            original_line=1, warehouse_id="planted-warehouse", quantity=Decimal("1"), cost=Decimal("5.00"),
+            stock_entry_id="planted-entry"))
+    return ids
+
+
+@pytest.mark.parametrize("act, table", [("issue_cost", "sales_invoice_issue"),
+                                        ("delivery_cost", "sales_delivery_line"),
+                                        ("credit_return_cost", "sales_credit_note_return")])
+def test_a_write_that_says_it_moves_no_money_and_writes_a_cost_table_fails(engine, planted, act, table):
+    assert set(COST_TABLES) <= set(NEVER_EXEMPT), "the cost tables are never exempt from the gate"
+    ids = _plant_cost_rows(engine)
+    with pytest.raises(AssertionError, match=table):
+        approve_leaves_money(engine, planted, {"act": act, "target": ids[act]})
 
 
 def test_item_rename_does_not_change_money_snapshot(request, engine):

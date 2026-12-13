@@ -1,4 +1,4 @@
-"""The anchored run dates (Odoo, no drift). Pure: no database."""
+"""The anchored run dates (no drift). Pure: no database."""
 from datetime import date
 
 from erpclaw_sales.recurring import run_date

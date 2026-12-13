@@ -22,7 +22,8 @@ def test_muse_words_and_details_and_date_source(engine):
     from erpclaw_core.hosted_consent import paragraph
     card = proposal(engine).card
     assert card["books"] == [paragraph(fields())] + [TEXT[k] for k in (
-        "recipient", "sharing", "contributor_training", "third_party", "guard", "undo", "private", "unknown_retention")]
+        "recipient", "sharing", "contributor_training", "third_party", "photo", "guard", "undo", "private",
+        "unknown_retention")]
     assert card["books"][0].startswith("To answer you, muse-spark-1.3-contributor from Meta reads ")
     assert ["Details", "api.meta.ai, muse-spark-1.3-contributor, muse"] in card["lines"]
     assert not card.get("date_source")
@@ -35,7 +36,7 @@ def test_the_paragraph_covers_a_non_muse_route(engine, monkeypatch):
     from erpclaw_core.hosted_consent import paragraph
     args = route_fields("other", "other", "model", "models.example.test")
     assert proposal(engine, args).card["books"] == [paragraph(args)] + [
-        TEXT[k] for k in ("guard", "undo", "private", "unknown_retention")]
+        TEXT[k] for k in ("photo", "guard", "undo", "private", "unknown_retention")]
     with pytest.raises(Refusal):
         proposal(engine, route_fields("other", "muse", "model", "models.example.test"))
     words = {"recipient": "Your request goes to Example.", "training": "Example does not train on this."}

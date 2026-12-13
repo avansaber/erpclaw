@@ -1,4 +1,4 @@
-"""The undo of a payment unlinks its bank line, as ERPNext does on cancel.
+"""The undo of a payment unlinks its bank line, so the line can be matched again.
 
 After reconcile_account matched a payment's bank line, reversing the payment
 removes every bank line link of the reversed voucher: the line is unmatched

@@ -271,7 +271,7 @@ The chat runs as a small web server on your own computer. `read -rs` takes each 
 cd "$HOME/erpclaw-work"
 read -rs ERPCLAW_BOOKS_TOKEN && export ERPCLAW_BOOKS_TOKEN
 read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY     # or OLLAMA_API_KEY, or OPENROUTER_API_KEY
-read -rs OPENCODE_SERVER_PASSWORD && export OPENCODE_SERVER_PASSWORD
+read -rs OPENCODE_PASSWORD && export OPENCODE_PASSWORD
 export OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1
 export ERPCLAW_BOOKS_URL=http://127.0.0.1:8001
 erpclaw serve --hostname 127.0.0.1 --port 8201
@@ -281,7 +281,7 @@ erpclaw serve --hostname 127.0.0.1 --port 8201
 
 Then open `http://127.0.0.1:8201` in your browser and sign in with the name `opencode` and the chat password.
 
-In this version, use only the web page for the books. `erpclaw run` cannot answer a card, and the full-screen chat is not tested with the books.
+`erpclaw run "your question"` prints the answer and ends. When the answer needs a change to the books, it prints "The card waits for you. Answer it on its page:" with the card's link: open that page to answer the card; nothing is saved before your Yes there. In this version the full-screen chat does not work with the books: use the web page.
 
 ## 9. The first question and the first card
 
@@ -386,7 +386,7 @@ ERPClaw v2, the OpenClaw skill, stays on the branch [`v2`](https://github.com/av
 
 ERPClaw is accounting software licensed under GPL-3.0-only. Its chat program is based on opencode. [ERPClaw licence](LICENSE) · [opencode](https://github.com/anomalyco/opencode)
 
-We studied how ERPNext, Odoo and Tryton handle accounting transactions when developing ERPClaw’s books rules. Our US chart of accounts is adapted from ERPNext's US chart, and our currency reference data comes from Odoo's currency file. [ERPNext](https://github.com/frappe/erpnext) · [Odoo](https://github.com/odoo/odoo) · [Tryton](https://www.tryton.org/) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+ERPClaw's books rules are its own code, written and tested in this repository. The US chart of accounts and the currency reference data adapt open data files; each file, its source and its licence are listed in the [Third-party notices](THIRD_PARTY_NOTICES.md).
 
 ## Licence
 

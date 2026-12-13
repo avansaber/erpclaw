@@ -1,4 +1,4 @@
-"""Money scenario for the count-plan write: it freezes money figures, so its table holds money."""
+"""Scenario for the count-plan write: it freezes money figures in its own table and posts nothing."""
 from sqlalchemy import select
 
 
@@ -38,4 +38,6 @@ def plan_stock_count(request, engine):
             f"Plan the count of {warehouse}.")
 
 
-MONEY_SCENARIOS = {"plan_stock_count": plan_stock_count}
+NO_MONEY_SCENARIOS = {"plan_stock_count": plan_stock_count}
+
+NO_MONEY_UPDATES = {"plan_stock_count": {"stock_count_plan": None, "stock_count_line": None}}

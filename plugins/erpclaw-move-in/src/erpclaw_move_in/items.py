@@ -278,7 +278,7 @@ IMPORT_MOVEIN_ITEMS = WriteContract(
     "the file by its name, checks each row as adding an item by hand would, and approving adds the items.",
     ImportMoveinItems, preview=preview_import_movein_items, commit=commit_import_movein_items,
     find_by_operation_key=_committed, read_set=read_set_import_movein_items,
-    moves_money=True, amounts=("rate",),
+    moves_money=False, amounts=("rate",),
     no_date_reason={"en": "Importing items posts nothing."})
 
 CONTRACTS = [IMPORT_MOVEIN_ITEMS]

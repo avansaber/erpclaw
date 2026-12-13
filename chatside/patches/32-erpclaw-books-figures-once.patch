@@ -1,0 +1,397 @@
+diff --git a/packages/session-ui/src/tools/erpclaw-books-figures-once.test.ts b/packages/session-ui/src/tools/erpclaw-books-figures-once.test.ts
+new file mode 100644
+index 0000000000..9b927efe6d
+--- /dev/null
++++ b/packages/session-ui/src/tools/erpclaw-books-figures-once.test.ts
+@@ -0,0 +1,283 @@
++// ERPClaw: a read card shows each figure once above its Details fold. The
++// text and one figure list (the name and value rows, or the table); the
++// amounts list does not render beside rows or a table that carry the same
++// figures, and no internal amount name shows outside the fold. A read with
++// amounts and no rows keeps its figures with plain labels. The figures
++// themselves are the engine's, exactly as given; the tool result the model
++// reads is unchanged.
++//
++// The draw checks render the card with Solid's client build and Solid's own
++// compiler, from this folder:
++//   cd packages/session-ui/src/tools
++//   bun test --conditions=browser --preload ./erpclaw-books-list-rows-preload.ts ./erpclaw-books-figures-once.test.ts
++// Under the package's plain `bun test src` the draw checks skip.
++import { GlobalRegistrator } from "@happy-dom/global-registrator"
++import { afterAll, afterEach, describe, expect, test } from "bun:test"
++import { booksAmountLabel, parseBooksResult } from "./erpclaw-books-results"
++
++// The view registers its click handler on the document when it loads, so the
++// page comes first and the view after it.
++GlobalRegistrator.register()
++afterAll(() => GlobalRegistrator.unregister())
++
++const drawing = await (async () => {
++  try {
++    const web = await import("solid-js/web")
++    const view = await import("./erpclaw-books-results-view")
++    const probe = document.createElement("div")
++
++    web.render(() => view.BooksResultsTool({ tool: "books_get_metric", input: {}, metadata: {} }), probe)()
++
++    return { render: web.render, BooksResultsTool: view.BooksResultsTool }
++  } catch {
++    return null
++  }
++})()
++const drawTest = drawing === null ? test.skip : test
++
++// A receivables read as the engine answers it: the total in the text, the
++// five customer rows in the data, and the same figures again as amounts.
++const RECEIVABLES = {
++  kind: "read",
++  action: "get_metric",
++  fields: { metric: "receivables" },
++  text: "Owed to us as of 26 Nov 2026: 2360.00 USD\nBasis: invoice totals less payments.\n  Pied Piper    920.00 USD\n  Hooli         640.00 USD\n  Wayne Enterprises  330.00 USD\n  Acme Corporation  270.00 USD\n  Globex        200.00 USD",
++  data: {
++    metric: "receivables",
++    value: "2360.00",
++    unit: "money",
++    row_count: 5,
++    rows: [
++      { name: "Pied Piper", value: "920.00" },
++      { name: "Hooli", value: "640.00" },
++      { name: "Wayne Enterprises", value: "330.00" },
++      { name: "Acme Corporation", value: "270.00" },
++      { name: "Globex", value: "200.00" },
++    ],
++  },
++  amounts: [
++    { what: "value", of: null, value: "2360.00", currency: "USD" },
++    { what: "row", of: "Pied Piper", value: "920.00", currency: "USD" },
++    { what: "row", of: "Hooli", value: "640.00", currency: "USD" },
++    { what: "row", of: "Wayne Enterprises", value: "330.00", currency: "USD" },
++    { what: "row", of: "Acme Corporation", value: "270.00", currency: "USD" },
++    { what: "row", of: "Globex", value: "200.00", currency: "USD" },
++  ],
++  source: null,
++}
++
++const RECEIVABLE_ROWS = [
++  "Pied Piper 920.00",
++  "Hooli 640.00",
++  "Wayne Enterprises 330.00",
++  "Acme Corporation 270.00",
++  "Globex 200.00",
++]
++
++// An amounts-only read: figures as amounts, no rows in the data.
++const EXPLAIN_DIFFERENCE = {
++  kind: "read",
++  action: "explain_difference",
++  fields: { account: "1100 Bank", statement: "Stmt 1" },
++  text: "1100 Bank against Stmt 1. Start 1000.00, books total 250.50, statement total 240.50, closing 1240.50, difference -10.00.",
++  data: {
++    start: "1000.00",
++    books_total: "250.50",
++    statement_total: "240.50",
++    closing: "1240.50",
++    difference: "-10.00",
++    unmatched: [],
++    candidates: [],
++  },
++  amounts: [
++    { what: "value", of: "start", value: "1000.00", currency: "USD" },
++    { what: "value", of: "books_total", value: "250.50", currency: "USD" },
++    { what: "value", of: "statement_total", value: "240.50", currency: "USD" },
++    { what: "value", of: "closing", value: "1240.50", currency: "USD" },
++    { what: "value", of: "difference", value: "-10.00", currency: "USD" },
++  ],
++  source: null,
++}
++
++// A table read: record rows as a table, with opening and closing amounts.
++const TABLE_READ = {
++  kind: "read",
++  action: "list_transactions",
++  fields: {},
++  text: "All accounts, 15 Nov 2026 to 15 Nov 2026. Opening 0.00. Closing 0.00.",
++  data: {
++    rows: [
++      { date: "2026-11-15", voucher: "INV-2026-00001", debit: "56.00", credit: "0.00" },
++      { date: "2026-11-15", voucher: "EXP-2026-00001", debit: "45.00", credit: "0.00" },
++    ],
++    opening: "0.00",
++    closing: "0.00",
++    count: 2,
++    page: 1,
++  },
++  amounts: [
++    { what: "value", of: "opening", value: "0.00", currency: "USD" },
++    { what: "value", of: "closing", value: "0.00", currency: "USD" },
++  ],
++  source: null,
++}
++
++const TEXT_ONLY = {
++  kind: "read",
++  action: "list_plugins",
++  fields: {},
++  text: "Nothing to list.",
++  data: {},
++  amounts: [],
++  source: null,
++}
++
++function readOf(result: unknown) {
++  const view = parseBooksResult(JSON.stringify(result))
++
++  if (view.kind !== "read") throw new Error(`not a read: ${view.kind}`)
++
++  return view
++}
++
++const mounted: (() => void)[] = []
++
++afterEach(() => {
++  for (const dispose of mounted.splice(0)) dispose()
++  document.body.innerHTML = ""
++})
++
++// The card as the timeline draws it for a completed books tool.
++function draw(result: unknown, tool = "books_get_metric"): Element {
++  const host = document.createElement("div")
++  const { render, BooksResultsTool } = drawing!
++
++  document.body.appendChild(host)
++  mounted.push(
++    render(
++      () => BooksResultsTool({ tool, input: {}, metadata: {}, status: "completed", output: JSON.stringify(result) }),
++      host,
++    ),
++  )
++  const card = host.querySelector('[data-component="erpclaw-books-result"]')
++
++  if (card === null) throw new Error("no card drawn")
++
++  return card
++}
++
++// Every two-column line of the card's boxes, as "key value".
++function boxLines(card: Element): string[] {
++  return Array.from(card.querySelectorAll('[data-slot="books-rows"] > div')).map((row) =>
++    Array.from(row.querySelectorAll("span"))
++      .map((span) => span.textContent ?? "")
++      .join(" "),
++  )
++}
++
++// The card's lines outside the folded technical block.
++function aboveFold(card: Element): string {
++  const clone = card.cloneNode(true) as Element
++
++  clone.querySelector('[data-slot="books-details"]')?.remove()
++  clone.querySelector('[data-slot="books-list-more"]')?.remove()
++
++  return clone.textContent ?? ""
++}
++
++describe("a read card shows its figures once", () => {
++  test("read: the engine result is unchanged", () => {
++    const view = readOf(RECEIVABLES)
++
++    expect(view.text).toBe(RECEIVABLES.text)
++    expect(JSON.parse(view.details)).toEqual({
++      data: RECEIVABLES.data,
++      amounts: RECEIVABLES.amounts,
++      source: null,
++    })
++    expect(view.amounts).toEqual([
++      { what: "value", of: "", value: "2360.00", currency: "USD" },
++      { what: "row", of: "Pied Piper", value: "920.00", currency: "USD" },
++      { what: "row", of: "Hooli", value: "640.00", currency: "USD" },
++      { what: "row", of: "Wayne Enterprises", value: "330.00", currency: "USD" },
++      { what: "row", of: "Acme Corporation", value: "270.00", currency: "USD" },
++      { what: "row", of: "Globex", value: "200.00", currency: "USD" },
++    ])
++    expect(view.rows).toEqual([
++      { name: "Pied Piper", value: "920.00" },
++      { name: "Hooli", value: "640.00" },
++      { name: "Wayne Enterprises", value: "330.00" },
++      { name: "Acme Corporation", value: "270.00" },
++      { name: "Globex", value: "200.00" },
++    ])
++  })
++
++  test("an amount's plain label names the figure, never the internal name", () => {
++    expect(booksAmountLabel({ what: "value", of: "books_total", value: "250.50", currency: "USD" })).toBe("Books total")
++    expect(booksAmountLabel({ what: "value", of: "start", value: "1000.00", currency: "USD" })).toBe("Start")
++    expect(booksAmountLabel({ what: "value", of: "", value: "2360.00", currency: "USD" })).toBe("Total")
++    expect(booksAmountLabel({ what: "row", of: "Pied Piper", value: "920.00", currency: "USD" })).toBe("Pied Piper")
++    expect(booksAmountLabel({ what: "total", of: "INV-2026-00001", value: "56.00", currency: "USD" })).toBe(
++      "Total (INV-2026-00001)",
++    )
++    expect(booksAmountLabel({ what: "open_value", of: "", value: "56.00", currency: "USD" })).toBe("Open value")
++  })
++
++  drawTest("read: a metric with rows shows its figures once", () => {
++    const card = draw(RECEIVABLES)
++
++    expect(card.querySelector('[data-slot="books-text"]')?.textContent).toContain("2360.00 USD")
++    // The asked box, then the returned rows: no amounts beside the rows.
++    expect(boxLines(card)).toEqual(["metric receivables", ...RECEIVABLE_ROWS])
++    // The total stands in the text only: no list line carries it again.
++    expect(boxLines(card).filter((line) => line.includes("2360.00"))).toEqual([])
++  })
++
++  drawTest("read: no internal amount label outside Details", () => {
++    const card = draw(RECEIVABLES)
++    const shown = aboveFold(card)
++
++    expect(shown).not.toContain("row (")
++    for (const line of boxLines(card)) {
++      const key = line.split(" ")[0]
++
++      expect(key).not.toBe("value")
++      expect(key).not.toBe("row")
++    }
++    // The folded block still holds the full JSON, amounts included.
++    const fold = card.querySelector('[data-slot="books-details-body"]')
++
++    expect(fold?.textContent).toContain('"what": "row"')
++  })
++
++  drawTest("read: an amounts-only read keeps its figures", () => {
++    const card = draw(EXPLAIN_DIFFERENCE, "books_explain_difference")
++
++    expect(boxLines(card)).toEqual([
++      "account 1100 Bank",
++      "statement Stmt 1",
++      "Start 1000.00 USD",
++      "Books total 250.50 USD",
++      "Statement total 240.50 USD",
++      "Closing 1240.50 USD",
++      "Difference -10.00 USD",
++    ])
++    expect(aboveFold(card)).not.toContain("value (")
++  })
++
++  drawTest("read: a table read shows its table once, with no amounts beside it", () => {
++    const card = draw(TABLE_READ, "books_list_transactions")
++
++    expect(card.querySelector('[data-slot="books-table"]')).not.toBeNull()
++    expect(boxLines(card)).toEqual([])
++    expect(aboveFold(card)).not.toContain("value (opening)")
++    expect(aboveFold(card)).not.toContain("value (closing)")
++  })
++
++  drawTest("read: a text-only read shows its text and no list", () => {
++    const card = draw(TEXT_ONLY, "books_list_plugins")
++
++    expect(card.querySelector('[data-slot="books-text"]')?.textContent).toBe("Nothing to list.")
++    expect(boxLines(card)).toEqual([])
++  })
++})
+diff --git a/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts b/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts
+index 48c9d03f33..27884d4469 100644
+--- a/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts
++++ b/packages/session-ui/src/tools/erpclaw-books-list-rows.test.ts
+@@ -198,13 +198,9 @@ describe("a list read", () => {
+     expect(tables).toHaveLength(1)
+     expect(head(tables[0])).toEqual(COLUMNS)
+     expect(bodyRows(tables[0])).toEqual(SHORT_CELLS)
+-    // No row drew as "— —": the two-column lines are what was asked and the
+-    // amounts, as before.
+-    expect(boxLines(card)).toEqual([
+-      'period {"kind":"from_to","start":"2026-11-15","end":"2026-11-15"}',
+-      "value (opening) 0.00 USD",
+-      "value (closing) 0.00 USD",
+-    ])
++    // No row drew as "— —": the two-column lines are only what was asked; the
++    // table carries the figures, so no amounts render beside it.
++    expect(boxLines(card)).toEqual(['period {"kind":"from_to","start":"2026-11-15","end":"2026-11-15"}'])
+     expect(boxLines(card)).not.toContain("— —")
+     for (const row of bodyRows(card)) expect(row.every((cell) => cell === "—")).toBe(false)
+     // A short list folds nothing; the Details fold stays as it was.
+@@ -283,11 +279,11 @@ describe("a read whose rows hold name and value", () => {
+     ])
+   })
+ 
+-  drawTest("draws as today: two-column lines, then the amounts, and no table", () => {
++  drawTest("draws its rows once: two-column lines and no table", () => {
+     const card = draw(METRIC)
+ 
+     expect(card.querySelector('[data-slot="books-table"]')).toBeNull()
+     expect(card.querySelector('[data-slot="books-list"]')).toBeNull()
+-    expect(boxLines(card)).toEqual(["metric receivables", "Wayne Enterprises 330.00", "Hooli 135.00", "value 585.00 USD"])
++    expect(boxLines(card)).toEqual(["metric receivables", "Wayne Enterprises 330.00", "Hooli 135.00"])
+   })
+ })
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+index ac705ebcab..80b5d4af25 100644
+--- a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
++++ b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+@@ -7,6 +7,7 @@ import type { ToolProps } from "./tool-renderer"
+ import {
+   booksActionName,
+   booksActionTitle,
++  booksAmountLabel,
+   dispatchBooksChoice,
+   parseBooksResult,
+   splitListRows,
+@@ -195,13 +196,20 @@ function DetailsFold(props: { details: string }) {
+ 
+ function ReadCard(props: { view: Extract<BooksResultView, { kind: "read" }> }) {
+   const view = () => props.view
+-  const returned = () => [
+-    ...view().rows.map((row) => ({ key: row.name, value: row.value })),
+-    ...view().amounts.map((amount) => ({
+-      key: amount.of === "" ? amount.what : `${amount.what} (${amount.of})`,
++  // ERPClaw: each figure shows once above the fold: the text and one list.
++  // Rows or a table carry the figures, so the amounts do not render beside
++  // them (the text already states every amount); a read with amounts and no
++  // rows or table keeps its figures, each under its plain label.
++  const returned = () => {
++    if (view().table !== null || view().rows.length > 0) {
++      return view().rows.map((row) => ({ key: row.name, value: row.value }))
++    }
++
++    return view().amounts.map((amount) => ({
++      key: booksAmountLabel(amount),
+       value: amount.currency === "" ? amount.value : `${amount.value} ${amount.currency}`,
+-    })),
+-  ]
++    }))
++  }
+ 
+   return (
+     <div data-component="erpclaw-books-result" data-kind="read" style={frame("#d8c690", "rgba(216,198,144,0.25)")}>
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results.ts b/packages/session-ui/src/tools/erpclaw-books-results.ts
+index 85d649b385..2043f23569 100644
+--- a/packages/session-ui/src/tools/erpclaw-books-results.ts
++++ b/packages/session-ui/src/tools/erpclaw-books-results.ts
+@@ -53,6 +53,29 @@ export type BooksTable = { columns: string[]; rows: string[][] }
+ export type BooksAmount = { what: string; of: string; value: string; currency: string }
+ export type BooksChoice = { label: string }
+ 
++// ERPClaw: the plain label of one amount, for a read that shows its amounts
++// and no rows. The amount's internal names never show: when the amount names
++// what it is a figure of, that name alone is the label; the two names that
++// only say "the headline figure" and "one row of the data" give the figure
++// itself; every other name reads as plain words.
++function plainWords(value: string): string {
++  const words = value.replaceAll("_", " ")
++
++  return words.slice(0, 1).toUpperCase() + words.slice(1)
++}
++
++export function booksAmountLabel(amount: BooksAmount): string {
++  if (amount.of !== "") {
++    return amount.what === "value" || amount.what === "row"
++      ? plainWords(amount.of)
++      : `${plainWords(amount.what)} (${plainWords(amount.of)})`
++  }
++  if (amount.what === "value") return "Total"
++  if (amount.what === "row") return "Amount"
++
++  return plainWords(amount.what)
++}
++
+ export type BooksResultView =
+   | { kind: "empty" }
+   | {

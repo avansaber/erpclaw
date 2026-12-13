@@ -22,6 +22,10 @@ NAME = "update_email_sender"
 # sender card says so, for the preview cannot know who prepares it; the page
 # and the waiting list then show such a card as not approvable.
 ONLY_OWNER = "Only the owner can approve this, and only on a card the owner prepared."
+# The submission port with STARTTLS, the usual pair; port 465 is the one that speaks TLS from the start.
+STANDARD_PORT, STANDARD_SECURITY = 587, "starttls"
+TLS_PORT = 465
+LEAVE_OUT = "Leave this out unless the person names it; the books use "
 _LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _LOCAL = re.compile(r"[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-zA-Z0-9!#$%&'*+/=?^_`{|}~-]+)*")
 
@@ -60,13 +64,20 @@ class UpdateEmailSender(Input):
     # Reject CR/LF before any whitespace normalization could hide them.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     # Match core's frozen outbox header columns before approving settings.
-    from_address: str = Field(min_length=3, max_length=200)
-    display_name: str = Field(max_length=200)
-    smtp_host: str = Field(min_length=1, max_length=253)
-    port: int = Field(strict=True, ge=1, le=65535)
-    security: Literal["starttls", "tls"]
-    username: str = Field(min_length=1, max_length=200)
-    reply_to: str | None = Field(default=None, max_length=200)
+    from_address: str = Field(min_length=3, max_length=200,
+                              description="The email address mail is sent from, e.g. books@example.com.")
+    display_name: str | None = Field(default=None, max_length=200, description=(
+        "The name shown beside the from address. " + LEAVE_OUT + "the company name."))
+    smtp_host: str = Field(min_length=1, max_length=253,
+                           description="The host name of the mail server that sends the mail, e.g. smtp.example.com.")
+    port: int | None = Field(default=None, strict=True, ge=1, le=65535, description=(
+        "The mail server's port. " + LEAVE_OUT + "587, or 465 when security is tls."))
+    security: Literal["starttls", "tls"] | None = Field(default=None, description=(
+        "starttls or tls. " + LEAVE_OUT + "starttls, or tls when the port is 465."))
+    username: str | None = Field(default=None, min_length=1, max_length=200, description=(
+        "The login name on the mail server. " + LEAVE_OUT + "the from address."))
+    reply_to: str | None = Field(default=None, max_length=200,
+                                 description="The address replies go to, only if the person named one.")
 
     @field_validator("from_address", "reply_to")
     @classmethod
@@ -105,19 +116,54 @@ def message_sender(ctx: Ctx) -> SenderSnapshot:
                           ("email_sender", row["id"]))
 
 
+def _settings(ctx: Ctx, inp: UpdateEmailSender) -> tuple[dict, list[dict]]:
+    """The settings the card shows and the commit stores: each value sent as sent, and each one left out filled
+    in, with why. Port and security follow each other when only one is sent."""
+    values = inp.model_dump()
+    filled = []
+    if inp.port is None:
+        values["port"] = TLS_PORT if inp.security == "tls" else STANDARD_PORT
+        if inp.security == "tls":
+            filled.append({"field": "port", "value": str(TLS_PORT), "why": "security",
+                           "text": f"{TLS_PORT}: you did not send port, and tls uses port {TLS_PORT}."})
+        else:
+            filled.append({"field": "port", "value": str(STANDARD_PORT), "why": "standard",
+                           "text": f"{STANDARD_PORT}: you did not send port, and the standard value is "
+                                   f"{STANDARD_PORT}."})
+    if inp.security is None:
+        values["security"] = "tls" if inp.port == TLS_PORT else STANDARD_SECURITY
+        if inp.port == TLS_PORT:
+            filled.append({"field": "security", "value": "tls", "why": "port",
+                           "text": f"tls: you did not send security, and port {TLS_PORT} uses tls."})
+        else:
+            filled.append({"field": "security", "value": STANDARD_SECURITY, "why": "standard",
+                           "text": f"{STANDARD_SECURITY}: you did not send security, and the standard value is "
+                                   f"{STANDARD_SECURITY}."})
+    if inp.display_name is None:
+        values["display_name"] = ctx.company_name
+        filled.append({"field": "display_name", "value": ctx.company_name, "why": "company_name",
+                       "text": f"{ctx.company_name}: you did not send display_name, so the company name is used."})
+    if inp.username is None:
+        values["username"] = inp.from_address
+        filled.append({"field": "username", "value": inp.from_address, "why": "from_address",
+                       "text": f"{inp.from_address}: you did not send username, so the from address is used."})
+    return values, filled
+
+
 def preview_sender(ctx: Ctx, inp: UpdateEmailSender) -> Preview:
     # Read through the same company-scoped read interface as the connector.
     old = sender_row(ctx)
+    values, filled = _settings(ctx, inp)
     lines = [
-        ("From address", inp.from_address), ("Display name", inp.display_name),
-        ("SMTP host", inp.smtp_host), ("Port", str(inp.port)), ("Security", inp.security),
-        ("Username", inp.username), ("Reply-To", inp.reply_to or "Not set"),
+        ("From address", values["from_address"]), ("Display name", values["display_name"]),
+        ("SMTP host", values["smtp_host"]), ("Port", str(values["port"])), ("Security", values["security"]),
+        ("Username", values["username"]), ("Reply-To", values["reply_to"] or "Not set"),
         ("Password", "set" if smtp.company_password(ctx.company_id) else "not set"),
     ]
-    if old is not None and (old["smtp_host"] != inp.smtp_host or old["username"] != inp.username):
+    if old is not None and (old["smtp_host"] != values["smtp_host"] or old["username"] != values["username"]):
         lines.append(("Password after save",
                       "Cleared because the host or user changed. Enter it again."))
-    card = Card("Update email sender", lines, [], warnings=[ONLY_OWNER], currency=ctx.currency)
+    card = Card("Update email sender", lines, [], warnings=[ONLY_OWNER], currency=ctx.currency, filled_in=filled)
     return Preview(card, approvals.digest(card.as_dict()))
 
 
@@ -140,7 +186,7 @@ def commit_sender(ctx: Ctx, inp: UpdateEmailSender, key: str) -> Result:
     owner = principals.owner(ctx.conn)
     if owner["disabled"] or card["principal_id"] != owner["id"] or card["approved_by"] != owner["id"]:
         raise Refusal("Only the owner may change email sender settings.", "forbidden")
-    values = UpdateEmailSender.model_validate(inp.model_dump()).model_dump()
+    values, _filled = _settings(ctx, UpdateEmailSender.model_validate(inp.model_dump()))
     old = ctx.conn.execute(select(tables.email_sender).where(
         tables.email_sender.c.company_id == ctx.company_id)).mappings().first()
     old = dict(old) if old else None

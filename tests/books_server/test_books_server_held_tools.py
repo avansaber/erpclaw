@@ -26,7 +26,7 @@ from test_books_server_helpers import (Notes, build_open, changed, meta, newest_
                                        pictures, tool_payload, wait_for)
 
 HELD = "add_customer"
-HELD_LINE = "That tool is not part of this release."
+HELD_LINE = "That tool is not offered here; nothing was done."
 LIST_CHANGED = "notifications/tools/list_changed"
 LINE = re.compile(r"^(?P<area>[a-z_]+)(?: \((?P<purpose>.*)\))?: (?P<tools>.+)$")
 

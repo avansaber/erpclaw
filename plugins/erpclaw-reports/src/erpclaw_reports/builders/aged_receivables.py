@@ -4,7 +4,7 @@ Every figure is books money: an invoice in another currency counts at its open
 amount in the books (its own figure is named beside it), so the total is what
 the receivable account holds. The open amounts are those of the date asked,
 from what was posted on or before it; a payment's unallocated credit is a row
-of its own (ERPNext's accounts receivable report).
+of its own.
 """
 from __future__ import annotations
 
@@ -58,6 +58,37 @@ def _own_figure(ctx: Ctx, row: dict) -> dict:
     return {"transaction_currency": currency, "transaction_outstanding": format(quantize(own, currency), "f"),
             "_own_shown": f"{fmt(own, currency)} {currency}"}
 
+
+
+# The exchange revaluation's two voucher types: home-currency lines on the receivable or payable with the party,
+# the run on a period's last day and its mirror the next day. Each run number is one row per party while it stands.
+REVALUATION_TYPES = ("currency_revaluation", "currency_revaluation_undo")
+
+
+def revaluation_balances(ctx: Ctx, side: str, as_of: dt.date, party_id: str | None = None) -> list[dict]:
+    """Each party's unreversed revaluation balance on the date, per run number, from the core ledger lines on the
+    accounts of `side` ("receivable" or "payable"): what is owed, positive on either side, with the run's date. A run
+    whose reversal is dated on or before the date nets to zero and is left out."""
+    e, p, a = m.ledger_entry, m.posting, m.account
+    q = (select(p.c.voucher_id, p.c.voucher_type, p.c.posting_date, e.c.party_id, m.party.c.name,
+                e.c.functional_debit, e.c.functional_credit)
+         .select_from(e.join(p, (p.c.id == e.c.posting_id) & (p.c.company_id == e.c.company_id))
+                      .join(a, (a.c.id == e.c.account_id) & (a.c.company_id == e.c.company_id))
+                      .join(m.party, (m.party.c.id == e.c.party_id) & (m.party.c.company_id == e.c.company_id)))
+         .where(e.c.company_id == ctx.company_id, a.c.account_type == side, e.c.party_id.is_not(None),
+                p.c.voucher_type.in_(REVALUATION_TYPES), p.c.posting_date <= as_of))
+    if party_id is not None:
+        q = q.where(e.c.party_id == party_id)
+    runs: dict[tuple[str, str], dict] = {}
+    for row in ctx.conn.execute(q).mappings():
+        net = to_decimal(row["functional_debit"]) - to_decimal(row["functional_credit"])
+        got = runs.setdefault((row["voucher_id"], row["party_id"]), {
+            "number": row["voucher_id"], "party": row["name"], "date": None, "balance": ZERO})
+        got["balance"] += net if side == "receivable" else -net
+        if row["voucher_type"] == REVALUATION_TYPES[0]:
+            got["date"] = row["posting_date"]
+    return sorted((r for r in runs.values() if r["balance"] != 0 and r["date"] is not None),
+                  key=lambda r: (r["date"], r["number"], r["party"]))
 
 def build(ctx: Ctx, inp) -> Result:
     if inp.period is not None:
@@ -169,6 +200,21 @@ def build(ctx: Ctx, inp) -> Result:
                 "bucket": _bucket(age),
             }
         )
+    for row in revaluation_balances(ctx, "receivable", as_of, customer_id):
+        # What an exchange revaluation still adds on the date, aged from the revaluation's date.
+        age = (as_of - row["date"]).days
+        items.append(
+            {
+                "customer": row["party"],
+                "invoice": row["number"],
+                "posting_date": row["date"],
+                "due_date": row["date"],
+                "age_days": age,
+                "outstanding": row["balance"],
+                "bucket": _bucket(age),
+                "kind": "revaluation",
+            }
+        )
 
     if not items:
         text = shared.zero_text()
@@ -241,6 +287,12 @@ def build(ctx: Ctx, inp) -> Result:
         figures.append(out_shown)
         if "transaction_currency" in it:
             out_shown = f"{out_shown} ({it['_own_shown']})"
+        if it.get("kind") == "revaluation":
+            lines.append(
+                f"  {it['customer']}  {it['invoice']}  exchange revaluation of {it['posting_date']:%d %b %Y}  "
+                f"{out_shown}  {LABELS[it['bucket']]}"
+            )
+            continue
         if it.get("kind") == "unallocated_credit":
             lines.append(
                 f"  {it['customer']}  {it['invoice']}  unallocated credit from {it['posting_date']:%d %b %Y}  "

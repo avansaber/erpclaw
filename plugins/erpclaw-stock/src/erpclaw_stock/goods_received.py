@@ -939,7 +939,8 @@ class GoodsReceivedInput(ContractInput):
     warehouse: str | None = Field(
         default=None, max_length=140, description="The destination warehouse only if the owner named one.")
     settlement: str | None = Field(
-        default=None, description="Whether the goods were paid_now or are still_owed.")
+        default=None, description="Whether the goods were paid_now or are still_owed. Leave this out unless the "
+                                  "person names it; the books use paid_now when paid_from is sent, else still_owed.")
     paid_from: str | None = Field(
         default=None, max_length=200, description="The account named by the owner if paid now.")
 
@@ -952,7 +953,9 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
             raise Refusal(say("supplier_missing_for_payment", name=inp.supplier), "supplier_unknown") from None
         raise
     warehouse = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
-    bank = payables.paying_account(ctx, inp.paid_from)["id"] if inp.paid_from or inp.settlement == "paid_now" else None
+    bank_row = payables.paying_account(ctx, inp.paid_from, field="paid_from") \
+        if inp.paid_from or inp.settlement == "paid_now" else None
+    bank = bank_row["id"] if bank_row is not None else None
     lines = []
     for n, line in enumerate(inp.lines):
         scan = (line.scan or "").strip() or None
@@ -985,7 +988,23 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
                        "text": f"{iso}: you did not send date, so today is used."})
     if inp.warehouse is None:
         filled.append({"field": "warehouse", "value": "", "why": "only_one", "text": ""})
-    return GoodsReceived(supplier["id"], tuple(lines), inp.date or ctx.today, inp.settlement, bank, tuple(filled))
+    # A paying account named means the goods were paid; with none, the supplier is owed.
+    settlement = inp.settlement
+    if settlement is None and inp.paid_from:
+        settlement = "paid_now"
+        filled.append({"field": "settlement", "value": settlement, "why": "paid_from",
+                       "text": "paid_now: you did not send settlement, and you sent paid_from, so the goods are "
+                               "paid now."})
+    elif settlement is None:
+        settlement = "still_owed"
+        filled.append({"field": "settlement", "value": settlement, "why": "no_paid_from",
+                       "text": "still_owed: you did not send settlement or paid_from, so the goods are owed to "
+                               "the supplier."})
+    if bank_row is not None and "Read_as" in bank_row:
+        filled.append({"field": "paid_from",
+                       "value": f"{bank_row['number']} {bank_row['name']}",
+                       "why": "read_as", "text": bank_row["Read_as"]})
+    return GoodsReceived(supplier["id"], tuple(lines), inp.date or ctx.today, settlement, bank, tuple(filled))
 
 
 def preview(ctx: Ctx, inp: GoodsReceivedInput) -> Preview:

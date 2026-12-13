@@ -4,7 +4,9 @@ A provider is available when ``PROVIDER_MODULES`` holds its ``<name>_links`` and
 ``<name>_reads`` modules, so a later provider adds its two files and one line
 there. A links module has ``create(ctx, row)``,
 ``switch_off(ctx, provider_link_id)`` and, when it can list its links,
-``find_links(ctx)``; it may have ``CARD_WORDS``, a line for the pay link card.
+``find_links(ctx)``; it may have ``CARD_WORDS``, a line for the pay link card,
+and ``check_amount(amount, currency)``, which refuses an amount the provider
+cannot take.
 """
 from __future__ import annotations
 
@@ -37,7 +39,7 @@ def _known(provider: str) -> str:
 
 def _modules(provider: str) -> tuple:
     if not available(provider):
-        raise ValueError(f"provider {provider!r} has no modules in this version")
+        raise ValueError(f"provider {provider!r} has no modules in this package")
     return PROVIDER_MODULES[provider]
 
 

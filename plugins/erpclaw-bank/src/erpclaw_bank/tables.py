@@ -116,9 +116,10 @@ statement_line = Table(
 )
 
 statement.info["owner"] = "bank"
-statement.info["runtime"] = Runtime(insert=True, update=("status", "line_count", "total_amount", "statement_date"))
+statement.info["runtime"] = Runtime(insert=True, update=("status", "line_count", "total_amount", "statement_date"),
+                                       delete=True)
 statement_line.info["owner"] = "bank"
-statement_line.info["runtime"] = Runtime(insert=True, update=("status",))
+statement_line.info["runtime"] = Runtime(insert=True, update=("status",), delete=True)
 
 link = Table(
     "bank_line_link", metadata,

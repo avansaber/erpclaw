@@ -1051,17 +1051,52 @@ def test_a_session_on_the_database_at_the_publication_rename_is_restores_refusal
         _drop_stagings()
 
 
-def test_cleanup_never_lists_a_live_restore(books, tmp_path, monkeypatch):
-    bk.backup(books, tmp_path / "b")
-    seen = []
+def _mark_of(name: str) -> str:
+    admin = create_engine(ADMIN, poolclass=NullPool)
+    try:
+        with admin.connect() as c:
+            return c.exec_driver_sql("SELECT shobj_description(oid, 'pg_database') FROM pg_database "
+                                     "WHERE datname = %(n)s", {"n": name}).scalar() or ""
+    finally:
+        admin.dispose()
 
-    def look(step, **kw):
-        if step == "inserted":
+
+def _ps_after_a_clock_step(real_run):
+    """`ps` as it answers once the wall clock has been stepped one second ahead (a time sync): it prints a process's
+    start as the boot time plus the ticks since boot, and the kernel works the boot time out from the wall clock, so
+    the same running process shows a start one second later."""
+    def run(argv, *args, **kwargs):
+        if list(argv[:3]) != ["ps", "-o", "lstart="]:
+            return real_run(argv, *args, **kwargs)
+        out = real_run(argv, *args, **{**kwargs, "env": {**os.environ, "LC_ALL": "C"}})
+        if out.returncode != 0 or not out.stdout.strip():
+            return out
+        shown = datetime.strptime(out.stdout.strip(), "%a %b %d %H:%M:%S %Y") + timedelta(seconds=1)
+        return subprocess.CompletedProcess(argv, 0, shown.strftime("%a %b %d %H:%M:%S %Y") + "\n", "")
+    return run
+
+
+def test_cleanup_never_lists_a_live_restore(books, tmp_path, monkeypatch):
+    """The cleanup looks while the restore runs, at its live mark: the restore marked its staging when it made it,
+    and has inserted the books since. Its own staging is not stale, and stays so after a step of the wall clock
+    between the mark and the look."""
+    bk.backup(books, tmp_path / "b")
+    seen, marks = [], []
+
+    def look(step, stage=None, **kw):
+        if step != "inserted":
+            return
+        marks.append(_mark_of(stage.name))  # the restore's live mark, read where cleanup reads it
+        seen.append(bk.stale_stagings(PG_URL))
+        with monkeypatch.context() as m:
+            m.setattr(bk.subprocess, "run", _ps_after_a_clock_step(subprocess.run))
             seen.append(bk.stale_stagings(PG_URL))
 
     monkeypatch.setattr(bk, "_HOOK", look)
     _restored(tmp_path / "b")
-    assert seen == [[]]  # its own staging, alive, is not stale
+    assert len(marks) == 1 and marks[0].startswith(bk.PG_MARKER + " "), marks
+    assert marks[0].split(" ")[3] == str(os.getpid()), marks  # this process's restore
+    assert seen == [[], []]  # its own staging, alive, is not stale: not at the mark, not after the clock step
 
 
 # --- the CLI -------------------------------------------------------------------------

@@ -414,7 +414,7 @@ def commit_reversal(ctx: Ctx,request: ReverseSupplierPayment,operation_key: str)
         changed=ctx.conn.execute(supplier_payable.update().where(*where)
             .values(outstanding=release.after,functional_outstanding=functional_after,status="open"))
         if changed.rowcount!=1: raise Refusal("A delivery changed during the reversal; nothing was saved.","conflict")
-    # The reversed voucher leaves every bank line link, as ERPNext does on cancel. A host without the bank
+    # The reversed voucher leaves every bank line link: its lines can be matched again. A host without the bank
     # plugin skips this (no bank code, no bank links); books with the bank plugin off refuse plugin_not_enabled.
     # Deletes happen only inside an approved reversal: a direct call outside a commit unlinks nothing.
     from .plugins import REGISTRY,call_service

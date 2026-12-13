@@ -266,11 +266,11 @@ index 0000000000..d35067cfc5
 +  test("any other key shows the failed sentence", async () => {
 +    const fetchBooks: BooksFetch = async () => Response.json({ error: "forged_request" }, { status: 403 })
 +    const result = booksSignIn.show(fetchBooks)
-+    submitSignIn("Alex", "t499-other-key-code")
++    submitSignIn("Alex", "other-key-code")
 +    await tick()
 +    expect(alertText()).toBe(FAILED_LINE)
 +    for (const key of RAW_KEYS) expect(alertText()).not.toContain(key)
-+    expect(alertText()).not.toContain("t499-other-key-code")
++    expect(alertText()).not.toContain("other-key-code")
 +    closeSignIn()
 +    expect(await result).toBe(false)
 +  })

@@ -254,6 +254,7 @@ class SetupBooks(Books):
             "operation_key": proposal.operation_key, "expires_at": pending["expires_at"],
             "decided_at": None, "approved_by": None, "approver_grants_version": None,
             "decision_json": None, "request_card_token": None,
+            "parked": False,  # the owner's own card waits for no other person
         }
         assert pending == expected_pending
         bookdiff.assert_changes(before, self.proposed_snapshot, {"approval": {"added": [expected_pending]}})

@@ -109,17 +109,21 @@ def _next_action(code, raw):
 
 
 def _refusal(action, code: str, text: str, field=None, choices_raw=None,
-             options=None, next_raw=None) -> dict:
-    return {"kind": "refusal", "action": action, "code": code, "field": field,
-            "text": text, "choices": _choices(field, choices_raw, options),
-            "next_action": _next_action(code, next_raw)}
+             options=None, next_raw=None, next_fields=None) -> dict:
+    """The refusal answer; next_fields, the fields its next action takes, only when the refusal names them."""
+    out = {"kind": "refusal", "action": action, "code": code, "field": field,
+           "text": text, "choices": _choices(field, choices_raw, options),
+           "next_action": _next_action(code, next_raw)}
+    if next_fields is not None:
+        out["next_fields"] = next_fields
+    return out
 
 
 def _refusal_from_parts(action, code: str, text: str, data: dict, options) -> dict:
     data = data or {}
     return _refusal(action, code, text, field=data.get("field"),
                     choices_raw=data.get("choices"), options=options,
-                    next_raw=data.get("next_action"))
+                    next_raw=data.get("next_action"), next_fields=data.get("next_fields"))
 
 
 # Never a tool of the model: the door neither lists nor runs it.
@@ -149,8 +153,9 @@ def _refusal_from_raised(engine, action, error: Refusal, principal, contract=Non
     if error.code == "planned":
         return _nothing_fits_action(engine, action, principal)
     if error.code == "plugin_not_enabled":
-        name = (contract.plugin if contract is not None
-                else plugins.REGISTRY.contract_plugin.get(action))
+        # the plugin that is off, when the refusal names it (a service or report of another plugin); else the action's
+        name = error.data.get("plugin") or (contract.plugin if contract is not None
+                                            else plugins.REGISTRY.contract_plugin.get(action))
         return _switch_on_action(action, name)
     return _refusal_from_parts(action, error.code, error.message, error.data, error.options)
 
@@ -178,6 +183,7 @@ def _card_result(engine, approval_id: str, digest: str, action: str, card: dict,
         except Refusal:
             prepared_by = row["principal_id"]
         prepared_at = _utc_stamp(row["created_at"])
+        expires_at = _utc_stamp(row["expires_at"])
     amounts = card.get("amounts") or []
     rows = [{"label": label, "value": value,
              "amounts": [a["value"] for a in amounts
@@ -189,12 +195,14 @@ def _card_result(engine, approval_id: str, digest: str, action: str, card: dict,
         books.append({"text": text, "amount": hit[0] if hit else None})
     out = {"kind": "card", "card_id": approval_id, "digest": digest, "action": action,
            "approvable": approvable, "replaces": replaces, "prepared_by": prepared_by,
-           "prepared_at": prepared_at, "fields": fields,
+           "prepared_at": prepared_at, "expires_at": expires_at, "fields": fields,
            "filled_in": list(card.get("filled_in") or []), "title": card.get("title"),
            "currency": card.get("currency"), "rows": rows, "books": books,
            "warnings": list(card.get("warnings") or []), "footer": card.get("footer")}
     if "business_date" in card:
         out["business_date"] = card["business_date"]
+    if isinstance(card.get("photo"), dict):
+        out["photo"] = dict(card["photo"])
     return out
 
 
@@ -467,11 +475,12 @@ def expire(engine, card_id: str, principal=None) -> dict:
     if found is None:
         return _refusal(None, "no_card", "That approval card does not exist.")
     action = found[0]["contract"]
+    gone = approvals.expired_text(bool(found[0].get("parked")))  # the card's own life
     try:
         status = approvals._touch(engine, found[0])
         if status == "expired":
             return {"kind": "expired", "card_id": card_id, "action": action,
-                    "text": approvals.GONE["expired"]}
+                    "text": gone}
         if status != "pending":
             outcome = approvals.Outcome(
                 status, approvals.GONE.get(status, f"That card is {status}."),
@@ -480,14 +489,14 @@ def expire(engine, card_id: str, principal=None) -> dict:
         with engine.begin() as conn:
             done = approvals._end(
                 conn, card_id, "expired",
-                approvals._decision("expired", approvals.GONE["expired"]))
+                approvals._decision("expired", gone))
         if not done:
             return _refusal_from_outcome(
                 action, approvals.Outcome(
                     "unknown", "That card is no longer waiting for a decision.",
                     card_id))
         return {"kind": "expired", "card_id": card_id, "action": action,
-                "text": approvals.GONE["expired"]}
+                "text": gone}
     except Refusal as error:
         return _refusal_from_raised(engine, action, error, principal)
     except ValidationError as error:

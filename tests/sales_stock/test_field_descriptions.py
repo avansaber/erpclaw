@@ -19,8 +19,8 @@ from erpclaw_core.plugins import REGISTRY, load_plugins
 
 F9_INVOICE = ("Invoice number, only if the owner named one. Never look one up to fill this. When the "
               "owner said oldest, set oldest_first and leave this out.")
-F12_RATE = ("The stated unit rate in company currency as decimal text, for example 120.00; "
-            "leave out when the owner named no price.")
+F12_RATE = ("Only when the owner said a price: that unit price, as decimal text, "
+            "e.g. 120.00. Else leave it out; the item's own price is used.")
 
 
 def _offered_parameters(action):

@@ -140,12 +140,16 @@ def test_close_refuses_in_engine_order(books, owner):
     assert refused["text"] == "The retained earnings account must be an equity account, not a group and not frozen."
 
 
-def test_close_refuses_a_frozen_balance_with_the_engine_sentence(books, owner):
+def test_close_posts_its_line_on_a_frozen_balance(books, owner):
     ready_2026(books)
     freeze_account(books, "6100")
-    refused = door.act(books, "close_year", {"year": 2026}, owner)
-    assert (refused["kind"], refused["code"]) == ("refusal", "frozen_account"), refused
-    assert refused["text"] == "6100 Rent is frozen and has a balance; the year cannot close past it."
+    card = door.act(books, "close_year", {"year": 2026}, owner)
+    assert card["kind"] == "card", card
+    assert ("6100 Rent: credit 30,000.00", "30000.00") in [(book["text"], book["amount"]) for book in card["books"]]
+    posted = door.approve(books, card["card_id"], card["digest"], owner)
+    assert posted["kind"] == "posted", posted
+    assert ("6100", "credit", "30000.00", None) in [
+        (line["account"], line["side"], line["amount"], line["party"]) for line in posted["ledger"][0]["lines"]]
 
 
 def test_close_refuses_stock_mismatch(books, owner):

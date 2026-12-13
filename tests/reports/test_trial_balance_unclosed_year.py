@@ -3,8 +3,8 @@
 Income and expense open at this fiscal year's start (the year cut); balance-sheet accounts open
 with everything before the period. When an earlier year is not closed, its profit or loss stays out of the
 income and expense openings while its other side stays in the balance-sheet openings, so closing debits and
-closing credits differ by exactly that profit or loss. ERPNext shows its trial balance then
-(`trial_balance.py:446-474`); so does this one, with one line that names the year not closed. A difference
+closing credits differ by exactly that profit or loss. The trial balance still shows then, with one line
+that names the year not closed. A difference
 the unclosed year does not explain still refuses `trial_balance_off`.
 """
 from __future__ import annotations

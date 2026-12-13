@@ -71,16 +71,18 @@ def _price_question(ctx: Ctx, args: dict) -> tuple[str, list[str]]:
 
 class AddItem(Input):
     name: Annotated[str, _mark("text")] = Field(
-        min_length=1, max_length=200, description="The item's name.")
+        min_length=1, max_length=200, description="The item's name exactly as the owner said it.")
     unit: Annotated[str | None, _mark("text")] = Field(
         default=None, min_length=1, max_length=20,
-        description="The unit it is sold in, e.g. each, hour, meter.")
+        description=("Leave this out when the owner did not say a unit. "
+                     "Else the unit it is sold in, e.g. each, hour, meter."))
     price: Annotated[Price | None, _mark("figure", ask=_price_question)] = Field(
         default=None, description="The selling price as exact decimal text, e.g. 25.00.")
     kind: Literal["service", "stock"] | None = Field(
-        default=None, description="service or stock.")
+        default=None, description="Leave this out when the owner did not say. Else service or stock.")
     valuation_method: Literal["fifo", "moving_average"] | None = Field(
-        default=None, description="fifo or moving_average, required for stock.")
+        default=None, description="fifo or moving_average, for goods kept in stock. Leave this out unless the "
+                                  "person names it; the books use moving_average.")
     warehouse: str | None = Field(
         default=None, max_length=200, description="The warehouse name as stored.")
     inventory_account: str | None = Field(
@@ -289,9 +291,23 @@ def item_stock_plan(ctx: Ctx, inp: AddItem, *, caller: str) -> dict | None:
     return {"warehouse": chosen, "create": create, "method": checked["method"], "read_set": read_set}
 
 
+# The valuation method a stock item takes when none is sent: the books keep no default method of their own.
+STANDARD_METHOD = "moving_average"
+
+
+def _with_method(inp: AddItem) -> AddItem:
+    """The card's input with a stock item's missing valuation method filled in with the standard one. A service
+    item gains none, so the stock-only check still sees only what was sent."""
+    kind, _unit = _item_kind_unit(inp)
+    if kind != "stock" or inp.valuation_method is not None:
+        return inp
+    return inp.model_copy(update={"valuation_method": STANDARD_METHOD})
+
+
 def _item_stock_plan(ctx: Ctx, inp: AddItem) -> dict | None:
-    """The core card's own stock plan, kept for the re-export in core_contracts."""
-    return item_stock_plan(ctx, inp, caller="core")
+    """The core card's own stock plan, kept for the re-export in core_contracts: a missing valuation method
+    takes the standard one, which the card lists under filled_in."""
+    return item_stock_plan(ctx, _with_method(inp), caller="core")
 
 
 def preview_add_item(ctx: Ctx, inp: AddItem) -> Preview:
@@ -343,6 +359,10 @@ def preview_add_item(ctx: Ctx, inp: AddItem) -> Preview:
     if inp.kind is None:
         sh.filled("kind", kind, "standard",
                   f"{kind}: you did not send kind, and the standard value is {kind}.")
+    if stock is not None and inp.valuation_method is None:
+        sh.filled("valuation_method", stock["method"], "standard",
+                  f"{stock['method']}: you did not send valuation_method, and the standard value is "
+                  f"{stock['method']}.")
     if stock is not None and inp.warehouse is None:
         name = stock["create"]["name"] if stock["create"] else stock["warehouse"]["name"]
         sh.filled("warehouse", name, "only_one",
@@ -847,7 +867,7 @@ ADD_ITEM = WriteContract("add_item", "core", "write",
               "Add a new item with a name, unit and selling price.",
               AddItem, preview=preview_add_item, commit=commit_add_item,
               find_by_operation_key=_committed, read_set=read_set_add_item,
-              plain="add items", planned_name="adding an item", moves_money=True,
+              plain="add items", planned_name="adding an item", moves_money=False,
               amounts=("rate",),
               no_date_reason={"en": "adding an item posts nothing."})
 

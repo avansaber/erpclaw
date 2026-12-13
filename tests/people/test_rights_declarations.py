@@ -42,7 +42,10 @@ def test_undo_actions_are_todays_eight():
                                          "reverse_tax_payment", "cancel_bill",
                                          "cancel_sales_order", "cancel_purchase_order", "cancel_purchase_receipt",
                                          "return_to_supplier",
-                                         "record_supplier_credit"})
+                                         "record_supplier_credit", "reverse_landed_cost",
+                                         "reverse_credit_note", "reverse_discount", "reverse_write_off",
+                                         "reverse_refund",
+                                         "reverse_journal", "reverse_expense", "reverse_transfer"})
     for action in pr.UNDO_ACTIONS:
         assert pr.rights_to_approve(action) == ("approve", "post", "reverse")
 

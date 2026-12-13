@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import text
 
-from conftest import drop_everything
+from conftest import account_as_the_books_hold_it, drop_everything
 from erpclaw_core import ledger
 from erpclaw_core.common import Ctx, Refusal, today
 from erpclaw_core.migrate import upgrade
@@ -37,7 +37,8 @@ WORDS = {
 
 
 def older_company_ctx(conn):
-    # Read only columns present at revision 0010; company_ctx selects the current model.
+    # Read only columns present at revision 0010; company_ctx selects the current model. The lookups read the
+    # account table the same way, through account_as_the_books_hold_it.
     company = conn.execute(text("SELECT id, name, functional_currency FROM company WHERE id = 'c1'")).one()
     return Ctx(conn, company.id, company.name, company.functional_currency, today())
 
@@ -81,7 +82,7 @@ def test_each_older_account_gets_its_roots_side_and_nothing_else_changes(engine,
 def test_an_older_company_gets_no_new_account_and_each_new_role_refuses_in_words(engine, older):
     with engine.begin() as conn:
         upgrade(conn, "0010")  # Current lookup uses the pre-format-2 head, before the new refusal.
-    with engine.connect() as conn:
+    with engine.connect() as conn, account_as_the_books_hold_it(conn):
         ctx = older_company_ctx(conn)
         before = _rows(conn)
         for role, words in WORDS.items():
@@ -96,7 +97,7 @@ def test_an_older_frozen_role_account_still_refuses_as_frozen(engine, older):
     """4100 is frozen and the only income account: the lookup names it, as posting to it always did."""
     with engine.begin() as conn:
         upgrade(conn, "0010")  # Current lookup uses the pre-format-2 head, before the new refusal.
-    with engine.connect() as conn:
+    with engine.connect() as conn, account_as_the_books_hold_it(conn):
         with pytest.raises(Refusal) as e:
             ledger.account_by_type(older_company_ctx(conn), "income")
     assert (e.value.code, e.value.message) == ("frozen_account", "4100 Account 4100 is frozen.")

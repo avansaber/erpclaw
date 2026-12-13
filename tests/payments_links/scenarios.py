@@ -27,4 +27,16 @@ def make_pay_link(request, engine):
     return ({"invoice": number, "provider": "stripe"}, f"Make a Stripe pay link for {number}.")
 
 
-NO_MONEY_SCENARIOS = {"make_pay_link": make_pay_link}
+def close_pay_link(request, engine):
+    """A made Stripe pay link for a new open invoice, and Stripe confirming every request at the keyed transport."""
+    args, _ = make_pay_link(request, engine)
+    from erpclaw_core import door
+
+    owner = door.person(engine)
+    card = door.act(engine, "make_pay_link", dict(args), owner)
+    done = door.approve(engine, card["card_id"], card["digest"], owner)
+    assert done["kind"] == "posted" and done["data"]["state"] == "made", done
+    return ({"invoice": args["invoice"]}, f"Close the pay link of {args['invoice']}.")
+
+
+NO_MONEY_SCENARIOS = {"make_pay_link": make_pay_link, "close_pay_link": close_pay_link}

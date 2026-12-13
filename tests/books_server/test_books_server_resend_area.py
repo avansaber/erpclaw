@@ -25,5 +25,8 @@ def test_resend_message_loads_with_invoices():
     load_plugins()
     assert areas.area_of("resend_message") == "invoices"
     invoices = [tools for key, _purpose, tools in areas.AREAS if key == "invoices"][0]
-    assert invoices[-1] == "resend_message"
+    assert "resend_message" in invoices
+    # list_messages, then the four undo tools of the sales documents, in their tool places
+    assert list(invoices[-5:]) == ["list_messages", "reverse_credit_note", "reverse_discount", "reverse_write_off",
+                             "reverse_refund"]
     assert areas.group(["resend_message"]) == {"invoices": ["resend_message"]}

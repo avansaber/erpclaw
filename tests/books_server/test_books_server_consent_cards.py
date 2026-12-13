@@ -102,11 +102,11 @@ def test_every_consent_card_leads_with_the_decided_paragraph(real_books, route, 
         assert TEXT["unreviewed"] not in books
         if route == MUSE_ROUTE:
             assert books[1:] == [TEXT[k] for k in ("recipient", "sharing", "standard_training", "third_party",
-                                                   "guard", "undo", "private", "unknown_retention")]
+                                                   "photo", "guard", "undo", "private", "unknown_retention")]
             assert ["Details", "api.meta.ai, muse-spark-1.3, muse"] in [
                 [row["label"], row["value"]] for row in card.card["rows"]]
         else:
-            assert books[1:] == [TEXT[k] for k in ("guard", "undo", "private", "unknown_retention")]
+            assert books[1:] == [TEXT[k] for k in ("photo", "guard", "undo", "private", "unknown_retention")]
 
     asyncio.run(scenario())
 

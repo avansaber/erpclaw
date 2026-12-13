@@ -1,2 +1,2 @@
-# The settings this release holds back: one <tool>.<field> a line, then the setting in words. Empty: every setting ships.
+# The settings this release holds back: one <tool>.<field> or <tool>.<list>.<field> (a field of each line of a list input) a line, then the setting in words. Empty: every setting ships.
 # 3.4 holds no setting back.

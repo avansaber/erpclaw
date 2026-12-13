@@ -81,7 +81,7 @@ def authenticate(conn: Connection, token: str | None) -> dict:
 def owner(conn: Connection) -> dict:
     row = conn.execute(select(m.principal).where(m.principal.c.name == OWNER)).mappings().first()
     if row is None:
-        raise Refusal("These books have no owner principal; run `erpclaw init`.", "no_owner")
+        raise Refusal("These books have no owner principal. The only tool is set_up_company.", "no_owner")
     return dict(row)
 
 

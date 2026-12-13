@@ -180,7 +180,7 @@ def test_configured_instructions_never_reach_the_model(tmp_path):
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=__import__("tests.books_standin", fromlist=["url"]).url(),
-            books_token="dummy-token-for-t451-test",
+            books_token="dummy-token",
             books_today="2026-11-15",
             trial_dir=trial_dir,
             settings=cfg,

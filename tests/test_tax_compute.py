@@ -159,7 +159,7 @@ def test_included_percent(consumer):
     assert out["by_tax"] == [{"tax": "VAT", "base": "100.00", "amount": "6.00"}]
 
 
-def test_odoo_two_included_taxes(consumer):
+def test_two_included_taxes_share_one_base(consumer):
     add_rate(consumer, name="VAT-0", rate="0", price_included=True)
     add_rate(consumer, name="VAT-8", rate="8", price_included=True)
     out = compute(consumer, {"customer_id": customer_id(consumer, "Hooli"), "document": "invoice",
@@ -173,7 +173,7 @@ def test_odoo_two_included_taxes(consumer):
         ("VAT-0", "115.19", "0.00"), ("VAT-8", "115.19", "9.21")]
 
 
-def test_tryton_supplier_bill(consumer):
+def test_supplier_bill_taxes_one_of_two_lines(consumer):
     add_rate(consumer, name="VAT", kind="purchase", rate="10")
     out = compute(consumer, {"document": "bill", "date": "2026-10-26",
                              "lines": [{"line": 1, "net": "100.00", "quantity": "5", "taxes": ["VAT"]},

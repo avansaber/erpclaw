@@ -1,7 +1,7 @@
 """A payout posts as a transfer; a later one stays pending; another currency waits.
 
-Through the door on made-up books: a payout that arrived posts Dr bank /
-Cr clearing, to the provider's payout account or to the card's named bank
+Through the door on made-up books: a payout that arrived and that Stripe can
+no longer fail (`ARRIVED`) posts Dr bank / Cr clearing, to the provider's payout account or to the card's named bank
 account. A payout that arrives later is pending, never posted. A payout in
 another currency than the books is skipped, and alone refuses with the
 payout account as its choice.
@@ -12,7 +12,7 @@ from erpclaw_core import door
 
 from erpclaw_payments import results as _results
 
-from results_support import (add_customer, add_item, books_amounts, figures, finding_row,
+from results_support import (ARRIVED, add_customer, add_item, books_amounts, figures, finding_row,
                              ledger_lines, make_invoice, plant_finding, plant_link, post_results,
                              set_up_provider, stage)  # noqa: F401
 
@@ -31,7 +31,7 @@ def _ready_paid(engine, owner, monkeypatch):
 def test_payout_posts_to_the_payout_account(stage, monkeypatch):
     engine, owner = stage
     _ready_paid(engine, owner, monkeypatch)
-    payout_id = plant_finding(engine, "stripe", "payout", "po_107", "360.61", arrival="2026-11-15")
+    payout_id = plant_finding(engine, "stripe", "payout", "po_107", "360.61", arrival=ARRIVED)
     card, posted = post_results(engine, owner)
     assert figures(card)["Payout"] == ["360.61"]
     assert card["filled_in"] == [{"field": "payout_account", "value": "1100 Bank",
@@ -48,7 +48,7 @@ def test_payout_posts_to_the_payout_account(stage, monkeypatch):
 def test_payout_posts_to_the_named_bank_account(stage, monkeypatch):
     engine, owner = stage
     _ready_paid(engine, owner, monkeypatch)
-    plant_finding(engine, "stripe", "payout", "po_122", "116.22", arrival="2026-11-15")
+    plant_finding(engine, "stripe", "payout", "po_122", "116.22", arrival=ARRIVED)
     card, posted = post_results(engine, owner, {"bank_account": "1110"})
     assert figures(card)["Payout"] == ["116.22"]
     assert card["filled_in"] == [{"field": "payout_account", "value": "1110 Savings 4421",
@@ -75,7 +75,7 @@ def test_payout_before_its_arrival_stays_pending(stage, monkeypatch):
 def test_payout_in_another_currency_is_skipped(stage, monkeypatch):
     engine, owner = stage
     _ready_paid(engine, owner, monkeypatch)
-    payout_id = plant_finding(engine, "stripe", "payout", "po_eur", "500.00", arrival="2026-11-15",
+    payout_id = plant_finding(engine, "stripe", "payout", "po_eur", "500.00", arrival=ARRIVED,
                               currency="EUR")
     card, posted = post_results(engine, owner)
     assert figures(card)["Skipped payout"] == ["500.00"]
@@ -90,7 +90,7 @@ def test_only_a_foreign_payout_refuses_with_the_payout_account(stage, monkeypatc
     engine, owner = stage
     add_customer(engine, owner, "Wayne Enterprises", monkeypatch)
     set_up_provider(engine, "stripe")
-    plant_finding(engine, "stripe", "payout", "po_eur2", "500.00", arrival="2026-11-15",
+    plant_finding(engine, "stripe", "payout", "po_eur2", "500.00", arrival=ARRIVED,
                   currency="EUR")
     refused = door.act(engine, _results.NAME, {}, owner)
     assert refused["kind"] == "refusal", refused

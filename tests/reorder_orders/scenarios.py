@@ -1,6 +1,5 @@
 """Scenario for the order from proposals: one item under its level with a preferred supplier, and the card
-that orders it. The order writes its rows and posts nothing; the write is declared as moving money, as the
-purchase order card is."""
+that orders it. The order writes its rows and posts nothing."""
 
 
 def _run(engine, name: str, args: dict):
@@ -25,4 +24,6 @@ def order_from_proposals(request, engine):
     return ({"delivery_date": "2026-11-20"}, "Order what needs reordering, for delivery on 20 Nov.")
 
 
-MONEY_SCENARIOS = {"order_from_proposals": order_from_proposals}
+NO_MONEY_SCENARIOS = {"order_from_proposals": order_from_proposals}
+
+NO_MONEY_UPDATES = {"order_from_proposals": {"purchase_order": None, "purchase_order_line": None}}

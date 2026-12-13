@@ -23,7 +23,7 @@ def test_contracts_and_places():
 
 def test_amounts_money_and_dates():
     assert price_lists_mod.SET_ITEM_PRICE.amounts == ()
-    assert price_lists_mod.SET_ITEM_PRICE.moves_money is True
+    assert price_lists_mod.SET_ITEM_PRICE.moves_money is False
     assert price_lists_mod.SET_CUSTOMER_PRICE_LIST.amounts == ()
     assert price_lists_mod.SET_CUSTOMER_PRICE_LIST.moves_money is False
     assert price_lists_mod.LIST_ITEM_PRICES.amounts == ("rate",)

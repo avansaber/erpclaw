@@ -1,8 +1,8 @@
 """Aged reports as of a date, and unallocated payment credit.
 
 The open amount of each document is the amount as of the date, from what was posted on or before it: a payment,
-a cancel or a reversal dated later does not count yet. A payment's unallocated credit is a row of its own, as
-ERPNext's accounts receivable report shows it, so the total is what the receivable account holds on that date.
+a cancel or a reversal dated later does not count yet. A payment's unallocated credit is a row of its own, so
+the total is what the receivable account holds on that date.
 """
 from __future__ import annotations
 

@@ -1,5 +1,5 @@
-"""Scenarios for the item import: the item table keeps each item's price, so the card counts as one that moves
-money, as adding an item by hand does; it posts nothing."""
+"""Scenarios for the item import: the item table keeps each item's price, as adding an item by hand does;
+it posts nothing."""
 from erpclaw_core.common import new_id
 
 
@@ -18,4 +18,6 @@ def import_movein_items(request, engine):
             f"Import the items in {name}.")
 
 
-MONEY_SCENARIOS = {"import_movein_items": import_movein_items}
+NO_MONEY_SCENARIOS = {"import_movein_items": import_movein_items}
+
+NO_MONEY_UPDATES = {"import_movein_items": {"item": None}}

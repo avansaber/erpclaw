@@ -74,7 +74,7 @@ def test_checklist_states_the_books_net(books, owner):
 
 def test_frozen_gate_sees_a_books_balance_the_transaction_columns_hide(books, owner):
     """6100 holds a debit of 100.00 EUR at 1.085 (108.50) and a credit of 100.00 EUR at 1.09 (109.00): nothing
-    in euros, a credit of 0.50 in the books. Frozen, it blocks the close; the preview says so, not the commit."""
+    in euros, a credit of 0.50 in the books. Frozen, the close still posts its own 0.50 line on it."""
     foreign(books, date(2026, 3, 10), "6100", "1100", "100.00", "EUR", "1.085")
     foreign(books, date(2026, 4, 10), "1100", "6100", "100.00", "EUR", "1.09")
     lock(books, date(2025, 12, 31))
@@ -84,13 +84,13 @@ def test_frozen_gate_sees_a_books_balance_the_transaction_columns_hide(books, ow
 
     read = door.act(books, "run_year_end_checklist", {"year": 2026}, owner)
     assert read["kind"] == "read", read
-    assert read["data"]["ready"] is False
-    assert read["data"]["items"][8] == {"name": "balances", "pass": False,
-                                        "figure": "6100 Rent frozen with balance 0.50"}
+    assert read["data"]["items"][8]["pass"] is True
 
     card = door.act(books, "close_year", {"year": 2026}, owner)
-    assert (card["kind"], card.get("code")) == ("refusal", "frozen_account"), card
-    assert card["text"] == "6100 Rent is frozen and has a balance; the year cannot close past it."
+    assert card["kind"] == "card", card
+    assert ("6100 Rent: debit 0.50", "0.50") in [(book["text"], book["amount"]) for book in card["books"]]
+    posted = door.approve(books, card["card_id"], card["digest"], owner)
+    assert posted["kind"] == "posted", posted
 
 
 def test_drafts_figure_adds_books_amounts(books, owner):

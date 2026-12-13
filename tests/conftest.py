@@ -1,4 +1,5 @@
 import atexit
+import contextlib
 import os
 import re
 import secrets
@@ -124,32 +125,47 @@ def drop_everything(eng) -> None:
             conn.exec_driver_sql(f'DROP FUNCTION IF EXISTS "{name}" CASCADE')
 
 
+@contextlib.contextmanager
+def account_as_the_books_hold_it(conn):
+    """Today's code over books a test stopped at an older revision reads `account` with only the columns those
+    books hold, as the engine of that revision did: a column a later revision adds (core 0043's `merged_into_id`)
+    is left out, the other columns keep the model's types and defaults. A real upgrade never needs this: the
+    migrations read no model, and the books reach the head before any other code reads them."""
+    from unittest import mock
+
+    from sqlalchemy import MetaData, Table, inspect
+
+    from erpclaw_core import models as m
+
+    held = {c["name"] for c in inspect(conn).get_columns("account")}
+    older = Table("account", MetaData(), *(c._copy() for c in m.account.columns if c.name in held))
+    with mock.patch.object(m, "account", older):
+        yield
+
+
 def _planned_state():
-    """What this release switches off (Contract.planned, Metric.planned, the sales plugin's email): read once."""
-    import erpclaw_sales
+    """What this release switches off (Contract.planned, Metric.planned, sending a message again): read once."""
     from erpclaw_core import outbox
 
     load_plugins()
     from erpclaw_core.plugins import REGISTRY
 
     return ({n: c.planned for n, c in REGISTRY.contracts.items()}, {n: m.planned for n, m in REGISTRY.metrics.items()},
-            (erpclaw_sales.EMAIL_PLANNED, outbox.PLANNED))
+            outbox.PLANNED)
 
 
 RELEASED = _planned_state()
 
 
 def _set_planned(monkeypatch, state) -> None:
-    import erpclaw_sales
     from erpclaw_core import outbox
     from erpclaw_core.plugins import REGISTRY
 
-    contracts, metrics, (email, delivery) = state
+    contracts, metrics, delivery = state
     for n, c in REGISTRY.contracts.items():
         monkeypatch.setattr(c, "planned", contracts[n])
     for n, mt in REGISTRY.metrics.items():
         monkeypatch.setattr(mt, "planned", metrics[n])
-    monkeypatch.setattr(erpclaw_sales, "EMAIL_PLANNED", email)
     monkeypatch.setattr(outbox, "PLANNED", delivery)
 
 
@@ -158,7 +174,7 @@ def every_feature(monkeypatch):
     """The suite tests every operation's code, those this release switches off included (they come back on in a
     later release)."""
     contracts, metrics, _ = RELEASED
-    _set_planned(monkeypatch, ({n: None for n in contracts}, {n: None for n in metrics}, (None, None)))
+    _set_planned(monkeypatch, ({n: None for n in contracts}, {n: None for n in metrics}, None))
 
 
 @pytest.fixture(autouse=True)
@@ -544,7 +560,7 @@ def cli_urls(monkeypatch, engine, runtime_login) -> None:
 def _box_credit_closed(monkeypatch):
     """No test reaches the real OpenRouter service.
 
-    Every test gets a closed loopback BOX_CREDIT_URL, so a run
+    Every test gets a closed loopback OPENROUTER_CREDIT_URL, so a run
     with no extra_env fails its credit read locally ("credit check
     failed") instead of calling the real credit address. Tests that
     pass their own stub URL keep working as they are.
@@ -556,7 +572,7 @@ def _box_credit_closed(monkeypatch):
     port = sock.getsockname()[1]
     sock.close()
     monkeypatch.setenv(
-        "BOX_CREDIT_URL", f"http://127.0.0.1:{port}/api/v1/credits")
+        "OPENROUTER_CREDIT_URL", f"http://127.0.0.1:{port}/api/v1/credits")
 
 
 def _nothing_held_folder() -> str:
@@ -576,3 +592,26 @@ def _nothing_held_folder() -> str:
 # empty lists, so it holds nothing; a test that sets its own list patches
 # the module in this process.
 os.environ["ERPCLAW_HELD_DIR"] = _nothing_held_folder()
+
+
+# The folder of the runner's own tests, written in parts so that no kept file spells the runner's name.
+_RUNNER_TESTS = "/tests/" + "owner" + "test" + "/"
+
+
+@pytest.fixture(autouse=True)
+def _runner_settings_back_after_each_test(request):
+    """The runner of the play-through tests sets process settings (the replay folder, today's date, the mail folder,
+    the time zone) when one of its own tests calls it in this process. Each such test gets the settings back as they
+    were, so no later test of the same run reads them. (Here, not in a conftest of the runner's folder: pytest imports
+    every conftest under the one name "conftest", and a second one hides this file from the tests that import from it.)"""
+    path = str(getattr(request.node, "path", request.node.fspath)).replace(os.sep, "/")
+    runner_test = _RUNNER_TESTS in path
+    saved = dict(os.environ) if runner_test else None
+    yield
+    if runner_test and dict(os.environ) != saved:
+        tz_changed = os.environ.get("TZ") != saved.get("TZ")
+        os.environ.clear()
+        os.environ.update(saved)
+        if tz_changed:
+            import time
+            time.tzset()

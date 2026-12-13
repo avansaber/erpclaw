@@ -36,16 +36,21 @@ def _opening_sums(ctx: Ctx, ids: list[str], from_date, fy_start=None) -> dict:
     out: dict[str, tuple[Decimal, Decimal]] = {aid: (ZERO, ZERO) for aid in ids}
     if not ids:
         return out
+    targets = shared.merge_targets(ctx)
+    read_ids = shared.with_merged(ids, targets)
     le, p = m.ledger_entry, m.posting
     cond = or_(p.c.posting_date < from_date, p.c.voucher_type == OPENING)
     q = (select(le.c.account_id, le.c.functional_debit, le.c.functional_credit)
          .join(p, p.c.id == le.c.posting_id)
-         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(ids), cond))
+         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids), cond))
     if fy_start is not None:
         q = q.where(p.c.posting_date >= fy_start)
     for row in ctx.conn.execute(q).all():
-        debit, credit = out[row.account_id]
-        out[row.account_id] = (debit + row.functional_debit, credit + row.functional_credit)
+        key = targets.get(row.account_id, row.account_id)
+        if key not in out:
+            continue
+        debit, credit = out[key]
+        out[key] = (debit + row.functional_debit, credit + row.functional_credit)
     return out
 
 
@@ -53,15 +58,20 @@ def _period_sums(ctx: Ctx, ids: list[str], from_date, to_date) -> dict:
     out: dict[str, tuple[Decimal, Decimal]] = {aid: (ZERO, ZERO) for aid in ids}
     if not ids:
         return out
+    targets = shared.merge_targets(ctx)
+    read_ids = shared.with_merged(ids, targets)
     le, p = m.ledger_entry, m.posting
     q = (select(le.c.account_id, le.c.functional_debit, le.c.functional_credit)
          .join(p, p.c.id == le.c.posting_id)
-         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(ids),
+         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
                 p.c.posting_date >= from_date, p.c.posting_date <= to_date,
                 p.c.voucher_type.notin_([OPENING, CLOSING])))
     for row in ctx.conn.execute(q).all():
-        debit, credit = out[row.account_id]
-        out[row.account_id] = (debit + row.functional_debit, credit + row.functional_credit)
+        key = targets.get(row.account_id, row.account_id)
+        if key not in out:
+            continue
+        debit, credit = out[key]
+        out[key] = (debit + row.functional_debit, credit + row.functional_credit)
     return out
 
 
@@ -75,10 +85,11 @@ def _unclosed(ctx: Ctx, pl_ids: list[str], fy_start) -> tuple[Decimal, list[int]
     debits less closing credits."""
     profit = ZERO
     if pl_ids:
+        read_ids = shared.with_merged(pl_ids, shared.merge_targets(ctx))
         le, p = m.ledger_entry, m.posting
         for row in ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit)
                                     .join(p, p.c.id == le.c.posting_id)
-                                    .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(pl_ids),
+                                    .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
                                            p.c.posting_date < fy_start)).all():
             profit += row.functional_credit - row.functional_debit
     fy = m.fiscal_year

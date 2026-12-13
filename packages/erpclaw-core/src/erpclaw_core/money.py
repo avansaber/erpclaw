@@ -4,8 +4,8 @@ from __future__ import annotations
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
-# Minor units per ISO 4217 code, transcribed from Odoo's base currency data
-# (odoo/addons/base/data/res_currency_data.xml): decimal places of each record's
+# Minor units per ISO 4217 code, transcribed from an open currency data file
+# (listed with its licence in THIRD_PARTY_NOTICES.md): decimal places of each record's
 # rounding (1 or 1.00 -> 0, 0.01 -> 2, 0.001 -> 3, 0.0001 -> 4).
 MINOR_UNITS = {
     "AED": 2, "AFN": 2, "ALL": 2, "AMD": 2, "ANG": 2, "AOA": 2,

@@ -295,7 +295,7 @@ def _plan(ctx: Ctx, inp: ImportStatement) -> StatementPlan:
         t.statement.c.file_sha256 == sha)).first()
     if dup is not None:
         raise Refusal(f"This file was already imported as {dup.name}.",
-                      "statement_already_imported", field="file_name")
+                      "statement_already_imported", field="file_name", next_action="remove_statement")
     have_numbers, have_references = repeats.stored_id_hits(ctx, account["id"])
     imported: list[ImportedLine] = []
     already: list[AlreadyImportedLine] = []

@@ -99,7 +99,7 @@ def test_upgrade_on_empty_books_seeds_roles_and_adds_tables_columns_and_checks(e
         assert "on_hold" in {c["name"] for c in inspect(conn).get_columns("supplier_payable")}
         assert {r["name"] for r in conn.execute(select(m.account_role)).mappings()} == set(ROLES)
         assert conn.execute(select(m.uom)).all() == []
-        assert conn.execute(select(m.account)).all() == []
+        assert conn.execute(select(m.account.c.id)).all() == []  # columns a later revision adds are not there yet
         assert "ck_attachment_voucher" not in {
             r[0] for r in conn.execute(text("SELECT conname FROM pg_constraint")).all()}
         assert "on_hold" in _guarddef(conn)

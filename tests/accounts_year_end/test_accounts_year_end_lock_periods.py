@@ -91,7 +91,7 @@ def test_the_card_lists_the_periods_and_its_approval_locks_them(books, owner):
         assert found is not None and found.text == posted["text"] and found.data == posted["data"]
         assert contract.find_by_operation_key(company_ctx(conn), "unknown") is None
 
-    # Odoo's lock date: nothing on or before the day posts now; the next day still does
+    # The lock date: nothing on or before the day posts now; the next day still does
     with pytest.raises(Refusal) as caught:
         post(books, date(2025, 12, 31), "1100", "4100", "1.00")
     assert caught.value.code == "period_closed"

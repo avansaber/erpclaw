@@ -468,7 +468,7 @@ index 0000000000..86c48768e2
 +  })
 +
 +  test("card_waits with a link draws no link and no token", () => {
-+    const token = "t470-secret-page-token"
++    const token = "page-token"
 +    const output = JSON.stringify({
 +      kind: "card_waits",
 +      action: "create_invoice",

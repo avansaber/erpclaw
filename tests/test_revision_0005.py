@@ -50,6 +50,11 @@ def test_older_cards_and_operations_carry_over_and_the_owner_gets_every_permissi
                                       "company_id = 'c1'"), {"p": owner}).scalars())
         assert perms == set(m.PERMISSIONS)
         assert set(conn.execute(text("SELECT principal_id FROM approval")).scalars()) == {owner}
+        # Books that hold a company stop here (revision 0011 refuses them), but read_back reads every card column,
+        # including the parked mark of revision 0042: add it as 0042 does. No carried-over card is parked.
+        conn.execute(text("ALTER TABLE approval ADD COLUMN parked boolean NOT NULL DEFAULT false"))
+        assert dict(conn.execute(text("SELECT id, parked FROM approval")).all()) == {
+            "a1": False, "a2": False, "a3": False, "a4": False}
 
     from erpclaw_core import approvals  # the carried-over outcomes read back
 

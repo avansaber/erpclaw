@@ -127,7 +127,7 @@ def test_transfer_moves_1000_from_bank_to_cash(books):
 
 
 def test_transfer_100_by_name_posts_debit_cash_credit_bank(books):
-    """The ERPNext vector: 100 from bank to cash, named in the owner's words."""
+    """100 from bank to cash, named in the owner's words."""
     owner = door.person(books)
     _, posted = _transfer(books, owner, {"source": "bank", "destination": "cash",
                                          "amount": "100.00", "date": "2026-01-12"})

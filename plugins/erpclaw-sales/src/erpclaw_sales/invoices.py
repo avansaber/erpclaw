@@ -19,7 +19,7 @@ from sqlalchemy import select
 from erpclaw_core import dimensions, ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs
 from erpclaw_core.items import item_allows
 from erpclaw_core.makers import ask_before_cancel
 from erpclaw_core.masters import customer_label, find_customer, find_item
@@ -204,8 +204,8 @@ class OfferedInvoice(Input):
     class Line(StockLineFields, InvoiceItem):
         rate: str | None = Field(
             default=None, max_length=32,
-            description="The stated unit rate in company currency as decimal text, for example 120.00; "
-                        "leave out when the owner named no price.")
+            description="Only when the owner said a price: that unit price, as decimal text, "
+                        "e.g. 120.00. Else leave it out; the item's own price is used.")
         warehouse: str | None = Field(
             default=None, max_length=140,
             description="The warehouse a stock item ships from, in the owner's words.")
@@ -234,7 +234,10 @@ class OfferedInvoice(Input):
 
 
 class StockInvoiceItem(StockLineFields, InvoiceItem):
-    rate: Number | None = Field(default=None, description="Stated unit rate in company currency.")
+    rate: Number | None = Field(
+        default=None,
+        description="Only when the owner said a price: that unit price, as decimal text, "
+                    "e.g. 120.00. Else leave it out; the item's own price is used.")
 
     @field_validator("rate")
     @classmethod
@@ -472,10 +475,6 @@ def _invoice_email_state(ctx: Ctx) -> tuple[bool, outbox.SenderSnapshot | None]:
 
 
 def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
-    import erpclaw_sales as _sales_pkg  # EMAIL_PLANNED lives on the package so tests can patch it
-    if inp.email and _sales_pkg.EMAIL_PLANNED:  # the whole request is refused, nothing saved
-        raise Refusal(planned_text("emailing an invoice", _sales_pkg.EMAIL_PLANNED), "planned",
-                       capability="planned.messaging")
     plan = _resolve_invoice(ctx, inp)
     cust, priced, total = plan.customer, plan.priced, plan.total
     inv_ccy, home = plan.currency, plan.currency == ctx.currency
@@ -985,6 +984,20 @@ def _cancel_plan(ctx: Ctx, inp: CancelInvoice) -> s.Reversal:
     return s.plan_cancel(ctx, s.find_invoice(ctx, inp.invoice), inp.date or ctx.today)
 
 
+def _completed_orders(ctx: Ctx, invoice_id: str) -> list[str]:
+    """The completed orders this invoice bills, by number: cancelling it takes each of them back to delivered."""
+    return list(ctx.conn.execute(select(t.order.c.number).distinct().select_from(
+            t.invoice_line.join(t.invoice_delivery,
+                                t.invoice_delivery.c.invoice_line_id == t.invoice_line.c.id).join(
+                t.delivery_line, t.delivery_line.c.id == t.invoice_delivery.c.delivery_line_id).join(
+                t.order_line, t.order_line.c.id == t.delivery_line.c.order_line_id).join(
+                t.order, t.order.c.id == t.order_line.c.order_id)).where(
+            t.invoice_line.c.company_id == ctx.company_id, t.invoice_line.c.invoice_id == invoice_id,
+            t.invoice_delivery.c.company_id == ctx.company_id, t.delivery_line.c.company_id == ctx.company_id,
+            t.order_line.c.company_id == ctx.company_id, t.order.c.company_id == ctx.company_id,
+            t.order.c.status == "completed").order_by(t.order.c.number)).scalars().all())
+
+
 def preview_cancel(ctx: Ctx, inp: CancelInvoice) -> Preview:
     plan = _cancel_plan(ctx, inp)
     inv, sh = plan.document, Shown(ctx.currency)
@@ -1010,8 +1023,11 @@ def preview_cancel(ctx: Ctx, inp: CancelInvoice) -> Preview:
                     f"value {sh.amount(to_decimal(mv['value']))} {ctx.currency}; afterward "
                     f"{fmt_qty(to_decimal(mv['qty_after']))} {item['unit']}, "
                     f"value {sh.amount(to_decimal(mv['value_after']))} {ctx.currency}")
+        ss.show_card_rows(sh, plan.stock.get("card_rows"))
         if plan.stock["delivery_backed"]:
             sh.book("The stock left through the delivery and stays there; this card reverses only the invoice's books.")
+        for number in _completed_orders(ctx, inv["id"]):
+            sh.book(f"Order {number} goes back to delivered.")
         sh.book(f"The original entries stay; reversing entries are added on {plan.reversal_date:%d %b %Y}.")
         for w in _period_warning(ctx, inv["number"], plan.original, plan.reversal_date):
             sh.warning(w)
@@ -1163,6 +1179,7 @@ class _Sale:
     name: str
     value: Decimal
     credit: bool
+    deposit: bool = False  # a deposit invoice: counted as an invoice, never as a sale
 
 
 SOLD = ("submitted", "partly_paid", "paid", "credited", "written_off")  # every status a submitted invoice reaches
@@ -1192,39 +1209,57 @@ def _books_money(ctx: Ctx, value: Decimal, currency: str | None, rate) -> Decima
 
 
 def _submitted_in(ctx: Ctx, period: Period, customer: str | None, city: str | None) -> list[_Sale]:
-    """The sales of a period, as ERPNext's sales register takes them: every submitted invoice dated in it,
+    """The sales of a period, as the sales register takes them: every submitted invoice dated in it,
     whatever its payment status (paid, written off or credited: the sale stands), drafts and cancelled
     invoices excluded; and every credit note dated in it, which subtracts. Each figure is before tax, in books
     money: the stored total less the stored tax (an included tax as well as an added one). An opening invoice
-    is no sale of the period (it posts no income), so it and a credit note of one stay out."""
+    is no sale of the period (it posts no income), so it and a credit note of one stay out. A credit note's
+    reversal adds it back in the reversal's period; a period that holds both counts neither. A deposit invoice is
+    marked (`deposit`): the sales figures leave it out, the invoice count keeps it. A final invoice that takes
+    deposits off counts its goods: each deposit's figure before tax comes back on it."""
     who = find_customer(ctx, customer)["id"] if customer else None
     inv, note = t.invoice, t.credit_note
+    reversal = m.posting.alias("note_reversal")
     q = select(inv.c.id, inv.c.total, inv.c.currency, inv.c.rate, m.party.c.name).join(
         m.party, m.party.c.id == inv.c.customer_id).where(
         inv.c.company_id == ctx.company_id, inv.c.status.in_(SOLD), inv.c.opening.is_(False),
         inv.c.posting_date >= period.start, inv.c.posting_date <= period.end)
-    c = select(note.c.id, note.c.total, note.c.currency, inv.c.rate, m.party.c.name).join(
+    in_period = (note.c.posting_date >= period.start) & (note.c.posting_date <= period.end)
+    undone_in = (reversal.c.posting_date >= period.start) & (reversal.c.posting_date <= period.end)
+    c = select(note.c.id, note.c.total, note.c.currency, inv.c.rate, m.party.c.name,
+               in_period.label("in_period"), undone_in.label("undone_in")).join(
         inv, (inv.c.company_id == note.c.company_id) & (inv.c.id == note.c.invoice_id)).join(
-        m.party, m.party.c.id == note.c.customer_id).where(
-        note.c.company_id == ctx.company_id, inv.c.opening.is_(False),
-        note.c.posting_date >= period.start, note.c.posting_date <= period.end)
+        m.party, m.party.c.id == note.c.customer_id).outerjoin(
+        reversal, (reversal.c.company_id == note.c.company_id)
+        & (reversal.c.voucher_type == "sales_credit_note:reversal") & (reversal.c.voucher_id == note.c.id)).where(
+        note.c.company_id == ctx.company_id, inv.c.opening.is_(False), in_period | undone_in)
     if who:
         q, c = q.where(inv.c.customer_id == who), c.where(note.c.customer_id == who)
     if city:
         q, c = q.where(m.party.c.city_key == text_key(city)), c.where(m.party.c.city_key == text_key(city))
-    invoices, notes = ctx.conn.execute(q).all(), ctx.conn.execute(c).all()
+    invoices = ctx.conn.execute(q).all()
+    notes = [r for r in ctx.conn.execute(c).all() if bool(r.in_period) != bool(r.undone_in)]
     taxed = _stored_tax(ctx, "sales_invoice", [r.id for r in invoices])
     credited = _stored_tax(ctx, "sales_credit_note", [r.id for r in notes])
-    out = [_Sale(r.name, _books_money(ctx, to_decimal(r.total) - taxed.get(r.id, Decimal(0)), r.currency, r.rate),
-                 False) for r in invoices]
-    out += [_Sale(r.name, -_books_money(ctx, to_decimal(r.total) + credited.get(r.id, Decimal(0)), r.currency,
-                                        r.rate), True) for r in notes]
+    from . import deposits as dp
+
+    ids = [r.id for r in invoices]
+    deposits = dp.deposit_invoice_ids(ctx, ids)
+    netted = dp.netted_deposits(ctx, ids)
+    netted_tax = _stored_tax(ctx, "sales_invoice", [d["id"] for ds in netted.values() for d in ds])
+    back = {fid: sum((to_decimal(d["total"]) - netted_tax.get(d["id"], Decimal(0)) for d in ds), Decimal(0))
+            for fid, ds in netted.items()}
+    out = [_Sale(r.name, _books_money(ctx, to_decimal(r.total) - taxed.get(r.id, Decimal(0))
+                                      + back.get(r.id, Decimal(0)), r.currency, r.rate),
+                 False, r.id in deposits) for r in invoices]
+    out += [_Sale(r.name, (-1 if r.in_period else 1) * _books_money(
+                ctx, to_decimal(r.total) + credited.get(r.id, Decimal(0)), r.currency, r.rate), True) for r in notes]
     return out
 
 
 BASIS = "submitted invoices dated in the period, before tax; drafts and cancelled invoices excluded"
 SALES_BASIS = ("submitted invoices dated in the period whatever their payment status, less the credit notes dated "
-               "in it, before tax; drafts and cancelled invoices excluded")
+               "in it, before tax; drafts, cancelled invoices and deposit invoices excluded")
 
 
 def _plural(n: int, word: str) -> str:
@@ -1238,7 +1273,7 @@ def _sales_method(rows: list[_Sale]) -> str:
 
 
 def sales_metric(ctx, period, customer, city) -> MetricResult:
-    rows = _submitted_in(ctx, period, customer, city)
+    rows = [r for r in _submitted_in(ctx, period, customer, city) if not r.deposit]
     if not rows:
         return MetricResult("sales", "Sales", period, SALES_BASIS, None)
     return MetricResult("sales", "Sales", period, SALES_BASIS, sum((r.value for r in rows), Decimal("0")),
@@ -1246,7 +1281,7 @@ def sales_metric(ctx, period, customer, city) -> MetricResult:
 
 
 def top_customers_metric(ctx, period, customer, city) -> MetricResult:
-    rows = _submitted_in(ctx, period, customer, city)
+    rows = [r for r in _submitted_in(ctx, period, customer, city) if not r.deposit]
     if not rows:
         return MetricResult("top_customers", "Top customers by sales", period, SALES_BASIS, None)
     by: dict[str, Decimal] = {}

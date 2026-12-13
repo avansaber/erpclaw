@@ -4,8 +4,9 @@ With a held-fields list, each held field is left out of its tool's offered
 input (a copy: the door's own entry keeps it), and a call that names one
 gets one plain line about the setting and changes nothing. A tool with no
 held field is offered as it was. With an empty list, the tool list is that
-of before the list. The shipped list names top-level input fields of
-tools, each with its words.
+of before the list. The shipped list names input fields of tools, a
+top-level field or a field of each line of a list input, each with its
+words.
 """
 from __future__ import annotations
 
@@ -28,9 +29,10 @@ from test_books_server_helpers import (Elicitation, asgi_json, build_open, chang
 TOOL = "add_item"
 FIELD = "lot_tracked"
 WORDS = "lot tracking"
-HELD_TOOL_LINE = "That tool is not part of this release."
+HELD_TOOL_LINE = "That tool is not offered here; nothing was done."
 LIMIT = 30
-ENTRY = re.compile(r"^(?P<tool>[a-z][a-z0-9_]*)\.(?P<field>[a-z][a-z0-9_]*)\s+(?P<words>\S.*)$")
+ENTRY = re.compile(r"^(?P<tool>[a-z][a-z0-9_]*)\.(?:(?P<list>[a-z][a-z0-9_]*)\.)?"
+                   r"(?P<field>[a-z][a-z0-9_]*)\s+(?P<words>\S.*)$")
 
 
 def _hold_fields(monkeypatch, fields: dict[str, dict[str, str]]) -> None:
@@ -41,6 +43,21 @@ def _list_file(monkeypatch, tmp_path, text: str) -> None:
     path = tmp_path / "held_fields.txt"
     path.write_text(text, encoding="utf-8")
     monkeypatch.setattr(held, "HELD_FIELDS_FILE", path)
+
+
+def _line_properties(list_schema) -> dict:
+    """The properties of one line of a list input: of its items, or of the
+    items of the array branch of its anyOf; none when it is no list of
+    objects."""
+    if not isinstance(list_schema, dict):
+        return {}
+    branches = [list_schema, *(list_schema.get("anyOf") or [])]
+    for branch in branches:
+        if isinstance(branch, dict) and branch.get("type") == "array":
+            items = branch.get("items")
+            if isinstance(items, dict) and isinstance(items.get("properties"), dict):
+                return items["properties"]
+    return {}
 
 
 def _entry(entries: list[dict], name: str) -> dict:
@@ -87,7 +104,10 @@ def test_the_shipped_list_names_only_fields_of_tools(monkeypatch):
         tool, field, words = found["tool"], found["field"], found["words"]
         assert tool in REGISTRY.contracts, entry
         properties = REGISTRY.contracts[tool].tool_schema()["function"]["parameters"]["properties"]
-        assert field in properties, entry
+        if found["list"]:
+            properties = _line_properties(properties.get(found["list"]))
+            field = f"{found['list']}.{field}"
+        assert field.rpartition(".")[2] in properties, entry
         assert field not in expected.get(tool, {}), entry
         expected.setdefault(tool, {})[field] = " ".join(words.split())
     assert held.held_fields() == expected
@@ -185,8 +205,8 @@ def test_a_call_naming_a_held_field_is_refused_and_changes_nothing(engine, monke
                     TOOL, {"name": "Held Lot Widget", "price": "12.00", FIELD: False},
                     meta=meta("s-held-field"))
             after = picture(pic)
-        assert _line(refused) == "The setting lot tracking is not part of this release."
-        assert _line(refused_false) == "The setting lot tracking is not part of this release."
+        assert _line(refused) == "The setting lot tracking is not offered here; leave it out."
+        assert _line(refused_false) == "The setting lot tracking is not offered here; leave it out."
         assert changed(before, after) == {}
         assert newest_card(built, "s-held-field") is None
         assert _items_named(engine, "Held Lot Widget") == []
@@ -248,7 +268,7 @@ def test_a_line_with_no_words_answers_with_the_field_name(engine, monkeypatch, t
         async with Client(built.mcp_server, mode="legacy") as client:
             refused = await client.call_tool(TOOL, {"name": "Bare Widget", FIELD: True},
                                              meta=meta("s-bare-field"))
-        assert _line(refused) == "The setting lot tracked is not part of this release."
+        assert _line(refused) == "The setting lot tracked is not offered here; leave it out."
         assert newest_card(built, "s-bare-field") is None
 
     asyncio.run(scenario())
@@ -264,7 +284,7 @@ def test_the_first_held_field_named_in_the_list_order_answers(engine, monkeypatc
             refused = await client.call_tool(
                 TOOL, {"name": "Both Widget", FIELD: True, "serial_tracked": True},
                 meta=meta("s-first-field"))
-        assert _line(refused) == "The setting serial numbers is not part of this release."
+        assert _line(refused) == "The setting serial numbers is not offered here; leave it out."
 
     asyncio.run(scenario())
 
@@ -278,7 +298,7 @@ def test_a_list_file_skips_comments_and_ignores_an_unknown_tool_or_field(
                "no_such_tool.lot_tracked lot tracking\n"
                f"{TOOL}.no_such_field some setting\n"
                "create_invoice.item the item of a line\n"
-               "create_invoice.items.item the item of a line\n"
+               "create_invoice.items.item.name the item of a line\n"
                f"{TOOL} no field\n"
                f".{FIELD} no tool\n"
                f"{TOOL}.{FIELD} said again\n"

@@ -48,10 +48,6 @@ from .open_count import OPEN_INVOICE_COUNT
 from .report_reads import SERVICES as REPORT_SERVICES
 
 
-PLANNED = "Core"
-EMAIL_PLANNED = ""
-
-
 # Re-exports of the moved names (a move only): every name that lived
 # in this `__init__` still imports from here, so no import elsewhere changes.
 from .addresses import (
@@ -202,7 +198,8 @@ _BASE_USES = (["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_
                                                 "reverse_movements")]
               + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "currency.lookup_rate?", "currency.convert?",
                  "bank.default_account?", "bank.unlink_voucher?",
-                 "payments.preview_switch_off_link?", "payments.switch_off_link?"])
+                 "payments.preview_switch_off_link?", "payments.switch_off_link?",
+                 "transactions.move_journals?"])
 _BASE_VOUCHER_TYPES = ["sales_invoice", "sales_payment", "sales_delivery", "sales_credit_note", "sales_discount",
                        "sales_write_off", "sales_refund"]
 _BASE_CONTRACT_EFFECTS = {
@@ -351,7 +348,7 @@ def _manifest(collected: dict) -> Manifest:
                       "sales_invoice_discount", "sales_write_off", "sales_refund", "sales_refund_allocation",
                       "sales_recurring", "sales_recurring_line", "sales_recurring_run",
                       "sales_reminder_plan", "sales_reminder_stop", "sales_reminder",
-                      "sales_customer_address",
+                      "sales_customer_address", "sales_invoice_deposit",
                       *[tbl.name for tbl in t.STOCK_TABLES]],
         contracts=collected["contract_effects"],
         calls=[], slots={},
@@ -364,8 +361,8 @@ def _manifest(collected: dict) -> Manifest:
         # the daily timer's one read: recurring runs and payment reminders under the same name (the combined
         # due_work service; with no reminder due it answers exactly the recurring runs)
         services=[ServiceDecl(name=sv.name, effect=sv.effect) for sv in collected["services"]],
-        plugin_contract="plugin/5", tier="default", areas=collected["areas"], tool_areas=collected["tool_areas"],
-        series=collected["series"], posting_types=collected["posting_types"], rights=collected["rights"],
+        plugin_contract="plugin/5", tier="default", open_work="draft_invoices", areas=collected["areas"],
+        tool_areas=collected["tool_areas"], series=collected["series"], posting_types=collected["posting_types"], rights=collected["rights"],
         due_work=collected["due_work"], documents=collected["documents"],
         approval_amounts=collected["approval_amounts"],
         export_files=["invoices.csv", "invoice_lines.csv", "payments.csv", "allocations.csv"],

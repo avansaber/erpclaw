@@ -17,7 +17,7 @@ from pydantic import Field, create_model, field_validator
 from sqlalchemy import select
 
 from . import dimensions, models as m
-from .accounts import find_account
+from .accounts import find_account, merged_ids
 from .common import Ctx, Refusal, audit, new_id, now
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
 from .masters import normalise_name
@@ -393,8 +393,8 @@ def run_list_tagged_lines(ctx: Ctx, inp: ListTaggedLines) -> Result:
          .join(ds, (ds.c.id == le.c.dimension_set_id) & (ds.c.company_id == ctx.company_id))
          .where(le.c.company_id == ctx.company_id, p.c.company_id == ctx.company_id)
          .order_by(p.c.posting_date, p.c.seq, le.c.line_no))
-    if account is not None:
-        q = q.where(le.c.account_id == account["id"])
+    if account is not None:  # the account and every account merged into it
+        q = q.where(le.c.account_id.in_(merged_ids(ctx, account["id"])))
     if getattr(inp, "from") is not None:
         q = q.where(p.c.posting_date >= getattr(inp, "from"))
     if inp.to is not None:

@@ -35,6 +35,29 @@ def _token(*parts) -> str:
     return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
+# Mail goes out through the SMTP app `email` or the folder app `email_folder`.
+# The refusal names the action that sets mail up, by the same rule as the
+# sales mail: the sender card when `email` is on without a sender (the owner's
+# card only), else the mail app these books record and keep off (`email` first,
+# as the owner installed it), else no action, as no mail app is installed.
+_MAIL_APPS = ("email", "email_folder")
+
+
+def _mail_not_set_up(ctx: Ctx, smtp_ok: bool, sender) -> Refusal:
+    if smtp_ok and sender is None:
+        return Refusal("Email isn't set up: the email sender is not saved. "
+                       "Only the owner can set up the email sender.", "email_not_set_up",
+                       next_action="update_email_sender")
+    off = {name for name, status in ctx.conn.execute(
+        select(m.plugin_install.c.name, m.plugin_install.c.status).where(
+            m.plugin_install.c.name.in_(_MAIL_APPS))) if status == "disabled"}
+    for name in _MAIL_APPS:
+        if name in off:
+            return Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin",
+                           next_fields={"plugin": name})
+    return Refusal("Email isn't set up: no mail app is installed in these books.", "email_not_set_up")
+
+
 def _fmt_size(size: int) -> str:
     """A file size as the approver reads it: exact bytes below 1 KB, else KB or MB."""
     if size < 1024:
@@ -134,7 +157,7 @@ def _plan(ctx: Ctx, said: str, attach_pdf: bool = True) -> MailPlan:
                       next_action="change_supplier")
     smtp_ok, sender, folder_ok = outbox.mail_state(ctx)
     if not ((smtp_ok and sender is not None) or folder_ok):
-        raise Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin")
+        raise _mail_not_set_up(ctx, smtp_ok, sender)
     priced = od.priced_lines(ctx, order)
     pdf = _render_pdf(ctx, order) if attach_pdf else None
     return MailPlan(order, supplier, priced, smtp_ok, sender, folder_ok, pdf)

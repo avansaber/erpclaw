@@ -1,0 +1,1353 @@
+diff --git a/packages/app/src/composer/attachments/attachments.ts b/packages/app/src/composer/attachments/attachments.ts
+index 6547a9aed3..497093a741 100644
+--- a/packages/app/src/composer/attachments/attachments.ts
++++ b/packages/app/src/composer/attachments/attachments.ts
+@@ -6,6 +6,7 @@ import type { ComposerPrompt } from "../types"
+ import type { ImageAttachmentPart, PathAttachmentPart } from "../state"
+ import type { AttachmentDestination } from "./destination"
+ import { uploads } from "./uploads"
++import { erpclawHoldPhoto, erpclawIsPhoto, erpclawPhotoNotice, ERPCLAW_PHOTO_KEPT_LINE } from "../erpclaw-receipt-photo"
+ 
+ type PromptTarget = {
+   /** The draft the prompt belongs to, which owns uploads started for it across composer remounts. */
+@@ -68,6 +69,20 @@ export function createComposerAttachments(
+     const mime = await attachmentMime(file)
+     const destination = input.destination()
+ 
++    // ERPClaw: a photo goes to the books first, as the copy the books hold, and only that copy can reach the
++    // model, after the person's yes at the send (erpclaw-receipt-photo.ts). A model that cannot read it gets none.
++    if (erpclawIsPhoto(file, mime)) {
++      const held = await erpclawHoldPhoto(file, mime, destination.chatAuthorization)
++
++      if (!held.held) return true
++
++      if (native(held.mime, destination.input) && held.file.size <= MAX_INLINE_BYTES)
++        return addInline(held.file, held.mime, target, clipboard)
++      erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++
++      return true
++    }
++
+     if (native(mime, destination.input) && file.size <= MAX_INLINE_BYTES) return addInline(file, mime, target, clipboard)
+     const sourcePath = input.getPathForFile?.(file) || undefined
+ 
+diff --git a/packages/app/src/composer/attachments/destination.ts b/packages/app/src/composer/attachments/destination.ts
+index 04efe65185..b2483eae52 100644
+--- a/packages/app/src/composer/attachments/destination.ts
++++ b/packages/app/src/composer/attachments/destination.ts
+@@ -14,6 +14,8 @@ export type AttachmentDestination = {
+   local: boolean
+   /** Streams a file into the server's temporary directory and returns its absolute path there. */
+   upload: (file: File, report: (loaded: number) => void, signal: AbortSignal) => Promise<string>
++  /** ERPClaw: the chat's own sign-in header when the page holds the chat password, for the books upload. */
++  chatAuthorization?: string
+ }
+ 
+ export function useAttachmentDestination(controls: Accessor<ComposerControls>) {
+@@ -34,6 +36,9 @@ export function useAttachmentDestination(controls: Accessor<ComposerControls>) {
+ 
+       return write(url, file, sdk.http.password, report, signal)
+     },
++    chatAuthorization: sdk.http.password
++      ? `Basic ${authTokenFromCredentials({ password: sdk.http.password })}`
++      : undefined,
+   })
+ }
+ 
+diff --git a/packages/app/src/composer/erpclaw-receipt-photo.test.ts b/packages/app/src/composer/erpclaw-receipt-photo.test.ts
+new file mode 100644
+index 0000000000..037e91f05f
+--- /dev/null
++++ b/packages/app/src/composer/erpclaw-receipt-photo.test.ts
+@@ -0,0 +1,362 @@
++// ERPClaw: a photo in the chat goes to the books first, and to the model only after the person says so, at each
++// send. Driven through the composer's own attach (createComposerAttachments) and send (createComposerSubmit).
++import { afterEach, beforeEach, describe, expect, test } from "bun:test"
++import { createHash } from "node:crypto"
++import { createRoot } from "solid-js"
++import type { ModelSelection } from "@/providers/models/selection"
++import type { ActiveComposerAdapter, ComposerControls, ComposerSession } from "./adapter"
++import { createComposerAttachments } from "./attachments/attachments"
++import {
++  ERPCLAW_PHOTO_HEIC_LINE,
++  ERPCLAW_PHOTO_KEEP,
++  ERPCLAW_PHOTO_KEPT_LINE,
++  ERPCLAW_PHOTO_SEND,
++  erpclawJpegHasApp1,
++} from "./erpclaw-receipt-photo"
++import { createMemoryComposerState, type ImageAttachmentPart } from "./state"
++import { createComposerSubmit } from "./submit"
++import type { ComposerStateTarget } from "./submission-state"
++
++// A JPEG as a phone makes it: JFIF, then an APP1 Exif segment (orientation, place), then the image data.
++function jpeg(withApp1: boolean, fill: number): Uint8Array<ArrayBuffer> {
++  const app0 = [0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]
++  const exif = [0xff, 0xe1, 0x00, 0x0e, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x08]
++  const scan = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, fill, fill, fill, 0xff, 0xd9]
++  return new Uint8Array([0xff, 0xd8, ...app0, ...(withApp1 ? exif : []), ...scan])
++}
++
++const PHONE_JPEG = jpeg(true, 0x11)
++// The chat's own sign-in header as the page builds it from the chat password it holds (made up here).
++const CHAT_SIGN_IN = `Basic ${btoa("opencode:" + "x".repeat(24))}`
++// What the stand-in canvas encodes: it carries an APP1 too, so the page's own strip is what the test sees.
++const DRAWN_JPEG = jpeg(true, 0x22)
++
++const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
++const fromDataUrl = (uri: string) => new Uint8Array(Buffer.from(uri.slice(uri.indexOf(",") + 1), "base64"))
++const toDataUrl = (bytes: Uint8Array, mime: string) => `data:${mime};base64,${Buffer.from(bytes).toString("base64")}`
++
++type Sent = { url: string; method: string; headers: Headers; body: Uint8Array }
++
++let sent: Sent[] = []
++let uploadAnswer: () => Response = () => Response.json({ upload_id: "held", name: "receipt.jpg" })
++const realFetch = globalThis.fetch
++const realBitmap = (globalThis as { createImageBitmap?: unknown }).createImageBitmap
++const realToBlob = HTMLCanvasElement.prototype.toBlob
++let drawnWith: unknown[] = []
++
++beforeEach(() => {
++  sent = []
++  drawnWith = []
++  uploadAnswer = () => Response.json({ upload_id: "held", name: "receipt.jpg" })
++  document.body.innerHTML = ""
++  document.cookie = "erpclaw_csrf=page-csrf"
++  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
++    const url = String(input)
++    if (url.startsWith("data:")) return realFetch(url)
++    const body = init?.body instanceof Blob ? new Uint8Array(await init.body.arrayBuffer()) : new Uint8Array()
++    sent.push({ url, method: init?.method ?? "GET", headers: new Headers(init?.headers), body })
++    return uploadAnswer()
++  }) as typeof fetch
++  ;(globalThis as { createImageBitmap?: unknown }).createImageBitmap = async (_file: Blob, options: unknown) => {
++    drawnWith.push(options)
++    return { width: 4032, height: 3024, close() {} }
++  }
++  HTMLCanvasElement.prototype.toBlob = function (done: BlobCallback, type?: string) {
++    done(new Blob([DRAWN_JPEG], { type: type ?? "image/png" }))
++  }
++})
++
++afterEach(() => {
++  globalThis.fetch = realFetch
++  ;(globalThis as { createImageBitmap?: unknown }).createImageBitmap = realBitmap
++  HTMLCanvasElement.prototype.toBlob = realToBlob
++  document.body.innerHTML = ""
++})
++
++// ---------------------------------------------------------------------------
++// The composer, as the chat page builds it, around a session that records each prompt request.
++// ---------------------------------------------------------------------------
++
++const readsImages = {
++  id: "claude-sonnet-5-5",
++  name: "Claude Sonnet 5.5",
++  provider: { id: "anthropic" },
++  capabilities: { input: { image: true, pdf: true } },
++}
++
++function controls(model: object): () => ComposerControls {
++  const selection = {
++    ready: Object.assign(() => true, { promise: undefined }),
++    key: () => ({ providerID: "anthropic", modelID: "claude-sonnet-5-5" }),
++    current: () => model,
++    recent: () => [model],
++    favorite: { list: () => [], toggle() {} },
++    list: () => [model],
++    cycle() {},
++    set() {},
++    visible: () => true,
++    setVisibility() {},
++    variant: { configured: () => undefined, current: () => undefined, list: () => [], set() {}, cycle() {} },
++  } as unknown as ModelSelection
++  return () => ({
++    agents: {
++      available: [{ name: "erpclaw", mode: "primary" }],
++      options: ["erpclaw"],
++      current: "erpclaw",
++      visible: true,
++      select() {},
++    },
++    model: { selection, providerName: "Anthropic", paid: true, loading: false },
++  })
++}
++
++type PromptRequest = Parameters<ComposerSession["data"]["session"]["prompt"]>[0]
++
++function session(requests: PromptRequest[]): ComposerSession {
++  return {
++    id: `photo-session-${Math.random().toString(36).slice(2)}`,
++    directory: "/books",
++    handoff: { set() {}, hold() {}, settle() {}, clear() {} },
++    current: () => undefined,
++    admitted: () => false,
++    api: {
++      switchAgent: async () => undefined,
++      switchModel: async () => undefined,
++      shell: async () => undefined,
++      command: async () => undefined,
++      revert: { commit: async () => undefined },
++    },
++    file: { list: async () => ({ data: [] }) },
++    data: {
++      location: { command: { list: () => [] } },
++      session: {
++        setStatus() {},
++        acceptSend() {},
++        prompt: async (value: PromptRequest) => {
++          await value.prepare?.()
++          requests.push(value)
++          return {
++            id: value.id ?? "msg",
++            sessionID: value.sessionID,
++            time: { created: 0 },
++            type: "user" as const,
++            payload: { text: value.text },
++            delivery: value.delivery ?? "steer",
++          }
++        },
++      },
++    },
++  } as unknown as ComposerSession
++}
++
++function composer(model: object = readsImages, chatAuthorization?: string) {
++  const state: ComposerStateTarget = createMemoryComposerState({ prompt: "Record this receipt" }).capture()
++  const requests: PromptRequest[] = []
++  const ctl = controls(model)
++  const adapter: ActiveComposerAdapter = {
++    kind: "active-session",
++    state,
++    ready: () => true,
++    controls: ctl,
++    working: () => false,
++    session: () => session(requests),
++    interrupt: async () => undefined,
++    submitted() {},
++    setEditor() {},
++  }
++  const editor = document.createElement("div")
++  let attach!: ReturnType<typeof createComposerAttachments>
++  let submit!: ReturnType<typeof createComposerSubmit>
++  const dispose = createRoot((dispose) => {
++    attach = createComposerAttachments({
++      directory: () => "/books",
++      destination: () => ({
++        input: (ctl().model.selection.current() as typeof readsImages).capabilities.input,
++        local: false,
++        upload: async () => {
++          throw new Error("no path uploads here")
++        },
++        chatAuthorization,
++      }),
++      isDialogActive: () => false,
++      duplicate() {},
++      onError(error) {
++        throw error
++      },
++      onUploadError(error) {
++        throw error
++      },
++      // The draft keeps the attached bytes as the page would, readable again at the send.
++      store: async (file) => {
++        const bytes = new Uint8Array(await file.arrayBuffer())
++        return { id: `media:${sha(bytes)}`, url: toDataUrl(bytes, file.type) }
++      },
++      capture: () => ({ current: state.current, cursor: state.cursor, set: state.set }),
++      editor: () => editor,
++      focusEditor() {},
++      addPart: () => false,
++      setDraggingType() {},
++    })
++    submit = createComposerSubmit({
++      adapter,
++      mode: () => "normal",
++      commands: () => [],
++      delivery: () => "steer",
++      editor: () => undefined,
++      queueScroll() {},
++      addToHistory() {},
++      removeFromHistory() {},
++      resetHistory() {},
++      closePopover() {},
++      notify: { missingSelection() {}, unqueueable() {}, failed() {} },
++      comments: { capture: () => [], clear() {}, restore() {} },
++    })
++    return dispose
++  })
++  return { state, requests, attach, submit, dispose }
++}
++
++const images = (state: ComposerStateTarget) =>
++  state.current().filter((part): part is ImageAttachmentPart => part.type === "image")
++const question = () => document.querySelector('[data-component="erpclaw-photo-question"]')
++const notices = () =>
++  Array.from(document.querySelectorAll('[data-component="erpclaw-photo-notice"]')).map((node) =>
++    node.firstChild?.textContent?.trim(),
++  )
++
++async function until(check: () => unknown, what: string) {
++  for (let tries = 0; tries < 200; tries++) {
++    if (check()) return
++    await new Promise((resolve) => setTimeout(resolve, 5))
++  }
++  throw new Error(`timed out waiting for ${what}`)
++}
++
++function click(slot: string) {
++  const node = document.querySelector(`[data-slot="${slot}"]`) as HTMLButtonElement | null
++  if (!node) throw new Error(`no ${slot}`)
++  node.click()
++}
++
++async function attachPhone(c: ReturnType<typeof composer>) {
++  await c.attach.addAttachments([new File([PHONE_JPEG], "receipt.jpg", { type: "image/jpeg" })])
++}
++
++describe("a receipt photo in the chat", () => {
++  test("no photo is sent without a yes: Keep sends the text alone, and each send asks again", async () => {
++    const c = composer()
++    await attachPhone(c)
++    expect(images(c.state)).toHaveLength(1)
++
++    const sending = c.submit.submit(new Event("submit"))
++    await until(question, "the question")
++    // Nothing left before the answer.
++    expect(c.requests).toHaveLength(0)
++    expect(question()?.textContent).toContain(
++      "Send this photo to Claude Sonnet 5.5 from Anthropic to read the amount? Anthropic's own terms apply to it.",
++    )
++    click("erpclaw-photo-keep")
++    await sending
++    await until(() => c.requests.length === 1, "the request")
++    expect(c.requests[0]!.text).toBe("Record this receipt")
++    expect(c.requests[0]!.files).toEqual([])
++    expect(notices()).toContain(ERPCLAW_PHOTO_KEPT_LINE)
++    expect(question()).toBeNull()
++
++    // The same photo again: the question again, and Escape keeps it too.
++    await attachPhone(c)
++    const again = c.submit.submit(new Event("submit"))
++    await until(question, "the second question")
++    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }))
++    await again
++    await until(() => c.requests.length === 2, "the second request")
++    expect(c.requests.every((request) => (request.files ?? []).length === 0)).toBe(true)
++    c.dispose()
++  })
++
++  test("a JPEG goes to the books first, upright with no Exif, then Send carries those very bytes", async () => {
++    const c = composer(readsImages, CHAT_SIGN_IN)
++    await attachPhone(c)
++
++    // The upload first, through the books proxy with the csrf header and the chat's own sign-in (the proxy passes
++    // the upload to the chat page only), before any question.
++    expect(sent).toHaveLength(1)
++    expect(sent[0]!.url).toBe("/books/upload?name=receipt.jpg")
++    expect(sent[0]!.method).toBe("POST")
++    expect(sent[0]!.headers.get("x-csrf")).toBe("page-csrf")
++    expect(sent[0]!.headers.get("authorization")).toBe(CHAT_SIGN_IN)
++    expect(sent[0]!.headers.get("content-type")).toBe("image/jpeg")
++    expect(drawnWith).toEqual([{ imageOrientation: "from-image" }])
++    expect(erpclawJpegHasApp1(sent[0]!.body)).toBe(false)
++    expect(sha(sent[0]!.body)).not.toBe(sha(PHONE_JPEG))
++    expect(question()).toBeNull()
++
++    const sending = c.submit.submit(new Event("submit"))
++    await until(question, "the question")
++    expect(question()?.textContent).toContain(ERPCLAW_PHOTO_SEND)
++    expect(question()?.textContent).toContain(ERPCLAW_PHOTO_KEEP)
++    click("erpclaw-photo-send")
++    await sending
++    await until(() => c.requests.length === 1, "the request")
++    const files = c.requests[0]!.files ?? []
++    expect(files).toHaveLength(1)
++    expect(files[0]!.uri.startsWith("data:image/jpeg;base64,")).toBe(true)
++    const bytes = fromDataUrl(files[0]!.uri)
++    expect(sha(bytes)).toBe(sha(sent[0]!.body))
++    expect(erpclawJpegHasApp1(bytes)).toBe(false)
++    c.dispose()
++  })
++
++  test("a HEIC photo shows its words, uploads nothing and sends nothing", async () => {
++    const c = composer()
++    for (const file of [
++      new File([new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70])], "IMG_0412.HEIC", { type: "image/heic" }),
++      new File([new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70])], "IMG_0413.heif", { type: "" }),
++    ]) {
++      await c.attach.addAttachments([file])
++    }
++    expect(notices()).toEqual([ERPCLAW_PHOTO_HEIC_LINE, ERPCLAW_PHOTO_HEIC_LINE])
++    expect(sent).toHaveLength(0)
++    expect(images(c.state)).toHaveLength(0)
++    await c.submit.submit(new Event("submit"))
++    await until(() => c.requests.length === 1, "the request")
++    expect(c.requests[0]!.files).toEqual([])
++    expect(question()).toBeNull()
++    c.dispose()
++  })
++
++  test("a refused upload shows the code's words and attaches nothing", async () => {
++    const c = composer()
++    uploadAnswer = () => Response.json({ error: "sign_in_needed" }, { status: 401 })
++    await attachPhone(c)
++    expect(sent).toHaveLength(1)
++    expect(notices()).toEqual(["Sign in to books first, then attach the photo again. Nothing was sent."])
++    expect(images(c.state)).toHaveLength(0)
++    c.dispose()
++  })
++
++  test("a PNG passes as it is; a model that cannot read images gets the text alone, with no question", async () => {
++    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3])
++    const c = composer({ ...readsImages, capabilities: { input: { image: false, pdf: false } } })
++    await c.attach.addAttachments([new File([png], "receipt.png", { type: "image/png" })])
++    expect(sent).toHaveLength(1)
++    expect(sha(sent[0]!.body)).toBe(sha(png))
++    // A page that holds no chat password sends no sign-in header: its same-origin chat session goes as it is.
++    expect(sent[0]!.headers.get("authorization")).toBeNull()
++    expect(drawnWith).toEqual([])
++    expect(images(c.state)).toHaveLength(0)
++    expect(notices()).toEqual([ERPCLAW_PHOTO_KEPT_LINE])
++
++    // A photo already in the draft when the model changed to one that cannot read it: not sent, no question.
++    const id = `media:${sha(png)}`
++    c.state.set([
++      ...c.state.current(),
++      { type: "image", id, filename: "receipt.png", mime: "image/png", blob: { id, url: toDataUrl(png, "image/png") } },
++    ])
++    await c.submit.submit(new Event("submit"))
++    await until(() => c.requests.length === 1, "the request")
++    expect(c.requests[0]!.files).toEqual([])
++    expect(question()).toBeNull()
++    c.dispose()
++  })
++})
+diff --git a/packages/app/src/composer/erpclaw-receipt-photo.ts b/packages/app/src/composer/erpclaw-receipt-photo.ts
+new file mode 100644
+index 0000000000..3d0bf0d452
+--- /dev/null
++++ b/packages/app/src/composer/erpclaw-receipt-photo.ts
+@@ -0,0 +1,337 @@
++// ERPClaw: a photo in the chat, such as a receipt. It goes to the books first and to the model only after the
++// person says so, at each send.
++//
++// At attach: a HEIC or HEIF photo is refused with words (the books keep PDF, PNG and JPEG only); a JPEG is drawn
++// upright and encoded again, so the copy carries no Exif (no place where it was taken) and is not sideways once the
++// books strip Exif; that copy goes first to the books (`POST /books/upload` with the csrf header, through the one
++// books fetch layer, with the chat's own sign-in: the proxy passes the upload to the chat page only); a refused
++// upload shows the code's words and attaches nothing. PNG and PDF pass as they are.
++//
++// At send: the one place where a photo's bytes enter a request (sendPrompt in submit.ts) asks first. "Send the photo"
++// sends the copy the books hold; "Keep it on this Mac" sends the text alone and shows the kept line. A model that the
++// chat marks as unable to read the photo's kind gets the text alone, with the same line. Nothing else sends a photo.
++import { booksCsrf, booksFetch } from "@/session/requests/books-card"
++
++export const ERPCLAW_PHOTO_HEIC_LINE =
++  "This photo is in the HEIC format, which the books cannot keep. Share or save it as JPEG, then attach it again. Nothing was sent."
++export const ERPCLAW_PHOTO_SEND = "Send the photo"
++export const ERPCLAW_PHOTO_KEEP = "Keep it on this Mac"
++export const ERPCLAW_PHOTO_KEPT_LINE =
++  "The photo stays on this Mac. Say the amount; the photo is kept with the expense."
++// An upload the books server refused with a code that has no words of its own here.
++export const ERPCLAW_PHOTO_NOT_HELD_LINE = "The photo could not be put in the books. Nothing was sent."
++
++export function erpclawPhotoQuestion(model: string, provider: string): string {
++  return `Send this photo to ${model} from ${provider} to read the amount? ${provider}'s own terms apply to it.`
++}
++
++// The books server's upload answers carry a code only (page.py upload_routes); these are the books' own words for
++// each code (erpclaw_core files.py, uploads.py, plugin_text.py), and the card's sign-in words.
++export const ERPCLAW_PHOTO_UPLOAD_WORDS: Readonly<Record<string, string>> = {
++  sign_in_needed: "Sign in to books first, then attach the photo again. Nothing was sent.",
++  forged_request: "The books could not check this page. Reload it, then attach the photo again. Nothing was sent.",
++  forbidden: "You cannot add files to these books. Nothing was sent.",
++  file_type_refused: "Only PDF, PNG or JPEG files can be saved. Please choose one of those; nothing was changed.",
++  file_size_refused: "A stored file holds at least one byte and at most 10 MB.",
++  file_empty: "The file is empty.",
++  file_not_bytes: "The file could not be saved. Please try making it again; nothing was changed.",
++  file_not_saved: "The file could not be saved safely.",
++  files_home_missing: "ERPClaw's storage folder isn't set up yet, so the file could not be saved.",
++  attachment_name:
++    "An attachment's name is 1 to 200 characters, with no line break, control character, slash or backslash.",
++}
++
++// The drawn copy stays within every provider's image limit the chat offers: the longest side at most 2000 pixels and
++// at most 5 MB of bytes (the tightest per-image cap among them).
++export const ERPCLAW_PHOTO_MAX_SIDE = 2000
++export const ERPCLAW_PHOTO_MAX_BYTES = 5 * 1024 * 1024
++const JPEG_QUALITY = 0.88
++
++export type ErpclawPhotoRoute = {
++  /** The model's name as the chat shows it. */
++  model: string
++  /** The provider's name as the chat shows it. */
++  provider: string
++  /** What the chat marks the model as able to read. */
++  input: { image: boolean; pdf: boolean }
++}
++
++export type ErpclawPhotoAnswer = "send" | "keep"
++
++// ---------------------------------------------------------------------------
++// At attach.
++// ---------------------------------------------------------------------------
++
++/** A HEIC or HEIF photo, by its type or its name. */
++export function erpclawIsHeic(file: { name: string; type: string }): boolean {
++  const type = file.type.split(";", 1)[0]?.trim().toLowerCase() ?? ""
++  if (type === "image/heic" || type === "image/heif" || type === "image/heic-sequence" || type === "image/heif-sequence")
++    return true
++  return /\.(heic|heif)$/i.test(file.name.trim())
++}
++
++/** A file that goes to the books first: any image, and a PDF. */
++export function erpclawIsPhoto(file: { name: string; type: string }, mime: string): boolean {
++  return erpclawIsHeic(file) || mime.startsWith("image/") || mime === "application/pdf"
++}
++
++/** The JPEG's bytes without any APP1 segment (Exif, XMP). Bytes that are not a JPEG come back unchanged. */
++export function erpclawJpegWithoutApp1(bytes: Uint8Array): Uint8Array {
++  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return bytes
++  const kept: Uint8Array[] = [bytes.subarray(0, 2)]
++  let at = 2
++  while (at + 4 <= bytes.length && bytes[at] === 0xff) {
++    const marker = bytes[at + 1]!
++    // Start of scan: the rest is the image data, kept as it is.
++    if (marker === 0xda) break
++    const length = (bytes[at + 2]! << 8) | bytes[at + 3]!
++    const end = at + 2 + length
++    if (length < 2 || end > bytes.length) return bytes
++    if (marker !== 0xe1) kept.push(bytes.subarray(at, end))
++    at = end
++  }
++  kept.push(bytes.subarray(at))
++  const out = new Uint8Array(kept.reduce((sum, part) => sum + part.length, 0))
++  let put = 0
++  for (const part of kept) {
++    out.set(part, put)
++    put += part.length
++  }
++  return out
++}
++
++/** Whether a JPEG holds an APP1 segment before its image data. */
++export function erpclawJpegHasApp1(bytes: Uint8Array): boolean {
++  return erpclawJpegWithoutApp1(bytes).length !== bytes.length
++}
++
++// The JPEG drawn upright (its Exif orientation applied) on a canvas and encoded again: the canvas writes no Exif.
++// Smaller, then smaller again, until it fits the limits above.
++async function drawUpright(file: File): Promise<File> {
++  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" })
++  try {
++    let scale = Math.min(1, ERPCLAW_PHOTO_MAX_SIDE / Math.max(bitmap.width, bitmap.height, 1))
++    for (let attempt = 0; attempt < 8; attempt++) {
++      const width = Math.max(1, Math.round(bitmap.width * scale))
++      const height = Math.max(1, Math.round(bitmap.height * scale))
++      const canvas = document.createElement("canvas")
++      canvas.width = width
++      canvas.height = height
++      const context = canvas.getContext("2d")
++      if (!context) throw new Error("no canvas")
++      context.drawImage(bitmap, 0, 0, width, height)
++      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY))
++      if (!blob) throw new Error("no JPEG")
++      const bytes = erpclawJpegWithoutApp1(new Uint8Array(await blob.arrayBuffer()))
++      if (bytes.length <= ERPCLAW_PHOTO_MAX_BYTES)
++        return new File([bytes as BlobPart], file.name, { type: "image/jpeg", lastModified: file.lastModified })
++      scale *= 0.75
++    }
++    throw new Error("too large")
++  } finally {
++    bitmap.close()
++  }
++}
++
++async function uploadRefusal(answer: Response): Promise<string> {
++  const body = (await answer.json().catch(() => undefined)) as { error?: unknown } | undefined
++  const code = typeof body?.error === "string" ? body.error : ""
++  return ERPCLAW_PHOTO_UPLOAD_WORDS[code] ?? ERPCLAW_PHOTO_NOT_HELD_LINE
++}
++
++export type ErpclawPhotoHeld = { held: true; file: File; mime: string } | { held: false }
++
++/**
++ * A photo the person attached, put in the books first. The answer holds the copy the books hold (the JPEG drawn
++ * upright with no Exif; PNG and PDF as they are), or nothing when it was refused, with the words shown.
++ * `chatAuthorization` is the chat's own sign-in header when the page holds the chat password; without it, the
++ * browser's same-origin chat session goes with the request as it does with every other.
++ */
++export async function erpclawHoldPhoto(
++  file: File,
++  mime: string,
++  chatAuthorization?: string,
++): Promise<ErpclawPhotoHeld> {
++  if (erpclawIsHeic(file)) {
++    erpclawPhotoNotice(ERPCLAW_PHOTO_HEIC_LINE)
++    return { held: false }
++  }
++  let copy = file
++  if (mime === "image/jpeg") {
++    try {
++      copy = await drawUpright(file)
++    } catch {
++      erpclawPhotoNotice(ERPCLAW_PHOTO_NOT_HELD_LINE)
++      return { held: false }
++    }
++  }
++  let answer: Response
++  try {
++    answer = await booksFetch(`/books/upload?name=${encodeURIComponent(copy.name)}`, {
++      method: "POST",
++      headers: {
++        "Content-Type": mime,
++        Accept: "application/json",
++        "x-csrf": booksCsrf(),
++        ...(chatAuthorization ? { Authorization: chatAuthorization } : {}),
++      },
++      body: copy,
++    })
++  } catch {
++    erpclawPhotoNotice(ERPCLAW_PHOTO_NOT_HELD_LINE)
++    return { held: false }
++  }
++  if (!answer.ok) {
++    erpclawPhotoNotice(await uploadRefusal(answer))
++    return { held: false }
++  }
++  return { held: true, file: copy, mime }
++}
++
++// ---------------------------------------------------------------------------
++// At send.
++// ---------------------------------------------------------------------------
++
++function readable(mime: string, route: ErpclawPhotoRoute | undefined): boolean {
++  if (!route) return false
++  if (mime === "application/pdf") return route.input.pdf
++  return route.input.image
++}
++
++/**
++ * The photos of one send that may go to the model: none until the person says "Send the photo" to this send's
++ * question. A photo the model cannot read stays behind without a question. Whatever stays, the kept line shows.
++ */
++export async function erpclawPhotosToSend<T extends { mime: string }>(
++  images: readonly T[],
++  route: ErpclawPhotoRoute | undefined,
++): Promise<T[]> {
++  if (images.length === 0) return []
++  const sendable = images.filter((image) => readable(image.mime, route))
++  if (sendable.length === 0 || !route) {
++    erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++    return []
++  }
++  const answer = await erpclawAskPhoto(route).catch((): ErpclawPhotoAnswer => "keep")
++  if (answer !== "send") {
++    erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++    return []
++  }
++  if (sendable.length !== images.length) erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++  return sendable
++}
++
++// The question, drawn over the page. One question at a time: a second send while one is open waits for it.
++let asking: Promise<ErpclawPhotoAnswer> | undefined
++
++export function erpclawAskPhoto(route: ErpclawPhotoRoute): Promise<ErpclawPhotoAnswer> {
++  const before = asking ?? Promise.resolve<ErpclawPhotoAnswer>("keep")
++  const next = before.then(() => drawQuestion(route))
++  asking = next
++  void next.finally(() => {
++    if (asking === next) asking = undefined
++  })
++  return next
++}
++
++function button(text: string, slot: string, main: boolean): HTMLButtonElement {
++  const element = document.createElement("button")
++  element.type = "button"
++  element.textContent = text
++  element.setAttribute("data-slot", slot)
++  element.style.cssText = [
++    `background:${main ? "#3a5a4e" : "#ffffff"}`,
++    `border:1px solid ${main ? "#3a5a4e" : "#d6d3cb"}`,
++    "border-radius:8px",
++    "padding:6px 14px",
++    "font-size:13px",
++    `color:${main ? "#ffffff" : "#1a1814"}`,
++    "cursor:pointer",
++  ].join(";")
++  return element
++}
++
++function drawQuestion(route: ErpclawPhotoRoute): Promise<ErpclawPhotoAnswer> {
++  return new Promise((resolve) => {
++    const shade = document.createElement("div")
++    shade.setAttribute("data-component", "erpclaw-photo-question")
++    shade.setAttribute("role", "dialog")
++    shade.setAttribute("aria-modal", "true")
++    shade.style.cssText =
++      "position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;background:rgba(26,24,20,0.35)"
++    const box = document.createElement("div")
++    box.style.cssText =
++      "background:#ffffff;border:1px solid #d8b875;border-radius:14px;box-shadow:0 0 0 3px #fef3c7;padding:14px 16px;max-width:420px;display:flex;flex-direction:column;gap:12px"
++    const text = document.createElement("p")
++    text.setAttribute("data-slot", "erpclaw-photo-question-text")
++    text.style.cssText = "margin:0;font-size:14px;color:#1a1814"
++    text.textContent = erpclawPhotoQuestion(route.model, route.provider)
++    const row = document.createElement("div")
++    row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap"
++    const keep = button(ERPCLAW_PHOTO_KEEP, "erpclaw-photo-keep", false)
++    const send = button(ERPCLAW_PHOTO_SEND, "erpclaw-photo-send", true)
++    let done = false
++    const end = (answer: ErpclawPhotoAnswer) => {
++      if (done) return
++      done = true
++      document.removeEventListener("keydown", onKey, true)
++      shade.remove()
++      resolve(answer)
++    }
++    // Escape keeps the photo, as the safe answer.
++    const onKey = (event: KeyboardEvent) => {
++      if (event.key !== "Escape") return
++      event.preventDefault()
++      event.stopPropagation()
++      end("keep")
++    }
++    keep.addEventListener("click", () => end("keep"))
++    send.addEventListener("click", () => end("send"))
++    document.addEventListener("keydown", onKey, true)
++    row.append(keep, send)
++    box.append(text, row)
++    shade.append(box)
++    document.body.append(shade)
++    keep.focus()
++  })
++}
++
++// A line for the person over the composer: the HEIC words, an upload's refusal, the kept line.
++const NOTICE_MS = 12000
++
++export function erpclawPhotoNotice(line: string): void {
++  if (typeof document === "undefined") return
++  const notice = document.createElement("div")
++  notice.setAttribute("data-component", "erpclaw-photo-notice")
++  notice.setAttribute("role", "status")
++  notice.style.cssText =
++    "position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:1000;max-width:520px;background:#ffffff;border:1px solid #d6d3cb;border-radius:10px;padding:8px 12px;font-size:13px;color:#1a1814;box-shadow:0 2px 8px rgba(26,24,20,0.12);display:flex;gap:10px;align-items:flex-start"
++  const text = document.createElement("span")
++  text.textContent = line
++  const close = document.createElement("button")
++  close.type = "button"
++  close.textContent = "×"
++  close.setAttribute("aria-label", "Close")
++  close.style.cssText = "background:none;border:none;font-size:15px;line-height:1;cursor:pointer;color:#6b675c"
++  close.addEventListener("click", () => notice.remove())
++  notice.append(text, close)
++  document.body.append(notice)
++  setTimeout(() => notice.remove(), NOTICE_MS)
++}
++
++/** The route of the next send as the composer's controls name it. */
++export function erpclawPhotoRouteOf(model: {
++  selection: { current: () => { name?: string; id?: string; capabilities?: { input?: { image?: boolean; pdf?: boolean } } } | undefined }
++  providerName?: string
++  label?: { provider?: string; model?: string }
++}): ErpclawPhotoRoute | undefined {
++  const current = model.selection.current()
++  if (!current) return undefined
++  const name = model.label?.model || current.name || current.id || "the model"
++  const provider = model.label?.provider || model.providerName || "its provider"
++  return {
++    model: name,
++    provider,
++    input: { image: current.capabilities?.input?.image === true, pdf: current.capabilities?.input?.pdf === true },
++  }
++}
+diff --git a/packages/app/src/composer/submit.ts b/packages/app/src/composer/submit.ts
+index 32449ebb41..6d9ccc87ff 100644
+--- a/packages/app/src/composer/submit.ts
++++ b/packages/app/src/composer/submit.ts
+@@ -13,6 +13,7 @@ import type {
+   ComposerSubmissionHandle,
+ } from "./adapter"
+ import { buildPromptRequest, commentMentions, noteComment, quoteComment } from "./request"
++import { erpclawPhotoRouteOf, erpclawPhotosToSend, type ErpclawPhotoRoute } from "./erpclaw-receipt-photo"
+ import { getDirectory, getFilename } from "@opencode/util/path"
+ import { setCursorPosition } from "./editor/dom"
+ import { blobDataUrl, resolveBlobUrl } from "@/runtime/persistence/drafts"
+@@ -591,7 +592,9 @@ function dispatchPrompt(input: ComposerSubmitInput, session: ComposerSession, va
+ 
+   updateStatus(session, { type: "dispatched", id: value.id, working })
+ 
+-  const sending = sendPrompt(session, value, input.adapter.controls().model.selection.trackSessionCommit).then(
++  const sending = sendPrompt(session, value, input.adapter.controls().model.selection.trackSessionCommit, () =>
++    erpclawPhotoRouteOf(input.adapter.controls().model),
++  ).then(
+     () => ({ ok: true as const }),
+     (error) => ({ ok: false as const, error }),
+   )
+@@ -819,8 +822,12 @@ async function sendPrompt(
+   session: ComposerSession,
+   value: ComposerSubmission,
+   track: ModelSelection["trackSessionCommit"] | undefined,
++  route?: () => ErpclawPhotoRoute | undefined,
+ ) {
+-  const request = await buildSubmissionRequest(session, value)
++  // ERPClaw: the one place where a photo's bytes enter a request. Each send that carries one asks first; a photo goes
++  // only after "Send the photo", and "Keep it on this Mac" sends the text alone (erpclaw-receipt-photo.ts).
++  const images = await erpclawPhotosToSend(value.images, route?.())
++  const request = await buildSubmissionRequest(session, images.length === value.images.length ? value : { ...value, images })
+ 
+   // Switching agent or model reconfigures the session immediately, and with it
+   // the remainder of a running turn. A steer targets that turn, so its
+diff --git a/packages/app/src/session/requests/books-card-panel.tsx b/packages/app/src/session/requests/books-card-panel.tsx
+index 72b5f5a494..232d8bd816 100644
+--- a/packages/app/src/session/requests/books-card-panel.tsx
++++ b/packages/app/src/session/requests/books-card-panel.tsx
+@@ -15,6 +15,7 @@ import {
+   type BooksCardData,
+   type BooksCardStore,
+ } from "./books-card"
++import { booksCardPhoto } from "./books-card-photo"
+ 
+ export function BooksCardView(props: { store: BooksCardStore }) {
+   const store = props.store
+@@ -154,9 +155,18 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+             </div>
+             <div
+               data-slot="books-card-rows"
+-              style={{ background: "#f5f4f0", border: "1px solid #e7e5e0", "border-radius": "8px", padding: "8px 10px" }}
++              style={{
++                background: "#f5f4f0",
++                border: "1px solid #e7e5e0",
++                "border-radius": "8px",
++                padding: "8px 10px",
++                display: "flex",
++                "flex-wrap": "wrap",
++                gap: "10px",
++                "align-items": "flex-start",
++              }}
+             >
+-              <table style={{ width: "100%", "border-collapse": "collapse", "font-size": "13px" }}>
++              <table style={{ flex: "1 1 220px", "border-collapse": "collapse", "font-size": "13px" }}>
+                 <tbody>
+                   <For each={rows()}>
+                     {(row) => (
+@@ -172,6 +182,7 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+                   </For>
+                 </tbody>
+               </table>
++              <BooksCardPhotoView card={shown()} url={store.photoUrl?.()} />
+             </div>
+             <Show when={booksWarnings(shown()).length > 0}>
+               <ul data-slot="books-card-warnings" style={{ margin: "0", padding: "0", "list-style": "none", display: "flex", "flex-direction": "column", gap: "4px" }}>
+@@ -502,3 +513,36 @@ function booksFilledLines(card: BooksCardData): string[] {
+   }
+   return out
+ }
++
++// ERPClaw: the card's photo (a receipt) beside its rows, from the store's `blob:` address: an image for PNG and
++// JPEG, the PDF in a frame. Nothing while the card has none or its bytes have not come.
++function BooksCardPhotoView(props: { card: BooksCardData; url: string | undefined }) {
++  const photo = () => booksCardPhoto(props.card)
++  return (
++    <Show when={photo() && props.url ? { photo: photo()!, url: props.url! } : undefined}>
++      {(shown) => (
++        <figure data-slot="books-card-photo" style={{ margin: "0", flex: "0 1 220px", "min-inline-size": "0" }}>
++          <Show
++            when={shown().photo.media_type !== "application/pdf"}
++            fallback={
++              <iframe
++                src={shown().url}
++                title={shown().photo.name}
++                style={{ width: "100%", height: "280px", border: "1px solid #e7e5e0", "border-radius": "6px", background: "#ffffff" }}
++              />
++            }
++          >
++            <img
++              src={shown().url}
++              alt={shown().photo.name}
++              style={{ "max-width": "100%", "max-height": "280px", "border-radius": "6px", display: "block" }}
++            />
++          </Show>
++          <figcaption style={{ "font-size": "12px", color: "#6b675c", "margin-top": "4px", "overflow-wrap": "anywhere" }}>
++            {shown().photo.name}
++          </figcaption>
++        </figure>
++      )}
++    </Show>
++  )
++}
+diff --git a/packages/app/src/session/requests/books-card-photo.test.tsx b/packages/app/src/session/requests/books-card-photo.test.tsx
+new file mode 100644
+index 0000000000..16c8fac968
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card-photo.test.tsx
+@@ -0,0 +1,94 @@
++// ERPClaw: a card with a photo (a receipt) draws it beside its rows, in the one panel the chat card and the inbox
++// share. The bytes come once through the books fetch layer and show from a `blob:` address; the token never renders.
++import { afterEach, describe, expect, test } from "bun:test"
++import { createRoot } from "solid-js"
++import { render } from "solid-js/web"
++import { createBooksCard } from "./books-card"
++import { BooksCardView } from "./books-card-panel"
++import type { BooksFetch } from "./books-sign-in"
++
++const TOKEN = "photo-card-token"
++const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xdb, 0x00, 0x04, 0x01, 0x02, 0xff, 0xd9])
++
++function card(photo: object | undefined) {
++  return {
++    state: "waits",
++    action: "record_expense",
++    title: "Record an expense",
++    rows: [
++      { label: "Amount", value: "23.47 USD (read from the photo: check it)", amounts: ["23.47"] },
++      { label: "Receipt", value: "receipt.jpg (JPEG)" },
++      { label: "Expense account", value: "6300 Office Supplies" },
++    ],
++    books: [],
++    warnings: [],
++    filled_in: [],
++    expires_in_sec: 600,
++    version: 1,
++    ...(photo ? { photo } : {}),
++  }
++}
++
++const PHOTO = { name: "receipt.jpg", media_type: "image/jpeg", size: JPEG.length, sha256: "a".repeat(64) }
++
++let mounted: (() => void) | undefined
++
++afterEach(() => {
++  mounted?.()
++  mounted = undefined
++  document.body.innerHTML = ""
++})
++
++async function until(check: () => unknown, what: string) {
++  for (let tries = 0; tries < 200; tries++) {
++    if (check()) return
++    await new Promise((resolve) => setTimeout(resolve, 5))
++  }
++  throw new Error(`timed out waiting for ${what}`)
++}
++
++function draw(body: object) {
++  const calls: string[] = []
++  const fetchBooks: BooksFetch = async (path) => {
++    calls.push(path)
++    if (path.endsWith("/photo")) return new Response(JPEG, { headers: { "Content-Type": "image/jpeg" } })
++    return Response.json(body)
++  }
++  const host = document.createElement("div")
++  document.body.append(host)
++  const store = createRoot((dispose) => {
++    const made = createBooksCard({ token: TOKEN, fetchBooks, pollMs: 20, countMs: 1000 })
++    const unmount = render(() => <BooksCardView store={made} />, host)
++    mounted = () => {
++      unmount()
++      dispose()
++    }
++    return made
++  })
++  return { calls, host, store }
++}
++
++describe("the card's photo", () => {
++  test("an image with a blob: source beside the Amount row, fetched once through the fetch layer", async () => {
++    const { calls, host } = draw(card(PHOTO))
++    await until(() => host.querySelector('[data-slot="books-card-photo"] img'), "the photo")
++    const rows = host.querySelector('[data-slot="books-card-rows"]')!
++    const image = rows.querySelector('[data-slot="books-card-photo"] img') as HTMLImageElement
++    expect(image.getAttribute("src")!.startsWith("blob:")).toBe(true)
++    expect(image.getAttribute("alt")).toBe("receipt.jpg")
++    expect(rows.textContent).toContain("23.47 USD (read from the photo: check it)")
++    expect(rows.querySelector("table")!.textContent).toContain("Amount")
++    // The card polls on; the photo is not fetched again.
++    await until(() => calls.filter((path) => !path.endsWith("/photo")).length >= 3, "the polls")
++    expect(calls.filter((path) => path.endsWith("/photo"))).toEqual([`/books/api/cards/${TOKEN}/photo`])
++    expect(document.body.innerHTML).not.toContain(TOKEN)
++  })
++
++  test("a card without a photo fetches none and draws none", async () => {
++    const { calls, host } = draw(card(undefined))
++    await until(() => host.querySelector('[data-slot="books-card-rows"]'), "the rows")
++    await until(() => calls.length >= 2, "a poll")
++    expect(calls.some((path) => path.endsWith("/photo"))).toBe(false)
++    expect(host.querySelector('[data-slot="books-card-photo"]')).toBeNull()
++  })
++})
+diff --git a/packages/app/src/session/requests/books-card-photo.ts b/packages/app/src/session/requests/books-card-photo.ts
+new file mode 100644
+index 0000000000..bc2061d49e
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card-photo.ts
+@@ -0,0 +1,83 @@
++// ERPClaw: the photo a books card shows beside its rows (a receipt), for the chat card and the inbox alike. The
++// books server's card JSON names it (`photo`: name, media type, size and sha256, never an id); the bytes come from
++// the card's photo route through the one books fetch layer, once per photo, and show from a `blob:` address, so the
++// card's token never renders.
++import { createEffect, createSignal, onCleanup } from "solid-js"
++import type { BooksFetch } from "./books-sign-in"
++
++export type BooksCardPhoto = {
++  name: string
++  media_type: "image/jpeg" | "image/png" | "application/pdf"
++  size?: number
++  sha256: string
++}
++
++const SHOWN = new Set(["image/jpeg", "image/png", "application/pdf"])
++
++/** The card's photo as the books server gave it, or undefined. */
++export function booksCardPhoto(card: unknown): BooksCardPhoto | undefined {
++  if (!card || typeof card !== "object") return undefined
++  const photo = (card as { photo?: unknown }).photo
++  if (!photo || typeof photo !== "object") return undefined
++  const record = photo as Record<string, unknown>
++  if (typeof record["sha256"] !== "string" || record["sha256"] === "") return undefined
++  if (typeof record["media_type"] !== "string" || !SHOWN.has(record["media_type"])) return undefined
++  return {
++    name: typeof record["name"] === "string" ? record["name"] : "",
++    media_type: record["media_type"] as BooksCardPhoto["media_type"],
++    size: typeof record["size"] === "number" ? record["size"] : undefined,
++    sha256: record["sha256"],
++  }
++}
++
++/** The proxy path of a card's photo. */
++export function booksCardPhotoPath(cardPath: string): string {
++  return `${cardPath}/photo`
++}
++
++/**
++ * The `blob:` address of the card's photo while it is shown. Fetched once for each photo (by its sha256): the card's
++ * poll does not fetch it again. A failed fetch shows no photo; the rows still show.
++ */
++export function createBooksCardPhoto(input: {
++  card: () => unknown
++  cardPath: string
++  fetchBooks: BooksFetch
++}): () => string | undefined {
++  const [url, setUrl] = createSignal<string | undefined>(undefined)
++  let shown: string | undefined
++  let address: string | undefined
++  let disposed = false
++
++  const release = () => {
++    if (address !== undefined) URL.revokeObjectURL(address)
++    address = undefined
++    setUrl(undefined)
++  }
++
++  createEffect(() => {
++    const photo = booksCardPhoto(input.card())
++    const sha = photo?.sha256
++    if (sha === shown) return
++    shown = sha
++    release()
++    if (!photo) return
++    void input
++      .fetchBooks(booksCardPhotoPath(input.cardPath), { method: "GET", headers: { Accept: photo.media_type } })
++      .then(async (answer) => {
++        if (!answer.ok || disposed || shown !== sha) return
++        const bytes = await answer.arrayBuffer()
++        if (disposed || shown !== sha) return
++        address = URL.createObjectURL(new Blob([bytes], { type: photo.media_type }))
++        setUrl(address)
++      })
++      .catch(() => undefined)
++  })
++
++  onCleanup(() => {
++    disposed = true
++    release()
++  })
++
++  return url
++}
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index a0ed3b10f3..1cc889bca5 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -11,6 +11,7 @@ import { createSignal, onCleanup } from "solid-js"
+ import { isBooksApproval } from "./books-approval"
+ import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
+ import { erpclawNoteCompany } from "./erpclaw-own-app"
++import { createBooksCardPhoto } from "./books-card-photo"
+ 
+ export type { BooksFetch } from "./books-sign-in"
+ 
+@@ -62,6 +63,7 @@ export type BooksCardData = {
+   note?: unknown
+   business_date?: unknown
+   currency?: unknown
++  photo?: unknown
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -318,6 +320,8 @@ export type BooksCardStore = {
+   signInAgain: () => void
+   refresh: () => void
+   dispose: () => void
++  /** The `blob:` address of the card's photo while it shows one (books-card-photo.ts). */
++  photoUrl?: () => string | undefined
+ }
+ 
+ export function createBooksCard(input: {
+@@ -804,7 +808,11 @@ export function createBooksCard(input: {
+   countTimer = setInterval(tickCount, countMs)
+   void load("initial")
+ 
++  // ERPClaw: the card's photo (a receipt) through the same fetch layer, once per photo.
++  const photoUrl = createBooksCardPhoto({ card, cardPath: base, fetchBooks })
++
+   return {
++    photoUrl,
+     card,
+     notice,
+     error,
+diff --git a/packages/cli/src/server-process.ts b/packages/cli/src/server-process.ts
+index c5e107ae99..67623782d0 100644
+--- a/packages/cli/src/server-process.ts
++++ b/packages/cli/src/server-process.ts
+@@ -112,7 +112,11 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
+       // books server's own sign-in guards its routes as before. A books
+       // address that names another host stops `serve` here.
+       const webui = yield* WebUi.handler()
+-      const books = yield* BooksProxy.handler()
++      // ERPClaw: the proxy's routes of the chat page only (the composer's upload) need the chat's own sign-in,
++      // checked as the chat server checks it, with this server's password.
++      const { authorizedRequest } = yield* Effect.promise(() => import("@opencode/server/middleware/authorization"))
++      const chatAuth = { password: Option.some(password), username: "opencode" }
++      const books = yield* BooksProxy.handler((request) => authorizedRequest(request, chatAuth))
+       const transform = <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
+         books(webui(app))
+       const remote = { urls: [] as ReadonlyArray<string> }
+diff --git a/packages/cli/src/services/books-proxy.test.ts b/packages/cli/src/services/books-proxy.test.ts
+index 03c564149b..7e73100262 100644
+--- a/packages/cli/src/services/books-proxy.test.ts
++++ b/packages/cli/src/services/books-proxy.test.ts
+@@ -1,12 +1,16 @@
+ // Unit tests for the one-origin books proxy.
+ import { describe, expect, test } from "bun:test"
+-import { Effect } from "effect"
++import { Effect, Option } from "effect"
++import { HttpEffect, HttpServerResponse } from "effect/http"
++import { authorizedRequest } from "@opencode/server/middleware/authorization"
+ import {
+   ADDRESS_NOT_SET,
+   BOOKS_URL_ENV,
+   ALLOW_LIST,
+   allowedMethodFor,
+   answerBooksRequest,
++  CHAT_SIGN_IN_ONLY,
++  type ChatSignIn,
+   checkAllowList,
+   filterCookieHeader,
+   filterRequestHeaders,
+@@ -14,10 +18,13 @@ import {
+   isBooksRequest,
+   isCleanPath,
+   isLoopbackHost,
++  needsChatSignIn,
++  NOT_FOUND,
+   rawPathOf,
+   rawQueryOf,
+   redactForLog,
+   resolveBooksTarget,
++  withBooksProxy,
+ } from "./books-proxy"
+ 
+ const TOKEN = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY0123456789-_"
+@@ -35,6 +42,8 @@ describe("the allow list", () => {
+       { method: "POST", pattern: "/api/cards/{token}/yes" },
+       { method: "POST", pattern: "/api/cards/{token}/no" },
+       { method: "POST", pattern: "/api/cards/{token}/change" },
++      { method: "GET", pattern: "/api/cards/{token}/photo" },
++      { method: "POST", pattern: "/upload" },
+     ])
+   })
+ 
+@@ -57,6 +66,12 @@ describe("the allow list", () => {
+     expect(checkAllowList(`/api/cards/${TOKEN}/no`, "GET")).toBe("method-not-allowed")
+     expect(checkAllowList(`/api/cards/${TOKEN}/change`, "GET")).toBe("method-not-allowed")
+     expect(checkAllowList(`/api/cards/${TOKEN}/yes`, "PUT")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}/photo`, "POST")).toBe("method-not-allowed")
++    expect(checkAllowList(`/api/cards/${TOKEN}/photo`, "DELETE")).toBe("method-not-allowed")
++    expect(checkAllowList("/upload", "GET")).toBe("method-not-allowed")
++    expect(checkAllowList("/upload", "PUT")).toBe("method-not-allowed")
++    expect(allowedMethodFor(`/api/cards/${TOKEN}/photo`)).toBe("GET")
++    expect(allowedMethodFor("/upload")).toBe("POST")
+   })
+ 
+   test("every other path is unknown", () => {
+@@ -402,3 +417,79 @@ describe("handler", () => {
+     }
+   })
+ })
++
++// ERPClaw: the composer's upload is the chat page's own step. The proxy passes it only with the chat's own sign-in,
++// checked by the chat server's own check, and never passes that sign-in on.
++describe("the upload needs the chat's own sign-in", () => {
++  const TEST_CHAT_WORD = "y".repeat(24)
++  const chatAuth = { password: Option.some(TEST_CHAT_WORD), username: "opencode" }
++  const signedIn: ChatSignIn = (request) => authorizedRequest(request, chatAuth)
++  const basic = (password: string) => `Basic ${btoa(`opencode:${password}`)}`
++  const app = Effect.succeed(HttpServerResponse.text("the chat app", { status: 200 }))
++  const BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xd9])
++
++  async function through(request: Request, check: ChatSignIn | undefined) {
++    const seen: Array<{ url: string; init: RequestInit }> = []
++    const real = globalThis.fetch
++    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
++      seen.push({ url: String(url), init: init ?? {} })
++      return Response.json({ upload_id: "held", name: "receipt.jpg" })
++    }) as typeof fetch
++    try {
++      const answer = await HttpEffect.toWebHandler(withBooksProxy(app, "http://127.0.0.1:8101", check))(request)
++      return { answer, body: await answer.text(), seen }
++    } finally {
++      globalThis.fetch = real
++    }
++  }
++
++  const upload = (headers: Record<string, string>) =>
++    new Request("http://127.0.0.1:4096/books/upload?name=receipt.jpg", {
++      method: "POST",
++      headers: {
++        "content-type": "image/jpeg",
++        "x-csrf": "made-up-csrf",
++        cookie: "erpclaw_session=made-up-session; erpclaw_csrf=made-up-csrf",
++        ...headers,
++      },
++      body: BYTES,
++    })
++
++  test("only the upload is the chat page's own", () => {
++    expect(CHAT_SIGN_IN_ONLY).toEqual([{ method: "POST", pattern: "/upload" }])
++    expect(needsChatSignIn("/upload", "POST")).toBe(true)
++    expect(needsChatSignIn(`/api/cards/${TOKEN}/photo`, "GET")).toBe(false)
++    expect(needsChatSignIn("/api/me", "GET")).toBe(false)
++  })
++
++  test("without the chat password, or with a wrong one, the proxy answers as for a route it does not list", async () => {
++    for (const headers of [{}, { authorization: basic("not-the-password") }] as Array<Record<string, string>>) {
++      const { answer, body, seen } = await through(upload(headers), signedIn)
++      expect(answer.status).toBe(404)
++      expect(body).toBe(NOT_FOUND)
++      expect(seen).toHaveLength(0)
++    }
++    // A proxy built with no check of the chat's sign-in refuses the upload to everyone.
++    const { answer, seen } = await through(upload({ authorization: basic(TEST_CHAT_WORD) }), undefined)
++    expect(answer.status).toBe(404)
++    expect(seen).toHaveLength(0)
++  })
++
++  test("with the chat password the upload reaches the books, and the chat's sign-in stays behind", async () => {
++    const { answer, seen } = await through(upload({ authorization: basic(TEST_CHAT_WORD) }), signedIn)
++    expect(answer.status).toBe(200)
++    expect(seen).toHaveLength(1)
++    expect(seen[0]!.url).toBe("http://127.0.0.1:8101/upload?name=receipt.jpg")
++    const sent = new Headers(seen[0]!.init.headers)
++    expect(sent.get("authorization")).toBeNull()
++    expect(sent.get("x-csrf")).toBe("made-up-csrf")
++    expect(sent.get("cookie")).toBe("erpclaw_session=made-up-session; erpclaw_csrf=made-up-csrf")
++    expect(new Uint8Array(seen[0]!.init.body as ArrayBuffer)).toEqual(BYTES)
++  })
++
++  test("the card's photo needs no chat password: the books session guards it, as every card route", async () => {
++    const { answer, seen } = await through(new Request(`http://127.0.0.1:4096/books/api/cards/${TOKEN}/photo`), signedIn)
++    expect(answer.status).toBe(200)
++    expect(seen.map((one) => one.url)).toEqual([`http://127.0.0.1:8101/api/cards/${TOKEN}/photo`])
++  })
++})
+diff --git a/packages/cli/src/services/books-proxy.ts b/packages/cli/src/services/books-proxy.ts
+index 3ecbb6d960..f563a72d75 100644
+--- a/packages/cli/src/services/books-proxy.ts
++++ b/packages/cli/src/services/books-proxy.ts
+@@ -42,8 +42,27 @@ export const ALLOW_LIST: ReadonlyArray<AllowedRoute> = [
+   { method: "POST", pattern: "/api/cards/{token}/yes" },
+   { method: "POST", pattern: "/api/cards/{token}/no" },
+   { method: "POST", pattern: "/api/cards/{token}/change" },
++  // ERPClaw: a card's photo (a receipt) for the chat card and the inbox, and a photo the composer puts in the
++  // books before it can go to the model (a route of the chat's own sign-in only, below).
++  { method: "GET", pattern: "/api/cards/{token}/photo" },
++  { method: "POST", pattern: "/upload" },
+ ]
+ 
++// ERPClaw: the routes of the chat page's own steps. Only the chat's composer puts a file in the books, so the proxy
++// passes these only to a request that holds the chat's own sign-in (the chat password, or the chat's session
++// cookie), checked as the chat server checks it. To any other request, such as a different approver's, who has no
++// chat password, the proxy answers as for a route it does not list, and the books server never sees it. The chat's
++// sign-in itself is never passed on (the header and cookie filters below).
++export const CHAT_SIGN_IN_ONLY: ReadonlyArray<AllowedRoute> = [{ method: "POST", pattern: "/upload" }]
++
++export function needsChatSignIn(rest: string, method: string): boolean {
++  return CHAT_SIGN_IN_ONLY.some((route) => route.method === method && routeMatches(route.pattern, rest))
++}
++
++// Whether a request holds the chat's own sign-in: where `serve` starts, the chat server's own check with its
++// password. With none, the routes above are refused to every request.
++export type ChatSignIn = (request: HttpServerRequest.HttpServerRequest) => Effect.Effect<boolean>
++
+ export type RouteDecision = "allow" | "method-not-allowed" | "not-found"
+ 
+ function routeMatches(pattern: string, rest: string): boolean {
+@@ -319,7 +338,13 @@ type ServedApp = Effect.Effect<HttpServerResponse.HttpServerResponse, never, Htt
+ // page token in it) and one redacted log line for answers of 400 and
+ // up. Anything the proxy refuses never reaches the books server, and a
+ // body that cannot be read is never forwarded half.
+-function serveBooksRequest(rawUrl: string, method: string, headers: Headers, target: string | undefined): ServedApp {
++function serveBooksRequest(
++  rawUrl: string,
++  method: string,
++  headers: Headers,
++  target: string | undefined,
++  chatSignIn: ChatSignIn | undefined,
++): ServedApp {
+   return Effect.gen(function* () {
+     if (target === undefined) {
+       yield* HttpMiddleware.withLoggerDisabled(Effect.void)
+@@ -340,6 +365,10 @@ function serveBooksRequest(rawUrl: string, method: string, headers: Headers, tar
+       return HttpServerResponse.text(NOT_FOUND, { status: 404 })
+     }
+     const request = yield* HttpServerRequest.HttpServerRequest
++    if (needsChatSignIn(rest, method) && !(chatSignIn !== undefined && (yield* chatSignIn(request)))) {
++      yield* HttpMiddleware.withLoggerDisabled(Effect.void)
++      return HttpServerResponse.text(NOT_FOUND, { status: 404 })
++    }
+     let body: ArrayBuffer | undefined
+     if (method !== "GET" && method !== "HEAD") {
+       body = yield* request.arrayBuffer.pipe(Effect.catch(() => Effect.succeed(undefined)))
+@@ -389,22 +418,24 @@ function serveBooksRequest(rawUrl: string, method: string, headers: Headers, tar
+ export function withBooksProxy<E, R>(
+   app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
+   target: string | undefined,
++  chatSignIn?: ChatSignIn,
+ ): Effect.Effect<HttpServerResponse.HttpServerResponse, E, R | HttpServerRequest.HttpServerRequest> {
+   return Effect.gen(function* () {
+     const request = yield* HttpServerRequest.HttpServerRequest
+     if (!isBooksRequest(rawPathOf(request.url))) return yield* app
+-    return yield* serveBooksRequest(request.url, request.method, incomingHeaders(request.headers), target)
++    return yield* serveBooksRequest(request.url, request.method, incomingHeaders(request.headers), target, chatSignIn)
+   })
+ }
+ 
+ // Wired where `serve` starts: a setting that names another host stops
+ // `serve` with a clear error; with no setting `serve` starts and every
+ // `/books/...` request answers 503.
+-export const handler = Effect.fn("cli.books-proxy.handler")(function* () {
++export const handler = Effect.fn("cli.books-proxy.handler")(function* (chatSignIn?: ChatSignIn) {
+   const resolved = resolveBooksTarget(process.env[BOOKS_URL_ENV])
+   if ("error" in resolved) return yield* Effect.fail(new Error(resolved.error))
+   const target = "target" in resolved ? resolved.target : undefined
+-  return <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) => withBooksProxy(app, target)
++  return <E, R>(app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
++    withBooksProxy(app, target, chatSignIn)
+ })
+ 
+ export * as BooksProxy from "./books-proxy"

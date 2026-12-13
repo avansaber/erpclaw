@@ -30,7 +30,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Money, Service, ServiceModel
 from erpclaw_core.makers import card_plugin
-from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
+from erpclaw_core.money import MoneyError, fmt, quantize, to_amount, to_decimal
 from erpclaw_core.previews import PostingLine, PreviewBase, require_bank_or_clearing
 
 from . import pay_links as pl
@@ -71,6 +71,18 @@ class CustomerPaymentIn(ServiceModel):
         return self
 
 
+class BookLineOut(_Omitting, PostingLine):
+    """A posting line as the caller's card shows it. `debit` and `credit` are the line's own amounts; a line in
+    another currency than the books' also names that currency, its rate, and the books amounts the ledger posts
+    for it (the amount at the rate, rounded as the ledger rounds). A line in the books' currency has none of
+    them, so it reads as a plain posting line."""
+
+    currency: str | None = None
+    rate: str | None = None
+    functional_debit: str | None = None
+    functional_credit: str | None = None
+
+
 class PaymentAllocation(ServiceModel):
     number: str
     amount: str
@@ -80,6 +92,7 @@ class PreviewPaymentOut(PreviewBase):
     allocations: list[PaymentAllocation]
     unallocated: str
     possible_repeats: list[str]
+    lines: list[BookLineOut] = []
 
 
 class MakePaymentOut(ServiceModel):
@@ -87,7 +100,7 @@ class MakePaymentOut(ServiceModel):
     number: str
     allocations: list[PaymentAllocation]
     unallocated: str
-    lines: list[PostingLine]
+    lines: list[BookLineOut]
 
 
 class CustomerRefundIn(ServiceModel):
@@ -107,6 +120,7 @@ class PreviewRefundOut(_Omitting, PreviewBase):
     invoice: str | None = None
     status_after: str | None = None
     rest: str | None = None
+    lines: list[BookLineOut] = []
 
 
 class MakeRefundOut(_Omitting):
@@ -114,7 +128,7 @@ class MakeRefundOut(_Omitting):
     reversed: str | None = None
     new_payment: str | None = None
     invoice_status: str | None = None
-    lines: list[PostingLine]
+    lines: list[BookLineOut]
 
 
 def _customer(ctx: Ctx, customer_id: str) -> dict:
@@ -154,8 +168,22 @@ def _rows(read_set) -> list[list[str]]:
     return [list(r) for r in read_set]
 
 
+def _in_books(ctx: Ctx, ln) -> dict:
+    """A line in another currency: its currency and rate, and the books amounts the ledger posts for it, its own
+    amount times its rate rounded half up at the books' scale (`ledger._check_lines`, which refuses any other
+    books amount). A line in the books' currency: nothing, it posts as it reads."""
+    currency = ln.currency or ctx.currency
+    if currency == ctx.currency:
+        return {}
+    rate = to_decimal(ln.rate)
+    return {"currency": currency, "rate": format(rate.normalize(), "f"),
+            "functional_debit": format(quantize(to_decimal(ln.debit) * rate, ctx.currency), "f"),
+            "functional_credit": format(quantize(to_decimal(ln.credit) * rate, ctx.currency), "f")}
+
+
 def _lines_out(ctx: Ctx, lines) -> list[dict]:
-    """Each posting line as the card shows it, in posting order."""
+    """Each posting line as the card shows it, in posting order; a line in another currency keeps its currency
+    and rate, with the books amounts it posts."""
     account_ids = list(dict.fromkeys(ln.account_id for ln in lines))
     accounts = {r["id"]: r for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id, m.account.c.id.in_(account_ids))).mappings()} \
@@ -167,7 +195,7 @@ def _lines_out(ctx: Ctx, lines) -> list[dict]:
     return [{"account_number": accounts[ln.account_id]["number"],
              "account_name": accounts[ln.account_id]["name"],
              "debit": format(to_decimal(ln.debit), "f"), "credit": format(to_decimal(ln.credit), "f"),
-             "party": parties.get(ln.party_id) or ""} for ln in lines]
+             "party": parties.get(ln.party_id) or "", **_in_books(ctx, ln)} for ln in lines]
 
 
 def _allocations_out(plan: s.PaymentPlan) -> list[dict]:
@@ -280,10 +308,21 @@ class _RefundPlan:
     status_after: str | None = None
 
 
+def _refund_standing(ctx: Ctx):
+    """The refund allocation's refund still stands: its posting has no reversal posting (a reversed refund no
+    longer counts as refunded)."""
+    original, reversal = m.posting.alias("refund_posting"), m.posting.alias("refund_reversal")
+    return ~select(reversal.c.id).select_from(original.join(
+        reversal, (reversal.c.company_id == original.c.company_id)
+        & (reversal.c.reverses_posting_id == original.c.id))).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == "sales_refund",
+        original.c.voucher_id == t.refund_allocation.c.refund_id).exists()
+
+
 def _earlier_refunds(ctx: Ctx, payment_id: str) -> Decimal:
     rows = ctx.conn.execute(select(t.refund_allocation.c.amount).where(
         t.refund_allocation.c.company_id == ctx.company_id,
-        t.refund_allocation.c.payment_id == payment_id)).scalars().all()
+        t.refund_allocation.c.payment_id == payment_id, _refund_standing(ctx))).scalars().all()
     return sum((to_decimal(v) for v in rows), Decimal("0"))
 
 
@@ -339,7 +378,7 @@ def _refund_plan(ctx: Ctx, inp: CustomerRefundIn) -> _RefundPlan:
         t.opening_allocation.c.payment_id == pay["id"]).limit(1)).first() is not None
     refunded_before = ctx.conn.execute(select(t.refund_allocation.c.id).where(
         t.refund_allocation.c.company_id == ctx.company_id,
-        t.refund_allocation.c.payment_id == pay["id"]).limit(1)).first() is not None
+        t.refund_allocation.c.payment_id == pay["id"], _refund_standing(ctx)).limit(1)).first() is not None
     if len(applied) > 1 or touches_opening or refunded_before:
         raise Refusal(f"{pay['number']} paid more than one invoice, or was refunded before; "
                       "record this refund by hand.", "refund_needs_review")

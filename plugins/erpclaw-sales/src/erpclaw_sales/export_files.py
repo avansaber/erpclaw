@@ -46,18 +46,23 @@ def _invoices(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]
             pay, (pay.c.company_id == alloc.c.company_id) & (pay.c.id == alloc.c.payment_id))).where(
         alloc.c.company_id == ctx.company_id)).mappings().all()
     pay_reversed = _reversal_dates(ctx, "sales_payment")
+    # A credit note, a discount or a write-off reversed on or before hi no longer cuts its invoice; one reversed
+    # after hi still did at hi.
     note = t.credit_note
-    note_rows = ctx.conn.execute(select(
-        note.c.invoice_id, note.c.posting_date, note.c.total).where(
-        note.c.company_id == ctx.company_id)).mappings().all()
+    note_reversed = _reversal_dates(ctx, "sales_credit_note")
+    note_rows = [r for r in ctx.conn.execute(select(
+        note.c.id, note.c.invoice_id, note.c.posting_date, note.c.total).where(
+        note.c.company_id == ctx.company_id)).mappings().all() if _stood_at(note_reversed, r["id"], hi)]
     discount = t.discount
-    disc_rows = ctx.conn.execute(select(
-        discount.c.invoice_id, discount.c.posting_date, discount.c.amount).where(
-        discount.c.company_id == ctx.company_id)).mappings().all()
+    disc_reversed = _reversal_dates(ctx, "sales_discount")
+    disc_rows = [r for r in ctx.conn.execute(select(
+        discount.c.id, discount.c.invoice_id, discount.c.posting_date, discount.c.amount).where(
+        discount.c.company_id == ctx.company_id)).mappings().all() if _stood_at(disc_reversed, r["id"], hi)]
     writeoff = t.writeoff
-    wo_rows = ctx.conn.execute(select(
-        writeoff.c.invoice_id, writeoff.c.posting_date, writeoff.c.amount).where(
-        writeoff.c.company_id == ctx.company_id)).mappings().all()
+    wo_reversed = _reversal_dates(ctx, "sales_write_off")
+    wo_rows = [r for r in ctx.conn.execute(select(
+        writeoff.c.id, writeoff.c.invoice_id, writeoff.c.posting_date, writeoff.c.amount).where(
+        writeoff.c.company_id == ctx.company_id)).mappings().all() if _stood_at(wo_reversed, r["id"], hi)]
     inv_reversed = _reversal_dates(ctx, "sales_invoice")
     # What had cut each invoice by hi: payments standing then, credit notes,
     # discounts and write-offs dated then, each with its latest date.

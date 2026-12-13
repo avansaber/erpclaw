@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from erpclaw_core import ledger
 from erpclaw_core import models as m
+from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import MoneyError, to_amount
@@ -150,11 +151,16 @@ def _latest_run(ctx: Ctx, account_id: str) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def _on_account(ctx: Ctx, account_id: str):
+    """The ledger lines of the account and of every account merged into it."""
+    return m.ledger_entry.c.account_id.in_(merged_ids(ctx, account_id))
+
+
 def _opening_sum(ctx: Ctx, account_id: str) -> Decimal:
     le, p = m.ledger_entry, m.posting
     rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit)
                             .join(p, p.c.id == le.c.posting_id).where(
-        le.c.company_id == ctx.company_id, le.c.account_id == account_id,
+        le.c.company_id == ctx.company_id, _on_account(ctx, account_id),
         p.c.voucher_type == ledger.OPENING)).all()
     return sum((r.functional_debit - r.functional_credit for r in rows), Decimal(0))
 
@@ -170,7 +176,7 @@ def _books_range(ctx: Ctx, account_id: str, checkpoint: date | None,
     le, p = m.ledger_entry, m.posting
     query = (select(le, p.c.seq, p.c.posting_date, p.c.voucher_type)
              .join(p, p.c.id == le.c.posting_id).where(
-        le.c.company_id == ctx.company_id, le.c.account_id == account_id,
+        le.c.company_id == ctx.company_id, _on_account(ctx, account_id),
         p.c.posting_date <= through, p.c.voucher_type != ledger.OPENING))
     if checkpoint is not None:
         query = query.where(p.c.posting_date > checkpoint)
@@ -191,9 +197,23 @@ def _backdated_rows(ctx: Ctx, account_id: str, checkpoint: date,
     upper = checkpoint if checkpoint <= through else through
     query = (select(le, p.c.seq, p.c.posting_date, p.c.voucher_type)
              .join(p, p.c.id == le.c.posting_id).where(
-        le.c.company_id == ctx.company_id, le.c.account_id == account_id,
+        le.c.company_id == ctx.company_id, _on_account(ctx, account_id),
         p.c.posting_date <= upper, p.c.voucher_type != ledger.OPENING,
         p.c.created_at > run_created))
+    query = query.order_by(p.c.posting_date, p.c.seq, le.c.line_no)
+    return [dict(r) for r in ctx.conn.execute(query).mappings()]
+
+
+def _first_candidates(ctx: Ctx, account_id: str, window_end: date) -> list[dict]:
+    """The first run's books lines to match: from the start of the earliest period up to the window's end."""
+    earliest = _earliest_start(ctx)
+    le, p = m.ledger_entry, m.posting
+    query = (select(le, p.c.seq, p.c.posting_date, p.c.voucher_type)
+             .join(p, p.c.id == le.c.posting_id).where(
+        le.c.company_id == ctx.company_id, _on_account(ctx, account_id),
+        p.c.posting_date <= window_end, p.c.voucher_type != ledger.OPENING))
+    if earliest is not None:
+        query = query.where(p.c.posting_date >= earliest)
     query = query.order_by(p.c.posting_date, p.c.seq, le.c.line_no)
     return [dict(r) for r in ctx.conn.execute(query).mappings()]
 
@@ -298,16 +318,7 @@ def _plan(ctx: Ctx, inp: ReconcileAccount) -> ReconcilePlan:
         cand_rows = sorted(incremental_cands + backdated_cands,
                            key=lambda r: (r["posting_date"], r["seq"], r["line_no"]))
     else:
-        earliest = _earliest_start(ctx)
-        le, p = m.ledger_entry, m.posting
-        query = (select(le, p.c.seq, p.c.posting_date, p.c.voucher_type)
-                 .join(p, p.c.id == le.c.posting_id).where(
-            le.c.company_id == ctx.company_id, le.c.account_id == account["id"],
-            p.c.posting_date <= window_end, p.c.voucher_type != ledger.OPENING))
-        if earliest is not None:
-            query = query.where(p.c.posting_date >= earliest)
-        query = query.order_by(p.c.posting_date, p.c.seq, le.c.line_no)
-        cand_rows = [dict(r) for r in ctx.conn.execute(query).mappings()]
+        cand_rows = _first_candidates(ctx, account["id"], window_end)
     stmt_lines = _stmt_lines(ctx, statement["id"])
     by_no = {line.line_no: line for line in stmt_lines}
     by_id = {line.id: line for line in stmt_lines}
@@ -617,16 +628,7 @@ def run_explain_difference(ctx: Ctx, inp: ExplainDifference) -> Result:
         cand_rows = sorted(incremental_cands + backdated_cands,
                            key=lambda r: (r["posting_date"], r["seq"], r["line_no"]))
     else:
-        earliest = _earliest_start(ctx)
-        le, p = m.ledger_entry, m.posting
-        query = (select(le, p.c.seq, p.c.posting_date, p.c.voucher_type)
-                 .join(p, p.c.id == le.c.posting_id).where(
-            le.c.company_id == ctx.company_id, le.c.account_id == account["id"],
-            p.c.posting_date <= window_end, p.c.voucher_type != ledger.OPENING))
-        if earliest is not None:
-            query = query.where(p.c.posting_date >= earliest)
-        query = query.order_by(p.c.posting_date, p.c.seq, le.c.line_no)
-        cand_rows = [dict(r) for r in ctx.conn.execute(query).mappings()]
+        cand_rows = _first_candidates(ctx, account["id"], window_end)
     stmt_lines = _stmt_lines(ctx, statement["id"])
     statement_total = sum((line.amount for line in stmt_lines), Decimal(0))
     allocated = _allocated_map(ctx, list({r["posting_id"] for r in cand_rows}))

@@ -1,4 +1,4 @@
-"""Money-table scenario for an open order brought from the old system: one order, part delivered before the
+"""Scenario for an open order brought from the old system: one order, part delivered before the
 move, through its card. It writes the order's money rows and posts nothing."""
 from __future__ import annotations
 
@@ -10,4 +10,6 @@ def import_movein_open_order(request, engine):
             "delivered before the move.")
 
 
-MONEY_SCENARIOS = {"import_movein_open_order": import_movein_open_order}
+NO_MONEY_SCENARIOS = {"import_movein_open_order": import_movein_open_order}
+
+NO_MONEY_UPDATES = {"import_movein_open_order": {"sales_order": None, "sales_order_line": None}}

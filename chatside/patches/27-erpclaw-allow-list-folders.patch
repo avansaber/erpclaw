@@ -1,0 +1,131 @@
+diff --git a/packages/server/src/erpclaw-allow-list.ts b/packages/server/src/erpclaw-allow-list.ts
+index 133bf35306..33acd54139 100644
+--- a/packages/server/src/erpclaw-allow-list.ts
++++ b/packages/server/src/erpclaw-allow-list.ts
+@@ -31,7 +31,9 @@
+ //   object; a `permissions` field at any depth is refused (a session's own
+ //   rules come last and win, core/src/permission.ts merge and findLast); a
+ //   `location` field at any depth must name the server's own folder and
+-//   nothing else; a top-level `agent` must be ERPCLAW_AGENT; a top-level
++//   nothing else; a `directory` or `cwd` field at any depth must name the
++//   server's own folder (compared as real paths without a trailing slash,
++//   as `location` is); a top-level `agent` must be ERPCLAW_AGENT; a top-level
+ //   `model` must be a model that the server's own settings name
+ //   (settingsModels: the `model` of the settings, the erpclaw agent's `model`
+ //   and the providers' `models`), with a variant that the settings name for it
+@@ -125,7 +127,7 @@ export type BodyField = "permissions" | "files" | "agents" | "skills"
+ 
+ /**
+  * The check that refused a request, the word of its log line: `route` (not on the list), `folder` (another folder by
+- * the query, the header or a body `location`), `body` (no JSON object), `body:<field>` (a refused body field),
++ * the query or the header, or by a body `location`, `directory` or `cwd`), `body` (no JSON object), `body:<field>` (a refused body field),
+  * `agent`, `model`, or `answer` (a settings answer that is not JSON, refused rather than sent unchecked).
+  */
+ export type Check = "route" | "folder" | "body" | `body:${BodyField}` | "agent" | "model" | "answer"
+@@ -369,8 +371,8 @@ function emptyList(value: unknown) {
+   return value === undefined || (Array.isArray(value) && value.length === 0)
+ }
+ 
+-// Every field of the body, at any depth, with its name: `permissions` anywhere is refused, and every `location`
+-// names only the server's own folder. The check that refuses, or undefined.
++// Every field of the body, at any depth, with its name: `permissions` anywhere is refused, and every field that
++// names a folder (`location`, `directory`, `cwd`) names only the server's own folder.
+ function fieldsRefuse(value: unknown, own: string): Check | undefined {
+   if (Array.isArray(value)) {
+     for (const item of value) {
+@@ -387,6 +389,9 @@ function fieldsRefuse(value: unknown, own: string): Check | undefined {
+       if (Object.keys(field).some((key) => key !== "directory")) return "folder"
+       if (typeof field.directory !== "string" || !isOwnFolder(field.directory, own)) return "folder"
+     }
++    if (name === "directory" || name === "cwd") {
++      if (typeof field !== "string" || !isOwnFolder(field, own)) return "folder"
++    }
+     const refused = fieldsRefuse(field, own)
+     if (refused !== undefined) return refused
+   }
+diff --git a/packages/server/test/erpclaw-allow-list-folders.test.ts b/packages/server/test/erpclaw-allow-list-folders.test.ts
+new file mode 100644
+index 0000000000..e8e02ef86a
+--- /dev/null
++++ b/packages/server/test/erpclaw-allow-list-folders.test.ts
+@@ -0,0 +1,80 @@
++// ERPClaw: a body field that names a folder must name the server's own folder
++// (src/erpclaw-allow-list.ts fieldsRefuse, through checkBody).
++import { expect, test } from "bun:test"
++import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs"
++import os from "node:os"
++import path from "node:path"
++import { ErpclawAllowList } from "../src/erpclaw-allow-list"
++
++const own = "/srv/chat/work"
++const other = "/srv/chat/other"
++
++const verdict = (body: unknown) => ErpclawAllowList.checkBody(undefined, JSON.stringify(body), own)
++const admit = (body: unknown) => verdict(body).admit
++
++test("directory and cwd at the top level must name the server's own folder", () => {
++  expect(admit({ directory: own })).toBe(true)
++  expect(admit({ directory: `${own}/` })).toBe(true)
++  expect(admit({ cwd: own })).toBe(true)
++  expect(admit({ cwd: `${own}/` })).toBe(true)
++  expect(admit({ directory: other })).toBe(false)
++  expect(admit({ directory: "/" })).toBe(false)
++  expect(admit({ cwd: other })).toBe(false)
++  expect(admit({ cwd: "work" })).toBe(false)
++  expect(verdict({ directory: other })).toEqual({ admit: false, check: "folder" })
++  expect(verdict({ cwd: other })).toEqual({ admit: false, check: "folder" })
++})
++
++test("directory and cwd nested at any depth must name the server's own folder", () => {
++  expect(admit({ info: { directory: own } })).toBe(true)
++  expect(admit({ info: { cwd: own } })).toBe(true)
++  expect(admit({ metadata: { cwd: own } })).toBe(true)
++  expect(admit({ list: [{ directory: own }] })).toBe(true)
++  expect(admit({ info: { directory: other } })).toBe(false)
++  expect(admit({ info: { cwd: other } })).toBe(false)
++  expect(admit({ list: [{ cwd: other }] })).toBe(false)
++  expect(admit({ deep: { deeper: { directory: "/" } } })).toBe(false)
++  expect(verdict({ info: { cwd: other } })).toEqual({ admit: false, check: "folder" })
++})
++
++test("a directory or cwd that is not a folder string is refused as folder", () => {
++  expect(admit({ directory: 42 })).toBe(false)
++  expect(admit({ cwd: null })).toBe(false)
++  expect(admit({ directory: "" })).toBe(false)
++  expect(admit({ cwd: { directory: own } })).toBe(false)
++  expect(admit({ metadata: { directory: ["x"] } })).toBe(false)
++  expect(verdict({ directory: 42 })).toEqual({ admit: false, check: "folder" })
++})
++
++test("location keeps its shape and its own-folder rule beside directory and cwd", () => {
++  expect(admit({ location: { directory: own } })).toBe(true)
++  expect(admit({ location: { directory: `${own}/` } })).toBe(true)
++  expect(admit({ location: { directory: own }, cwd: own })).toBe(true)
++  expect(admit({ location: { directory: other } })).toBe(false)
++  expect(admit({ location: { directory: own, workspaceID: "wrk_x" } })).toBe(false)
++  expect(admit({ location: "/" })).toBe(false)
++  expect(admit({ location: { directory: own }, directory: other })).toBe(false)
++})
++
++test("the own folder through a symlink and with a trailing slash passes for directory and cwd", () => {
++  const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "erpclaw-body-folder-")))
++  try {
++    const work = path.join(root, "work")
++    mkdirSync(work)
++    symlinkSync(work, path.join(root, "link"))
++    const check = (body: unknown) => ErpclawAllowList.checkBody(undefined, JSON.stringify(body), work)
++    expect(admitBody(check, { directory: `${root}/link` })).toBe(true)
++    expect(admitBody(check, { cwd: `${root}/link/` })).toBe(true)
++    expect(admitBody(check, { info: { cwd: `${root}/./work` } })).toBe(true)
++    expect(admitBody(check, { directory: root })).toBe(false)
++  } finally {
++    rmSync(root, { recursive: true, force: true })
++  }
++})
++
++function admitBody(
++  check: (body: unknown) => ErpclawAllowList.BodyVerdict,
++  body: unknown,
++): boolean {
++  return check(body).admit
++}

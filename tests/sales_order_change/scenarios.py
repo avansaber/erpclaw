@@ -1,4 +1,4 @@
-"""Money scenario for change_sales_order: an order taken, then changed before any delivery."""
+"""Scenario for change_sales_order: an order taken, then changed before any delivery."""
 
 
 def _run(engine, name: str, args: dict):
@@ -24,4 +24,7 @@ def change_sales_order(request, engine):
             f"Add 1 Circuit Board to sales order {number} and move its delivery to 4 December 2026.")
 
 
-MONEY_SCENARIOS = {"change_sales_order": change_sales_order}
+NO_MONEY_SCENARIOS = {"change_sales_order": change_sales_order}
+
+NO_MONEY_UPDATES = {"change_sales_order": {"sales_order": None, "sales_order_line": None,
+                                           "sales_order_revision": None}}

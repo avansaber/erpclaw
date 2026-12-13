@@ -1,4 +1,5 @@
-"""A payout read as failed or canceled after staging closes and never posts.
+"""A payout read as failed or canceled after staging closes and never posts; one read as failed after it posted
+is reversed.
 """
 from __future__ import annotations
 
@@ -9,7 +10,6 @@ import pytest
 from sqlalchemy import select
 
 from erpclaw_core import door
-from erpclaw_core import models as m
 
 from erpclaw_payments import results as _results
 from erpclaw_payments import tables as t
@@ -146,28 +146,25 @@ def test_only_a_failed_payout_refuses_nothing_to_post(stage, monkeypatch, tmp_pa
     assert refused["text"] == "There is nothing to post: no staged payment result can post today."
 
 
-def _ledger_entries(engine) -> list:
-    with engine.connect() as conn:
-        rows = conn.execute(select(m.ledger_entry).order_by(
-            m.ledger_entry.c.id)).mappings().all()
-        return [dict(row) for row in rows]
-
-
-def test_payout_failed_after_posting_stays_posted(stage, monkeypatch, tmp_path):
+def test_payout_failed_after_posting_is_reversed(stage, monkeypatch, tmp_path):
+    """A payout posts once Stripe can no longer fail it; one Stripe shows failed after it posted is staged again
+    and the card reverses it, with words, from the bank back to clearing. This test pinned before that such a
+    payout stayed posted with nothing reversed; it changed with the rule."""
     engine, owner = stage
     _ready_bare(engine, owner, monkeypatch)
+    arrived = START - 9 * 86400  # Friday 6 Nov: final from 14 Nov
     write_replies(tmp_path, monkeypatch, {
         f"GET-v1-checkout-sessions-gte-{START}-n1": listed([]),
         f"GET-v1-refunds-gte-{START}-n1": listed([]),
         f"GET-v1-disputes-gte-{START}-n1": listed([]),
         f"GET-v1-payouts-gte-{START}-n1": listed(
-            [payout("po_1", START + 120, 36061, START)]),
+            [payout("po_1", START + 120, 36061, arrived)]),
         f"GET-v1-balance-asof-{START}-n1": balance_page((0, "usd")),
         f"GET-v1-checkout-sessions-gte-{START}-n2": listed([]),
         f"GET-v1-refunds-gte-{START}-n2": listed([]),
         f"GET-v1-disputes-gte-{START}-n2": listed([]),
         f"GET-v1-payouts-gte-{START + 120}-n2": listed(
-            [payout("po_1", START + 120, 36061, START, status="failed")]),
+            [payout("po_1", START + 120, 36061, arrived, status="failed")]),
         f"GET-v1-balance-asof-{START}-n2": balance_page((0, "usd")),
     })
     first = door.act(engine, "check_payments", {"provider": "stripe"}, owner)
@@ -177,13 +174,18 @@ def test_payout_failed_after_posting_stays_posted(stage, monkeypatch, tmp_path):
     assert figures(card)["Payout"] == ["360.61"]
     row = _finding_by_object(engine, "po_1")
     assert row["state"] == "posted"
-    assert row["posted_ref"].startswith("TR-"), row
-    before = _ledger_entries(engine)
-    assert before, "the payout posts ledger lines"
+    sent = row["posted_ref"]
+    assert sent.startswith("TR-"), row
     second = door.act(engine, "check_payments", {"provider": "stripe"}, owner)
     assert second["kind"] == "read", second
-    assert second["data"]["staged"] == 0, second
+    assert second["data"]["findings"] == [
+        {"kind": "payout_failed", "invoice": None, "amount": "360.61", "currency": "USD"}], second
     row = _finding_by_object(engine, "po_1")
-    assert row["state"] == "posted"
-    assert row["posted_ref"].startswith("TR-"), row
-    assert _ledger_entries(engine) == before
+    assert (row["kind"], row["state"], row["posted_ref"]) == ("payout_failed", "staged", sent)
+    card, reversed_ = post_results(engine, owner)
+    assert figures(card)["Payout failed"] == ["360.61"]
+    assert sorted(ledger_lines(reversed_)) == [("1100", "credit", "360.61", None),
+                                               ("1195", "debit", "360.61", None)]
+    row = _finding_by_object(engine, "po_1")
+    assert (row["kind"], row["state"]) == ("payout_failed", "posted")
+    assert row["posted_ref"].startswith("TR-") and row["posted_ref"] != sent, row

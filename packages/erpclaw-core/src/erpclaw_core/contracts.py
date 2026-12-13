@@ -140,10 +140,16 @@ class Shown:
         self._warnings: list[str] = []
         self._card: list[CardAmount] = []
         self._filled: list[dict] = []
+        self._photo: dict | None = None
 
     def filled(self, field: str, value: str, why: str, text: str) -> None:
         """One value ERPClaw filled in because the caller did not send it. The card lists it under filled_in."""
         self._filled.append({"field": field, "value": value, "why": why, "text": text})
+
+    def photo(self, name: str, media_type: str, size: int, sha256: str) -> None:
+        """The one photo the card shows beside its rows (a receipt): its name, type, size and sha256, never a
+        held upload's id. The card carries it as `photo`, so it is part of what the person approves."""
+        self._photo = {"name": name, "media_type": media_type, "size": int(size), "sha256": sha256}
 
     def amount(self, value, what: str | None = None, of: str | None = None) -> str:
         """A money figure at the currency's scale; with `what`, a figure of a result's text."""
@@ -205,7 +211,8 @@ class Shown:
         if self._pending:  # a figure formatted and never shown: a programming error, never a card
             raise RuntimeError(f"{len(self._pending)} figure(s) recorded without a card string")
         return Card(self._title, list(self._lines), list(self._books), list(self._warnings), self._footer,
-                    self.currency, list(self._card), list(self._filled))
+                    self.currency, list(self._card), list(self._filled),
+                    dict(self._photo) if self._photo else None)
 
 
 @dataclass
@@ -220,6 +227,7 @@ class Card:
     currency: str = ""
     amounts: list[CardAmount] = field(default_factory=list)
     filled_in: list[dict] = field(default_factory=list)
+    photo: dict | None = None
 
     def as_dict(self) -> dict:
         out = {"title": self.title, "lines": [list(x) for x in self.lines], "books": self.books,
@@ -227,6 +235,8 @@ class Card:
                 "amounts": [asdict(a) for a in self.amounts]}
         if self.filled_in:
             out["filled_in"] = self.filled_in
+        if self.photo:
+            out["photo"] = dict(self.photo)
         return out
 
 

@@ -35,14 +35,6 @@ def _within(leaf: dict, group: dict, by_id: dict) -> bool:
     return False
 
 
-def _resolve_account(ctx: Ctx, said: str, rows: list[dict]) -> dict:
-    numbered = [a for a in rows if said == a["number"] or masters._norm(said) ==
-                masters._norm(f"{a['number']} {a['name']}")]
-    if len(numbered) == 1:
-        return numbered[0]
-    return masters._match(rows, said, "account")
-
-
 def _resolve_parties(ctx: Ctx, said: str) -> list[dict]:
     rows = masters.customers(ctx) + masters.suppliers(ctx)
     exact = [r for r in rows if r["name"] == said]
@@ -148,10 +140,12 @@ def build(ctx: Ctx, inp) -> Result:
     page = inp.page if inp.page is not None else 1
     rows = shared.load_accounts(ctx, None)
     by_id = {a["id"]: a for a in rows}
+    all_by_id = {a["id"]: a for a in shared.load_all_accounts(ctx)}
 
     target = None
+    merged_source = None
     if inp.account is not None:
-        target = _resolve_account(ctx, inp.account, rows)
+        target, merged_source = shared.resolve_account(ctx, inp.account)
 
     party_ids: set[str] | None = None
     if inp.party is not None:
@@ -168,6 +162,8 @@ def build(ctx: Ctx, inp) -> Result:
         leaves = [a for a in rows if not a["is_group"] and _within(a, target, by_id)]
     leaves = sorted(leaves, key=lambda a: a["number"])
     chosen_ids = [a["id"] for a in leaves]
+    targets = shared.merge_targets(ctx)
+    read_ids = shared.with_merged(chosen_ids, targets)
     if not chosen_ids:
         data = {"report": REPORT_NAME, "from": period.start.isoformat(), "to": period.end.isoformat(),
                 "currency": ctx.currency, "accounts": [], "lines": [], "page": page, "pages": 1, "line_count": 0}
@@ -177,30 +173,38 @@ def build(ctx: Ctx, inp) -> Result:
     opening_q = (select(le.c.account_id, le.c.functional_debit, le.c.functional_credit,
                         le.c.party_id, p.c.posting_date)
                  .join(p, p.c.id == le.c.posting_id)
-                 .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(chosen_ids),
+                 .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
                         p.c.posting_date < period.start))
     opening_net: dict[str, Decimal] = {aid: ZERO for aid in chosen_ids}
     for r in ctx.conn.execute(opening_q).all():
         if party_ids is not None and r.party_id not in party_ids:
             continue
-        acc = by_id.get(r.account_id)
+        key = targets.get(r.account_id, r.account_id)
+        if key not in opening_net:
+            continue
+        acc = all_by_id.get(key)
         if acc is not None and acc["root_type"] in PL_ROOTS and r.posting_date < fy_start:
             continue
-        opening_net[r.account_id] = opening_net[r.account_id] + r.functional_debit - r.functional_credit
+        opening_net[key] = opening_net[key] + r.functional_debit - r.functional_credit
 
     period_q = (select(le.c.account_id, le.c.functional_debit, le.c.functional_credit, le.c.party_id,
                        le.c.line_no, p.c.posting_date, p.c.seq, p.c.voucher_type, p.c.voucher_id, p.c.memo)
                 .join(p, p.c.id == le.c.posting_id)
-                .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(chosen_ids),
+                .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
                        p.c.posting_date >= period.start, p.c.posting_date <= period.end))
     grouped: dict[str, list[dict]] = {aid: [] for aid in chosen_ids}
     for r in ctx.conn.execute(period_q).all():
         if party_ids is not None and r.party_id not in party_ids:
             continue
-        grouped[r.account_id].append({
+        key = targets.get(r.account_id, r.account_id)
+        if key not in grouped:
+            continue
+        own = all_by_id.get(r.account_id, {})
+        grouped[key].append({
             "posting_date": r.posting_date, "seq": r.seq, "line_no": r.line_no,
             "voucher_type": r.voucher_type, "voucher_id": r.voucher_id, "memo": r.memo,
             "party_id": r.party_id, "debit": r.functional_debit, "credit": r.functional_credit,
+            "own_number": own.get("number"), "own_name": own.get("name"),
         })
 
     summaries: dict[str, dict] = {}
@@ -216,8 +220,9 @@ def build(ctx: Ctx, inp) -> Result:
         for x in items:
             running = running + x["debit"] - x["credit"]
             x["balance"] = running
-            x["account_number"] = acc["number"]
-            x["account_name"] = acc["name"]
+            x["summary_number"] = acc["number"]
+            x["account_number"] = x.get("own_number") or acc["number"]
+            x["account_name"] = x.get("own_name") or acc["name"]
         summaries[aid] = {"account": acc, "opening": opening, "total_debit": total_debit,
                           "total_credit": total_credit, "closing": closing, "items": items}
 
@@ -295,7 +300,7 @@ def build(ctx: Ctx, inp) -> Result:
         bal = sh.amount(x["balance"], "row", voucher)
         figures.append(bal)
         parts = [f"  {x['posting_date']:%d %b %Y}"]
-        if multi:
+        if multi or x["account_number"] != x["summary_number"]:
             parts.append(x["account_number"])
         parts.append(voucher)
         party_name = pmap.get(x["party_id"])
@@ -308,6 +313,8 @@ def build(ctx: Ctx, inp) -> Result:
         text_lines.append(" ".join(parts))
     if off_note is not None:
         text_lines.append(off_note)
+    if merged_source is not None and target is not None and target["id"] != merged_source["id"]:
+        text_lines.append(shared.merge_line(merged_source, target))
     tail = shared.tail(line_count, start + len(visible))
     if tail:
         text_lines.append(tail)

@@ -1,9 +1,10 @@
-"""The texts left unchanged.
+"""The texts left unchanged, and the transfer account texts.
 
 Only the texts that no later change touches: the system text
 (`chatside/system.md` lines 4, 5, 7 and 8, mirrored byte for byte in
-`chatside/customer-opencode.json`), the `record_transfer` source and
-destination texts, and the `get_metric` "other" answer. The rest
+`chatside/customer-opencode.json`) and the `get_metric` "other" answer.
+The `record_transfer` source and destination texts name the bank or cash
+account the money leaves or goes to. The rest
 (record_expense, add_account parent, add_item, create_invoice and estimate
 rates, record_bill, record_journal) are not covered here. Rule 9: one text for
 every model.
@@ -17,9 +18,12 @@ from erpclaw_core.core_contracts import GetMetric, get_metric
 from erpclaw_core.plugins import REGISTRY, load_plugins
 
 REPO = Path(__file__).resolve().parents[2]
-ACCOUNT_SENTENCE = ("The account as the owner named it: its name in the owner's words "
-                    "(e.g. bank, cash, rent), or its number if the owner said one. "
-                    "Never send the number and the name together.")
+TRANSFER_SOURCE = ("The bank or cash account the money leaves, as the owner named it: "
+                   "its name in the owner's words (e.g. bank, cash), or its number if "
+                   "the owner said one. Never send the number and the name together.")
+TRANSFER_DESTINATION = ("The bank or cash account the money goes to, as the owner named it: "
+                        "its name in the owner's words (e.g. bank, cash), or its number if "
+                        "the owner said one. Never send the number and the name together.")
 
 
 def _system_lines() -> list[str]:
@@ -60,11 +64,11 @@ def test_customer_json_holds_system_md_byte_for_byte():
     assert system.encode("utf-8") == (REPO / "chatside" / "system.md").read_bytes()
 
 
-def test_record_transfer_source_and_destination_use_the_t3_sentence():
+def test_record_transfer_source_and_destination_name_the_bank_or_cash_account():
     load_plugins()
     props = REGISTRY.contracts["record_transfer"].tool_schema()["function"]["parameters"]["properties"]
-    assert props["source"]["description"] == ACCOUNT_SENTENCE
-    assert props["destination"]["description"] == ACCOUNT_SENTENCE
+    assert props["source"]["description"] == TRANSFER_SOURCE
+    assert props["destination"]["description"] == TRANSFER_DESTINATION
 
 
 def test_get_metric_other_answer_points_to_reports_then_to_a_plugin_off():

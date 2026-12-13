@@ -13,8 +13,8 @@ ON = ("sales_quotes", "sales_documents", "purchases", "expenses", "chart", "jour
       "transactions", "year_end", "export", "bank", "tax", "currency", "reports")
 ALL = (*ON, "usa")
 KINDS = {**{n: "business-module" for n in ON}, "usa": "country-pack"}
-DEPENDS = {"sales_documents": {"sales": ">=0.0.6", "sales_quotes": ">=0.0.1"}, "year_end": {"sales": ">=0.0.6"},
-           "usa": {"tax": ">=0.0.1"}, "reports": {"purchases": ">=0.0.1"}}
+DEPENDS = {"sales_documents": {"sales": ">=0.0.6", "sales_quotes": ">=0.0.1"}, "usa": {"tax": ">=0.0.1"}}
+# year_end and reports use sales and purchases optionally: their hard needs went with the optional-needs change
 AFTER = {"bank": "0001"}  # The bank manifest stays pinned to after_core_revision 0001 on purpose
 
 

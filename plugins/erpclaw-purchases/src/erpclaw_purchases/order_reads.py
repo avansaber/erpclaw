@@ -61,6 +61,7 @@ def get_purchase_order(ctx: Ctx, inp: GetPurchaseOrder) -> Result:
     entries = {e["line_no"]: e for e in pg.line_progress(ctx, order["id"])}
     figures = pg.order_figures(ctx, order)
     supplier = _supplier_name(ctx, order["supplier_id"])
+    old_number = f", old number {order['import_ref']}" if order.get("import_ref") is not None else ""
     sent = f", sent {order['sent_at']:%d %b %Y}" if order["sent_at"] is not None else ""
     confirmed = (f", confirmed {order['confirmed_at']:%d %b %Y} as {order['confirmation_no']}"
                  if order["confirmed_at"] is not None else "")
@@ -71,7 +72,7 @@ def get_purchase_order(ctx: Ctx, inp: GetPurchaseOrder) -> Result:
     shown += [total, received, billed]
     parts = [f"Purchase order {order['number']} for {supplier}, dated {order['order_date']:%d %b %Y}, "
              f"for delivery by {order['delivery_date']:%d %b %Y}, status {order['status']}, "
-             f"revision {order['revision']}{sent}{confirmed}. "
+             f"revision {order['revision']}{old_number}{sent}{confirmed}. "
              f"Total {total} {ctx.currency}, received value {received} {ctx.currency}, "
              f"billed value {billed} {ctx.currency}."]
     data_lines = []
@@ -96,7 +97,8 @@ def get_purchase_order(ctx: Ctx, inp: GetPurchaseOrder) -> Result:
             "total": str(order["total"]),
             "sent_at": order["sent_at"].isoformat() if order["sent_at"] is not None else None,
             "confirmed_at": order["confirmed_at"].isoformat() if order["confirmed_at"] is not None else None,
-            "confirmation_no": order["confirmation_no"], "lines": data_lines}
+            "confirmation_no": order["confirmation_no"], "import_ref": order.get("import_ref"),
+            "lines": data_lines}
     return Result(" ".join(parts), data, shown, sh.amounts)
 
 
@@ -150,7 +152,7 @@ def list_purchase_orders(ctx: Ctx, inp: ListPurchaseOrders) -> Result:
                      f"{row_total:>12}  open {row_open:>10}  {r['status']}")
         data_rows.append({"number": r["number"], "supplier": r["supplier"], "status": r["status"],
                           "order_date": r["order_date"].isoformat(), "total": str(r["total"]),
-                          "open_value": str(r["open_value"])})
+                          "open_value": str(r["open_value"]), "import_ref": r.get("import_ref")})
     return Result("\n".join(lines), {"count": len(shown_rows), "supplier_name": supplier_name,
                                         "orders": data_rows}, shown, sh.amounts)
 

@@ -45,7 +45,7 @@ def test_refund_of_known_charge(engine, fake_call, store, shapes):
     assert call["params"]["limit"] == 100
 
 
-def test_unknown_and_pending_refunds_give_nothing(engine, fake_call, store, shapes):
+def test_pending_refunds_give_nothing(engine, fake_call, store, shapes):
     store(
         HOST,
         "GET-v1-refunds-gte-1794700800-n1.json",
@@ -60,7 +60,7 @@ def test_unknown_and_pending_refunds_give_nothing(engine, fake_call, store, shap
     watch = Watch(invoices=(), charges=("ch_own_11",))
     with engine.connect() as conn:
         page = stripe_reads.read(company_ctx(conn), "refunds", CURSOR, DAY, watch)
-    assert page.findings == ()
+    assert [(found.object_id, found.charge_id) for found in page.findings] == [("re_own_21", "ch_own_xx")]
     assert page.seen == {"refunds": 2}
     assert page.cursor == "1794700920"
 

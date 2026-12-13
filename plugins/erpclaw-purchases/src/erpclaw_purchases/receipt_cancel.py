@@ -66,6 +66,7 @@ class CancelPlan:
     total: Decimal
     read_set: list[tuple[str, str]]
     stock_touched: bool
+    card_rows: list
 
 
 def _find_receipt(ctx: Ctx, said: str) -> dict:
@@ -182,11 +183,12 @@ def plan_cancel(ctx: Ctx, request: CancelRequest) -> CancelPlan:
     period = dict(ledger.open_period(ctx, request.reversal_date))
     touched = any(line.receipt_line.get("stock_entry_id") for line in request.lines)
     total = quantize(to_decimal(request.receipt["total"]), ctx.currency)
-    original, mirror, stock_read = None, [], []
+    original, mirror, stock_read, card_rows = None, [], [], []
     if touched:
         previewed = call_service(ctx, "purchases", "stock.preview_reverse", {
             "original": {"voucher_type": VOUCHER, "voucher": request.receipt["id"]},
             "reversal_date": request.reversal_date.isoformat()})
+        card_rows = previewed.get("card_rows", [])
         stock_read = [(str(table), str(key)) for table, key in previewed.get("read_set", [])]
         original = ledger.posting_for_voucher(ctx, VOUCHER, request.receipt["id"])
         mirror = ledger.check_reverse(ctx, original["id"], request.reversal_date)
@@ -217,7 +219,7 @@ def plan_cancel(ctx: Ctx, request: CancelRequest) -> CancelPlan:
     for entry in mirror:
         rows.add(("account", entry.account_id))
     rows.update(stock_read)
-    return CancelPlan(request, period, original, mirror, accounts, total, sorted(rows), touched)
+    return CancelPlan(request, period, original, mirror, accounts, total, sorted(rows), touched, card_rows)
 
 
 def preview_cancel(ctx: Ctx, request: CancelRequest) -> Preview:
@@ -232,6 +234,8 @@ def preview_cancel(ctx: Ctx, request: CancelRequest) -> Preview:
         value_text = sh.amount(line.receipt_line["amount"])
         sh.line(line.item["name"],
                 f"{fmt_qty(to_decimal(line.receipt_line['accepted']))} accepted: {value_text}")
+    for row in plan.card_rows:
+        sh.line(row["label"], row["value"])
     total_text = sh.amount(plan.total)
     sh.line("Total", f"{total_text} {ctx.currency}")
     for entry in plan.mirror:

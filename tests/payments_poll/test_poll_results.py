@@ -40,11 +40,13 @@ def _due(engine, day=None):
 
 
 def test_gate_lists_staged_and_counts_what_a_card_could_post(books, monkeypatch):
+    # A payout counts once it is final: the day after the 5th business day after its arrival. This test's past payout
+    # arrived on the books' day before that rule; it arrives on 6 Nov now, final from 14 Nov.
     plant_finding(books, object_id="cs_1", kind="paid")
     plant_finding(books, object_id="re_1", kind="refund", charge_id="ch_1")
     plant_finding(books, object_id="du_1", kind="dispute_opened", charge_id="ch_1")
     plant_finding(books, object_id="po_past", kind="payout", charge_id=None,
-                  invoice=None, amount="200.00", fee=None, arrival_on="2026-11-15")
+                  invoice=None, amount="200.00", fee=None, arrival_on="2026-11-06")
     plant_finding(books, object_id="po_next", kind="payout", charge_id=None,
                   invoice=None, amount="360.61", fee=None, arrival_on="2026-11-22")
     plant_finding(books, object_id="cs_old", kind="paid", state="posted")
@@ -56,7 +58,7 @@ def test_gate_lists_staged_and_counts_what_a_card_could_post(books, monkeypatch)
             for row in rows] == [
         ("dispute_opened", INVOICE, "135.00", "USD", None),
         ("paid", INVOICE, "135.00", "USD", None),
-        ("payout", None, "200.00", "USD", "2026-11-15"),
+        ("payout", None, "200.00", "USD", "2026-11-06"),
         ("payout", None, "360.61", "USD", "2026-11-22"),
         ("refund", INVOICE, "135.00", "USD", None),
     ]
@@ -86,7 +88,10 @@ def test_due_work_counts_results_and_links(books, monkeypatch):
     plant_link(books, invoice=INVOICE)
     assert _due(books) == {"count": 3,
                            "summary": "2 payment results to post, 1 pay link to confirm."}
-    assert _due(books, date(2026, 11, 22))["count"] == 4
+    # The payout arrives on Sunday 22 Nov; Stripe can fail it through Friday 27 Nov, so it counts from Saturday 28 Nov
+    # (it counted from its arrival day before that rule).
+    assert _due(books, date(2026, 11, 27))["count"] == 3
+    assert _due(books, date(2026, 11, 28))["count"] == 4
 
 
 def test_due_work_answers_with_outside_calls_closed(books, monkeypatch):

@@ -9,7 +9,7 @@ branch's triggers keep a submitted document fixed: status only moves
 forward, lines go only into a draft, and nothing is replaced or deleted
 once submitted.
 """
-from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint,
+from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index,
                         Integer, String, Table, Text, UniqueConstraint, false)
 
 from erpclaw_core.db import (APPEND, Money, MoneyText, Qty, Runtime, metadata, rate8_check, rate_check, scale_check,
@@ -117,6 +117,16 @@ invoice = Table(
         ("ck_sales_invoice_cancelled_owes_nothing", "status <> 'cancelled' OR outstanding::numeric = 0"))],
 )
 
+def _deduction_or(plain: str, below_zero: str) -> str:
+    """A line check that a deduction line (one naming a deposit invoice) passes below zero instead."""
+    return (f"(deposit_invoice_id IS NULL AND ({plain})) OR "
+            f"(deposit_invoice_id IS NOT NULL AND ({below_zero}))")
+
+
+LINE_RATE_CHECK = _deduction_or(
+    rate_check("rate"), "rate ~ '^-(0|[1-9][0-9]*)(\\.[0-9]{1,4})?$' AND rate ~ '[1-9]'")
+LINE_AMOUNT_SIGN_CHECK = _deduction_or(_sign("amount", "positive"), "amount ~ '^-' AND amount ~ '[1-9]'")
+
 invoice_line = Table(
     "sales_invoice_line", metadata,
     Column("id", String(36), primary_key=True),
@@ -133,6 +143,8 @@ invoice_line = Table(
     Column("dimension_set_id", String(36), nullable=True),  # the line's tags, in the core tag store (else none)
     Column("account_id", String(36), nullable=True),  # a line with no item posts here (else none)
     Column("note", Text, nullable=True),  # a line with no item carries its text here (else none)
+    # a deduction line names the deposit invoice it takes off; its rate and amount are below zero (sales_0021)
+    Column("deposit_invoice_id", String(36), nullable=True),
     ForeignKeyConstraint(["company_id", "invoice_id", "currency"],
                          ["sales_invoice.company_id", "sales_invoice.id", "sales_invoice.currency"],
                          name="fk_sales_invoice_line_invoice"),
@@ -141,10 +153,13 @@ invoice_line = Table(
                          name="fk_sales_invoice_line_dimension_set"),
     ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
                          name="fk_sales_invoice_line_account"),
+    ForeignKeyConstraint(["company_id", "deposit_invoice_id"], ["sales_invoice.company_id", "sales_invoice.id"],
+                         name="fk_sales_invoice_line_deposit_invoice"),
     UniqueConstraint("company_id", "id", name="uq_sales_invoice_line_company_id"),
     CheckConstraint(rate_check("quantity"), name="ck_sales_invoice_line_quantity"),
-    CheckConstraint(rate_check("rate"), name="ck_sales_invoice_line_rate"),
-    *_amount("sales_invoice_line", "amount", "positive"),
+    CheckConstraint(LINE_RATE_CHECK, name="ck_sales_invoice_line_rate"),
+    CheckConstraint(scale_check("amount", "currency"), name="ck_sales_invoice_line_amount_scale"),
+    CheckConstraint(LINE_AMOUNT_SIGN_CHECK, name="ck_sales_invoice_line_amount_sign"),
     CheckConstraint("item_id IS NOT NULL OR account_id IS NOT NULL",
                     name="ck_sales_invoice_line_item_or_account"),
 )
@@ -633,5 +648,26 @@ opening_allocation = Table(
                           "customer_opening_receivable.currency"], name="fk_opening_allocation_receivable"),
     UniqueConstraint("payment_id", "receivable_id", name="uq_opening_allocation_item"),
     *_amount("customer_opening_allocation", "amount", "positive"),
+    info={"owner": "sales", "runtime": APPEND},
+)
+
+# A deposit asked on an open quote: its invoice and the quote it was asked on (sales_0021). The quote lives in
+# the quotes plugin's table, so `estimate_id` keeps no key, as the quote's conversion record keeps none to the
+# invoice. A cancelled deposit invoice leaves the netting; its row stays.
+invoice_deposit = Table(
+    "sales_invoice_deposit", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("invoice_id", String(36), nullable=False),
+    Column("estimate_id", String(36), nullable=False),
+    Column("percent", Money, nullable=True),  # the percent of the quote total asked, else none (an amount)
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "invoice_id"], ["sales_invoice.company_id", "sales_invoice.id"],
+                         name="fk_sales_invoice_deposit_invoice"),
+    UniqueConstraint("company_id", "id", name="uq_sales_invoice_deposit_company_id"),
+    UniqueConstraint("company_id", "invoice_id", name="uq_sales_invoice_deposit_invoice"),
+    CheckConstraint(rate_check("percent"), name="ck_sales_invoice_deposit_percent_shape"),
+    CheckConstraint("percent::numeric < 100", name="ck_sales_invoice_deposit_percent_range"),
+    Index("ix_sales_invoice_deposit_estimate", "company_id", "estimate_id"),
     info={"owner": "sales", "runtime": APPEND},
 )

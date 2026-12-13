@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000000..3ab9e9c1d7
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-card.test.ts
-@@ -0,0 +1,747 @@
+@@ -0,0 +1,767 @@
 +// ERPClaw: the card inside the chat. One behaviour each: the
 +// token parse, the version and csrf of each answer, the note length, the
 +// Company row first, the fresh card and the 409, the poll's interval and
@@ -29,6 +29,7 @@ index 0000000000..3ab9e9c1d7
 +  booksNoteError,
 +  booksPill,
 +  booksRowsFirstCompany,
++  booksSecondsLeft,
 +  booksStateLine,
 +  createBooksCard,
 +  type BooksCardData,
@@ -212,6 +213,25 @@ index 0000000000..3ab9e9c1d7
 +    expect(booksNoteError("x".repeat(501))).toBe(BOOKS_CARD_NOTE_RULE)
 +    expect(booksNoteError("a")).toBeUndefined()
 +    expect(booksNoteError("x".repeat(500))).toBeUndefined()
++  })
++})
++
++describe("booksSecondsLeft", () => {
++  test("the seconds left read the card's own expiry first; 600 is the default only", () => {
++    const now = Date.parse("2026-12-10T10:00:00Z")
++    expect(booksSecondsLeft({ expires_in_sec: 86_390 }, now)).toBe(86_390)
++    expect(booksSecondsLeft({ expires_at: "2026-12-11T10:00:00Z" }, now)).toBe(86_400)
++    expect(booksSecondsLeft({ expires_at: "2026-12-10T09:00:00Z" }, now)).toBe(0)
++    expect(booksSecondsLeft({ expires_at: "not a time" }, now)).toBe(600)
++    expect(booksSecondsLeft({ prepared_at: "2026-12-10T10:00:00Z" }, now)).toBe(600)
++    expect(booksSecondsLeft(undefined, now)).toBe(600)
++  })
++
++  test("a countdown with no seconds reads the card's own expiry", () => {
++    const inADay = new Date(Date.now() + 86_400_000).toISOString()
++    expect(booksCountdownText(Number.NaN, { expires_at: inADay })).toMatch(/^Valid 14[0-9][0-9]:[0-5][0-9]\. /)
++    expect(booksCountdownText(Number.NaN)).toBe("Valid 10:00. Rechecked before saving.")
++    expect(booksCountdownText(Number.NaN, {})).toBe("Valid 10:00. Rechecked before saving.")
 +  })
 +})
 +
@@ -756,7 +776,7 @@ new file mode 100644
 index 0000000000..5906b905f0
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-card.ts
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,666 @@
 +// ERPClaw: the card inside the chat.
 +//
 +// For a books card, the dock reads the token from the form's URL
@@ -811,6 +831,7 @@ index 0000000000..5906b905f0
 +  approvable?: unknown
 +  replaces?: unknown
 +  expires_in_sec?: unknown
++  expires_at?: unknown
 +  version?: unknown
 +  text?: unknown
 +  data?: unknown
@@ -960,9 +981,22 @@ index 0000000000..5906b905f0
 +  return typeof sent === "number" && Number.isInteger(sent)
 +}
 +
-+// The foot line from seconds left, as the card page counts it down.
-+export function booksCountdownText(secs: number): string {
-+  const clamped = Number.isFinite(secs) ? Math.max(0, Math.floor(secs)) : 600
++// The seconds a card has left, as every countdown reads them: its
++// expires_in_sec, else its own expires_at (a card that waits for another
++// person lives longer); 600 only when the card names neither.
++export function booksSecondsLeft(body: unknown, nowMs: number = Date.now()): number {
++  const card = asRecord(body)
++  const secs = card?.["expires_in_sec"]
++  if (typeof secs === "number" && Number.isFinite(secs)) return Math.max(0, Math.floor(secs))
++  const at = card?.["expires_at"]
++  const ms = typeof at === "string" ? Date.parse(at) : Number.NaN
++  return Number.isFinite(ms) ? Math.max(0, Math.floor((ms - nowMs) / 1000)) : 600
++}
++
++// The foot line from seconds left, as the card page counts it down; seconds
++// that are not a number read the card's own expiry.
++export function booksCountdownText(secs: number, card?: unknown): string {
++  const clamped = Number.isFinite(secs) ? Math.max(0, Math.floor(secs)) : booksSecondsLeft(card)
 +  return `Valid ${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, "0")}. Rechecked before saving.`
 +}
 +
@@ -1014,7 +1048,7 @@ index 0000000000..5906b905f0
 +}
 +
 +function expiresSecOf(body: unknown): number {
-+  const secs = asRecord(body)?.["expires_in_sec"]
++  const secs = booksSecondsLeft(body)
 +  return typeof secs === "number" && Number.isFinite(secs) ? Math.floor(secs) : 600
 +}
 +

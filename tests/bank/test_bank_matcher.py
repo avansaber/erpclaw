@@ -116,7 +116,7 @@ def test_split_one_statement_two_books() -> None:
     assert result.remainders == {1: "0.00"}
 
 
-def test_erpnext_figures() -> None:
+def test_equal_amounts_clear_in_either_scale() -> None:
     first = propose_matches(
         [_stmt(1, "2026-01-10", "3460.52")],
         [_books("7.1", "2026-01-10", "3460.52")],

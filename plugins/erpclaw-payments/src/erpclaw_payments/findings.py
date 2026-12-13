@@ -2,8 +2,8 @@
 
 A read turns one provider list into a page of findings. The check stages
 those findings and settles links from them. The card provider's reads share
-the shapes above and the helpers below: the company day, the minor-unit
-amounts and the list pager.
+the shapes above and the helpers below: the company day and the list pager.
+Its minor-unit amounts follow its own rules, in `stripe_currencies`.
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from erpclaw_core import money
 from erpclaw_core.common import Refusal
 from erpclaw_core.connector_call import Answer, refusal_for
 from erpclaw_core.dates import day_of_timestamp
@@ -27,9 +26,13 @@ class Finding:
     invoice: str | None  # the invoice number the provider holds, from its metadata
     currency: str  # upper case
     amount: Decimal  # positive, at the currency's scale
-    fee: Decimal | None  # the provider's fee, at the currency's scale
+    fee: Decimal | None  # the provider's fee, at the scale of its own currency
     occurred_on: date  # the company day of the provider's time
     arrival_on: date | None  # a payout's arrival day
+    # the fee's own currency when the provider took it in another than the result's (upper case), else None
+    fee_currency: str | None = None
+    # the provider's id of the pay link a payment came through, when the provider names one, else None
+    payment_link: str | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,7 @@ class Watch:
     invoices: tuple[str, ...]  # invoice numbers of this provider's links
     charges: tuple[str, ...]  # charge ids of this provider's paid findings
     links: tuple[tuple[str, str | None, str], ...] = ()  # invoice, provider id, state
+    held: tuple[str, ...] = ()  # the provider's ids of the objects the check holds apart; the reads skip them
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,7 @@ class Page:
     cursor: str  # the resource's next cursor, Unix seconds as text
     balance: dict[str, Decimal] | None = None  # currency to amount
     link_updates: tuple[dict, ...] = ()  # provider link states, when the read gives them
+    unshown: tuple[str, ...] = ()  # why each balance currency the books cannot show is left out of `balance`
 
 
 _PLUGIN = "payments"
@@ -72,44 +77,6 @@ def company_day(ctx, stamp: int) -> date:
         return day_of_timestamp(ctx, stamp)
     except (OverflowError, OSError, ValueError):
         raise answer_bad() from None
-
-
-def amount_from_minor(minor, currency: str, *, allow_negative: bool, require_positive: bool) -> Decimal:
-    """Minor units at the currency's scale as an amount, never from a float."""
-    if not isinstance(currency, str):
-        raise answer_bad()
-    code = currency.upper()
-    places = money.MINOR_UNITS.get(code)
-    if places is None:
-        raise answer_bad()
-    if isinstance(minor, (bool, float)):
-        raise answer_bad()
-    try:
-        whole = money.to_decimal(minor)
-    except money.MoneyError:
-        raise answer_bad() from None
-    major = whole / (Decimal(10) ** places)
-    try:
-        out = money.to_amount(major, code, allow_negative=allow_negative)
-    except money.MoneyError:
-        raise answer_bad() from None
-    if require_positive and out <= 0:
-        raise answer_bad()
-    return out
-
-
-def minor_from_amount(amount, currency: str) -> int:
-    """A books amount at the currency's scale in minor units: 200.00 USD gives 20000."""
-    if not isinstance(currency, str):
-        raise ValueError(f"unknown currency {currency!r}")
-    code = currency.upper()
-    if code not in money.MINOR_UNITS:
-        raise ValueError(f"unknown currency {currency!r}")
-    try:
-        value = money.to_amount(amount, code)
-    except money.MoneyError as exc:
-        raise ValueError(str(exc)) from None
-    return int(value * (Decimal(10) ** money.MINOR_UNITS[code]))
 
 
 def _stripe_call(path: str, params: dict | None, tag: str | None):

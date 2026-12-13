@@ -57,7 +57,7 @@ BOOKS_SIGN_IN = "packages/app/src/session/requests/books-sign-in.ts"
 DOCK = "packages/app/src/session/requests/session-elicitation-dock.tsx"
 CONTROLLER = "packages/app/src/session/requests/elicitation-controller.ts"
 
-EXPECTED_BUN_PASS = 29
+EXPECTED_BUN_PASS = 31
 
 SIGN_IN_EXACT = (
     "// The books sign-in card. The card change writes this file exactly as it is here; "
@@ -231,7 +231,9 @@ def test_bun_token_version_csrf_note_company_fresh_409_poll_401_errors(patched_t
     card with its line; the 409 with a refetch; the poll's interval and
     each of its ends; the expiry chain at zero seconds (on its pace
     ahead of the 5s tick, none while seconds remain, none past the
-    grace); the 401 sign-in; and the 404, 403 and 400 lines.
+    grace); the 401 sign-in; the 404, 403 and 400 lines; and the
+    seconds left, read from the card's own expiry first, with 600
+    the default only.
     """
     bun = _resolve_bun()
     src = _resolve_source_dir()

@@ -9,38 +9,24 @@ Generation date: 2026-11-17.
 
 ## Sources
 
-No ERP holds a correct US sales-tax-by-place table, so nothing is copied as
-truth. Named rates only, each marked until hand-checked.
+No published table of US sales tax by place is taken as truth: the pack holds
+named rates only, each marked until hand-checked.
 
-- ERPNext `erpnext/accounts/doctype/account/chart_of_accounts/verified/us_chart_of_accounts.json`:
-  nested tree, 5 roots, 162 `account_number` entries. Converted and compressed
-  to 54 leaf rows in `data/usa_chart.json` (6 groups kept: 1000 Assets, 2000
+- `data/usa_chart.json`: 54 leaf rows under 6 kept groups (1000 Assets, 2000
   Liabilities, 3000 Equity, 4000 Income, 5000 Cost of Goods Sold, 6000
-  Expenses; total about 60 accounts). Our numbers kept where they match: 1100
-  Bank, 1200 Accounts Receivable, 2100 Accounts Payable, 4100 Sales.
-  ERPNext-only types dropped (Stock Delivered But Not Billed and the like).
-- ERPNext `erpnext/setup/setup_wizard/data/country_wise_tax.json`: the USA
-  entry holds 3 samples ("US ST 6%" default, "US ST 4%", "US ST 6.25%").
-  Samples only, not a state table. Our `data/usa_rates.json` holds 10 explicit
-  named rates instead.
-- Odoo `addons/l10n_us_account/__manifest__.py:1-29` (`countries ['us']`,
-  `auto_install ['account']`): the trigger shape our manifest cannot express.
-  Our `Manifest` has no `countries` or auto-install field, and the loader
-  forbids unknown fields, so the gap is recorded here instead of faked. US
-  setup, outside this pack, calls the seed explicitly; see below.
-- Odoo `addons/l10n_us_account/data/template/account.tax-us.csv` (185 lines:
-  23 rates 0%-7.25% x sale/purchase, each with 4 repartition rows) and
-  `addons/l10n_us_account/data/template/account.account-us.csv` (130 lines):
-  rate-name ideas only. Continuation rows with empty id skipped; no state
-  column exists. Our rates take 6 state rates from this list (4%, 5%, 6%,
-  6.625%, 6.875%, 7%) plus Ohio 5.75, California 7.25, Texas 6.25 and
-  "US ST 0%".
-- Odoo `addons/l10n_us/data/res.city.csv` (31,278 lines): address data, no
-  rates. Not copied.
-- ERPNext `erpnext/regional/united_states/setup.py:31-55`
-  (`exempt_from_sales_tax` on Customer, Sales Order, Sales Invoice,
-  Quotation): the per-customer exempt idea. No code here; US books use the
-  action `set_customer_tax_exempt` (per-customer flag in `tax_exempt_party`).
+  Expenses; total about 60 accounts), adapted from an open US chart of
+  accounts; its source and licence are listed in `THIRD_PARTY_NOTICES.md` at
+  the repository root. Our numbers kept where they match: 1100 Bank, 1200
+  Accounts Receivable, 2100 Accounts Payable, 4100 Sales. Account types with
+  no ERPClaw use are dropped (Stock Delivered But Not Billed and the like).
+- `data/usa_rates.json`: 10 explicit named rates (4%, 5%, 6%, 6.625%,
+  6.875%, 7%, Ohio 5.75, California 7.25, Texas 6.25 and "US ST 0%"), not a
+  state table and no city data.
+- The manifest has no country or auto-install field, and the loader forbids
+  unknown fields, so nothing here installs itself for US books: US setup,
+  outside this pack, calls the seed explicitly; see below.
+- Per-customer tax exemption: no code here; US books use the action
+  `set_customer_tax_exempt` (per-customer flag in `tax_exempt_party`).
 
 ## Per-rate check state
 

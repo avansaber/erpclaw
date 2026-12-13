@@ -9,7 +9,7 @@ moves forward, lines go only into a draft, and nothing is replaced or deleted
 once submitted.
 """
 from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint,
-                        Integer, String, Table, Text, UniqueConstraint, false)
+                        Index, Integer, String, Table, Text, UniqueConstraint, false, text)
 
 from erpclaw_core.db import (APPEND, Money, MoneyText, Qty, Runtime, metadata, rate8_check, rate_check,
                            scale_check, sign_check)
@@ -58,8 +58,14 @@ purchase_bill = Table(
     Column("opening", Boolean, nullable=False, server_default=false()),
     Column("made_by", Text, nullable=True),
     Column("hold_reason", Text, nullable=True),
+    # The cancelled bill this bill corrects (purchases_0009): one correction for each, a draft's included.
+    Column("corrects_bill_id", String(36), nullable=True),
     ForeignKeyConstraint(["company_id", "supplier_id"], ["party.company_id", "party.id"],
                          name="fk_purchase_bill_supplier"),
+    ForeignKeyConstraint(["company_id", "corrects_bill_id"], ["purchase_bill.company_id", "purchase_bill.id"],
+                         name="fk_purchase_bill_corrects"),
+    Index("uq_purchase_bill_corrects", "company_id", "corrects_bill_id", unique=True,
+          postgresql_where=text("corrects_bill_id IS NOT NULL")),
     UniqueConstraint("company_id", "id", name="uq_purchase_bill_company_id"),
     UniqueConstraint("company_id", "id", "currency", name="uq_purchase_bill_currency_key"),
     UniqueConstraint("company_id", "number", name="uq_purchase_bill_number"),

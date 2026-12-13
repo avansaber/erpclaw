@@ -18,14 +18,18 @@ from erpclaw_core.plugins import REGISTRY, Plugin, PluginRefused, Registry, _che
 
 ENGINE = Path(__file__).resolve().parents[2]
 PAYABLE_BACKSTOP = ENGINE / ("plugins/erpclaw-purchases/src/erpclaw_purchases/migrations/versions/"
-                                 "purchases_0005_orders_receipts.py")
-SALES_BACKSTOP = ENGINE / "plugins/erpclaw-sales/src/erpclaw_sales/migrations/versions/sales_0005_discount.py"
+                                 "purchases_0010_revaluation_undo_source.py")
+SALES_BACKSTOP = ENGINE / ("plugins/erpclaw-sales/src/erpclaw_sales/migrations/versions/"
+                           "sales_0022_revaluation_undo_source.py")
+REVALUATION = {"currency_revaluation", "currency_revaluation_undo"}
 
 PAYABLE = {"opening", "stock_goods_received", "stock_goods_received:reversal", "supplier_payment",
-           "supplier_payment:reversal", "supplier_bill", "supplier_bill:reversal", "supplier_credit"}
+           "supplier_payment:reversal", "supplier_bill", "supplier_bill:reversal", "supplier_credit"} | REVALUATION
 ITEMS = {"stock_goods_received", "opening", "supplier_bill"}
 RECEIVABLE = {"opening", "sales_invoice", "sales_payment", "sales_payment:reversal", "sales_credit_note",
-              "sales_invoice:reversal", "sales_discount", "sales_write_off", "sales_refund"}
+              "sales_invoice:reversal", "sales_discount", "sales_write_off", "sales_refund",
+              "sales_credit_note:reversal", "sales_discount:reversal", "sales_write_off:reversal",
+              "sales_refund:reversal"} | REVALUATION
 
 
 def _by_owner(side: str) -> dict[str, set[tuple[str, bool]]]:
@@ -49,12 +53,16 @@ def test_each_owner_declares_the_lists_the_engine_held():
         "core": {("opening", True), ("supplier_payment", False), ("supplier_payment:reversal", False)},
         "stock": {("stock_goods_received", True), ("stock_goods_received:reversal", False)},
         "purchases": {("supplier_bill", True), ("supplier_bill:reversal", False),
-                      ("supplier_credit", False)}}
+                      ("supplier_credit", False)},
+        "currency": {(v, False) for v in REVALUATION}}
     assert _by_owner("receivable") == {
         "core": {("opening", False)},
+        "currency": {(v, False) for v in REVALUATION},
         "sales": {(v, False) for v in ("sales_invoice", "sales_invoice:reversal", "sales_payment",
                                        "sales_payment:reversal", "sales_credit_note", "sales_discount",
-                                       "sales_write_off", "sales_refund")}}
+                                       "sales_write_off", "sales_refund", "sales_credit_note:reversal",
+                                       "sales_discount:reversal", "sales_write_off:reversal",
+                                       "sales_refund:reversal")}}
 
 
 def test_the_readers_give_the_declared_lists():

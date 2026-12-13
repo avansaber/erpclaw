@@ -87,6 +87,17 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # sales_0017 adds price lists, item prices, customer links and returns with
 # keys to core 0001's company and currency, the early party and item tables
 # and the sales delivery tables, so it keeps sales_0016's core 0019;
+# sales_0018 only restates the receivable-source trigger function, so it
+# keeps sales_0017's core 0019;
+# sales_0019 only rewrites the order rule's same-transaction test and adds
+# its helper function, so it keeps sales_0018's core 0019;
+# sales_0020 only rewrites the invoice and payment rules and the
+# receivable backstop, so it keeps sales_0019's core 0019;
+# sales_0021 adds the deposit table and a line column with keys to the
+# sales invoice, and rebuilds two line checks, so it keeps sales_0020's
+# core 0019;
+# sales_0022 only restates the receivable-source trigger function, so it
+# keeps sales_0021's core 0019;
 # stock_0004 only rebuilds checks, so it keeps stock_0003's core 0004.
 # stock_0005 only adds stock tables and columns with keys to core 0001's
 # company and currency, core 0004's item and the early stock tables, so it
@@ -97,6 +108,9 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # stock_0007 only adds stock tables and columns with keys to core 0001's
 # company, core 0004's item and the early stock tables, so it keeps
 # stock_0006's core 0004.
+# stock_0008 only adds a stock table with keys to core 0001's company and the
+# landed-cost table, and a column and a key on the landed-cost line, so it
+# keeps stock_0007's core 0004.
 # Kept here because backup_support.py is not changed here; the
 # coverage test below proves the union is complete.
 PLUGIN_MINIMUM_CORE_EXTRA = {
@@ -113,10 +127,16 @@ PLUGIN_MINIMUM_CORE_EXTRA = {
     "sales_0015": "0019",
     "sales_0016": "0019",
     "sales_0017": "0019",
+    "sales_0018": "0019",
+    "sales_0019": "0019",
+    "sales_0020": "0019",
+    "sales_0021": "0019",
+    "sales_0022": "0019",
     "stock_0004": "0004",
     "stock_0005": "0004",
     "stock_0006": "0004",
     "stock_0007": "0004",
+    "stock_0008": "0004",
 }
 
 

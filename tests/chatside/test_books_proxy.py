@@ -279,7 +279,7 @@ def _request(method: str, url: str, body=None, headers: dict | None = None):
 
 EVIL_ACAO = "https://evil.example.invalid"
 MISSING_CARD = "no-such-card-here"
-TOKEN_CARD = "Ab3-definitely-a-made-up-card-token-for-t471-only-9"
+TOKEN_CARD = "card-token"
 
 
 class _StubBooks(ThreadingHTTPServer):
@@ -510,7 +510,7 @@ def test_books_error_passes_with_its_status(served):
 
 
 def test_no_log_line_holds_a_token(served):
-    fresh = "Zz9-fresh-made-up-token-for-the-t471-leak-check-8"
+    fresh = "Zz9-fresh-made-up-token-for-the-leak-check-8"
     _request("GET", served["base"] + f"/books/api/cards/{fresh}")
     _request("GET", served["base"] + f"/books/api/cards/{MISSING_CARD}")
     _request("GET", served["base"] + f"/books/api/cards/{fresh}/bogus")

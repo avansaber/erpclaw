@@ -19,7 +19,7 @@ def test_contract_shape():
     assert (contract.name, contract.plugin, contract.effect) == (CANCEL, "sales", "write")
     assert contract.input_model is oc.CancelSalesOrder
     assert contract.amounts == ("total",)
-    assert contract.moves_money is True
+    assert contract.moves_money is False
     assert oc.CONTRACTS == [contract]
 
 

@@ -1,7 +1,7 @@
 """Reports come from the registry's declarations: each report of an enabled
 plugin.
 
-The reports plugin's ten declared reports are offered and each gives a read. A
+The reports plugin's eleven declared reports are offered and each gives a read. A
 planted plugin's report is offered, and refused with the switch-on offer when
 its plugin is switched off.
 """
@@ -32,10 +32,10 @@ def _reports_owned() -> list[str]:
     return sorted(report.name for report in REGISTRY.plugins["reports"].reports)
 
 
-def test_the_ten_declared_reports_are_offered_and_each_gives_a_read(engine):
+def test_the_eleven_declared_reports_are_offered_and_each_gives_a_read(engine):
     load_plugins()
     names = _reports_owned()
-    assert len(names) == 10
+    assert len(names) == 11
     enum = REGISTRY.contracts["get_report"].tool_schema()["function"]["parameters"]["properties"][
         "report"]["enum"]
     assert set(names) <= set(enum)

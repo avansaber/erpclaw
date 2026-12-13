@@ -199,7 +199,7 @@ def company_ctx(conn: Connection, actor: str = "owner", company_name: str | None
         q = q.where(m.company.c.id == company_id)
     rows = conn.execute(q).mappings().all()
     if not rows:
-        raise Refusal("No company is set up yet. Run `erpclaw init` first.", "no_company")
+        raise Refusal("No company is set up yet. The only tool is set_up_company.", "no_company")
     if len(rows) > 1 and not company_name:
         raise Refusal("More than one company exists; say which one.", "company_ambiguous")
     c = rows[0]

@@ -8,14 +8,17 @@ from datetime import timedelta
 
 from mcp import Client
 
-from erpclaw_core import door
+from erpclaw_core import approvals, door
 from test_books_server_helpers import (Elicitation, asgi_json, build_open,
                                        changed, latest_approval, meta,
                                        newest_card, picture, pictures,
                                        tool_payload, wait_for)
 
 
-def test_too_old_card_answers_nothing_and_posts_nothing(engine):
+def test_too_old_card_answers_nothing_and_posts_nothing(engine, monkeypatch):
+    # the card's own life is short: the server counts down from the card's expiry
+    monkeypatch.setattr(approvals, "VALID_FOR", timedelta(seconds=1))
+
     async def scenario():
         owner = door.person(engine)
         built = build_open(engine, owner, valid_for=timedelta(seconds=1))

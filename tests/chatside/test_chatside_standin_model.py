@@ -12,18 +12,18 @@ MOCK = "http://127.0.0.1:9"
 
 
 def test_mock_named_model_is_declared():
-    cfg = S.render(books_url=BOOKS, model="mock/student9b-muse", mock_url=MOCK)
-    assert cfg["model"] == "mock/student9b-muse"
-    assert cfg["agents"]["erpclaw"]["model"] == "mock/student9b-muse"
+    cfg = S.render(books_url=BOOKS, model="mock/mock-large", mock_url=MOCK)
+    assert cfg["model"] == "mock/mock-large"
+    assert cfg["agents"]["erpclaw"]["model"] == "mock/mock-large"
     mock = cfg["providers"]["mock"]
     assert mock["package"] == "@opencode/ai/providers/openai-compatible"
     assert mock["settings"] == {"baseURL": f"{MOCK}/v1"}
-    assert mock["models"]["student9b-muse"] == {}
+    assert mock["models"]["mock-large"] == {}
     # mock-small stays for the stand-in check.
     assert mock["models"]["mock-small"] == {}
-    assert set(mock["models"]) == {"mock-small", "student9b-muse"}
+    assert set(mock["models"]) == {"mock-small", "mock-large"}
     # No reasoning setting is sent for it.
-    assert "settings" not in mock["models"]["student9b-muse"]
+    assert "settings" not in mock["models"]["mock-large"]
     assert "reasoning" not in json.dumps(mock["models"])
 
 

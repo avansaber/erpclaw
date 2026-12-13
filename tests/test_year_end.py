@@ -232,11 +232,16 @@ def test_close_refuses_a_trial_balance_that_does_not_balance(engine, co, monkeyp
     assert refused_code(lambda: close(engine, co)) == "trial_balance"
 
 
-def test_a_frozen_income_or_expense_account_with_a_balance_refuses_the_close(engine, co):
+def test_a_frozen_income_or_expense_account_with_a_balance_closes_on_itself(engine, co):
     with engine.begin() as conn:
-        conn.execute(update(m.account).where(m.account.c.id == A(ctx_of(conn, co), "6100")).values(frozen=True))
+        rent = A(ctx_of(conn, co), "6100")
+        conn.execute(update(m.account).where(m.account.c.id == rent).values(frozen=True))
     lock_2025(engine, co)
-    assert refused_code(lambda: close(engine, co)) == "frozen_account"
+    result = close(engine, co)
+    with engine.connect() as conn:
+        closing = conn.execute(select(m.ledger_entry.c.account_id).where(
+            m.ledger_entry.c.posting_id == result.posting_id)).scalars().all()
+    assert rent in closing
 
 
 def test_a_second_close_is_refused(engine, co):
@@ -438,9 +443,9 @@ def test_unlock_and_post_against_close(engine, monkeypatch):
     close commits first and the unlock is refused; never both."""
     checks = ledger._check_lines
 
-    def slow(ctx, lines_):
+    def slow(ctx, lines_, **kw):
         time.sleep(0.03)  # widen the window inside both transactions
-        return checks(ctx, lines_)
+        return checks(ctx, lines_, **kw)
 
     monkeypatch.setattr(ledger, "_check_lines", slow)
     for i in range(6):

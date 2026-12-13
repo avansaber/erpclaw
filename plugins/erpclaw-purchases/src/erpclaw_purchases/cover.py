@@ -6,8 +6,9 @@ Code checks quantity times rate against the line's amount, then runs the
 same quantity and price checks as a goods bill line, with the service
 base (ordered). Cover posts nothing: the bill's posting already debited
 the expense. Stock lines are refused: cover is for service lines only.
-A bill a landed cost used is refused: its freight already went into stock,
-and an item on its line would let a supplier credit take that freight back.
+A bill used by a landed cost that is not reversed is refused: its freight
+already went into stock, and an item on its line would let a supplier credit
+take that freight back.
 """
 from __future__ import annotations
 
@@ -122,12 +123,7 @@ def _plan(ctx: Ctx, inp: CoverBillWithOrder) -> CoverPlan:
         raise Refusal(f"{bill['number']} is still a draft. Submit it before covering it.", "bill_not_open")
     if bill["status"] != "submitted":
         raise Refusal(f"{bill['number']} is {bill['status']}, so it cannot be covered.", "bill_not_open")
-    landed = bills.landed_costs_of_bill(ctx, bill["number"])
-    if landed:
-        word = "landed cost" if len(landed) == 1 else "landed costs"
-        raise Refusal(f"{bill['number']} is used by {word} {', '.join(landed)}, so its lines cannot be "
-                      "covered with an order. ERPClaw cannot undo a landed cost or correct this bill yet.",
-                      "bill_in_landed_cost")
+    bills.refuse_if_landed(ctx, bill["number"], "its lines cannot be covered with an order", "cover the bill")
     order = progress.find_order(ctx, inp.order)
     supplier_name = _supplier_name(ctx, bill["supplier_id"])
     if order["supplier_id"] != bill["supplier_id"]:

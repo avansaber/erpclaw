@@ -21,7 +21,7 @@ from erpclaw_core.plugins import REGISTRY
 
 from erpclaw_payments import results as _results
 
-from results_support import (add_customer, add_item, figures, finding_row, make_invoice,
+from results_support import (ARRIVED, add_customer, add_item, figures, finding_row, make_invoice,
                              plant_finding, plant_link, post_results, set_up_provider,
                              stage)  # noqa: F401
 
@@ -84,7 +84,7 @@ def test_payout_with_transfers_off_stays_on_the_card(stage, monkeypatch):
     link_id = plant_link(engine, "stripe", number, "Hooli", "135.00")
     plant_finding(engine, "stripe", "paid", "cs_off", "135.00", charge="ch_off",
                   link_id=link_id, invoice=number, fee="4.22")
-    payout_id = plant_finding(engine, "stripe", "payout", "po_off", "130.78", arrival="2026-11-15")
+    payout_id = plant_finding(engine, "stripe", "payout", "po_off", "130.78", arrival=ARRIVED)
     monkeypatch.delitem(REGISTRY.services, "transfer.preview_transfer")
     monkeypatch.delitem(REGISTRY.services, "transfer.make_transfer")
     card, posted = post_results(engine, owner)
@@ -139,7 +139,7 @@ def test_approval_amount_is_the_total_posted(stage, monkeypatch):
     link_id = plant_link(engine, "stripe", number, "Hooli", "135.00")
     plant_finding(engine, "stripe", "paid", "cs_amt", "135.00", charge="ch_amt",
                   link_id=link_id, invoice=number, fee="4.22")
-    plant_finding(engine, "stripe", "payout", "po_amt", "130.78", arrival="2026-11-15")
+    plant_finding(engine, "stripe", "payout", "po_amt", "130.78", arrival=ARRIVED)
     with engine.connect() as conn:
         ctx = company_ctx(conn)
         plan = _results._plan(ctx, _results.PostProviderResults())
@@ -149,7 +149,7 @@ def test_approval_amount_is_the_total_posted(stage, monkeypatch):
 def test_declarations():
     declared = _results.DECLARES
     assert declared["uses"] == ["sales.preview_customer_payment", "sales.make_customer_payment",
-                                "sales.preview_customer_refund", "sales.make_customer_refund",
+                                "sales.preview_customer_refund", "sales.make_customer_refund", "sales.invoice_state",
                                 "transfer.preview_transfer?", "transfer.make_transfer?", "currency.lookup_rate?"]
     assert declared["voucher_types"] == ["provider_fee", "provider_chargeback"]
     assert declared["approval_amounts"] == ["post_provider_results"]

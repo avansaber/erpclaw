@@ -8,36 +8,18 @@ from.
 """
 from __future__ import annotations
 
-import inspect
 from decimal import Decimal
 
-import pytest
 from sqlalchemy import select
 
 from erpclaw_core import door
 from erpclaw_core.common import company_ctx
-from erpclaw_core.contracts import _figure
 from erpclaw_stock import reservations as rsv
-from erpclaw_stock import serials as serial_rows
 from erpclaw_stock import tables as st
 from trace_books import GLASS, MAIN, PUMP, WIDGET, add_customer, add_item, amounts_of, receive, serial, trace
 from trace_books import trace_books as trace_books  # the shared books fixture
 
 ACME = "Acme Corporation"
-
-
-def _row_shows_its_quantity() -> bool:
-    """Whether an issued unit's serial row shows the quantity 1 it records, in the item's unit word when the row
-    takes one. A card's amount check needs the figure in the row's text, so until it shows, a card naming a serial
-    such as P-7 or P-102 is refused `card_amounts`; a serial ending in a lone 1 (B-1) passes either way."""
-    takes_unit = len(inspect.signature(serial_rows.issue_row).parameters) > 1
-    row = serial_rows.issue_row("P-102", "each") if takes_unit else serial_rows.issue_row("P-102")
-    figures = row.get("figures") or []
-    return bool(figures) and all(_figure(f["text"]).search(row["value"]) for f in figures)
-
-
-after_serial_rows_show_one = pytest.mark.skipif(
-    not _row_shows_its_quantity(), reason="runs once the serial row of a card shows the one unit it records")
 
 
 def _card(eng, owner, capability: str, fields: dict) -> dict:
@@ -93,7 +75,6 @@ def test_an_invoice_issues_the_serial_its_card_showed(trace_books):
     _still_on_hand(eng, owner, ["A-1", "C-1"])
 
 
-@after_serial_rows_show_one
 def test_an_invoice_issues_serial_p7(trace_books):
     eng, owner = trace_books
     gr = _pumps(eng, owner, ["P-5", "P-6", "P-7"])
@@ -101,7 +82,6 @@ def test_an_invoice_issues_serial_p7(trace_books):
     _still_on_hand(eng, owner, ["P-5", "P-6"])
 
 
-@after_serial_rows_show_one
 def test_an_invoice_issues_a_serial_ending_in_digits(trace_books):
     eng, owner = trace_books
     gr = _pumps(eng, owner, ["P-101", "P-102", "P-103"])

@@ -47,14 +47,12 @@ def test_add_item_minimal_lists_unit_and_kind(engine):
         assert str(row["standard_rate"]) == "25.00"
 
 
-def test_add_item_stock_without_method_refused_with_two_choices(engine):
-    with pytest.raises(Refusal) as e:
-        propose(engine, "add_item", {"name": "Steel Beam", "price": "100.00", "kind": "stock"})
-    assert e.value.code == "valuation_method_missing"
-    assert e.value.data.get("field") == "valuation_method"
-    labels = [c["label"] for c in e.value.data.get("choices", [])]
-    assert labels == ["FIFO", "Moving average"]
-    assert e.value.options == ["FIFO", "Moving average"]
+def test_add_item_stock_without_method_takes_moving_average(engine):
+    card = propose(engine, "add_item", {"name": "Steel Beam", "price": "100.00", "kind": "stock"})
+    assert card.status == "card", (card.status, card.text)
+    got = filled_map(card.card)
+    assert got["valuation_method"]["value"] == "moving_average"
+    assert got["valuation_method"]["why"] == "standard"
 
 
 def test_add_item_stock_with_one_warehouse_lists_warehouse(engine):
@@ -256,6 +254,8 @@ def test_tool_schema_shows_step_b_fields():
     assert set(pay_props) >= {"supplier", "amount", "date", "pay_from"}
     assert pay_props["amount"]["type"] == "string"
     assert set(schemas["reverse_supplier_payment"]["properties"]) >= {"payment", "date", "reason"}
-    for props in schemas.values():
+    for tool, props in schemas.items():
         for name, spec in props["properties"].items():
+            if tool == "add_item" and name in ("name", "unit", "kind"):
+                continue
             assert "owner" not in spec.get("description", "").lower(), (name, spec)

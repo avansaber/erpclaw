@@ -248,7 +248,7 @@ CONTRACT = WriteContract(
     "and record the sign-off.",
     MoveinSignOff, preview=preview_sign_off, commit=commit_sign_off,
     find_by_operation_key=sign_off_by_key, read_set=read_set_sign_off,
-    moves_money=True,
+    moves_money=True, amounts=("total",),
     no_date_reason={"en": "The sign-off journal posts on the books' start."})
 CONTRACTS = [CONTRACT]
 DECLARES = {

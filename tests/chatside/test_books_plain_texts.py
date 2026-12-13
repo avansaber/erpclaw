@@ -134,12 +134,15 @@ def test_pin_knows_no_plain_texts(clean_tree):
 
 
 def test_stub_types_stay_as_they_are(patched_tree):
-    """The sign-in stub interface keeps every name and type (pinned by the card and sign-in tests)."""
+    """The sign-in stub interface keeps every name and type, with the
+    optional lead line the inbox link patch gives show()."""
     text = (patched_tree / BOOKS_SIGN_IN).read_text(encoding="utf-8")
     assert ("export type BooksFetch = "
             "(path: string, init?: RequestInit) => Promise<Response>") in text
-    assert ("export type BooksSignIn = { show(fetchBooks: BooksFetch): Promise<boolean>; "
-            "signOut(fetchBooks: BooksFetch): Promise<void> }") in text
+    assert ("export type BooksSignIn = {\n"
+            "  show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean>\n"
+            "  signOut(fetchBooks: BooksFetch): Promise<void>\n"
+            "}") in text
 
 
 def test_no_raw_key_reaches_the_person(patched_tree):

@@ -86,7 +86,7 @@ def test_virtual_stock_unit_converts_as_its_own_base(engine):
     assert out == Converted(Decimal("5.0000"), "spool", Decimal("1.000000"))
 
 
-TRYTON_TABLE = [
+CONVERSION_TABLE = [
     # from-unit, quantity, stock-unit, stock quantity, factor used
     ("Kilogram", "100", "Gram", "100000.0000", "1000.000000"),
     ("Gram", "1", "Pound", "0.0022", "0.002205"),
@@ -100,18 +100,18 @@ TRYTON_TABLE = [
 ]
 
 
-@pytest.mark.parametrize("unit, qty, stock, want_qty, want_factor", TRYTON_TABLE)
-def test_tryton_conversions_in_exact_decimals(weighed, unit, qty, stock, want_qty, want_factor):
+@pytest.mark.parametrize("unit, qty, stock, want_qty, want_factor", CONVERSION_TABLE)
+def test_conversions_in_exact_decimals(weighed, unit, qty, stock, want_qty, want_factor):
     out = _convert(weighed, stock, Decimal(qty), unit)
     assert out == Converted(Decimal(want_qty), stock, Decimal(want_factor))
 
 
-def test_tryton_seventh_of_an_ounce_stays_put(weighed):
+def test_seventh_of_an_ounce_stays_put(weighed):
     out = _convert(weighed, "Ounce", Decimal(1) / Decimal(7), "Ounce")
     assert out == Converted(Decimal("0.1429"), "Ounce", Decimal("1.000000"))
 
 
-def test_tryton_across_categories_is_refused(weighed):
+def test_across_categories_is_refused(weighed):
     with weighed.connect() as conn:
         with pytest.raises(Refusal) as caught:
             stock_quantity(company_ctx(conn), {"unit": "Pound"}, Decimal("3"), "Millimeter")
@@ -120,7 +120,7 @@ def test_tryton_across_categories_is_refused(weighed):
     assert caught.value.options == ["Carat", "Gram", "Kilogram", "Ounce", "Pound", "Ton"]
 
 
-def test_odoo_tons_and_erpnext_carats_in_exact_decimals(weighed):
+def test_tons_and_carats_in_exact_decimals(weighed):
     out = _convert(weighed, "Ton", Decimal("1020000"), "Gram")
     assert out == Converted(Decimal("1.0200"), "Ton", Decimal("0.000001"))
     assert unit_cost(Decimal("2040000"), out.stock_quantity) == Decimal("2000000.000000")

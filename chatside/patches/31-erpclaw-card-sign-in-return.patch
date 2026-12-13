@@ -1,0 +1,577 @@
+diff --git a/packages/app/src/session/requests/books-card-panel.tsx b/packages/app/src/session/requests/books-card-panel.tsx
+index f43c7e5d35..0d7e579466 100644
+--- a/packages/app/src/session/requests/books-card-panel.tsx
++++ b/packages/app/src/session/requests/books-card-panel.tsx
+@@ -7,6 +7,7 @@ import { For, Show } from "solid-js"
+ import {
+   BOOKS_CARD_FRESH_LINE,
+   BOOKS_CARD_QUESTION,
++  BOOKS_CARD_SIGN_IN_BUTTON,
+   booksCountdownText,
+   booksPill,
+   booksRowsFirstCompany,
+@@ -316,6 +317,26 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+           </p>
+         )}
+       </Show>
++      <Show when={store.signInNeeded()}>
++        <button
++          data-slot="books-card-sign-in"
++          type="button"
++          disabled={store.busy()}
++          onClick={store.signInAgain}
++          style={{
++            background: "#3a5a4e",
++            border: "1px solid #3a5a4e",
++            "border-radius": "8px",
++            padding: "6px 14px",
++            "font-size": "13px",
++            color: "#ffffff",
++            cursor: "pointer",
++            "align-self": "flex-start",
++          }}
++        >
++          {BOOKS_CARD_SIGN_IN_BUTTON}
++        </button>
++      </Show>
+     </div>
+   )
+ }
+diff --git a/packages/app/src/session/requests/books-card-sign-in-return.test.ts b/packages/app/src/session/requests/books-card-sign-in-return.test.ts
+new file mode 100644
+index 0000000000..f37e54b4b3
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card-sign-in-return.test.ts
+@@ -0,0 +1,330 @@
++// ERPClaw: after a declined sign-in, the card comes back with its
++// sign-in button. One behaviour each: a declined sign-in on load keeps
++// the sign-in line and the button (a second decline keeps both); the
++// button signs in and loads the card again; a declined sign-in on an
++// answer (Yes, No, Change with its note kept) keeps the drawn card, and
++// the button's sign-in runs that first answer once (a Yes whose result
++// was being checked goes back to the check and is never resent).
++// Closing the sign-in card declines, posts and supersedes nothing.
++import { afterEach, describe, expect, test } from "bun:test"
++import { createRoot } from "solid-js"
++import { render } from "solid-js/web"
++import {
++  BOOKS_CARD_POLL_MS,
++  BOOKS_CARD_SIGN_IN_BUTTON,
++  BOOKS_CARD_SIGN_IN_LINE,
++  createBooksCard,
++  type BooksCardData,
++  type BooksCardStore,
++} from "./books-card"
++import { BooksCardView } from "./books-card-panel"
++import type { BooksFetch, BooksSignIn } from "./books-sign-in"
++
++const TOKEN = "made-up-card-token-for-unit-tests-only"
++const CSRF = "made-up-csrf-value"
++
++function waitsCard(overrides: Record<string, unknown> = {}): BooksCardData {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title: "Create a sales invoice",
++    rows: [{ label: "Company", value: "Stark Manufacturing" }],
++    books: [],
++    warnings: [],
++    filled_in: [],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++    ...overrides,
++  }
++}
++
++const settled = async (rounds = 40) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
++
++// The draw tests need Solid's client builds (`--conditions=browser` with
++// the tsx preload); under the server builds `render` throws, so they skip.
++const CAN_RENDER = (() => {
++  try {
++    const probe = document.createElement("div")
++    const dispose = render(() => null, probe)
++    dispose()
++    return true
++  } catch {
++    return false
++  }
++})()
++
++type Call = { path: string; init: RequestInit | undefined }
++
++// One world: the stand-in books answer by `handler`; the sign-in card
++// stays controllable through `results` (one queued answer per opening).
++function world(
++  handler: (path: string, init?: RequestInit) => Response | Promise<Response>,
++  results: boolean[],
++) {
++  const calls: Call[] = []
++  const fetchBooks: BooksFetch = async (path, init) => {
++    calls.push({ path, init })
++    return handler(path, init)
++  }
++  let shown = 0
++  const signIn: BooksSignIn = {
++    show: async () => {
++      shown += 1
++      const next = results.shift()
++      if (next === undefined) throw new Error("no sign-in answer queued")
++      return next
++    },
++    signOut: async () => {},
++  }
++  const owner = createRoot((dispose) => ({
++    store: createBooksCard({ token: TOKEN, fetchBooks, signIn, pollMs: 60000 }),
++    dispose,
++  }))
++  return { store: owner.store, dispose: owner.dispose, calls, shown: () => shown }
++}
++
++function draw(store: BooksCardStore) {
++  const container = document.createElement("div")
++  document.body.append(container)
++  const dispose = render(() => BooksCardView({ store }), container)
++  return {
++    container,
++    dispose: () => {
++      dispose()
++      container.remove()
++    },
++  }
++}
++
++const signInButton = (root: HTMLElement) =>
++  root.querySelector('[data-slot="books-card-sign-in"]') as HTMLButtonElement | null
++
++const errorLine = (root: HTMLElement) =>
++  root.querySelector('[data-slot="books-card-error"]')?.textContent ?? ""
++
++afterEach(() => {
++  document.cookie = "erpclaw_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT"
++  document.body.innerHTML = ""
++})
++
++describe.skipIf(!CAN_RENDER)("the card after a declined sign-in", () => {
++  test("a declined sign-in on load keeps a sign-in button", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const w = world(() => Response.json({ error: "sign_in_needed" }, { status: 401 }), [false, false])
++    const view = draw(w.store)
++    try {
++      await settled()
++      await sleep(50)
++      expect(w.shown()).toBe(1)
++      expect(w.store.card()).toBeUndefined()
++      expect(w.store.signInNeeded()).toBe(true)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      const button = signInButton(view.container)
++      expect(button).not.toBeNull()
++      expect(button?.textContent).toBe(BOOKS_CARD_SIGN_IN_BUTTON)
++      expect(BOOKS_CARD_SIGN_IN_BUTTON).toBe("Sign in to books")
++      // A second decline keeps the line and the button; no GET is sent
++      // while the poll is stopped.
++      button?.click()
++      await settled()
++      await sleep(50)
++      expect(w.shown()).toBe(2)
++      expect(w.store.signInNeeded()).toBe(true)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      expect(signInButton(view.container)).not.toBeNull()
++      expect(w.calls.filter((call) => call.init?.method === "GET" || call.init?.method === undefined)).toHaveLength(1)
++    } finally {
++      view.dispose()
++      w.dispose()
++    }
++  })
++
++  test("the button signs in and loads the card", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    let signedIn = false
++    const results = [false, true]
++    const calls: Call[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      calls.push({ path, init })
++      return signedIn
++        ? Response.json(waitsCard())
++        : Response.json({ error: "sign_in_needed" }, { status: 401 })
++    }
++    let shown = 0
++    const signIn: BooksSignIn = {
++      show: async () => {
++        shown += 1
++        const next = results.shift()
++        if (next === undefined) throw new Error("no sign-in answer queued")
++        if (next) signedIn = true
++        return next
++      },
++      signOut: async () => {},
++    }
++    const owner = createRoot((dispose) => ({
++      store: createBooksCard({ token: TOKEN, fetchBooks, signIn, pollMs: 60000 }),
++      dispose,
++    }))
++    const view = draw(owner.store)
++    try {
++      await settled()
++      await sleep(50)
++      expect(owner.store.signInNeeded()).toBe(true)
++      expect(signInButton(view.container)).not.toBeNull()
++      signInButton(view.container)?.click()
++      await settled()
++      await sleep(50)
++      expect(shown).toBe(2)
++      // The card loaded by itself: drawn, no line, no button.
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBeUndefined()
++      expect(owner.store.signInNeeded()).toBe(false)
++      expect(view.container.querySelector('[data-slot="books-card-yes"]')).not.toBeNull()
++      expect(errorLine(view.container)).toBe("")
++      expect(signInButton(view.container)).toBeNull()
++      expect(calls.filter((call) => call.init?.method === "GET")).toHaveLength(2)
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++
++  test("a declined sign-in on Yes keeps the card and answers after", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const card = waitsCard()
++    const answeredState = { yes: "posted", no: "declined", change: "change_asked" } as const
++
++    async function runAnswer(kind: keyof typeof answeredState) {
++      let posts = 0
++      const postBodies: Array<Record<string, unknown>> = []
++      const w = world(
++        (path, init) => {
++          if (init?.method === "POST") {
++            posts += 1
++            postBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>)
++            if (posts === 1) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++            return Response.json({ ...card, state: answeredState[kind] })
++          }
++          return Response.json(card)
++        },
++        [false, true],
++      )
++      const view = draw(w.store)
++      try {
++        await settled()
++        await sleep(50)
++        expect(w.store.card()?.state).toBe("waits")
++        if (kind === "yes") w.store.answerYes()
++        else if (kind === "no") w.store.answerNo()
++        else {
++          w.store.openChange()
++          w.store.setNote("Use the other warehouse")
++          w.store.sendChange()
++        }
++        await settled()
++        await sleep(50)
++        // The 401 posted nothing that counts: one blocked POST, the card
++        // still drawn as waits, the line and the button below it.
++        expect(posts).toBe(1)
++        expect(w.store.card()?.state).toBe("waits")
++        expect(w.store.signInNeeded()).toBe(true)
++        expect(view.container.querySelector('[data-slot="books-card-yes"]')).not.toBeNull()
++        expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++        const button = signInButton(view.container)
++        expect(button).not.toBeNull()
++        expect(button?.textContent).toBe("Sign in to books")
++        // The button's sign-in runs the first answer once, never a bare
++        // reload: exactly one more POST, to the same answer.
++        button?.click()
++        await settled()
++        await sleep(50)
++        expect(w.shown()).toBe(2)
++        expect(posts).toBe(2)
++        expect(w.store.card()?.state).toBe(answeredState[kind])
++        expect(w.store.signInNeeded()).toBe(false)
++        expect(signInButton(view.container)).toBeNull()
++        const answerCalls = w.calls.filter((call) => call.init?.method === "POST")
++        expect(answerCalls.map((call) => call.path)).toEqual([
++          `/books/api/cards/${TOKEN}/${kind}`,
++          `/books/api/cards/${TOKEN}/${kind}`,
++        ])
++        if (kind === "change") {
++          // The note the person typed is kept for the replayed answer.
++          expect(postBodies[0]?.["note"]).toBe("Use the other warehouse")
++          expect(postBodies[1]?.["note"]).toBe("Use the other warehouse")
++          expect(w.store.note()).toBe("Use the other warehouse")
++        }
++        expect(BOOKS_CARD_POLL_MS).toBe(5000)
++      } finally {
++        view.dispose()
++        w.dispose()
++      }
++    }
++
++    await runAnswer("yes")
++    await runAnswer("no")
++    await runAnswer("change")
++  })
++
++  test("a declined sign-in while a Yes is checked resumes the check and resends nothing", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const card = waitsCard()
++    let posts = 0
++    let gets = 0
++    const w = world(
++      (_path, init) => {
++        if (init?.method === "POST") {
++          posts += 1
++          // The proxy's 502: the Yes may have posted, so the card checks.
++          return Response.json({ error: "bad gateway" }, { status: 502 })
++        }
++        gets += 1
++        if (gets === 1) return Response.json(card)
++        if (gets === 2) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++        return Response.json({ ...card, state: "posted", data: { number: "INV-1" }, ledger: [] })
++      },
++      [false, true],
++    )
++    const view = draw(w.store)
++    try {
++      await settled()
++      await sleep(50)
++      expect(w.store.card()?.state).toBe("waits")
++      w.store.answerYes()
++      await settled()
++      await sleep(50)
++      // The check met a signed-out answer and the sign-in was declined:
++      // the card stays drawn with the line and the button, one Yes sent.
++      expect(w.shown()).toBe(1)
++      expect(posts).toBe(1)
++      expect(w.store.card()?.state).toBe("waits")
++      expect(w.store.signInNeeded()).toBe(true)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      const button = signInButton(view.container)
++      expect(button).not.toBeNull()
++      // The button's sign-in goes back to the check: the card is read
++      // again and drawn posted, and no second Yes goes out.
++      button?.click()
++      await settled()
++      await sleep(50)
++      expect(w.shown()).toBe(2)
++      expect(posts).toBe(1)
++      expect(gets).toBe(3)
++      expect(w.store.card()?.state).toBe("posted")
++      expect(w.store.error()).toBeUndefined()
++      expect(w.store.busy()).toBe(false)
++      expect(w.store.signInNeeded()).toBe(false)
++      expect(signInButton(view.container)).toBeNull()
++    } finally {
++      view.dispose()
++      w.dispose()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index a10577fffa..a0ed3b10f3 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -101,6 +101,11 @@ export const BOOKS_CARD_REFUSED_LINE = "That answer was refused. Nothing was cha
+ // card itself leads with this same line (books-sign-in.ts).
+ export const BOOKS_CARD_SIGN_IN_LINE = "Sign in to answer this card. Your task is still here."
+ 
++// The button under that line after a declined sign-in: it reopens the
++// sign-in card, and a sign-in then loads the card again or runs the
++// answer the person first chose.
++export const BOOKS_CARD_SIGN_IN_BUTTON = "Sign in to books"
++
+ // A fetch that fails without an answer from the server.
+ export const BOOKS_CARD_LOAD_FAILED_LINE = "The card could not be loaded. Try again."
+ 
+@@ -309,6 +314,8 @@ export type BooksCardStore = {
+   answerYes: () => void
+   answerNo: () => void
+   sendChange: () => void
++  signInNeeded: () => boolean
++  signInAgain: () => void
+   refresh: () => void
+   dispose: () => void
+ }
+@@ -335,6 +342,7 @@ export function createBooksCard(input: {
+   const [changeOpen, setChangeOpen] = createSignal(false)
+   const [note, setNoteSignal] = createSignal("")
+   const [noteError, setNoteError] = createSignal<string | undefined>(undefined)
++  const [signInNeeded, setSignInNeeded] = createSignal(false)
+ 
+   let expiresAt = 0
+   let hasCard = false
+@@ -346,6 +354,11 @@ export function createBooksCard(input: {
+   // chain below runs only inside the grace after this time.
+   let zeroSince = 0
+   let seq = 0
++  // After a declined sign-in on an answer, the answer the person first
++  // chose waits here until the button's sign-in runs it once. A Yes
++  // whose result was being checked waits as a check: it is never resent.
++  let pendingAnswer: { kind: "yes" | "no" | "change"; note?: string; check?: true } | undefined
++  let signInReturnOpen = false
+   let pollTimer: ReturnType<typeof setInterval> | undefined
+   let countTimer: ReturnType<typeof setInterval> | undefined
+   let chainTimer: ReturnType<typeof setTimeout> | undefined
+@@ -398,6 +411,7 @@ export function createBooksCard(input: {
+       zeroSince = 0
+     }
+     setError(undefined)
++    setSignInNeeded(false)
+     if (record["state"] !== "waits") stop()
+     return true
+   }
+@@ -431,7 +445,7 @@ export function createBooksCard(input: {
+       // Pause the poll and show the sign-in line at once: no tick sends
+       // another GET while the sign-in card is open. A sign-in clears the
+       // line, restarts the poll and loads the card again; a declined
+-      // sign-in keeps the line and stops.
++      // sign-in keeps the line and the sign-in button and stops.
+       if (pollTimer !== undefined) clearInterval(pollTimer)
+       pollTimer = undefined
+       setError(BOOKS_CARD_SIGN_IN_LINE)
+@@ -451,6 +465,7 @@ export function createBooksCard(input: {
+         } else {
+           setError(BOOKS_CARD_SIGN_IN_LINE)
+           setLoading(false)
++          setSignInNeeded(true)
+           stop()
+           return
+         }
+@@ -469,6 +484,7 @@ export function createBooksCard(input: {
+       if (response.status === 401) {
+         setError(BOOKS_CARD_SIGN_IN_LINE)
+         setLoading(false)
++        setSignInNeeded(true)
+         stop()
+         return
+       }
+@@ -514,8 +530,10 @@ export function createBooksCard(input: {
+   }
+ 
+   // One answer (yes, no, change) by direct POST, with the card's version
+-  // and the csrf header. Never through a tool call.
+-  const answer = async (kind: "yes" | "no" | "change", changeNote?: string): Promise<void> => {
++  // and the csrf header. Never through a tool call. With `checkOnly`, a
++  // Yes whose result was being checked when a sign-in was declined goes
++  // back to that check and sends nothing.
++  const answer = async (kind: "yes" | "no" | "change", changeNote?: string, checkOnly = false): Promise<void> => {
+     if (disposed || stopped || busy()) return
+     const shown = card()
+     if (!shown || shown.state !== "waits" || shown.approvable === false) return
+@@ -528,6 +546,9 @@ export function createBooksCard(input: {
+     }
+     const sentVersion: unknown = (shown as BooksCardData).version
+     const withVersion = booksIsWholeVersion(sentVersion)
++    // This answer replaces any answer a declined sign-in kept waiting.
++    pendingAnswer = undefined
++    setSignInNeeded(false)
+     setBusy(true)
+     setNotice(undefined)
+     setError(undefined)
+@@ -577,6 +598,8 @@ export function createBooksCard(input: {
+           if (!signed) {
+             setError(BOOKS_CARD_SIGN_IN_LINE)
+             setBusy(false)
++            pendingAnswer = { kind: "yes", check: true }
++            setSignInNeeded(true)
+             stop()
+             return
+           }
+@@ -609,6 +632,11 @@ export function createBooksCard(input: {
+       }
+     }
+ 
++    if (checkOnly) {
++      await verifyYes()
++      return
++    }
++
+     let response: Response
+     try {
+       response = await post()
+@@ -626,7 +654,8 @@ export function createBooksCard(input: {
+       return
+     }
+     // A signed-out answer signs in and runs once more; a declined
+-    // sign-in leaves one line that says to sign in.
++    // sign-in leaves the sign-in line with its button and keeps this
++    // answer waiting, so the button's sign-in runs it once.
+     if (response.status === 401) {
+       try {
+         const ok = await signIn.show(fetchBooks)
+@@ -634,6 +663,8 @@ export function createBooksCard(input: {
+         if (!ok) {
+           setError(BOOKS_CARD_SIGN_IN_LINE)
+           setBusy(false)
++          pendingAnswer = { kind, note: changeNote }
++          setSignInNeeded(true)
+           stop()
+           return
+         }
+@@ -652,6 +683,8 @@ export function createBooksCard(input: {
+       if (response.status === 401) {
+         setError(BOOKS_CARD_SIGN_IN_LINE)
+         setBusy(false)
++        pendingAnswer = { kind, note: changeNote }
++        setSignInNeeded(true)
+         stop()
+         return
+       }
+@@ -714,6 +747,42 @@ export function createBooksCard(input: {
+     applyCard(body)
+   }
+ 
++  // The sign-in button after a declined sign-in: reopen the sign-in
++  // card, then load the card again or run the kept answer once. A
++  // second decline keeps the line, the button and the kept answer, and
++  // nothing is declined, posted or superseded by closing the sign-in.
++  const signInAgain = async (): Promise<void> => {
++    if (disposed || signInReturnOpen || !signInNeeded()) return
++    signInReturnOpen = true
++    let ok = false
++    try {
++      ok = await signIn.show(fetchBooks)
++    } catch {
++      ok = false
++    }
++    signInReturnOpen = false
++    if (disposed) return
++    if (!ok) {
++      setError(BOOKS_CARD_SIGN_IN_LINE)
++      setLoading(false)
++      setSignInNeeded(true)
++      return
++    }
++    const pending = pendingAnswer
++    pendingAnswer = undefined
++    stopped = false
++    if (pollTimer === undefined) pollTimer = setInterval(pollTick, pollMs)
++    if (countTimer === undefined) countTimer = setInterval(tickCount, countMs)
++    setSignInNeeded(false)
++    setError(undefined)
++    if (pending) {
++      await answer(pending.kind, pending.note, pending.check === true)
++      return
++    }
++    setLoading(!hasCard)
++    await load("poll")
++  }
++
+   const pollTick = () => {
+     if (disposed || stopped || busy()) return
+     const shown = card()
+@@ -757,6 +826,8 @@ export function createBooksCard(input: {
+     answerYes: () => void answer("yes"),
+     answerNo: () => void answer("no"),
+     sendChange: () => void answer("change", note()),
++    signInNeeded,
++    signInAgain: () => void signInAgain(),
+     refresh: () => void load("poll"),
+     dispose,
+   }

@@ -46,4 +46,5 @@ def test_verify_amount_names_follow_the_name_rule():
         "stock_books", "source", "books")
     for name in verify.CONTRACT.amounts:
         assert NAME_RULE.match(name), name
-    assert sign_off.CONTRACT.amounts == ()
+    # Listed in approval_amounts, so it declares the amount its card can require approval for.
+    assert sign_off.CONTRACT.amounts == ("total",)

@@ -21,7 +21,7 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 import uvicorn
-from erpclaw_core import approvals, connector_keys, db, door, files, grants, plugins, principals
+from erpclaw_core import approvals, connector_keys, db, door, files, grants, outbox, plugins, principals
 from erpclaw_core.common import Refusal
 from erpclaw_core.plugins import REGISTRY
 from mcp.server.auth.provider import AccessToken
@@ -224,7 +224,8 @@ def build_app(engine, *, settings: Settings | None = None,
               valid_for: timedelta | float | int = approvals.VALID_FOR) -> BuiltApp:
     """Build the server on open books. Refuses with a reason when a listed
     tool name is not an action, when a start area is not a tool area, or
-    when the open page misses a condition."""
+    when the open page misses a condition. ``valid_for`` is a card's life
+    only when its card names no expiry of its own."""
     install_access_log_filter()
     plugins.load_plugins()
     resolved = settings or settings_mod.load()
@@ -252,16 +253,20 @@ def build_app(engine, *, settings: Settings | None = None,
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         async with mcp_server.session_manager.run():
-            timer = asyncio.ensure_future(due_work.run_daily_loop(
-                engine, resolved, due_state, notify=due_work.log_chat_sender))
-            try:
-                yield
-            finally:
-                timer.cancel()
+            # The sweeper delivers due mail while the server runs and stops
+            # with it; a failed pass is kept as row state and logged, never
+            # raised into a request or an approval.
+            with outbox.delivery_driver(engine):
+                timer = asyncio.ensure_future(due_work.run_daily_loop(
+                    engine, resolved, due_state, notify=due_work.log_chat_sender))
                 try:
-                    await timer
-                except asyncio.CancelledError:
-                    pass
+                    yield
+                finally:
+                    timer.cancel()
+                    try:
+                        await timer
+                    except asyncio.CancelledError:
+                        pass
 
     app = Starlette(routes=[*page.page_routes(engine, resolved, store, validity),
                             *page.exports_routes(engine, resolved),

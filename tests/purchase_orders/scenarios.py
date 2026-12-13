@@ -22,4 +22,6 @@ def create_purchase_order(request, engine):
             "Order 2 Copper Wire from Harbor Paper Supply for 20 Nov.")
 
 
-MONEY_SCENARIOS = {"create_purchase_order": create_purchase_order}
+NO_MONEY_SCENARIOS = {"create_purchase_order": create_purchase_order}
+
+NO_MONEY_UPDATES = {"create_purchase_order": {"purchase_order": None, "purchase_order_line": None}}

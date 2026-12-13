@@ -5,7 +5,9 @@ may send the same one. The door keeps one waiting card per conversation and
 a new card ends the one before it. A card of one person must never end the
 waiting card of another: while another person's card still waits, the
 conversation is not this person's, and nothing changes. A person's own new
-card still sets that person's waiting card aside.
+card still sets that person's waiting card aside. A card parked for
+another person (one that waits for that person to approve it) stays: a new
+card is made beside it.
 """
 from __future__ import annotations
 
@@ -41,7 +43,8 @@ def _count(engine) -> int:
 
 def test_another_persons_card_in_the_same_conversation_is_never_ended(engine):
     owner = door.person(engine)
-    clerk = _person(engine, "clerk", ("view", "draft"))
+    # a clerk who may approve the card: it waits in the conversation, not parked
+    clerk = _person(engine, "clerk", ("view", "draft", "approve", "post"))
     conversation = str(uuid.uuid4())
     theirs = door.act(engine, "create_invoice", dict(INVOICE), clerk, conversation)
     assert theirs["kind"] == "card"
@@ -56,6 +59,20 @@ def test_another_persons_card_in_the_same_conversation_is_never_ended(engine):
     assert after["kind"] == "card"
 
 
+def test_a_card_parked_for_another_person_stays_beside_a_new_card(engine):
+    owner = door.person(engine)
+    clerk = _person(engine, "clerk", ("view", "draft"))
+    conversation = str(uuid.uuid4())
+    theirs = door.act(engine, "create_invoice", dict(INVOICE), clerk, conversation)
+    assert theirs["kind"] == "card" and theirs["approvable"] is False
+    mine = door.act(engine, "add_customer", {"name": "Second Customer"}, owner, conversation)
+    assert mine["kind"] == "card" and mine["replaces"] is False
+    assert _status(engine, theirs["card_id"]) == "pending"
+    assert _status(engine, mine["card_id"]) == "pending"
+    posted = door.approve(engine, theirs["card_id"], theirs["digest"], owner)
+    assert posted["kind"] == "posted"
+
+
 def test_my_own_new_card_still_sets_my_waiting_card_aside(engine):
     owner = door.person(engine)
     conversation = str(uuid.uuid4())
@@ -68,7 +85,8 @@ def test_my_own_new_card_still_sets_my_waiting_card_aside(engine):
 
 def test_another_persons_card_that_no_longer_waits_does_not_block(engine):
     owner = door.person(engine)
-    clerk = _person(engine, "clerk", ("view", "draft"))
+    # a clerk who may approve the card: it waits in the conversation, not parked
+    clerk = _person(engine, "clerk", ("view", "draft", "approve", "post"))
     conversation = str(uuid.uuid4())
     theirs = door.act(engine, "create_invoice", dict(INVOICE), clerk, conversation)
     with engine.begin() as conn:

@@ -154,7 +154,7 @@ CONTRACT = WriteContract(
     "each order; nothing posts.",
     ImportOpenOrder, preview=preview_open_order, commit=commit_open_order,
     find_by_operation_key=open_order_by_key, read_set=read_set_open_order, amounts=("total",),
-    moves_money=True)
+    moves_money=False)
 
 CONTRACTS = [CONTRACT]
 
