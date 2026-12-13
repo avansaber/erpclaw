@@ -619,11 +619,60 @@ def _reversal_of(ctx: Ctx, posting_id: str, reversal_date: date) -> tuple[dict, 
                 m.dimension_value.c.company_id == ctx.company_id, m.dimension_value.c.id.in_(want))).all())
         tags = {sid: {kind: names[vid] for kind, vid in json.loads(content).items()}
                 for sid, content in contents.items()}
+    _check_mirror_live(ctx, rows, tags)
     return orig, [Line(r["account_id"], debit=r["credit"], credit=r["debit"], party_id=r["party_id"],
                        currency=r["currency"], rate=r["rate"], functional_debit=r["functional_credit"],
                        functional_credit=r["functional_debit"],
                        dimensions=tags[r["dimension_set_id"]] if r["dimension_set_id"] is not None else None)
                 for r in rows]
+
+
+UNDO_WAY_ON = ("An undo posts the exact mirror of the original lines, so it cannot post now. To correct the entry, "
+               "record a journal entry by hand that reverses it on the accounts and tags in use now.")
+
+
+def _merged_on(ctx: Ctx, account_id: str) -> date | None:
+    """The company day the merge of an account was recorded, from its audit row; None when none is kept."""
+    from zoneinfo import ZoneInfo
+
+    at = ctx.conn.execute(select(m.audit_log.c.at).where(
+        m.audit_log.c.company_id == ctx.company_id, m.audit_log.c.action == "merge_accounts",
+        m.audit_log.c.document_type == "account", m.audit_log.c.document_id == account_id)
+        .order_by(m.audit_log.c.at.desc()).limit(1)).scalar()
+    if at is None:
+        return None
+    zone = (ctx.extra or {}).get("time_zone")
+    return at.astimezone(ZoneInfo(zone)).date() if zone else at.date()
+
+
+def _check_mirror_live(ctx: Ctx, rows, tags: dict[str, dict[str, str]]) -> None:
+    """An undo mirrors the original lines exactly, so it never follows a merged account or a frozen tag: it fails
+    closed, with words that name the account (merged into which live account, on which day, or archived) or the tag
+    and its state, and the way on. The same refusals as `_check_lines`, which the mirror meets next."""
+    for r in rows:
+        acc = ctx.conn.execute(select(m.account).where(
+            m.account.c.id == r["account_id"], m.account.c.company_id == ctx.company_id)).mappings().first()
+        if acc is None or not acc["frozen"]:
+            continue
+        label = f"{acc['number']} {acc['name']}"
+        if acc["merged_into_id"] is not None:
+            into = ctx.conn.execute(select(m.account.c.number, m.account.c.name).where(
+                m.account.c.id == acc["merged_into_id"], m.account.c.company_id == ctx.company_id)).first()
+            when = _merged_on(ctx, acc["id"])
+            state = f"is merged into {into.number} {into.name}" + (f" on {when:%d %b %Y}" if when else "")
+        else:
+            state = "is archived"
+        raise Refusal(f"{label} {state}. {UNDO_WAY_ON}", "frozen_account")
+    for sid in {r["dimension_set_id"] for r in rows if r["dimension_set_id"] is not None}:
+        for kind_name, value_name in sorted(tags[sid].items()):
+            frozen = ctx.conn.execute(select(m.dimension_value.c.frozen).join(
+                m.dimension_type, (m.dimension_type.c.id == m.dimension_value.c.type_id)
+                & (m.dimension_type.c.company_id == m.dimension_value.c.company_id)).where(
+                m.dimension_value.c.company_id == ctx.company_id, m.dimension_type.c.name == kind_name,
+                m.dimension_value.c.name == value_name)).scalar()
+            if frozen:
+                raise Refusal(f"The {kind_name} tag {value_name} is frozen. {UNDO_WAY_ON} Or unfreeze the tag "
+                              "first, then undo.", "dimension_value_frozen")
 
 
 def reverse(ctx: Ctx, posting_id: str, reversal_date: date) -> PostingResult:

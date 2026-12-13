@@ -4,12 +4,14 @@
 list in every mode (its log line names the check `route`), so the run reads no
 job list. A books card in `run` waits for the person: the run's own server
 shows no card form, so the books server answers that the card waits for "you"
-with the link of its page, and `run` prints that link and ends 0. Nothing is
-cancelled and nothing posts by itself; a Yes on the page posts.
+with the link of its page, and `run` prints that link and ends 0. That card
+lives 24 hours, the life of a card that waits. Nothing is cancelled and nothing
+posts by itself; a Yes on the page posts.
 
-The full-screen chat is driven in a pseudo-terminal; under the allow list it
-cannot set up a session yet, so its check is a strict expected failure that
-names the refused routes.
+The full-screen chat is driven in a pseudo-terminal. It sends no shell
+environment (the allow list refuses that route in every mode, check `route`),
+so a new session is set up and its turns reach the model: a plain answer shows
+on the screen, and a books card waits on its page until a Yes there posts.
 
 Static checks read the new patch. Live checks need ``ERPCLAW_CHAT_PATH`` (the
 built chat program) and use loopback stand-ins only, as
@@ -173,7 +175,8 @@ def _invoice_count(books) -> int:
 
 def test_run_waits_for_a_books_card_and_prints_where_to_answer(tmp_path, monkeypatch):
     """One change through `run`: the card waits, nothing posts, `run` prints the
-    link of its page and ends 0; a Yes on that page posts."""
+    link of its page and ends 0; the card lives the waiting life of 24 hours, not
+    10 minutes; a Yes on that page posts."""
     import test_books_inbox as inbox_mod
     import test_books_results as results_mod
     from tests.support import pageclient
@@ -203,6 +206,8 @@ def test_run_waits_for_a_books_card_and_prints_where_to_answer(tmp_path, monkeyp
         shown = page.get(token)
         assert shown.get("state") == "waits", shown
         assert shown.get("action") == "create_invoice", shown
+        assert shown.get("footer", "").endswith("Valid 24 hours. Rechecked before saving."), shown
+        assert 23 * 3600 < shown.get("expires_in_sec", 0) <= 24 * 3600, shown
 
         # The person answers Yes on the page: it posts.
         answered = page.yes(token)
@@ -219,8 +224,9 @@ def test_run_waits_for_a_books_card_and_prints_where_to_answer(tmp_path, monkeyp
 # ---------------------------------------------------------------------------
 
 def test_serve_card_path_is_unchanged(tmp_path, monkeypatch):
-    """One card through `serve`: the books card form shows its page link, a Yes
-    on the page posts, and the turn ends with the posted result."""
+    """One card through `serve`: the books card form shows its page link, the card
+    keeps its 10 minutes, a Yes on the page posts, and the turn ends with the
+    posted result."""
     import test_books_inbox as inbox_mod
     import test_books_results as results_mod
     from tests.support import chatcheck, pageclient
@@ -234,6 +240,8 @@ def test_serve_card_path_is_unchanged(tmp_path, monkeypatch):
         assert form, "no books card form appeared"
         assert form["url"].startswith(public_url + "/a/"), form
         assert _invoice_count(books) == 0
+        shown = pageclient.Page(public_url).get(pageclient.token_from_link(form["url"]))
+        assert 0 < shown.get("expires_in_sec", 0) <= 600, shown
         answered = pageclient.Page(public_url).yes(pageclient.token_from_link(form["url"]))
         assert answered.get("state") == "posted", answered
         assert chat.wait_idle(sid, 120), "the card turn did not end"
@@ -329,11 +337,6 @@ def _model_saw(mock_server, needle: str) -> bool:
     return needle in json.dumps(getattr(mock_server, "requests", []), default=str)
 
 
-# The full-screen chat cannot set up a session under the allow list: it calls routes the list refuses
-# (check `route`): GET /api/experimental/migration/v1, GET /api/experimental/session/:sessionID/terminal,
-# GET /api/fs/list, GET /api/plugin, POST /api/rpc/opencode.goal/get and PUT /api/session/:sessionID/environment.
-# The screen shows "Failed to set up session" and no turn reaches the model. Strict: it fails loudly once that works.
-@pytest.mark.xfail(strict=True, reason="the allow list refuses the routes the full-screen chat needs to set up a session")
 def test_fullscreen_chat_answers_a_books_card(tmp_path, monkeypatch):
     """The full-screen chat: a plain question gets its answer on the screen, then
     one change makes a books card that waits on its page; a Yes there posts and the

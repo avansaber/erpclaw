@@ -264,6 +264,8 @@ def apply_undo(ctx: Ctx, plan: UndoPlan) -> dict:
         if res.rowcount != 1:
             raise Refusal("That payment changed while the refund was being undone; nothing was saved.", "conflict")
     _unlink_bank_line(ctx, voucher_type, plan)
+    if plan.kind == "refund":
+        s.undo_provider_rows(ctx, voucher_type, doc["number"])
     audit(ctx, f"reverse_{plan.kind}", voucher_type, doc["id"],
           detail={"document": plan.label, "amount": str(plan.amount)})
     return {"label": plan.label}

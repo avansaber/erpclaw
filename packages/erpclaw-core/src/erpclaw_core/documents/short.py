@@ -24,10 +24,11 @@ def _rate_text(stored: str | None) -> str | None:
 
 
 def render_text(model: DocumentModel, branding: Branding) -> str:
-    """The document as text, the parts joined by one space."""
+    """The document as text, the parts joined by one space. A mark that is
+    a sentence keeps its own full stop."""
     parts = [f"{model.title}."]
     if model.mark is not None:
-        parts.append(f"{model.mark}.")
+        parts.append(model.mark if model.mark.endswith(".") else f"{model.mark}.")
     parts.append(f"{branding.company_name}.")
     for party in model.parties:
         parts.append(f"{party.label}: {party.name}.")

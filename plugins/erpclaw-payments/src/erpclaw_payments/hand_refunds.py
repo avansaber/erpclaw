@@ -5,7 +5,8 @@ cannot post it. This card records it once, against the payment the owner recorde
 payment went into, through the same sales refund service the results card uses: the payment's own credit
 when the refund fits it, else the payment is reversed so the invoice owes its share again, and the rest is
 recorded as a new payment into the same account. The staged row is then marked posted, so it never posts
-again from the staged results.
+again from the staged results. A refund of the same payment and amount the owner already recorded by hand is
+named on a "Possible repeat" line: it may be this one, recorded twice. The card still records it when approved.
 """
 from __future__ import annotations
 
@@ -44,7 +45,8 @@ class RecordHandPaidRefund(Input):
 class _Plan:
     """The staged refund, the payment it comes off, and what the refund service previews for it."""
 
-    def __init__(self, invoice: str, finding: dict, payment: dict, account: dict, fields: dict, out: dict):
+    def __init__(self, invoice: str, finding: dict, payment: dict, account: dict, fields: dict, out: dict,
+                 repeats: list[dict]):
         self.invoice = invoice
         self.finding = finding
         self.payment = payment
@@ -52,6 +54,7 @@ class _Plan:
         self.fields = fields
         self.out = out
         self.amount = r._scaled(finding["amount"], finding["currency"])
+        self.repeats = repeats  # the hand refunds of the same payment and amount it may repeat
 
     @property
     def lines(self) -> list[r.BookLine]:
@@ -149,7 +152,7 @@ def _plan(ctx: Ctx, inp: RecordHandPaidRefund) -> _Plan:
     account = r._account(ctx, payment["account_id"])
     fields = _fields(finding, payment)
     out = _preview_refund(ctx, fields, payment, invoice)
-    return _Plan(invoice, finding, payment, account, fields, out)
+    return _Plan(invoice, finding, payment, account, fields, out, r._repeats(ctx, out))
 
 
 def _read_set(ctx: Ctx, plan: _Plan) -> list[tuple[str, str]]:
@@ -166,6 +169,7 @@ def _token(inp: RecordHandPaidRefund, plan: _Plan) -> str:
              plan.payment["amount"], plan.account["id"], plan.out.get("path"), plan.out.get("status_after"),
              plan.out.get("rest")]
     parts += [r._line_part(line) for line in plan.lines]
+    parts += [repeat["number"] for repeat in plan.repeats]
     return r._hash(parts)
 
 
@@ -191,6 +195,9 @@ def _card(ctx: Ctx, plan: _Plan, token: str) -> Preview:
                                       f"is recorded again as a new payment into {account}")
     else:
         sh.line("From credit", f"The refund comes off {payment['number']}'s credit; {plan.invoice} stays as it is")
+    for repeat in plan.repeats:
+        text = r._repeat_text(repeat)
+        sh.line("Possible repeat", f"{text[0].upper()}{text[1:]}. Record this refund only if it is a second one.")
     for line in plan.lines:
         sh.book(r._book_text(line, currency, sh))
     sh.footer("Nothing else posts.")

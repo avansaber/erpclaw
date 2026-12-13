@@ -10,6 +10,13 @@ credit oldest-first by payment date then number, one allocation row per
 payment. The consumed sum always equals the refund: the difference is zero.
 A credit note only lowers what its invoice owes and keeps no open balance,
 so its amounts are never consumed here.
+
+A refund the owner records here and the provider's refund of the same payment
+posted from the staged results may be one refund recorded twice: while the
+payment's credit lasts, nothing refuses the second. Each card that records a
+refund of a payment names every standing refund of the same payment and the
+same amount on a "Possible repeat" line, with its number and date. It warns
+and never refuses.
 """
 from __future__ import annotations
 
@@ -86,6 +93,53 @@ class RefundPlan:
     def posting_lines(self) -> list:
         return [ledger.Line(self.receivable["id"], debit=self.amount, party_id=self.customer["id"]),
                 ledger.Line(self.bank["id"], credit=self.amount)]
+
+
+def standing(ctx: Ctx, refund_id):
+    """The refund whose id is `refund_id` (a column) still stands: its posting has no reversal posting. A refund
+    undone no longer counts as refunded."""
+    original, reversal = m.posting.alias("refund_posting"), m.posting.alias("refund_reversal")
+    return ~select(reversal.c.id).select_from(original.join(
+        reversal, (reversal.c.company_id == original.c.company_id)
+        & (reversal.c.reverses_posting_id == original.c.id))).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == VOUCHER,
+        original.c.voucher_id == refund_id).exists()
+
+
+@dataclass(frozen=True)
+class Repeat:
+    """A standing refund this one may repeat: it took credit from the same payment, and its amount is the same."""
+    id: str
+    number: str
+    when: date
+    payment: str  # the number of the payment both refunds come off
+
+
+def possible_repeats(ctx: Ctx, payments: list[dict], amount: Decimal) -> list[Repeat]:
+    """Each standing refund of exactly `amount` that took credit from one of these payments, oldest first, recorded
+    here or posted from a provider's staged row alike."""
+    numbers = {pay["id"]: pay["number"] for pay in payments}
+    if not numbers:
+        return []
+    rows = ctx.conn.execute(select(
+        t.refund.c.id, t.refund.c.number, t.refund.c.posting_date, t.refund.c.amount,
+        t.refund_allocation.c.payment_id).select_from(t.refund.join(
+            t.refund_allocation, (t.refund_allocation.c.company_id == t.refund.c.company_id)
+            & (t.refund_allocation.c.refund_id == t.refund.c.id))).where(
+        t.refund.c.company_id == ctx.company_id, t.refund_allocation.c.payment_id.in_(list(numbers)),
+        t.refund.c.status == "submitted", standing(ctx, t.refund.c.id)).order_by(
+        t.refund.c.posting_date, t.refund.c.number, t.refund_allocation.c.payment_id)).all()
+    found: dict[str, Repeat] = {}
+    for row in rows:
+        if row.id not in found and to_decimal(row.amount) == amount:
+            found[row.id] = Repeat(row.id, row.number, row.posting_date, numbers[row.payment_id])
+    return list(found.values())
+
+
+def repeat_words(repeat: Repeat) -> str:
+    """The "Possible repeat" line of a card that records a refund by hand."""
+    return (f"Refund {repeat.number} of {repeat.when:%d %b %Y} already refunds the same amount of "
+            f"{repeat.payment}. Record this refund only if it is a second one.")
 
 
 def plan_refund(ctx: Ctx, said: str, amount, account: str | None, method: str | None,
@@ -190,6 +244,9 @@ def preview_refund(ctx: Ctx, inp: RefundCustomer) -> Preview:
     for pay, take in plan.allocations:
         sh.line("Against", f"{pay['number']} ({sh.amount(take)} of "
                            f"{sh.amount(to_decimal(pay['unallocated']))} credit)")
+    repeats = possible_repeats(ctx, [pay for pay, _ in plan.allocations], plan.amount)
+    for repeat in repeats:
+        sh.line("Possible repeat", repeat_words(repeat))
     sh.line("Method", plan.method or "not stated (will be saved as not recorded)")
     if plan.reference:
         sh.line("Reference", plan.reference)
@@ -209,7 +266,8 @@ def preview_refund(ctx: Ctx, inp: RefundCustomer) -> Preview:
     sh.title("Refund a customer")
     return Preview(sh.card(), _token(plan.customer["id"], plan.amount, plan.bank["id"], plan.when,
                                      plan.method, plan.reference,
-                                     *[(p["id"], p["status"], p["unallocated"]) for p, _ in plan.allocations]))
+                                     *[(p["id"], p["status"], p["unallocated"]) for p, _ in plan.allocations],
+                                     *[repeat.id for repeat in repeats]))
 
 
 def read_set_refund(ctx: Ctx, inp: RefundCustomer) -> list[tuple[str, str]]:

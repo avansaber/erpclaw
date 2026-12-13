@@ -1,3 +1,26 @@
+diff --git a/packages/cli/src/commands/handlers/default.ts b/packages/cli/src/commands/handlers/default.ts
+index c23e2be273..06e146b8b8 100644
+--- a/packages/cli/src/commands/handlers/default.ts
++++ b/packages/cli/src/commands/handlers/default.ts
+@@ -10,7 +10,6 @@ import { Updater } from "../../services/updater"
+ import { UpdatePreflight } from "../../services/update-preflight"
+ import { Npm } from "@opencode/util/npm"
+ import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_HIGHLIGHTS, OPENCODE_VERSION } from "../../version"
+-import { Env } from "../../env"
+ import { Service } from "@opencode/client/effect/service"
+ import { OpenCode } from "@opencode/client/promise"
+ import { findSession } from "../../session-target"
+@@ -142,7 +141,9 @@ export default Runtime.handler(Commands, (input) =>
+       packages: {
+         prepare: (spec, install = true) => runPromise(install ? npm.add(spec) : npm.resolve(spec)),
+       },
+-      environment: requestedServer === undefined ? Env.session() : undefined,
++      // ERPClaw: the full-screen chat sends no shell environment: the allow list refuses its route in every mode (check
++      // `route`), so a new session could not be set up; it serves only shell commands, which the list refuses too.
++      environment: undefined,
+       terminalHandoff: () => preflight.finish(),
+       log: (level, message, tags) => {
+         const effect =
 diff --git a/packages/cli/src/commands/handlers/run.ts b/packages/cli/src/commands/handlers/run.ts
 index a018101648..609492d917 100644
 --- a/packages/cli/src/commands/handlers/run.ts

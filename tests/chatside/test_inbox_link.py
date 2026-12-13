@@ -3,9 +3,10 @@
 The chat page header carries a control beside the books chip: it reads
 ``GET /books/api/waiting`` through the one books fetch layer, only while
 this browser holds the books session's csrf cookie, and shows
-"Waiting for your OK (N)" with N the count of ``mine`` (shown with 0,
-never hidden for an empty ``mine``; no control when signed out). A press
-opens ``/inbox``.
+"Waiting for your OK (N)" with N the count of the cards that wait for
+this person's OK: the ``others`` entries and this person's own ``mine``
+entries that the answer does not mark ``approvable`` false (shown with
+0, never hidden; no control when signed out). A press opens ``/inbox``.
 
 A sign-in opened from the inbox list leads with "Sign in to see the
 cards that wait for you."; ``show()`` takes that lead line as an
@@ -52,7 +53,7 @@ CARD_SENTENCE = "Sign in to answer this card. Your task is still here."
 LIST_SENTENCE = "Sign in to see the cards that wait for you."
 INBOX_SIGN_IN_LINE = "Sign in to the books to see the inbox."
 
-EXPECTED_BUN_PASS = 16
+EXPECTED_BUN_PASS = 17
 
 
 def _run(argv, **kwargs):
@@ -238,8 +239,13 @@ def _bun_case(patched_tree, phrase: str) -> None:
     assert phrase in text, phrase
 
 
-def test_bun_the_control_counts_mine_and_opens_the_inbox(patched_tree, bun_result):
-    _bun_case(patched_tree, "the control counts mine and opens the inbox")
+def test_bun_the_control_counts_what_waits_for_this_person_and_opens_the_inbox(
+        patched_tree, bun_result):
+    _bun_case(patched_tree, "the control counts what waits for this person and opens the inbox")
+
+
+def test_bun_a_card_counts_for_its_approver_not_its_preparer(patched_tree, bun_result):
+    _bun_case(patched_tree, "a card one person prepared counts for its approver, not for its preparer")
 
 
 def test_bun_the_control_with_none_waiting_shows_zero(patched_tree, bun_result):

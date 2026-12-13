@@ -281,7 +281,7 @@ erpclaw serve --hostname 127.0.0.1 --port 8201
 
 Then open `http://127.0.0.1:8201` in your browser and sign in with the name `opencode` and the chat password.
 
-`erpclaw run "your question"` prints the answer and ends. When the answer needs a change to the books, it prints "The card waits for you. Answer it on its page:" with the card's link: open that page to answer the card; nothing is saved before your Yes there. In this version the full-screen chat does not work with the books: use the web page.
+`erpclaw run "your question"` prints the answer and ends. When the answer needs a change to the books, it prints "The card waits for you. Answer it on its page:" with the card's link: open that page to answer the card; nothing is saved before your Yes there. The full-screen chat works with the books. It refuses photos and PDFs; send those from the chat page.
 
 ## 9. The first question and the first card
 

@@ -179,6 +179,8 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
     if link is not None:
         sh.line("Pay link", f"{link['url']} ({pl.provider_title(link['provider'])}): "
                             "the mail and its PDF show it")
+    elif note := pl.link_note(ctx, inv["number"]):
+        sh.line("Pay link", note)
     if inp.attach_files:
         if plan.files:
             _file_rows(sh, plan.files, plan.files_total)

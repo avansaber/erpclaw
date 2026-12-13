@@ -7,7 +7,8 @@ its payout account; a link is one approved link operation for one invoice (close
 when its own card switched it off at the provider); the
 provider state holds the poll's cursors and the last complete read; a finding
 is one staged provider event (a payment, refund, dispute or payout, or a
-posted payout that failed, to reverse) waiting for its card. Link money is plain text with a decimal check, never a money
+posted payout that failed, to reverse) waiting for its card; once posted it names its document, and it reads
+undone once the owner undid that document. Link money is plain text with a decimal check, never a money
 column, since making a link posts nothing; finding money is at the currency's
 scale, since its card posts.
 """
@@ -21,7 +22,7 @@ from . import tables as _self  # the tables through the module, for the update h
 PROVIDERS = "provider in ('stripe','paypal')"
 LINK_STATES = "state in ('unknown','made','paid','off','failed','closed')"
 FINDING_KINDS = "kind in ('paid','refund','dispute_opened','dispute_lost','payout','payout_failed')"
-FINDING_STATES = "state in ('staged','posted','closed')"
+FINDING_STATES = "state in ('staged','posted','closed','undone')"
 LINK_LIVE = "state in ('unknown','made')"
 
 

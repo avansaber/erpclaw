@@ -570,6 +570,7 @@ def _reverse_text(ctx: Ctx, pay: dict) -> Result:
 def commit_reverse_payment(ctx: Ctx, inp: ReversePayment, key: str) -> Result:
     plan = _reverse_plan(ctx, inp)
     s.reverse_payment(ctx, plan, key, inp.reason)
+    s.undo_provider_rows(ctx, "sales_payment", plan.document["number"])
     pay = ctx.conn.execute(select(t.payment).where(t.payment.c.id == plan.document["id"])).mappings().one()
     return _reverse_text(ctx, dict(pay))
 

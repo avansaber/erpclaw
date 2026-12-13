@@ -1,11 +1,12 @@
 diff --git a/packages/app/src/session/requests/books-inbox-link-control.tsx b/packages/app/src/session/requests/books-inbox-link-control.tsx
 new file mode 100644
-index 0000000000..cba1f3fcc1
+index 0000000000..372c88dd94
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-inbox-link-control.tsx
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +// ERPClaw: the inbox control in the header, beside the books chip:
-+// "Waiting for your OK (N)" with this person's own waiting count.
++// "Waiting for your OK (N)" with the count of the cards that wait for
++// this person's OK.
 +// Nothing renders until the waiting list has answered; a press opens
 +// the books inbox. A count of 0 is a count: the control shows.
 +import { Show } from "solid-js"
@@ -44,13 +45,14 @@ index 0000000000..cba1f3fcc1
 +}
 diff --git a/packages/app/src/session/requests/books-inbox-link.test.ts b/packages/app/src/session/requests/books-inbox-link.test.ts
 new file mode 100644
-index 0000000000..347a6e9d34
+index 0000000000..100cafa6fa
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-inbox-link.test.ts
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,442 @@
 +// ERPClaw: the inbox control in the header and the sign-in lead lines.
-+// One behaviour each: the count parse (this person's mine entries the
-+// inbox can open, else no count); the words with the count, zero
++// One behaviour each: the count parse (the cards that wait for this
++// person's OK: others, and the own cards in mine this person may approve,
++// each the inbox can open, else no count); the words with the count, zero
 +// included; one GET on open, only with the books session's cookie; the
 +// count by poll; dispose; the draw (the count and a press to the
 +// inbox, nothing signed out); and the sign-in card's lead line from
@@ -81,7 +83,10 @@ index 0000000000..347a6e9d34
 +const CSRF = "made-up-csrf-value"
 +const TOKEN_ONE = "made-up-token-one"
 +const TOKEN_TWO = "made-up-token-two"
++const TOKEN_THREE = "made-up-token-three"
++const TOKEN_FOUR = "made-up-token-four"
 +
++// A waiting entry as the server sends it in this person's mine.
 +function mine(token: string = TOKEN_ONE) {
 +  return {
 +    link: `/a/${token}`,
@@ -90,7 +95,18 @@ index 0000000000..347a6e9d34
 +    title: "Invoice",
 +    prepared_by: "owner",
 +    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
 +  }
++}
++
++// An own card this person may not approve: it waits for another person.
++function mineForAnother(token: string = TOKEN_ONE) {
++  return { ...mine(token), approvable: false }
++}
++
++// A card another person prepared that this person may approve.
++function other(token: string = TOKEN_TWO) {
++  return { ...mine(token), prepared_by: "Ana" }
 +}
 +
 +type Call = { path: string; init: RequestInit | undefined }
@@ -148,28 +164,47 @@ index 0000000000..347a6e9d34
 +})()
 +
 +describe("booksInboxLinkCount", () => {
-+  test("counts mine only, never others or done", () => {
++  test("counts others and the own cards this person may approve, never done", () => {
 +    expect(
 +      booksInboxLinkCount({
-+        mine: [mine(), mine(TOKEN_TWO)],
-+        others: [mine(TOKEN_TWO)],
++        mine: [mine(), mineForAnother(TOKEN_TWO)],
++        others: [other(TOKEN_THREE), other(TOKEN_FOUR)],
 +        done: [{ state: "posted", title: "Done one" }],
 +      }),
-+    ).toBe(2)
++    ).toBe(3)
++  })
++
++  test("a card one person prepared counts for its approver, not for its preparer", () => {
++    // The same card in the approver's answer (others) and in the preparer's
++    // (mine, which the preparer may not approve).
++    expect(booksInboxLinkCount({ mine: [], others: [other(TOKEN_ONE)], done: [] })).toBe(1)
++    expect(booksInboxLinkCount({ mine: [mineForAnother(TOKEN_ONE)], others: [], done: [] })).toBe(0)
 +  })
 +
 +  test("undefined for every malformed payload (no control)", () => {
-+    for (const payload of [undefined, null, 42, "nope", [], {}, { mine: "nope" }, { mine: null }]) {
++    for (const payload of [
++      undefined,
++      null,
++      42,
++      "nope",
++      [],
++      {},
++      { mine: "nope" },
++      { mine: null },
++      { others: "nope" },
++      { mine: null, others: null },
++    ]) {
 +      expect(booksInboxLinkCount(payload)).toBeUndefined()
 +    }
 +  })
 +
-+  test("mine entries the inbox cannot open are not counted", () => {
++  test("entries the inbox cannot open are not counted, and a card counts once", () => {
 +    expect(
 +      booksInboxLinkCount({
 +        mine: [mine(), { ...mine(), link: undefined }, { link: "/waiting" }, {}, null, "nope"],
++        others: [other(), other(), { ...other(TOKEN_THREE), link: "/a/" }, null],
 +      }),
-+    ).toBe(1)
++    ).toBe(2)
 +  })
 +})
 +
@@ -182,9 +217,9 @@ index 0000000000..347a6e9d34
 +})
 +
 +describe("createBooksInboxLink", () => {
-+  test("one GET on open, only with the cookie, and the count is mine", async () => {
++  test("one GET on open, only with the cookie, and the count is what waits for this person", async () => {
 +    const { calls, fetchBooks } = mockBooks(() =>
-+      Response.json({ mine: [mine(), mine(TOKEN_TWO)], others: [mine(TOKEN_TWO)], done: [] }),
++      Response.json({ mine: [mineForAnother()], others: [other(TOKEN_TWO), other(TOKEN_THREE)], done: [] }),
 +    )
 +    const { store, dispose } = createRoot((dispose) => ({
 +      store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
@@ -202,8 +237,8 @@ index 0000000000..347a6e9d34
 +    }
 +  })
 +
-+  test("empty mine gives a count of zero", async () => {
-+    const { fetchBooks } = mockBooks(() => Response.json({ mine: [], others: [], done: [] }))
++  test("nothing that waits for this person gives a count of zero", async () => {
++    const { fetchBooks } = mockBooks(() => Response.json({ mine: [mineForAnother()], others: [], done: [] }))
 +    const { store, dispose } = createRoot((dispose) => ({
 +      store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
 +      dispose,
@@ -268,7 +303,7 @@ index 0000000000..347a6e9d34
 +        await settled()
 +        expect(calls).toHaveLength(1)
 +        expect(store.count()).toBe(1)
-+        payload = { mine: [mine(), mine(TOKEN_TWO)], others: [], done: [] }
++        payload = { mine: [mine()], others: [other(TOKEN_TWO)], done: [] }
 +        jest.advanceTimersByTime(1000)
 +        await settled()
 +        expect(calls).toHaveLength(2)
@@ -299,9 +334,13 @@ index 0000000000..347a6e9d34
 +})
 +
 +describe.skipIf(!CAN_RENDER)("BooksInboxLink", () => {
-+  test("the control counts mine and opens the inbox", async () => {
++  test("the control counts what waits for this person and opens the inbox", async () => {
 +    const { fetchBooks } = mockBooks(() =>
-+      Response.json({ mine: [mine(), mine(TOKEN_TWO)], others: [mine(TOKEN_TWO)], done: [] }),
++      Response.json({
++        mine: [mine(), mineForAnother(TOKEN_FOUR)],
++        others: [other(TOKEN_TWO), other(TOKEN_THREE)],
++        done: [],
++      }),
 +    )
 +    let opened = 0
 +    const host = document.createElement("div")
@@ -313,7 +352,7 @@ index 0000000000..347a6e9d34
 +    try {
 +      await until(() => host.querySelector('[data-slot="erpclaw-inbox-link-count"]') !== null)
 +      const control = host.querySelector('[data-slot="erpclaw-inbox-link-count"]') as HTMLButtonElement
-+      expect(control.textContent?.trim()).toBe("Waiting for your OK (2)")
++      expect(control.textContent?.trim()).toBe("Waiting for your OK (3)")
 +      control.click()
 +      expect(opened).toBe(1)
 +    } finally {
@@ -354,7 +393,7 @@ index 0000000000..347a6e9d34
 +  })
 +
 +  test("the control with none waiting shows zero", async () => {
-+    const { fetchBooks } = mockBooks(() => Response.json({ mine: [], others: [mine()], done: [] }))
++    const { fetchBooks } = mockBooks(() => Response.json({ mine: [mineForAnother()], others: [], done: [] }))
 +    const host = document.createElement("div")
 +    document.body.appendChild(host)
 +    const dispose = render(
@@ -454,21 +493,23 @@ index 0000000000..347a6e9d34
 +})
 diff --git a/packages/app/src/session/requests/books-inbox-link.ts b/packages/app/src/session/requests/books-inbox-link.ts
 new file mode 100644
-index 0000000000..b7c2e7fb57
+index 0000000000..247cd57a95
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-inbox-link.ts
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,132 @@
 +// ERPClaw: the inbox control in the header, beside the books chip.
 +//
 +// While this browser holds the books session's csrf cookie, the header
 +// reads the waiting list through the one books fetch layer (the inbox's
-+// path and poll pace) and shows how many cards in its ``mine`` group
-+// wait for this person: "Waiting for your OK (N)", with 0 shown, never
-+// hidden. No control when signed out (no cookie, or a 401) or on any
-+// failure before the first usable answer. A press opens the books
-+// inbox. No words read, no model call, no tool: the model never sees
-+// the control or its count. The count is this person's own ``mine``,
-+// as the server grouped it for the signed-in person.
++// path and poll pace) and shows how many cards wait for this person's
++// OK: "Waiting for your OK (N)", with 0 shown, never hidden. No control
++// when signed out (no cookie, or a 401) or on any failure before the
++// first usable answer. A press opens the books inbox. No words read, no
++// model call, no tool: the model never sees the control or its count.
++// The count reads the groups as the server made them for the signed-in
++// person: ``others`` (cards other people prepared that this person may
++// approve) and this person's own cards in ``mine`` that this person may
++// approve; an own card that waits for another person is not counted.
 +import { createSignal, onCleanup } from "solid-js"
 +import { booksCsrf, booksFetch } from "./books-card"
 +import { BOOKS_INBOX_PATH, BOOKS_INBOX_POLL_MS, booksInboxToken } from "./books-inbox"
@@ -483,16 +524,27 @@ index 0000000000..b7c2e7fb57
 +  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
 +}
 +
-+// The count of this person's waiting cards from the server's answer:
-+// its ``mine`` entries that the inbox can open (a usable link), as the
-+// inbox's own group counts them. Never throws: anything without a
-+// ``mine`` array gives undefined (no control).
++// The count of the cards that wait for this person's OK, from the
++// server's answer: the entries of ``mine`` and ``others`` that the inbox
++// can open (a usable link) and that the answer does not mark
++// ``approvable`` false, each card once. ``others`` holds only cards this
++// person may approve; in ``mine`` an own card that this person may not
++// approve is marked false (the card draws no Yes for it), so it waits for
++// another person and is not counted. Never throws: an answer with neither
++// group as an array gives undefined (no control).
 +export function booksInboxLinkCount(payload: unknown): number | undefined {
-+  const mine = asRecord(payload)?.["mine"]
-+  if (!Array.isArray(mine)) return undefined
-+  return (mine as unknown[]).filter(
-+    (entry) => booksInboxToken(asRecord(entry)?.["link"]) !== undefined,
-+  ).length
++  const record = asRecord(payload)
++  const mine = record?.["mine"]
++  const others = record?.["others"]
++  if (!Array.isArray(mine) && !Array.isArray(others)) return undefined
++  const entries = [mine, others].flatMap((group) => (Array.isArray(group) ? (group as unknown[]) : []))
++  const tokens = new Set<string>()
++  for (const entry of entries) {
++    const shown = asRecord(entry)
++    const token = booksInboxToken(shown?.["link"])
++    if (token !== undefined && shown?.["approvable"] !== false) tokens.add(token)
++  }
++  return tokens.size
 +}
 +
 +// The control's words, with the count in the server's own heading form.

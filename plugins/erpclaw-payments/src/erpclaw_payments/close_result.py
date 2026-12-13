@@ -9,6 +9,10 @@ again stages nothing, since the row is found by its provider id. It posts nothin
 It also closes a result the check held (`held`): an object the books cannot take as it is, or a fee in a third
 currency. Such a row never posts; the owner records it by hand, then closes it here, and it leaves the results
 card, the list and the daily line. A later check never takes it again.
+
+And it closes a paid pay link whose payment's posting the owner undid (`posting_undone`), named by the paid
+result's provider id: the payment stays undone in the books, the link stays paid and says it is closed, it leaves
+the results card, the list and the daily line, and the invoice can take a new pay link.
 """
 from __future__ import annotations
 
@@ -19,6 +23,7 @@ from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
 
 from . import held as kept
+from . import posting_undone as undone
 from . import results as r
 from . import tables as t
 from .staged import held_text, paid_charges, staged, to_record_by_hand
@@ -34,8 +39,8 @@ class CloseProviderResult(Input):
     held: str | None = Field(
         default=None, max_length=200,
         description=("The provider's id of a held result, such as cs_123, that its words name: a payment, refund, "
-                     "dispute, payout or fee the check held, which the owner recorded by hand. Give this or "
-                     "refund, not both."))
+                     "dispute, payout or fee the check held, which the owner recorded by hand, or the payment of a "
+                     "paid pay link whose posting was undone. Give this or refund, not both."))
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Closing posts nothing, so the card takes no date."""
@@ -80,6 +85,40 @@ def _the_refund(ctx: Ctx, inp: CloseProviderResult) -> dict:
                   field="refund")
 
 
+def _the_undone(ctx: Ctx, inp: CloseProviderResult) -> undone.Undone | None:
+    """The paid pay link the card closes, named by its paid result's provider id, while its posting stands undone
+    and it waits for the owner; else None."""
+    want = (inp.held or "").strip()
+    if not want or inp.refund is not None:
+        return None
+    found = undone.by_object(ctx, want)
+    return found if found is not None and found.state == undone.OPEN else None
+
+
+def _preview_undone(ctx: Ctx, paid: undone.Undone) -> Preview:
+    sh = Shown(ctx.currency)
+    sh.title("Close a paid pay link")
+    sh.line("Pay link", undone.link_words(paid))
+    sh.line("Closed", "The link stays paid and takes no payment; nothing posts, and the invoice can take a new pay "
+                      "link.")
+    sh.book("Nothing is posted.")
+    sh.footer(f"Close it only when the money at {r._display(paid.provider)} is refunded there or kept outside "
+              "these books. Nothing posts.")
+    return Preview(sh.card(), r._hash([paid.link["id"], paid.finding["id"], paid.finding["state"], paid.payment,
+                                       paid.on]))
+
+
+def _commit_undone(ctx: Ctx, paid: undone.Undone) -> Result:
+    row = paid.finding
+    t.set_finding(ctx.conn, row["id"], row["kind"], row["amount"], row["fee"], row["arrival_on"], "closed",
+                  row["posted_ref"], row["posted_at"], row["link_id"], row["invoice_number"])
+    audit(ctx, NAME, "pay_finding", row["id"],
+          detail={"pay_link": paid.link["id"], "invoice": paid.invoice, "undone": paid.payment})
+    text = (f"Closed the {r._display(paid.provider)} pay link of {paid.invoice}: its payment stays undone in the "
+            "books, and the invoice can take a new pay link.")
+    return Result(text, {"held": row["object_id"], "provider": paid.provider, "state": "closed"})
+
+
 def _amount(row: dict) -> str:
     return r._text(r._scaled(row["amount"], row["currency"]), row["currency"])
 
@@ -116,6 +155,9 @@ def _commit_held(ctx: Ctx, rows: list[dict]) -> Result:
 
 
 def preview_close(ctx: Ctx, inp: CloseProviderResult) -> Preview:
+    paid = _the_undone(ctx, inp)
+    if paid is not None:
+        return _preview_undone(ctx, paid)
     held = _the_held(ctx, inp)
     if held is not None:
         return _preview_held(ctx, held)
@@ -135,6 +177,9 @@ def preview_close(ctx: Ctx, inp: CloseProviderResult) -> Preview:
 
 
 def read_set_close(ctx: Ctx, inp: CloseProviderResult) -> list[tuple[str, str]]:
+    paid = _the_undone(ctx, inp)
+    if paid is not None:
+        return [("company", ctx.company_id), ("pay_link", paid.link["id"]), ("pay_finding", paid.finding["id"])]
     held = _the_held(ctx, inp)
     if held is not None:
         return [("company", ctx.company_id), *(("pay_provider_state", row["row_id"]) for row in held)]
@@ -142,6 +187,9 @@ def read_set_close(ctx: Ctx, inp: CloseProviderResult) -> list[tuple[str, str]]:
 
 
 def commit_close(ctx: Ctx, inp: CloseProviderResult, key: str) -> Result:
+    paid = _the_undone(ctx, inp)
+    if paid is not None:
+        return _commit_undone(ctx, paid)
     held = _the_held(ctx, inp)
     if held is not None:
         return _commit_held(ctx, held)
@@ -163,7 +211,7 @@ CONTRACT = WriteContract(
     NAME, r.CALLER, "write",
     ("Close a staged card refund of a payment these books never held, such as a card payment taken outside "
      "ERPClaw: it leaves the staged results. Also close a result the payments check held, once the owner recorded "
-     "it by hand. Posts nothing."),
+     "it by hand, or a paid pay link whose payment's posting was undone, before a new link. Posts nothing."),
     CloseProviderResult, preview=preview_close, commit=commit_close, read_set=read_set_close,
     find_by_operation_key=r.results_by_key, moves_money=False, amounts=("refund",),
     no_date_reason={"en": "Closing a staged refund or a held result posts nothing."})

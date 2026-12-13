@@ -198,7 +198,7 @@ _BASE_USES = (["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_
                                                 "reverse_movements")]
               + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "currency.lookup_rate?", "currency.convert?",
                  "bank.default_account?", "bank.unlink_voucher?",
-                 "payments.preview_switch_off_link?", "payments.switch_off_link?",
+                 "payments.preview_switch_off_link?", "payments.switch_off_link?", "payments.document_undone?", "payments.pay_link_note?",
                  "transactions.move_journals?"])
 _BASE_VOUCHER_TYPES = ["sales_invoice", "sales_payment", "sales_delivery", "sales_credit_note", "sales_discount",
                        "sales_write_off", "sales_refund"]
