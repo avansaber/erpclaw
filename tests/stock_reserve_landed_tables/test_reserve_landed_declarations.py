@@ -1,7 +1,7 @@
 """The reservation and landed-cost declarations join the stock manifest.
 
 The series take numbers through the engine's numbering, and the landed-cost posting type reads as a
-protected type with no undo action.
+protected type naming its undo.
 """
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def test_manifest_carries_the_declarations():
     assert "stock_landed_cost" in stock.MANIFEST.voucher_types
     posting = stock.MANIFEST.posting_types["stock_landed_cost"]
     assert (posting.moves, posting.label, posting.undo, posting.undo_action) == (
-        "protected", "a landed cost", "post a journal entry that moves it back", None)
+        "protected", "a landed cost", "reverse the landed cost", "reverse_landed_cost")
     for name in ("stock_reservation", "stock_reservation_use", "stock_reservation_release",
                  "stock_landed_cost", "stock_landed_cost_line"):
         assert name in stock.MANIFEST.owned_tables

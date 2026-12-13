@@ -1,9 +1,7 @@
 """Invoice discounts: a percent or a fixed amount off, at creation or after submit.
 
-Ported from ERPNext's additional discount (`taxes_and_totals.py`, `gl_composer.py`):
-a percent of the net, or a fixed amount, refused when it reaches the total,
-posted to a discount account as a debit. ERPNext computes with `flt`; this port
-uses exact decimal text throughout.
+A percent of the net, or a fixed amount, refused when it reaches the total,
+posted to a discount account as a debit, in exact decimal text throughout.
 
 Two paths, one rule. At creation, `create_invoice` takes a percent or a fixed
 discount and posts the reduced total as income. After submit,
@@ -167,6 +165,9 @@ def plan_discount(ctx: Ctx, said: str, percent: Decimal | None, amount,
     """What granting the discount writes: the invoice must be open, exactly one of percent or amount is given,
     0 < percent <= 100 of the outstanding and 0 < amount <= outstanding."""
     inv = s.find_invoice(ctx, said)
+    from .deposits import refuse_deposit
+
+    refuse_deposit(ctx, inv)  # a discounted deposit would leave the netting with its money still held
     if inv["rate"] is not None:  # a foreign invoice keeps both figures; discounting it is not in 3.0
         raise Refusal("A discount on a foreign invoice is not in ERPClaw yet.", "foreign_discount_unsupported")
     if inv["status"] not in ("submitted", "partly_paid"):

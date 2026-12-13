@@ -1,9 +1,8 @@
 """Turn an accepted quote into an invoice, at the quoted rates.
 
-Ported from ERPNext's quotation mapper (`mapper.py`): a Lost quote is
-refused, an expired quote is refused, the source must be submitted and
-active, non-alternative rows are mapped, totals are recomputed. ERPNext
-computes with `flt` in places; this port uses exact decimal text.
+A Lost quote is refused, an expired quote is refused, the source must be
+submitted and active, non-alternative rows are mapped, totals are recomputed
+in exact decimal text.
 
 The quote is read through `sales_quotes.get_estimate` and flipped through
 `sales_quotes.mark_ordered`, which also records the conversion; the read-back
@@ -13,12 +12,18 @@ converts again; the record stays. The invoice is written with
 `service.create_invoice` at the quoted rates frozen: it never reprices at
 today's list. The converted invoice is a home-currency invoice with no
 discount, no custom rate and no line taxes (quotes carry none of these).
+
+Each deposit asked on the quote that stands (`deposits`) comes off the
+converted invoice: one deduction line each, after the goods lines, mirroring
+the deposit's stored line and tax rows. A quote holding a standing deposit
+converts after its validity date, so the deposit never strands; it converts
+only submitted (no draft holds a deduction line).
 """
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from pydantic import Field
@@ -31,7 +36,7 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label
-from erpclaw_core.money import fmt_qty, to_decimal
+from erpclaw_core.money import fmt, fmt_qty, to_decimal
 from erpclaw_core.plugins import call_service
 
 from . import attachments as at
@@ -86,12 +91,12 @@ class ConvertPlan:
     priced: list
     total: Decimal
     stock: ss.StockPlan
+    netted: list = field(default_factory=list)  # the standing deposits it takes off (deposits.Netted)
 
 
-def _resolve_convert(ctx: Ctx, inp: ConvertEstimate) -> ConvertPlan:
-    """The quote as an invoice: open, still valid, no link; customer and items
-    still exist; quoted rates frozen; total recomputed as the sum."""
-    quote = _get_quote(ctx, inp.estimate)
+def refuse_closed(ctx: Ctx, quote: dict, *, deposit_held: bool = False) -> None:
+    """A quote takes a conversion or a deposit only while open, not lost and still valid; a quote holding a
+    standing deposit (`deposit_held`) converts after its validity date too."""
     if quote["status"] == "ordered" or quote["converted_invoice_id"]:
         inv = _invoice_number(ctx, quote["converted_invoice_id"])
         raise Refusal(f"Already converted to {inv}.", "estimate_ordered")
@@ -100,15 +105,34 @@ def _resolve_convert(ctx: Ctx, inp: ConvertEstimate) -> ConvertPlan:
     if quote["status"] != "open":
         raise Refusal(LOST_TEXT, "estimate_lost")
     valid_till = dt.date.fromisoformat(quote["valid_till"])
-    if valid_till < ctx.today:
+    if valid_till < ctx.today and not deposit_held:
         raise Refusal(EXPIRED_TEXT, "estimate_expired")
+
+
+def _customer(ctx: Ctx, quote: dict) -> dict:
     cust = ctx.conn.execute(select(m.party).where(
         m.party.c.company_id == ctx.company_id,
         m.party.c.id == quote["customer_id"])).mappings().first()
     if cust is None:
         raise Refusal(f"I can't find a customer called '{quote['customer']}'.",
                       "customer_unknown")
-    customer = dict(cust)
+    return dict(cust)
+
+
+def _resolve_convert(ctx: Ctx, inp: ConvertEstimate) -> ConvertPlan:
+    """The quote as an invoice: open, still valid, no link; customer and items
+    still exist; quoted rates frozen; total recomputed as the sum, less each
+    standing deposit's total."""
+    from . import deposits as dp
+
+    quote = _get_quote(ctx, inp.estimate)
+    netted = [] if quote["status"] != "open" or quote["converted_invoice_id"] else dp.deductions_for(
+        ctx, quote["id"])
+    refuse_closed(ctx, quote, deposit_held=bool(netted))
+    if netted and not inp.submit:
+        raise Refusal(f"{quote['number']} holds a deposit, so it converts only to a submitted invoice "
+                      "that takes the deposit off.", "deposit_needs_submit", field="submit")
+    customer = _customer(ctx, quote)
     item_ids = [ln["item_id"] for ln in quote["lines"]]
     found = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
         m.item.c.company_id == ctx.company_id,
@@ -126,12 +150,17 @@ def _resolve_convert(ctx: Ctx, inp: ConvertEstimate) -> ConvertPlan:
     lines = list(zip(items, qtys))
     ss.guard(ctx, items)
     priced, total = s.price_lines(ctx, lines, rates)
+    held = sum((to_decimal(n.invoice["total"]) for n in netted), Decimal(0))
+    if netted and held >= total:
+        raise Refusal(f"The deposits on {quote['number']} come to {fmt(held, ctx.currency)} {ctx.currency}, "
+                      f"not below the quote total of {fmt(total, ctx.currency)} {ctx.currency}.",
+                      "deposits_exceed_total")
     stock = ss.StockPlan()
     if inp.submit:
         wanted = [ss.Issued(k, item, qty, ss.source(ctx, item, qty), ss.ZERO)
                   for k, (item, qty) in enumerate(lines) if ss.is_stock(item)]
         stock = ss.preview_issue(ctx, "sales_invoice", ctx.today, wanted)
-    return ConvertPlan(quote, customer, items, lines, rates, priced, total, stock)
+    return ConvertPlan(quote, customer, items, lines, rates, priced, total, stock, netted)
 
 
 def _stock_books(sh: Shown, ctx: Ctx, lines: list) -> None:
@@ -171,12 +200,29 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
                         f"{sh.unit_price(p.rate)} = {sh.amount(p.amount)}")
         if k in by_line:
             _stock_lines(sh, ss.StockPlan([by_line[k]]))
+    netted_tax, netted_posting = None, []
+    if plan.netted:
+        netted_tax, netted_posting = s.netted_posting(ctx, cust["id"], [p.amount for p in priced], total,
+                                                      [n.deduction for n in plan.netted])
+        for n in plan.netted:
+            text = f"{n.invoice['number']}: {sh.amount(n.deduction.amount)}"
+            for item in n.deduction.taxed.taxes:
+                text += f" plus {item['name']} {sh.amount(item['amount'])}"
+            sh.line("Less deposit", text)
+        total = netted_tax.total
     sh.line("Total", _money(sh, total))
     sh.line("Date", f"{ctx.today:%d %b %Y}")
     sh.line("Due", f"{s.invoice_due_date(cust, ctx.today):%d %b %Y}")
     for f in follows:
         sh.line("File follows", at.file_text(f["name"], f["size"], f["media_type"]))
-    if inp.submit:
+    if inp.submit and plan.netted:
+        from . import deposits as dp
+
+        ledger.check_post(ctx, ctx.today, "sales_invoice", None, netted_posting + plan.stock.lines)
+        dp.posting_books(sh, ctx, netted_posting, cust)
+        _stock_books(sh, ctx, plan.stock.lines)
+        sh.title("Convert a quote to an invoice")
+    elif inp.submit:
         posting = s.invoice_posting_lines(ctx, cust["id"], total)
         ledger.check_post(ctx, ctx.today, "sales_invoice", None,
                           posting + plan.stock.lines)
@@ -195,8 +241,17 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
                    *[(ln["item_id"], ln["quantity"], ln["rate"]) for ln in quote["lines"]],
                    *[(p.item["id"], p.rate, p.quantity) for p in priced],
                    *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued],
-                   *[(f["id"], f["file_id"], f["sha256"]) for f in follows])
+                   *[(f["id"], f["file_id"], f["sha256"]) for f in follows],
+                   *[_netted_token(n) for n in plan.netted])
     return Preview(sh.card(), token)
+
+
+def _netted_token(n) -> tuple:
+    """A standing deposit as the convert card read it: its invoice, its line and its tax rows."""
+    d = n.deduction
+    return (n.invoice["id"], n.invoice["status"], n.invoice["total"], n.line["id"], n.line["amount"],
+            n.line["account_id"], *n.tax_ids,
+            *[(item["tax_id"], item["base"], item["amount"]) for item in d.taxed.taxes])
 
 
 def read_set_convert(ctx: Ctx, inp: ConvertEstimate) -> list[tuple[str, str]]:
@@ -207,7 +262,10 @@ def read_set_convert(ctx: Ctx, inp: ConvertEstimate) -> list[tuple[str, str]]:
             *[("sales_estimate_line", ln["id"]) for ln in plan.quote["lines"]],
             *[("item", item["id"]) for item in plan.items],
             *[("attachment", f["id"]) for f in _followed_files(ctx, plan.quote["id"])],
-            *plan.stock.read_set]
+            *plan.stock.read_set,
+            *[row for n in plan.netted for row in (
+                ("sales_invoice", n.invoice["id"]), ("sales_invoice_line", n.line["id"]),
+                *[("tax_line", i) for i in n.tax_ids])]]
 
 
 def _converted_result(ctx: Ctx, estimate_number: str, invoice_number: str,
@@ -223,14 +281,20 @@ def _converted_result(ctx: Ctx, estimate_number: str, invoice_number: str,
 
 def commit_convert(ctx: Ctx, inp: ConvertEstimate, key: str) -> Result:
     plan = _resolve_convert(ctx, inp)
-    r = s.create_invoice(ctx, plan.customer, plan.lines, ctx.today,
-                         submit=inp.submit, operation_key=key, rates=plan.rates)
+    if plan.netted:
+        r = s.create_invoice(ctx, plan.customer, plan.lines, ctx.today, submit=inp.submit, operation_key=key,
+                             rates=plan.rates, deductions=[n.deduction for n in plan.netted])
+    else:
+        r = s.create_invoice(ctx, plan.customer, plan.lines, ctx.today,
+                             submit=inp.submit, operation_key=key, rates=plan.rates)
     follows = list(ctx.extra.get("sales_convert_files") or [])
     if follows:
         at.copy_files(ctx, person=ctx.actor, rows=follows, to_type="sales_invoice", to_id=r["id"],
                       operation_key=key)
-    call_service(ctx, "sales", "sales_quotes.mark_ordered",
-                 {"estimate_id": plan.quote["id"], "invoice_id": r["id"]})
+    ordered = {"estimate_id": plan.quote["id"], "invoice_id": r["id"]}
+    if plan.netted:
+        ordered["deposit_held"] = True
+    call_service(ctx, "sales", "sales_quotes.mark_ordered", ordered)
     return _converted_result(ctx, plan.quote["number"], r["number"],
                              plan.customer["name"], r["total"], r["due"],
                              r["submitted"])

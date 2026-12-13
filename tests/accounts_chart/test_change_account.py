@@ -125,7 +125,7 @@ def test_change_account_refuses_when_no_role_is_given(engine):
     owner = door.person(engine)
     out = _refuse(engine, owner, {"account": "6100"})
     assert out["code"] == "change_missing"
-    assert out["text"] == "Which role should the account hold?"
+    assert out["text"] == "Name what changes: the name, the number, the parent, the role, or archived."
 
 
 def test_change_account_refuses_an_unknown_account(engine):

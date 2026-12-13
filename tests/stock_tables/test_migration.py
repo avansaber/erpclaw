@@ -164,7 +164,7 @@ def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(e
         upgrade(conn, "stock_0005")
         assert "stock_0005" in applied_revisions(conn)
         upgrade(conn, "stock@head")
-        assert "stock_0007" in applied_revisions(conn)
+        assert "stock_0008" in applied_revisions(conn)
         names = set(inspect(conn).get_table_names())
         assert set(NEW) <= names
         for name in NEW:

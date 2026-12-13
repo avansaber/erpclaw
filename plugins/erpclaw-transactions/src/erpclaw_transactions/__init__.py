@@ -3,7 +3,7 @@ from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
-from . import numbers
+from . import moved_lines, numbers
 from .listing import CONTRACT as LIST_CONTRACT
 from .recategorize import CONTRACT as RECATEGORIZE_CONTRACT
 
@@ -18,12 +18,13 @@ MANIFEST = Manifest(
     uses=["sales.voucher_numbers?", "purchases.voucher_numbers?", "stock.voucher_numbers?",
           "expenses.voucher_numbers?", "journal.voucher_numbers?", "tax.voucher_numbers?",
           "transfer.voucher_numbers?"],
-    services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect)],
+    services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect),
+              ServiceDecl(name=moved_lines.SERVICE.name, effect=moved_lines.SERVICE.effect)],
     plugin_contract="plugin/5", tier="default",
     tool_areas={"list_transactions": ToolPlace(area="ledger", place=40),
                 "recategorize_transaction": ToolPlace(area="ledger", place=50)},
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module",
-                contracts=[LIST_CONTRACT, RECATEGORIZE_CONTRACT], services=[numbers.SERVICE],
+                contracts=[LIST_CONTRACT, RECATEGORIZE_CONTRACT], services=[numbers.SERVICE, moved_lines.SERVICE],
                 title="Transactions", adds="Lists of ledger lines, and moving one line to another account.",
                 sends="")

@@ -1,7 +1,7 @@
 """The bank plugin's unlink service: the undo of a payment unlinks its bank line.
 
-ERPNext removes a cancelled voucher from every bank transaction on cancel
-(`remove_from_bank_transaction`); a reconciliation match is not a ledger
+A reversed voucher leaves every bank transaction it was matched to; a
+reconciliation match is not a ledger
 entry, so the append-only ledger is untouched. The three payment reversals
 call this service in their approved commit. It deletes every bank line link
 of the reversed voucher's posting, unmatches each statement line left with

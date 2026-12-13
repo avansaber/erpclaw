@@ -268,7 +268,7 @@ SET_ITEM_PRICE = WriteContract(
     "Set one rate on one price list, making the list when the owner names a new one.",
     SetItemPrice, preview=preview_item_price, commit=commit_item_price,
     find_by_operation_key=item_price_by_key, read_set=read_set_item_price, amounts=(),
-    moves_money=True, no_date_reason={"en": "Setting a price list rate posts nothing."})
+    moves_money=False, no_date_reason={"en": "Setting a price list rate posts nothing."})
 
 
 # ---------- set_customer_price_list ----------

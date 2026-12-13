@@ -8,19 +8,21 @@ delivery date, and computes every figure.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import datetime as dt
 from datetime import date
 from decimal import Decimal
 import hashlib
 import json
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BeforeValidator, Field, WithJsonSchema
 from sqlalchemy import select
 
 from erpclaw_core import accounts, dimensions, ledger, masters
 from erpclaw_core import models as m
+from erpclaw_core.accounts import SPECIAL_LEAVES
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
@@ -36,7 +38,6 @@ from .suppliers import is_supplier_blocked as is_held, refuse_if_blocked
 NAME = "create_purchase_order"
 BOOK_LINE = "Nothing posts to the books: an order is a promise, not a debt."
 PLANNED_STOCK = "Buying into stock isn't available yet."
-SPECIAL_LEAVES = ("6810", "6820", "6900")
 
 
 def _no_float(value):
@@ -247,29 +248,81 @@ def _kept(value: str | None) -> str | None:
     return value.strip() if value and value.strip() else None
 
 
-def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
-    supplier = masters.find_supplier(ctx, inp.supplier)
+@dataclass(frozen=True)
+class CheckedLine:
+    """One order line after the order checks: its item, its expense account (a service line's) and its
+    warehouse (a stock line's), with the warning flag of a stock line that has none."""
+
+    item: dict
+    account: dict | None
+    warehouse_id: str | None
+    warehouse_name: str | None
+    warn_no_warehouse: bool
+
+
+def supplier_by_id(ctx: Ctx, supplier_id: str) -> dict:
+    """The order's supplier, read by id."""
+    found = ctx.conn.execute(select(m.party).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == supplier_id)).mappings().first()
+    if found is None:
+        raise Refusal("That supplier does not exist in this company.", "supplier_unknown")
+    return dict(found)
+
+
+def item_by_id(ctx: Ctx, item_id: str) -> dict:
+    """An order line's item, read by id."""
+    hit = ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id, m.item.c.id == item_id)).mappings().first()
+    if hit is None:
+        raise Refusal("That item does not exist in this company.", "item_unknown")
+    return dict(hit)
+
+
+def check_order(ctx: Ctx, supplier: dict, lines: Sequence, find_item: Callable[[int, Any], dict],
+                item_key: str = "item", line_check: Callable[[int, Any, dict], None] | None = None
+                ) -> list[CheckedLine]:
+    """The checks every new order runs, in this order: the supplier not on hold and in the books currency;
+    each line's item (`find_item(n, line)`) one that may be bought, then `line_check` when given; stock
+    switched on for a stock item; each line's account rule; each stock line's warehouse. A line carries
+    `account` and, where the owner may name one, `warehouse`."""
     if is_held(supplier, ctx.today):
         refuse_if_blocked(supplier, ctx.today, "no order can be made")
     currency = supplier.get("currency") or ctx.currency
     if currency != ctx.currency:
         raise Refusal(f"Orders in {currency} are not in ERPClaw yet.", "order_currency_unsupported")
     found = []
-    for n, line in enumerate(inp.lines):
-        try:
-            item = masters.find_item(ctx, line.item)
-        except Refusal as exc:
-            exc.data["field"] = f"lines.{n}.item"
-            raise
-        item_allows(ctx, item, "buy", field=f"lines.{n}.item")
+    for n, line in enumerate(lines):
+        item = find_item(n, line)
+        item_allows(ctx, item, "buy", field=f"lines.{n}.{item_key}")
+        if line_check is not None:
+            line_check(n, line, item)
         found.append(item)
     if any(item.get("kind") == "stock" for item in found) and "stock" not in enabled_plugins(ctx.conn):
         raise Refusal(PLANNED_STOCK, "planned", capability="planned.stock")
-    resolved = []
-    for n, (line, item) in enumerate(zip(inp.lines, found)):
+    checked = []
+    for n, (line, item) in enumerate(zip(lines, found)):
         account = check_line_account(ctx, item, line.account, f"lines.{n}.account")
         warehouse_id, warehouse_name, warn = resolve_line_warehouse(
-            ctx, item, line.warehouse, f"lines.{n}.warehouse")
+            ctx, item, getattr(line, "warehouse", None), f"lines.{n}.warehouse")
+        checked.append(CheckedLine(item, account, warehouse_id, warehouse_name, warn))
+    return checked
+
+
+def _named_item(ctx: Ctx, n: int, line: PurchaseOrderLineInput) -> dict:
+    """A card line's item by the owner's name, refused on the line's item field."""
+    try:
+        return masters.find_item(ctx, line.item)
+    except Refusal as exc:
+        exc.data["field"] = f"lines.{n}.item"
+        raise
+
+
+def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
+    supplier = masters.find_supplier(ctx, inp.supplier)
+    checked = check_order(ctx, supplier, inp.lines, lambda n, line: _named_item(ctx, n, line))
+    resolved = []
+    for n, (line, found) in enumerate(zip(inp.lines, checked)):
+        item = found.item
         discount = spelling = None
         if line.discount_percent is not None:
             discount, spelling = _check_discount(line.discount_percent, f"lines.{n}.discount_percent")
@@ -280,11 +333,11 @@ def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
         taxes = tuple(name.strip() for name in (line.taxes or []) if name.strip())
         resolved.append(ResolvedLine(
             item["id"], to_decimal(line.quantity), rate, discount, spelling,
-            account["id"] if account is not None else None,
+            found.account["id"] if found.account is not None else None,
             line.expected_date or inp.delivery_date,
             line.description.strip() if line.description else None,
             dict(line.dimensions) if line.dimensions else None, taxes, filled_rate,
-            line.expected_date is None, warehouse_id, warehouse_name, warn))
+            line.expected_date is None, found.warehouse_id, found.warehouse_name, found.warn_no_warehouse))
     return OrderRequest(supplier["id"], inp.delivery_date, tuple(resolved),
                         _kept(inp.terms_note), _kept(inp.delivery_note), _kept(inp.requester),
                         _kept(inp.supplier_ref))
@@ -354,22 +407,14 @@ def compute_order_tax(ctx: Ctx, lines: list[OrderTaxLine], order_date: date, cur
 
 
 def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
-    found = ctx.conn.execute(select(m.party).where(
-        m.party.c.company_id == ctx.company_id, m.party.c.id == request.supplier_id)).mappings().first()
-    if found is None:
-        raise Refusal("That supplier does not exist in this company.", "supplier_unknown")
-    supplier = dict(found)
+    supplier = supplier_by_id(ctx, request.supplier_id)
     order_date = ctx.today
     currency = ctx.currency
     planned = []
     rows = {("company", ctx.company_id), ("party", supplier["id"]),
             ("fiscal_period", ledger.find_period(ctx, order_date)["id"])}
     for n, line in enumerate(request.lines):
-        hit = ctx.conn.execute(select(m.item).where(
-            m.item.c.company_id == ctx.company_id, m.item.c.id == line.item_id)).mappings().first()
-        if hit is None:
-            raise Refusal("That item does not exist in this company.", "item_unknown")
-        item = dict(hit)
+        item = item_by_id(ctx, line.item_id)
         rows.add(("item", item["id"]))
         try:
             tags = dimensions.validate(ctx, line.dimensions)
@@ -405,6 +450,13 @@ def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
                      taxed.by_tax, sorted(rows))
 
 
+def warehouse_warnings(plan: OrderPlan) -> list[str]:
+    """One warning for each stock line with no warehouse, in line order."""
+    return [f"No warehouse is named for {line.item['name']}, and these books have no default "
+            "warehouse, so reorder proposals do not count this line."
+            for line in plan.lines if line.warn_no_warehouse]
+
+
 def preview_order(ctx: Ctx, request: OrderRequest) -> Preview:
     plan = plan_order(ctx, request)
     sh = Shown(ctx.currency)
@@ -436,10 +488,8 @@ def preview_order(ctx: Ctx, request: OrderRequest) -> Preview:
     if plan.supplier.get("payment_days") is not None:
         sh.line("Payment terms", f"{plan.supplier['payment_days']} days")
     sh.book(BOOK_LINE)
-    for line in plan.lines:
-        if line.warn_no_warehouse:
-            sh.warning(f"No warehouse is named for {line.item['name']}, and these books have no default "
-                       "warehouse, so reorder proposals do not count this line.")
+    for text in warehouse_warnings(plan):
+        sh.warning(text)
     for n, line in enumerate(plan.lines):
         if line.filled_rate:
             shown = fmt_rate(line.rate, ctx.currency).replace(",", "")
@@ -467,8 +517,10 @@ def _order_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, del
                   {"number": number, "total": str(total)}, [shown], sh.amounts)
 
 
-def commit_order(ctx: Ctx, request: OrderRequest, operation_key: str) -> Result:
-    plan = plan_order(ctx, request)
+def insert_order(ctx: Ctx, plan: OrderPlan, operation_key: str | None, import_ref: str | None = None) -> dict:
+    """Write a planned order as `submitted`, numbered from the PO series, with its lines. An order brought from
+    the old system keeps that system's number (`import_ref`) and is audited as an import."""
+    request = plan.request
     number = next_number(ctx, "PO", plan.order_date)
     oid = new_id()
     ctx.conn.execute(ot.purchase_order.insert().values(
@@ -477,7 +529,7 @@ def commit_order(ctx: Ctx, request: OrderRequest, operation_key: str) -> Result:
         untaxed=plan.untaxed, tax=plan.tax_total, total=plan.total,
         payment_days=plan.supplier.get("payment_days"), terms_note=request.terms_note,
         delivery_note=request.delivery_note, requester=request.requester, supplier_ref=request.supplier_ref,
-        status="submitted", revision=1, operation_key=operation_key, created_at=now()))
+        status="submitted", revision=1, operation_key=operation_key, created_at=now(), import_ref=import_ref))
     for n, (line, resolved) in enumerate(zip(plan.lines, request.lines), 1):
         ctx.conn.execute(ot.purchase_order_line.insert().values(
             id=new_id(), company_id=ctx.company_id, order_id=oid, currency=ctx.currency, line_no=n,
@@ -486,9 +538,19 @@ def commit_order(ctx: Ctx, request: OrderRequest, operation_key: str) -> Result:
             account_id=line.account["id"] if line.account is not None else None,
             warehouse_id=resolved.warehouse_id, expected_date=line.expected_date,
             dimension_set_id=dimensions.set_for(ctx, resolved.dimensions)))
-    audit(ctx, "create_purchase_order", "purchase_order", oid,
-          detail={"number": number, "total": str(plan.total)})
-    return _order_result(ctx, number, plan.supplier["name"], plan.total, request.delivery_date)
+    if import_ref is None:
+        audit(ctx, "create_purchase_order", "purchase_order", oid,
+              detail={"number": number, "total": str(plan.total)})
+    else:
+        audit(ctx, "import_purchase_order", "purchase_order", oid,
+              detail={"number": number, "total": str(plan.total), "import_ref": import_ref})
+    return {"id": oid, "number": number}
+
+
+def commit_order(ctx: Ctx, request: OrderRequest, operation_key: str) -> Result:
+    plan = plan_order(ctx, request)
+    made = insert_order(ctx, plan, operation_key)
+    return _order_result(ctx, made["number"], plan.supplier["name"], plan.total, request.delivery_date)
 
 
 def order_by_key(ctx: Ctx, key: str) -> Result | None:
@@ -519,7 +581,7 @@ CREATE_PURCHASE_ORDER = WriteContract(
     "Order goods or services from a supplier, for delivery later.",
     CreatePurchaseOrder, preview=preview, commit=commit, read_set=read_set,
     find_by_operation_key=order_by_key,
-    moves_money=True, amounts=("total",), planned=None)
+    moves_money=False, amounts=("total",), planned=None)
 
 CONTRACTS = [CREATE_PURCHASE_ORDER]
 

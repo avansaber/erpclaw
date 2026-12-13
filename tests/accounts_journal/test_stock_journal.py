@@ -3,8 +3,8 @@
 record_journal could post to 1300 Inventory
 directly, moving it away from the stock ledger. After such a line the stock
 on hand and 1300 differ and no stock action can bring them together; the
-year-end stock gate then fails. ERPNext refuses a journal line on a stock
-account ("can only be updated via Stock Transactions").
+year-end stock gate then fails. So a journal line on a stock account is
+refused: only a stock action moves it.
 
 Fix: record_journal refuses any line on an account of type stock with
 stock_account, naming the stock actions that may change it.

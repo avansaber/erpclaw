@@ -56,7 +56,8 @@ def reserved_code(said: str, field: str = "code") -> None:
 
 def bin_barcodes(ctx: Ctx, warehouse_id: str) -> list[dict]:
     """The barcodes of the warehouse's bins, by code: each code with its bin's id and code."""
-    rows = ctx.conn.execute(select(t.barcode.c.code, t.bin.c.id, t.bin.c.code.label("bin_code")).join(
+    rows = ctx.conn.execute(select(t.barcode.c.code, t.barcode.c.created_at, t.bin.c.id,
+                                   t.bin.c.code.label("bin_code")).join(
         t.bin, (t.bin.c.company_id == t.barcode.c.company_id) & (t.bin.c.id == t.barcode.c.bin_id)).where(
         t.barcode.c.company_id == ctx.company_id, t.bin.c.warehouse_id == warehouse_id)).mappings()
     return sorted((dict(r) for r in rows), key=lambda r: r["code"])
@@ -69,6 +70,16 @@ def _by_barcode(ctx: Ctx, rows: list[dict], said: str) -> list[dict]:
     return [r for r in rows if bin_id is not None and r["id"] == bin_id]
 
 
+def _match_bin(ctx: Ctx, rows: list[dict], said: str) -> list[dict]:
+    """The bins of one warehouse a said code names, in the one match order every bin field reads: the stored code
+    exactly, else the codes that are the same text but for case and spacing, else the bin whose barcode is this
+    code exactly. One bin is a match; none or several name no bin."""
+    hit = [r for r in rows if r["code"] == said] or [r for r in rows if same_text(r["code"], said)]
+    if not hit:
+        hit = _by_barcode(ctx, rows, said)
+    return hit
+
+
 def find_bin(ctx: Ctx, warehouse_id: str, code: str) -> dict:
     """The warehouse's bin with this code: the stored code exactly, else the one code that is the same text but for
     case and spacing, else the bin of the warehouse whose barcode is this code exactly. None is refused as
@@ -76,15 +87,40 @@ def find_bin(ctx: Ctx, warehouse_id: str, code: str) -> dict:
     wh = s.warehouse(ctx, warehouse_id)
     said = _code(code)
     rows = _bins(ctx, warehouse_id)
-    hit = [r for r in rows if r["code"] == said] or [r for r in rows if same_text(r["code"], said)]
-    if not hit:
-        hit = _by_barcode(ctx, rows, said)
+    hit = _match_bin(ctx, rows, said)
     if len(hit) == 1:
         return {**hit[0], "warehouse_name": wh["name"]}
     codes = [r["code"] for r in rows]
     known = f" Its bins are {', '.join(codes)}." if codes else " It has no bins yet."
     raise Refusal(f"{wh['name']} has no bin {said}.{known}", "bin_unknown", options=codes, bin=said,
                   warehouse=wh["name"])
+
+
+def _label_code(ctx: Ctx, rows: list[dict], found: dict, barcodes: list[str]) -> str:
+    """The code a label of this bin prints: the first of its barcodes, first added first, that the bin lookup
+    reads back to this same bin, else the bin's own code. A barcode the lookup reads to another bin, or cannot
+    read at all, is skipped, so a scan of the label in a bin field finds the bin it was printed for."""
+    for code in barcodes:
+        hit = _match_bin(ctx, rows, code)
+        if len(hit) == 1 and hit[0]["id"] == found["id"]:
+            return code
+    return found["code"]
+
+
+def warehouse_bins(ctx: Ctx, warehouse_id: str) -> dict:
+    """Every bin of a warehouse, by code, each with its barcodes first added first and the code its label prints.
+    An unknown warehouse is refused as the other bin reads refuse it."""
+    wh = s.warehouse(ctx, warehouse_id)
+    rows = _bins(ctx, warehouse_id)
+    by_bin: dict[str, list[dict]] = {}
+    for row in bin_barcodes(ctx, warehouse_id):
+        by_bin.setdefault(row["id"], []).append(row)
+    bins = []
+    for found in rows:
+        codes = [r["code"] for r in sorted(by_bin.get(found["id"], []), key=lambda r: (r["created_at"], r["code"]))]
+        bins.append({"bin": found["id"], "code": found["code"], "kind": found["kind"], "active": found["active"],
+                     "barcodes": codes, "label_code": _label_code(ctx, rows, found, codes)})
+    return {"warehouse": wh["id"], "warehouse_name": wh["name"], "bins": bins}
 
 
 def _bin(ctx: Ctx, warehouse_id: str, bin_id: str) -> dict:
@@ -485,6 +521,29 @@ def change_bin_fn(ctx: Ctx, inp: ChangeBinIn) -> dict:
     return _changed(change_bin(ctx, inp.warehouse, inp.bin, inp.code, inp.active))
 
 
+class WarehouseBinsIn(ServiceModel):
+    warehouse: str
+
+
+class WarehouseBin(ServiceModel):
+    bin: str
+    code: str
+    kind: str
+    active: bool
+    barcodes: list[str]
+    label_code: str
+
+
+class WarehouseBinsOut(ServiceModel):
+    warehouse: str
+    warehouse_name: str
+    bins: list[WarehouseBin]
+
+
+def warehouse_bins_fn(ctx: Ctx, inp: WarehouseBinsIn) -> dict:
+    return warehouse_bins(ctx, inp.warehouse)
+
+
 SERVICES = [
     Service("find_bin", "read", FindBinIn, BinOut, find_bin_fn),
     Service("bin_quantities", "read", BinQuantitiesIn, BinQuantitiesOut, bin_quantities_fn),
@@ -494,5 +553,6 @@ SERVICES = [
     Service("make_bin", "write", MakeBinIn, MakeBinOut, make_bin_fn),
     Service("preview_change_bin", "read", ChangeBinIn, PreviewChangeBinOut, preview_change_bin_fn),
     Service("change_bin", "write", ChangeBinIn, ChangedBin, change_bin_fn),
+    Service("warehouse_bins", "read", WarehouseBinsIn, WarehouseBinsOut, warehouse_bins_fn),
 ]
 CONTRACTS: list = []

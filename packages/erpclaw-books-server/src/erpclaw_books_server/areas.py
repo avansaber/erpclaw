@@ -25,7 +25,7 @@ from . import held
 
 #: Always in the list when the door offers them: the wide read, the read of
 #: one figure, and the path "it is not there, a plugin adds it".
-CORE = ("get_report", "get_metric", "switch_on_plugin", "list_plugins")
+CORE = ("get_report", "get_metric", "switch_on_plugin", "switch_off_plugin", "list_plugins")
 
 
 def _declared_areas() -> dict[str, tuple[str, int]]:

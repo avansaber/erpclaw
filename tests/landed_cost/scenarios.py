@@ -42,4 +42,11 @@ def add_landed_cost(request, engine):
             f"Spread 60.00 of freight over {receipt}.")
 
 
-MONEY_SCENARIOS = {"add_landed_cost": add_landed_cost}
+def reverse_landed_cost(request, engine):
+    args, _ = add_landed_cost(request, engine)
+    landed = _run(engine, "add_landed_cost", args)
+    number = landed.data["number"]
+    return {"landed_cost": number}, f"Reverse the landed cost {number}."
+
+
+MONEY_SCENARIOS = {"add_landed_cost": add_landed_cost, "reverse_landed_cost": reverse_landed_cost}

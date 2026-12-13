@@ -44,8 +44,9 @@ def test_restore_then_branch_upgrade_keeps_rows_and_adds_tables(engine, tmp_path
             assert after[name] == []
             assert restored.dialect.name == "postgresql"
         with restored.connect() as conn:
+            # The branch's head: the revisions after the base make no table.
             assert conn.execute(text(
-                "SELECT count(*) FROM alembic_version WHERE version_num = 'payments_0001'")).scalar_one() == 1
+                "SELECT count(*) FROM alembic_version WHERE version_num = 'payments_0004'")).scalar_one() == 1
     finally:
         restored.dispose()
     assert snapshot(engine) == before

@@ -8,6 +8,7 @@ the action's own `find_by_operation_key` returns. Made-up books only.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -41,7 +42,11 @@ SCENARIOS = {**_scenario_data("NO_MONEY_SCENARIOS"), **_scenario_data("MONEY_SCE
 
 
 def _key_for(tag: str) -> str:
+    """A key that names its tag, or for a tag too long for the 36-character key, one made from the tag's digest:
+    unique to the tag either way, so a leak of it is still found."""
     key = f"key-{tag.replace('_', '-')}"
+    if len(key) > 36:
+        key = "key-" + hashlib.sha256(tag.encode()).hexdigest()[:32]
     assert len(key) <= 36, key
     return key
 

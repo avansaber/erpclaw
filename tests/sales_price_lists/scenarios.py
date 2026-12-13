@@ -25,6 +25,7 @@ def set_customer_price_list(request, engine):
             "Link Hooli to the Wholesale price list.")
 
 
-MONEY_SCENARIOS = {"set_item_price": set_item_price}
+NO_MONEY_SCENARIOS = {"set_item_price": set_item_price,
+                        "set_customer_price_list": set_customer_price_list}
 
-NO_MONEY_SCENARIOS = {"set_customer_price_list": set_customer_price_list}
+NO_MONEY_UPDATES = {"set_item_price": {"sales_price_list": None, "sales_item_price": None}}

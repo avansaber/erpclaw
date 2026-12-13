@@ -1,0 +1,104 @@
+diff --git a/packages/cli/src/commands/handlers/run.ts b/packages/cli/src/commands/handlers/run.ts
+index a018101648..609492d917 100644
+--- a/packages/cli/src/commands/handlers/run.ts
++++ b/packages/cli/src/commands/handlers/run.ts
+@@ -6,6 +6,8 @@ import { ServerConnection } from "../../services/server-connection"
+ export default Runtime.handler(Commands.commands.run, (input) =>
+   Effect.gen(function* () {
+     const { reportRunError, runNonInteractive } = yield* Effect.promise(() => import("../../run/run"))
++    // ERPClaw: the private server that a run starts inherits this, and shows no form (core/src/mcp/client.ts).
++    process.env.ERPCLAW_RUN_SHOWS_NO_FORM = "1"
+     // A one-off run uses the background service when it is already up, but never leaves a new one running.
+     const server = yield* ServerConnection.resolve({ autostart: false }).pipe(
+       Effect.tapError((error) => Effect.logError("run could not resolve its server", { cause: error })),
+diff --git a/packages/cli/src/run/noninteractive.ts b/packages/cli/src/run/noninteractive.ts
+index 2fd2d686be..b7181bafa5 100644
+--- a/packages/cli/src/run/noninteractive.ts
++++ b/packages/cli/src/run/noninteractive.ts
+@@ -1,5 +1,4 @@
+ import {
+-  ClientError,
+   type EventSubscribeOutput,
+   type ExperimentalJobListOutput,
+   type FormInfo,
+@@ -183,13 +182,9 @@ export async function runNonInteractivePrompt(input: Input) {
+   const background = async () => {
+     const since = (await state.admission)?.time.created
+     if (since === undefined) return undefined
+-    const jobs = await input.client.experimental.job
+-      .list({ sessionID: input.sessionID, descendants: true })
+-      .catch((error) => {
+-        // Servers older than the job list endpoint answer 404 with no JSON body; they have no jobs to report.
+-        if (error instanceof ClientError && error.reason === "UnsupportedContentType") return []
+-        throw error
+-      })
++    // ERPClaw: the allow list refuses the job list in every mode (its check `route`), and the erpclaw agent starts
++    // no background job, so the run reads none; the inbox and the running sessions below still hold the run.
++    const jobs: Job[] = []
+     const running = jobs.filter((job) => job.time.started >= since)
+     running.forEach((job) => {
+       state.jobSessions.add(job.sessionID)
+@@ -301,6 +296,8 @@ export async function runNonInteractivePrompt(input: Input) {
+     }
+     state.phase = "settled"
+     await render.reconcile(settled.messages)
++    // ERPClaw: a books card waits for the person on its page; the run says where to answer it.
++    for (const link of booksCardLinks(settled.messages)) process.stdout.write(`${BOOKS_CARD_LINK_LINE} ${link}` + EOL)
+     const error = finalError(settled, state)
+     if (!error) return
+     process.exitCode = 1
+@@ -311,6 +308,39 @@ export async function runNonInteractivePrompt(input: Input) {
+   }
+ }
+ 
++// ERPClaw: the line before the link of a books card that waits for the person who asked.
++export const BOOKS_CARD_LINK_LINE = "The card waits for you. Answer it on its page:"
++
++/**
++ * ERPClaw: the page links of the books cards of this run that wait for the person who asked: the books server's
++ * result `{"kind": "card_waits", "waits_for": "you", "link": ...}` of a completed tool call, read by its fields only.
++ * The run's own server shows no card form, so the books server answers this way and the card waits on its page.
++ */
++export function booksCardLinks(messages: ReadonlyArray<unknown>): string[] {
++  const links: string[] = []
++  const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null
++  for (const message of messages) {
++    if (!record(message) || !Array.isArray(message.content)) continue
++    for (const part of message.content) {
++      if (!record(part) || part.type !== "tool" || !record(part.state)) continue
++      if (part.state.status !== "completed" || !Array.isArray(part.state.content)) continue
++      for (const item of part.state.content) {
++        if (!record(item) || item.type !== "text" || typeof item.text !== "string") continue
++        let result: unknown
++        try {
++          result = JSON.parse(item.text)
++        } catch {
++          continue
++        }
++        if (!record(result) || result.kind !== "card_waits" || result.waits_for !== "you") continue
++        if (typeof result.link !== "string" || !/^https?:\/\//.test(result.link)) continue
++        if (!links.includes(result.link)) links.push(result.link)
++      }
++    }
++  }
++  return links
++}
++
+ /** The run's exit code comes from here alone: the first stored idle marker after this run's prompt. */
+ function finalError(
+   run: { found: boolean; messages: SessionMessageInfo[]; background: boolean },
+diff --git a/packages/core/src/mcp/client.ts b/packages/core/src/mcp/client.ts
+index 74224e43fb..eca1f6b0c6 100644
+--- a/packages/core/src/mcp/client.ts
++++ b/packages/core/src/mcp/client.ts
+@@ -303,7 +303,9 @@ export interface ConnectOptions {
+ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
+   const server = options.server
+   const config = options.config
+-  const elicitation = options.elicitation
++  // ERPClaw: the private server of one `erpclaw run` shows no form, so it announces none: a books card then waits
++  // for the person on its page, and the run prints its link (cli/src/run/noninteractive.ts).
++  const elicitation = process.env.ERPCLAW_RUN_SHOWS_NO_FORM === "1" ? undefined : options.elicitation
+   // The SDK takes list-changed handlers at construction, but consumers register after connect. On a
+   // modern connection the SDK opens the subscriptions/listen stream behind these itself.
+   const timeout: (typeof ConfigMCP.Server.Type)["timeout"] =

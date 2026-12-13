@@ -31,10 +31,10 @@ def test_tool_schema_names_warehouse_and_date():
     assert parameters["properties"]["date"]["description"]
 
 
-def test_contract_moves_money_and_posts_no_amount():
+def test_contract_moves_no_money_and_posts_no_amount():
     assert plans.CONTRACT.effect == "write"
     assert plans.CONTRACT.plugin == "stock"
-    assert plans.CONTRACT.moves_money is True
+    assert plans.CONTRACT.moves_money is False
     assert plans.CONTRACT.amounts == ()
     assert plans.CONTRACT.planned is None
 
@@ -103,8 +103,8 @@ def _scenarios():
     return module
 
 
-def test_scenarios_offer_the_write_as_money():
+def test_scenarios_offer_the_write_as_no_money():
     module = _scenarios()
-    assert set(module.MONEY_SCENARIOS) == {"plan_stock_count"}
-    assert getattr(module, "NO_MONEY_SCENARIOS", {}) == {}
+    assert set(module.NO_MONEY_SCENARIOS) == {"plan_stock_count"}
+    assert getattr(module, "MONEY_SCENARIOS", {}) == {}
 

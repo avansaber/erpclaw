@@ -60,8 +60,8 @@ class EstimateItem(Input):
     quantity: Quantity = Field(description="How many, exactly as the owner said.")
     rate: Rate | None = Field(
         default=None,
-        description=("The unit price the owner said, as decimal text, e.g. 120.00. "
-                     "Leave out only when the owner named no price."))
+        description=("Only when the owner said a price: that unit price, as decimal text, "
+                     "e.g. 120.00. Else leave it out; the item's own price is used."))
 
 
 class CreateEstimate(Input):
@@ -334,13 +334,13 @@ CREATE_ESTIMATE = WriteContract(
     "Quote a customer for items, valid for a time. "
     "Do not ask for confirmation yourself.", CreateEstimate,
     preview=preview_create, commit=commit_create, find_by_operation_key=create_by_key,
-    read_set=read_set_create, amounts=("total",), moves_money=True,
+    read_set=read_set_create, amounts=("total",), moves_money=False,
     no_date_reason={"en": "Quotes are priced and dated today."})
 CHANGE_ESTIMATE = WriteContract(
     "change_estimate", "sales_quotes", "write",
     "Change an open quote by its number.", ChangeEstimate,
     preview=preview_change, commit=commit_change, find_by_operation_key=change_by_key,
-    read_set=read_set_change, amounts=("total",), moves_money=True,
+    read_set=read_set_change, amounts=("total",), moves_money=False,
     no_date_reason={"en": "Quotes are priced and dated today."})
 LIST_ESTIMATES = Contract(
     "list_estimates", "sales_quotes", "read",
@@ -424,6 +424,9 @@ class GetEstimateOut(ServiceModel):
 class MarkOrderedIn(ServiceModel):
     estimate_id: str = Field(description="The estimate id.")
     invoice_id: str = Field(description="The invoice it converts to, kept exactly as given.")
+    deposit_held: bool = Field(default=False, description=(
+        "True when the invoice takes off a deposit that stands on the quote: the quote then converts after "
+        "its validity date, so the deposit never strands."))
 
 
 class MarkOrderedOut(ServiceModel):
@@ -452,7 +455,7 @@ def mark_ordered(ctx: Ctx, inp: MarkOrderedIn) -> dict:
                       "estimate_ordered")
     if est["status"] != "open":
         raise Refusal(f"{est['number']} is lost, so it can't be ordered.", "estimate_not_open")
-    if est["valid_till"] < ctx.today:
+    if est["valid_till"] < ctx.today and not inp.deposit_held:
         raise Refusal(s.EXPIRED_TEXT, "estimate_expired")
     out = s.mark_ordered_flip(ctx, est, inp.invoice_id)
     return {"id": out["id"], "number": out["number"], "status": out["status"],

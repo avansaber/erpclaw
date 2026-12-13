@@ -434,11 +434,11 @@ def test_read_set_names_the_rows_the_card_depends_on(engine):
         assert "fiscal_period" in [table for table, _ in rows]
 
 
-def test_contract_moves_money_declares_total_and_sits_in_its_area(engine):
+def test_contract_moves_no_money_declares_total_and_sits_in_its_area(engine):
     from erpclaw_purchases import MANIFEST
 
     contract = orders.CREATE_PURCHASE_ORDER
-    assert contract.moves_money is True
+    assert contract.moves_money is False
     assert contract.amounts == ("total",)
     assert contract.planned is None
     assert orders.CONTRACTS == [contract]

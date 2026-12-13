@@ -42,7 +42,7 @@ def server_url() -> str:
 
 def default_tests_dir() -> str | None:
     """The folder of recorded trials, from the environment variable only."""
-    return os.environ.get("ERPCLAW_OWNERTESTS") or None
+    return os.environ.get("ERPCLAW_ACCEPTANCE_TESTS") or None
 
 
 def _check_name(name: str) -> str:

@@ -29,7 +29,7 @@ from .metrics import Metric, MetricResult, MetricRow, render
 from .periods import Period, fiscal_year_bounds, fiscal_year_of, period_for
 from .manifest import PUBLISHER, Capabilities, Manifest, Source
 from .core_declarations import ACCOUNT_ROLES, AREAS, OWED_SOURCES, POSTING_TYPES, RIGHTS, SERIES, SERVICES, TOOL_AREAS
-from .plugin_switch import LIST_PLUGINS, SWITCH_ON_PLUGIN, _check_can_enable
+from .plugin_switch import LIST_PLUGINS, SWITCH_OFF_PLUGIN, SWITCH_ON_PLUGIN, _check_can_enable
 from .plugins import REGISTRY, Plugin, call_service, enable_plugin, enabled_plugins
 from .textkey import text_key
 from .profit import PROFIT
@@ -38,7 +38,7 @@ from .dimension_contracts import (ADD_DIMENSION_KIND, ADD_DIMENSION_VALUE, FREEZ
 from .units import ADD_UNIT, SET_ITEM_UNITS
 # The company, item and party actions live in their own modules; core re-exports every moved
 # name here, so no import elsewhere changes.
-from .company_contracts import (SET_UP_COMPANY, SET_COMPANY_PROFILE, SETUP, SET_UP_ALREADY, READY,
+from .company_contracts import (GET_COMPANY_PROFILE, SET_UP_COMPANY, SET_COMPANY_PROFILE, SETUP, SET_UP_ALREADY, READY,
                                 DATE_ORDER_CHOICES, DATE_ORDER_LINE, SetUpCompany, _default_time_zone,
                                 _setup_currencies, _setup_plan, _year_text, preview_set_up, read_set_set_up,
                                 commit_set_up, SetCompanyProfile, PROFILE_COLUMNS, _profile_plan,
@@ -117,7 +117,8 @@ def payables(ctx: Ctx, period: Period, supplier: str | None, city: str | None) -
                       capability="planned.metric.payables")
     from .money import MINOR_UNITS
     from .payable_tables import supplier_payable as item, supplier_payment as payment, supplier_payment_allocation as alloc
-    from .payables import BILL, DELIVERY, OPENING, REVERSAL, item_sources, payable_sources
+    from .payables import BILL, CREDITS_READ, DELIVERY, OPENING, REVERSAL, item_sources
+    from .plugins import owed_sources
 
     end = min(period.end, ctx.today)
     period = Period(period.start, end, period.phrase)
@@ -173,10 +174,13 @@ def payables(ctx: Ctx, period: Period, supplier: str | None, city: str | None) -
     for row in ctx.conn.execute(payments):
         balances[by_item[row.payable_id]] -= minor(row.functional_amount)
     # A supplier credit lowers only the item's outstanding, which the sums above do not read: take the credit
-    # postings off too. A credit source is a declared payable source that opens no item and is no payment; a
-    # reversal is left out, since reversed postings are already left out above. Core tables only.
-    credit_types = [t for t in payable_sources()
-                    if t not in item_sources() and t != "supplier_payment" and not t.endswith(REVERSAL)]
+    # postings off too. A credit source is a declared payable source of a plugin that offers the payable credits
+    # read, that opens no item and is no payment; a reversal is left out, since reversed postings are already left
+    # out above. A source of another plugin (an exchange revaluation) moves the books value of what is owed, not
+    # the items, so it stays out. Core tables only.
+    credit_types = [d.voucher_type for owner, d in owed_sources("payable")
+                    if f"{owner}.{CREDITS_READ}" in REGISTRY.services and d.voucher_type not in item_sources()
+                    and d.voucher_type != "supplier_payment" and not d.voucher_type.endswith(REVERSAL)]
     if credit_types:
         entry, account = m.ledger_entry, m.account
         credit_post = posting.alias("supplier_credit_posting")
@@ -396,10 +400,6 @@ def _run_metric(ctx: Ctx, inp: GetMetric) -> Result:
 
 # The owner-facing wording that core says itself. Core keeps it here, by key, and reads no other
 # package's table.
-INTENT_PATTERNS = {
-    "receipt_intent_pattern": r"(?:^| )(?:receive|receiving)(?= |$)|(?:^| )record(?= |$).*(?:^| )(?:goods received|stock receipt|delivery)(?= |$)|(?:^| )(?:goods|stock) +in(?= |$)|(?:^| )into +stock(?= |$)",
-    "invoice_send_intent_pattern": r"(?:^| )(?:send|email)(?= |$).*(?:^| )invoice(?= |$)|(?:^| )invoice(?= |$).*(?:^| )(?:send|email)(?= |$)",
-}
 
 TEXT = {"en": {
     "customer_count_reply": "Customer counts are not in ERPClaw yet.",
@@ -683,6 +683,44 @@ def commit_resend_message(ctx: Ctx, inp: ResendMessage, key: str) -> Result:
     return Result("The message is queued to send again.", {"message": inp.message, "status": "queued"})
 
 
+class ListMessages(Input):
+    page: int = Field(default=1, ge=1, le=1000000,
+                      description="Page number requested by the owner; the first page is 1.")
+
+
+MESSAGE_PAGE_SIZE = 25
+
+
+def list_messages(ctx: Ctx, inp: ListMessages) -> Result:
+    """Recent messages of these books, newest first: the recipient, the subject, the state and the
+    owner words for the row. No message body is read out; sending again stays the resend card's alone."""
+    total = ctx.conn.execute(select(func.count()).select_from(m.outbox).where(
+        m.outbox.c.company_id == ctx.company_id)).scalar_one()
+    # Only the listed columns are read: the body stays in its row.
+    rows = [dict(r) for r in ctx.conn.execute(select(
+        m.outbox.c.id, m.outbox.c.recipient, m.outbox.c.subject, m.outbox.c.status,
+        m.outbox.c.detail, m.outbox.c.accepted_at).where(
+        m.outbox.c.company_id == ctx.company_id).order_by(m.outbox.c.created_at.desc(),
+        m.outbox.c.id.desc()).offset((inp.page - 1) * MESSAGE_PAGE_SIZE)
+        .limit(MESSAGE_PAGE_SIZE)).mappings()]
+    messages = [{"id": r["id"], "recipient": r["recipient"], "subject": r["subject"],
+                 "status": r["status"], "state": r["status"], "text": outbox.owner_text(r)}
+                for r in rows]
+    lines = []
+    if total == 0:
+        lines.append("There are no messages yet.")
+    elif not rows:
+        lines.append(f"There are no messages on page {inp.page}.")
+    else:
+        lines.append(f"Messages, page {inp.page}:")
+    lines.append(f"Total messages: {total}.")
+    for message in messages:
+        lines.append(f"{message['recipient']}: {message['subject']} — {message['text']}")
+    if inp.page * MESSAGE_PAGE_SIZE < total:
+        lines.append(f"Ask for page {inp.page + 1} to see more.")
+    return Result("\n".join(lines), {"count": total, "page": inp.page, "messages": messages})
+
+
 def find_resend_message(ctx: Ctx, key: str) -> Result | None:
     outcome, card = m.operation_outcome, m.approval
     raw = ctx.conn.execute(select(outcome.c.result_json).join(card, card.c.id == outcome.c.approval_id).where(
@@ -823,12 +861,15 @@ MANIFEST = Manifest(
     depends={}, conflicts=[], owned_tables=[],  # core's tables carry the "core" owner mark (models.py)
     contracts={"get_metric": "read", "list_customers": "read", "list_suppliers": "read", "list_items": "read",
                "set_up_company": "write", "consent_hosted_model": "write", "set_company_profile": "write",
+               "get_company_profile": "read",
                "set_company_logo": "write",
                "add_customer": "write", "add_supplier": "write",
                "add_cash_account": "write", "add_item": "write", "change_customer": "write",
-               "change_supplier": "write", "change_item": "write", "resend_message": "write", "add_person": "write",
+               "change_supplier": "write", "change_item": "write", "resend_message": "write",
+               "list_messages": "read", "add_person": "write",
                supplier_reversal.NAME: "write", opening_position.NAME: "write", "pay_supplier": "write",
-               "switch_on_plugin": "write", "list_plugins": "read", "add_dimension_kind": "write",
+               "switch_on_plugin": "write", "switch_off_plugin": "write", "list_plugins": "read",
+               "add_dimension_kind": "write",
                "add_dimension_value": "write", "freeze_dimension_value": "write", "list_dimensions": "read",
                "list_tagged_lines": "read", "add_unit": "write", "set_item_units": "write"},
     calls=[], slots={},
@@ -858,6 +899,7 @@ PLUGIN = Plugin(
                              no_date_reason={"en": "Choosing a hosted model posts nothing."}),
                SET_UP_COMPANY,
                SET_COMPANY_PROFILE,
+               GET_COMPANY_PROFILE,
                SET_COMPANY_LOGO,
                ADD_CUSTOMER,
                ADD_SUPPLIER,
@@ -879,6 +921,12 @@ PLUGIN = Plugin(
                              planned=outbox.PLANNED,
                              plain="send a message again", planned_name="sending a message again", moves_money=False,
                              no_date_reason={"en": "Sending a message again posts nothing to the books."}),
+               Contract("list_messages", "core", "read",
+                        "List recent messages from these books with their state: waiting to send, "
+                        "sending, written to the mail folder, handed to the mail server, unknown, or "
+                        "not sent, with the reason where there is one. No message body is shown.",
+                        ListMessages, run=list_messages,
+                        plain="list messages", planned_name="listing messages"),
                WriteContract(supplier_reversal.NAME, "core", "write",
                              "Reverse a stored supplier payment by its number, reopening its settled deliveries.",
                              ReverseSupplierPaymentInput, preview=preview_supplier_reversal,
@@ -887,7 +935,7 @@ PLUGIN = Plugin(
                              planned=None,
                              plain="reverse supplier payments", moves_money=True, amounts=("amount", "reopened")),
                opening_position.CONTRACT,
-               administration.ADD_PERSON, SWITCH_ON_PLUGIN, LIST_PLUGINS,
+               administration.ADD_PERSON, SWITCH_ON_PLUGIN, SWITCH_OFF_PLUGIN, LIST_PLUGINS,
                WriteContract("pay_supplier", "core", "write",
                              "Pay a supplier from an account, with the owner's approval before saving.",
                              PaySupplierInput, preview=preview_pay_supplier, commit=commit_pay_supplier,

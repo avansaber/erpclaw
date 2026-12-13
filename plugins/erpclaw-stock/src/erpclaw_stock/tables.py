@@ -564,6 +564,9 @@ landed_cost_line = Table(
     Column("share", MoneyText, nullable=False),
     Column("on_hand_share", MoneyText, nullable=False),
     Column("sold_share", MoneyText, nullable=False),
+    # how many reversed landed costs already covered the receipt entry when this line was added: one live
+    # landed cost a receipt line, and a corrected one after each reversal
+    Column("round", Integer, nullable=False, server_default="0"),
     ForeignKeyConstraint(["company_id", "landed_cost_id"], ["stock_landed_cost.company_id", "stock_landed_cost.id"],
                          name="fk_stock_landed_cost_line_landed_cost"),
     ForeignKeyConstraint(["company_id", "receipt_entry_id"],
@@ -574,7 +577,7 @@ landed_cost_line = Table(
     ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
                          name="fk_stock_landed_cost_line_warehouse"),
     UniqueConstraint("company_id", "id", name="uq_stock_landed_cost_line_company_id"),
-    UniqueConstraint("receipt_entry_id", name="uq_stock_landed_cost_line_receipt_entry"),
+    UniqueConstraint("receipt_entry_id", "round", name="uq_stock_landed_cost_line_receipt_entry"),
     UniqueConstraint("landed_cost_id", "line_no", name="uq_stock_landed_cost_line_number"),
     CheckConstraint("line_no > 0", name="ck_stock_landed_cost_line_number"),
     CheckConstraint(qty_check("received_qty"), name="ck_stock_landed_cost_line_received_qty"),
@@ -582,6 +585,23 @@ landed_cost_line = Table(
     *_value("stock_landed_cost_line", "share"),
     *_value("stock_landed_cost_line", "on_hand_share"),
     *_value("stock_landed_cost_line", "sold_share"),
+)
+
+# A landed cost's reversal: the mark that it was taken back, once. The landed cost and its lines stay as
+# they were; the stock mirrors and the posting's reversal carry the figures.
+landed_cost_reversal = Table(
+    "stock_landed_cost_reversal", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("landed_cost_id", String(36), nullable=False),
+    Column("posting_date", Date, nullable=False),
+    Column("operation_key", String(36), nullable=False),
+    Column("created_by", String(100), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "landed_cost_id"], ["stock_landed_cost.company_id", "stock_landed_cost.id"],
+                         name="fk_stock_landed_cost_reversal_landed_cost"),
+    UniqueConstraint("landed_cost_id", name="uq_stock_landed_cost_reversal_landed_cost"),
+    UniqueConstraint("operation_key", name="uq_stock_landed_cost_reversal_operation_key"),
 )
 
 # Bins: named places inside a warehouse. The code is unique in its warehouse; the kind names what the
@@ -626,7 +646,7 @@ bin_stock = Table(
 TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received, lot, serial,
           request, request_line, move, count_plan, count_line, barcode, category, category_item,
           reservation, reservation_use, reservation_release, landed_cost, landed_cost_line,
-          bin, bin_stock)
+          bin, bin_stock, landed_cost_reversal)
 for _table in TABLES:
     _table.info["owner"] = "stock"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges

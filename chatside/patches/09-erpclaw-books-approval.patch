@@ -20,7 +20,7 @@ index 0000000000..fd2a1e9db7
 +} from "./books-approval"
 +
 +const ORIGIN = "http://127.0.0.1:8001"
-+const TOKEN = "test-token-t468"
++const TOKEN = "test-token"
 +const BOOKS_URL = `${ORIGIN}/a/${TOKEN}`
 +
 +function booksForm(): FormInfo {

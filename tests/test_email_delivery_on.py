@@ -71,7 +71,7 @@ def _mail_to(name):
 
 
 def test_approved_email_card_is_delivered_in_eval_books_while_resend_stays_planned(monkeypatch):
-    assert RELEASED[2][1] == "Core"  # this release keeps sending again planned
+    assert RELEASED[2] == "Core"  # this release keeps sending again planned
     eng, owner = _make_eval_books(monkeypatch)
     try:
         _, posted = _play(eng, owner, "create_invoice",

@@ -63,19 +63,21 @@ def make_due_invoices(request, engine):
 
 
 NO_MONEY_SCENARIOS = {
+    "create_recurring_invoice": create_recurring_invoice,
+    "change_recurring_invoice": change_recurring_invoice,
     "pause_recurring_invoice": pause_recurring_invoice,
     "resume_recurring_invoice": resume_recurring_invoice,
     "end_recurring_invoice": end_recurring_invoice,
     "skip_recurring_run": skip_recurring_run,
 }
 
-MONEY_SCENARIOS = {"create_recurring_invoice": create_recurring_invoice,
-                   "change_recurring_invoice": change_recurring_invoice,
-                   "make_due_invoices": make_due_invoices}
+MONEY_SCENARIOS = {"make_due_invoices": make_due_invoices}
 
 # Non-money columns the state-only writes change on the schedule row (like
 # change_item's name): pausing, resuming and ending move no amount.
 NO_MONEY_UPDATES = {
+    "create_recurring_invoice": {"sales_recurring": None, "sales_recurring_line": None},
+    "change_recurring_invoice": {"sales_recurring": None, "sales_recurring_line": None},
     "pause_recurring_invoice": {"sales_recurring": ("state", "update_operation_key")},
     "resume_recurring_invoice": {"sales_recurring": ("state", "update_operation_key")},
     "end_recurring_invoice": {"sales_recurring": ("state", "update_operation_key")},

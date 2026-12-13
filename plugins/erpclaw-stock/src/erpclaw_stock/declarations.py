@@ -10,7 +10,8 @@ VOUCHER_TYPES = ["stock_landed_cost"]
 
 POSTING_TYPES = {
     "stock_landed_cost": PostingType(
-        moves="protected", label="a landed cost", undo="post a journal entry that moves it back"),
+        moves="protected", label="a landed cost", undo="reverse the landed cost",
+        undo_action="reverse_landed_cost"),
 }
 
 DECLARES = {

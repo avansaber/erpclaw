@@ -75,9 +75,13 @@ def test_books_with_stock_and_barcodes_upgrade_through_stock_0007(engine):
     assert before["stock_voucher"] and before["stock_voucher_line"]
     assert all(row["item_id"] is not None for row in before["stock_barcode"])
     with engine.begin() as conn:
-        upgrade(conn, "stock@head")
+        upgrade(conn, "stock_0007")
     with engine.connect() as conn:
         assert "stock_0007" in applied_revisions(conn)
+    with engine.begin() as conn:
+        upgrade(conn, "stock@head")
+    with engine.connect() as conn:
+        assert "stock_0008" in applied_revisions(conn)
     after = snapshot(engine)
     for name, rows in before.items():
         if name in ("alembic_version", "plugin_install"):

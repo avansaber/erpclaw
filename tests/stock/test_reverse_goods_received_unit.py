@@ -253,7 +253,7 @@ def test_original_stock_and_ledger_refusals(world,case,code):
 
 
 def test_actual_card_digest_binds_destination_and_codes(world,monkeypatch):
-    contract = SimpleNamespace(preview=r.preview_reverse_goods_received)
+    contract = SimpleNamespace(name=r.NAME,preview=r.preview_reverse_goods_received)
     first = approvals._preview(world.ctx,contract,request())
     monkeypatch.setattr(r.integration,"system_of_record",lambda *a:("external","target"))
     monkeypatch.setattr(r.integration,"account_codes",lambda ctx,system,ids:{key:"EXT-"+key for key in ids})

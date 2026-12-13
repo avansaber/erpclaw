@@ -117,7 +117,7 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
     an input naming one is refused before the service runs."""
     services = {k: v for k, v in REGISTRY.services.items() if k.startswith("stock.")}
     assert set(services) == {
-        "stock.stock_on_hand", "stock.choose_warehouse", "stock.preview_issue", "stock.issue",
+        "stock.stock_on_hand", "stock.stock_items", "stock.choose_warehouse", "stock.preview_issue", "stock.issue",
         "stock.preview_return", "stock.return_in", "stock.preview_reverse", "stock.reverse_movements",
         "stock.list_warehouses", "stock.preview_create_warehouse", "stock.create_warehouse",
         "stock.preview_make_stock_item", "stock.make_stock_item",
@@ -130,6 +130,7 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
         "stock.stock_outflow", "stock.resolve_barcode", "stock.item_barcodes", "stock.landed_costs_of_bill",
         "stock.find_bin", "stock.bin_quantities", "stock.preview_bin_move", "stock.move_bin_stock",
         "stock.preview_make_bin", "stock.make_bin", "stock.preview_change_bin", "stock.change_bin",
+        "stock.warehouse_bins",
         "stock.lots_on_hand", "stock.serials_on_hand",
     }
     for name, sv in services.items():

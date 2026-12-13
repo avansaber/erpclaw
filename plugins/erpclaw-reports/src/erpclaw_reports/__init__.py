@@ -53,6 +53,10 @@ class GetReport(Input):
     root_type: RootType | None = Field(default=None, description="Limit to one root.")
     page: int | None = Field(default=None, ge=1, description=(
         "Page number, 500 lines per page. Leave empty for page 1."))
+    basis: Literal["accrual", "cash"] = Field(default="accrual", description=(
+        "accrual (the default): income and costs on the dates of their documents. cash: income when customers "
+        "pay and bill costs when bills are paid; only profit_and_loss takes it. Not a cash balance: for that use "
+        "account_balances or balance_sheet. get_metric figures are always accrual."))
 
 
 REPORTS: dict = {}
@@ -61,6 +65,9 @@ for _, _mod_name, _ in sorted(pkgutil.iter_modules(builders.__path__), key=lambd
     if hasattr(_mod, "REPORT_NAME"):
         REPORTS[_mod.REPORT_NAME] = _mod
 
+
+# The one report that takes the cash basis; every other report refuses it by name.
+CASH_REPORT = "profit_and_loss"
 
 REPORT_LABELS = {
     "profit_and_loss": "Profit and loss: what the business made in a period (sales, costs and net profit)",
@@ -100,6 +107,9 @@ def run_report(ctx: Ctx, inp: GetReport) -> Result:
     if owner not in enabled:
         raise Refusal(f"The {owner} plugin is not enabled in these books.", "plugin_not_enabled",
                       plugin=owner)
+    if inp.basis == "cash" and inp.report != CASH_REPORT:
+        raise Refusal(f"{inp.report} is on the accrual basis only; the cash basis is for {CASH_REPORT}. "
+                      "Nothing was changed.", "cash_basis_not_offered", field="basis")
     return report.build(ctx, inp)
 
 
@@ -122,15 +132,16 @@ MANIFEST = Manifest(
     name="reports", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-reports",
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0026",
-    depends={"purchases": ">=0.0.1"},
+    depends={},
     conflicts=[], owned_tables=[], contracts={"get_report": "read"}, calls=[],
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     uses=["sales.open_invoices?", "sales.income_by_customer?",
-          "sales.voucher_numbers?", "purchases.voucher_numbers", "purchases.supplier_credits",
+          "sales.voucher_numbers?", "purchases.voucher_numbers?", "purchases.supplier_credits?",
           "stock.voucher_numbers?",
           "expenses.voucher_numbers?", "journal.voucher_numbers?", "tax.voucher_numbers?",
-          "transfer.voucher_numbers?", "transactions.voucher_numbers?"],
+          "transfer.voucher_numbers?", "transactions.voucher_numbers?",
+          "sales.paid_on_invoices?", "stock.landed_costs_of_bill?"],
     plugin_contract="plugin/5", tier="default",
     reports=sorted(REPORTS),
 )

@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from conftest import drop_everything, empty_books
+from conftest import account_as_the_books_hold_it, drop_everything, empty_books
 from erpclaw_core import accounts, ledger
 from erpclaw_core import models as m
 from erpclaw_core import setup
@@ -42,9 +42,10 @@ def _old_books(conn) -> str:
                                               frozen=False, normal_side=side))
     setup.open_year(conn, cid, 2026, 1)
     ctx = Ctx(conn, cid, "Old Co", "USD", date(2026, 5, 1))
-    ledger.post(ctx, date(2026, 5, 1), "ground_old", new_id(),
-                [ledger.Line(ids["1100"], debit=Decimal("100.00")),
-                 ledger.Line(ids["4100"], credit=Decimal("100.00"))])
+    with account_as_the_books_hold_it(conn):  # today's ledger posts; these books have no later account column
+        ledger.post(ctx, date(2026, 5, 1), "ground_old", new_id(),
+                    [ledger.Line(ids["1100"], debit=Decimal("100.00")),
+                     ledger.Line(ids["4100"], credit=Decimal("100.00"))])
     return cid
 
 
@@ -56,22 +57,23 @@ def test_migration_0026_adds_the_chart_rows_and_old_postings_verify():
             assert applied_core_revision(conn) == "0025"
         with eng.begin() as conn:
             upgrade(conn, "0026")
-            assert applied_core_revision(conn) == "0026"
-            rows = conn.execute(select(m.account).where(m.account.c.company_id == cid)).mappings().all()
-            number_of = {r["id"]: r["number"] for r in rows}
-            got = {r["number"]: (r["name"], r["root_type"], number_of[r["parent_id"]], r["normal_side"],
-                                 r["account_type"], r["is_group"], r["frozen"])
-                   for r in rows if r["number"] in NEW_NUMBERS}
-            assert got == {
-                "4120": ("Discounts Given", "income", "4000", "debit", None, False, False),
-                "6830": ("Bad Debt Expense", "expense", "6000", "debit", None, False, False),
-                "6100": ("Rent", "expense", "6000", "debit", None, False, False),
-                "6200": ("Electricity", "expense", "6000", "debit", None, False, False),
-                "6210": ("Phone", "expense", "6000", "debit", None, False, False),
-                "6300": ("Office Supplies", "expense", "6000", "debit", None, False, False),
-            }
-            assert ledger.verify_chain(conn, cid) is None
-            assert ledger.trial_balance_difference(Ctx(conn, cid, "Old Co", "USD", date(2026, 5, 1))) == 0
+            with account_as_the_books_hold_it(conn):  # read as an engine at 0026 reads them
+                assert applied_core_revision(conn) == "0026"
+                rows = conn.execute(select(m.account).where(m.account.c.company_id == cid)).mappings().all()
+                number_of = {r["id"]: r["number"] for r in rows}
+                got = {r["number"]: (r["name"], r["root_type"], number_of[r["parent_id"]], r["normal_side"],
+                                     r["account_type"], r["is_group"], r["frozen"])
+                       for r in rows if r["number"] in NEW_NUMBERS}
+                assert got == {
+                    "4120": ("Discounts Given", "income", "4000", "debit", None, False, False),
+                    "6830": ("Bad Debt Expense", "expense", "6000", "debit", None, False, False),
+                    "6100": ("Rent", "expense", "6000", "debit", None, False, False),
+                    "6200": ("Electricity", "expense", "6000", "debit", None, False, False),
+                    "6210": ("Phone", "expense", "6000", "debit", None, False, False),
+                    "6300": ("Office Supplies", "expense", "6000", "debit", None, False, False),
+                }
+                assert ledger.verify_chain(conn, cid) is None
+                assert ledger.trial_balance_difference(Ctx(conn, cid, "Old Co", "USD", date(2026, 5, 1))) == 0
     finally:
         drop_everything(eng)
         eng.dispose()
@@ -87,22 +89,23 @@ def test_migration_0026_keeps_a_companys_own_account_and_accepts_the_new_types()
                                                   parent_id=None, frozen=False, normal_side="debit"))
         with eng.begin() as conn:
             upgrade(conn, "0026")
-            rows = conn.execute(select(m.account).where(m.account.c.company_id == cid,
-                                                        m.account.c.number == "6100")).mappings().all()
-            assert [(r["name"], r["parent_id"]) for r in rows] == [("Our Rent", None)]
-            ctx = Ctx(conn, cid, "Old Co", "USD", date(2026, 5, 1))
-            for i, (atype, (root, side)) in enumerate(NEW_TYPES.items()):
-                if side == "credit":  # contra roles state their side, like any contra account
-                    parent = accounts.find_account(ctx, "1000")
-                    conn.execute(m.account.insert().values(
-                        id=new_id(), company_id=cid, number=f"80{i}0", name=atype, root_type=root,
-                        account_type=atype, is_group=False, parent_id=parent["id"], frozen=False,
-                        normal_side="credit"))
-                    continue
-                row = accounts.create_account(ctx, number=f"80{i}0", name=atype, root=root, parent="1000"
-                                              if root == "asset" else "6000", account_type=atype)
-                assert (row["account_type"], row["normal_side"]) == (atype, side)
-            assert ledger.verify_chain(conn, cid) is None
+            with account_as_the_books_hold_it(conn):  # read as an engine at 0026 reads them
+                rows = conn.execute(select(m.account).where(m.account.c.company_id == cid,
+                                                            m.account.c.number == "6100")).mappings().all()
+                assert [(r["name"], r["parent_id"]) for r in rows] == [("Our Rent", None)]
+                ctx = Ctx(conn, cid, "Old Co", "USD", date(2026, 5, 1))
+                for i, (atype, (root, side)) in enumerate(NEW_TYPES.items()):
+                    if side == "credit":  # contra roles state their side, like any contra account
+                        parent = accounts.find_account(ctx, "1000")
+                        conn.execute(m.account.insert().values(
+                            id=new_id(), company_id=cid, number=f"80{i}0", name=atype, root_type=root,
+                            account_type=atype, is_group=False, parent_id=parent["id"], frozen=False,
+                            normal_side="credit"))
+                        continue
+                    row = accounts.create_account(ctx, number=f"80{i}0", name=atype, root=root, parent="1000"
+                                                  if root == "asset" else "6000", account_type=atype)
+                    assert (row["account_type"], row["normal_side"]) == (atype, side)
+                assert ledger.verify_chain(conn, cid) is None
     finally:
         drop_everything(eng)
         eng.dispose()

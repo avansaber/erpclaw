@@ -3,9 +3,8 @@
 recategorize_transaction could move a line onto
 1300 Inventory, or move a stock line off it, with a journal. Either way 1300
 moves away from the stock ledger and the year-end stock gate then fails.
-ERPNext refuses a journal line on a stock account ("can only be updated via
-Stock Transactions"); a recategorize posts a journal, so both its lines
-keep the same rule.
+A journal line on a stock account is refused (only a stock action moves
+it); a recategorize posts a journal, so both its lines keep the same rule.
 
 Fix: recategorize refuses when the source line or the new account is of
 type stock, with stock_account and the stock actions that may change it.

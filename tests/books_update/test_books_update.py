@@ -242,7 +242,7 @@ def test_missing_history_refuses_before_any_write(engine, runtime_login, monkeyp
     out, err = capsys.readouterr()
     assert out == ""
     assert err == ("These books have tables for plugin sales, but their migration history for that "
-                   "plugin is missing. An update for existing books is not available yet. "
+                   "plugin is missing, so the engine cannot update them. "
                    "Nothing was changed.\n")
     assert picture(engine) == before_picture
 

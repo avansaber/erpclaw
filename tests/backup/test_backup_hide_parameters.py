@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
-SECRET = "t482-secret-password-9f3a7c2e1b"
+SECRET = "hidden-password"
 
 
 def test_backup_py_every_engine_hides_parameters():

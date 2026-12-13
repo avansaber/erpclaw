@@ -26,7 +26,8 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, enabled_plugins
 
 from . import tables as t
-from .service import AR, SALES, invoice_lines, live_allocations, next_credit_note_number, split_discount
+from .service import (AR, SALES, invoice_lines, live_allocations, next_credit_note_number, note_standing,
+                      split_discount)
 
 ZERO = Decimal(0)
 PLANNED_STOCK = "Selling from stock isn't available yet."
@@ -550,9 +551,10 @@ def order_status(state: OrderState) -> str:
 
 
 def set_order_status(ctx: Ctx, order: dict) -> str:
-    """The order's status from its rows, written only when it moves (forward, or back with a return in the same
-    commit, by the database's rule). A cancelled order stays as it is: nothing delivered or invoiced can move it
-    again."""
+    """The order's status from its rows, written only when it moves (forward, back to delivered when an invoice
+    of the order is cancelled in the same commit, or back a step when a return of the order is written in the
+    same commit, by the database's rule). A cancelled order stays as it is: nothing delivered or invoiced can
+    move it again."""
     if order["status"] == "cancelled":
         return "cancelled"
     status = order_status(order_state(ctx, order))
@@ -1036,14 +1038,15 @@ def returns_account(ctx: Ctx) -> dict:
 
 
 def credited(ctx: Ctx, invoice_line_ids: list[str]) -> dict[str, tuple[Decimal, Decimal]]:
-    """Per invoice line: the quantity and amount credit notes have taken back so far."""
+    """Per invoice line: the quantity and amount standing credit notes have taken back so far."""
     out = {k: (ZERO, ZERO) for k in invoice_line_ids}
     if not invoice_line_ids:
         return out
     for r in ctx.conn.execute(select(t.credit_note_line.c.invoice_line_id, t.credit_note_line.c.quantity,
                                      t.credit_note_line.c.amount).where(
             t.credit_note_line.c.company_id == ctx.company_id,
-            t.credit_note_line.c.invoice_line_id.in_(invoice_line_ids))):
+            t.credit_note_line.c.invoice_line_id.in_(invoice_line_ids),
+            note_standing(ctx, t.credit_note_line.c.credit_note_id))):
         q, a = out[r.invoice_line_id]
         out[r.invoice_line_id] = (q + to_decimal(r.quantity), a + to_decimal(r.amount))
     return out
@@ -1055,7 +1058,8 @@ def _returned(ctx: Ctx, invoice_line_id: str) -> dict[tuple[str, int], Decimal]:
     out: dict[tuple[str, int], Decimal] = {}
     for row in ctx.conn.execute(select(r.c.original_voucher_id, r.c.original_line, r.c.quantity).join(
             cl, (cl.c.company_id == r.c.company_id) & (cl.c.id == r.c.credit_note_line_id)).where(
-            r.c.company_id == ctx.company_id, cl.c.invoice_line_id == invoice_line_id)):
+            r.c.company_id == ctx.company_id, cl.c.invoice_line_id == invoice_line_id,
+            note_standing(ctx, cl.c.credit_note_id))):
         k = (row.original_voucher_id, row.original_line)
         out[k] = out.get(k, ZERO) + to_decimal(row.quantity)
     return out

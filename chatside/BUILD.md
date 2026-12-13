@@ -9,7 +9,7 @@ chatside/build.sh windows-x64
 chatside/build.sh all
 ```
 
-Defaults: `--src ~/v3/opencode-src`, `--out ~/v3/chat-builds`.
+Give both folders, for example `--src ~/erpclaw-opencode-src --out ~/erpclaw-chat`.
 
 `all` builds `linux-x64`, then `darwin-arm64`, then `windows-x64`.
 It checks out the pin and applies the patches once.
@@ -71,7 +71,8 @@ the terminal program does.
 
 The chat server asks for no sign-in when no password is set
 (`packages/server/src/auth.ts:28-30`; the password comes from
-`OPENCODE_SERVER_PASSWORD`, `packages/cli/src/env.ts:11`). A chat
+`OPENCODE_PASSWORD`, `packages/cli/src/env.ts:10-12`; the old
+`OPENCODE_SERVER_PASSWORD` is also honoured there). A chat
 server is never started without a password: the set-up writes it.
 The tests run `serve` with a made-up password only.
 

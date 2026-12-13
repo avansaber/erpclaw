@@ -38,7 +38,7 @@ CONFIRM_USES = ["stock.resolve_barcode"]
 # The label module, between the confirm and packing modules by module name: its read, its place and its services.
 LABELS = {"get_labels": "read"}
 LABEL_PLACES = {"get_labels": ToolPlace(area="warehouse", place=110)}
-LABEL_USES = ["stock.goods_receipts", "stock.item_barcodes"]
+LABEL_USES = ["stock.goods_receipts", "stock.item_barcodes", "stock.warehouse_bins"]
 USES = BIN_USES + CONFIRM_USES + LABEL_USES
 # The documents module, between the confirm and packing modules by module name: its two document models.
 DOCUMENT_SERVICES = [("pick_list_model", "read"), ("packing_slip_model", "read")]
@@ -48,6 +48,7 @@ DOCUMENTS = [DocumentDecl(kind="pick_list", series="PK", model="pick_list_model"
 PACKING = {"pack_pick": "write", "get_packing_slip": "read"}
 PACKING_PLACES = {"pack_pick": ToolPlace(area="warehouse", place=90),
                   "get_packing_slip": ToolPlace(area="warehouse", place=100)}
+PACKING_SERVICES = [("package_by_barcode", "read")]
 USES = USES + PICK_USES
 
 
@@ -71,7 +72,7 @@ def test_manifest_names_the_tables_series_and_dependences():
     assert manifest.series == ["PK", "PKG"]
     assert manifest.voucher_types == []
     assert manifest.contracts == BINS | CONFIRM | LABELS | PACKING | PICKS and manifest.uses == USES
-    assert [(s.name, s.effect) for s in manifest.services] == CONFIRM_SERVICES + DOCUMENT_SERVICES
+    assert [(s.name, s.effect) for s in manifest.services] == CONFIRM_SERVICES + DOCUMENT_SERVICES + PACKING_SERVICES
     assert manifest.documents == DOCUMENTS
     assert warehouse.PLUGIN.kind == "business-module"
     assert warehouse.PLUGIN.title == "Warehouse"
@@ -85,7 +86,7 @@ def test_tables_only_declare_the_warehouse_area():
         ("warehouse", "pick lists and packages in a warehouse", 76)]
     assert warehouse.MANIFEST.areas == joined["areas"]
     assert [c.name for c in joined["contracts"]] == [*BINS, *CONFIRM, *LABELS, *PACKING, *PICKS]
-    assert [(s.name, s.effect) for s in joined["services"]] == CONFIRM_SERVICES + DOCUMENT_SERVICES
+    assert [(s.name, s.effect) for s in joined["services"]] == CONFIRM_SERVICES + DOCUMENT_SERVICES + PACKING_SERVICES
     assert warehouse.SERVICES == joined["services"]
     assert warehouse.PLUGIN.contracts == joined["contracts"] and warehouse.PLUGIN.services == joined["services"]
     assert joined["tool_areas"] == BIN_PLACES | CONFIRM_PLACES | LABEL_PLACES | PACKING_PLACES | PICK_PLACES
@@ -130,7 +131,7 @@ def test_planted_module_joins_and_removal_removes_it():
     assert collected["declares"]["due_work"] == ["planted_due_work"]
     plain = warehouse._collect()
     assert [c.name for c in plain["contracts"]] == [*BINS, *CONFIRM, *LABELS, *PACKING, *PICKS]
-    assert [(s.name, s.effect) for s in plain["services"]] == CONFIRM_SERVICES + DOCUMENT_SERVICES
+    assert [(s.name, s.effect) for s in plain["services"]] == CONFIRM_SERVICES + DOCUMENT_SERVICES + PACKING_SERVICES
     assert [a.key for a in plain["areas"]] == ["warehouse"]
     assert "planted_contract" not in plain["tool_areas"]
     assert plain["tool_areas"] == BIN_PLACES | CONFIRM_PLACES | LABEL_PLACES | PACKING_PLACES | PICK_PLACES

@@ -1,0 +1,471 @@
+diff --git a/packages/app/src/composer/attachments/attachments.ts b/packages/app/src/composer/attachments/attachments.ts
+index 497093a..4b4480f 100644
+--- a/packages/app/src/composer/attachments/attachments.ts
++++ b/packages/app/src/composer/attachments/attachments.ts
+@@ -6,7 +6,7 @@ import type { ComposerPrompt } from "../types"
+ import type { ImageAttachmentPart, PathAttachmentPart } from "../state"
+ import type { AttachmentDestination } from "./destination"
+ import { uploads } from "./uploads"
+-import { erpclawHoldPhoto, erpclawIsPhoto, erpclawPhotoNotice, ERPCLAW_PHOTO_KEPT_LINE } from "../erpclaw-receipt-photo"
++import { erpclawHoldPhoto, erpclawIsPhoto, erpclawPhotoKeptLine, erpclawPhotoNotice } from "../erpclaw-receipt-photo"
+ 
+ type PromptTarget = {
+   /** The draft the prompt belongs to, which owns uploads started for it across composer remounts. */
+@@ -78,7 +78,7 @@ export function createComposerAttachments(
+ 
+       if (native(held.mime, destination.input) && held.file.size <= MAX_INLINE_BYTES)
+         return addInline(held.file, held.mime, target, clipboard)
+-      erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++      erpclawPhotoNotice(erpclawPhotoKeptLine())
+ 
+       return true
+     }
+diff --git a/packages/app/src/composer/erpclaw-receipt-photo-words.test.ts b/packages/app/src/composer/erpclaw-receipt-photo-words.test.ts
+new file mode 100644
+index 0000000..efbb814
+--- /dev/null
++++ b/packages/app/src/composer/erpclaw-receipt-photo-words.test.ts
+@@ -0,0 +1,81 @@
++// ERPClaw: the photo question's Keep button and the kept line name a Mac only inside the Mac app (its web view's user
++// agent holds the app's token); in any other browser they name this computer.
++import { afterEach, beforeEach, describe, expect, test } from "bun:test"
++import {
++  ERPCLAW_PHOTO_KEEP,
++  ERPCLAW_PHOTO_KEEP_MAC,
++  ERPCLAW_PHOTO_KEPT_LINE,
++  ERPCLAW_PHOTO_KEPT_LINE_MAC,
++  erpclawPhotosToSend,
++} from "./erpclaw-receipt-photo"
++
++function userAgent(value: string) {
++  Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => value })
++}
++const MAC_APP =
++  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ERPClawMac/1.1"
++const SAFARI =
++  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
++const FIREFOX_LINUX = "Mozilla/5.0 (Ubuntu; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"
++
++const route = { model: "Claude Sonnet 5.5", provider: "Anthropic", input: { image: true, pdf: true } }
++const photo = { mime: "image/jpeg" }
++
++const question = () => document.querySelector('[data-component="erpclaw-photo-question"]')
++const keepButton = () => document.querySelector('[data-slot="erpclaw-photo-keep"]')?.textContent
++const notices = () =>
++  Array.from(document.querySelectorAll('[data-component="erpclaw-photo-notice"]')).map((node) =>
++    node.firstChild?.textContent?.trim(),
++  )
++
++async function until(check: () => unknown, what: string) {
++  for (let tries = 0; tries < 200; tries++) {
++    if (check()) return
++    await new Promise((resolve) => setTimeout(resolve, 5))
++  }
++  throw new Error(`timed out waiting for ${what}`)
++}
++
++beforeEach(() => {
++  document.body.innerHTML = ""
++})
++
++afterEach(() => {
++  document.body.innerHTML = ""
++  delete (navigator as unknown as Record<string, unknown>)["userAgent"]
++})
++
++describe("the photo question's words where the page runs", () => {
++  for (const [where, agent, keep, kept] of [
++    ["inside the Mac app", MAC_APP, ERPCLAW_PHOTO_KEEP_MAC, ERPCLAW_PHOTO_KEPT_LINE_MAC],
++    ["in Safari on a Mac", SAFARI, ERPCLAW_PHOTO_KEEP, ERPCLAW_PHOTO_KEPT_LINE],
++    ["in a browser on Ubuntu", FIREFOX_LINUX, ERPCLAW_PHOTO_KEEP, ERPCLAW_PHOTO_KEPT_LINE],
++  ] as const) {
++    test(where, async () => {
++      userAgent(agent)
++      const sending = erpclawPhotosToSend([photo], route)
++      await until(question, "the question")
++      expect(keepButton()).toBe(keep)
++      ;(document.querySelector('[data-slot="erpclaw-photo-keep"]') as HTMLButtonElement).click()
++      expect(await sending).toEqual([])
++      expect(notices()).toEqual([kept])
++
++      // A model that cannot read the photo: no question, the same kept line.
++      document.body.innerHTML = ""
++      expect(await erpclawPhotosToSend([photo], { ...route, input: { image: false, pdf: false } })).toEqual([])
++      expect(question()).toBeNull()
++      expect(notices()).toEqual([kept])
++    })
++  }
++
++  test("the words", () => {
++    expect(ERPCLAW_PHOTO_KEEP).toBe("Keep it on this computer")
++    expect(ERPCLAW_PHOTO_KEPT_LINE).toBe(
++      "The photo stays on this computer. Say the amount; the photo is kept with the expense.",
++    )
++    expect(ERPCLAW_PHOTO_KEEP_MAC).toBe("Keep it on this Mac")
++    expect(ERPCLAW_PHOTO_KEPT_LINE_MAC).toBe(
++      "The photo stays on this Mac. Say the amount; the photo is kept with the expense.",
++    )
++  })
++})
+diff --git a/packages/app/src/composer/erpclaw-receipt-photo.ts b/packages/app/src/composer/erpclaw-receipt-photo.ts
+index 3d0bf0d..3594e9d 100644
+--- a/packages/app/src/composer/erpclaw-receipt-photo.ts
++++ b/packages/app/src/composer/erpclaw-receipt-photo.ts
+@@ -8,16 +8,36 @@
+ // upload shows the code's words and attaches nothing. PNG and PDF pass as they are.
+ //
+ // At send: the one place where a photo's bytes enter a request (sendPrompt in submit.ts) asks first. "Send the photo"
+-// sends the copy the books hold; "Keep it on this Mac" sends the text alone and shows the kept line. A model that the
+-// chat marks as unable to read the photo's kind gets the text alone, with the same line. Nothing else sends a photo.
++// sends the copy the books hold; "Keep it on this computer" sends the text alone and shows the kept line. A model that
++// the chat marks as unable to read the photo's kind gets the text alone, with the same line. Nothing else sends a photo.
++// The photo goes with that message only: each later request of the conversation carries a short line in its place
++// (the chat's request builder, packages/core erpclaw-receipt-photo.ts), unless the person sends it again with a yes.
++//
++// The words name a Mac only inside the Mac app (its web view's user agent holds the app's token, read as the card
++// reads it); in any other browser they name this computer.
+ import { booksCsrf, booksFetch } from "@/session/requests/books-card"
++import { booksInMacApp } from "@/session/requests/books-sign-in"
+ 
+ export const ERPCLAW_PHOTO_HEIC_LINE =
+   "This photo is in the HEIC format, which the books cannot keep. Share or save it as JPEG, then attach it again. Nothing was sent."
+ export const ERPCLAW_PHOTO_SEND = "Send the photo"
+-export const ERPCLAW_PHOTO_KEEP = "Keep it on this Mac"
++export const ERPCLAW_PHOTO_KEEP = "Keep it on this computer"
+ export const ERPCLAW_PHOTO_KEPT_LINE =
++  "The photo stays on this computer. Say the amount; the photo is kept with the expense."
++export const ERPCLAW_PHOTO_KEEP_MAC = "Keep it on this Mac"
++export const ERPCLAW_PHOTO_KEPT_LINE_MAC =
+   "The photo stays on this Mac. Say the amount; the photo is kept with the expense."
++
++/** The Keep button's words where the page runs: a Mac only inside the Mac app. */
++export function erpclawPhotoKeep(): string {
++  return booksInMacApp() ? ERPCLAW_PHOTO_KEEP_MAC : ERPCLAW_PHOTO_KEEP
++}
++
++/** The kept line's words where the page runs: a Mac only inside the Mac app. */
++export function erpclawPhotoKeptLine(): string {
++  return booksInMacApp() ? ERPCLAW_PHOTO_KEPT_LINE_MAC : ERPCLAW_PHOTO_KEPT_LINE
++}
++
+ // An upload the books server refused with a code that has no words of its own here.
+ export const ERPCLAW_PHOTO_NOT_HELD_LINE = "The photo could not be put in the books. Nothing was sent."
+ 
+@@ -209,15 +229,15 @@ export async function erpclawPhotosToSend<T extends { mime: string }>(
+   if (images.length === 0) return []
+   const sendable = images.filter((image) => readable(image.mime, route))
+   if (sendable.length === 0 || !route) {
+-    erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++    erpclawPhotoNotice(erpclawPhotoKeptLine())
+     return []
+   }
+   const answer = await erpclawAskPhoto(route).catch((): ErpclawPhotoAnswer => "keep")
+   if (answer !== "send") {
+-    erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++    erpclawPhotoNotice(erpclawPhotoKeptLine())
+     return []
+   }
+-  if (sendable.length !== images.length) erpclawPhotoNotice(ERPCLAW_PHOTO_KEPT_LINE)
++  if (sendable.length !== images.length) erpclawPhotoNotice(erpclawPhotoKeptLine())
+   return sendable
+ }
+ 
+@@ -268,7 +288,7 @@ function drawQuestion(route: ErpclawPhotoRoute): Promise<ErpclawPhotoAnswer> {
+     text.textContent = erpclawPhotoQuestion(route.model, route.provider)
+     const row = document.createElement("div")
+     row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap"
+-    const keep = button(ERPCLAW_PHOTO_KEEP, "erpclaw-photo-keep", false)
++    const keep = button(erpclawPhotoKeep(), "erpclaw-photo-keep", false)
+     const send = button(ERPCLAW_PHOTO_SEND, "erpclaw-photo-send", true)
+     let done = false
+     const end = (answer: ErpclawPhotoAnswer) => {
+diff --git a/packages/app/src/composer/submit.ts b/packages/app/src/composer/submit.ts
+index 6d9ccc8..f8aa560 100644
+--- a/packages/app/src/composer/submit.ts
++++ b/packages/app/src/composer/submit.ts
+@@ -825,7 +825,7 @@ async function sendPrompt(
+   route?: () => ErpclawPhotoRoute | undefined,
+ ) {
+   // ERPClaw: the one place where a photo's bytes enter a request. Each send that carries one asks first; a photo goes
+-  // only after "Send the photo", and "Keep it on this Mac" sends the text alone (erpclaw-receipt-photo.ts).
++  // only after "Send the photo", and the Keep answer sends the text alone (erpclaw-receipt-photo.ts).
+   const images = await erpclawPhotosToSend(value.images, route?.())
+   const request = await buildSubmissionRequest(session, images.length === value.images.length ? value : { ...value, images })
+ 
+diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
+index aea3440..3609f34 100644
+--- a/packages/core/src/session/model-request.ts
++++ b/packages/core/src/session/model-request.ts
+@@ -45,6 +45,7 @@ import { SessionRunnerModel } from "./runner/model.js"
+ import { SessionSchema } from "./schema.js"
+ import { SessionSystemPrompt } from "./system-prompt.js"
+ import { toLLMMessages } from "./runner/to-llm-message.js"
++import { erpclawPhotoLine, erpclawPhotoPlaces } from "./runner/erpclaw-receipt-photo.js"
+ import type { SessionMessage } from "./message.js"
+ 
+ const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
+@@ -111,6 +112,8 @@ export const baseTranscript = (input: {
+   readonly messages: ReadonlyArray<SessionMessage.Info>
+ }) => {
+   const providerMetadataKey = input.model.model.route.providerMetadataKey ?? input.model.model.provider
++  // ERPClaw: a photo goes only in the requests that answer its own message, on the model it was sent to.
++  const photos = erpclawPhotoPlaces(input.messages, input.model.ref)
+   return {
+     providerMetadataKey,
+     system: [
+@@ -126,7 +129,7 @@ export const baseTranscript = (input: {
+     ].filter((part) => part.text.length > 0),
+     // Hooks read each stored message's metadata on the messages built from it; `prepare` strips it before the request.
+     messages: input.messages.flatMap((message) =>
+-      toLLMMessages([message], input.model.ref, providerMetadataKey).map(
++      erpclawPhotoLine(toLLMMessages([message], input.model.ref, providerMetadataKey), photos.get(message.id)).map(
+         (item): SessionRequestMessage =>
+           message.metadata === undefined || item.id !== message.id
+             ? item
+diff --git a/packages/core/src/session/runner/erpclaw-receipt-photo.ts b/packages/core/src/session/runner/erpclaw-receipt-photo.ts
+new file mode 100644
+index 0000000..8e33f0c
+--- /dev/null
++++ b/packages/core/src/session/runner/erpclaw-receipt-photo.ts
+@@ -0,0 +1,65 @@
++// ERPClaw: a photo the person sent with a message (a receipt, as an image or a PDF) goes to the model only in the
++// requests that answer that message, on the model it was sent to. The chat asks before each send that carries a photo
++// ("Send this photo to {model} from {provider}?"), and only a yes puts it in the message. The chat builds every request
++// from the whole stored conversation, so without this each later request would carry the photo again, with no
++// question, and after a model switch to a provider the person never said yes to. In every other request a short line
++// stands in the photo's place, so the model still knows that a photo was there.
++//
++// The answering requests are those of the last user message (its turn's steps and their retries). The model it was
++// sent to is the model the composer recorded with it (`metadata.model`), else the last model switch before it; with
++// neither, any model or agent switch after it counts as another model. A new yes is a new message with the photo in it.
++import { UserMessage, type Message } from "@opencode/ai/effect"
++import type { SessionMessage } from "../message.js"
++
++export const ERPCLAW_PHOTO_EARLIER = "[the receipt photo of an earlier message: not sent again]"
++export const ERPCLAW_PHOTO_OTHER_MODEL = "[the receipt photo of this message: not sent to this model]"
++
++type Route = { readonly providerID: string; readonly id: string }
++
++const same = (a: Route, b: Route) => a.providerID === b.providerID && a.id === b.id
++
++// The model the composer named for this message: its own choice at the send, the one the photo question named.
++const recorded = (message: SessionMessage.User): Route | undefined => {
++  const model = message.metadata?.model
++  if (typeof model !== "object" || model === null || Array.isArray(model)) return undefined
++  const { providerID, modelID } = model as Record<string, unknown>
++  return typeof providerID === "string" && typeof modelID === "string" ? { providerID, id: modelID } : undefined
++}
++
++const switched = (message: SessionMessage.Info) =>
++  message.type === "agent-switched" ||
++  (message.type === "model-switched" && (message.previous === undefined || !same(message.model, message.previous)))
++
++/**
++ * For each user message whose photos may not go in a request to `model`, the line that takes their place. A message
++ * that is not in the map keeps its photos: only the last user message, when it was sent to `model`.
++ */
++export const erpclawPhotoPlaces = (
++  messages: ReadonlyArray<SessionMessage.Info>,
++  model: Route,
++): ReadonlyMap<string, string> => {
++  const places = new Map<string, string>()
++  const last = messages.findLastIndex((message) => message.type === "user")
++  messages.forEach((message, index) => {
++    if (message.type === "user" && index !== last) places.set(message.id, ERPCLAW_PHOTO_EARLIER)
++  })
++  const current = messages[last]
++  if (current?.type !== "user") return places
++  const before = messages.slice(0, last).findLast((message) => message.type === "model-switched")
++  const route = recorded(current) ?? (before?.type === "model-switched" ? before.model : undefined)
++  const sent = route === undefined ? !messages.slice(last + 1).some(switched) : same(route, model)
++  if (!sent) places.set(current.id, ERPCLAW_PHOTO_OTHER_MODEL)
++  return places
++}
++
++/** The messages built from one stored message, with `line` in each photo's place when there is a line. */
++export const erpclawPhotoLine = <M extends Message>(built: M[], line: string | undefined): M[] =>
++  line === undefined
++    ? built
++    : built.map((message) => {
++        if (message.role !== "user" || !message.content.some((part) => part.type === "media")) return message
++        const content = message.content.map((part) =>
++          part.type === "media" ? { type: "text" as const, text: line } : part,
++        )
++        return new UserMessage({ ...message, content }) as M
++      })
+diff --git a/packages/core/test/erpclaw-receipt-photo.test.ts b/packages/core/test/erpclaw-receipt-photo.test.ts
+new file mode 100644
+index 0000000..7e9088a
+--- /dev/null
++++ b/packages/core/test/erpclaw-receipt-photo.test.ts
+@@ -0,0 +1,170 @@
++// ERPClaw: a receipt photo goes to the model only in the requests that answer the message the person said yes to,
++// on the model that yes named. Driven through the request builder that every model request of a turn goes through.
++import { describe, expect, test } from "bun:test"
++import { LanguageModel, Media } from "@opencode/ai/effect"
++import { OpenAIChat } from "@opencode/ai/protocols"
++import { Agent } from "@opencode/core/agent"
++import { Model } from "@opencode/core/model"
++import { Provider } from "@opencode/core/provider"
++import { SessionMessage } from "@opencode/core/session/message"
++import { SessionModelRequest } from "@opencode/core/session/model-request"
++import { SessionRunnerModel } from "@opencode/core/session/runner/model"
++import { ERPCLAW_PHOTO_EARLIER, ERPCLAW_PHOTO_OTHER_MODEL } from "@opencode/core/session/runner/erpclaw-receipt-photo"
++import { Base64, FileAttachment } from "@opencode/schema/prompt"
++import { DateTime, Effect } from "effect"
++
++const created = DateTime.makeUnsafe(0)
++let next = 0
++const id = () => SessionMessage.ID.make(`msg_photo_${String(next++).padStart(4, "0")}`)
++
++const route = (provider: string, model: string) => {
++  const resolved = SessionRunnerModel.resolved(LanguageModel.make({ id: model, provider, route: OpenAIChat.route }), {
++    capabilities: { tools: true, input: ["text", "image", "pdf"], output: ["text"] },
++    cost: [],
++    limit: { context: 200_000, output: 32_000 },
++  })
++  return { resolved, choice: { providerID: provider, modelID: model } }
++}
++const SONNET = route("anthropic", "claude-sonnet-5-5")
++const QWEN = route("openrouter", "qwen/qwen3.5-9b")
++const ref = (one: typeof SONNET) => ({
++  providerID: Provider.ID.make(one.choice.providerID),
++  id: Model.ID.make(one.choice.modelID),
++})
++
++const RECEIPT = Base64.make(Buffer.from([0xff, 0xd8, 0xff, 0xdb, 1, 2, 3, 0xff, 0xd9]).toString("base64"))
++const photo = FileAttachment.make({
++  data: RECEIPT,
++  mime: "image/jpeg",
++  source: { type: "inline" },
++  name: "receipt.jpg",
++})
++const pdf = FileAttachment.make({
++  data: Base64.make(Buffer.from("%PDF-1.4\n%%EOF\n").toString("base64")),
++  mime: "application/pdf",
++  source: { type: "inline" },
++  name: "receipt.pdf",
++})
++
++// A message as the chat page sends it: its text, the photos the person said yes to, and the model it chose.
++const user = (text: string, sentTo: typeof SONNET | undefined, files: FileAttachment[] = []) =>
++  SessionMessage.User.make({
++    id: id(),
++    type: "user",
++    text,
++    files,
++    ...(sentTo ? { metadata: { agent: "erpclaw", model: sentTo.choice } } : {}),
++    time: { created },
++  })
++const answer = (text: string, by: typeof SONNET) =>
++  SessionMessage.Assistant.make({
++    id: id(),
++    type: "assistant",
++    agent: Agent.defaultID,
++    model: ref(by),
++    content: [SessionMessage.AssistantText.make({ type: "text", text })],
++    finish: "stop",
++    time: { created, completed: created },
++  })
++const switchTo = (to: typeof SONNET, from?: typeof SONNET) =>
++  SessionMessage.ModelSelected.make({
++    id: id(),
++    type: "model-switched",
++    model: ref(to),
++    ...(from ? { previous: ref(from) } : {}),
++    time: { created },
++  })
++
++// The request a turn sends to `on` with this history, as the runner builds it.
++const request = (on: typeof SONNET, messages: SessionMessage.Info[]) =>
++  SessionModelRequest.baseTranscript({
++    agent: Agent.Info.default(Agent.defaultID),
++    model: on.resolved,
++    tools: { definitions: [], execute: () => Effect.die("no tools here") },
++    initial: [],
++    messages,
++  }).messages
++const parts = (messages: ReturnType<typeof request>) => messages.flatMap((message) => message.content)
++const media = (messages: ReturnType<typeof request>) => parts(messages).filter((part) => part.type === "media")
++const texts = (messages: ReturnType<typeof request>) =>
++  parts(messages).flatMap((part) => (part.type === "text" ? [part.text] : []))
++const sameMessage = (messages: ReturnType<typeof request>, stored: SessionMessage.User) =>
++  messages.find((message) => message.id === stored.id)?.content
++
++describe("a receipt photo goes only with the message the person said yes to", () => {
++  test("two messages after one yes, then a second yes: the photo goes in the yes's own requests only", () => {
++    const first = user("Record this receipt", SONNET, [photo])
++    // The first message's request holds the photo, as the yes said.
++    const one = request(SONNET, [first])
++    expect(media(one)).toEqual([{ type: "media", media: Media.base64(RECEIPT, "image/jpeg"), filename: "receipt.jpg" }])
++    expect(texts(one)).not.toContain(ERPCLAW_PHOTO_EARLIER)
++
++    // The model's next step in the same turn (after a books call) still answers that message.
++    const stepped = [first, answer("Reading the receipt.", SONNET)]
++    expect(media(request(SONNET, stepped))).toHaveLength(1)
++
++    // The next message: its request holds the line in the photo's place, and no photo.
++    const second = user("Make it the office supplies account", SONNET)
++    const two = request(SONNET, [...stepped, second])
++    expect(media(two)).toEqual([])
++    expect(sameMessage(two, first)).toEqual([
++      { type: "text", text: "Record this receipt" },
++      { type: "text", text: ERPCLAW_PHOTO_EARLIER },
++    ])
++    expect(texts(two).filter((text) => text === ERPCLAW_PHOTO_EARLIER)).toHaveLength(1)
++
++    // A second yes (the photo in a new message, the same question again): that request holds it, and only that one.
++    const again = user("Here it is again, read the total", SONNET, [photo, pdf])
++    const history = [...stepped, second, answer("Done.", SONNET), again]
++    const three = request(SONNET, history)
++    expect(media(three).map((part) => part.type === "media" && part.filename)).toEqual(["receipt.jpg", "receipt.pdf"])
++    expect(sameMessage(three, again)?.filter((part) => part.type === "media")).toHaveLength(2)
++    expect(sameMessage(three, first)).toContainEqual({ type: "text", text: ERPCLAW_PHOTO_EARLIER })
++
++    const four = request(SONNET, [...history, answer("The total is 12.40.", SONNET), user("Thanks", SONNET)])
++    expect(media(four)).toEqual([])
++    expect(texts(four).filter((text) => text === ERPCLAW_PHOTO_EARLIER)).toHaveLength(3)
++  })
++
++  test("a model switch never carries the photo without its own yes on that model", () => {
++    const first = user("Record this receipt", SONNET, [photo])
++
++    // A switch inside the turn: the steps on the new model get the line, not the photo.
++    const inside = request(QWEN, [first, answer("Reading the receipt.", SONNET), switchTo(QWEN, SONNET)])
++    expect(media(inside)).toEqual([])
++    expect(sameMessage(inside, first)).toContainEqual({ type: "text", text: ERPCLAW_PHOTO_OTHER_MODEL })
++
++    // A switch, then a message on the new model: no photo.
++    const switched = [first, answer("Done.", SONNET), switchTo(QWEN, SONNET), user("And the tax?", QWEN)]
++    expect(media(request(QWEN, switched))).toEqual([])
++    expect(texts(request(QWEN, switched))).toContain(ERPCLAW_PHOTO_EARLIER)
++
++    // The new model's own yes: the photo again in a message sent to it goes, once.
++    const yes = user("Read this one", QWEN, [photo])
++    expect(media(request(QWEN, [...switched, answer("12.40 tax.", QWEN), yes]))).toHaveLength(1)
++
++    // A message sent to one model and run on another (a follow-up that waited behind a turn): no photo.
++    const waited = request(SONNET, [switchTo(SONNET), user("Record this receipt", QWEN, [photo])])
++    expect(media(waited)).toEqual([])
++    expect(texts(waited)).toContain(ERPCLAW_PHOTO_OTHER_MODEL)
++  })
++
++  test("a message with no recorded model choice goes by the session's switches", () => {
++    // As from the command line: the model the session was switched to before the message.
++    const plain = user("Record this receipt", undefined, [photo])
++    expect(media(request(SONNET, [plain]))).toHaveLength(1)
++    expect(media(request(SONNET, [switchTo(SONNET), plain]))).toHaveLength(1)
++    expect(media(request(QWEN, [switchTo(SONNET), plain]))).toEqual([])
++    expect(media(request(QWEN, [plain, switchTo(QWEN)]))).toEqual([])
++    expect(media(request(QWEN, [switchTo(SONNET), plain, switchTo(QWEN, SONNET)]))).toEqual([])
++    // A new variant of the same model is the same model.
++    const effort = SessionMessage.ModelSelected.make({
++      id: id(),
++      type: "model-switched",
++      model: { ...ref(SONNET), variant: Model.VariantID.make("high") },
++      previous: ref(SONNET),
++      time: { created },
++    })
++    expect(media(request(SONNET, [plain, effort]))).toHaveLength(1)
++  })
++})

@@ -2,9 +2,10 @@
 
 The original posting is never edited: the approval posts one journal dated
 like the original that mirrors the line off its account and onto the new one
-(Tryton's cancel-by-copy shape: mirror, never edit). Checks in order: (1) the
-posting and line exist in this company; (1a) the line was not already moved
-by an earlier recategorize; (2) the source is not a control account, not a
+(cancel by copy: mirror, never edit). Checks in order: (1) the
+posting and line exist in this company; (1a) the posting is not reversed;
+(1b) the line was not already moved by an earlier recategorize that still
+stands; (2) the source is not a control account, not a
 line its document can undo and not a stock account; (3) the new account is a
 live leaf, not a control account, not a stock account, not the same; (4) the
 source is not a year-end close or a reversal; (5) the original date is in an
@@ -104,12 +105,20 @@ def _party_name(ctx: Ctx, party_id: str) -> str:
         m.party.c.company_id == ctx.company_id, m.party.c.id == party_id)).scalar_one()
 
 
+def _reversed(ctx: Ctx, posting_id: str) -> bool:
+    """Whether a reversal undid the posting."""
+    return ctx.conn.execute(select(m.posting.c.id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.reverses_posting_id == posting_id)).first() is not None
+
+
 def _prior_recategorize_journal(ctx: Ctx, posting_id: str, entry_id: str) -> str | None:
-    """The number of the earliest committed recategorize that moved this line, or None.
+    """The number of the earliest committed recategorize that moved this line and still stands, or None.
 
     Matched on the link (the original posting and ledger entry in the card's read set),
     never on the memo text: a manual journal's memo is free text and its read set never
     names another posting's line, so it cannot block by mistake. The memo stays for display.
+    A move whose journal was reversed no longer counts: the reversal put the line back on
+    its account, so the line moves again from there.
     """
     outcome, approval = m.operation_outcome, m.approval
     rows = ctx.conn.execute(select(
@@ -118,7 +127,7 @@ def _prior_recategorize_journal(ctx: Ctx, posting_id: str, entry_id: str) -> str
         outcome, outcome.c.approval_id == approval.c.id).where(
         approval.c.company_id == ctx.company_id, approval.c.contract == NAME,
         outcome.c.company_id == ctx.company_id, outcome.c.status == "committed")).all()
-    matches: list[tuple[str, str, str]] = []  # (committed_at, operation_key, number)
+    matches: list[tuple[int, str, str]] = []  # (the journal's posting number, committed_at, number)
     for read_set_json, operation_key, result_json, committed_at in rows:
         try:
             pairs = {(r[0], r[1]) for r in json.loads(read_set_json)}
@@ -132,25 +141,24 @@ def _prior_recategorize_journal(ctx: Ctx, posting_id: str, entry_id: str) -> str
             continue
         if not isinstance(number, str) or not number:
             continue
-        matches.append((str(committed_at), operation_key, number))
+        journal = ctx.conn.execute(select(m.posting.c.id, m.posting.c.seq).where(
+            m.posting.c.company_id == ctx.company_id,
+            m.posting.c.operation_key == operation_key)).first()
+        if journal is not None and _reversed(ctx, journal.id):
+            continue
+        matches.append((journal.seq if journal is not None else 10 ** 9, str(committed_at), number))
     if not matches:
         return None
-    if len(matches) == 1:
-        return matches[0][2]
-    # Several (only books with double moves stored before the change): name the earliest journal.
-    seqs: dict[str, int] = {}
-    for _, operation_key, _ in matches:
-        seq = ctx.conn.execute(select(m.posting.c.seq).where(
-            m.posting.c.company_id == ctx.company_id,
-            m.posting.c.operation_key == operation_key)).scalar_one_or_none()
-        seqs[operation_key] = seq if seq is not None else 10 ** 9
-    matches.sort(key=lambda item: (seqs[item[1]], item[0]))
-    return matches[0][2]
+    # Several standing (only books with double moves stored before the change): name the earliest journal.
+    return min(matches)[2]
 
 
 def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     posting = resolve_posting(ctx, inp.voucher)
     entry, line_no = resolve_line(ctx, posting, inp.voucher, inp.line)
+    if _reversed(ctx, posting["id"]):
+        # the reversal already took each line off its account; a move would take it off a second time
+        raise Refusal(f"{inp.voucher} is already reversed, so its lines are not moved.", "already_reversed")
     prior_journal = _prior_recategorize_journal(ctx, posting["id"], entry["id"])
     if prior_journal is not None:
         raise Refusal(f"{inp.voucher} line {line_no} was already moved by {prior_journal}. "

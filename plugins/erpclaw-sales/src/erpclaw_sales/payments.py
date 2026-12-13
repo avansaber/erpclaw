@@ -256,6 +256,15 @@ def read_set_payment(ctx: Ctx, inp) -> list[tuple[str, str]]:
     return rows
 
 
+def _not_undone_by(seq):
+    """The document posting joined as `posting` had no reversal posted up to the sequence: a credit note, a
+    discount or a write-off undone before the payment no longer lowered the invoice then."""
+    reversal = m.posting.alias("document_reversal")
+    return ~select(reversal.c.id).where(reversal.c.company_id == m.posting.c.company_id,
+                                        reversal.c.reverses_posting_id == m.posting.c.id,
+                                        reversal.c.seq <= seq).exists()
+
+
 def _payment_text(ctx: Ctx, pay: dict) -> Result:
     """The result of a payment, rendered from its stored rows: the commit and the read-back say the same."""
     pay_ccy = pay.get("currency") or ctx.currency
@@ -286,17 +295,20 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
                 m.posting, (m.posting.c.voucher_type == "sales_credit_note") &
                 (m.posting.c.voucher_id == t.credit_note.c.id) &
                 (m.posting.c.company_id == t.credit_note.c.company_id)).where(
-                t.credit_note.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]))).scalars()
+                t.credit_note.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
+                _not_undone_by(seq_of(pay["id"])))).scalars()
             given = ctx.conn.execute(select(t.discount.c.amount).join(
                 m.posting, (m.posting.c.voucher_type == d.VOUCHER) &
                 (m.posting.c.voucher_id == t.discount.c.id) &
                 (m.posting.c.company_id == t.discount.c.company_id)).where(
-                t.discount.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]))).scalars()
+                t.discount.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
+                _not_undone_by(seq_of(pay["id"])))).scalars()
             written = ctx.conn.execute(select(t.writeoff.c.amount).join(
                 m.posting, (m.posting.c.voucher_type == wo.VOUCHER) &
                 (m.posting.c.voucher_id == t.writeoff.c.id) &
                 (m.posting.c.company_id == t.writeoff.c.company_id)).where(
-                t.writeoff.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]))).scalars()
+                t.writeoff.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
+                _not_undone_by(seq_of(pay["id"])))).scalars()
             left = to_decimal(a.total) - sum((to_decimal(x) for x in upto), Decimal(0)) - \
                 sum((to_decimal(x) for x in credits), Decimal(0)) - \
                 sum((to_decimal(x) for x in given), Decimal(0)) - \
@@ -364,12 +376,14 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
             m.posting, (m.posting.c.voucher_type == "sales_credit_note") &
             (m.posting.c.voucher_id == t.credit_note.c.id) &
             (m.posting.c.company_id == t.credit_note.c.company_id)).where(
-            t.credit_note.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]))).scalars()
+            t.credit_note.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
+            _not_undone_by(seq_of(pay["id"])))).scalars()
         given = ctx.conn.execute(select(t.discount.c.amount).join(
             m.posting, (m.posting.c.voucher_type == d.VOUCHER) &
             (m.posting.c.voucher_id == t.discount.c.id) &
             (m.posting.c.company_id == t.discount.c.company_id)).where(
-            t.discount.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]))).scalars()
+            t.discount.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
+            _not_undone_by(seq_of(pay["id"])))).scalars()
         left = to_decimal(a.total) - sum((to_decimal(x) for x in upto), Decimal(0)) - \
             sum((to_decimal(x) for x in credits), Decimal(0)) - \
             sum((to_decimal(x) for x in given), Decimal(0))

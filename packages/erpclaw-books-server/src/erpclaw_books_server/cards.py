@@ -62,6 +62,37 @@ def parse_prepared_at(stamp: str) -> datetime:
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def card_expires_at(card_result: dict, valid_for: timedelta) -> datetime:
+    """When a door card result's card stops: its own ``expires_at`` (a card that waits for another person lives
+    longer), else ``prepared_at`` plus ``valid_for``, the default for a card that names no life."""
+    stamp = card_result.get("expires_at")
+    if isinstance(stamp, str) and stamp:
+        try:
+            return parse_prepared_at(stamp)
+        except ValueError:
+            pass
+    return parse_prepared_at(card_result["prepared_at"]) + valid_for
+
+
+def seconds_left(card: dict, now: datetime, default: timedelta | None = None) -> int | None:
+    """Seconds a card has left, for every countdown that shows one: its ``expires_in_sec`` (the page's card JSON),
+    else its ``expires_at`` (a door card result), else, with ``default``, its ``prepared_at`` plus that default.
+    None when the card names none of these; the caller keeps its own default then."""
+    raw = card.get("expires_in_sec")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return max(0, int(raw))
+    for key, extra in (("expires_at", timedelta(0)), ("prepared_at", default)):
+        stamp = card.get(key)
+        if extra is None or not isinstance(stamp, str) or not stamp:
+            continue
+        try:
+            at = parse_prepared_at(stamp) + extra
+        except ValueError:
+            return 0
+        return max(0, int((at - now).total_seconds()))
+    return None
+
+
 def normalize_valid_for(valid_for: timedelta | float | int) -> timedelta:
     """A validity as a timedelta; a plain number means that many seconds."""
     if isinstance(valid_for, timedelta):
@@ -127,7 +158,7 @@ class CardStore:
         """Keep a door card result under a fresh page token."""
         with _LOCK:
             self._seq += 1
-            expires_at = parse_prepared_at(card_result["prepared_at"]) + valid_for
+            expires_at = card_expires_at(card_result, valid_for)
             card = Card(seq=self._seq, page_token=secrets.token_urlsafe(32),
                         elicitation_id=secrets.token_urlsafe(16),
                         card_id=card_result["card_id"], digest=card_result["digest"],
@@ -333,7 +364,7 @@ def _apply_door_answer(card: Card, result: dict | None, *, note: str | None,
         card.digest = result["digest"]
         card.action = action
         card.card = result
-        card.expires_at = parse_prepared_at(result["prepared_at"]) + valid_for
+        card.expires_at = card_expires_at(result, valid_for)
         card.fresh_note = True
         card.version += 1
     elif kind == "refusal":

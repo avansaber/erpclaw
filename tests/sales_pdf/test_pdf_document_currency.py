@@ -69,6 +69,8 @@ def test_foreign_credit_note(engine, monkeypatch):
                         return self
                     def all(self):
                         return rows
+                    def __iter__(self):
+                        return iter(rows)
                 return Rows()
             return result
     with read_only(engine) as conn:

@@ -29,15 +29,19 @@ address bar and the access log keep no token.
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html
+import json
 import logging
 from datetime import timedelta
 from functools import partial
 
 import anyio
 from erpclaw_core import db, door, files, principals, uploads
-from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core import models as m
+from erpclaw_core.common import Refusal, company_ctx, now as engine_now
+from sqlalchemy import select
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -49,7 +53,6 @@ from .settings import OPEN_TOKEN_COOKIE, OPEN_TOKEN_QUERY, Settings
 
 log = logging.getLogger(__name__)
 
-SIGN_IN_TEXT = "Sign-in is not built yet."
 NOTE_MAX = 500
 NO_VERSION = object()
 OUT_OF_DATE = "This page is out of date. Open the card again."
@@ -157,6 +160,8 @@ def card_json(card: Card, now) -> dict:
                  "version": card.version}
     if "business_date" in shown:
         out["business_date"] = shown["business_date"]
+    if isinstance(shown.get("photo"), dict):
+        out["photo"] = dict(shown["photo"])
     if card.state == POSTED and isinstance(card.posted, dict):
         out["text"] = card.posted.get("text")
         out["data"] = card.posted.get("data")
@@ -169,6 +174,50 @@ def card_json(card: Card, now) -> dict:
     if card.answered_by is not None:
         out["approved_by"] = card.answered_by
     return out
+
+
+def card_photo_bytes(engine, card: Card) -> bytes | None:
+    """The bytes of the photo a card shows, or None. While the card waits: the held upload of its read set. After
+    it posted: the file kept under the card's operation key. Any other card (declined, too old, replaced, refused)
+    has none, even while its upload is still held. The bytes must have the card's sha256."""
+    photo = card.card.get("photo") if isinstance(card.card, dict) else None
+    if not isinstance(photo, dict) or card.state not in (WAITS, POSTED):
+        return None
+    with db.read_only(engine) as conn:
+        row = conn.execute(select(m.approval).where(m.approval.c.id == card.card_id)).mappings().first()
+        if row is None:
+            return None
+        ctx = company_ctx(conn, company_id=row["company_id"])
+        data = None
+        if card.state == WAITS and row["status"] == "pending":
+            held = [ref[1] for ref in json.loads(row["read_set_json"])
+                    if isinstance(ref, list) and len(ref) >= 2 and ref[0] == "upload"]
+            for uid in held:
+                upload = conn.execute(select(m.upload).where(
+                    m.upload.c.id == uid, m.upload.c.company_id == row["company_id"],
+                    m.upload.c.expires_at > engine_now())).mappings().first()
+                if upload is None or upload["sha256"] != photo.get("sha256"):
+                    continue
+                try:
+                    data = uploads.holding_path(files.root_dir(conn), row["company_id"], uid).read_bytes()
+                except (OSError, files.FileCheckFailed):
+                    data = None
+                break
+        elif card.state == POSTED:
+            kept = conn.execute(
+                select(m.attachment.c.file_id).join(m.file_object, m.file_object.c.id == m.attachment.c.file_id)
+                .where(m.attachment.c.company_id == row["company_id"],
+                       m.attachment.c.operation_key == row["operation_key"],
+                       m.attachment.c.removed_at.is_(None),
+                       m.file_object.c.sha256 == photo.get("sha256"))).scalars().first()
+            if kept is not None:
+                try:
+                    data = files.get(ctx, kept)
+                except Refusal:
+                    data = None
+    if data is None or hashlib.sha256(data).hexdigest() != photo.get("sha256"):
+        return None
+    return data
 
 
 def _sign_in_html() -> str:
@@ -502,13 +551,14 @@ def page_routes(engine, settings: Settings, store: CardStore,
         if cards.expired_due(card, utcnow()):
             await tools.expire_card(engine, card)
         now = utcnow()
+        token = request.path_params["token"]
         if settings.open_page:
-            return Response(views.card_page(card_json(card, now), "", None),
+            return Response(views.card_page(card_json(card, now), "", None, token=token),
                             media_type="text/html; charset=utf-8")
         data = card_json(card, now)
         data["approvable"] = await _approvable_for(engine, card, person)
         csrf = request.cookies.get("erpclaw_csrf") or ""
-        return Response(views.card_page(data, csrf, person["name"]),
+        return Response(views.card_page(data, csrf, person["name"], token=token),
                         media_type="text/html; charset=utf-8")
 
     async def get_json(request: Request) -> Response:
@@ -538,6 +588,31 @@ def page_routes(engine, settings: Settings, store: CardStore,
         else:
             data["approvable"] = await _approvable_for(engine, card, person)
         return JSONResponse(data)
+
+    async def get_photo(request: Request) -> Response:
+        if not settings.open_page:
+            try:
+                person = await _who(request)
+            except Exception:
+                log.exception("who failed")
+                return JSONResponse({"error": "The server failed."}, status_code=500)
+            if person is None:
+                return JSONResponse({"error": "sign_in_needed"}, status_code=401)
+        card = store.by_token(request.path_params["token"], utcnow())
+        if card is None:
+            return Response("Not found", status_code=404, media_type="text/plain")
+        if cards.expired_due(card, utcnow()):
+            await tools.expire_card(engine, card)
+        try:
+            data = await anyio.to_thread.run_sync(card_photo_bytes, engine, card)
+        except Exception:
+            log.exception("the card photo failed")
+            return JSONResponse({"error": "The server failed."}, status_code=500)
+        if data is None:
+            return Response("Not found", status_code=404, media_type="text/plain")
+        return Response(data, media_type=card.card["photo"]["media_type"],
+                        headers={"Content-Disposition": "inline", "X-Content-Type-Options": "nosniff",
+                                 "Cache-Control": "no-store"})
 
     async def _answer(request: Request, note: str | None, approve: bool, person,
                       shown_version=NO_VERSION) -> Response:
@@ -762,6 +837,7 @@ def page_routes(engine, settings: Settings, store: CardStore,
             Route("/api/due-work", gate(api_due_work), methods=["GET"]),
             Route("/a/{token}", gate(show_page), methods=["GET"]),
             Route("/api/cards/{token}", gate(get_json), methods=["GET"]),
+            Route("/api/cards/{token}/photo", gate(get_photo), methods=["GET"]),
             Route("/api/cards/{token}/yes", gate(answer_yes), methods=["POST"]),
             Route("/api/cards/{token}/no", gate(answer_no), methods=["POST"]),
             Route("/api/cards/{token}/change", gate(answer_change), methods=["POST"]),

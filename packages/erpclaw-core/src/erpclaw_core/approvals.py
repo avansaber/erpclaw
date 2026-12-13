@@ -5,7 +5,9 @@ versions, the normalised arguments, the read set (each row's digest), the
 preview the owner sees, a random nonce, its expiry and its operation key; its
 digest covers all of them. Propose needs `draft`; a conversation holds at most
 one pending card, so a new card supersedes the conversation's pending one,
-whatever its operation, and says so.
+whatever its operation, and says so. A card that waits for another person to
+approve it is parked: it lives longer and no other card or turn of its
+conversation ends it.
 
 A conversation's fence decides which turn may make or
 approve a card: a generation that only grows and a live token, set by
@@ -63,7 +65,42 @@ PAYMENT_SWITCH_VERSION = "0.0.3"
 _PAYMENT_SWITCH_CONTRACTS = frozenset({"record_payment", "reverse_payment", "cancel_invoice"})
 
 VALID_FOR = timedelta(minutes=10)
-FOOTER = "Valid 10 minutes. Rechecked before saving."
+# A card that waits for another person (its preparer may not approve it) lives as long as a held upload
+# (uploads.HOLD), so a receipt's card never outlives its photo. It is parked in its conversation: no other card
+# and no later turn of that conversation ends it; its answer, its own life or the recheck at approval does.
+WAITING_VALID_FOR = timedelta(hours=24)
+
+
+def _span_words(life: timedelta) -> str:
+    """A card's life in words: whole hours as hours, else whole minutes."""
+    seconds = int(life.total_seconds())
+    if seconds % 3600 == 0:
+        n, unit = seconds // 3600, "hour"
+    else:
+        n, unit = seconds // 60, "minute"
+    return f"{n} {unit}" if n == 1 else f"{n} {unit}s"
+
+
+# The words of each life, fixed when the module loads: a card's texts name the life it was made with.
+_SPAN = {False: _span_words(VALID_FOR), True: _span_words(WAITING_VALID_FOR)}
+
+
+def life_of(parked: bool) -> timedelta:
+    """The life a new card gets: the waiting life for a card that waits for another person, else the short one."""
+    return WAITING_VALID_FOR if parked else VALID_FOR
+
+
+def footer_for(parked: bool) -> str:
+    """The validity line a card ends with, naming its own life."""
+    return f"Valid {_SPAN[bool(parked)]}. Rechecked before saving."
+
+
+def expired_text(parked: bool) -> str:
+    """What an expired card says, naming its own life."""
+    return f"That card expired after {_SPAN[bool(parked)]}. Ask again and I'll prepare a fresh one."
+
+
+FOOTER = footer_for(False)
 
 
 def _check_ownership(conversation_id: str | None, ownership_check: Callable[[str], bool] | None) -> None:
@@ -205,7 +242,7 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     preview = contract.preview(ctx, inp)
     card = preview.card.as_dict()
     card["lines"] = [["Company", ctx.company_name], *[list(x) for x in card["lines"]]]
-    card["footer"] = (card["footer"] + " " if card["footer"] else "") + FOOTER
+    footer = card["footer"]
     card["currency"] = ctx.currency  # the books' functional currency; each amount names its own
     card["amounts"] = [{**a, "index": a["index"] + 1} if a["where"] == "lines" else a for a in card["amounts"]]
     if date_source is not None:  # at the end: no money index moves, and the line carries none
@@ -234,7 +271,23 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
                 stated = {**stated, "approvers": sorted(approvers), "waits_for": waits_for}
         if stated is not None:
             card[approval_needs.CARD_KEY] = stated
+    # the validity line last: a card that waits for another person names its waiting life. At approval the stored
+    # card's own mark decides (`card_parked`), so the recomputed card says what the shown card said.
+    parked = ctx.extra.get("card_parked")
+    if parked is None:
+        parked = waits_for_another(ctx.conn, ctx.extra.get("preparer_id"), ctx.company_id, contract.name,
+                                   card.get(approval_needs.CARD_KEY))
+    card["footer"] = (footer + " " if footer else "") + footer_for(parked)
     return card
+
+
+def waits_for_another(conn: Connection, preparer_id: str | None, company_id: str, contract_name: str,
+                      needs: dict | None) -> bool:
+    """Whether a card waits for a person other than its preparer: the preparer may not approve it (missing its
+    rights or its stated rights, or outside its stated approvers). A card with no preparer waits for no one."""
+    if preparer_id is None:
+        return False
+    return not approval_needs.may_approve(conn, preparer_id, company_id, contract_name, needs)
 
 
 def _owner(conn: Connection) -> dict:
@@ -252,12 +305,19 @@ def _write_contract(contract: Contract) -> None:
         _not_a_write(contract)
 
 
-GONE = {"expired": "That card expired after 10 minutes. Ask again and I'll prepare a fresh one.",
+GONE = {"expired": expired_text(False),
         "invalidated": "That card was made before a change to who may do what, so it can no longer be approved. "
                        "Ask again for a fresh one.",
         "declined": "That card was declined; nothing was saved.",
         "superseded": "That card was replaced by a newer one; nothing was saved from it."}
 ENDED = "That card belonged to a request that has ended; nothing was saved."
+
+
+def _gone(status: str, card: dict, default: str | None = None) -> str:
+    """What an ended card says: an expired card names its own life; any other end, its fixed words."""
+    if status == "expired":
+        return expired_text(bool(card.get("parked")))
+    return GONE[status] if default is None else GONE.get(status, default)
 FRESH = "Something changed since that card was made, so nothing was saved. Here is a fresh card."
 
 
@@ -322,7 +382,8 @@ class _Stale(Exception):
 def _activate(engine: Engine, conversation_id: str, company_id: str, generation: int, token: str) -> Activation:
     """Set the conversation's fence to this turn's generation and token, only if the generation is higher than the
     fence's (a compare-and-set), superseding in the same transaction every pending card of the
-    conversation whose token is not this one. A stale generation changes nothing and returns the fence's."""
+    conversation whose token is not this one, except a parked card (it waits for another person). A stale
+    generation changes nothing and returns the fence's."""
     if not token:
         raise ValueError("an activation needs a request token")
     try:
@@ -336,8 +397,9 @@ def _activate(engine: Engine, conversation_id: str, company_id: str, generation:
             if generation <= fence["generation"]:
                 raise _Stale(fence["generation"])  # rolls back: a failed activation writes nothing
             a = m.approval
+            # a card parked for another person: no turn of its conversation ends it
             others = conn.execute(_for_update(conn, select(a.c.id).where(
-                a.c.conversation_id == conversation_id, a.c.status == "pending",
+                a.c.conversation_id == conversation_id, a.c.status == "pending", a.c.parked.is_(False),
                 a.c.request_card_token.is_distinct_from(token)).order_by(a.c.id))).scalars().all()
             for aid in others:
                 _end(conn, aid, "superseded", _decision("superseded", ENDED))
@@ -381,7 +443,7 @@ def set_aside(engine: Engine, conversation_id: str, token: str, approval_id: str
         if a["status"] == "pending":  # expired or invalidated untouched: it ends as that now
             now_status = _status_now(conn, a)
             if now_status != "pending":
-                _end(conn, a["id"], now_status, _decision(now_status, GONE[now_status]))
+                _end(conn, a["id"], now_status, _decision(now_status, _gone(now_status, a)))
                 a["status"] = now_status
         if a["status"] == "pending":
             _end(conn, a["id"], "superseded", _decision("superseded", text, refusal))
@@ -404,7 +466,7 @@ def _ended_text(conn: Connection, a: dict) -> str:
         if o is not None and o["status"] == "committed":
             return f"That card was already approved: {r.get('text') or 'it was saved.'} Your change wasn't applied."
         return f"That card was already approved, and {r.get('text') or 'nothing was saved.'} Your change wasn't applied."
-    return f"{GONE.get(a['status'], 'That card can no longer be approved.')} Your change wasn't applied."
+    return f"{_gone(a['status'], a, 'That card can no longer be approved.')} Your change wasn't applied."
 
 
 def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str | None = None,
@@ -415,7 +477,8 @@ def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str
     """Build the exact preview and its read set and store a pending card; writes no business row. Needs `draft`.
     In a conversation the new card supersedes the conversation's pending card, whatever its operation, and names it
     in `data["set_aside"]`; a person ends only that person's card: while another person's card still waits there, the
-    conversation is not this person's (`no_conversation`) and nothing changes. With a request token the
+    conversation is not this person's (`no_conversation`) and nothing changes. A parked card (one that waits for
+    another person to approve it) is never ended here: the new card is made beside it. With a request token the
     conversation's fence must hold it live. With `replaces`, the named card must be this conversation's and still
     pending, else no card is made and its outcome is returned; the new card takes the named card's token, if it has
     one, and passes that token's fence. The fence and the named card are checked before the preview. While the company is pending (`init --own-books`),
@@ -481,7 +544,7 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
             if replaces is not None and pred["status"] == "pending":  # expired or invalidated untouched: it ends now
                 status = _status_now(conn, pred)
                 if status != "pending":
-                    _end(conn, pred["id"], status, _decision(status, GONE[status]))
+                    _end(conn, pred["id"], status, _decision(status, _gone(status, pred)))
                     pred["status"] = status
             if pred["status"] != "pending":
                 if stale_of is not None:  # claimed or ended meanwhile: its own outcome, after this transaction
@@ -501,17 +564,22 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         set_aside = None
         if stale_of is not None:
             _end(conn, pred["id"], "superseded", _decision("superseded", FRESH, fresh_approval_id=new))
+        parked = waits_for_another(conn, who["id"], ctx.company_id, contract.name,
+                                   preview.get(approval_needs.CARD_KEY))
         if conversation_id is not None:  # one pending card per conversation, whatever its operation
+            # A card parked for another person is outside the one: the new card is made beside it,
+            # and only its answer, its own life or the recheck at approval ends it.
             a = m.approval
             for row in conn.execute(_for_update(conn, select(a).where(
-                    a.c.conversation_id == conversation_id, a.c.status == "pending").order_by(a.c.id))).mappings().all():
+                    a.c.conversation_id == conversation_id, a.c.status == "pending",
+                    a.c.parked.is_(False)).order_by(a.c.id))).mappings().all():
                 if row["principal_id"] != who["id"]:
                     # a conversation id is no sign-in: a person ends only that person's waiting cards; another
                     # person's card that still waits makes the conversation not this person's, and nothing changes
                     gone = _status_now(conn, dict(row))
                     if gone == "pending":
                         raise Refusal("That conversation was not found.", "no_conversation")
-                    _end(conn, row["id"], gone, _decision(gone, GONE[gone]))
+                    _end(conn, row["id"], gone, _decision(gone, _gone(gone, row)))
                     continue
                 _end(conn, row["id"], "superseded", _decision("superseded", GONE["superseded"]))
                 set_aside = {"approval_id": row["id"], "title": _title(row)}
@@ -533,11 +601,12 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
         card = {"id": new, "principal_id": who["id"], "company_id": ctx.company_id,
                 "conversation_id": conversation_id, "contract": contract.name, "contract_version": p.version,
                 "policy_version": who["grants_version"], "impl_version": impl_version(contract),
-                "nonce": secrets.token_hex(16), "operation_key": new_id(), "expires_at": now() + VALID_FOR}
+                "nonce": secrets.token_hex(16), "operation_key": new_id(),
+                "expires_at": now() + life_of(parked)}
         d = digest(_fields(card, norm, rs, preview))
         conn.execute(m.approval.insert().values(
             **card, args_json=canonical(norm), read_set_json=canonical(rs), card_json=canonical(preview), digest=d,
-            status="pending", created_at=now(), request_card_token=token))
+            status="pending", created_at=now(), request_card_token=token, parked=parked))
     data = {}
     if set_aside:
         data["set_aside"] = set_aside
@@ -589,7 +658,7 @@ def _touch(engine: Engine, a: dict) -> str:
         status = _status_now(conn, a)
     if status != "pending":
         with engine.begin() as conn:
-            _end(conn, a["id"], status, _decision(status, GONE[status]))
+            _end(conn, a["id"], status, _decision(status, _gone(status, a)))
     return status
 
 
@@ -606,7 +675,7 @@ def decline(engine: Engine, approval_id: str, principal: dict | None = None, *,
             raise Refusal("You may not decline cards in this company.", "forbidden")
     status = _touch(engine, a)
     if status != "pending":
-        return Outcome(status, GONE.get(status, f"That card is {status}."), approval_id)
+        return Outcome(status, _gone(status, a, f"That card is {status}."), approval_id)
     with engine.begin() as conn:
         decision = _decision("declined", GONE["declined"])
         if note:
@@ -696,7 +765,8 @@ def _end_before_claim(engine: Engine, a, r: Refusal, seen: dict, ownership_check
         now_card = _card(conn, a["id"])
     if now_card["status"] == "consumed":
         return read_back(engine, a["operation_key"], seen, ownership_check=ownership_check)
-    return Outcome(now_card["status"], GONE.get(now_card["status"], "That card can no longer be approved."), a["id"])
+    return Outcome(now_card["status"], _gone(now_card["status"], now_card, "That card can no longer be approved."),
+                   a["id"])
 
 
 def committing(ctx: Ctx) -> str | None:
@@ -740,7 +810,7 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
         return _decided(engine, a, seen, ownership_check)
     status = _touch(engine, a)
     if status != "pending":
-        return Outcome(status, GONE.get(status, f"That card is {status} and cannot be approved."), approval_id)
+        return Outcome(status, _gone(status, a, f"That card is {status} and cannot be approved."), approval_id)
     contract = REGISTRY.contracts[a["contract"]]
     try:
         _write_contract(contract)  # a card made before its operation was switched off does not commit
@@ -802,6 +872,7 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
             ctx = company_ctx(conn, actor=approver["name"], company_id=a["company_id"],
                                   business_date=business_date)
             ctx.extra["preparer_id"] = a["principal_id"]
+            ctx.extra["card_parked"] = bool(a.get("parked"))
             # 3 and 4. the posting locks, then the document locks; then recompute under them. A refusal here (the
             # plugin no longer enabled, the request no longer allowed or now ambiguous) ends the card inside this
             # transaction, the claim still held, so no other approval can claim it in between: no outcome, no
@@ -941,7 +1012,7 @@ def _now_outcome(engine: Engine, approval_id: str, seen: dict, ownership_check, 
     if a["status"] != "pending":
         return _decided(engine, a, seen, ownership_check, business_date=business_date)
     status = _touch(engine, a)
-    return Outcome(status, GONE.get(status, "That card can no longer be approved."), approval_id)
+    return Outcome(status, _gone(status, a, "That card can no longer be approved."), approval_id)
 
 
 def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 0, business_date=None) -> Outcome:
@@ -949,7 +1020,7 @@ def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 
     as the same events; a fresh card while it is pending and its token live, else that card's own outcome. A card
     ended before decisions were stored (older books) gives the plain message of its status."""
     if not a["decision_json"]:
-        return Outcome(a["status"], GONE.get(a["status"], f"That card is {a['status']} and cannot be approved."),
+        return Outcome(a["status"], _gone(a["status"], a, f"That card is {a['status']} and cannot be approved."),
                        a["id"])
     d = json.loads(a["decision_json"])
     fresh_id = d.get("fresh_approval_id")
@@ -969,7 +1040,7 @@ def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 
             return read_back(engine, f["operation_key"], seen, ownership_check=ownership_check)
         if f["status"] != "pending":
             return _decided(engine, f, seen, ownership_check, depth + 1, business_date)
-        return Outcome(status, GONE.get(status, "That card can no longer be approved."), f["id"])
+        return Outcome(status, _gone(status, f, "That card can no longer be approved."), f["id"])
     return Outcome(d["status"], d["text"], a["id"],
                    data={k: d[k] for k in ("code", "options", "data", "capability") if k in d})
 

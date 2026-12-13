@@ -7,7 +7,10 @@ that replaced it.
 from __future__ import annotations
 
 import html
+from datetime import datetime, timezone
+from urllib.parse import quote
 
+from ..cards import seconds_left
 from .result import result_block
 from .style import STYLE
 
@@ -17,6 +20,28 @@ _FOOT_TAIL = "Rechecked before saving."
 
 def _esc(value) -> str:
     return html.escape(str(value if value is not None else ""), quote=True)
+
+
+_PHOTO_TYPES = ("image/jpeg", "image/png")
+
+
+def photo_html(photo, token) -> str:
+    """The card's photo beside its rows, from the card's photo route: an image for PNG and JPEG, a PDF in a
+    frame. Nothing when the card has no photo or no page token."""
+    if not isinstance(photo, dict) or not isinstance(token, str) or not token:
+        return ""
+    src = _esc(f"/api/cards/{quote(token, safe='')}/photo")
+    name = _esc(photo.get("name") or "")
+    kind = photo.get("media_type")
+    if kind in _PHOTO_TYPES:
+        shown = (f"<img class=\"photo\" src=\"{src}\" alt=\"{name}\" "
+                 "style=\"max-width:100%;max-height:480px;display:block\">")
+    elif kind == "application/pdf":
+        shown = (f"<iframe class=\"photo\" src=\"{src}\" title=\"{name}\" "
+                 "style=\"width:100%;height:480px;border:0\"></iframe>")
+    else:
+        return ""
+    return f"<figure class=\"photo-box\">{shown}<figcaption>{name}</figcaption></figure>"
 
 
 def _pill(state: str) -> tuple[str, str]:
@@ -110,9 +135,49 @@ def _script(secs: int) -> str:
       .then(function (r) { if (!r.ok) throw new Error("bad"); location.reload(); })
       .catch(function () { fail("Not saved. Try again."); });
   }
+  function setButtonsEnabled(enabled) {
+    var btns = document.querySelectorAll(".buttons button");
+    for (var i = 0; i < btns.length; i++) { btns[i].disabled = !enabled; }
+    var sendBtn = document.getElementById("change-send");
+    if (sendBtn) { sendBtn.disabled = !enabled; }
+  }
+  // A Yes whose answer never arrives usable may still have posted, so
+  // it is never sent again: show the checking line, keep the buttons
+  // disabled, and read the card again until the server gives a state.
+  // Only a card that still waits proves the Yes never arrived.
+  function checkYes() {
+    fail("Checking the result. Do not answer again.");
+    setButtonsEnabled(false);
+    function readAgain() {
+      fetch("/api/cards/" + tok, {headers: {"Accept": "application/json"}})
+        .then(function (r) {
+          if (!r.ok) throw new Error("bad");
+          return r.json();
+        })
+        .then(function (card) {
+          if (card && card.state && card.state !== "waits") {
+            location.reload();
+          } else if (card && card.state === "waits") {
+            setButtonsEnabled(true);
+            fail("Not saved. Try again.");
+          } else {
+            setTimeout(readAgain, 1000);
+          }
+        })
+        .catch(function () { setTimeout(readAgain, 1000); });
+    }
+    readAgain();
+  }
+  function sendYes(body) {
+    setButtonsEnabled(false);
+    fetch("/api/cards/" + tok + "/yes", {method: "POST",
+      headers: {"Content-Type": "application/json"}, body: body})
+      .then(function (r) { if (!r.ok) throw new Error("bad"); location.reload(); })
+      .catch(function () { checkYes(); });
+  }
   var yes = document.getElementById("yes");
   if (yes) {
-    yes.onclick = function () { send("/yes", withVersion({csrf: forged})); };
+    yes.onclick = function () { sendYes(withVersion({csrf: forged})); };
   }
   var no = document.getElementById("no");
   if (no) { no.onclick = function () { send("/no", withVersion({csrf: forged})); }; }
@@ -151,17 +216,18 @@ def _script(secs: int) -> str:
 </script>""" % (secs, _FOOT_TAIL)
 
 
-def card_page(card: dict, csrf, who) -> str:
-    """The full card page as one HTML string."""
+def card_page(card: dict, csrf, who, token: str | None = None) -> str:
+    """The full card page as one HTML string; with the page token, the card's photo beside its rows."""
     card = card if isinstance(card, dict) else {}
     state = card.get("state", "waits")
     title = _esc(card.get("title") or card.get("action") or "")
-    try:
-        secs = int(card.get("expires_in_sec", 600))
-    except (TypeError, ValueError):
-        secs = 600
-    if secs < 0:
-        secs = 0
+    left = seconds_left(card, datetime.now(timezone.utc))  # the card's own expiry first
+    if left is None:
+        try:
+            left = int(card.get("expires_in_sec", 600))
+        except (TypeError, ValueError):
+            left = 600
+    secs = max(0, left)
     display = f"{secs // 60}:{secs % 60:02d}"
     pill_text, pill_class = _pill(state)
 
@@ -240,7 +306,7 @@ def card_page(card: dict, csrf, who) -> str:
             f"<div><p class=\"confirm\">CONFIRM</p><h1 class=\"title\">{title}</h1></div>"
             "</div>"
             f"<span class=\"pill {pill_class}\">{_esc(pill_text)}</span></div>"
-            f"<div class=\"rows\"><table>{row_html}</table></div>"
+            f"<div class=\"rows\"><table>{row_html}</table>{photo_html(card.get('photo'), token)}</div>"
             f"{warn_html}{details_html}{fresh_html}{question_html}{mid}{foot_html}{csrf_html}"
             "</div>"
             f"{under}</div>{script_html}</body></html>")

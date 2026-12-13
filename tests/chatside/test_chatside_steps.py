@@ -44,7 +44,7 @@ ROUTES = (
     {"model": "openrouter/qwen/qwen3.5-9b"},
     {"model": "openrouter/qwen/qwen3.5-27b"},
     {"model": "mock/mock-small", "mock_url": MOCK},
-    {"model": "mock/student9b-muse", "mock_url": MOCK},
+    {"model": "mock/mock-large", "mock_url": MOCK},
 )
 # The runner's limit for one turn (seconds).
 RUNNER_LIMIT = 120
@@ -211,7 +211,7 @@ def chat_run(tmp_path):
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=books.url,
-            books_token="dummy-token-for-t404-test",
+            books_token="dummy-token",
             books_today="2026-11-19",
             trial_dir=str(tmp_path / "trial"),
             settings=cfg,

@@ -20,7 +20,7 @@ from erpclaw_core.manifest import SlotDecl
 from erpclaw_core.money import canonical, fmt, to_decimal
 from erpclaw_core.plugins import call_service
 
-from . import providers
+from . import old_links, providers
 from . import tables as t
 
 TERMS = ("One payment, by card only. The link switches off when the invoice is cancelled, credited or paid "
@@ -74,7 +74,8 @@ def _exists(number: str, provider: str) -> Refusal:
 
 
 def _plan(ctx: Ctx, inp: MakePayLink) -> dict:
-    """The open invoice the link is for, or the refusal."""
+    """The open invoice the link is for, or the refusal: an amount the provider cannot take is refused here, before
+    anything is sent."""
     said = inp.invoice.strip()
     found = _open_invoice(ctx, said)
     if found is None:
@@ -83,8 +84,15 @@ def _plan(ctx: Ctx, inp: MakePayLink) -> dict:
     if live:
         raise _exists(found["invoice"], live[0]["provider"])
     if not providers.available(inp.provider):
-        raise Refusal(f"{providers.title(inp.provider)} pay links are not available in this version.",
-                      "provider_unavailable")
+        text = f"{providers.title(inp.provider)} pay links are not available here"
+        others = [providers.title(name) for name in providers.PROVIDERS
+                  if name != inp.provider and providers.available(name)]
+        if others:
+            text += f"; make the link with {' or '.join(others)} instead"
+        raise Refusal(f"{text}.", "provider_unavailable")
+    check_amount = getattr(providers.links_module(inp.provider), "check_amount", None)
+    if check_amount is not None:
+        check_amount(to_decimal(found["outstanding"]), found["currency"])
     return found
 
 
@@ -177,6 +185,7 @@ def run_list_pay_links(ctx: Ctx, inp: ListPayLinks) -> Result:
     rows = ctx.conn.execute(q.order_by(t.link.c.created_at, t.link.c.id)).mappings().all()
     if not rows:
         return Result("Pay links: none.", {"links": []})
+    wrong = {link["id"]: link["words"] for link in old_links.waiting(ctx)}
     links, lines, amounts = [], [f"Pay links: {len(rows)}."], []
     for row in rows:
         url = (row["url"] or "") if row["state"] in SHOWS_URL else ""
@@ -187,6 +196,9 @@ def run_list_pay_links(ctx: Ctx, inp: ListPayLinks) -> Result:
         amounts.extend(sh.amounts)
         lines.append(f"  {row['invoice_number']} {providers.title(row['provider'])} {row['state']} {shown} "
                      f"{row['currency']}" + (f" {url}" if url else ""))
+        if row["id"] in wrong:  # made before the currency fix: it asks Stripe for the wrong amount
+            links[-1]["words"] = wrong[row["id"]]
+            lines.append(f"    {wrong[row['id']]}")
     return Result("\n".join(lines), {"links": links}, [], amounts)
 
 

@@ -29,14 +29,14 @@ VOUCHER_TYPE = "transfer"
 class RecordTransfer(Input):
     source: str = Field(min_length=1, max_length=200,
                         description=(
-                            "The account as the owner named it: its name in the owner's words "
-                            "(e.g. bank, cash, rent), or its number if the owner said one. "
-                            "Never send the number and the name together."))
+                            "The bank or cash account the money leaves, as the owner named it: "
+                            "its name in the owner's words (e.g. bank, cash), or its number if "
+                            "the owner said one. Never send the number and the name together."))
     destination: str = Field(min_length=1, max_length=200,
                              description=(
-                                 "The account as the owner named it: its name in the owner's words "
-                                 "(e.g. bank, cash, rent), or its number if the owner said one. "
-                                 "Never send the number and the name together."))
+                                 "The bank or cash account the money goes to, as the owner named it: "
+                                 "its name in the owner's words (e.g. bank, cash), or its number if "
+                                 "the owner said one. Never send the number and the name together."))
     amount: str = Field(min_length=1, max_length=80,
                         description="The amount as exact decimal text, e.g. 1000.00.")
     date: dt.date | None = Field(default=None, description="The transfer date, YYYY-MM-DD. Defaults to today.")
@@ -47,9 +47,9 @@ def _token(*parts) -> str:
 
 
 def _live_bank_labels(ctx: Ctx) -> list[str]:
-    """Every live bank-role leaf of this company, by number, as "number name"."""
+    """Every live bank or cash leaf of this company, by number, as "number name"."""
     rows = ctx.conn.execute(select(m.account).where(
-        m.account.c.company_id == ctx.company_id, m.account.c.account_type == "bank",
+        m.account.c.company_id == ctx.company_id, m.account.c.account_type.in_(("bank", "cash")),
         m.account.c.is_group.is_(False)).order_by(m.account.c.number)).mappings()
     return [f"{r['number']} {r['name']}" for r in rows if not r["frozen"]]
 
@@ -68,8 +68,8 @@ def _resolve_account(ctx: Ctx, said: str, field: str) -> dict:
 
 
 def _require_bank(account: dict) -> None:
-    """A bank-role leaf that is not frozen, or the refusal naming it."""
-    if account["is_group"] or account["account_type"] != "bank" or account["frozen"]:
+    """A bank or cash leaf that is not frozen, or the refusal naming it."""
+    if account["is_group"] or account["account_type"] not in ("bank", "cash") or account["frozen"]:
         raise Refusal(f"{account['number']} {account['name']} is not a bank or cash account.",
                       "account_not_bank")
 

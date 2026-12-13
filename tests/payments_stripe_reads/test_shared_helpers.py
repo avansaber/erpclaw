@@ -1,11 +1,10 @@
-"""The shared read helpers: the company day, minor units and the list pager."""
+"""The shared read helpers: the company day and the list pager."""
 
 from __future__ import annotations
 
 import dataclasses
 import types
 from datetime import date
-from decimal import Decimal
 
 import pytest
 
@@ -40,36 +39,6 @@ def test_company_day_refuses_a_bad_stamp(engine):
             with pytest.raises(Refusal) as got:
                 findings.company_day(ctx, bad)
             assert got.value.code == "provider_answer_bad"
-
-
-def test_amount_from_minor():
-    assert findings.amount_from_minor(20000, "usd", allow_negative=False, require_positive=True) == Decimal(
-        "200.00"
-    )
-    assert findings.amount_from_minor(5000, "jpy", allow_negative=False, require_positive=True) == Decimal("5000")
-    assert findings.amount_from_minor(0, "usd", allow_negative=False, require_positive=False) == Decimal("0.00")
-    bad = [
-        (20000, "xxn", {"allow_negative": False, "require_positive": True}),
-        (20.5, "usd", {"allow_negative": False, "require_positive": True}),
-        (-5, "usd", {"allow_negative": False, "require_positive": False}),
-        (0, "usd", {"allow_negative": False, "require_positive": True}),
-    ]
-    for minor, currency, kw in bad:
-        with pytest.raises(Refusal) as got:
-            findings.amount_from_minor(minor, currency, **kw)
-        assert got.value.code == "provider_answer_bad"
-
-
-def test_minor_from_amount():
-    assert findings.minor_from_amount(Decimal("200.00"), "usd") == 20000
-    assert findings.minor_from_amount(Decimal("5000"), "JPY") == 5000
-    assert findings.minor_from_amount(200, "usd") == 20000
-    with pytest.raises(ValueError):
-        findings.minor_from_amount(Decimal("10.001"), "usd")
-    with pytest.raises(ValueError):
-        findings.minor_from_amount(Decimal("10.00"), "xxn")
-    with pytest.raises(ValueError):
-        findings.minor_from_amount(Decimal("-1.00"), "usd")
 
 
 def test_pages_without_tag_follow_starting_after(fake_call, store, shapes):

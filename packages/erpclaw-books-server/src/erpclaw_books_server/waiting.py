@@ -25,9 +25,10 @@ from datetime import datetime, timedelta, timezone
 
 from erpclaw_core import door
 
-from .cards import Links
+from .cards import Links, seconds_left
+from .views.card import photo_html
 
-_VALID_FOR = timedelta(minutes=10)
+_VALID_FOR = timedelta(minutes=10)  # the default for a card that names no expiry
 
 _PILL = {"waits": "Needs your OK", "posted": "Done", "declined": "Not done",
          "change_asked": "Not done", "too_old": "Too old", "stopped": "Stopped",
@@ -105,25 +106,9 @@ def _token_of(link) -> str | None:
 
 
 def _seconds_left(card: dict, now: datetime) -> int:
-    raw = card.get("expires_in_sec")
-    if isinstance(raw, bool):
-        raw = None
-    if isinstance(raw, (int, float)):
-        return max(0, int(raw))
-    stamp = card.get("prepared_at")
-    if isinstance(stamp, str):
-        try:
-            try:
-                made = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
-                made = made.replace(tzinfo=timezone.utc)
-            except ValueError:
-                made = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                if made.tzinfo is None:
-                    made = made.replace(tzinfo=timezone.utc)
-        except ValueError:
-            return 0
-        return max(0, int(((made + _VALID_FOR) - now).total_seconds()))
-    return 0
+    """The card's own time left (its expiry first); 10 minutes from ``prepared_at`` only when it names none."""
+    left = seconds_left(card, now, _VALID_FOR)
+    return 0 if left is None else left
 
 
 def _left_text(seconds: int) -> str:
@@ -163,7 +148,7 @@ def _render_card(card: dict, csrf: str, others: bool, now: datetime) -> str | No
     parts = [f"<tr><td>{label}</td><td>{value}</td></tr>" for label, value in rows]
     body = [f'<p class="confirm">Confirm</p><h1>{title}</h1>'
             f'<p class="pill">Needs your OK</p>',
-            f"<table>{''.join(parts)}</table>"]
+            f"<table>{''.join(parts)}</table>{photo_html(card.get('photo'), token)}"]
     if warnings:
         body.append("<ul class=\"warnings\">"
                     + "".join(f"<li>! {item}</li>" for item in warnings) + "</ul>")

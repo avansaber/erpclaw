@@ -62,6 +62,8 @@ purchase_order = Table(
     Column("cancelled_at", Date, nullable=True),
     Column("operation_key", String(36), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    # The old system's order number of an order brought in at the move; set once at the insert.
+    Column("import_ref", String(60), nullable=True),
     ForeignKeyConstraint(["company_id", "supplier_id"], ["party.company_id", "party.id"],
                          name="fk_purchase_order_supplier"),
     UniqueConstraint("company_id", "id", name="uq_purchase_order_company_id"),

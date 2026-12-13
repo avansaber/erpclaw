@@ -1,0 +1,1167 @@
+diff --git a/packages/app/src/session/requests/books-card-panel.tsx b/packages/app/src/session/requests/books-card-panel.tsx
+index 232d8bd816..d64908049a 100644
+--- a/packages/app/src/session/requests/books-card-panel.tsx
++++ b/packages/app/src/session/requests/books-card-panel.tsx
+@@ -16,6 +16,7 @@ import {
+   type BooksCardStore,
+ } from "./books-card"
+ import { booksCardPhoto } from "./books-card-photo"
++import { BOOKS_SESSION_CHANGED_EVENT } from "./books-sign-in"
+ 
+ export function BooksCardView(props: { store: BooksCardStore }) {
+   const store = props.store
+@@ -64,6 +65,23 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+     window.addEventListener("resize", onResize)
+     onCleanup(() => window.removeEventListener("resize", onResize))
+   })
++  // The card reads its current state from the books server after any
++  // change of the books session (a sign-in in the app's own window sends
++  // this event; the web form's sign-in carries on in the store), and when
++  // the window becomes visible again. The dock and the inbox draw this
++  // one panel, so both listen. The read never answers the card.
++  onMount(() => {
++    const onSession = () => store.recheck()
++    const onVisible = () => {
++      if (document.visibilityState === "visible") store.recheck()
++    }
++    window.addEventListener(BOOKS_SESSION_CHANGED_EVENT, onSession)
++    document.addEventListener("visibilitychange", onVisible)
++    onCleanup(() => {
++      window.removeEventListener(BOOKS_SESSION_CHANGED_EVENT, onSession)
++      document.removeEventListener("visibilitychange", onVisible)
++    })
++  })
+ 
+   return (
+     <div
+@@ -385,7 +403,9 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+           </p>
+         )}
+       </Show>
+-      <Show when={store.signInNeeded()}>
++      {/* Inside the Mac app the line names the app's own sign-in button
++          at the top of the window; this button would open the web form. */}
++      <Show when={store.signInNeeded() && !store.nativeSignIn()}>
+         <button
+           data-slot="books-card-sign-in"
+           type="button"
+diff --git a/packages/app/src/session/requests/books-card-session-return.test.ts b/packages/app/src/session/requests/books-card-session-return.test.ts
+new file mode 100644
+index 0000000000..3fbc836071
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card-session-return.test.ts
+@@ -0,0 +1,566 @@
++// ERPClaw: the card reads its current state again after any change of
++// the books session (the window event a sign-in in the app's own window
++// sends) and when the window becomes visible again, through the one
++// shared panel (the dock and the inbox draw it). A sign-in never sends an
++// answer. Three flows (the second in two cases):
++// 1. a declined sign-in, a return to the window while still signed out
++//    (nothing changes, no sign-in card opens), then a sign-in outside the
++//    page and its event: the card shows its buttons, no answer was sent;
++//    the person's own Yes then goes out once;
++// 2. the event while the page's own sign-in card is open: that sign-in
++//    card closes at once, with no check on the page first (the app, not
++//    the page, may hold the session, so the page may hold no cookie), and
++//    the card shows its current state: its buttons if it still waits
++//    (nothing answered), else its outcome (it expired meanwhile); still
++//    signed out, the card keeps its own sign-in line and button;
++// 3. a Yes already sent, whose result was being checked when a sign-in
++//    was declined: the event goes back to that check, and the Yes is
++//    never resent.
++// Inside the Mac app (its web view's user agent holds "ERPClawMac/") the
++// person signs in with the app's own button at the top of the window: the
++// card's sign-in line names that button, no web sign-in card (name and
++// one-time code) opens and no sign-in button shows under the card; the
++// app's event after its sign-in reads the card again. Two flows:
++// 4. the card's first read, an answer and the check of a Yes each meet a
++//    401: each time the line names the app's button and no form opens;
++//    each time the event brings the card back, and no sign-in sends an
++//    answer;
++// 5. the token is matched exactly: with it, the line names the app's
++//    button and no form shows; without it, or with a looser look-alike,
++//    the web form shows as today (one case per user agent);
++// 6. inside the app the web sign-in card never opens, whoever asks for it.
++import { afterEach, describe, expect, test } from "bun:test"
++import { createRoot } from "solid-js"
++import { render } from "solid-js/web"
++import {
++  BOOKS_CARD_CHECKING_LINE,
++  BOOKS_CARD_NATIVE_SIGN_IN_LINE,
++  BOOKS_CARD_SIGN_IN_LINE,
++  BOOKS_CARD_TOO_OLD_LINE,
++  createBooksCard,
++  type BooksCardData,
++  type BooksCardStore,
++} from "./books-card"
++import { BooksCardView } from "./books-card-panel"
++import { BOOKS_SESSION_CHANGED_EVENT, booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++
++const TOKEN = "made-up-card-token-for-unit-tests-only"
++const CSRF = "made-up-csrf-value"
++
++function waitsCard(overrides: Record<string, unknown> = {}): BooksCardData {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title: "Create a sales invoice",
++    rows: [{ label: "Company", value: "Stark Manufacturing" }],
++    books: [],
++    warnings: [],
++    filled_in: [],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++    ...overrides,
++  }
++}
++
++const settled = async (rounds = 40) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
++const calm = async () => {
++  await settled()
++  await sleep(50)
++  await settled()
++}
++
++// The draw needs Solid's client builds (`--conditions=browser` with the
++// tsx preload); under the server builds `render` throws, so these skip.
++const CAN_RENDER = (() => {
++  try {
++    const probe = document.createElement("div")
++    const dispose = render(() => null, probe)
++    dispose()
++    return true
++  } catch {
++    return false
++  }
++})()
++
++type Call = { path: string; method: string }
++
++function draw(store: BooksCardStore) {
++  const container = document.createElement("div")
++  document.body.append(container)
++  const dispose = render(() => BooksCardView({ store }), container)
++  return {
++    container,
++    dispose: () => {
++      dispose()
++      container.remove()
++    },
++  }
++}
++
++function open(fetchBooks: BooksFetch, signIn: BooksSignIn) {
++  return createRoot((dispose) => ({
++    store: createBooksCard({ token: TOKEN, fetchBooks, signIn, pollMs: 60000 }),
++    dispose,
++  }))
++}
++
++const slot = (root: HTMLElement, name: string) => root.querySelector(`[data-slot="${name}"]`)
++const errorLine = (root: HTMLElement) => slot(root, "books-card-error")?.textContent ?? ""
++const dialog = () => document.querySelector('[role="dialog"][aria-label="Sign in to books"]')
++
++// The app's own sign-in window: it sets the books session, then sends the
++// event. Its detail is not read.
++const sessionChanged = () => window.dispatchEvent(new CustomEvent(BOOKS_SESSION_CHANGED_EVENT, { detail: {} }))
++
++// The window hides, then shows again.
++function switchAwayAndBack() {
++  for (const state of ["hidden", "visible"] as const) {
++    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state })
++    document.dispatchEvent(new Event("visibilitychange"))
++  }
++}
++
++// The page's user agent, as the browser or the Mac app's web view gives it.
++function userAgent(value: string) {
++  Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => value })
++}
++const PLAIN_SAFARI =
++  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
++// What the Mac app's web view sends: the system's own agent with the
++// app's name and version added at its end.
++const MAC_APP = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) ERPClawMac/1.1"
++const formFields = () => document.querySelectorAll('input[name="name"], input[name="code"]').length
++
++afterEach(() => {
++  document.cookie = "erpclaw_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT"
++  document.body.innerHTML = ""
++  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" })
++  delete (navigator as unknown as Record<string, unknown>)["userAgent"]
++})
++
++describe.skipIf(!CAN_RENDER)("the card after a sign-in outside it", () => {
++  test("a declined sign-in, a return to the window, then the session event: the buttons show and nothing is answered", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    let signedIn = false
++    let posts = 0
++    const calls: Call[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      const method = init?.method ?? "GET"
++      calls.push({ path, method })
++      if (!signedIn) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++      if (method === "POST") {
++        posts += 1
++        return Response.json(waitsCard({ state: "posted", data: { number: "INV-1" }, ledger: [] }))
++      }
++      return Response.json(waitsCard())
++    }
++    let shown = 0
++    const signIn: BooksSignIn = {
++      show: async () => {
++        shown += 1
++        return false
++      },
++      signOut: async () => {},
++    }
++    const owner = open(fetchBooks, signIn)
++    const view = draw(owner.store)
++    try {
++      await calm()
++      // The person closed the page's sign-in card: the line and the button.
++      expect(shown).toBe(1)
++      expect(owner.store.signInNeeded()).toBe(true)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      expect(slot(view.container, "books-card-sign-in")).not.toBeNull()
++      // Away and back while still signed out: one quiet read, no sign-in
++      // card, the line and the button stay.
++      const before = calls.length
++      switchAwayAndBack()
++      await calm()
++      expect(calls.length).toBe(before + 1)
++      expect(calls[calls.length - 1]).toEqual({ path: `/books/api/cards/${TOKEN}`, method: "GET" })
++      expect(shown).toBe(1)
++      expect(owner.store.signInNeeded()).toBe(true)
++      expect(slot(view.container, "books-card-sign-in")).not.toBeNull()
++      // A sign-in in the app's own window, then its event: the card is
++      // read again and shows its buttons; no answer went out.
++      signedIn = true
++      sessionChanged()
++      await calm()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.signInNeeded()).toBe(false)
++      expect(owner.store.error()).toBeUndefined()
++      expect(slot(view.container, "books-card-sign-in")).toBeNull()
++      expect(slot(view.container, "books-card-yes")).not.toBeNull()
++      expect(shown).toBe(1)
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(0)
++      // A return to the window now reads the waiting card once more and
++      // still answers nothing.
++      switchAwayAndBack()
++      await calm()
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(0)
++      expect(owner.store.card()?.state).toBe("waits")
++      // The person's own Yes goes out once.
++      ;(slot(view.container, "books-card-yes") as HTMLButtonElement).click()
++      await calm()
++      expect(posts).toBe(1)
++      expect(owner.store.card()?.state).toBe("posted")
++      // A closed card reads nothing more on the event or the window.
++      const done = calls.length
++      sessionChanged()
++      switchAwayAndBack()
++      await calm()
++      expect(calls.length).toBe(done)
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++
++  test.each(["waits", "too_old"] as const)("the session event while the page's sign-in card is open closes it, and the card shows its current state (%s)", async (now) => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    let signedIn = false
++    let expired = false
++    const calls: Call[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      const method = init?.method ?? "GET"
++      calls.push({ path, method })
++      if (path === "/books/api/me") {
++        return signedIn ? Response.json({ name: "owner" }) : Response.json({ error: "sign_in_needed" }, { status: 401 })
++      }
++      if (!signedIn) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++      return Response.json(expired ? waitsCard({ state: "too_old", expires_in_sec: 0 }) : waitsCard())
++    }
++    // The page's own sign-in card (the real one): it opens on the 401.
++    const owner = open(fetchBooks, booksSignIn)
++    const view = draw(owner.store)
++    try {
++      await calm()
++      expect(dialog()).not.toBeNull()
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      // The person signs in in the app's own window while the page's
++      // sign-in card is still open; in the second case the card expired
++      // meanwhile.
++      expired = now === "too_old"
++      signedIn = true
++      sessionChanged()
++      await calm()
++      // The sign-in card closed, and no answer went out.
++      expect(dialog()).toBeNull()
++      expect(document.body.textContent).toContain("Signed in to books as owner")
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(0)
++      expect(slot(view.container, "books-card-sign-in")).toBeNull()
++      expect(owner.store.error()).toBeUndefined()
++      if (now === "waits") {
++        // The card still waits: its buttons, for the person to answer.
++        expect(owner.store.card()?.state).toBe("waits")
++        expect(slot(view.container, "books-card-yes")).not.toBeNull()
++        return
++      }
++      // The card expired: its outcome, Expired, and no buttons.
++      expect(owner.store.card()?.state).toBe("too_old")
++      expect(view.container.querySelector('[data-component="erpclaw-books-card"]')?.getAttribute("data-state")).toBe(
++        "too_old",
++      )
++      expect(slot(view.container, "books-card-state")?.textContent).toBe(BOOKS_CARD_TOO_OLD_LINE)
++      expect(slot(view.container, "books-card-yes")).toBeNull()
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++
++  test("an open sign-in card and the session event with no cookie on the page: it closes and the card comes back", async () => {
++    // The app holds the session; the page holds no cookie for it.
++    let signedIn = false
++    const calls: Call[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      const method = init?.method ?? "GET"
++      calls.push({ path, method })
++      if (!signedIn) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++      return Response.json(waitsCard())
++    }
++    const owner = open(fetchBooks, booksSignIn)
++    const view = draw(owner.store)
++    try {
++      await calm()
++      expect(dialog()).not.toBeNull()
++      // The app's own sign-in, then its event: the page's sign-in card
++      // closes at once and the card shows its buttons.
++      signedIn = true
++      sessionChanged()
++      await calm()
++      expect(dialog()).toBeNull()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBeUndefined()
++      expect(slot(view.container, "books-card-yes")).not.toBeNull()
++      expect(slot(view.container, "books-card-sign-in")).toBeNull()
++      // No answer went out, and with no cookie the page asked nothing else.
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(0)
++      expect(calls.filter((call) => call.path === "/books/api/me")).toHaveLength(0)
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++
++  test("the session event while still signed out closes the sign-in card too; the card keeps its sign-in line and button", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const calls: Call[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      calls.push({ path, method: init?.method ?? "GET" })
++      return Response.json({ error: "sign_in_needed" }, { status: 401 })
++    }
++    const owner = open(fetchBooks, booksSignIn)
++    const view = draw(owner.store)
++    try {
++      await calm()
++      expect(dialog()).not.toBeNull()
++      sessionChanged()
++      await calm()
++      expect(dialog()).toBeNull()
++      expect(owner.store.signInNeeded()).toBe(true)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      expect(slot(view.container, "books-card-sign-in")).not.toBeNull()
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(0)
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++
++  test("inside the app the web sign-in card never opens, whoever asks for it", async () => {
++    userAgent(MAC_APP)
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const calls: Call[] = []
++    const fetchBooks: BooksFetch = async (path, init) => {
++      calls.push({ path, method: init?.method ?? "GET" })
++      return Response.json({ error: "sign_in_needed" }, { status: 401 })
++    }
++    // Asked directly, as the inbox asks: declined at once, no form, no call.
++    await expect(booksSignIn.show(fetchBooks)).resolves.toBe(false)
++    await expect(booksSignIn.show(fetchBooks, "Sign in to see the cards that wait for you.")).resolves.toBe(false)
++    expect(dialog()).toBeNull()
++    expect(formFields()).toBe(0)
++    expect(calls).toHaveLength(0)
++  })
++
++  test("a Yes whose result was being checked goes back to its check on the session event and is never resent", async () => {
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const card = waitsCard()
++    let posts = 0
++    let gets = 0
++    let signedIn = true
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "POST") {
++        posts += 1
++        // The proxy's 502: the Yes may have posted, so the card checks.
++        // The books session ends at the same time.
++        signedIn = false
++        return Response.json({ error: "bad gateway" }, { status: 502 })
++      }
++      gets += 1
++      if (!signedIn) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++      if (posts === 0) return Response.json(card)
++      return Response.json({ ...card, state: "posted", data: { number: "INV-1" }, ledger: [] })
++    }
++    let shown = 0
++    const signIn: BooksSignIn = {
++      show: async () => {
++        shown += 1
++        return false
++      },
++      signOut: async () => {},
++    }
++    const owner = open(fetchBooks, signIn)
++    const view = draw(owner.store)
++    try {
++      await calm()
++      expect(owner.store.card()?.state).toBe("waits")
++      owner.store.answerYes()
++      await calm()
++      // The check met a 401 and the sign-in was declined.
++      expect(shown).toBe(1)
++      expect(posts).toBe(1)
++      expect(owner.store.signInNeeded()).toBe(true)
++      expect(owner.store.error()).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      // The event: back to the check, which finds the Yes posted.
++      signedIn = true
++      sessionChanged()
++      await calm()
++      expect(owner.store.error()).not.toBe(BOOKS_CARD_CHECKING_LINE)
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(owner.store.busy()).toBe(false)
++      expect(owner.store.signInNeeded()).toBe(false)
++      expect(posts).toBe(1)
++      expect(shown).toBe(1)
++      expect(gets).toBeGreaterThan(2)
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++})
++
++describe.skipIf(!CAN_RENDER)("the card inside the Mac app", () => {
++  test("the line names the app's button, no web form opens, and the app's sign-in brings the card back each time", async () => {
++    userAgent(MAC_APP)
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    let signedIn = false
++    let yesAnswer: "posted" | "lost" = "posted"
++    const calls: Call[] = []
++    let posts = 0
++    let posted = false
++    const fetchBooks: BooksFetch = async (path, init) => {
++      const method = init?.method ?? "GET"
++      calls.push({ path, method })
++      if (path === "/books/api/me") {
++        return signedIn ? Response.json({ name: "owner" }) : Response.json({ error: "sign_in_needed" }, { status: 401 })
++      }
++      if (!signedIn) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++      if (method === "POST") {
++        posts += 1
++        if (yesAnswer === "lost") {
++          // The proxy's 502: the Yes posted, but its answer was lost, and
++          // the books session ended at the same time.
++          posted = true
++          signedIn = false
++          return Response.json({ error: "bad gateway" }, { status: 502 })
++        }
++        posted = true
++        return Response.json(waitsCard({ state: "posted", data: { number: "INV-1" }, ledger: [] }))
++      }
++      return Response.json(posted ? waitsCard({ state: "posted", data: { number: "INV-1" }, ledger: [] }) : waitsCard())
++    }
++    // The page's own sign-in card (the real one): inside the app it never
++    // opens for the card.
++    const owner = open(fetchBooks, booksSignIn)
++    const view = draw(owner.store)
++    const signInLineShown = () => {
++      expect(dialog()).toBeNull()
++      expect(formFields()).toBe(0)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_NATIVE_SIGN_IN_LINE)
++      expect(errorLine(view.container)).toContain("Sign in with the button at the top of the window")
++      expect(slot(view.container, "books-card-sign-in")).toBeNull()
++      expect(owner.store.signInNeeded()).toBe(true)
++      expect(owner.store.busy()).toBe(false)
++    }
++    try {
++      // The card's first read meets a 401: the line names the app's
++      // button; no web form, no sign-in button.
++      await calm()
++      signInLineShown()
++      expect(owner.store.card()).toBeUndefined()
++      // Away and back while still signed out: one quiet read, still no
++      // form, the line stays.
++      const before = calls.length
++      switchAwayAndBack()
++      await calm()
++      expect(calls.length).toBe(before + 1)
++      signInLineShown()
++      // The app's own sign-in, then its event: the card shows its
++      // buttons; nothing was answered.
++      signedIn = true
++      sessionChanged()
++      await calm()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.signInNeeded()).toBe(false)
++      expect(owner.store.error()).toBeUndefined()
++      expect(slot(view.container, "books-card-yes")).not.toBeNull()
++      expect(posts).toBe(0)
++      // The session ends before the person's Yes: the Yes meets a 401
++      // before it reaches the card. The line names the app's button again,
++      // no form opens, and the card stays drawn.
++      signedIn = false
++      ;(slot(view.container, "books-card-yes") as HTMLButtonElement).click()
++      await calm()
++      signInLineShown()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(1)
++      // The app's sign-in and its event: the card is read again, and the
++      // sign-in sends no answer.
++      signedIn = true
++      sessionChanged()
++      await calm()
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBeUndefined()
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(1)
++      // The person's own Yes: it posts, but its answer is lost and the
++      // session ends, so its check meets a 401: the line names the app's
++      // button, no form opens, and the Yes is not sent again.
++      yesAnswer = "lost"
++      ;(slot(view.container, "books-card-yes") as HTMLButtonElement).click()
++      await calm()
++      signInLineShown()
++      expect(owner.store.error()).not.toBe(BOOKS_CARD_CHECKING_LINE)
++      expect(posts).toBe(1)
++      // The app's sign-in and its event: back to the check, which finds
++      // the Yes posted; it was never resent.
++      signedIn = true
++      sessionChanged()
++      await calm()
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(owner.store.signInNeeded()).toBe(false)
++      expect(owner.store.error()).toBeUndefined()
++      expect(posts).toBe(1)
++      expect(calls.filter((call) => call.method === "POST")).toHaveLength(2)
++      expect(dialog()).toBeNull()
++      expect(formFields()).toBe(0)
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++
++  test.each([
++    ["the Mac app", MAC_APP, true],
++    ["the Mac app, another version", `${PLAIN_SAFARI} ERPClawMac/20`, true],
++    ["a plain browser", PLAIN_SAFARI, false],
++    ["no slash", `${PLAIN_SAFARI} ERPClawMac`, false],
++    ["a space for the slash", `${PLAIN_SAFARI} ERPClawMac 1.1`, false],
++    ["lower case", `${PLAIN_SAFARI} erpclawmac/1.1`, false],
++    ["upper case", `${PLAIN_SAFARI} ERPCLAWMAC/1.1`, false],
++    ["another name", `${PLAIN_SAFARI} ERPClaw-Mac/1.1`, false],
++    ["the chat program's own name", "opencode/erpclaw/1.4.4", false],
++  ] as const)("the user agent of %s: the app's line, else the web form as today", async (_name, agent, inApp) => {
++    userAgent(agent)
++    document.cookie = `erpclaw_csrf=${CSRF}`
++    const fetchBooks: BooksFetch = async () => Response.json({ error: "sign_in_needed" }, { status: 401 })
++    const owner = open(fetchBooks, booksSignIn)
++    const view = draw(owner.store)
++    try {
++      await calm()
++      if (inApp) {
++        // The line names the app's button; no form and no sign-in button.
++        expect(dialog()).toBeNull()
++        expect(formFields()).toBe(0)
++        expect(errorLine(view.container)).toBe(BOOKS_CARD_NATIVE_SIGN_IN_LINE)
++        expect(slot(view.container, "books-card-sign-in")).toBeNull()
++        return
++      }
++      // The web sign-in card with its name and one-time code, over the
++      // card's own line, as today.
++      expect(dialog()).not.toBeNull()
++      expect(formFields()).toBe(2)
++      expect(dialog()?.textContent).toContain(BOOKS_CARD_SIGN_IN_LINE)
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      expect(document.body.textContent).not.toContain("top of the window")
++      // Closed, the card keeps the line with its "Sign in to books" button.
++      const close = Array.from(dialog()?.querySelectorAll("button") ?? []).find((b) => b.textContent === "Close")
++      close?.click()
++      await calm()
++      expect(dialog()).toBeNull()
++      expect(errorLine(view.container)).toBe(BOOKS_CARD_SIGN_IN_LINE)
++      expect(slot(view.container, "books-card-sign-in")?.textContent).toBe("Sign in to books")
++    } finally {
++      view.dispose()
++      owner.dispose()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-card-sign-in-return.test.ts b/packages/app/src/session/requests/books-card-sign-in-return.test.ts
+index f37e54b4b3..5f1fe1ff60 100644
+--- a/packages/app/src/session/requests/books-card-sign-in-return.test.ts
++++ b/packages/app/src/session/requests/books-card-sign-in-return.test.ts
+@@ -3,9 +3,9 @@
+ // the sign-in line and the button (a second decline keeps both); the
+ // button signs in and loads the card again; a declined sign-in on an
+ // answer (Yes, No, Change with its note kept) keeps the drawn card, and
+-// the button's sign-in runs that first answer once (a Yes whose result
+-// was being checked goes back to the check and is never resent).
+-// Closing the sign-in card declines, posts and supersedes nothing.
++// the button's sign-in shows the card again and sends no answer (a Yes
++// whose result was being checked goes back to the check and is never
++// resent). Closing the sign-in card declines, posts and supersedes nothing.
+ import { afterEach, describe, expect, test } from "bun:test"
+ import { createRoot } from "solid-js"
+ import { render } from "solid-js/web"
+@@ -196,7 +196,12 @@ describe.skipIf(!CAN_RENDER)("the card after a declined sign-in", () => {
+     }
+   })
+ 
+-  test("a declined sign-in on Yes keeps the card and answers after", async () => {
++  // This case used to pin "the button's sign-in runs the first answer
++  // once". A sign-in now never sends an answer: an approval follows a
++  // fresh reading of the card, so after the sign-in the card shows again
++  // with its buttons (the change box keeps its note) and only the
++  // person's own second answer goes out.
++  test("a declined sign-in on an answer keeps the card, and the button's sign-in sends no answer", async () => {
+     document.cookie = `erpclaw_csrf=${CSRF}`
+     const card = waitsCard()
+     const answeredState = { yes: "posted", no: "declined", change: "change_asked" } as const
+@@ -240,26 +245,39 @@ describe.skipIf(!CAN_RENDER)("the card after a declined sign-in", () => {
+         const button = signInButton(view.container)
+         expect(button).not.toBeNull()
+         expect(button?.textContent).toBe("Sign in to books")
+-        // The button's sign-in runs the first answer once, never a bare
+-        // reload: exactly one more POST, to the same answer.
++        // The button's sign-in reads the card again and sends no answer:
++        // the card waits with its buttons, the line and the button gone.
+         button?.click()
+         await settled()
+         await sleep(50)
+         expect(w.shown()).toBe(2)
+-        expect(posts).toBe(2)
+-        expect(w.store.card()?.state).toBe(answeredState[kind])
++        expect(posts).toBe(1)
++        expect(w.store.card()?.state).toBe("waits")
+         expect(w.store.signInNeeded()).toBe(false)
++        expect(w.store.error()).toBeUndefined()
+         expect(signInButton(view.container)).toBeNull()
++        expect(view.container.querySelector('[data-slot="books-card-yes"]')).not.toBeNull()
++        if (kind === "change") {
++          // The note the person typed is kept in the open change box.
++          expect(w.store.changeOpen()).toBe(true)
++          expect(w.store.note()).toBe("Use the other warehouse")
++        }
++        // The person answers again: that answer goes out once.
++        if (kind === "yes") w.store.answerYes()
++        else if (kind === "no") w.store.answerNo()
++        else w.store.sendChange()
++        await settled()
++        await sleep(50)
++        expect(posts).toBe(2)
++        expect(w.store.card()?.state).toBe(answeredState[kind])
+         const answerCalls = w.calls.filter((call) => call.init?.method === "POST")
+         expect(answerCalls.map((call) => call.path)).toEqual([
+           `/books/api/cards/${TOKEN}/${kind}`,
+           `/books/api/cards/${TOKEN}/${kind}`,
+         ])
+         if (kind === "change") {
+-          // The note the person typed is kept for the replayed answer.
+           expect(postBodies[0]?.["note"]).toBe("Use the other warehouse")
+           expect(postBodies[1]?.["note"]).toBe("Use the other warehouse")
+-          expect(w.store.note()).toBe("Use the other warehouse")
+         }
+         expect(BOOKS_CARD_POLL_MS).toBe(5000)
+       } finally {
+diff --git a/packages/app/src/session/requests/books-card-yes-recovery.test.ts b/packages/app/src/session/requests/books-card-yes-recovery.test.ts
+index 82bdff0340..049ab2ba2b 100644
+--- a/packages/app/src/session/requests/books-card-yes-recovery.test.ts
++++ b/packages/app/src/session/requests/books-card-yes-recovery.test.ts
+@@ -189,6 +189,10 @@ describe("a 502 after Yes checks the result instead of saying not saved", () =>
+     }
+   })
+ 
++  // The retry here used to be sent by the sign-in itself. A sign-in now
++  // never sends an answer (an approval follows a fresh reading of the
++  // card): after the sign-in the card is read again and the person says
++  // Yes again. That second Yes meets the 502 and is checked, never resent.
+   test("a 502 on the signed-in retry of Yes checks the result and resends nothing", async () => {
+     const card = waitsCard({ version: 1 })
+     const posted = { ...card, state: "posted", data: { number: "INV-1" }, ledger: [] }
+@@ -198,7 +202,8 @@ describe("a 502 after Yes checks the result instead of saying not saved", () =>
+     const fetchBooks: BooksFetch = async (_path, init) => {
+       if (init?.method === "GET") {
+         gets += 1
+-        if (gets === 1) return Response.json(card)
++        // The first load, and the read after the sign-in.
++        if (gets <= 2) return Response.json(card)
+         if (failGets > 0) {
+           failGets -= 1
+           throw new Error("connection lost")
+@@ -209,14 +214,29 @@ describe("a 502 after Yes checks the result instead of saying not saved", () =>
+       if (posts === 1) return Response.json({ error: "sign_in_needed" }, { status: 401 })
+       return Response.json({ error: "bad gateway" }, { status: 502 })
+     }
+-    const owner = setup(fetchBooks, { signIn: async () => true })
++    let shown = 0
++    const owner = setup(fetchBooks, {
++      signIn: async () => {
++        shown += 1
++        return true
++      },
++    })
+     try {
+       await settled()
+       expect(owner.store.card()?.state).toBe("waits")
+       owner.store.answerYes()
+       await settled()
+-      // One POST before the sign-in, one after it, and no third: the
+-      // 502 on the retry checks the result with the buttons disabled.
++      await settled()
++      // The sign-in sent nothing: one POST, the card drawn again with its
++      // buttons, waiting for the person.
++      expect(shown).toBe(1)
++      expect(posts).toBe(1)
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.busy()).toBe(false)
++      owner.store.answerYes()
++      await settled()
++      // The person's second Yes meets the 502: the result is checked with
++      // the buttons disabled, and no third POST.
+       expect(owner.store.busy()).toBe(true)
+       expect(owner.store.error()).toBe(CHECKING_LINE)
+       expect(posts).toBe(2)
+diff --git a/packages/app/src/session/requests/books-card.test.ts b/packages/app/src/session/requests/books-card.test.ts
+index f61e888db2..3cdd801159 100644
+--- a/packages/app/src/session/requests/books-card.test.ts
++++ b/packages/app/src/session/requests/books-card.test.ts
+@@ -652,7 +652,11 @@ describe("the 401 sign-in", () => {
+     }
+   })
+ 
+-  test("a 401 on an answer signs in and sends once more", async () => {
++  // This case used to pin "signs in and sends once more". A sign-in now
++  // never sends an answer: an approval follows a fresh reading of the
++  // card, so after the sign-in the card is read again and shows its
++  // buttons, and only the person's own second Yes goes out.
++  test("a 401 on an answer signs in, sends nothing more and shows the card again", async () => {
+     const card = waitsCard({ version: 1 })
+     let posts = 0
+     const { calls, fetchBooks } = mockBooks((path, init) => {
+@@ -673,7 +677,14 @@ describe("the 401 sign-in", () => {
+       await settled()
+       owner.store.answerYes()
+       await settled()
++      await settled()
+       expect(shown).toBe(1)
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.busy()).toBe(false)
++      expect(owner.store.error()).toBeUndefined()
++      expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(1)
++      owner.store.answerYes()
++      await settled()
+       expect(owner.store.card()?.state).toBe("posted")
+       expect(calls.filter((call) => call.init?.method === "POST")).toHaveLength(2)
+     } finally {
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index 1cc889bca5..46af3e8301 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -9,7 +9,7 @@
+ // closures and in fetch paths only.
+ import { createSignal, onCleanup } from "solid-js"
+ import { isBooksApproval } from "./books-approval"
+-import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++import { booksInMacApp, booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
+ import { erpclawNoteCompany } from "./erpclaw-own-app"
+ import { createBooksCardPhoto } from "./books-card-photo"
+ 
+@@ -103,9 +103,16 @@ export const BOOKS_CARD_REFUSED_LINE = "That answer was refused. Nothing was cha
+ // card itself leads with this same line (books-sign-in.ts).
+ export const BOOKS_CARD_SIGN_IN_LINE = "Sign in to answer this card. Your task is still here."
+ 
++// The same line inside the Mac app, where the person signs in with the
++// app's own button at the top of the window and no web sign-in card opens
++// for the card.
++export const BOOKS_CARD_NATIVE_SIGN_IN_LINE =
++  "Sign in with the button at the top of the window to answer this card. Your task is still here."
++
+ // The button under that line after a declined sign-in: it reopens the
+-// sign-in card, and a sign-in then loads the card again or runs the
+-// answer the person first chose.
++// sign-in card, and a sign-in then shows the card as the books server
++// holds it now. A sign-in never sends an answer: the person reads the
++// card again and answers again.
+ export const BOOKS_CARD_SIGN_IN_BUTTON = "Sign in to books"
+ 
+ // A fetch that fails without an answer from the server.
+@@ -317,7 +324,9 @@ export type BooksCardStore = {
+   answerNo: () => void
+   sendChange: () => void
+   signInNeeded: () => boolean
++  nativeSignIn: () => boolean
+   signInAgain: () => void
++  recheck: () => void
+   refresh: () => void
+   dispose: () => void
+   /** The `blob:` address of the card's photo while it shows one (books-card-photo.ts). */
+@@ -332,14 +341,26 @@ export function createBooksCard(input: {
+   countMs?: number
+ }): BooksCardStore {
+   const fetchBooks = input.fetchBooks ?? booksFetch
+-  const signIn = input.signIn ?? booksSignIn
++  // Inside the Mac app the person signs in with the app's own button at
++  // the top of the window; the app ignores the web form. So the card opens
++  // no web sign-in card there: each sign-in the card would ask for counts
++  // as declined at once (the sign-in line, the poll stopped, no answer
++  // sent), the line names the app's button, and no sign-in button shows
++  // under it (books-card-panel.tsx). The app's event after its sign-in
++  // reads the card again (recheck below). In a plain browser nothing
++  // changes.
++  const nativeSignIn = booksInMacApp()
++  const webSignIn = input.signIn ?? booksSignIn
++  const signIn: BooksSignIn = nativeSignIn ? { show: async () => false, signOut: webSignIn.signOut } : webSignIn
+   const pollMs = input.pollMs ?? BOOKS_CARD_POLL_MS
+   const countMs = input.countMs ?? 1000
+   const base = booksCardPath(input.token)
+ 
+   const [card, setCard] = createSignal<BooksCardData | undefined>(undefined)
+   const [notice, setNotice] = createSignal<string | undefined>(undefined)
+-  const [error, setError] = createSignal<string | undefined>(undefined)
++  const [error, setErrorLine] = createSignal<string | undefined>(undefined)
++  const setError = (line: string | undefined) =>
++    setErrorLine(nativeSignIn && line === BOOKS_CARD_SIGN_IN_LINE ? BOOKS_CARD_NATIVE_SIGN_IN_LINE : line)
+   const [busy, setBusy] = createSignal(false)
+   const [loading, setLoading] = createSignal(true)
+   const [secsLeft, setSecsLeft] = createSignal<number | undefined>(undefined)
+@@ -358,10 +379,14 @@ export function createBooksCard(input: {
+   // chain below runs only inside the grace after this time.
+   let zeroSince = 0
+   let seq = 0
+-  // After a declined sign-in on an answer, the answer the person first
+-  // chose waits here until the button's sign-in runs it once. A Yes
+-  // whose result was being checked waits as a check: it is never resent.
+-  let pendingAnswer: { kind: "yes" | "no" | "change"; note?: string; check?: true } | undefined
++  // A sign-in never sends an answer. Only a Yes already sent, whose
++  // result was being checked when a sign-in was declined, waits here: the
++  // next sign-in goes back to that check, and the Yes is never resent.
++  let pendingAnswer: { kind: "yes"; check: true } | undefined
++  // While the sign-in card that a load of this card waits on is open: that
++  // sign-in carries on by itself (it loads the card again), so a session
++  // change or a return to the window reads nothing beside it.
++  let loadSignInOpen = false
+   let signInReturnOpen = false
+   let pollTimer: ReturnType<typeof setInterval> | undefined
+   let countTimer: ReturnType<typeof setInterval> | undefined
+@@ -459,7 +484,9 @@ export function createBooksCard(input: {
+       }
+       let again: Response | undefined
+       try {
++        loadSignInOpen = true
+         const ok = await signIn.show(fetchBooks)
++        loadSignInOpen = false
+         if (ok) restart()
+         if (!fresh() || disposed || stopped) return
+         if (ok) {
+@@ -474,6 +501,7 @@ export function createBooksCard(input: {
+           return
+         }
+       } catch {
++        loadSignInOpen = false
+         restart()
+         if (!fresh()) return
+         if (!hasCard) {
+@@ -550,7 +578,8 @@ export function createBooksCard(input: {
+     }
+     const sentVersion: unknown = (shown as BooksCardData).version
+     const withVersion = booksIsWholeVersion(sentVersion)
+-    // This answer replaces any answer a declined sign-in kept waiting.
++    // An answer the person gives replaces a check a declined sign-in
++    // kept waiting.
+     pendingAnswer = undefined
+     setSignInNeeded(false)
+     setBusy(true)
+@@ -657,41 +686,31 @@ export function createBooksCard(input: {
+     if (!fresh() || disposed) {
+       return
+     }
+-    // A signed-out answer signs in and runs once more; a declined
+-    // sign-in leaves the sign-in line with its button and keeps this
+-    // answer waiting, so the button's sign-in runs it once.
++    // A signed-out answer was refused before it reached the card: nothing
++    // was answered. The sign-in card opens, and a sign-in never sends the
++    // answer again: the card is read again and drawn as the books server
++    // holds it now (its buttons if it still waits, else its outcome), and
++    // the person answers again after reading it. A declined sign-in leaves
++    // the line with its button. The change box stays open with the note
++    // the person typed.
+     if (response.status === 401) {
++      let ok = false
+       try {
+-        const ok = await signIn.show(fetchBooks)
+-        if (!fresh() || disposed || stopped) return
+-        if (!ok) {
+-          setError(BOOKS_CARD_SIGN_IN_LINE)
+-          setBusy(false)
+-          pendingAnswer = { kind, note: changeNote }
+-          setSignInNeeded(true)
+-          stop()
+-          return
+-        }
+-        response = await post()
++        ok = await signIn.show(fetchBooks)
+       } catch {
+-        if (!fresh()) return
+-        if (kind === "yes") {
+-          await verifyYes()
+-          return
+-        }
+-        setError(BOOKS_CARD_NOT_SAVED_LINE)
+-        setBusy(false)
+-        return
++        ok = false
+       }
+-      if (!fresh() || disposed) return
+-      if (response.status === 401) {
++      if (!fresh() || disposed || stopped) return
++      setBusy(false)
++      if (!ok) {
+         setError(BOOKS_CARD_SIGN_IN_LINE)
+-        setBusy(false)
+-        pendingAnswer = { kind, note: changeNote }
+         setSignInNeeded(true)
+         stop()
+         return
+       }
++      setError(undefined)
++      await load("poll")
++      return
+     }
+     if (response.status === 404) {
+       setCard(undefined)
+@@ -751,10 +770,34 @@ export function createBooksCard(input: {
+     applyCard(body)
+   }
+ 
++  // Back from a declined sign-in, once the books session is there: the
++  // poll runs again, and a Yes whose result was being checked goes back to
++  // that check (it is never resent); else the card is read again. Never
++  // an answer.
++  const reopen = () => {
++    stopped = false
++    if (pollTimer === undefined) pollTimer = setInterval(pollTick, pollMs)
++    if (countTimer === undefined) countTimer = setInterval(tickCount, countMs)
++    setSignInNeeded(false)
++    setError(undefined)
++  }
++  const resume = async (): Promise<void> => {
++    const pending = pendingAnswer
++    pendingAnswer = undefined
++    reopen()
++    if (pending) {
++      await answer("yes", undefined, true)
++      return
++    }
++    setLoading(!hasCard)
++    await load("poll")
++  }
++
+   // The sign-in button after a declined sign-in: reopen the sign-in
+-  // card, then load the card again or run the kept answer once. A
+-  // second decline keeps the line, the button and the kept answer, and
+-  // nothing is declined, posted or superseded by closing the sign-in.
++  // card, then show the card as the books server holds it now. A sign-in
++  // never sends an answer. A second decline keeps the line and the
++  // button, and nothing is declined, posted or superseded by closing the
++  // sign-in.
+   const signInAgain = async (): Promise<void> => {
+     if (disposed || signInReturnOpen || !signInNeeded()) return
+     signInReturnOpen = true
+@@ -765,26 +808,63 @@ export function createBooksCard(input: {
+       ok = false
+     }
+     signInReturnOpen = false
+-    if (disposed) return
++    if (disposed || !signInNeeded()) return
+     if (!ok) {
+       setError(BOOKS_CARD_SIGN_IN_LINE)
+       setLoading(false)
+       setSignInNeeded(true)
+       return
+     }
+-    const pending = pendingAnswer
+-    pendingAnswer = undefined
+-    stopped = false
+-    if (pollTimer === undefined) pollTimer = setInterval(pollTick, pollMs)
+-    if (countTimer === undefined) countTimer = setInterval(tickCount, countMs)
+-    setSignInNeeded(false)
+-    setError(undefined)
+-    if (pending) {
+-      await answer(pending.kind, pending.note, pending.check === true)
++    await resume()
++  }
++
++  // The books session changed outside this card (a sign-in in the app's
++  // own window, or on another card or page), or the window became visible
++  // again: read the card's current state from the books server. A card
++  // that waits draws its buttons, a closed card its outcome. Never an
++  // answer. A card whose sign-in was declined opens no sign-in card on
++  // this read: still signed out, it keeps its sign-in line and button; a
++  // card still polling reads as its poll does. Nothing while a sign-in
++  // card this card waits on is open, while an answer or a check runs, or
++  // once the card closed.
++  const recheck = async (): Promise<void> => {
++    if (disposed || busy() || loadSignInOpen || signInReturnOpen) return
++    const shown = card()
++    if (shown !== undefined && shown.state !== "waits") return
++    if (!hasCard && error() === BOOKS_CARD_UNKNOWN_LINE) return
++    if (!signInNeeded()) {
++      if (!stopped) await load("poll")
+       return
+     }
+-    setLoading(!hasCard)
+-    await load("poll")
++    const attempt = ++seq
++    const fresh = () => !disposed && attempt === seq && signInNeeded()
++    let response: Response
++    try {
++      response = await fetchBooks(base, { method: "GET", headers: { Accept: "application/json" } })
++    } catch {
++      return
++    }
++    if (!fresh() || response.status === 401) return
++    if (response.status === 404) {
++      setCard(undefined)
++      hasCard = false
++      setSignInNeeded(false)
++      pendingAnswer = undefined
++      setError(BOOKS_CARD_UNKNOWN_LINE)
++      setLoading(false)
++      return
++    }
++    if (!response.ok) return
++    const body = await readJson(response)
++    if (!fresh() || cardStateOf(body) === undefined) return
++    // Signed in again: a Yes whose result was being checked goes back to
++    // that check; else the card draws as this read found it.
++    if (pendingAnswer) {
++      await resume()
++      return
++    }
++    reopen()
++    if (applyCard(body)) setLoading(false)
+   }
+ 
+   const pollTick = () => {
+@@ -835,7 +915,9 @@ export function createBooksCard(input: {
+     answerNo: () => void answer("no"),
+     sendChange: () => void answer("change", note()),
+     signInNeeded,
++    nativeSignIn: () => nativeSignIn,
+     signInAgain: () => void signInAgain(),
++    recheck: () => void recheck(),
+     refresh: () => void load("poll"),
+     dispose,
+   }
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index 6e99af8f63..c14a43fab1 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -18,6 +18,26 @@ export const BOOKS_SIGN_IN_INVALID_LINE =
+ export const BOOKS_SIGN_IN_FAILED_LINE = "Unable to sign in. Please try again."
+ export const BOOKS_SIGN_OUT_LINE = "You signed out of the books. The chat stays open."
+ 
++// The window event a sign-in or a sign-out outside this page's sign-in
++// card sends (the app's own sign-in window). Each card listens for it
++// (books-card-panel.tsx) and reads its current state again, and an open
++// sign-in card listens too (show below). The event's detail is not read:
++// the books server says who is signed in.
++export const BOOKS_SESSION_CHANGED_EVENT = "erpclaw-books-session-changed"
++
++// The Mac app adds "ERPClawMac/<version>" to its web view's user agent.
++// Inside the app the person signs in with the app's own button at the top
++// of the window (the app ignores this page's name-and-code form), and that
++// sign-in sends the event above. The token is matched exactly, this case
++// and its slash: nothing looser (the chat program's own user agent carries
++// "erpclaw" too).
++export const BOOKS_MAC_APP_TOKEN = "ERPClawMac/"
++
++export function booksInMacApp(userAgent?: string): boolean {
++  const agent = userAgent ?? (typeof navigator === "undefined" ? "" : navigator.userAgent)
++  return typeof agent === "string" && agent.includes(BOOKS_MAC_APP_TOKEN)
++}
++
+ // The answer's key to its sentence, by key only: a key without a row, any
+ // other status and a failed request all give the failed line. No text
+ // matching on any message.
+@@ -120,6 +140,11 @@ function signedIn(name: string, fetchBooks: BooksFetch) {
+ }
+ 
+ function show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean> {
++  // Inside the Mac app this form never opens, whoever asks for it (a card,
++  // the inbox): the person signs in with the app's own button at the top
++  // of the window, and the app holds that session, not this page. Each ask
++  // counts as declined at once, and the caller shows its own sign-in line.
++  if (booksInMacApp()) return Promise.resolve(false)
+   if (active) return active
+   status?.remove()
+   status = undefined
+@@ -165,8 +190,37 @@ function show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean> {
+       code.value = ""
+       overlay.remove()
+       active = undefined
++      window.removeEventListener(BOOKS_SESSION_CHANGED_EVENT, onSessionChanged)
+       resolve(result)
+     }
++    // A change of the books session outside this card (the app's own
++    // sign-in window) while it is open: this card closes at once, as
++    // signed in, with no check on this page first. The session may be
++    // held by the app and not by this page, so the page may hold no
++    // cookie for it. The card under it then reads its current state from
++    // the books server: its buttons or its outcome when the session
++    // stands, else its own sign-in line. Only then, and only where this
++    // page holds the session's csrf cookie, the books server is asked for
++    // the signed-in name to show; nothing waits on that answer.
++    const onSessionChanged = () => {
++      if (closed) return
++      finish(true)
++      if (csrf() === "") return
++      void (async () => {
++        let body: unknown
++        try {
++          const response = await fetchBooks("/books/api/me", { method: "GET", headers: { Accept: "application/json" } })
++          if (!response.ok) return
++          body = await response.json()
++        } catch {
++          return
++        }
++        const who = typeof body === "object" && body !== null ? (body as Record<string, unknown>)["name"] : undefined
++        if (typeof who !== "string" || who === "" || active) return
++        signedIn(who, fetchBooks)
++      })()
++    }
++    window.addEventListener(BOOKS_SESSION_CHANGED_EVENT, onSessionChanged)
+     close.onclick = () => finish(false)
+     form.onsubmit = async (event) => {
+       event.preventDefault()

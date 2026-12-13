@@ -294,7 +294,7 @@ CONTRACT = WriteContract(
     NAME, "stock", "write", "Plan a stock count of one warehouse, freezing the books' figures for the count.",
     PlanStockCount, preview=preview_count_plan, commit=commit_count_plan,
     find_by_operation_key=find_plan_result, read_set=count_plan_read_set, planned=None, amounts=(),
-    moves_money=True)
+    moves_money=False)
 
 CONTRACTS = [CONTRACT]
 SERVICES: list = []

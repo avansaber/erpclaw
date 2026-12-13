@@ -1,7 +1,7 @@
 """The year-end close gates, shared by the checklist read and the close preview.
 
 Each gate mirrors one check of the engine's `ledger.close_year`, plus the
-stock gate (ERPNext's stock-accounts check, exact decimals, no tolerance).
+stock gate (the stock accounts agree with the stock value, exact decimals, no tolerance).
 The checklist shows every gate as a pass/fail line; the preview refuses on
 the first failing gate. The gates never refuse, except `no_year` for a label
 that is not in these books; they report, and the callers decide.
@@ -17,25 +17,38 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.db import metadata
 from erpclaw_core.money import fmt, to_decimal
 from erpclaw_core.periods import fiscal_year_bounds
 from erpclaw_core.plugins import call_service
 
 
-def _sales_invoice():
-    """The sales plugin's invoice table, through core's shared metadata: a
-    plugin never imports another plugin's package. Looked up late, so the
-    import order of the plugins cannot matter."""
-    return metadata.tables["sales_invoice"]
+def _draft_invoices(ctx: Ctx, start: date, end: date) -> list[dict] | None:
+    """The year's draft invoices through the sales plugin's read, each at its books total; None when sales is off."""
+    try:
+        out = call_service(ctx, "year_end", "sales.draft_invoices", {"start": start.isoformat(),
+                                                                     "end": end.isoformat()})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return None
+    return [{"id": r["id"], "number": r["number"], "total": to_decimal(r["total"]),
+             "posting_date": date.fromisoformat(r["posting_date"])} for r in out["rows"]]
 
 
-def _stock_item_table():
-    """The stock plugin's stock-item table, through core's shared metadata (as above)."""
-    return metadata.tables["stock_item"]
+def _stock_items(ctx: Ctx) -> list[str] | None:
+    """The company's stock item ids through the stock plugin's read. None when stock is installed but off: its items
+    cannot be read, so they cannot be valued. With no stock install row at all (no stock package in these books),
+    there are no stock items."""
+    try:
+        return list(call_service(ctx, "year_end", "stock.stock_items", {})["items"])
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+    status = ctx.conn.execute(select(m.plugin_install.c.status).where(
+        m.plugin_install.c.name == "stock")).scalar_one_or_none()
+    return [] if status is None else None
 
-# The engine's refusal sentences, verbatim from `ledger.close_year`
-# (`ledger.py:605-634`, frozen at `:646-653`): the preview refuses with the
+# The engine's refusal sentences, verbatim from `ledger.close_year`: the preview refuses with the
 # same code and the same sentence the books would refuse with.
 NO_YEAR = "That fiscal year is not in this company's books."
 EARLIER_YEAR_OPEN = "An earlier fiscal year is still open; years close in order."
@@ -81,8 +94,9 @@ class State:
     inventory_accounts: list  # (number, name) of every stock-role leaf read, in number order, frozen included
     stock_read_set: list
     balances: list
-    frozen_nonzero: list
+    frozen_nonzero: list  # always empty: the close posts its own line on a frozen income or expense account
     net: Decimal  # books debit minus credit over the year's income and expense; negative is a profit
+    sales_off: bool = False  # the drafts could not be read: the sales plugin is off
 
 
 @dataclass(frozen=True)
@@ -142,20 +156,15 @@ def evaluate(ctx: Ctx, label: int) -> State:
     start_month = ctx.conn.execute(select(m.company.c.fiscal_year_start_month).where(
         m.company.c.id == ctx.company_id)).scalar_one()
     start, end = fiscal_year_bounds(label, start_month)
-    invoice = _sales_invoice()
     # A draft in another currency counts at its books amount, so the drafts figure is one currency: the books'.
-    drafts = [dict(r) for r in ctx.conn.execute(select(
-        invoice.c.id, invoice.c.number, invoice.c.functional_total.label("total"),
-        invoice.c.posting_date).where(
-        invoice.c.company_id == ctx.company_id, invoice.c.status == "draft",
-        invoice.c.posting_date >= start, invoice.c.posting_date <= end
-    ).order_by(invoice.c.posting_date, invoice.c.number)).mappings()]
+    found = _draft_invoices(ctx, start, end)
+    sales_off = found is None
+    drafts = found or []
     drafts_total = sum((d["total"] for d in drafts), Decimal("0"))
 
-    stock_items = _stock_item_table()
-    stock_item_ids = list(ctx.conn.execute(select(stock_items.c.item_id).where(
-        stock_items.c.company_id == ctx.company_id).order_by(stock_items.c.item_id)).scalars().all())
-    stock_off, stock_value, inventory_balance, stock_read_set = False, None, None, []
+    listed = _stock_items(ctx)
+    stock_item_ids = listed or []
+    stock_off, stock_value, inventory_balance, stock_read_set = listed is None, None, None, []
     inventory_accounts: list = []
     if stock_item_ids:
         try:
@@ -193,11 +202,10 @@ def evaluate(ctx: Ctx, label: int) -> State:
     net = sum(sums.values(), Decimal("0"))
     balances = [Balance(aid, names[aid][0], names[aid][1], bal, names[aid][2])
                 for aid, bal in sorted(sums.items(), key=lambda kv: names[kv[0]][0]) if bal != 0]
-    frozen_nonzero = [b for b in balances if b.frozen]
 
     return State(label, fy, periods, locked, first_unlocked, earlier_open, next_label, re_rows, re_account,
                  chain_bad_seq, trial_diff, drafts, drafts_total, stock_item_ids, stock_off, stock_value,
-                 inventory_balance, inventory_accounts, stock_read_set, balances, frozen_nonzero, net)
+                 inventory_balance, inventory_accounts, stock_read_set, balances, [], net, sales_off)
 
 
 def _retained_figure(state: State) -> str:
@@ -214,6 +222,8 @@ def _retained_figure(state: State) -> str:
 
 
 def _drafts_figure(state: State, currency: str) -> str:
+    if state.sales_off:
+        return "cannot check: sales is off"
     if not state.drafts:
         return "none"
     numbers = ", ".join(d["number"] for d in state.drafts)
@@ -223,10 +233,10 @@ def _drafts_figure(state: State, currency: str) -> str:
 
 
 def _stock_figure(state: State, currency: str) -> str:
-    if not state.stock_item_ids:
-        return "no stock items"
     if state.stock_off:
         return "cannot check: stock is off"
+    if not state.stock_item_ids:
+        return "no stock items"
     assert state.stock_value is not None and state.inventory_balance is not None
     left, right = fmt(state.stock_value, currency), fmt(state.inventory_balance, currency)
     return f"{left} = {right}" if state.stock_value == state.inventory_balance else f"{left} vs {right}"
@@ -234,9 +244,6 @@ def _stock_figure(state: State, currency: str) -> str:
 
 def _net_figure(state: State, currency: str) -> str:
     target = state.re_rows[0]["number"] if len(state.re_rows) == 1 else None
-    if state.frozen_nonzero:
-        return "; ".join(f"{b.number} {b.name} frozen with balance {fmt(abs(b.balance), currency)}"
-                         for b in state.frozen_nonzero)
     if state.net == 0:
         return "nil" if target is None else f"nil to {target}"
     side = "profit" if state.net < 0 else "loss"
@@ -257,10 +264,11 @@ def items(state: State, currency: str) -> list[Item]:
              "verified" if state.chain_bad_seq is None else f"broken at seq {state.chain_bad_seq}"),
         Item("trial_balance", state.trial_diff == 0, fmt(state.trial_diff, currency)),
         Item("drafts", not state.drafts, _drafts_figure(state, currency)),
-        Item("stock", (not state.stock_item_ids) or (
-            not state.stock_off and state.stock_value == state.inventory_balance),
+        Item("stock", not state.stock_off and (
+            not state.stock_item_ids or state.stock_value == state.inventory_balance),
             _stock_figure(state, currency)),
-        Item("balances", not state.frozen_nonzero, _net_figure(state, currency)),
+        # the close posts its own line on a frozen (archived or merged) income or expense account too
+        Item("balances", True, _net_figure(state, currency)),
     ]
 
 
@@ -289,11 +297,7 @@ def refusal_for(state: State, currency: str) -> Refusal | None:
         return Refusal(CHAIN_BROKEN, "chain_broken")
     if state.trial_diff != 0:
         return Refusal(TRIAL_BALANCE, "trial_balance")
-    if state.frozen_nonzero:
-        b = state.frozen_nonzero[0]
-        return Refusal(f"{b.number} {b.name} is frozen and has a balance; the year cannot close past it.",
-                       "frozen_account")
-    if state.stock_item_ids and (state.stock_off or state.stock_value != state.inventory_balance):
+    if state.stock_off or (state.stock_item_ids and state.stock_value != state.inventory_balance):
         if state.stock_off:
             return Refusal(STOCK_OFF, "stock_mismatch")
         assert state.stock_value is not None and state.inventory_balance is not None

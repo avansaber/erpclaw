@@ -273,7 +273,7 @@ def test_read_set_covers_future_items_original_postings_lines_accounts_and_perio
 def test_external_destination_and_codes_are_in_actual_core_card(world, monkeypatch):
     world.conn.item("one")
     monkeypatch.setattr(p.integration,"system_of_record",lambda ctx,what:("external","external-books"))
-    card=approvals._preview(world.ctx,SimpleNamespace(preview=p.preview_payment),request())
+    card=approvals._preview(world.ctx,SimpleNamespace(name="pay_supplier",preview=p.preview_payment),request())
     text=str(card)
     assert "external-books" in text and "EXT-AP" in text and "EXT-BANK" in text
     assert {("account_map","ap-map"),("account_map","bank-map")} <= set(plan(world).read_set)
@@ -282,7 +282,7 @@ def test_external_destination_and_codes_are_in_actual_core_card(world, monkeypat
 
 def test_native_preview_lists_exact_applied_and_remaining_money(world):
     world.conn.item("one")
-    card=approvals._preview(world.ctx,SimpleNamespace(preview=p.preview_payment),request())
+    card=approvals._preview(world.ctx,SimpleNamespace(name="pay_supplier",preview=p.preview_payment),request())
     assert "GR-one" in str(card) and "850.00" in str(card) and "600.00" in str(card)
     assert "ERPClaw general ledger" in str(card)
 

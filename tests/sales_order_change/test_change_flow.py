@@ -55,7 +55,7 @@ def test_the_preview_declares_the_new_total(engine):
     assert preview.card.title == "Change a sales order"
     contract = REGISTRY.contracts["change_sales_order"]
     assert contract.amounts == ("total",)
-    assert contract.moves_money is True
+    assert contract.moves_money is False
     assert "change_sales_order" in oc.DECLARES["approval_amounts"]
     place = oc.DECLARES["tool_areas"]["change_sales_order"]
     assert (place.area, place.place) == ("quotes_orders", 110)

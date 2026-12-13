@@ -80,7 +80,7 @@ def test_the_card_lists_the_year_and_its_periods_and_its_approval_opens_them(boo
     assert labels(books) == [2025, 2026, 2027, 2028]
     year = year_row(books, 2028)
     assert (year["start_date"], year["end_date"], year["status"]) == (date(2028, 1, 1), date(2028, 12, 31), "open")
-    assert year["start_date"] == year_row(books, 2027)["end_date"] + timedelta(days=1)  # ERPNext's rule
+    assert year["start_date"] == year_row(books, 2027)["end_date"] + timedelta(days=1)  # the day after the last ends
     assert period_statuses(books, 2028) == ["open"] * 12
     with books.connect() as conn:
         ctx = ctx_of(conn)

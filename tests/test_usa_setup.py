@@ -237,4 +237,5 @@ def test_owner_21_steps_1_and_2_unchanged(monkeypatch):
 def test_account_runtime_policy_still_append():
     assert m.RUNTIME["account"].insert is True
     assert m.RUNTIME["account"].delete is False
-    assert m.RUNTIME["account"].update == ("account_type",)
+    assert m.RUNTIME["account"].update == ("account_type", "name", "number", "parent_id", "frozen",
+                                           "merged_into_id")

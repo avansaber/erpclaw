@@ -9,8 +9,7 @@ Both tables are insert-only today (tax_0002 refuses every UPDATE and DELETE).
 A taxed draft bill deleted with `delete_draft_bill` leaves its rows in
 `tax_line` and `tax_line_tax`, and then `change_tax_rate` active false is
 refused for ever (a tax row whose voucher has no posting means "in use").
-Source: Frappe deletes a draft's child rows with the draft, in the same
-transaction.
+A draft's child rows are deleted with the draft, in the same transaction.
 
 What it changes, as `purchases_0003_bill_cancel.py` does for a draft's lines:
 - `tax_line`: DELETE goes through only when no posting exists for the row's

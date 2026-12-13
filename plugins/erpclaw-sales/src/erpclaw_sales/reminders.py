@@ -1,10 +1,10 @@
 """Payment reminders for overdue invoices.
 
-Ported from Tryton `account_dunning` (steps as day delays after the due
-date, one chain for each invoice, block, no reminder for a paid line, last
-step final), with the live amount still to pay and credit notes from ERPNext
-Dunning, and the "no reminder" flag from Odoo. Deviations: a daily due list
-with one batch card (no source runs reminders on a timer); after a gap only
+Steps are day delays after the due date, one chain for each invoice, a
+block, no reminder for a paid line and a final last step; a reminder shows
+the live amount still to pay and the credit notes, and a customer may carry
+the "no reminder" flag. Also: a daily due list with one batch card (no
+reminder is sent on a timer); after a gap only
 the highest due step is sent and the lower ones are marked skipped; steps
 before and on the due date are allowed (-14 to +90 days); an invoice without
 an email address is listed on the card as "cannot remind".
@@ -38,6 +38,7 @@ from erpclaw_core.db import APPEND, MoneyText, Runtime, metadata, scale_check, s
 from erpclaw_core.masters import customer_label, find_customer
 from erpclaw_core.money import fmt, to_decimal
 
+from . import mail_setup
 from . import recurring as rec
 from . import service as s
 from . import tables as t
@@ -137,25 +138,6 @@ from erpclaw_sales.reminders import reminder, reminder_plan, reminder_stop  # no
 
 
 # ---------------------------------------------------------------- small helpers
-def _email_state(ctx: Ctx):
-    """The mail setup a reminder depends on: the SMTP path (send slot plus
-    sender) and the folder path. Either sends."""
-    smtp_ok = outbox.slot_available(ctx.conn, "send_message")
-    try:
-        sender = outbox.sender(ctx)
-    except Refusal as exc:
-        if exc.code != "no_email_sender":
-            raise
-        sender = None
-    folder_ok = outbox.slot_available(ctx.conn, "deliver_message")
-    return smtp_ok, sender, folder_ok
-
-
-def _mail_ready(state) -> bool:
-    smtp_ok, sender, folder_ok = state
-    return bool((smtp_ok and sender is not None) or folder_ok)
-
-
 def _late_text(days: int) -> str:
     if days > 1:
         return f"{days} days late"
@@ -615,7 +597,14 @@ def _due_for_send(ctx: Ctx, as_of: date, wanted: list[str] | None
     due, cannot = _due(ctx, as_of)
     if not wanted:
         return due, cannot
-    want = {s.find_invoice(ctx, said)["id"] for said in wanted}
+    want = set()
+    for said in wanted:
+        try:
+            want.add(s.find_invoice(ctx, said)["id"])
+        except Refusal as exc:
+            if exc.code != "invoice_unknown":
+                raise
+            raise Refusal(exc.message, exc.code) from None
     return [r for r in due if r.invoice["id"] in want], [r for r in cannot if r.invoice["id"] in want]
 
 
@@ -680,9 +669,8 @@ def preview_send(ctx: Ctx, inp: SendDue) -> Preview:
     if inp.invoices and len(due) > BATCH_LIMIT:
         raise Refusal(f"{len(due)} reminders are due for these invoices, at most {BATCH_LIMIT} on one card. "
                       "Send them in two cards.", "too_many_reminders")
-    email_state = _email_state(ctx)
-    if not _mail_ready(email_state):
-        raise Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin")
+    email_state = outbox.mail_state(ctx)
+    mail_setup.check_mail(ctx, email_state)
     ctx.extra["reminder_email"] = email_state
     chosen, left, shown_cannot, cannot_left = _choose(due, cannot)
     sh = Shown(ctx.currency)
@@ -729,7 +717,7 @@ def read_set_send(ctx: Ctx, inp: SendDue) -> list[tuple[str, str]]:
         rows.append(("sales_reminder", r))
     rows.append(("plugin_install", "email"))
     rows.append(("plugin_install", "email_folder"))
-    _, sender, _ = _email_state(ctx)
+    _, sender, _ = outbox.mail_state(ctx)
     if sender is not None and sender.read_entry is not None:
         rows.append(sender.read_entry)
     if not due:
@@ -768,10 +756,10 @@ def commit_send(ctx: Ctx, inp: SendDue, key: str) -> Result:
         raise Refusal("Payment reminders are off.", "reminders_off", next_action="set_reminder_plan")
     approved = ctx.extra.get("reminder_email")
     if approved is None:
-        approved = _email_state(ctx)
+        approved = outbox.mail_state(ctx)
 
     def check_email() -> None:
-        if _email_state(ctx) != approved:
+        if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
             from erpclaw_core.approvals import _Changed
@@ -869,9 +857,9 @@ def _resolve_one(ctx: Ctx, said: str) -> OnePlan:
     if not cust["email"]:
         raise Refusal(f"{cust['name']} has no email address on file.", "email_missing",
                       next_action="change_customer")
-    smtp_ok, sender, folder_ok = _email_state(ctx)
-    if not ((smtp_ok and sender is not None) or folder_ok):
-        raise Refusal("Email isn't set up.", "email_not_set_up", next_action="switch_on_plugin")
+    state = outbox.mail_state(ctx)
+    mail_setup.check_mail(ctx, state)
+    smtp_ok, sender, folder_ok = state
     total, out = to_decimal(inv["total"]), to_decimal(inv["outstanding"])
     return OnePlan(inv, cust, (ctx.today - inv["due_date"]).days, total, total - out, out,
                    smtp_ok, sender, folder_ok)
@@ -939,7 +927,7 @@ def commit_one(ctx: Ctx, inp: SendOne, key: str) -> Result:
         approved = (plan.smtp_ok, plan.sender, plan.folder_ok)
 
     def check_email() -> None:
-        if _email_state(ctx) != approved:
+        if outbox.mail_state(ctx) != approved:
             from erpclaw_core.approvals import _Changed
             raise _Changed()
 
@@ -1031,14 +1019,14 @@ SEND_DUE_CONTRACT = WriteContract(
     "Send the due payment reminders: one card lists each reminder with its exact text.",
     SendDue, preview=preview_send, commit=commit_send,
     find_by_operation_key=send_by_key, read_set=read_set_send, amounts=("outstanding",),
-    moves_money=True, no_date_reason={"en": "Sending reminders posts nothing to the books."})
+    moves_money=False, no_date_reason={"en": "Sending reminders posts nothing to the books."})
 
 SEND_ONE_CONTRACT = WriteContract(
     "send_payment_reminder", "sales", "write",
     "Send one invoice's payment reminder now, outside the plan.",
     SendOne, preview=preview_one, commit=commit_one,
     find_by_operation_key=one_by_key, read_set=read_set_one, amounts=("outstanding",),
-    moves_money=True, no_date_reason={"en": "Sending a reminder posts nothing to the books."})
+    moves_money=False, no_date_reason={"en": "Sending a reminder posts nothing to the books."})
 
 CONTRACTS = [SET_CONTRACT, STOP_CONTRACT, RESUME_CONTRACT, LIST_DUE_CONTRACT, SEND_DUE_CONTRACT,
              SEND_ONE_CONTRACT]

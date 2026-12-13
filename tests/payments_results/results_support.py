@@ -26,6 +26,9 @@ from erpclaw_payments import results as _results
 from erpclaw_payments import tables as t
 
 DAY = "2026-11-15"
+# A payout's arrival day whose failure window has passed on DAY: Stripe can fail a paid payout within 5 business days,
+# so a payout posts only from the day after the 5th business day after its arrival (Friday 6 Nov: from 14 Nov).
+ARRIVED = "2026-11-06"
 CLEARING = {"stripe": "1195", "paypal": "1196"}
 BANK_NUMBER = "1100"
 SAVINGS_NUMBER, SAVINGS_NAME = "1110", "Savings 4421"

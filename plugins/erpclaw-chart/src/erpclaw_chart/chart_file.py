@@ -112,7 +112,7 @@ def _books_holder(books: list[dict], role: str) -> dict | None:
 def _check_kept(book: dict, filed: dict, book_parent: str) -> None:
     """A books account against its file row: same name, root, role, group, parent and mark."""
     line, number = filed["line"], filed["number"]
-    tail = "replace keeps every account as it is in this version."
+    tail = "replace keeps every account as it is, so write the row as the books hold it."
     if book["name"] != filed["name"]:
         raise Refusal(f"Row {line}: {number} is {book['name']} in the books, not {filed['name']}; {tail}",
                       "chart_replace_keeps")
@@ -303,7 +303,7 @@ def _plan(ctx: Ctx, mode: str, rows: list[ChartFileRow]) -> dict:
             match = file_by_number.get(row["number"])
             if match is None:
                 raise Refusal(f"{row['number']} {row['name']} is in the books and not in the file; "
-                              "replace keeps every account in this version.", "chart_replace_keeps")
+                              "replace keeps every account, so add its row to the file.", "chart_replace_keeps")
             _check_kept(row, match, books_parent[row["number"]])
         new = [item for item in filed if item["number"] not in by_number]
         kept = len(books)

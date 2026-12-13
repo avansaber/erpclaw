@@ -2,7 +2,7 @@
 owning line to its taxes, and the base/tax report rows.
 
 A line may carry a list of taxes: ``tax_line_tax`` holds one row per
-(line, tax), in the shape of Tryton's ``InvoiceLineTax``. The owning line id
+(line, tax). The owning line id
 is kept as the owning plugin returned it, a plain string sales and bills
 never read back, the way sales keeps stock ids as plain strings: there is no
 key into a sales or bills table. ``tax_line`` holds one ``base`` row and one

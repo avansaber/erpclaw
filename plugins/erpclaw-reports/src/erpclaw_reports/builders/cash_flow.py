@@ -86,11 +86,12 @@ def _debit_minus_credit(sums: dict, ids: list[str]) -> Decimal:
 def _has_cash_movement(ctx: Ctx, cash_ids: list[str]) -> bool:
     if not cash_ids:
         return False
+    read_ids = shared.with_merged(cash_ids, shared.merge_targets(ctx))
     q = (
         select(m.ledger_entry.c.id)
         .where(
             m.ledger_entry.c.company_id == ctx.company_id,
-            m.ledger_entry.c.account_id.in_(cash_ids),
+            m.ledger_entry.c.account_id.in_(read_ids),
         )
         .limit(1)
     )

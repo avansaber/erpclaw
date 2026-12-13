@@ -7,9 +7,8 @@ live consent makes the consent card. When the chat side announced URL requests
 call waits for the answer on the page; the tool result holds no link and no
 token. The fallback stays for a chat side that cannot take a link request:
 card_waits with waits_for "you" and the link. After the owner approves the
-consent card, the waiting call returns the consent's posted outcome, and the
-next books call of that route goes on; another route gets its own consent
-card. Marked books need no consent.
+consent card, the waiting call goes on with its own read and returns that
+read; another route gets its own consent card. Marked books need no consent.
 """
 from __future__ import annotations
 
@@ -71,13 +70,13 @@ def test_consent_card_goes_through_link_request(engine, monkeypatch):
             cookies = await _sign_in_owner(engine, built.app)
             await _approve_on_page(built.app, cookies, card.page_token)
             out = tool_payload(await asyncio.wait_for(task, 15))
-            assert out["kind"] == "posted" and out["action"] == "consent_hosted_model", out
-            assert out["text"] == TEXT["recorded"], out
+            assert out["kind"] == "read", out
+            assert out["data"]["value"] == "4870.00", out
             blob = json.dumps(out)
             assert "/a/" not in blob and card.page_token not in blob, out
             assert "link" not in out and "token" not in blob, out
             assert "card_id" not in blob and "digest" not in blob, out
-            assert "4870" not in blob and "INV-" not in blob, out
+            assert "INV-" not in blob, out
             complete = await _completions(notes)
             assert complete[0].params.elicitation_id == request.elicitation_id
 
@@ -123,8 +122,8 @@ def test_after_approval_same_route_reads_other_route_own_card(engine, monkeypatc
             cookies = await _sign_in_owner(engine, built.app)
             await _approve_on_page(built.app, cookies, _token_from_url(first_url))
             first = tool_payload(await asyncio.wait_for(task, 15))
-            assert first["kind"] == "posted", first
-            assert first["action"] == "consent_hosted_model", first
+            assert first["kind"] == "read", first
+            assert first["data"]["value"] == "4870.00", first
             reads = tool_payload(await client.call_tool(
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-go", MUSE_ROUTE)))
@@ -139,8 +138,8 @@ def test_after_approval_same_route_reads_other_route_own_card(engine, monkeypatc
             assert second_url != first_url
             await _approve_on_page(built.app, cookies, _token_from_url(second_url))
             other = tool_payload(await asyncio.wait_for(other_task, 15))
-            assert other["kind"] == "posted", other
-            assert other["action"] == "consent_hosted_model", other
+            assert other["kind"] == "read", other
+            assert other["data"]["value"] == "4870.00", other
             reads_other = tool_payload(await client.call_tool(
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-go", ANTHROPIC_ROUTE)))

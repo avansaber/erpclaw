@@ -120,7 +120,8 @@ describe("due-work routes through the proxy", () => {
   test("both routes are listed with their methods, and nothing else", () => {
     expect(ALLOW_LIST).toContainEqual({ method: "GET", pattern: "/api/due-work" })
     expect(ALLOW_LIST).toContainEqual({ method: "POST", pattern: "/api/due-work/prepare" })
-    expect(ALLOW_LIST).toHaveLength(10)
+    // Ten of the proxy's own list, and the card photo and the upload routes of the receipt photo patch.
+    expect(ALLOW_LIST).toHaveLength(12)
   })
 
   test("both routes pass with their methods", () => {

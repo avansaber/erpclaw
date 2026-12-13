@@ -31,7 +31,7 @@ from sqlalchemy.engine import Connection, Engine
 
 from . import approval_scope
 from .common import Ctx
-from .contracts import Contract, Money, Service, WriteContract, moves_money, no_date_reason_problem
+from .contracts import Contract, Money, Service, WriteContract, no_date_reason_problem
 from .declarations import OwedSource, Poll
 from .manifest import (EFFECTS, FIRST_PARTY_DISTRIBUTIONS, PUBLISHER, SERVICE_EFFECTS, Manifest, artifact_digest,
                        parse_use)
@@ -424,8 +424,8 @@ def _check_declarations(p: Plugin) -> None:
 
 
 def _check_approval_amounts(p: Plugin) -> None:
-    """Each contract listed in approval_amounts is one of the plugin's own write contracts, and one that moves
-    money."""
+    """Each contract listed in approval_amounts is one of the plugin's own write contracts, and declares an
+    amount its card can require approval for."""
     m, name = p.manifest, p.manifest.name
     by_name = {c.name: c for c in p.contracts}
     for listed in m.approval_amounts:
@@ -433,9 +433,9 @@ def _check_approval_amounts(p: Plugin) -> None:
         if target is None or target.effect not in ("write", "destructive"):
             raise _refuse(name, f"approval_amounts lists {listed!r}, which is not one of its write contracts",
                           "List only its own write contracts.")
-        if not moves_money(target):
-            raise _refuse(name, f"approval_amounts lists {listed!r}, which states moves_money=False",
-                          "List only contracts that move money.")
+        if not target.amounts:
+            raise _refuse(name, f"approval_amounts lists {listed!r}, which declares no amount",
+                          "List only contracts that declare an amount.")
 
 
 def _check_key_names(p: Plugin) -> None:
@@ -732,7 +732,7 @@ def _load_entry_point(ep) -> Plugin:
     dist = canonicalize_name(ep.dist.name) if ep.dist is not None else None
     if dist not in FIRST_PARTY_DISTRIBUTIONS:
         raise PluginRefused(f"entry point {ep.name} comes from {dist or 'an unknown distribution'}, which is not "
-                            "a first-party distribution; third-party plugins do not run in this version")
+                            "a first-party distribution; only first-party plugins run, so uninstall it")
     try:
         obj = ep.load()
     except Exception as e:  # a plugin that cannot even import is refused, never skipped
@@ -743,7 +743,7 @@ def _load_entry_point(ep) -> Plugin:
         raise _refuse(obj.name, "uses the reserved name core", "Rename the plugin.")
     if obj.manifest.publisher != PUBLISHER:
         raise _refuse(obj.name, f"publisher {obj.manifest.publisher!r} is not {PUBLISHER!r}",
-                      "Only first-party plugins run in this version.")
+                      "Only first-party plugins run: fix the manifest's publisher.")
     if canonicalize_name(obj.manifest.distribution) != dist:
         raise _refuse(obj.name, f"manifest names distribution {obj.manifest.distribution}, but it comes from {dist}",
                       "Fix the manifest's distribution.")
@@ -837,7 +837,7 @@ def check_books(conn: Connection) -> None:
     for name, p in sorted(REGISTRY.plugins.items()):
         if p.migrations is not None and present & set(p.manifest.owned_tables) and not applied & _branch_ids(p.migrations):
             raise BooksRefused(f"These books have tables for plugin {name}, but their migration history for that "
-                               "plugin is missing. An update for existing books is not available yet. Nothing was changed.")
+                               "plugin is missing, so the engine cannot update them. Nothing was changed.")
     rows = _install_rows(conn)
     for name, r in sorted(rows.items()):
         p = REGISTRY.plugins.get(name)
@@ -860,7 +860,7 @@ def _not_enabled(plugin: str, operation: str | None):
     from .common import Refusal
 
     return Refusal(f"The {plugin} plugin is not enabled in these books.", "plugin_not_enabled",
-                   capability=f"available.op.{operation}" if operation else None)
+                   capability=f"available.op.{operation}" if operation else None, plugin=plugin)
 
 
 def ensure_enabled(conn: Connection, plugin: str, operation: str | None = None) -> None:
@@ -1142,7 +1142,7 @@ def call_service(ctx: Ctx, caller: str, name: str, input: dict) -> dict:
         log.warning("Service %s refused (undeclared_service): caller=%s, owner=%s", name, caller, owner)
         raise Refusal(say("plugin_boundary_failed"), "undeclared_service")
     if sv is None:  # an optional service whose plugin is not loaded here: as disabled, never a silent no-op
-        raise Refusal(f"The {callee} plugin is not enabled in these books.", "plugin_not_enabled")
+        raise Refusal(f"The {callee} plugin is not enabled in these books.", "plugin_not_enabled", plugin=callee)
     ensure_enabled(ctx.conn, callee)
     if sv.effect == "write" and approval_scope.committing(ctx) is None:
         log.warning("Service %s refused (service_outside_commit): write outside approved commit", name)

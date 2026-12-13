@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from erpclaw_core import dimensions, ledger, payables
 from erpclaw_core import models as m
+from erpclaw_core.accounts import SPECIAL_LEAVES
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.db import Runtime, metadata
@@ -31,7 +32,6 @@ from .bill_tax import input_tax_lines
 
 NAME = "submit_bill"
 VOUCHER = "supplier_bill"
-SPECIAL_LEAVES = ("6810", "6820", "6900")
 
 # The submit writes each goods line's clearing once, from null only;
 # the bill-line trigger refuses every other change, so posted figures stay fixed.
@@ -183,6 +183,14 @@ def check_draft(ctx: Ctx, bill: dict) -> list[dict]:
         raise Refusal("That bill belongs to another company.", "bill_unknown")
     if bill["status"] != "draft":
         raise Refusal(f"{bill['number']} is not a draft, so it can't be submitted.", "not_a_draft")
+    if bill.get("corrects_bill_id") is not None:
+        # The bill it corrects is checked again, as when the draft was saved.
+        from . import bills
+
+        old = dict(ctx.conn.execute(select(t.purchase_bill).where(
+            t.purchase_bill.c.company_id == ctx.company_id,
+            t.purchase_bill.c.id == bill["corrects_bill_id"])).mappings().one())
+        bills.check_corrects(ctx, old, bill["supplier_id"], own_id=bill["id"])
     ledger.open_period(ctx, bill["bill_date"])
     lines = bill_lines(ctx, bill["id"])
     taxed, _ = _stored_taxes(ctx, bill["id"])

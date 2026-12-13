@@ -70,6 +70,7 @@ def _routes(token: str) -> list[tuple[str, str, dict | None]]:
     """Every route of the web program, as a client calls it."""
     return [("GET", f"/a/{token}", None),
             ("GET", f"/api/cards/{token}", None),
+            ("GET", f"/api/cards/{token}/photo", None),
             ("POST", f"/api/cards/{token}/yes", {"version": 1}),
             ("POST", f"/api/cards/{token}/no", {"version": 1}),
             ("POST", f"/api/cards/{token}/change", {"note": "make it 3", "version": 1}),

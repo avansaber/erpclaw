@@ -64,6 +64,11 @@ TOOLS = [
     ("list_attachments", "invoices", 140, "sales"),
     ("remove_attachment", "invoices", 150, "sales"),
     ("resend_message", "invoices", 160, "core"),
+    ("list_messages", "invoices", 500, "core"),
+    ("reverse_credit_note", "invoices", 510, "sales"),
+    ("reverse_discount", "invoices", 520, "sales"),
+    ("reverse_write_off", "invoices", 530, "sales"),
+    ("reverse_refund", "invoices", 540, "sales"),
     ("add_customer", "customers_items", 10, "core"),
     ("change_customer", "customers_items", 20, "core"),
     ("list_customers", "customers_items", 30, "core"),
@@ -82,6 +87,7 @@ TOOLS = [
     ("list_estimates", "quotes_orders", 40, "sales_quotes"),
     ("email_estimate", "quotes_orders", 50, "sales"),
     ("convert_estimate", "quotes_orders", 60, "sales"),
+    ("request_deposit", "quotes_orders", 65, "sales"),
     ("get_estimate_document", "quotes_orders", 70, "sales_documents"),
     ("create_sales_order", "quotes_orders", 80, "sales"),
     ("deliver_order", "quotes_orders", 90, "sales"),
@@ -125,6 +131,7 @@ TOOLS = [
     ("release_bill", "purchases", 150, "purchases"),
     ("set_match_tolerances", "purchases", 500, "purchases"),
     ("cover_bill_with_order", "purchases", 510, "purchases"),
+    ("reverse_expense", "purchases", 520, "expenses"),
     ("record_supplier_credit", "purchases", 600, "purchases"),
     ("create_purchase_order", "purchase_orders", 10, "purchases"),
     ("get_purchase_order", "purchase_orders", 20, "purchases"),
@@ -162,6 +169,7 @@ TOOLS = [
     ("release_reservation", "stock", 130, "stock"),
     ("add_landed_cost", "stock", 1200, "stock"),
     ("list_landed_costs", "stock", 1210, "stock"),
+    ("reverse_landed_cost", "stock", 1220, "stock"),
     ("plan_stock_count", "stock_counts", 20, "stock"),
     ("record_count_sheet", "stock_counts", 30, "stock"),
     ("stock_vs_books", "stock_counts", 40, "stock"),
@@ -195,13 +203,18 @@ TOOLS = [
     ("add_bank_rule", "bank", 90, "bank"),
     ("change_bank_rule", "bank", 100, "bank"),
     ("list_bank_rules", "bank", 110, "bank"),
+    ("remove_statement", "bank", 500, "bank"),
+    ("reverse_transfer", "bank", 500, "transfer"),
     ("set_up_payments", "payments", 10, "payments"),
     ("make_pay_link", "payments", 20, "payments"),
+    ("close_pay_link", "payments", 25, "payments"),
     ("check_payments", "payments", 30, "payments"),
     ("post_provider_results", "payments", 40, "payments"),
+    ("record_hand_paid_refund", "payments", 45, "payments"),
     ("list_provider_results", "payments", 50, "payments"),
     ("list_pay_links", "payments", 60, "payments"),
     ("test_payment_keys", "payments", 70, "payments"),
+    ("close_provider_result", "payments", 500, "payments"),
     ("bind_feed_account", "bank_feeds", 20, "bank_feeds"),
     ("import_feed_lines", "bank_feeds", 30, "bank_feeds"),
     ("fetch_bank_lines", "bank_feeds", 700, "bank_feeds"),
@@ -219,10 +232,14 @@ TOOLS = [
     ("import_chart", "ledger", 21, "move_in"),
     ("change_account", "ledger", 25, "chart"),
     ("list_accounts", "ledger", 30, "chart"),
+    ("merge_accounts", "ledger", 35, "chart"),
+    ("list_account_history", "ledger", 37, "chart"),
     ("list_transactions", "ledger", 40, "transactions"),
     ("recategorize_transaction", "ledger", 50, "transactions"),
     ("set_exchange_rate", "ledger", 60, "currency"),
     ("get_exchange_rate", "ledger", 70, "exchange_rates"),
+    ("revalue_open_balances", "ledger", 80, "currency"),
+    ("reverse_journal", "ledger", 500, "journal"),
     ("close_year", "year_end", 10, "year_end"),
     ("lock_periods", "year_end", 20, "year_end"),
     ("open_fiscal_year", "year_end", 30, "year_end"),
@@ -239,6 +256,7 @@ TOOLS = [
     ("set_company_logo", "company", 25, "core"),
     ("add_person", "company", 30, "core"),
     ("record_opening_position", "company", 40, "core"),
+    ("get_company_profile", "company", 500, "core"),
     ("movein_file_header", "move_in", 10, "move_in"),
     ("import_movein_customers", "move_in", 20, "move_in"),
     ("import_movein_suppliers", "move_in", 30, "move_in"),
@@ -251,6 +269,7 @@ TOOLS = [
     ("movein_sign_off", "move_in", 100, "move_in"),
     ("movein_status", "move_in", 110, "move_in"),
     ("import_movein_open_order", "move_in", 1500, "move_in"),
+    ("import_movein_open_purchase_order", "move_in", 1510, "move_in"),
 ]
 
 # series, owner
@@ -260,7 +279,7 @@ SERIES = {"JE": "core", "OP": "core", "SPAY": "core", "INV": "sales", "CN": "sal
           "CP": "stock", "MV": "stock",
           "TPAY": "tax", "TREF": "tax", "EXP": "expenses", "BILL": "purchases", "PO": "purchases",
           "PRN": "purchases", "RTN": "purchases", "PCN": "purchases", "EST": "sales_quotes", "TR": "transfer",
-          "PK": "warehouse", "PKG": "warehouse"}
+          "PK": "warehouse", "PKG": "warehouse", "RV": "currency"}
 
 # type, owner, moves, label, undo, undo_action, source, direct_lines_move
 POSTING_TYPES = [
@@ -270,7 +289,7 @@ POSTING_TYPES = [
      "that invoice", True),
     ("sales_payment", "sales", "protected", "a payment", "reverse the payment", "reverse_payment",
      "that payment", True),
-    ("sales_return", "sales", "protected", "a sales return", "post a journal entry that moves it back",
+    ("sales_return", "sales", "protected", "a sales return", "deliver the goods again against the order",
      None, None, False),
     ("tax_payment", "tax", "protected", "a tax payment", "reverse the tax payment", "reverse_tax_payment",
      None, False),
@@ -284,8 +303,8 @@ POSTING_TYPES = [
      "cancel_stock_movement", None, False),
     ("stock_move", "stock", "protected", "a stock move", "cancel the stock movement",
      "cancel_stock_movement", "that stock move", False),
-    ("stock_landed_cost", "stock", "protected", "a landed cost", "post a journal entry that moves it back",
-     None, None, False),
+    ("stock_landed_cost", "stock", "protected", "a landed cost", "reverse the landed cost",
+     "reverse_landed_cost", None, False),
     ("supplier_credit", "purchases", "protected", "a supplier credit", "record a new bill for the amount",
      None, None, False),
     ("opening", "core", "movable", None, None, None, "the opening position", False),
@@ -309,6 +328,12 @@ POSTING_TYPES = [
      "that payment result", False),
     ("provider_chargeback", "payments", "protected", "a chargeback", "record a journal entry that reverses it",
      None, "that payment result", False),
+    ("currency_revaluation", "currency", "protected", "an exchange revaluation",
+     "no action is needed: the run reverses itself on the first day of the next period, so there is no need to "
+     "move it back", None, None, False),
+    ("currency_revaluation_undo", "currency", "protected", "an exchange revaluation reversal",
+     "no action is needed: the run reverses itself on the first day of the next period, so there is no need to "
+     "move it back", None, None, False),
 ]
 
 # contract, owner, right
@@ -316,12 +341,21 @@ RIGHTS = [
     ("reverse_supplier_payment", "core", "reverse"),
     ("add_person", "core", "administer_users"),
     ("switch_on_plugin", "core", "install_plugins"),
+    ("switch_off_plugin", "core", "install_plugins"),
     ("consent_hosted_model", "core", "manage_secrets"),
     ("cancel_invoice", "sales", "reverse"),
     ("reverse_payment", "sales", "reverse"),
     ("write_off_invoice", "sales", "reverse"),
+    ("reverse_credit_note", "sales", "reverse"),
+    ("reverse_discount", "sales", "reverse"),
+    ("reverse_write_off", "sales", "reverse"),
+    ("reverse_refund", "sales", "reverse"),
+    ("reverse_journal", "journal", "reverse"),
+    ("reverse_expense", "expenses", "reverse"),
+    ("reverse_transfer", "transfer", "reverse"),
     ("cancel_stock_movement", "stock", "reverse"),
     ("reverse_goods_received", "stock", "reverse"),
+    ("reverse_landed_cost", "stock", "reverse"),
     ("reverse_tax_payment", "tax", "reverse"),
     ("cancel_bill", "purchases", "reverse"),
     ("cancel_purchase_order", "purchases", "reverse"),
@@ -332,6 +366,7 @@ RIGHTS = [
     ("close_year", "year_end", "close_period"),
     ("lock_periods", "year_end", "close_period"),
     ("open_fiscal_year", "year_end", "close_period"),
+    ("revalue_open_balances", "currency", "close_period"),
     ("update_email_sender", "email", "manage_secrets"),
 ]
 
@@ -411,7 +446,7 @@ def test_the_declared_posting_types_keep_todays_state_and_words():
 
 
 def test_the_declared_rights_are_the_fifteen():
-    assert len(RIGHTS) == 20
+    assert len(RIGHTS) == 30
     got = [(c, owner, r) for owner, m in _manifests().items() for c, r in m.rights.items()]
     assert sorted(got) == sorted(RIGHTS)
 

@@ -18,9 +18,10 @@ def words():
 def test_version_1_words_do_not_cover_a_version_2_route(engine, monkeypatch):
     monkeypatch.setitem(REVIEWED_WORDING, ("other", "1"), words())
     args = route_fields("other", "other", "model", "models.example.test")
-    assert args["wording_version"] == WORDING_VERSION == "2"
+    assert args["wording_version"] == WORDING_VERSION == "3"
     books = proposal(engine, args).card["books"]
-    assert books == [paragraph(args)] + [TEXT[k] for k in ("guard", "undo", "private", "unknown_retention")]
+    assert books == [paragraph(args)] + [TEXT[k] for k in ("photo", "guard", "undo", "private",
+                                                           "unknown_retention")]
     for word in words().values():
         assert word not in books
 

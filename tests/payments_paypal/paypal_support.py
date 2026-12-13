@@ -148,13 +148,14 @@ def link_rows(engine) -> list:
         return [dict(r) for r in conn.execute(select(t.link).order_by(t.link.c.created_at)).mappings()]
 
 
-def created(number: str, invoice_id: str, status: str = "DRAFT") -> dict:
+def created(number: str, invoice_id: str, status: str = "DRAFT", *, currency: str = "USD",
+            value: str = "56.00") -> dict:
     """PayPal's create answer in its full shape (the `return=representation` form)."""
     return {
         "id": invoice_id, "status": status,
-        "detail": {"invoice_number": number, "currency_code": "USD",
+        "detail": {"invoice_number": number, "currency_code": currency,
                    "metadata": {"create_time": "2026-10-26T10:00:00Z"}},
-        "amount": {"currency_code": "USD", "value": "56.00"},
+        "amount": {"currency_code": currency, "value": value},
         "links": [{"href": f"https://{HOST}/v2/invoicing/invoices/{invoice_id}", "rel": "self", "method": "GET"},
                   {"href": f"https://{HOST}/v2/invoicing/invoices/{invoice_id}/send", "rel": "send",
                    "method": "POST"}],
@@ -167,33 +168,33 @@ def sent(code: str) -> dict:
 
 
 def invoice(number: str, invoice_id: str, status: str, *, paid: str | None = None, payment_id: str | None = None,
-            day: str = "2026-10-26", view: str | None = "default") -> dict:
+            day: str = "2026-10-26", view: str | None = "default", currency: str = "USD") -> dict:
     """PayPal's invoice read in its shape: a paid one holds its payment."""
     meta = {"create_time": "2026-10-26T10:00:00Z"}
     if view is not None:
         meta["recipient_view_url"] = (f"https://www.paypal.com/invoice/p/#{invoice_id}" if view == "default"
                                       else view)
     doc = {"id": invoice_id, "status": status,
-           "detail": {"invoice_number": number, "invoice_date": "2026-10-26", "currency_code": "USD",
+           "detail": {"invoice_number": number, "invoice_date": "2026-10-26", "currency_code": currency,
                       "metadata": meta},
-           "amount": {"currency_code": "USD", "value": paid or "56.00"},
+           "amount": {"currency_code": currency, "value": paid or "56.00"},
            "links": [{"href": f"https://{HOST}/v2/invoicing/invoices/{invoice_id}", "rel": "self",
                       "method": "GET"}]}
     if paid is not None:
-        doc["due_amount"] = {"currency_code": "USD", "value": "0.00"}
-        doc["payments"] = {"paid_amount": {"currency_code": "USD", "value": paid},
+        doc["due_amount"] = {"currency_code": currency, "value": "0.00"}
+        doc["payments"] = {"paid_amount": {"currency_code": currency, "value": paid},
                            "transactions": [{"type": "PAYPAL", "payment_id": payment_id, "payment_date": day,
                                              "method": "PAYPAL",
-                                             "amount": {"currency_code": "USD", "value": paid}}]}
+                                             "amount": {"currency_code": currency, "value": paid}}]}
     return doc
 
 
-def transactions(payment_id: str, fee: str | None, value: str = "56.00") -> dict:
+def transactions(payment_id: str, fee: str | None, value: str = "56.00", currency: str = "USD") -> dict:
     """PayPal's transaction search answer for one payment; no fee field when PayPal took none."""
     info = {"transaction_id": payment_id, "transaction_status": "S",
-            "transaction_amount": {"currency_code": "USD", "value": value}}
+            "transaction_amount": {"currency_code": currency, "value": value}}
     if fee is not None:
-        info["fee_amount"] = {"currency_code": "USD", "value": fee}
+        info["fee_amount"] = {"currency_code": currency, "value": fee}
     return {"transaction_details": [{"transaction_info": info}], "total_items": 1, "total_pages": 1}
 
 

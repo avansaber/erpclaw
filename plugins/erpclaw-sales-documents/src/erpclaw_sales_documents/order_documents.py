@@ -5,7 +5,7 @@ the order row, an older one from the header its change saved and the lines
 of that revision. An order carries no tax line, so its money block is the
 net, the discount when the order has one, and the total. The delivery note
 shows the goods and their quantities against the order, with no money
-(Odoo's delivery slip: products, quantities and the source document).
+(the products, the quantities and the source document).
 
 Both read the sales tables through core's shared metadata and render
 through the documents hub. Each is a declared document with its own model

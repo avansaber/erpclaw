@@ -62,7 +62,7 @@ def test_cancel_card_refuses_a_bill_a_landed_cost_used(engine):
     assert "LC-2026-00001" in caught.value.message, caught.value.message
     assert caught.value.message == (
         "BILL-2026-00001 is used by landed cost LC-2026-00001, so it cannot be cancelled. "
-        "ERPClaw cannot undo a landed cost or correct this bill yet.")
+        "Reverse LC-2026-00001 first, then cancel the bill.")
     assert _books_state(engine, cid) == before
     check_ok(engine, cid)
 
@@ -78,7 +78,7 @@ def test_cancel_commit_refuses_once_a_landed_cost_used_the_bill(engine):
     assert out.status != "committed", (out.status, out.text)
     assert (out.data or {}).get("code") == "bill_in_landed_cost", (out.status, out.text, out.data)
     assert "LC-2026-00001" in out.text, out.text
-    assert "ERPClaw cannot undo a landed cost or correct this bill yet." in out.text, out.text
+    assert "Reverse LC-2026-00001 first, then cancel the bill." in out.text, out.text
     assert _books_state(engine, cid) == before
     check_ok(engine, cid)
 
@@ -117,6 +117,10 @@ def test_stock_names_the_landed_costs_of_a_bill_by_its_issued_number(engine):
         def read(number: str) -> dict:
             return call_service(ctx, "purchases", "stock.landed_costs_of_bill", {"bill": number})
 
-        assert read("BILL-2026-00001") == {"numbers": ["LC-2026-00001"]}
-        assert read("bill-2026-00001") == {"numbers": []}
-        assert read("BILL-2026-00002") == {"numbers": []}
+        posted = conn.execute(select(m.posting.c.voucher_id).where(
+            m.posting.c.company_id == cid,
+            m.posting.c.voucher_type == "stock_landed_cost")).scalars().all()
+        assert len(posted) == 1
+        assert read("BILL-2026-00001") == {"numbers": ["LC-2026-00001"], "ids": [str(posted[0])]}
+        assert read("bill-2026-00001") == {"numbers": [], "ids": []}
+        assert read("BILL-2026-00002") == {"numbers": [], "ids": []}

@@ -120,7 +120,7 @@ CANCEL_SALES_ORDER = WriteContract(
     "Cancel a sales order that has nothing delivered.",
     CancelSalesOrder, preview=preview_cancel_order, commit=commit_cancel_order,
     find_by_operation_key=cancel_by_key, read_set=read_set_cancel_order, amounts=("total",),
-    moves_money=True)
+    moves_money=False)
 
 CONTRACTS = [CANCEL_SALES_ORDER]
 

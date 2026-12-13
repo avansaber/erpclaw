@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import find_item
 from erpclaw_core.money import fmt_qty, to_decimal
@@ -119,6 +119,16 @@ def _over(pick: dict, item: dict, rest: Decimal, asked: Decimal, where: str) -> 
                    pick=pick["number"], item=item["name"], rest=fmt_qty(rest), asked=fmt_qty(asked))
 
 
+def _package_number(ctx: Ctx, code: str) -> str | None:
+    """The number of the package whose barcode is the code, exactly, once its spaces at either end are gone; an
+    empty code names no package."""
+    text = code.strip()
+    if not text:
+        return None
+    return ctx.conn.execute(select(t.package.c.number).where(
+        t.package.c.company_id == ctx.company_id, t.package.c.barcode == text)).scalar_one_or_none()
+
+
 def _barcode(ctx: Ctx, said: str | None) -> str | None:
     """The package barcode exactly as given, once its spaces at either end are gone; one used by another package of
     the books is refused."""
@@ -127,8 +137,7 @@ def _barcode(ctx: Ctx, said: str | None) -> str | None:
     code = said.strip()
     if not code:
         raise Refusal("A package barcode needs at least one character.", "barcode_empty", field="barcode")
-    owner = ctx.conn.execute(select(t.package.c.number).where(
-        t.package.c.company_id == ctx.company_id, t.package.c.barcode == code)).scalar_one_or_none()
+    owner = _package_number(ctx, code)
     if owner is not None:
         raise Refusal(f"{code} is already the barcode of package {owner}.", "barcode_exists", field="barcode",
                       barcode=code, package=owner)
@@ -297,6 +306,23 @@ GET_PACKING_SLIP = Contract(
     "get_packing_slip", CALLER, "read",
     "Show a pick list's packing slip: each package with its kind, barcode and state, and what it holds.",
     GetPackingSlip, run=run_get_packing_slip, amounts=("packed",))
+
+
+class PackageByBarcodeIn(ServiceModel):
+    code: str  # the barcode text as read; its spaces at either end are trimmed here
+
+
+class PackageByBarcodeOut(ServiceModel):
+    package: str | None  # the number of the package whose barcode is the code, or none
+
+
+def package_by_barcode_fn(ctx: Ctx, inp: PackageByBarcodeIn) -> dict:
+    """The number of the package whose barcode is the code, exactly after trimming, or none when no package
+    holds it. An empty code names no package."""
+    return {"package": _package_number(ctx, inp.code)}
+
+
+SERVICES = [Service("package_by_barcode", "read", PackageByBarcodeIn, PackageByBarcodeOut, package_by_barcode_fn)]
 
 CONTRACTS = [PACK_PICK, GET_PACKING_SLIP]
 

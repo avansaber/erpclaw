@@ -38,8 +38,8 @@ def test_hand_stock_with_lot_refuses(engine, books):
                           {"lines": [{"item": "Copper Wire", "warehouse": "Main Warehouse",
                                       "quantity": "10", "rate": "15.00"}]}, company_id=books)
     assert caught.value.code == "opening_stock_lot"
-    assert "tracked by lot" in caught.value.message
-    assert "Copper Wire" in caught.value.message
+    assert caught.value.message == ("Copper Wire is tracked by lot, and an opening stock balance takes no lot. "
+                                    "Receive it with its lots instead.")
 
 
 def test_hand_position_with_lot_refuses(engine, books):

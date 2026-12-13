@@ -26,6 +26,7 @@ TOOL_AREAS = {
     "change_supplier": ToolPlace(area="purchases", place=100),
     "list_suppliers": ToolPlace(area="purchases", place=110),
     "resend_message": ToolPlace(area="invoices", place=160),
+    "list_messages": ToolPlace(area="invoices", place=500),
     "add_cash_account": ToolPlace(area="bank", place=20),
     "add_dimension_kind": ToolPlace(area="tags", place=10),
     "add_dimension_value": ToolPlace(area="tags", place=20),
@@ -37,6 +38,7 @@ TOOL_AREAS = {
     "set_company_logo": ToolPlace(area="company", place=25),
     "add_person": ToolPlace(area="company", place=30),
     "record_opening_position": ToolPlace(area="company", place=40),
+    "get_company_profile": ToolPlace(area="company", place=500),
 }
 
 SERIES = ["JE", "OP", "SPAY"]
@@ -50,7 +52,8 @@ POSTING_TYPES = {
 }
 
 RIGHTS = {"reverse_supplier_payment": "reverse", "add_person": "administer_users",
-          "switch_on_plugin": "install_plugins", "consent_hosted_model": "manage_secrets"}
+          "switch_on_plugin": "install_plugins", "switch_off_plugin": "install_plugins",
+          "consent_hosted_model": "manage_secrets"}
 
 # The older six roles take any root and side; every other role fixes both.
 ACCOUNT_ROLES = [RoleDecl(name=n)

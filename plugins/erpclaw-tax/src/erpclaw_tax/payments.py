@@ -1,10 +1,7 @@
 """Tax payments: pay the office, record a refund, reverse a mistaken one.
 
-No ERP holds a pay-tax document; all three pay through a plain two-line move
-between bank and the tax account, the refund as its mirror (Tryton
-``pay_invoice`` moves in ``modules/account_invoice/invoice.py:1806-1897``,
-mirror in ``modules/account/move.py:437-445``; ERPNext Payment Entry; Odoo
-manual journal). This module copies that agreed shape: a payment debits the
+There is no pay-tax document; all three pay through a plain two-line move
+between bank and the tax account, the refund as its mirror: a payment debits the
 tax liability and credits the bank, a refund mirrors it, and a reversal
 mirrors the original through the ledger's own reverse. Payments post on the
 existing posting table (voucher type ``tax_payment``); there is no document
@@ -332,7 +329,8 @@ class ReverseTaxPayment(Input):
         description="The payment or refund number, e.g. TPAY-2026-00001.")
     date: dt.date | None = Field(
         default=None, description="The reversal date, only if the owner said one (ISO).")
-    reason: str = Field(min_length=1, max_length=140, description="Why it is reversed.")
+    reason: str | None = Field(default=None, min_length=1, max_length=140,
+                               description="Why it is reversed, if the person said.")
 
 
 def _find_tax_posting(ctx: Ctx, said: str) -> dict:
@@ -359,11 +357,11 @@ class TaxReversal:
     bank: dict
     amount: Decimal
     when: date
-    reason: str
+    reason: str | None
     mirror: list
 
 
-def _plan_reverse(ctx: Ctx, said: str, when: date, reason: str) -> TaxReversal:
+def _plan_reverse(ctx: Ctx, said: str, when: date, reason: str | None) -> TaxReversal:
     original = _find_tax_posting(ctx, said)
     number = original["voucher_id"]
     if ctx.conn.execute(select(m.posting.c.id).where(
@@ -394,7 +392,8 @@ def preview_reverse_tax_payment(ctx: Ctx, inp: ReverseTaxPayment) -> Preview:
     sh.line("Amount", _money(sh, plan.amount))
     sh.line("Dated", f"{plan.posting['posting_date']:%d %b %Y}")
     sh.line("Reversal date", f"{plan.when:%d %b %Y}")
-    sh.line("Reason", plan.reason)
+    if plan.reason:
+        sh.line("Reason", plan.reason)
     if inp.date is None:
         iso = plan.when.isoformat()
         sh.filled("date", iso, "today",
@@ -429,7 +428,7 @@ def commit_reverse_tax_payment(ctx: Ctx, inp: ReverseTaxPayment, key: str) -> Re
     plan = _plan_reverse(ctx, inp.payment, inp.date or ctx.today, inp.reason)
     ledger.lock_chain(ctx)
     ledger.reverse(ctx, plan.posting["id"], plan.when)
-    # The reversed voucher leaves every bank line link, as ERPNext does on cancel. A host without the bank
+    # The reversed voucher leaves every bank line link: its lines can be matched again. A host without the bank
     # plugin skips this (no bank code, no bank links); books with the bank plugin off refuse plugin_not_enabled.
     # Deletes happen only inside an approved reversal: a direct call outside a commit unlinks nothing.
     from erpclaw_core.approvals import committing
@@ -442,7 +441,7 @@ def commit_reverse_tax_payment(ctx: Ctx, inp: ReverseTaxPayment, key: str) -> Re
             if exc.code != "plugin_not_enabled":
                 raise
     audit(ctx, "reverse_tax_payment", "tax_payment", plan.number,
-          detail={"number": plan.number, "reason": inp.reason})
+          detail={"number": plan.number, "reason": inp.reason or ""})
     return _reverse_text(ctx, plan.number, plan.amount, plan.when)
 
 

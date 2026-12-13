@@ -1,0 +1,260 @@
+diff --git a/packages/app/src/session/requests/books-card-yes-recovery.test.ts b/packages/app/src/session/requests/books-card-yes-recovery.test.ts
+new file mode 100644
+index 0000000000..82bdff0340
+--- /dev/null
++++ b/packages/app/src/session/requests/books-card-yes-recovery.test.ts
+@@ -0,0 +1,234 @@
++// ERPClaw: a Yes that gets a 5xx answer checks the result before it
++// can say the answer was not saved. The proxy answers 502 when the
++// books server cannot be reached, and the Yes may already have posted
++// by then. So a 5xx after Yes keeps the buttons disabled with the
++// checking line and fetches the card until the server gives a state,
++// never resending the Yes: waits means the Yes never arrived and the
++// buttons come back with the not-saved line; any other state draws as
++// today. The signed-in retry of a Yes behaves the same. No keeps
++// today's line at once, with no further fetch.
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { Window } from "happy-dom"
++import { createRoot } from "solid-js"
++import {
++  BOOKS_CARD_CHECKING_LINE,
++  BOOKS_CARD_NOT_SAVED_LINE,
++  BOOKS_CARD_VERIFY_MS,
++  createBooksCard,
++  type BooksCardData,
++  type BooksFetch,
++} from "./books-card"
++
++const CHECKING_LINE = "Checking the result. Do not answer again."
++const NOT_SAVED_LINE = "Not saved. Try again."
++
++const window = new Window({ url: "http://localhost/" })
++Object.assign(globalThis, { document: window.document })
++const doc = window.document
++const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
++afterEach(() => { doc.body.innerHTML = "" })
++
++const TOKEN = "made-up-card-token-for-unit-tests-only"
++const CSRF = "made-up-csrf-value"
++
++function waitsCard(overrides: Record<string, unknown> = {}): BooksCardData {
++  return {
++    state: "waits",
++    action: "create_invoice",
++    title: "Create a sales invoice",
++    rows: [{ label: "Company", value: "Stark Manufacturing" }],
++    books: [],
++    warnings: [],
++    filled_in: [],
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++    approvable: true,
++    replaces: false,
++    expires_in_sec: 571,
++    version: 1,
++    ...overrides,
++  }
++}
++
++const settled = async (rounds = 30) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++function setup(fetchBooks: BooksFetch, opts: { signIn?: (fetchBooks: BooksFetch) => Promise<boolean> } = {}) {
++  return createRoot((dispose) => ({
++    store: createBooksCard({
++      token: TOKEN,
++      fetchBooks,
++      signIn: opts.signIn ? { show: opts.signIn, signOut: async () => {} } : undefined,
++    }),
++    dispose,
++  }))
++}
++
++function useCardTimers() {
++  beforeEach(() => {
++    jest.useFakeTimers()
++    document.cookie = `erpclaw_csrf=${CSRF}`
++  })
++  afterEach(() => {
++    document.cookie = "erpclaw_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT"
++    jest.clearAllTimers()
++    jest.useRealTimers()
++  })
++}
++
++describe("a 502 after Yes checks the result instead of saying not saved", () => {
++  useCardTimers()
++
++  test("a 502 after Yes checks the result and draws posted, with one POST", async () => {
++    expect(BOOKS_CARD_CHECKING_LINE).toBe(CHECKING_LINE)
++    const card = waitsCard({ version: 1 })
++    const posted = { ...card, state: "posted", data: { number: "INV-1" }, ledger: [] }
++    let posts = 0
++    let gets = 0
++    let failGets = 1
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        if (gets === 1) return Response.json(card)
++        if (failGets > 0) {
++          failGets -= 1
++          throw new Error("connection lost")
++        }
++        return Response.json(posted)
++      }
++      posts += 1
++      return Response.json({ error: "bad gateway" }, { status: 502 })
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      owner.store.answerYes()
++      await settled()
++      // The 502 may mean the Yes already posted: the buttons stay
++      // disabled with the checking line, and no second Yes goes out.
++      expect(owner.store.busy()).toBe(true)
++      expect(owner.store.error()).toBe(CHECKING_LINE)
++      expect(owner.store.error()).not.toBe(NOT_SAVED_LINE)
++      expect(posts).toBe(1)
++      // The next fetch answers posted: the receipt is drawn as today.
++      jest.advanceTimersByTime(BOOKS_CARD_VERIFY_MS)
++      await settled()
++      await settled()
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(owner.store.error()).toBeUndefined()
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      expect(gets).toBe(3)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a 502 after Yes that still waits returns the buttons with the not-saved line", async () => {
++    const card = waitsCard({ version: 1 })
++    let posts = 0
++    let gets = 0
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        return Response.json(card)
++      }
++      posts += 1
++      if (posts === 1) return Response.json({ error: "bad gateway" }, { status: 502 })
++      return Response.json({ ...card, state: "posted", data: { number: "INV-1" }, ledger: [] })
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.answerYes()
++      await settled()
++      // The re-read proves the Yes never arrived: the buttons come
++      // back with the not-saved line, after exactly one more fetch.
++      expect(owner.store.card()?.state).toBe("waits")
++      expect(owner.store.error()).toBe(BOOKS_CARD_NOT_SAVED_LINE)
++      expect(owner.store.error()).toBe(NOT_SAVED_LINE)
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      expect(gets).toBe(2)
++      // And the person can answer again.
++      owner.store.answerYes()
++      await settled()
++      expect(posts).toBe(2)
++      expect(owner.store.card()?.state).toBe("posted")
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("No with a 502 keeps the not-saved line at once and fetches nothing more", async () => {
++    const card = waitsCard({ version: 1 })
++    let posts = 0
++    let gets = 0
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        return Response.json(card)
++      }
++      posts += 1
++      return Response.json({ error: "bad gateway" }, { status: 502 })
++    }
++    const owner = setup(fetchBooks)
++    try {
++      await settled()
++      owner.store.answerNo()
++      await settled()
++      expect(owner.store.error()).toBe(BOOKS_CARD_NOT_SAVED_LINE)
++      expect(owner.store.error()).not.toBe(BOOKS_CARD_CHECKING_LINE)
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(1)
++      expect(gets).toBe(1)
++    } finally {
++      owner.dispose()
++    }
++  })
++
++  test("a 502 on the signed-in retry of Yes checks the result and resends nothing", async () => {
++    const card = waitsCard({ version: 1 })
++    const posted = { ...card, state: "posted", data: { number: "INV-1" }, ledger: [] }
++    let posts = 0
++    let gets = 0
++    let failGets = 1
++    const fetchBooks: BooksFetch = async (_path, init) => {
++      if (init?.method === "GET") {
++        gets += 1
++        if (gets === 1) return Response.json(card)
++        if (failGets > 0) {
++          failGets -= 1
++          throw new Error("connection lost")
++        }
++        return Response.json(posted)
++      }
++      posts += 1
++      if (posts === 1) return Response.json({ error: "sign_in_needed" }, { status: 401 })
++      return Response.json({ error: "bad gateway" }, { status: 502 })
++    }
++    const owner = setup(fetchBooks, { signIn: async () => true })
++    try {
++      await settled()
++      expect(owner.store.card()?.state).toBe("waits")
++      owner.store.answerYes()
++      await settled()
++      // One POST before the sign-in, one after it, and no third: the
++      // 502 on the retry checks the result with the buttons disabled.
++      expect(owner.store.busy()).toBe(true)
++      expect(owner.store.error()).toBe(CHECKING_LINE)
++      expect(posts).toBe(2)
++      jest.advanceTimersByTime(BOOKS_CARD_VERIFY_MS)
++      await settled()
++      await settled()
++      expect(owner.store.card()?.state).toBe("posted")
++      expect(owner.store.error()).toBeUndefined()
++      expect(owner.store.busy()).toBe(false)
++      expect(posts).toBe(2)
++    } finally {
++      owner.dispose()
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index 9a41e45a39..f741e7ce98 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -674,6 +674,15 @@ export function createBooksCard(input: {
+       void load("after409")
+       return
+     }
++    // A 5xx answer to a Yes (the proxy's 502 when the books server is
++    // unreachable) may mean the Yes already posted: never show the
++    // not-saved line for it and never resend it. Check the card's state
++    // instead, as a lost connection does, until the server settles it.
++    // No and Change keep the not-saved line below.
++    if (kind === "yes" && response.status >= 500) {
++      await verifyYes()
++      return
++    }
+     const body = await readJson(response)
+     if (!fresh() || disposed) return
+     if (!response.ok || !asRecord(body) || cardStateOf(body) === undefined) {

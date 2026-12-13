@@ -198,7 +198,7 @@ def test_built_program_sends_route_with_each_mcp_request(tmp_path):
         chat = chatdrive.Chat(
             chat_path=chat_path,
             books_url=books_url,
-            books_token="dummy-token-for-t418-test",
+            books_token="dummy-token",
             books_today="2026-11-15",
             trial_dir=trial_dir,
             settings=cfg,

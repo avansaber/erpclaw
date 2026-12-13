@@ -467,8 +467,10 @@ def test_live_the_panel_after_a_posted_expense_and_a_declined_card(tmp_path, mon
         assert reads_only["documents"] == [], reads_only
 
         # No new books read: only the card calls and the header's session check.
+        # GET /books/api/waiting: the person's own waiting approvals, read for the inbox count; no book figures.
         paths = {call.split(" ", 1)[1] for call in seen["books"]}
         assert paths <= {"GET /books/api/cards/:token", "POST /books/api/cards/:token/yes",
-                         "POST /books/api/cards/:token/no", "GET /books/api/me"}, seen["books"]
+                         "POST /books/api/cards/:token/no", "GET /books/api/me",
+                         "GET /books/api/waiting"}, seen["books"]
     finally:
         _stop_world(books, chat, mock_server, server_proc)

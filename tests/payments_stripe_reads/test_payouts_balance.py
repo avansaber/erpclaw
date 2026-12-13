@@ -53,24 +53,31 @@ def test_payouts_failed_and_canceled_close(engine, fake_call, store, shapes):
     assert first.arrival_on == date(2026, 11, 16)
 
 
-def test_paid_payouts_that_have_arrived_move_the_cursor_to_the_newest(
-        engine, fake_call, store, shapes):
-    store(
-        HOST,
-        "GET-v1-payouts-gte-1794700800-n1.json",
-        shapes.listing(
-            "/v1/payouts",
-            [
-                shapes.payout("po_own_41", 1794700860, 1794700800, 11622),
-                shapes.payout("po_own_42", 1794700920, 1794614400, 5000),
-            ],
-        ),
+def test_a_paid_payout_holds_the_cursor_until_it_is_final(engine, fake_call, store, shapes):
+    """A paid payout that arrived is not final while Stripe can still fail it: until the day after the 5th business
+    day after its arrival. Until then it holds the cursor, so the next read sees it again. This test pinned before
+    that a paid payout that arrived moved the cursor on; it changed with the rule. One whose window passed holds
+    nothing, nor one in another currency than the books, which never posts here; once every one is final, the
+    cursor moves to the newest."""
+    listed = shapes.listing(
+        "/v1/payouts",
+        [
+            shapes.payout("po_own_44", 1794700800, 1794700800, 4000, "eur"),
+            shapes.payout("po_own_41", 1794700860, 1794700800, 11622),
+            shapes.payout("po_own_42", 1794700920, 1794614400, 5000),
+            shapes.payout("po_own_43", 1794700980, 1793923200, 7000),
+        ],
     )
+    store(HOST, "GET-v1-payouts-gte-1794700800-n1.json", listed)
+    store(HOST, "GET-v1-payouts-gte-1794700800-n2.json", listed)
     with engine.connect() as conn:
         page = stripe_reads.read(company_ctx(conn), "payouts", CURSOR, DAY, Watch(invoices=(), charges=()))
-    assert [f.object_id for f in page.findings] == ["po_own_41", "po_own_42"]
+        later = stripe_reads.read(company_ctx(conn), "payouts", CURSOR, DAY + 10 * 86400,
+                                  Watch(invoices=(), charges=()))
+    assert [f.object_id for f in page.findings] == ["po_own_44", "po_own_41", "po_own_42", "po_own_43"]
     assert all(f.kind == "payout" for f in page.findings)
-    assert page.cursor == "1794700920"
+    assert page.cursor == "1794700860"
+    assert later.cursor == "1794700980"
 
 
 def test_jpy_payout(engine, fake_call, store, shapes):

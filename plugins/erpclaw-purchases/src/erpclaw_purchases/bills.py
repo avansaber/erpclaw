@@ -20,6 +20,7 @@ from pydantic import BeforeValidator, Field, WithJsonSchema
 from sqlalchemy import select
 
 from erpclaw_core import accounts, dimensions, ledger, masters, models as m, payables
+from erpclaw_core.accounts import SPECIAL_LEAVES
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import MoneyError, canonical, fmt, quantize, to_amount, to_decimal
@@ -37,7 +38,6 @@ NAME = "record_bill"
 VOUCHER = "supplier_bill"
 
 NO_TAX_NOTICE = "No tax calculated: no tax template is set. That is not a statement that no tax is owed."
-SPECIAL_LEAVES = ("6810", "6820", "6900")
 
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
@@ -87,9 +87,8 @@ def _plain_amount(value):
 
 class BillLineInput(ContractInput):
     account: str | None = Field(default=None, max_length=200, description=(
-        "The account as the owner named it: its name in the owner's words (e.g. bank, cash, rent), "
-        "or its number if the owner said one. Never send the number and the name together. "
-        "You may choose the expense account that fits the owner's words; the card shows it."))
+        "If the owner named an account, send it as said; if not, choose the expense account "
+        "that fits what was bought; the card shows it."))
     amount: Annotated[Decimal, BeforeValidator(_plain_amount), WithJsonSchema({"type": "string"})] | None = Field(
         default=None, description="Line amount as exact decimal text, e.g. 250.00.")
     item: str | None = Field(default=None, max_length=200, description=(
@@ -130,6 +129,9 @@ class RecordBillInput(ContractInput):
         description=("The goods receipt this bill pays for, by its number (a trailing number finds it), "
                      "only if the owner named one. The bill takes over the receipt's payable instead of "
                      "opening a second one."))
+    corrects: str | None = Field(
+        default=None, max_length=30,
+        description="The number of the cancelled bill this bill corrects, only if the owner said it.")
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,8 @@ class BillRequest:
     opening: bool = False
     original_date: date | None = None
     old_number: str | None = None
+    # The cancelled bill this bill corrects: its id and number, or None.
+    corrects: dict | None = None
 
 
 @dataclass
@@ -273,9 +277,48 @@ def _takeover_differs_text(receipt: dict, bill_untaxed: Decimal, taxed: bool) ->
     return f"{head}; {tail}."
 
 
+def check_corrects(ctx: Ctx, old: dict, supplier_id: str, own_id: str | None = None, **data) -> None:
+    """The refusals of a bill that corrects `old`: it is a bill of the same supplier, it is cancelled (while a
+    landed cost that is not reversed uses it, the refusal names that landed cost, the first step), and no other
+    bill corrects it, a draft included. `own_id` is the correcting bill itself, at its submit."""
+    if old["supplier_id"] != supplier_id:
+        names = dict(ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
+            m.party.c.company_id == ctx.company_id,
+            m.party.c.id.in_((old["supplier_id"], supplier_id)))).all())
+        raise Refusal(f"{old['number']} is a bill of {names.get(old['supplier_id'], old['supplier_id'])}, so a bill "
+                      f"of {names.get(supplier_id, supplier_id)} cannot correct it.", "bill_other_supplier", **data)
+    if old["status"] != "cancelled":
+        if old["status"] == "submitted":
+            refuse_if_landed(ctx, old["number"], "it cannot be cancelled", "cancel the bill", **data)
+        raise Refusal(f"{old['number']} is not cancelled; cancel it first, then record the bill that corrects it.",
+                      "bill_not_cancelled", **data)
+    query = select(t.purchase_bill.c.number, t.purchase_bill.c.status).where(
+        t.purchase_bill.c.company_id == ctx.company_id, t.purchase_bill.c.corrects_bill_id == old["id"])
+    if own_id is not None:
+        query = query.where(t.purchase_bill.c.id != own_id)
+    other = ctx.conn.execute(query).first()
+    if other is not None:
+        by = f"the draft {other.number}" if other.status == "draft" else other.number
+        raise Refusal(f"{old['number']} was corrected by {by} already.", "bill_already_corrected", **data)
+
+
+def _corrects(ctx: Ctx, said: str, supplier_id: str) -> dict:
+    """The cancelled bill the owner named in `corrects`, found over every state by its issued form; each refusal
+    points at `corrects`."""
+    try:
+        old = submit.find_bill(ctx, said, ("draft", "submitted", "cancelled"))
+    except Refusal as exc:
+        exc.data["field"] = "corrects"  # each choice's number then fills `corrects`
+        raise
+    check_corrects(ctx, old, supplier_id, field="corrects")
+    return {"id": old["id"], "number": old["number"]}
+
+
 def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
     supplier = masters.find_supplier(ctx, inp.supplier)
     refuse_if_blocked(supplier, ctx.today, "no bill can be recorded")
+    said_corrects = inp.corrects.strip() if isinstance(inp.corrects, str) else ""
+    corrects = _corrects(ctx, said_corrects, supplier["id"]) if said_corrects else None
     kinds = [bill_goods.line_kind(line) for line in inp.lines]
     said = inp.goods_received.strip() if isinstance(inp.goods_received, str) else None
     if said and "goods" in kinds:
@@ -386,7 +429,8 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
                        "text": f"{supplier['currency']}: you did not send currency, "
                                f"so {supplier['name']}'s currency is used."})
     return BillRequest(supplier["id"], tuple(resolved), bill_date, due_date, reference or None, inp.submit,
-                       tuple(filled), bill_currency, rate, rate_spelling, rate_date, custom, receipt)
+                       tuple(filled), bill_currency, rate, rate_spelling, rate_date, custom, receipt,
+                       corrects=corrects)
 
 
 def _usa_on(ctx: Ctx) -> bool:
@@ -608,12 +652,18 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
         rate_id = _rate_row_id(ctx, bill_currency, request.rate_date)
         if rate_id is not None:
             rows.add(("currency_rate", rate_id))
+    if request.corrects is not None:
+        rows.add(("purchase_bill", request.corrects["id"]))
     duplicate = None
     if request.reference:
-        duplicate = ctx.conn.execute(select(t.purchase_bill).where(
+        # The bill this one corrects shares its reference on purpose: only another bill with it warns.
+        same = select(t.purchase_bill).where(
             t.purchase_bill.c.company_id == ctx.company_id,
             t.purchase_bill.c.supplier_id == supplier["id"],
-            t.purchase_bill.c.reference == request.reference).order_by(
+            t.purchase_bill.c.reference == request.reference)
+        if request.corrects is not None:
+            same = same.where(t.purchase_bill.c.id != request.corrects["id"])
+        duplicate = ctx.conn.execute(same.order_by(
             t.purchase_bill.c.bill_date, t.purchase_bill.c.number).limit(1)).mappings().first()
         duplicate = dict(duplicate) if duplicate is not None else None
     if request.submit and posting:
@@ -648,6 +698,8 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
     sh.line("Due", f"{request.due_date:%d %b %Y}")
     if request.reference:
         sh.line("Reference", request.reference)
+    if request.corrects is not None:
+        sh.line("Corrects", f"{request.corrects['number']} (cancelled)")
     if home:
         for num, line in enumerate(plan.lines):
             if line.pick is not None:
@@ -784,17 +836,18 @@ def bill_read_set(ctx: Ctx, request: BillRequest) -> list[tuple[str, str]]:
 def _bill_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, outstanding: Decimal,
                  due_date: date, submitted: bool, currency: str | None = None,
                  rate_spelling: str | None = None, functional_total: Decimal | None = None,
-                 functional_outstanding: Decimal | None = None) -> Result:
+                 functional_outstanding: Decimal | None = None, corrects: str | None = None) -> Result:
     sh = Shown(ctx.currency)
     bill_currency = currency or ctx.currency
     home = bill_currency == ctx.currency
+    tail = f" It corrects {corrects}." if corrects else ""
     if home:
         total_text = f"{sh.amount(total, 'total', number)} {ctx.currency}"
         sh.amount(outstanding, "outstanding", number)
         if submitted:
-            text = f"Recorded bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}."
+            text = f"Recorded bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
         else:
-            text = f"Saved draft bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}."
+            text = f"Saved draft bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
         return Result(text, {"number": number, "total": str(total)}, [total_text], sh.amounts)
     functional = functional_total if functional_total is not None else to_decimal(total)
     functional_due = functional_outstanding if functional_outstanding is not None else (
@@ -804,9 +857,9 @@ def _bill_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, outs
     total_text = f"{foreign_text} {bill_currency} = {functional_text} {ctx.currency}"
     sh.amount(functional_due, "outstanding", number)
     if submitted:
-        text = f"Recorded bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}."
+        text = f"Recorded bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
     else:
-        text = f"Saved draft bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}."
+        text = f"Saved draft bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
     data: dict = {"number": number, "total": str(total), "currency": bill_currency}
     if rate_spelling is not None:
         data["rate"] = rate_spelling
@@ -843,6 +896,10 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
         origin["made_by"] = request.maker
     if request.opening:
         origin.update(opening=True, original_date=request.original_date, old_number=request.old_number)
+    corrects = request.corrects["number"] if request.corrects is not None else None
+    if request.corrects is not None:
+        origin["corrects_bill_id"] = request.corrects["id"]
+    said = {"corrects": corrects} if corrects else {}
     ctx.conn.execute(t.purchase_bill.insert().values(
         id=bill_id, company_id=ctx.company_id, number=number, supplier_id=request.supplier_id,
         bill_date=request.bill_date, due_date=request.due_date, reference=request.reference,
@@ -935,16 +992,16 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
                   detail={"number": number, "total": str(plan.total), "maker": request.maker})
         else:
             audit(ctx, "record_bill", "purchase_bill", bill_id,
-                  detail={"number": number, "total": str(plan.total)})
+                  detail={"number": number, "total": str(plan.total), **said})
     else:
         _store_bill_tax(ctx, plan, bill_id, line_ids)
         outstanding = quantize(Decimal(0), plan.currency)
         functional_outstanding = quantize(Decimal(0), ctx.currency)
         audit(ctx, "save_draft_bill", "purchase_bill", bill_id,
-              detail={"number": number, "total": str(plan.total)})
+              detail={"number": number, "total": str(plan.total), **said})
     return _bill_result(ctx, number, plan.supplier["name"], plan.total, outstanding, request.due_date,
                         request.submit, plan.currency, plan.rate_spelling, plan.functional_total,
-                        functional_outstanding)
+                        functional_outstanding, corrects)
 
 
 def _stored_owed(ctx: Ctx, bill: dict) -> tuple[Decimal, Decimal]:
@@ -979,12 +1036,18 @@ def find_bill_by_key(ctx: Ctx, key: str) -> Result | None:
     # A submitted bill reads back what is still owed on it now, never its total.
     owed, functional_owed = (_stored_owed(ctx, {**row, "currency": bill_currency}) if submitted else
                              (quantize(Decimal(0), bill_currency), quantize(Decimal(0), ctx.currency)))
+    corrects = None
+    if row.get("corrects_bill_id") is not None:
+        corrects = ctx.conn.execute(select(t.purchase_bill.c.number).where(
+            t.purchase_bill.c.company_id == row["company_id"],
+            t.purchase_bill.c.id == row["corrects_bill_id"])).scalar_one()
     if home:
-        return _bill_result(ctx, row["number"], name, row["total"], owed, row["due_date"], submitted)
+        return _bill_result(ctx, row["number"], name, row["total"], owed, row["due_date"], submitted,
+                            corrects=corrects)
     rate_spelling = format(to_decimal(row["rate"]), "f") if row.get("rate") is not None else None
     functional_total = row.get("functional_total")
     return _bill_result(ctx, row["number"], name, row["total"], owed, row["due_date"], submitted,
-                        bill_currency, rate_spelling, functional_total, functional_owed)
+                        bill_currency, rate_spelling, functional_total, functional_owed, corrects)
 
 
 def preview(ctx: Ctx, inp: RecordBillInput) -> Preview:
@@ -1051,6 +1114,35 @@ def landed_costs_of_bill(ctx: Ctx, number: str) -> list[str]:
         return []
 
 
+def refuse_if_landed(ctx: Ctx, number: str, cannot: str, then: str, **data) -> None:
+    """The refusal while a landed cost that is not reversed uses the bill: it names each such landed cost and
+    the way out, reversing them first. `cannot` says what the bill cannot do, `then` the step after."""
+    landed = landed_costs_of_bill(ctx, number)
+    if not landed:
+        return
+    if len(landed) == 1:
+        named, back = f"landed cost {landed[0]}", f"Reverse {landed[0]} first"
+    else:
+        named, back = f"landed costs {', '.join(landed)}", "Reverse them first"
+    raise Refusal(f"{number} is used by {named}, so {cannot}. {back}, then {then}.", "bill_in_landed_cost",
+                  next_action="reverse_landed_cost", **data)
+
+
+def refuse_if_moved(ctx: Ctx, number: str, posting_id: str) -> None:
+    """The refusal while a move journal that still stands took a line of the bill to another account: the mirror
+    would put the line back on its old account while the moved amount stays on the new one. It names the journal
+    and the way out, reversing it first; none when the transactions plugin is off in these books."""
+    try:
+        moved = call_service(ctx, "purchases", "transactions.move_journals", {"posting_id": posting_id})["journals"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return
+    if moved:
+        raise Refusal(f"A line of {number} was moved to another account by journal {', '.join(moved)}. Reverse "
+                      f"{moved[0]} first, then cancel {number}.", "moved_by_journal", options=list(moved))
+
+
 def _more_to_credit(ctx: Ctx, bill: dict) -> bool:
     """Whether another supplier credit can take back more of the bill: a bill in the books' currency,
     with no tax, and an item line that its credits have not taken back in full. A credit refuses
@@ -1069,7 +1161,8 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
     """Every refusal a bill cancellation raises, without writing: already
     cancelled, a draft (delete it instead), a future or pre-bill date,
     a bill that took over a goods receipt, a supplier credit, a landed cost
-    that used it, payments standing, a touched
+    not reversed that uses it, a line moved by a journal that still stands,
+    payments standing, a touched
     payable, or a posting the books refuse to mirror. The takeover check
     runs before the posting lookup, so a taxed takeover bill with its own
     tax posting still refuses here instead of reversing only its tax."""
@@ -1119,12 +1212,9 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
         if _more_to_credit(ctx, bill):
             text += " To take back more of it, record another supplier credit for its item lines."
         raise Refusal(text, "bill_has_credit")
-    landed = landed_costs_of_bill(ctx, bill["number"])
-    if landed:
-        word = "landed cost" if len(landed) == 1 else "landed costs"
-        raise Refusal(f"{bill['number']} is used by {word} {', '.join(landed)}, so it cannot be cancelled. "
-                      "ERPClaw cannot undo a landed cost or correct this bill yet.", "bill_in_landed_cost")
+    refuse_if_landed(ctx, bill["number"], "it cannot be cancelled", "cancel the bill")
     original = ledger.posting_for_voucher(ctx, VOUCHER, bill["id"])
+    refuse_if_moved(ctx, bill["number"], original["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)
     period = dict(ledger.open_period(ctx, when))
     from erpclaw_core.payable_tables import supplier_payable as _payable_table

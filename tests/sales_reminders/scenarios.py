@@ -1,8 +1,7 @@
 """Scenarios for the reminder actions: one approved card each, on made-up books.
 
-Moves money means posts to the ledger, except that storing amounts counts too
-(like a quote): sending a reminder stores its outstanding, so the two sends
-are money scenarios; the plan and the stops store no money.
+Moves money means posts to the ledger: sending a reminder stores its send row
+and posts nothing, like the plan and the stops.
 """
 from __future__ import annotations
 
@@ -57,7 +56,11 @@ NO_MONEY_SCENARIOS = {
     "set_reminder_plan": set_reminder_plan,
     "stop_reminders": stop_reminders,
     "resume_reminders": resume_reminders,
+    "send_due_reminders": send_due_reminders,
+    "send_payment_reminder": send_payment_reminder,
 }
 
-MONEY_SCENARIOS = {"send_due_reminders": send_due_reminders,
-                   "send_payment_reminder": send_payment_reminder}
+NO_MONEY_UPDATES = {
+    "send_due_reminders": {"sales_reminder": None},
+    "send_payment_reminder": {"sales_reminder": None},
+}

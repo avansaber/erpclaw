@@ -1,5 +1,5 @@
-"""Scenarios for the purchase order change, cancel and close cards: the change moves money, the cancel and
-the close leave every money figure but the order's own state columns unchanged."""
+"""Scenarios for the purchase order change, cancel and close cards: the change stores new order rows and
+posts nothing; the cancel and the close leave every money figure but the order's own state columns unchanged."""
 
 from datetime import date, timedelta
 
@@ -46,10 +46,10 @@ def close_purchase_orders(request, engine):
     return ({"orders": [first, second_out.data["number"]]}, "Close both orders.")
 
 
-MONEY_SCENARIOS = {"change_purchase_order": change_purchase_order}
-
-NO_MONEY_SCENARIOS = {"cancel_purchase_order": cancel_purchase_order,
+NO_MONEY_SCENARIOS = {"change_purchase_order": change_purchase_order,
+                      "cancel_purchase_order": cancel_purchase_order,
                       "close_purchase_orders": close_purchase_orders}
 
-NO_MONEY_UPDATES = {"cancel_purchase_order": {"purchase_order": ("status", "cancelled_at")},
+NO_MONEY_UPDATES = {"change_purchase_order": {"purchase_order": None, "purchase_order_line": None},
+                    "cancel_purchase_order": {"purchase_order": ("status", "cancelled_at")},
                     "close_purchase_orders": {"purchase_order": ("status", "closed_at")}}

@@ -47,7 +47,9 @@ class CreateSalesOrder(Input):
     customer: str = Field(description="Customer name exactly as the owner said it.",
                           max_length=200)
     items: list[InvoiceItem] = Field(min_length=1, max_length=20)
-    delivery_date: dt.date = Field(description="When the customer wants it (ISO).")
+    delivery_date: dt.date | None = Field(
+        default=None, description="When the customer wants it (ISO). Leave this out unless the person names it; "
+                                  "the books use the order date.")
     discount_percent: d.Percent | None = Field(
         default=None, description="Percent off the order total, e.g. 10.")
     discount_amount: d.DiscountText | None = Field(
@@ -70,8 +72,15 @@ def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
     return cust, priced, net, dpct, damt, total, avail, ad.shipping_row(ctx, cust["id"])
 
 
+def _delivery_date(ctx: Ctx, inp: CreateSalesOrder) -> dt.date:
+    """When the customer wants the order: the date sent, else the order date, the day the order is saved. The
+    books keep no rule of their own for it."""
+    return inp.delivery_date if inp.delivery_date is not None else ctx.today
+
+
 def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
     cust, priced, net, dpct, damt, total, avail, ship = _order_plan(ctx, inp)
+    delivery = _delivery_date(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, cust))
     if ship is not None:
@@ -88,11 +97,14 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
     if damt:
         d.card_net_discount(sh, net, dpct, damt)
     sh.line("Total", _money(sh, total))
-    sh.line("Delivery date", f"{inp.delivery_date:%d %b %Y}")
+    sh.line("Delivery date", f"{delivery:%d %b %Y}")
+    if inp.delivery_date is None:
+        sh.filled("delivery_date", delivery.isoformat(), "order_date",
+                  f"{delivery.isoformat()}: you did not send delivery_date, so the order date is used.")
     sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX_NOTICE)
     sh.book("Nothing posts to the books: an order moves no stock and reserves none.")
     sh.title("Create a sales order")
-    return Preview(sh.card(), _token(cust["id"], inp.delivery_date, s.tax_on(ctx), dpct, damt,
+    return Preview(sh.card(), _token(cust["id"], delivery, s.tax_on(ctx), dpct, damt,
                                      ship["id"] if ship is not None else None,
                                      *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]),
                   needs=ApprovalNeeds(amount=total))
@@ -118,7 +130,7 @@ def _order_result(ctx: Ctx, order: dict) -> Result:
 
 def commit_sales_order(ctx: Ctx, inp: CreateSalesOrder, key: str) -> Result:
     cust, priced, _net, dpct, damt, total, _, ship = _order_plan(ctx, inp)
-    r = ss.create_order(ctx, cust, priced, total, inp.delivery_date, key, dpct, damt,
+    r = ss.create_order(ctx, cust, priced, total, _delivery_date(ctx, inp), key, dpct, damt,
                         ship["id"] if ship is not None else None)
     return _order_result(ctx, dict(ctx.conn.execute(select(t.order).where(t.order.c.id == r["id"])).mappings().one()))
 
@@ -261,7 +273,7 @@ CREATE_SALES_ORDER = WriteContract(
     "Take a customer's sales order for items, delivered later.",
     CreateSalesOrder, preview=preview_sales_order, commit=commit_sales_order,
     find_by_operation_key=sales_order_by_key, read_set=read_set_sales_order, amounts=("total",),
-    planned=None, moves_money=True)
+    planned=None, moves_money=False)
 
 DELIVER_ORDER = WriteContract(
     "deliver_order", "sales", "write",

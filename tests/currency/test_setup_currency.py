@@ -187,7 +187,7 @@ def test_usd_three_places_still_refused_at_database_level():
         eng.dispose()
 
 
-def test_minor_units_match_odoo_roundings():
+def test_minor_units_follow_each_currency_rounding():
     assert MINOR_UNITS["JPY"] == 0
     assert MINOR_UNITS["CLP"] == 0
     assert MINOR_UNITS["USD"] == 2

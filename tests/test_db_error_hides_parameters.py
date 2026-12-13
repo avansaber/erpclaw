@@ -12,7 +12,7 @@ import logging
 import pytest
 from sqlalchemy import text
 
-SECRET = "t410-secret-customer-value-7f3a9c"
+SECRET = "hidden-value"
 
 
 def test_database_error_log_hides_statement_parameters(engine, caplog):

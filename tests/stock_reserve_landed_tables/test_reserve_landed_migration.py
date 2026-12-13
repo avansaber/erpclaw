@@ -52,10 +52,26 @@ def test_revision_identity_and_creates():
 def test_frozen_ddl_matches_declared_tables():
     rev = revision("stock_0006_reservations_landed_cost.py")
     assert len(rev.DDL) == len(NEW)
+    # stock_0008: each differing landed-cost line with its reason.
+    old_key = "CONSTRAINT uq_stock_landed_cost_line_receipt_entry UNIQUE (receipt_entry_id),"
+    STOCK_0008_LINE = [
+        "round INTEGER DEFAULT '0' NOT NULL,",  # how many reversed landed costs covered the receipt entry
+        "CONSTRAINT uq_stock_landed_cost_line_receipt_entry UNIQUE (receipt_entry_id, round),",
+        # the same key name: one live landed cost a receipt line, a corrected one after each reversal
+    ]
     for statement, name in zip(rev.DDL, NEW):
         assert statement.startswith(f"CREATE TABLE {name} ("), name
         rendered = str(CreateTable(BY_NAME[name]).compile(dialect=postgresql.dialect()))
-        assert normal(statement) == normal(rendered), name
+        if name != "stock_landed_cost_line":
+            assert normal(statement) == normal(rendered), name
+            continue
+        frozen_lines = [normal(line) for line in statement.splitlines() if line.strip()]
+        declared_lines = [normal(line) for line in rendered.splitlines() if line.strip()]
+        assert old_key in frozen_lines and old_key not in declared_lines
+        assert [line for line in declared_lines if line not in STOCK_0008_LINE] == [
+            line for line in frozen_lines if line != old_key]
+        assert [line for line in declared_lines if line in STOCK_0008_LINE] == STOCK_0008_LINE
+        assert frozen_lines.index(old_key) == declared_lines.index(STOCK_0008_LINE[1]) - 1
 
 
 def test_alters_rebuild_the_entry_checks_under_their_names():
@@ -135,7 +151,7 @@ def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(e
         upgrade(conn, "stock_0006")
         assert "stock_0006" in applied_revisions(conn)
         upgrade(conn, "stock@head")
-        assert "stock_0007" in applied_revisions(conn)
+        assert "stock_0008" in applied_revisions(conn)
         names = set(inspect(conn).get_table_names())
         assert set(NEW) <= names
         for name in NEW:

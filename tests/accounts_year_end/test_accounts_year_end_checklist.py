@@ -108,16 +108,15 @@ def test_stock_off_with_stock_items_cannot_check(books, owner):
     assert "Stock: fail (cannot check: stock is off)." in read["text"]
 
 
-def test_frozen_balance_fails_the_balances_gate_with_the_account_named(books, owner):
+def test_frozen_balance_passes_the_balances_gate(books, owner):
     ready_2026(books)
     freeze_account(books, "6100")
     read = door.act(books, "run_year_end_checklist", {"year": 2026}, owner)
     assert read["kind"] == "read", read
-    assert read["data"]["ready"] is False
+    assert read["data"]["ready"] is True
     assert read["data"]["items"][8] == {
-        "name": "balances", "pass": False, "figure": "6100 Rent frozen with balance 30,000.00"}
-    assert "6100 Rent is frozen and has a balance; the year cannot close past it." in read["text"]
-    assert "Net profit" not in read["text"]
+        "name": "balances", "pass": True, "figure": "profit 20,000.00 to 3100"}
+    assert "frozen" not in read["text"]
 
 
 def test_closed_year_is_never_ready(books, owner):

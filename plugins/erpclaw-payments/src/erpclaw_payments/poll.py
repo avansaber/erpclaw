@@ -5,10 +5,21 @@ page load. For each provider in scope it settles unconfirmed links from
 the provider's link list, reads every resource from its saved cursor,
 and stages new findings in the connector's state tables. It posts
 nothing and makes no card.
+
+One object the books cannot take never stops the check: the read names
+it, the check holds it apart (`held`) and reads that list again without
+it, and every other object stages as usual. A fee taken in another
+currency than its result's is kept apart too, never staged in the
+result's currency. A payment taken through a pay link the owner closed
+is held for the owner's check, never staged. A provider whose answers
+cannot be read, or whose host or key refuses, ends its own check with
+words; the other providers are checked, and the daily line says which
+check could not finish.
 """
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Literal
@@ -17,6 +28,7 @@ from zoneinfo import ZoneInfo
 from pydantic import Field
 from sqlalchemy import select
 
+from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal, company_now, new_id
 from erpclaw_core.contracts import Contract, Input, Result
 from erpclaw_core.dates import day_of_timestamp
@@ -24,6 +36,8 @@ from erpclaw_core.declarations import Poll, ToolPlace
 from erpclaw_core import models as m
 from erpclaw_core.money import canonical, to_decimal
 
+from . import held as kept
+from . import payouts
 from . import providers
 from . import settings as pay_settings
 from . import tables as t
@@ -39,8 +53,12 @@ class CheckInput(Input):
 
 
 _RUN_END = ("outside_budget", "outside_time")
-_PROVIDER_END = ("key_refused", "rate_limited")
+# What ends one provider's check with its words: its key, its limit, its host that did not answer, or an answer that
+# cannot be read and names no one object to hold. The other providers are still checked.
+_PROVIDER_END = ("key_refused", "rate_limited", "provider_answer_bad", "provider_refused", "outside_unavailable",
+                 "no_key")
 _LINK_STATES_OPEN = ("unknown", "made")
+_LINK_CLOSED = "closed"
 
 def _zone_name(ctx: Ctx) -> str:
     return ctx.extra.get("time_zone") or "UTC"
@@ -88,6 +106,8 @@ class _Check:
         self.now = company_now(_zone_name(ctx))
         self.over = False
         self.retried: set[tuple[str, str]] = set()
+        self.fees_held: list[dict] = []
+        self.links_held: list[dict] = []
 
     def scope(self, want: str | None) -> list[str]:
         """The providers this run checks: the named one, or each available
@@ -155,7 +175,8 @@ class _Check:
                            for row in links
                            if row["state"] in _LINK_STATES_OPEN
                            or (row["state"] == "off" and row["off_confirmed"] is False))
-        return Watch(invoices=tuple(invoices), charges=tuple(charges), links=open_rows)
+        return Watch(invoices=tuple(invoices), charges=tuple(charges), links=open_rows,
+                     held=kept.held_ids(self.ctx, provider))
 
     def start(self, provider: str) -> str:
         """The first cursor of a resource with none: 00:00 in the
@@ -269,11 +290,48 @@ class _Check:
     def stage(self, provider: str, finding) -> dict | None:
         """Stage one finding. A new object is inserted staged; an object
         whose kind changed is updated, staged again and counts as new; a
-        won dispute closes its opened row; an unchanged object is not new.
-        Returns the staged entry, or None when nothing counts."""
+        won dispute closes its opened row; a failed payout closes its staged
+        row, or stages the reversal of its posted one (`payout_failed`); an
+        unchanged object is not new. A fee in another currency than the result's is kept apart, never
+        in the staged row (`held.keep_fee`); its held entry, when it is
+        held, goes to `fees_held`. Returns the staged entry, or None when
+        nothing counts."""
+        entry = self._stage(provider, finding)
+        if entry is not None:
+            fee_held = kept.keep_fee(self.ctx, provider, finding, entry["invoice_number"], self.now)
+            if fee_held is not None:
+                self.fees_held.append(fee_held)
+        return entry
+
+    def closed_link(self, provider: str, finding) -> dict | None:
+        """The pay link a new payment came through, when these books closed it (`close_link`); else None."""
+        if finding.kind != "paid" or not finding.payment_link:
+            return None
+        row = self.ctx.conn.execute(select(t.link).where(
+            t.link.c.company_id == self.ctx.company_id, t.link.c.provider == provider,
+            t.link.c.provider_link_id == finding.payment_link)).mappings().first()
+        return dict(row) if row is not None and row["state"] == _LINK_CLOSED else None
+
+    def hold_closed(self, provider: str, finding, link: dict) -> None:
+        """Hold a payment taken through a closed link for the owner's check, with words: it is never staged, so no
+        card posts it as the invoice's payment by itself. A later check skips its id."""
+        invoice = finding.invoice or link["invoice_number"]
+        words = kept.closed_link_words(provider, finding.object_id, finding.amount, finding.currency,
+                                       finding.payment_link, invoice)
+        entry = kept.keep_held(self.ctx, provider, finding.object_id, "payment", invoice, words, self.now,
+                               link=finding.payment_link)
+        if entry is not None:
+            self.links_held.append(entry)
+
+    def _stage(self, provider: str, finding) -> dict | None:
+        fee = finding.fee if finding.fee_currency in (None, finding.currency) else None
         row = self.existing(provider, finding.object_id)
         if row is None:
             if finding.kind in ("dispute_won", "payout_failed"):
+                return None
+            closed = self.closed_link(provider, finding)
+            if closed is not None:
+                self.hold_closed(provider, finding, closed)
                 return None
             invoice, link_id = finding.invoice, None
             if invoice is None and finding.charge_id is not None:
@@ -287,35 +345,80 @@ class _Check:
                 id=new_id(), company_id=self.ctx.company_id, provider=provider,
                 kind=finding.kind, object_id=finding.object_id, charge_id=finding.charge_id,
                 link_id=link_id, invoice_number=invoice, currency=finding.currency,
-                amount=finding.amount, fee=finding.fee, occurred_on=finding.occurred_on,
+                amount=finding.amount, fee=fee, occurred_on=finding.occurred_on,
                 arrival_on=finding.arrival_on, state="staged", staged_at=self.now))
             if finding.kind == "paid" and link_id is not None:
                 self.mark_paid(link_id)
             return {"kind": finding.kind, "invoice_number": invoice, "amount": finding.amount,
-                    "currency": finding.currency, "arrival_on": finding.arrival_on}
+                    "currency": finding.currency, "arrival_on": finding.arrival_on,
+                    "object_id": finding.object_id}
         if finding.kind == "dispute_won":
             if row["state"] != "closed":
                 self.refresh(row, state="closed")
             return None
         if finding.kind == "payout_failed":
-            if row["state"] == "staged":
-                self.refresh(row, state="closed")
-            return None
+            return self.payout_failed(row, finding)
         if row["kind"] == finding.kind:
             return None
-        self.refresh(row, kind=finding.kind, amount=finding.amount, fee=finding.fee,
+        self.refresh(row, kind=finding.kind, amount=finding.amount, fee=fee,
                      arrival_on=finding.arrival_on, state="staged")
         return {"kind": finding.kind, "invoice_number": row["invoice_number"], "amount": finding.amount,
-                "currency": finding.currency, "arrival_on": finding.arrival_on}
+                "currency": finding.currency, "arrival_on": finding.arrival_on, "object_id": finding.object_id}
+
+    def payout_failed(self, row: dict, finding) -> dict | None:
+        """A payout the provider shows failed or canceled. Staged, it closes and never posts. Posted, it is staged
+        again as a failed payout, which the results card reverses; its posting reference stays the transfer it
+        went out as. A transfer the owner already reversed leaves nothing to reverse: the row closes. Returns
+        the staged entry, or None when nothing counts."""
+        if row["kind"] != "payout":
+            return None
+        if row["state"] == "staged":
+            self.refresh(row, state="closed")
+            return None
+        if row["state"] != "posted":
+            return None
+        if payouts.posted_transfer(self.ctx, row["posted_ref"]) is None:
+            self.refresh(row, kind="payout_failed", state="closed")
+            return None
+        self.refresh(row, kind="payout_failed", state="staged")
+        return {"kind": "payout_failed", "invoice_number": None, "amount": row["amount"],
+                "currency": row["currency"], "arrival_on": row["arrival_on"], "object_id": row["object_id"]}
+
+    def hold(self, provider: str, refused: Refusal) -> dict | None:
+        """Hold the one object a read named in its refusal; its held entry when it is new, else None."""
+        return kept.hold(self.ctx, provider, refused.data["object_id"], refused.data.get("what") or "result",
+                         refused.data.get("invoice"), refused.data.get("why") or "its answer could not be read",
+                         self.now)
+
+    def read(self, provider: str, reads, resource: str, cursor: str, watch: Watch, held: list[dict]):
+        """One resource's page and the watch it was read with. When the read names one object it cannot take,
+        that object is held and the resource is read again without it; each object is held once, so the reads
+        end."""
+        while True:
+            try:
+                return reads.read(self.ctx, resource, cursor, self.day_start, watch), watch
+            except Refusal as exc:
+                named = exc.data.get("object_id")
+                if exc.code != "provider_answer_bad" or not isinstance(named, str) or named in watch.held:
+                    raise
+                entry = self.hold(provider, exc)
+                if entry is not None:
+                    held.append(entry)
+                watch = replace(watch, held=(*watch.held, named))
 
     def check_provider(self, provider: str) -> tuple[dict, list[dict]]:
         """Check one provider: settle its links, read each resource from
         its cursor, stage the findings. Returns its answer and the new
-        entries in read order."""
+        entries in read order. A check that could not finish is noted for
+        the daily line; one that finished clears the note."""
         links = providers.links_module(provider)
         reads = providers.reads_module(provider)
         resources = list(reads.RESOURCES)
         new: list[dict] = []
+        held: list[dict] = []
+        unshown: list[str] = []
+        self.fees_held = []
+        self.links_held = []
         seen: dict[str, int] = {}
         balance: dict[str, str] = {}
         unsettled: list[str] = []
@@ -331,6 +434,7 @@ class _Check:
                     self.over = True
                     return self.answer(provider, new, balance, seen, unsettled, resources, error), new
                 if exc.code in _PROVIDER_END:
+                    kept.note_check(self.ctx, provider, exc.message, self.now)
                     return self.answer(provider, new, balance, seen, unsettled, resources,
                                        exc.message), new
                 raise
@@ -343,7 +447,7 @@ class _Check:
             state = self.state(provider, resource)
             cursor = (state or {}).get("cursor") or self.start(provider)
             try:
-                page = reads.read(self.ctx, resource, cursor, self.day_start, watch)
+                page, watch = self.read(provider, reads, resource, cursor, watch, held)
             except Refusal as exc:
                 if exc.code in _RUN_END:
                     self.over = True
@@ -362,21 +466,27 @@ class _Check:
             if page.balance is not None:
                 shown = {code: canonical(total, code) for code, total in page.balance.items()}
                 balance = shown
+            unshown.extend(page.unshown or ())
             self.save_state(provider, resource, page.cursor, shown)
             seen.update(page.seen or {})
             if page.link_updates:
                 self.settle(provider, links, list(page.link_updates), unsettled)
-        return self.answer(provider, new, balance, seen, unsettled, incomplete, error), new
+        if error or not incomplete:
+            kept.note_check(self.ctx, provider, error or None, self.now)
+        return self.answer(provider, new, balance, seen, unsettled, incomplete, error,
+                           held + self.fees_held + self.links_held, unshown), new
 
     def answer(self, provider: str, new: list[dict], balance: dict[str, str],
                seen: dict[str, int], unsettled: list[str], incomplete: list[str],
-               error: str) -> dict:
+               error: str, held: list[dict] | None = None, unshown: list[str] | None = None) -> dict:
         return {
             "provider": provider,
             "staged": len(new),
             "findings": [{"kind": entry["kind"], "invoice": entry["invoice_number"],
                           "amount": canonical(entry["amount"], entry["currency"]),
                           "currency": entry["currency"]} for entry in new],
+            "held": list(held or []),
+            "unshown": list(unshown or []),
             "balance": dict(balance),
             "seen": dict(seen),
             "clearing": self.clearing(provider, balance),
@@ -386,21 +496,23 @@ class _Check:
         }
 
     def account_balances(self, account_id: str) -> dict[str, Decimal]:
-        """The books' balance of one account by currency, debits less credits."""
+        """The books' balance of one account by currency, debits less credits, with every account merged into it."""
         out: dict[str, Decimal] = {}
         for currency, debit, credit in self.ctx.conn.execute(select(
                 m.ledger_entry.c.currency, m.ledger_entry.c.debit,
                 m.ledger_entry.c.credit).where(
                     m.ledger_entry.c.company_id == self.ctx.company_id,
-                    m.ledger_entry.c.account_id == account_id)).all():
+                    m.ledger_entry.c.account_id.in_(merged_ids(self.ctx, account_id)))).all():
             out[currency] = out.get(currency, Decimal(0)) + to_decimal(debit) - to_decimal(credit)
         return out
 
     def saved_balance(self, provider: str) -> dict[str, str]:
-        """The provider's last saved balance by currency, or nothing."""
+        """The provider's last saved balance by currency, or nothing. Only the balance read saves one; the rows
+        the check keeps apart (`held`) are no balance."""
         rows = self.ctx.conn.execute(select(t.provider_state.c.balance_json).where(
             t.provider_state.c.company_id == self.ctx.company_id,
-            t.provider_state.c.provider == provider).order_by(
+            t.provider_state.c.provider == provider,
+            t.provider_state.c.resource == "balance").order_by(
                 t.provider_state.c.resource)).scalars().all()
         for raw in rows:
             if not raw:
@@ -446,7 +558,8 @@ def _provider_text(provider: str, answer: dict, rows: list[dict]) -> str:
     elif answer["staged"]:
         bits.append(f"{answer['staged']} new results: "
                     + "; ".join(result_text(row) for row in rows))
-    elif not answer["incomplete"] and not answer["error"] and not answer["unsettled"]:
+    elif (not answer["incomplete"] and not answer["error"] and not answer["unsettled"]
+          and not answer["held"]):
         bits.append("nothing new")
     if answer["balance"]:
         bits.append("balance " + ", ".join(f"{text} {code}"
@@ -455,7 +568,11 @@ def _provider_text(provider: str, answer: dict, rows: list[dict]) -> str:
         bits.append("unconfirmed links: " + ", ".join(answer["unsettled"]))
     if answer["incomplete"]:
         bits.append("not read yet: " + ", ".join(answer["incomplete"]))
-    text = f"{title} payments: " + ". ".join(bits) + "."
+    text = f"{title} payments: " + ". ".join(bits) + "." if bits else f"{title} payments:"
+    for entry in answer["held"]:
+        text += f" {entry['invoice']}: {entry['words']}" if entry["invoice"] else f" {entry['words']}"
+    if answer["unshown"]:
+        text += " Balance not shown: " + "; ".join(answer["unshown"]) + "."
     if answer["error"]:
         text += f" {answer['error']}"
     return text

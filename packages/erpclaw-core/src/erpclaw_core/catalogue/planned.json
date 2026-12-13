@@ -1,10 +1,8 @@
 {
- "none_refusal": {"min_gap": 3, "min_ratio": 2},
  "customer_count": {
   "id": "planned.customer_counts",
   "instead_of": ["get_metric", "list_customers"],
   "name": "customer counts",
-  "pattern": "\\b(?:how many customers|customer count|number of customers)\\b",
   "wave": "later"
  },
  "entries": [
@@ -218,11 +216,7 @@
   "installed_as": [],
   "kind": "area",
   "name": "bank accounts, reconciliation and payment runs",
-  "wave": "later",
-  "except_phrases": [
-   "opening bank balance",
-   "starting bank balance"
-  ]
+  "wave": "later"
  },
  {
   "id": "planned.payroll",

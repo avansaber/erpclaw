@@ -139,18 +139,11 @@ def test_tax_compute_with_ohio_rate(engine):
     assert _account_by_number(engine, cid, "2210")["name"] == "Tax payable \u2014 Ohio 5.75%"
 
 
-def test_readme_names_sources_date_and_check_state():
+def test_readme_names_data_files_date_and_check_state():
     text = (Path(__file__).resolve().parent.parent
             / "plugins/erpclaw-usa/src/erpclaw_usa/README.md").read_text(encoding="utf-8")
-    for source in (
-            "erpnext/accounts/doctype/account/chart_of_accounts/verified/us_chart_of_accounts.json",
-            "erpnext/setup/setup_wizard/data/country_wise_tax.json",
-            "addons/l10n_us_account/__manifest__.py",
-            "addons/l10n_us_account/data/template/account.tax-us.csv",
-            "addons/l10n_us_account/data/template/account.account-us.csv",
-            "addons/l10n_us/data/res.city.csv",
-            "erpnext/regional/united_states/setup.py"):
-        assert source in text, source
+    for named in ("data/usa_chart.json", "data/usa_rates.json", "THIRD_PARTY_NOTICES.md"):
+        assert named in text, named
     assert "2026-11-17" in text
     for rate in ("Ohio 5.75%", "California 7.25%", "Texas 6.25%", "New York 4%", "Wisconsin 5%",
                  "Florida 6%", "Indiana 7%", "New Jersey 6.625%", "Minnesota 6.875%", "US ST 0%"):

@@ -1,10 +1,11 @@
 """A refund or a chargeback of an invoice paid by hand is left out with words that say so; it stays staged.
 
 Through the door on made-up books: the owner records the invoice's payment by hand, so no paid result of
-the card payment is ever staged or posted. A refund of that charge, or a chargeback in another currency,
-then has no payment to post against. While a paid result of the charge is staged the refund still waits
-for it; when none is, and nothing is open on the invoice, the card leaves the row out with its reason, and
-refuses with the same words when it is the only staged row.
+the card payment is ever staged or posted. A refund of that charge then has no payment to post against.
+While a paid result of the charge is staged the refund still waits for it; when none is, and nothing is open
+on the invoice, the card leaves the row out with words that name the tool that records it by hand, and
+refuses with the same words when it is the only staged row. A chargeback in another currency takes the day
+and the rate of the one payment recorded by hand, and posts.
 """
 from __future__ import annotations
 
@@ -12,13 +13,14 @@ from erpclaw_core import door
 
 from erpclaw_payments import results as _results
 
-from results_support import (DAY, add_customer, add_item, finding_row, make_invoice, plant_finding,
-                             plant_link, play, post_results, set_up_provider, stage)  # noqa: F401
+from results_support import (DAY, add_customer, add_item, finding_row, ledger_lines, make_invoice,
+                             plant_finding, plant_link, play, post_results, set_up_provider, stage)  # noqa: F401
 
 
-def _words(invoice: str, what: str) -> str:
-    return (f"{invoice}: Its payment was recorded by hand, so ERPClaw cannot post this {what} from the staged "
-            "results, and cannot record it by hand yet. It stays in the staged results.")
+def _words(invoice: str, refund: str) -> str:
+    return (f"{invoice}: Its payment was recorded by hand, so ERPClaw cannot post this refund from the staged "
+            f"results. Record it with record_hand_paid_refund for invoice {invoice} and refund {refund}. "
+            "It stays in the staged results until then.")
 
 
 def _paid_by_hand(engine, owner, monkeypatch, customer: str = "Hooli", amount: str = "135.00") -> tuple[str, str]:
@@ -51,7 +53,7 @@ def test_refund_of_a_hand_paid_invoice_is_left_out_beside_a_payment_that_posts(s
                             invoice=other)
     refund_id = plant_finding(engine, "stripe", "refund", "re_202", "135.00", charge="ch_202", invoice=by_hand)
     card, posted = post_results(engine, owner)
-    assert _values(card, "Refund") == [_words(by_hand, "refund")], card["rows"]
+    assert _values(card, "Refund") == [_words(by_hand, "re_202")], card["rows"]
     assert not any("waits for its payment" in row["value"] for row in card["rows"]), card["rows"]
     assert posted["data"] == {"posted": 1, "pending": []}
     assert finding_row(engine, paid_id)["state"] == "posted"
@@ -66,7 +68,7 @@ def test_only_a_refund_of_a_hand_paid_invoice_refuses_with_the_same_words(stage,
     refused = door.act(engine, _results.NAME, {}, owner)
     assert refused["kind"] == "refusal", refused
     assert refused["code"] == "nothing_to_post", refused
-    assert refused["text"] == _words(by_hand, "refund"), refused
+    assert refused["text"] == _words(by_hand, "re_203"), refused
     assert "There is nothing to post" not in refused["text"]
     assert finding_row(engine, refund_id)["state"] == "staged"
 
@@ -112,19 +114,20 @@ def _gbp_paid_by_hand(engine, owner, monkeypatch) -> str:
     return number
 
 
-def test_only_a_foreign_chargeback_of_a_hand_paid_invoice_refuses_with_its_words(stage, monkeypatch):
+def test_only_a_foreign_chargeback_of_a_hand_paid_invoice_posts_at_its_payment_rate(stage, monkeypatch):
     engine, owner = stage
     number = _gbp_paid_by_hand(engine, owner, monkeypatch)
     lost_id = plant_finding(engine, "stripe", "dispute_lost", "dp_206", "1000.00", charge="ch_206",
                             invoice=number, currency="GBP")
-    refused = door.act(engine, _results.NAME, {}, owner)
-    assert refused["kind"] == "refusal", refused
-    assert refused["code"] == "nothing_to_post", refused
-    assert refused["text"] == _words(number, "chargeback"), refused
-    assert finding_row(engine, lost_id)["state"] == "staged"
+    card, posted = post_results(engine, owner)
+    assert any("stays paid" in value for value in _values(card, "Chargeback")), card["rows"]
+    assert sorted(ledger_lines(posted)) == [("1195", "credit", "1250.00", None),
+                                            ("6320", "debit", "1250.00", None)]
+    assert posted["data"] == {"posted": 1, "pending": []}
+    assert finding_row(engine, lost_id)["state"] == "posted"
 
 
-def test_foreign_chargeback_of_a_hand_paid_invoice_is_left_out_beside_a_payment(stage, monkeypatch):
+def test_foreign_chargeback_of_a_hand_paid_invoice_posts_beside_a_payment(stage, monkeypatch):
     engine, owner = stage
     number = _gbp_paid_by_hand(engine, owner, monkeypatch)
     add_customer(engine, owner, "Hooli", monkeypatch)
@@ -135,7 +138,7 @@ def test_foreign_chargeback_of_a_hand_paid_invoice_is_left_out_beside_a_payment(
     lost_id = plant_finding(engine, "stripe", "dispute_lost", "dp_208", "1000.00", charge="ch_208",
                             invoice=number, currency="GBP")
     card, posted = post_results(engine, owner)
-    assert _values(card, "Chargeback") == [_words(number, "chargeback")], card["rows"]
-    assert posted["data"] == {"posted": 1, "pending": []}
+    assert not any("recorded by hand" in value for value in _values(card, "Chargeback")), card["rows"]
+    assert posted["data"] == {"posted": 2, "pending": []}
     assert finding_row(engine, paid_id)["state"] == "posted"
-    assert finding_row(engine, lost_id)["state"] == "staged"
+    assert finding_row(engine, lost_id)["state"] == "posted"

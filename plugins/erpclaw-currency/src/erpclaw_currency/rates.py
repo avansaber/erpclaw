@@ -12,9 +12,8 @@ from pydantic import BeforeValidator, Field
 from sqlalchemy import select
 
 from erpclaw_core import models as m
-from erpclaw_core import outside
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.plugins import enabled_plugins
+from erpclaw_core.plugins import call_service, enabled_plugins
 from erpclaw_core.contracts import (Amount, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract,
                                     Money as ServiceMoney)
 from erpclaw_core.money import MAX_INTEGER_DIGITS, quantize
@@ -80,7 +79,8 @@ def _normalize_rate(raw: object) -> str:
 
 
 def _reference(ctx: Ctx, base: str) -> tuple[str, str, str] | None:
-    """The Frankfurter reference as (raw, suggested, as_of), or None; cached per transaction."""
+    """The Frankfurter reference as (raw, suggested, as_of), or None; cached per transaction. The exchange rates
+    plugin's service fetches it; callers ask only while that plugin is on."""
     quote = ctx.currency
     cache_key = "currency_reference"
     cached = ctx.extra.get(cache_key)
@@ -90,24 +90,15 @@ def _reference(ctx: Ctx, base: str) -> tuple[str, str, str] | None:
     map_key = f"{base}-{quote}"
     if map_key in cached:
         return cached[map_key]
-    url = "https://api.frankfurter.dev/v1/latest"
-    key = f"{base}-{quote}-latest"
     try:
-        with outside.for_books(ctx.conn):
-            fetched = outside.get_json("currency", url, {"base": base, "symbols": quote}, replay_key=key)
-    except Refusal:
-        cached[map_key] = None
-        return None
-    reply = fetched.data if isinstance(fetched.data, dict) else {}
-    rates = reply.get("rates")
-    value = rates.get(quote) if isinstance(rates, dict) else None
-    as_of = reply.get("date")
-    if not isinstance(value, Decimal) or not value.is_finite() or not isinstance(as_of, str):
-        cached[map_key] = None
-        return None
-    try:
+        found = call_service(ctx, "currency", "exchange_rates.reference_rate", {"base": base, "quote": quote})
+        value = Decimal(found["rate"])
+        as_of = found["date"]
         _display(as_of)
-    except ValueError:
+    except (Refusal, InvalidOperation, ValueError, KeyError, TypeError):
+        cached[map_key] = None
+        return None
+    if not value.is_finite():
         cached[map_key] = None
         return None
     result = (format(value, "f"), format(value.normalize(), "f"), as_of)

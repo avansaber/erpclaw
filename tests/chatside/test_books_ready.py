@@ -363,6 +363,18 @@ def _connect_failed_lines(trial: Path) -> list[str]:
     return lines
 
 
+def _wait_connect_failed(trial: Path, count: int, timeout: float = 60) -> list[str]:
+    """The "mcp connect failed" lines once there are ``count`` of them, else
+    those there are when ``timeout`` ends. The chat server writes its log on
+    its own time: a failed attempt's line may land after the turn it ended."""
+    deadline = time.monotonic() + timeout
+    lines = _connect_failed_lines(trial)
+    while len(lines) < count and time.monotonic() < deadline:
+        time.sleep(0.2)
+        lines = _connect_failed_lines(trial)
+    return lines
+
+
 def _stop(chat, mock, books=None) -> None:
     if chat is not None:
         try:
@@ -440,7 +452,9 @@ async function main() {
     await card.waitFor({ timeout: 90000 })
     result.errorText = await card.innerText()
     result.cards = await page.locator('[data-kind="session-error-card"]').count()
-    await page.getByText(process.env.READY_ASKED ?? "", { exact: true }).first().waitFor({ timeout: 30000 })
+    // The person's message shows in the same timeline: wait for it as for the card (a loaded machine
+    // draws late; a message that never shows still times out).
+    await page.getByText(process.env.READY_ASKED ?? "", { exact: true }).first().waitFor({ timeout: 90000 })
     result.bodyText = await page.evaluate(() => document.body.innerText)
     result.pageerrors = pageerrors
     result.ok = true
@@ -546,10 +560,7 @@ def test_live_books_that_start_after_the_chat_server_are_asked_once_more(tmp_pat
         chat = _chat(tmp_path, "after", books.url, mock_url)
         sid = chat.session("owner", MOCK)
         trial = tmp_path / "after"
-        deadline = time.monotonic() + 60
-        while not _connect_failed_lines(trial) and time.monotonic() < deadline:
-            time.sleep(0.2)
-        assert _connect_failed_lines(trial), "the chat server's first attempt did not fail"
+        assert _wait_connect_failed(trial, 1), "the chat server's first attempt did not fail"
         books.start()
         chat.prompt(sid, "How much do our customers owe us in total?")
         assert chat.wait_idle(sid, 120), "the first turn did not end"
@@ -576,6 +587,10 @@ def test_live_no_books_server_ends_the_turn_with_the_plain_line(tmp_path, reques
         trial = tmp_path / "none"
         asked_text = "How much do our customers owe us in total?"
         sid = chat.session("owner", MOCK)
+        # The start's attempt has failed (its line is in the log) before the person asks, so the turn's
+        # attempt is the one more, and its line is the next one.
+        before = _wait_connect_failed(trial, 1)
+        assert before, "the chat server's first attempt did not fail"
         asked = time.monotonic()
         chat.prompt(sid, asked_text)
         assert chat.wait_idle(sid, 120), "the first turn did not end"
@@ -591,7 +606,10 @@ def test_live_no_books_server_ends_the_turn_with_the_plain_line(tmp_path, reques
         assert failed[0].get("error", {}).get("type") == LINE_TYPE, failed[0]
         assert failed[0].get("error", {}).get("message") == LINE, failed[0]
         assert json.dumps(raw).count(LINE) == 1, json.dumps(raw)[-3000:]
-        time.sleep(1)
-        assert len(_connect_failed_lines(trial)) >= 2, _connect_failed_lines(trial)
+        # The turn's one more attempt: wait for its line, the next after the
+        # start's, which the log may write after the turn ended. No second
+        # attempt means no new line, and the wait ends without one.
+        lines = _wait_connect_failed(trial, len(before) + 1)
+        assert len(lines) > len(before) and len(lines) >= 2, (before, lines)
     finally:
         _stop(chat, mock)

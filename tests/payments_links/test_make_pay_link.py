@@ -173,7 +173,9 @@ def test_a_provider_whose_links_module_is_not_here_refuses_provider_unavailable(
     monkeypatch.delitem(providers.PROVIDER_MODULES, "paypal", raising=False)
     out = _card(engine, number, "paypal")
     assert (out["kind"], out["code"]) == ("refusal", "provider_unavailable"), out
+    assert out["text"] == "PayPal pay links are not available here; make the link with Stripe instead."
     assert stripe.requests == [] and links(engine) == []
+    assert _card(engine, number, "stripe")["kind"] == "card"
 
 
 def test_the_invoice_is_found_as_the_person_says_it(engine, stripe):

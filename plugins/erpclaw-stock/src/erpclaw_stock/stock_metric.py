@@ -35,18 +35,20 @@ def _stock_item_names(ctx: Ctx) -> list[str]:
 
 
 def _sums(ctx: Ctx, item_id: str, warehouse_id: str, as_of) -> tuple[Decimal, Decimal]:
-    """Quantity and value on hand from the ledger: ins add, outs subtract."""
-    rows = ctx.conn.execute(select(t.entry.c.direction, t.entry.c.qty, t.entry.c.value).where(
+    """Quantity and value on hand from the ledger.
+
+    Ins add and outs subtract. A value entry (a landed cost's share, quantity 0)
+    adds its value; its mirror, which names the entry it reverses, subtracts it.
+    """
+    rows = ctx.conn.execute(select(t.entry.c.direction, t.entry.c.qty, t.entry.c.value,
+                                   t.entry.c.reverses_entry_id).where(
         t.entry.c.company_id == ctx.company_id, t.entry.c.item_id == item_id,
         t.entry.c.warehouse_id == warehouse_id, t.entry.c.posting_date <= as_of)).all()
     qty, value = ZERO, ZERO
-    for direction, q, v in rows:
-        if direction == "in":
-            qty += q
-            value += v
-        else:
-            qty -= q
-            value -= v
+    for direction, q, v, reverses in rows:
+        sign = 1 if direction == "in" or (direction == "adj" and reverses is None) else -1
+        qty += sign * q
+        value += sign * v
     return qty, value
 
 

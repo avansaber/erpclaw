@@ -118,7 +118,7 @@ def test_a_session_with_no_model_sends_the_agents_model_else_nothing(tmp_path, a
         if not agent_has_model:
             del cfg["agents"]["erpclaw"]["model"]
         chat = chatdrive.Chat(chat_path=chat_path, books_url=books_url,
-                              books_token="dummy-token-for-t409-test", books_today="2026-11-15",
+                              books_token="dummy-token", books_today="2026-11-15",
                               trial_dir=str(tmp_path / "trial"), settings=cfg, keep_keys=())
         chat.start()
         status, data = chat._request("POST", "/api/session",
@@ -164,7 +164,7 @@ def test_a_model_change_in_a_session_sends_the_new_route(tmp_path):
     try:
         cfg = S.render(books_url=books_url, model="mock/mock-other", mock_url=mock_url)
         chat = chatdrive.Chat(chat_path=chat_path, books_url=books_url,
-                              books_token="dummy-token-for-t409-test", books_today="2026-11-15",
+                              books_token="dummy-token", books_today="2026-11-15",
                               trial_dir=str(tmp_path / "trial"), settings=cfg, keep_keys=())
         chat.start()
         sid = chat.session("owner", {"providerID": "mock", "id": "mock-small"})

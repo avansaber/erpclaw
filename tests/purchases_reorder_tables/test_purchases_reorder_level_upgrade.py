@@ -48,7 +48,7 @@ def test_empty_books_gain_the_table(engine):
     names = set(inspect(engine).get_table_names())
     assert "purchase_reorder_level" not in names
     with engine.begin() as conn:
-        upgrade(conn, "purchases@head")
+        upgrade(conn, "purchases_0006")
     with engine.connect() as conn:
         assert "purchases_0006" in applied_revisions(conn)
         cols = {c["name"]: c for c in inspect(conn).get_columns("purchase_reorder_level")}
@@ -135,8 +135,12 @@ def test_books_with_bills_and_orders_keep_everything_and_gain_an_empty_table(eng
             "SELECT * FROM purchase_bill WHERE id = :id"), {"id": bid}).mappings().one())
         after_order = dict(conn.execute(text(
             "SELECT * FROM purchase_order WHERE id = :id"), {"id": oid}).mappings().one())
-    assert after_bill == before_bill
-    assert after_order == before_order
+    # The bill gains the bill it corrects (empty on a bill made before it); every older column is kept.
+    assert {k: after_bill[k] for k in before_bill} == before_bill
+    assert set(after_bill) - set(before_bill) == {"corrects_bill_id"} and after_bill["corrects_bill_id"] is None
+    # The upgrade adds the order's import reference (empty on an order made before it); every older column is kept.
+    assert {k: after_order[k] for k in before_order} == before_order
+    assert set(after_order) - set(before_order) == {"import_ref"} and after_order["import_ref"] is None
     with engine.connect() as conn:
         assert conn.execute(text("SELECT COUNT(*) FROM purchase_reorder_level")).scalar_one() == 0
 

@@ -18,7 +18,7 @@ import datetime as dt
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from sqlalchemy import select
 
 from erpclaw_core import dimensions, ledger
@@ -28,11 +28,12 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.items import item_allows
 from erpclaw_core.makers import card_plugin
-from erpclaw_core.money import to_decimal
+from erpclaw_core.money import quantize, to_decimal
 from erpclaw_core.previews import CardRow, PostingLine, PreviewBase
 
 from . import service as s
 from . import stock_sales as ss
+from .report_reads import _payments, _stood_against
 from . import tables as t
 
 
@@ -319,7 +320,39 @@ def make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
 
 
 class InvoiceStateIn(ServiceModel):
-    invoice_id: str
+    """One invoice, by its id or by its number, exactly one of the two. A number matches by plain
+    equality, as a caller that holds the issued number reads it."""
+    invoice_id: str | None = None
+    number: str | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one(self):
+        if (self.invoice_id is None) == (self.number is None):
+            raise ValueError("name the invoice by invoice_id or by number, not both and not neither")
+        return self
+
+
+class InvoicePaymentRow(ServiceModel):
+    """One standing payment on the invoice: what it took, and the account it went into."""
+    number: str
+    date: dt.date
+    amount: str
+    currency: str
+    rate: str | None = None
+    account_id: str
+    account_number: str
+
+
+class InvoiceCreditNoteRow(ServiceModel):
+    number: str
+    date: dt.date
+    amount: str
+
+
+class InvoiceDatedAmountRow(ServiceModel):
+    """A discount or a write-off against the invoice: they carry no number."""
+    date: dt.date
+    amount: str
 
 
 class InvoiceStateOut(ServiceModel):
@@ -329,17 +362,74 @@ class InvoiceStateOut(ServiceModel):
     outstanding: str
     opening: bool
     made_by: str | None = None
+    paid: str
+    credited: str
+    discounted: str
+    written_off: str
+    payments: list[InvoicePaymentRow] = Field(default_factory=list)
+    credit_notes: list[InvoiceCreditNoteRow] = Field(default_factory=list)
+    discounts: list[InvoiceDatedAmountRow] = Field(default_factory=list)
+    write_offs: list[InvoiceDatedAmountRow] = Field(default_factory=list)
+
+
+def _payment_account(ctx: Ctx, payment_id: str, cache: dict[str, tuple[str, str]]) -> tuple[str, str]:
+    """The account a payment went into: line 1 of its `sales_payment` posting, the bank debit."""
+    if payment_id not in cache:
+        posting = ledger.posting_for_voucher(ctx, "sales_payment", payment_id)
+        account_id = ctx.conn.execute(select(m.ledger_entry.c.account_id).where(
+            m.ledger_entry.c.company_id == ctx.company_id,
+            m.ledger_entry.c.posting_id == posting["id"]).order_by(
+            m.ledger_entry.c.line_no)).scalars().first()
+        number = ctx.conn.execute(select(m.account.c.number).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.id == account_id)).scalar_one()
+        cache[payment_id] = (account_id, number)
+    return cache[payment_id]
 
 
 def invoice_state(ctx: Ctx, inp: InvoiceStateIn) -> dict:
-    """One invoice's state: number, status, figures, opening mark and maker."""
-    inv = ctx.conn.execute(select(t.invoice).where(
-        t.invoice.c.company_id == ctx.company_id, t.invoice.c.id == inp.invoice_id)).mappings().first()
+    """One invoice's state: number, status, figures, opening mark and maker, and what stood against
+    it today: the payments standing on it and the credit notes, discounts and write-offs that took
+    its amount down, each with its sum."""
+    if inp.invoice_id is not None:
+        inv = ctx.conn.execute(select(t.invoice).where(
+            t.invoice.c.company_id == ctx.company_id, t.invoice.c.id == inp.invoice_id)).mappings().first()
+    else:
+        inv = ctx.conn.execute(select(t.invoice).where(
+            t.invoice.c.company_id == ctx.company_id, t.invoice.c.number == inp.number)).mappings().first()
     if inv is None:
         raise Refusal("That invoice does not exist in this company.", "invoice_unknown")
-    return {"number": inv["number"], "status": inv["status"], "total": format(to_decimal(inv["total"]), "f"),
+    currency = inv["currency"] or ctx.currency
+
+    def figure(value) -> str:
+        return format(quantize(to_decimal(value), currency), "f")
+
+    payments, live = _payments(ctx, ctx.today, None)
+    stood, rows = _stood_against(ctx, ctx.today, [inv["id"]], live)
+    against = stood[inv["id"]]
+    accounts: dict[str, tuple[str, str]] = {}
+    standing = []
+    for alloc in rows["allocations"]:
+        if alloc["invoice_id"] != inv["id"]:
+            continue
+        pay = payments[alloc["payment_id"]]
+        account_id, account_number = _payment_account(ctx, alloc["payment_id"], accounts)
+        standing.append({"number": pay["number"], "date": pay["posting_date"].isoformat(),
+                         "amount": figure(alloc["amount"]), "currency": pay["currency"] or ctx.currency,
+                         "rate": None if pay["rate"] is None else format(to_decimal(pay["rate"]), "f"),
+                         "account_id": account_id, "account_number": account_number})
+    standing.sort(key=lambda row: (row["date"], row["number"]))
+    return {"number": inv["number"], "status": inv["status"],
+            "total": format(to_decimal(inv["total"]), "f"),
             "outstanding": format(to_decimal(inv["outstanding"]), "f"), "opening": bool(inv["opening"]),
-            "made_by": inv["made_by"]}
+            "made_by": inv["made_by"], "paid": figure(against["paid"]),
+            "credited": figure(against["credited"]), "discounted": figure(against["discounted"]),
+            "written_off": figure(against["written_off"]), "payments": standing,
+            "credit_notes": [{"number": row["number"], "date": row["posting_date"].isoformat(),
+                              "amount": figure(row["amount"])} for row in rows["credit_notes"]],
+            "discounts": [{"date": row["posting_date"].isoformat(), "amount": figure(row["amount"])}
+                          for row in rows["discounts"]],
+            "write_offs": [{"date": row["posting_date"].isoformat(), "amount": figure(row["amount"])}
+                           for row in rows["write_offs"]]}
 
 
 PREVIEW_MAKE_INVOICE = Service("preview_make_invoice", "read", MakeInvoiceIn, MakeInvoiceOut,

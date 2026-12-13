@@ -277,10 +277,10 @@ PNG_MAGIC = bytes((0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
 PDF_MAGIC = b"%PDF-"
 PDF_LEADING = b" \t\r\n\f\x00"  # blank bytes some writers emit before the header
 JPEG_SOI = bytes((0xFF, 0xD8))
-# A PDF name token of JavaScript or other active content (Frappe's rule, file.py:548-552): a viewer runs it. Case
+# A PDF name token of JavaScript or other active content: a viewer runs it, so the file is refused. Case
 # counts (PDF names are case-sensitive); the next byte must end the name, so "/JSON" or prose never matches. Plain
 # /OpenAction (a jump to a page) is not listed: with JavaScript it holds /JavaScript too, and is caught that way.
-# Only plain tokens are found: JavaScript hidden inside a compressed stream is out of this check's reach, as in Frappe.
+# Only plain tokens are found: JavaScript hidden inside a compressed stream is out of this check's reach.
 PDF_ACTIVE = re.compile(rb"/(JavaScript|JS|AA|Launch|XFA|EmbeddedFiles|RichMedia)(?=[\s/<>\[\]()%{\x00]|$)")
 TYPE_REFUSED_TEXT = "Only PDF, PNG or JPEG files can be saved. Please choose one of those; nothing was changed."
 CSV_REFUSED_TEXT = ("Only PDF, PNG, JPEG or CSV files can be saved. Please choose one of those; "

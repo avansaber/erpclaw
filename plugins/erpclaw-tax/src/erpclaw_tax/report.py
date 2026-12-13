@@ -1,9 +1,7 @@
 """Tax owed: the one servicing query plus the ``tax_owed`` measure.
 
-Ported from Tryton's ``Tax.get_amount``
-(``modules/account/tax.py:878-947``): one grouped sum over stored tax line
-records, split invoice vs credit by sign, with the base/tax split. The port
-keeps the grouped sum over stored rows and the sign split (credit notes carry
+One grouped sum over stored tax line records, split invoice vs credit by
+sign, with the base/tax split. The query keeps the grouped sum over stored rows and the sign split (credit notes carry
 negative amounts); the draft gate is ours (a row counts only when a core
 posting exists for its voucher, so draft rows never count), and money is exact
 decimal text throughout.
@@ -21,6 +19,7 @@ from decimal import Decimal
 from sqlalchemy import select
 
 from erpclaw_core import models as m
+from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.db import metadata
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
@@ -93,23 +92,29 @@ def _voucher_number(ctx: Ctx, voucher_type: str, voucher_id: str) -> str:
     return number or voucher_id
 
 
+def _counted_on(ctx: Ctx, accounts: set[str]) -> dict[str, str]:
+    """Each account id and every account merged into it -> the account it counts on."""
+    return {source: aid for aid in sorted(accounts) for source in merged_ids(ctx, aid)}
+
+
 def _posted_tax(ctx: Ctx, keys: set[tuple[str, str]], accounts: set[str]) -> dict[tuple, Decimal]:
     """What each voucher's own posting (not its reversal) holds on each tax account, in books money:
     (voucher_type, voucher_id, account_id) -> functional credit less debit (a bill's input tax comes out
-    negative; the caller turns it)."""
+    negative; the caller turns it). A line on an account merged into a tax account counts on that account."""
     if not keys or not accounts:
         return {}
+    counted = _counted_on(ctx, accounts)
     out: dict[tuple, Decimal] = {}
     q = (select(m.posting.c.voucher_type, m.posting.c.voucher_id, m.ledger_entry.c.account_id,
                 m.ledger_entry.c.functional_debit, m.ledger_entry.c.functional_credit)
          .join(m.posting, m.posting.c.id == m.ledger_entry.c.posting_id)
          .where(m.posting.c.company_id == ctx.company_id,
                 m.posting.c.voucher_id.in_(sorted({vid for _, vid in keys})),
-                m.ledger_entry.c.account_id.in_(sorted(accounts))))
+                m.ledger_entry.c.account_id.in_(sorted(counted))))
     for row in ctx.conn.execute(q):
         if (row.voucher_type, row.voucher_id) not in keys:
             continue
-        key = (row.voucher_type, row.voucher_id, row.account_id)
+        key = (row.voucher_type, row.voucher_id, counted[row.account_id])
         out[key] = out.get(key, Decimal(0)) + to_decimal(row.functional_credit) - to_decimal(row.functional_debit)
     return out
 
@@ -195,7 +200,7 @@ def owed_by_tax(ctx: Ctx, start: date | None = None, end: date | None = None) ->
             if held != rows:
                 checks.setdefault(account_name[aid], []).append(
                     TaxCheck(_voucher_number(ctx, vtype, vid), rows, held))
-    want = set(liability_of.values())
+    want = _counted_on(ctx, set(liability_of.values()))
     q = (select(m.ledger_entry.c.account_id, m.ledger_entry.c.debit,
                 m.ledger_entry.c.credit)
          .join(m.posting, m.posting.c.id == m.ledger_entry.c.posting_id)
@@ -208,7 +213,7 @@ def owed_by_tax(ctx: Ctx, start: date | None = None, end: date | None = None) ->
         q = q.where(m.posting.c.posting_date <= end)
     account_name = {aid: name for name, aid in liability_of.items()}
     for row in ctx.conn.execute(q):
-        name = account_name.get(row.account_id)
+        name = account_name.get(want[row.account_id])
         if name is None:  # a renamed tax keeps its account; its name still maps above
             continue
         acc[name][3] += to_decimal(row.debit) - to_decimal(row.credit)

@@ -21,7 +21,7 @@ from .declarations import (NAME, AreaDecl, DocumentDecl, DueWork, OwedSource, Po
 
 PUBLISHER = "AvanSaber Inc"
 # Third-party execution is off in v3.0: only these distributions may load.
-FIRST_PARTY_DISTRIBUTIONS = frozenset({"erpclaw-sales", "erpclaw-email-folder", "erpclaw-stock", "erpclaw-email", "erpclaw-manufacturing", "erpclaw-exchange-rates", "erpclaw-sales-quotes", "erpclaw-sales-documents", "erpclaw-purchases", "erpclaw-expenses", "erpclaw-chart", "erpclaw-journal", "erpclaw-transfer", "erpclaw-transactions", "erpclaw-year-end", "erpclaw-export", "erpclaw-bank", "erpclaw-tax", "erpclaw-usa", "erpclaw-currency", "erpclaw-reports", "erpclaw-payments", "erpclaw-bank-feeds", "erpclaw-move-in", "erpclaw-warehouse"})
+FIRST_PARTY_DISTRIBUTIONS = frozenset({"erpclaw-sales", "erpclaw-email-folder", "erpclaw-stock", "erpclaw-email", "erpclaw-manufacturing", "erpclaw-exchange-rates", "erpclaw-sales-quotes", "erpclaw-sales-documents", "erpclaw-purchases", "erpclaw-expenses", "erpclaw-chart", "erpclaw-journal", "erpclaw-transfer", "erpclaw-transactions", "erpclaw-year-end", "erpclaw-export", "erpclaw-bank", "erpclaw-tax", "erpclaw-usa", "erpclaw-currency", "erpclaw-reports", "erpclaw-payments", "erpclaw-bank-feeds", "erpclaw-move-in", "erpclaw-warehouse", "erpclaw-approvals"})
 LICENCES = frozenset({"GPL-3.0-only", "GPL-3.0-or-later", "LGPL-3.0-or-later", "MIT", "BSD-2-Clause",
                       "BSD-3-Clause", "Apache-2.0"})
 EFFECTS = ("read", "draft", "write", "destructive")

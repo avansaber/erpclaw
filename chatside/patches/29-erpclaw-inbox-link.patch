@@ -1,0 +1,678 @@
+diff --git a/packages/app/src/session/requests/books-inbox-link-control.tsx b/packages/app/src/session/requests/books-inbox-link-control.tsx
+new file mode 100644
+index 0000000000..cba1f3fcc1
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox-link-control.tsx
+@@ -0,0 +1,38 @@
++// ERPClaw: the inbox control in the header, beside the books chip:
++// "Waiting for your OK (N)" with this person's own waiting count.
++// Nothing renders until the waiting list has answered; a press opens
++// the books inbox. A count of 0 is a count: the control shows.
++import { Show } from "solid-js"
++import { useNavigate } from "@solidjs/router"
++import { Button } from "@opencode/ui/button"
++import { BOOKS_INBOX_LINK_LOCATION, booksInboxLinkText, createBooksInboxLink } from "./books-inbox-link"
++import type { BooksFetch } from "./books-sign-in"
++
++export function BooksInboxLink(
++  props: { fetchBooks?: BooksFetch; openInbox?: () => void; pollMs?: number } = {},
++) {
++  // The press opens the inbox inside the app, through its router, so
++  // the page keeps its connection to the chat server. A new page load
++  // of the inbox address would carry no chat password, and the chat
++  // server refuses such a load before the app starts.
++  const navigate = props.openInbox ? undefined : useNavigate()
++  const store = createBooksInboxLink({
++    fetchBooks: props.fetchBooks,
++    openInbox: props.openInbox ?? (() => navigate?.(BOOKS_INBOX_LINK_LOCATION)),
++    pollMs: props.pollMs,
++  })
++  return (
++    <Show when={store.count() !== undefined}>
++      <div data-component="erpclaw-inbox-link" class="flex shrink-0 items-center [app-region:no-drag]">
++        <Button
++          variant="outline"
++          data-slot="erpclaw-inbox-link-count"
++          class="rounded-full text-[12px] leading-4"
++          onClick={() => store.open()}
++        >
++          {booksInboxLinkText(store.count() ?? 0)}
++        </Button>
++      </div>
++    </Show>
++  )
++}
+diff --git a/packages/app/src/session/requests/books-inbox-link.test.ts b/packages/app/src/session/requests/books-inbox-link.test.ts
+new file mode 100644
+index 0000000000..347a6e9d34
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox-link.test.ts
+@@ -0,0 +1,404 @@
++// ERPClaw: the inbox control in the header and the sign-in lead lines.
++// One behaviour each: the count parse (this person's mine entries the
++// inbox can open, else no count); the words with the count, zero
++// included; one GET on open, only with the books session's cookie; the
++// count by poll; dispose; the draw (the count and a press to the
++// inbox, nothing signed out); and the sign-in card's lead line from
++// the inbox list and from a card.
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { createComponent, createRoot } from "solid-js"
++import { render } from "solid-js/web"
++import { createMemoryHistory, MemoryRouter, Route } from "@solidjs/router"
++import { createBooksCard } from "./books-card"
++import { BOOKS_INBOX_PATH, BOOKS_INBOX_SIGN_IN_LINE, createBooksInbox } from "./books-inbox"
++import {
++  BOOKS_INBOX_LINK_LOCATION,
++  booksInboxLinkCount,
++  booksInboxLinkText,
++  createBooksInboxLink,
++} from "./books-inbox-link"
++import { BooksInboxLink } from "./books-inbox-link-control"
++import {
++  BOOKS_SIGN_IN_INBOX_LEAD_LINE,
++  BOOKS_SIGN_IN_LEAD_LINE,
++  type BooksFetch,
++} from "./books-sign-in"
++
++// The page has an http address, so the books session's csrf cookie can be
++// set (happy-dom's about:blank keeps no cookie).
++;(window as unknown as { happyDOM?: { setURL(url: string): void } }).happyDOM?.setURL("http://localhost/")
++
++const CSRF = "made-up-csrf-value"
++const TOKEN_ONE = "made-up-token-one"
++const TOKEN_TWO = "made-up-token-two"
++
++function mine(token: string = TOKEN_ONE) {
++  return {
++    link: `/a/${token}`,
++    state: "waits",
++    action: "create_invoice",
++    title: "Invoice",
++    prepared_by: "owner",
++    prepared_at: "2026-11-15T10:42:07Z",
++  }
++}
++
++type Call = { path: string; init: RequestInit | undefined }
++
++function mockBooks(handler: (path: string, init?: RequestInit) => Response | Promise<Response>) {
++  const calls: Call[] = []
++  const fetchBooks: BooksFetch = async (path, init) => {
++    calls.push({ path, init })
++    return handler(path, init)
++  }
++  return { calls, fetchBooks }
++}
++
++const settled = async (rounds = 30) => {
++  for (let i = 0; i < rounds; i++) await Promise.resolve()
++}
++
++async function until(check: () => boolean, ms = 10_000): Promise<void> {
++  const deadline = Date.now() + ms
++  while (!check()) {
++    if (Date.now() > deadline) throw new Error("timed out")
++    await new Promise((resolve) => setTimeout(resolve, 10))
++  }
++}
++
++function clearCookies() {
++  for (const part of document.cookie.split(";")) {
++    const name = part.split("=")[0]?.trim()
++    if (name) document.cookie = `${name}=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT`
++  }
++}
++
++beforeEach(() => {
++  clearCookies()
++  document.cookie = `erpclaw_csrf=${CSRF}; path=/`
++})
++
++afterEach(() => {
++  clearCookies()
++  document.body.innerHTML = ""
++})
++
++// The draw tests need Solid's client builds (`--conditions=browser` with
++// the tsx preload below); under the server builds `render` throws, so
++// they skip (the repo's own `test:unit` runs with `--conditions=solid`).
++const CAN_RENDER = (() => {
++  try {
++    const probe = document.createElement("div")
++    const dispose = render(() => null, probe)
++    dispose()
++    return true
++  } catch {
++    return false
++  }
++})()
++
++describe("booksInboxLinkCount", () => {
++  test("counts mine only, never others or done", () => {
++    expect(
++      booksInboxLinkCount({
++        mine: [mine(), mine(TOKEN_TWO)],
++        others: [mine(TOKEN_TWO)],
++        done: [{ state: "posted", title: "Done one" }],
++      }),
++    ).toBe(2)
++  })
++
++  test("undefined for every malformed payload (no control)", () => {
++    for (const payload of [undefined, null, 42, "nope", [], {}, { mine: "nope" }, { mine: null }]) {
++      expect(booksInboxLinkCount(payload)).toBeUndefined()
++    }
++  })
++
++  test("mine entries the inbox cannot open are not counted", () => {
++    expect(
++      booksInboxLinkCount({
++        mine: [mine(), { ...mine(), link: undefined }, { link: "/waiting" }, {}, null, "nope"],
++      }),
++    ).toBe(1)
++  })
++})
++
++describe("booksInboxLinkText", () => {
++  test("the words carry the count, zero included", () => {
++    expect(booksInboxLinkText(2)).toBe("Waiting for your OK (2)")
++    expect(booksInboxLinkText(0)).toBe("Waiting for your OK (0)")
++    expect(BOOKS_INBOX_LINK_LOCATION).toBe("/inbox")
++  })
++})
++
++describe("createBooksInboxLink", () => {
++  test("one GET on open, only with the cookie, and the count is mine", async () => {
++    const { calls, fetchBooks } = mockBooks(() =>
++      Response.json({ mine: [mine(), mine(TOKEN_TWO)], others: [mine(TOKEN_TWO)], done: [] }),
++    )
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
++      dispose,
++    }))
++    try {
++      await settled()
++      expect(calls).toHaveLength(1)
++      expect(calls[0]?.path).toBe(BOOKS_INBOX_PATH)
++      expect(calls[0]?.init?.method).toBe("GET")
++      expect((calls[0]?.init?.headers as Record<string, string>)["Accept"]).toBe("application/json")
++      expect(store.count()).toBe(2)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("empty mine gives a count of zero", async () => {
++    const { fetchBooks } = mockBooks(() => Response.json({ mine: [], others: [], done: [] }))
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
++      dispose,
++    }))
++    try {
++      await settled()
++      expect(store.count()).toBe(0)
++    } finally {
++      dispose()
++    }
++  })
++
++  test("without the cookie nothing is asked and no count shows", async () => {
++    clearCookies()
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ mine: [mine()] }))
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
++      dispose,
++    }))
++    try {
++      await settled()
++      expect(calls).toEqual([])
++      expect(store.count()).toBeUndefined()
++    } finally {
++      dispose()
++    }
++  })
++
++  test("a 401 and a failure give no count", async () => {
++    for (const answer of [
++      () => Response.json({ error: "sign_in_needed" }, { status: 401 }),
++      () => Response.json({ error: "The server failed." }, { status: 500 }),
++      () => {
++        throw new Error("connection refused")
++      },
++      () => new Response("not json", { status: 200 }),
++    ]) {
++      const { fetchBooks } = mockBooks(answer)
++      const { store, dispose } = createRoot((dispose) => ({
++        store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
++        dispose,
++      }))
++      try {
++        await settled()
++        expect(store.count()).toBeUndefined()
++      } finally {
++        dispose()
++      }
++    }
++  })
++
++  test("the count updates by poll", async () => {
++    jest.useFakeTimers()
++    try {
++      let payload: unknown = { mine: [mine()], others: [], done: [] }
++      const { calls, fetchBooks } = mockBooks(() => Response.json(payload))
++      const { store, dispose } = createRoot((dispose) => ({
++        store: createBooksInboxLink({ fetchBooks, pollMs: 1000 }),
++        dispose,
++      }))
++      try {
++        await settled()
++        expect(calls).toHaveLength(1)
++        expect(store.count()).toBe(1)
++        payload = { mine: [mine(), mine(TOKEN_TWO)], others: [], done: [] }
++        jest.advanceTimersByTime(1000)
++        await settled()
++        expect(calls).toHaveLength(2)
++        expect(store.count()).toBe(2)
++      } finally {
++        dispose()
++      }
++    } finally {
++      jest.useRealTimers()
++    }
++  })
++
++  test("dispose ends the store: a late answer sets nothing", async () => {
++    let release!: () => void
++    const gate = new Promise<Response>((resolve) => {
++      release = () => resolve(Response.json({ mine: [mine()] }))
++    })
++    const { fetchBooks } = mockBooks(() => gate)
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInboxLink({ fetchBooks, pollMs: 60000 }),
++      dispose,
++    }))
++    dispose()
++    release()
++    await settled()
++    expect(store.count()).toBeUndefined()
++  })
++})
++
++describe.skipIf(!CAN_RENDER)("BooksInboxLink", () => {
++  test("the control counts mine and opens the inbox", async () => {
++    const { fetchBooks } = mockBooks(() =>
++      Response.json({ mine: [mine(), mine(TOKEN_TWO)], others: [mine(TOKEN_TWO)], done: [] }),
++    )
++    let opened = 0
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(
++      () => BooksInboxLink({ fetchBooks, openInbox: () => void (opened += 1), pollMs: 60000 }),
++      host,
++    )
++    try {
++      await until(() => host.querySelector('[data-slot="erpclaw-inbox-link-count"]') !== null)
++      const control = host.querySelector('[data-slot="erpclaw-inbox-link-count"]') as HTMLButtonElement
++      expect(control.textContent?.trim()).toBe("Waiting for your OK (2)")
++      control.click()
++      expect(opened).toBe(1)
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++
++  test("a press opens the inbox through the app's router, with no new page load", async () => {
++    const { fetchBooks } = mockBooks(() => Response.json({ mine: [mine()], others: [], done: [] }))
++    const history = createMemoryHistory()
++    history.set({ value: "/server/made-up/session/made-up", replace: true, scroll: false })
++    const before = window.location.href
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(
++      () =>
++        createComponent(MemoryRouter, {
++          history,
++          root: () => BooksInboxLink({ fetchBooks, pollMs: 60000 }),
++          get children() {
++            return createComponent(Route, { path: "*", component: () => null })
++          },
++        }),
++      host,
++    )
++    try {
++      await until(() => host.querySelector('[data-slot="erpclaw-inbox-link-count"]') !== null)
++      const control = host.querySelector('[data-slot="erpclaw-inbox-link-count"]') as HTMLButtonElement
++      expect(control.textContent?.trim()).toBe("Waiting for your OK (1)")
++      control.click()
++      await until(() => history.get() === BOOKS_INBOX_LINK_LOCATION)
++      expect(window.location.href).toBe(before)
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++
++  test("the control with none waiting shows zero", async () => {
++    const { fetchBooks } = mockBooks(() => Response.json({ mine: [], others: [mine()], done: [] }))
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(
++      () => BooksInboxLink({ fetchBooks, openInbox: () => {}, pollMs: 60000 }),
++      host,
++    )
++    try {
++      await until(() => host.querySelector('[data-slot="erpclaw-inbox-link-count"]') !== null)
++      expect(
++        host.querySelector('[data-slot="erpclaw-inbox-link-count"]')?.textContent?.trim(),
++      ).toBe("Waiting for your OK (0)")
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++
++  test("nothing renders when signed out", async () => {
++    for (const answer of [() => new Response("{}", { status: 401 })]) {
++      const { calls, fetchBooks } = mockBooks(answer)
++      const host = document.createElement("div")
++      document.body.appendChild(host)
++      const dispose = render(
++        () => BooksInboxLink({ fetchBooks, openInbox: () => {}, pollMs: 60000 }),
++        host,
++      )
++      try {
++        await settled()
++        expect(host.querySelector('[data-slot="erpclaw-inbox-link-count"]')).toBeNull()
++        expect(calls).toHaveLength(1)
++      } finally {
++        dispose()
++        host.remove()
++      }
++    }
++    clearCookies()
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ mine: [mine()] }))
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(
++      () => BooksInboxLink({ fetchBooks, openInbox: () => {}, pollMs: 60000 }),
++      host,
++    )
++    try {
++      await settled()
++      expect(host.querySelector('[data-slot="erpclaw-inbox-link-count"]')).toBeNull()
++      expect(calls).toEqual([])
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++})
++
++describe("the sign-in card's lead line", () => {
++  test("the inbox sign-in leads with the list sentence", async () => {
++    expect(BOOKS_SIGN_IN_INBOX_LEAD_LINE).toBe("Sign in to see the cards that wait for you.")
++    const fetchBooks: BooksFetch = async () => new Response("{}", { status: 401 })
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksInbox({ fetchBooks, pollMs: 60000 }),
++      dispose,
++    }))
++    try {
++      await until(() => document.querySelector('[role="dialog"]') !== null)
++      const dialog = document.querySelector('[role="dialog"]') as HTMLElement
++      expect(dialog.querySelector("p")?.textContent).toBe(BOOKS_SIGN_IN_INBOX_LEAD_LINE)
++      expect(dialog.textContent).not.toContain(BOOKS_SIGN_IN_LEAD_LINE)
++      ;(dialog.querySelector('button[type="button"]') as HTMLButtonElement).click()
++      await settled()
++      expect(store.error()).toBe(BOOKS_INBOX_SIGN_IN_LINE)
++    } finally {
++      dispose()
++      document.body.innerHTML = ""
++    }
++  })
++
++  test("the card sign-in keeps the card sentence", async () => {
++    const fetchBooks: BooksFetch = async () => new Response("{}", { status: 401 })
++    const { store, dispose } = createRoot((dispose) => ({
++      store: createBooksCard({ token: TOKEN_ONE, fetchBooks, pollMs: 60000 }),
++      dispose,
++    }))
++    try {
++      await until(() => document.querySelector('[role="dialog"]') !== null)
++      const dialog = document.querySelector('[role="dialog"]') as HTMLElement
++      expect(dialog.querySelector("p")?.textContent).toBe("Sign in to answer this card. Your task is still here.")
++      expect(dialog.querySelector("p")?.textContent).toBe(BOOKS_SIGN_IN_LEAD_LINE)
++      expect(dialog.textContent).not.toContain(BOOKS_SIGN_IN_INBOX_LEAD_LINE)
++      ;(dialog.querySelector('button[type="button"]') as HTMLButtonElement).click()
++      await settled()
++      expect(store.error()).toBeDefined()
++    } finally {
++      dispose()
++      document.body.innerHTML = ""
++    }
++  })
++})
+diff --git a/packages/app/src/session/requests/books-inbox-link.ts b/packages/app/src/session/requests/books-inbox-link.ts
+new file mode 100644
+index 0000000000..b7c2e7fb57
+--- /dev/null
++++ b/packages/app/src/session/requests/books-inbox-link.ts
+@@ -0,0 +1,119 @@
++// ERPClaw: the inbox control in the header, beside the books chip.
++//
++// While this browser holds the books session's csrf cookie, the header
++// reads the waiting list through the one books fetch layer (the inbox's
++// path and poll pace) and shows how many cards in its ``mine`` group
++// wait for this person: "Waiting for your OK (N)", with 0 shown, never
++// hidden. No control when signed out (no cookie, or a 401) or on any
++// failure before the first usable answer. A press opens the books
++// inbox. No words read, no model call, no tool: the model never sees
++// the control or its count. The count is this person's own ``mine``,
++// as the server grouped it for the signed-in person.
++import { createSignal, onCleanup } from "solid-js"
++import { booksCsrf, booksFetch } from "./books-card"
++import { BOOKS_INBOX_PATH, BOOKS_INBOX_POLL_MS, booksInboxToken } from "./books-inbox"
++import type { BooksFetch } from "./books-sign-in"
++
++// The books inbox route of the app: the control opens it, so the
++// person answers the waiting cards there. The control's opener goes
++// there through the app's router (books-inbox-link-control.tsx).
++export const BOOKS_INBOX_LINK_LOCATION = "/inbox"
++
++function asRecord(value: unknown): Record<string, unknown> | undefined {
++  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
++}
++
++// The count of this person's waiting cards from the server's answer:
++// its ``mine`` entries that the inbox can open (a usable link), as the
++// inbox's own group counts them. Never throws: anything without a
++// ``mine`` array gives undefined (no control).
++export function booksInboxLinkCount(payload: unknown): number | undefined {
++  const mine = asRecord(payload)?.["mine"]
++  if (!Array.isArray(mine)) return undefined
++  return (mine as unknown[]).filter(
++    (entry) => booksInboxToken(asRecord(entry)?.["link"]) !== undefined,
++  ).length
++}
++
++// The control's words, with the count in the server's own heading form.
++export function booksInboxLinkText(count: number): string {
++  return `Waiting for your OK (${count})`
++}
++
++export type BooksInboxLinkStore = {
++  count: () => number | undefined
++  open: () => void
++  dispose: () => void
++}
++
++export function createBooksInboxLink(input: {
++  fetchBooks?: BooksFetch
++  openInbox?: () => void
++  pollMs?: number
++} = {}): BooksInboxLinkStore {
++  const fetchBooks = input.fetchBooks ?? booksFetch
++  const openInbox = input.openInbox
++  const pollMs = input.pollMs ?? BOOKS_INBOX_POLL_MS
++
++  const [count, setCount] = createSignal<number | undefined>(undefined)
++
++  let disposed = false
++  let seq = 0
++  let pollTimer: ReturnType<typeof setInterval> | undefined
++
++  const dispose = () => {
++    if (disposed) return
++    disposed = true
++    if (pollTimer !== undefined) clearInterval(pollTimer)
++    pollTimer = undefined
++  }
++  onCleanup(dispose)
++
++  // One GET per poll tick, only while this browser holds the books
++  // session's csrf cookie (the rule of the header's session read and
++  // the due-work line's): with none there is no session, and the
++  // header makes no call that the books server must refuse. A 401
++  // hides the control until a later tick answers again (a sign-in in
++  // this browser is picked up on the next tick); a failure keeps the
++  // last count shown.
++  const load = async (): Promise<void> => {
++    if (disposed) return
++    if (booksCsrf() === "") {
++      setCount(undefined)
++      return
++    }
++    const attempt = ++seq
++    const fresh = () => !disposed && attempt === seq
++    let response: Response
++    try {
++      response = await fetchBooks(BOOKS_INBOX_PATH, { method: "GET", headers: { Accept: "application/json" } })
++    } catch {
++      return
++    }
++    if (!fresh()) return
++    if (response.status === 401) {
++      setCount(undefined)
++      return
++    }
++    if (!response.ok) return
++    let payload: unknown
++    try {
++      payload = (await response.json()) as unknown
++    } catch {
++      return
++    }
++    if (!fresh()) return
++    const next = booksInboxLinkCount(payload)
++    if (next !== undefined) setCount(next)
++  }
++
++  pollTimer = setInterval(() => void load(), pollMs)
++  void load()
++
++  const open = (): void => {
++    if (disposed) return
++    openInbox?.()
++  }
++
++  return { count, open, dispose }
++}
+diff --git a/packages/app/src/session/requests/books-inbox.ts b/packages/app/src/session/requests/books-inbox.ts
+index dadee214b7..1b744c20df 100644
+--- a/packages/app/src/session/requests/books-inbox.ts
++++ b/packages/app/src/session/requests/books-inbox.ts
+@@ -6,12 +6,17 @@
+ // from the waiting entry's link in memory only, and a createBooksCard store
+ // (books-card.ts) holds its fetch, draw, answer and poll, so a card looks
+ // and behaves the same in the chat and in the inbox. The list itself polls;
+-// a 401 shows the sign-in card (the card's sign-in line).
++// a 401 shows the sign-in card, leading with the list line.
+ // The token never renders and never reaches a log or an error text: it
+ // lives in closures and in fetch paths only.
+ import { createSignal, onCleanup } from "solid-js"
+ import { booksFetch } from "./books-card"
+-import { booksSignIn, type BooksFetch, type BooksSignIn } from "./books-sign-in"
++import {
++  BOOKS_SIGN_IN_INBOX_LEAD_LINE,
++  booksSignIn,
++  type BooksFetch,
++  type BooksSignIn,
++} from "./books-sign-in"
+ 
+ // While the inbox is open, fetch the waiting list again this often, as
+ // the books server's own waiting page does.
+@@ -138,7 +143,7 @@ export function createBooksInbox(input: {
+     if (response.status === 401) {
+       let again: Response | undefined
+       try {
+-        const ok = await signIn.show(fetchBooks)
++        const ok = await signIn.show(fetchBooks, BOOKS_SIGN_IN_INBOX_LEAD_LINE)
+         if (!fresh() || disposed || stopped) return
+         if (ok) {
+           again = await fetchBooks(BOOKS_INBOX_PATH, { method: "GET", headers: { Accept: "application/json" } })
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index d339103c18..6e99af8f63 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -1,13 +1,18 @@
+ import { erpclawNoteSignIn } from "./erpclaw-own-app"
+ 
+ export type BooksFetch = (path: string, init?: RequestInit) => Promise<Response>
+-export type BooksSignIn = { show(fetchBooks: BooksFetch): Promise<boolean>; signOut(fetchBooks: BooksFetch): Promise<void> }
++export type BooksSignIn = {
++  show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean>
++  signOut(fetchBooks: BooksFetch): Promise<void>
++}
+ 
+ // ERPClaw: plain texts for the person. The sign-in card
+ // never shows a raw key, and never says which part of a sign-in was wrong.
+-// Every opener of this card is a card's books call (the card store, and
+-// the inbox), so its lead line is that call's 401 line.
++// Its lead line is the opener call's 401 line: the card sentence by
++// default, and an opener whose call only read a list (the inbox) gives
++// its own lead line instead.
+ export const BOOKS_SIGN_IN_LEAD_LINE = "Sign in to answer this card. Your task is still here."
++export const BOOKS_SIGN_IN_INBOX_LEAD_LINE = "Sign in to see the cards that wait for you."
+ export const BOOKS_SIGN_IN_INVALID_LINE =
+   "That name or code does not work. Check it, or ask for a new code. This is your books sign-in code, not your chat password."
+ export const BOOKS_SIGN_IN_FAILED_LINE = "Unable to sign in. Please try again."
+@@ -114,7 +119,7 @@ function signedIn(name: string, fetchBooks: BooksFetch) {
+   document.body.append(status)
+ }
+ 
+-function show(fetchBooks: BooksFetch): Promise<boolean> {
++function show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean> {
+   if (active) return active
+   status?.remove()
+   status = undefined
+@@ -130,7 +135,8 @@ function show(fetchBooks: BooksFetch): Promise<boolean> {
+     const title = document.createElement("h2")
+     title.textContent = "Sign in to books"
+     const lead = document.createElement("p")
+-    lead.textContent = BOOKS_SIGN_IN_LEAD_LINE
++    lead.textContent =
++      typeof leadLine === "string" && leadLine !== "" ? leadLine : BOOKS_SIGN_IN_LEAD_LINE
+     const nameLabel = document.createElement("label")
+     nameLabel.textContent = "Name"
+     const name = document.createElement("input")
+diff --git a/packages/app/src/shell/titlebar/titlebar.tsx b/packages/app/src/shell/titlebar/titlebar.tsx
+index d8517ef35a..30b5d90cac 100644
+--- a/packages/app/src/shell/titlebar/titlebar.tsx
++++ b/packages/app/src/shell/titlebar/titlebar.tsx
+@@ -43,6 +43,7 @@ import { TitlebarItems, useTitlebarItems } from "@/runtime/plugin/titlebar-items
+ import { createRouteTabSync } from "./route-sync"
+ import { createNewSessionWait } from "./erpclaw-new-session-wait"
+ import { ErpclawBooksChip, ErpclawBrand } from "./erpclaw-books-chip"
++import { BooksInboxLink } from "@/session/requests/books-inbox-link-control"
+ import {
+   INITIAL_MOBILE_TABS_STATE,
+   selectMobileTabsOpen,
+@@ -909,6 +910,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+                 <Show when={!mobile()}>
+                   <div class="flex-1" />
+                 </Show>
++                {/* ERPClaw: the inbox control with this person's waiting count, beside the books chip. */}
++                <BooksInboxLink />
+                 {/* ERPClaw: the books session (signed in as, Sign out) in the header; the help card. */}
+                 <ErpclawBooksChip />
+                 <Show when={!props.verticalTabs}>

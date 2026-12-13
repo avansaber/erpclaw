@@ -80,6 +80,7 @@ def _routes(token: str) -> list[tuple[str, str, object]]:
             ("GET", "/api/waiting", None),
             ("GET", f"/a/{token}", None),
             ("GET", f"/api/cards/{token}", None),
+            ("GET", f"/api/cards/{token}/photo", None),
             ("POST", f"/api/cards/{token}/yes", {"version": 1}),
             ("POST", f"/api/cards/{token}/no", {"version": 1}),
             ("POST", f"/api/cards/{token}/change", {"note": "make it 3", "version": 1}),
@@ -169,6 +170,8 @@ def test_open_mode_with_the_token_answers_every_page_route(engine):
         status, _, payload = await get(f"/api/cards/{yes_token}")
         assert status == 200
         version = json.loads(payload)["version"]
+        status, _, payload = await get(f"/api/cards/{yes_token}/photo")
+        assert status == 404  # an invoice card shows no photo
         status, _, payload = await post(f"/api/cards/{yes_token}/yes",
                                         {"version": version})
         assert status == 200

@@ -67,7 +67,6 @@ class Entry:
     target: str | None = None  # the contract or metric name an installed entry runs
     reply: str = ""  # an unsupported entry's fixed reply, for these books; a planned area's own answer, if any
     instead_of: tuple[str, ...] = ()  # a planned area's: the operations it answers in place of, when its words are said
-    except_phrases: tuple[str, ...] = ()  # supported phrases belonging to a separate, as yet unregistered scope
     unresolved_area: Entry | None = None  # area to use when a bound planned operation was not picked
     except_exact_phrases: tuple[str, ...] = ()
     matched: tuple[str, ...] = field(default=(), compare=False)
@@ -137,11 +136,6 @@ def _unsupported_reply(u: Unsupported, enabled: set[str]) -> str:
 
 def _planned_data() -> dict:
     data = json.loads(PLANNED.read_text())
-    policy = data.get("none_refusal") if isinstance(data, dict) else None
-    if (not isinstance(policy, dict) or
-            any(type(policy.get(key)) is not int or policy[key] < minimum
-                for key, minimum in (("min_gap", 1), ("min_ratio", 1)))):
-        raise ValueError("catalogue none_refusal requires positive integer min_gap and min_ratio")
     if not isinstance(data.get("entries"), list):
         raise ValueError("catalogue entries must be a list")
     return data
@@ -178,7 +172,6 @@ def catalogue(conn: Connection) -> list[Entry]:
             continue  # delivered by plugins installed in these books
         out.append(Entry(a["id"], "area", a["name"], a["name"], "planned", wave=a["wave"],
                          reply=(say("customer_count_reply") if a["id"] == "planned.customer_counts" else a.get("reply", "")), instead_of=tuple(a.get("instead_of", ())),
-                         except_phrases=tuple(a.get("except_phrases", ())),
                          except_exact_phrases=tuple(a.get("except_exact_phrases", ()))))
     count = _planned_data()["customer_count"] if "customer_count" in _planned_data() else None
     if count:

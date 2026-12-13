@@ -19,7 +19,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
-from erpclaw_core import ledger, masters
+from erpclaw_core import accounts, ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.money import MINOR_UNITS, MoneyError, canonical, fmt_qty, quantize, to_amount
@@ -468,7 +468,7 @@ class Move:
 
 def _apply(p: Pair, mv: Move) -> None:
     """Move the pair's running state by one movement, so the next line of the same voucher sees it."""
-    sign = 1 if mv.direction in ("in", "adj") else -1
+    sign = 1 if mv.direction == "in" or (mv.direction == "adj" and mv.reverses is None) else -1
     p.qty += sign * mv.qty
     p.value += sign * mv.value
     mv.qty_after, mv.value_after = p.qty, p.value
@@ -775,7 +775,7 @@ def ledger_lines(ctx: Ctx, moves: list[Move], *, srnb: bool = False,
     for mv in moves:
         if mv.value == 0:
             continue
-        sign = 1 if mv.direction in ("in", "adj") else -1
+        sign = 1 if mv.direction == "in" or (mv.direction == "adj" and mv.reverses is None) else -1
         net[mv.pair.account] = net.get(mv.pair.account, ZERO) + sign * mv.value
         if inventory_only:
             continue
@@ -1943,9 +1943,13 @@ def preview_reverse(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date:
     _require_delivery_reversal(ctx, voucher_type, voucher_id)
     moves = _reverse_moves(ctx, voucher_type, voucher_id, reversal_date, lock=False)
     pairs = {id(mv.pair): mv.pair for mv in moves}.values()
-    return {"mirror_entries": [_mirror_entry(mv, ctx) for mv in moves],
-            "contribution": _contribution(ctx, moves),
-            "read_set": sorted({("stock_head", p.head["id"]) for p in pairs})}
+    out: dict = {"mirror_entries": [_mirror_entry(mv, ctx) for mv in moves],
+                 "contribution": _contribution(ctx, moves),
+                 "read_set": sorted({("stock_head", p.head["id"]) for p in pairs})}
+    rows = [{"label": "Bins", "value": said} for said in bins_words(ctx, moves)]
+    if rows:
+        out["card_rows"] = rows
+    return out
 
 
 def reverse_movements(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: date, reversal_type: str,
@@ -2159,6 +2163,37 @@ def add_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, 
             "ledger_lines": out, "entry_ids": ids}
 
 
+def take_back_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, *,
+                    trusted: Trusted | None = None) -> dict:
+    """Take back the value a voucher's value entries added: for each live value entry, a mirror with no
+    quantity, the same value and the same receipt entry, that reverses it. The head's value falls by it, and
+    under FIFO the receipt group no longer counts either entry. The inventory credits alone, contributed as
+    the reversal of the voucher; its owner reverses its own posting (`ledger.reverse`)."""
+    authorize(ctx, trusted, "take_back_value")
+    e = t.entry
+    rows = [dict(r) for r in ctx.conn.execute(select(e).where(
+        e.c.company_id == ctx.company_id, e.c.voucher_type == voucher_type, e.c.voucher_id == voucher_id,
+        e.c.direction == "adj", e.c.reverses_entry_id.is_(None)).order_by(e.c.line_no)).mappings()]
+    taken = set(ctx.conn.execute(select(e.c.reverses_entry_id).where(
+        e.c.reverses_entry_id.in_([r["id"] for r in rows]))).scalars()) if rows else set()
+    live = [r for r in rows if r["id"] not in taken]
+    if not live:
+        raise Refusal("That document added no stock value to take back.", "nothing_to_reverse")
+    pairs: dict = {}
+    moves = []
+    for n, r in enumerate(live, 1):
+        p = _pair(ctx, pairs, r["item_id"], r["warehouse_id"], posting_date, lock=True)
+        mv = Move(p, "adj", ZERO, r["value"], n, against=r["against_entry_id"], reverses=r["id"], original=r)
+        _apply(p, mv)
+        moves.append(mv)
+    check_fresh(ctx, list(pairs.values()), [("stock_ledger_entry", r["id"]) for r in live], trusted=trusted)
+    out = ledger_lines(ctx, moves, inventory_only=True)
+    reversal_type = voucher_type + ":reversal"
+    ids = [_entry_id(ctx, mv, posting_date, reversal_type, voucher_id) for mv in moves]
+    contribute(ctx, ("reversal", voucher_type, voucher_id, reversal_type, voucher_id), lines_net(out), trusted)
+    return {"ledger_lines": out, "entry_ids": ids}
+
+
 def _receipt_lines_newest_first(ctx: Ctx, item_id: str, warehouse_id: str):
     """Every receipt line of the item and warehouse that a value line can name, newest first: an incoming
     entry with no against entry, no mirror, not an opening, count or write-off, and not reversed."""
@@ -2242,7 +2277,8 @@ def verify_stock(ctx: Ctx) -> list[str]:
                                                     e.c.warehouse_id == w["id"]).order_by(e.c.seq)).mappings().all()
             qty = sum([r["qty"] if r["direction"] == "in" else
                        (-r["qty"] if r["direction"] == "out" else ZERO) for r in rows], ZERO)
-            value = sum([r["value"] if r["direction"] in ("in", "adj") else -r["value"]
+            value = sum([r["value"] if r["direction"] == "in" or (
+                r["direction"] == "adj" and r["reverses_entry_id"] is None) else -r["value"]
                          for r in rows], ZERO)
             if [r["seq"] for r in rows] != list(range(1, len(rows) + 1)) or (qty, value) != (h["qty"], h["value"]) \
                     or (rows and rows[-1]["seq"] != h["last_seq"]):
@@ -2250,7 +2286,8 @@ def verify_stock(ctx: Ctx) -> list[str]:
             by_account[w["account_id"]] = by_account.get(w["account_id"], ZERO) + h["value"]
         by_account.setdefault(w["account_id"], ZERO)
     for account, value in by_account.items():
-        balance = ledger.balance(ctx, account, date.max)
+        # the inventory account with every account merged into it
+        balance = sum((ledger.balance(ctx, aid, date.max) for aid in accounts.merged_ids(ctx, account)), ZERO)
         if balance != value:
             problems.append(f"inventory account {account} holds {balance}, its warehouses {value}")
     for r in ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id)).mappings():

@@ -1,0 +1,285 @@
+diff --git a/packages/app/src/composer/selection.ts b/packages/app/src/composer/selection.ts
+index 5f29ec14c5..ea67fdedfb 100644
+--- a/packages/app/src/composer/selection.ts
++++ b/packages/app/src/composer/selection.ts
+@@ -17,6 +17,7 @@ import {
+ } from "@/providers/models/variant"
+ import type { AgentChoices } from "@/providers/models/selection-machine"
+ import { ownModel, ownVariant, ownVariantDefaults } from "@/providers/models/erpclaw-own-model"
++import { hasFirstAgent } from "@/providers/models/erpclaw-first-agent"
+ import { useComposerState } from "./persistence"
+ import { useConfiguredModel } from "@/providers/models/configured"
+ import { useGlobal } from "@/runtime/server/runtime"
+@@ -38,9 +39,15 @@ export function createComposerControls(input: { model?: ModelSelection } = {}) {
+ 
+   const loading = () => {
+     const selection = input.model ?? local.model
++    const agents = data.location.agent.list({ directory: sdk().directory })
+ 
++    // ERPClaw: also not ready while the list holds built-ins only and the chat's one agent is not listed yet
++    // (erpclaw-first-agent.ts): a send then waits for that agent, bounded in composer/submit.ts.
+     return (
+-      !selection.ready() || data.location.agent.list({ directory: sdk().directory }) === undefined || !providers.ready()
++      !selection.ready() ||
++      agents === undefined ||
++      !hasFirstAgent(normalizeAgentList(agents).map((agent) => agent.name)) ||
++      !providers.ready()
+     )
+   }
+ 
+diff --git a/packages/app/src/composer/submit.test.ts b/packages/app/src/composer/submit.test.ts
+index 7e41e28cac..f7ef527e6e 100644
+--- a/packages/app/src/composer/submit.test.ts
++++ b/packages/app/src/composer/submit.test.ts
+@@ -46,7 +46,11 @@ const selection = {
+ function controls(): ComposerControls {
+   return {
+     agents: {
+-      available: [{ name: "build", mode: "primary" }],
++      // ERPClaw: the chat's one agent is listed, so a send is not held for it (erpclaw-first-agent.ts).
++      available: [
++        { name: "erpclaw", mode: "primary" },
++        { name: "build", mode: "primary" },
++      ],
+       options: ["build"],
+       current: "build",
+       visible: true,
+diff --git a/packages/app/src/composer/submit.ts b/packages/app/src/composer/submit.ts
+index fa2ab11f4b..32449ebb41 100644
+--- a/packages/app/src/composer/submit.ts
++++ b/packages/app/src/composer/submit.ts
+@@ -17,6 +17,7 @@ import { getDirectory, getFilename } from "@opencode/util/path"
+ import { setCursorPosition } from "./editor/dom"
+ import { blobDataUrl, resolveBlobUrl } from "@/runtime/persistence/drafts"
+ import type { ModelSelection } from "@/providers/models/selection"
++import { FIRST_AGENT_WAIT_MS, hasFirstAgent } from "@/providers/models/erpclaw-first-agent"
+ import {
+   composerSubmitTarget,
+   createComposerSubmitState,
+@@ -73,6 +74,11 @@ type ComposerSubmitInput = {
+ // The submit lifecycle is `transitionComposerSubmit`; this runs its effects and turns their results into events.
+ export function createComposerSubmit(input: ComposerSubmitInput) {
+   const [state, setState] = createSignal(createComposerSubmitState())
++  // ERPClaw: a held send waits at most FIRST_AGENT_WAIT_MS for the chat's one agent to be listed; after the
++  // bound it goes with the selection as before (erpclaw-first-agent.ts), so the composer never waits for good.
++  const [firstAgentExpired, setFirstAgentExpired] = createSignal(false)
++  let firstAgentTimer: ReturnType<typeof setTimeout> | undefined
++  let firstAgentAttempt = -1
+ 
+   const dispatch = (event: ComposerSubmitEvent) => {
+     const result = transitionComposerSubmit(state(), event)
+@@ -94,7 +100,11 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+     }
+ 
+     if (effect.type === "submit.retry")
+-      return dispatch({ type: "submit", snapshot: snapshot(input, effect.alternate, effect.first), done: effect.done })
++      return dispatch({
++        type: "submit",
++        snapshot: snapshot(input, effect.alternate, effect.first, firstAgentExpired()),
++        done: effect.done,
++      })
+ 
+     if (effect.type === "hold.show") {
+       input.adapter.beforeSubmit?.()
+@@ -240,6 +250,27 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+ 
+     if (current.type !== "held") return
+ 
++    // ERPClaw: start the one bound for this hold; at its end the held send is released with the selection as
++    // before, whether or not the chat's agent has been listed by then.
++    if (firstAgentAttempt !== current.attempt && !firstAgentExpired()) {
++      firstAgentAttempt = current.attempt
++      clearTimeout(firstAgentTimer)
++      firstAgentTimer = setTimeout(() => {
++        setFirstAgentExpired(true)
++        untrack(() => {
++          const held = state()
++
++          if (held.type !== "held" || held.attempt !== current.attempt) return
++          dispatch({
++            type: "hold.loaded",
++            attempt: current.attempt,
++            selection: currentSelection(input, true),
++            commands: input.commands(),
++          })
++        })
++      }, FIRST_AGENT_WAIT_MS)
++    }
++
+     if (!current.shown && JSON.stringify(input.adapter.state.current()) !== current.snapshot.serialized)
+       return untrack(() => dispatch({ type: "hold.changed", attempt: current.attempt }))
+ 
+@@ -254,7 +285,10 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+       )
+   })
+ 
+-  onCleanup(() => dispatch({ type: "unmounted" }))
++  onCleanup(() => {
++    clearTimeout(firstAgentTimer)
++    dispatch({ type: "unmounted" })
++  })
+ 
+   return {
+     state,
+@@ -299,7 +333,7 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+   }
+ }
+ 
+-function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false): SubmitSnapshot {
++function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false, force = false): SubmitSnapshot {
+   const target = input.adapter.state
+   const prompt = clonePrompt(target.current())
+   const text = submissionText(prompt)
+@@ -334,7 +368,7 @@ function snapshot(input: ComposerSubmitInput, alternate: boolean, first = false)
+     alternate,
+     delivery: queueFirst ? "queue" : (input.delivery?.(alternate) ?? "steer"),
+     first: queueFirst,
+-    selection: currentSelection(input),
++    selection: currentSelection(input, force),
+     loading: input.adapter.controls().model.loading,
+     retry: target.retry.current(),
+     id: SessionMessage.ID.create(),
+@@ -518,13 +552,18 @@ function handoffMessage(
+   }
+ }
+ 
+-function currentSelection(input: ComposerSubmitInput): ComposerSelection | undefined {
++function currentSelection(input: ComposerSubmitInput, force = false): ComposerSelection | undefined {
+   const controls = input.adapter.controls()
+   const model = controls.model.selection.current()
+   const agent = controls.agents.current
+ 
+   if (!model || !agent) return
+ 
++  // ERPClaw: while the list holds built-ins only and the chat's one agent is not listed yet, there is no
++  // selection to send (erpclaw-first-agent.ts): the machine holds the send, and `force` is the one release
++  // after FIRST_AGENT_WAIT_MS, which sends with the selection as before.
++  if (!force && !hasFirstAgent(controls.agents.available.map((item) => item.name))) return undefined
++
+   return {
+     agent,
+     model: { modelID: model.id, providerID: model.provider.id },
+diff --git a/packages/app/src/providers/models/agent.ts b/packages/app/src/providers/models/agent.ts
+index f5c76d1469..73b41cf91d 100644
+--- a/packages/app/src/providers/models/agent.ts
++++ b/packages/app/src/providers/models/agent.ts
+@@ -1,7 +1,16 @@
++import { ERPCLAW_FIRST_AGENT } from "./erpclaw-first-agent"
++
+ export function hasCustomAgent(items: Array<{ native?: boolean }>) {
+   return items.some((item) => item.native === false)
+ }
+ 
+ export function resolveAgent<T extends { name: string }>(items: T[], name?: string) {
+-  return items.find((item) => item.name === name) ?? items.find((item) => item.name === "build") ?? items[0]
++  // ERPClaw: with no agent of its own to take, resolve to the chat's one agent when the list holds it
++  // (erpclaw-first-agent.ts), before the pin's built-in default.
++  return (
++    items.find((item) => item.name === name) ??
++    items.find((item) => item.name === ERPCLAW_FIRST_AGENT) ??
++    items.find((item) => item.name === "build") ??
++    items[0]
++  )
+ }
+diff --git a/packages/app/src/providers/models/erpclaw-first-agent.test.ts b/packages/app/src/providers/models/erpclaw-first-agent.test.ts
+new file mode 100644
+index 0000000000..06a278ac79
+--- /dev/null
++++ b/packages/app/src/providers/models/erpclaw-first-agent.test.ts
+@@ -0,0 +1,32 @@
++// ERPClaw: a fresh server's first agent list holds the built-in agents
++// only, so the composer holds its send until the chat's one agent is
++// listed (erpclaw-first-agent.ts).
++import { describe, expect, test } from "bun:test"
++import { ERPCLAW_FIRST_AGENT, FIRST_AGENT_WAIT_MS, firstAgentName, hasFirstAgent } from "./erpclaw-first-agent"
++
++const builtins = ["build", "general", "explore", "compaction"]
++
++describe("hasFirstAgent", () => {
++  test("a list of built-in agents only does not hold the chat's agent, so the send waits", () => {
++    expect(hasFirstAgent(builtins)).toBe(false)
++    expect(hasFirstAgent([])).toBe(false)
++  })
++
++  test("the chat's agent is held whatever its place in the list", () => {
++    expect(hasFirstAgent([ERPCLAW_FIRST_AGENT, ...builtins])).toBe(true)
++    expect(hasFirstAgent([...builtins, ERPCLAW_FIRST_AGENT])).toBe(true)
++  })
++})
++
++describe("firstAgentName", () => {
++  test("names the chat's agent once it is listed, and none while only built-ins are listed", () => {
++    expect(firstAgentName(builtins)).toBeUndefined()
++    expect(firstAgentName([...builtins, ERPCLAW_FIRST_AGENT])).toBe("erpclaw")
++  })
++})
++
++test("the wait is one finite bound of a few seconds, so a hold always ends", () => {
++  expect(Number.isFinite(FIRST_AGENT_WAIT_MS)).toBe(true)
++  expect(FIRST_AGENT_WAIT_MS > 0).toBe(true)
++  expect(FIRST_AGENT_WAIT_MS <= 10000).toBe(true)
++})
+diff --git a/packages/app/src/providers/models/erpclaw-first-agent.ts b/packages/app/src/providers/models/erpclaw-first-agent.ts
+new file mode 100644
+index 0000000000..acf67df171
+--- /dev/null
++++ b/packages/app/src/providers/models/erpclaw-first-agent.ts
+@@ -0,0 +1,30 @@
++// ERPClaw: the chat has one agent, and a fresh server lists it only once
++// its configured agents are ready. Until then the list holds the built-in
++// agents (Build first), and a send that takes its agent from that list
++// names a built-in agent, which the server refuses. So while the one
++// agent is missing from the list, a send is not ready: the composer holds
++// it (composer/submit.ts), and the hold ends after FIRST_AGENT_WAIT_MS at
++// the latest, after which the send goes as before. Once the list holds
++// the agent, it is the default agent of a composer that has no choice of
++// its own (providers/models/selection.tsx, providers/models/agent.ts).
++export const ERPCLAW_FIRST_AGENT = "erpclaw"
++
++/**
++ * How long a send may wait for the one agent to be listed, in
++ * milliseconds. The configured agents of a fresh server are ready within
++ * a few seconds; the bound only ends a hold whose list never gains the
++ * agent, so the composer is never left waiting.
++ */
++export const FIRST_AGENT_WAIT_MS = 5000
++
++/** Whether the agent names of a list hold the chat's one agent. */
++export function hasFirstAgent(names: Iterable<string>): boolean {
++  for (const name of names) if (name === ERPCLAW_FIRST_AGENT) return true
++
++  return false
++}
++
++/** The agent of a composer with no choice of its own: the chat's one agent when the list holds it, else none yet. */
++export function firstAgentName(names: Iterable<string>): string | undefined {
++  return hasFirstAgent(names) ? ERPCLAW_FIRST_AGENT : undefined
++}
+diff --git a/packages/app/src/providers/models/selection.tsx b/packages/app/src/providers/models/selection.tsx
+index 674a6586c5..1530a9bdbf 100644
+--- a/packages/app/src/providers/models/selection.tsx
++++ b/packages/app/src/providers/models/selection.tsx
+@@ -10,6 +10,7 @@ import { Persist, persisted } from "@/runtime/persistence/storage"
+ import { Persistence } from "@/runtime/persistence/schema"
+ import { usePlatform, type Platform } from "@/runtime/platform/platform"
+ import { hasCustomAgent, resolveAgent } from "./agent"
++import { firstAgentName } from "./erpclaw-first-agent"
+ import {
+   createModelSelectionState,
+   editSelection,
+@@ -426,7 +427,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
+       list,
+       visible: agentsVisible,
+       current() {
+-        return pickAgent(scope()?.agent ?? durable()?.agent ?? (agentsVisible() ? list()[0]?.name : "build"))
++        // ERPClaw: with no choice of its own, the default agent is the chat's one agent when the list holds it
++        // (erpclaw-first-agent.ts); while only built-ins are listed the send holds for it instead.
++        return pickAgent(
++          scope()?.agent ??
++            durable()?.agent ??
++            firstAgentName(list().map((item) => item.name)) ??
++            (agentsVisible() ? list()[0]?.name : "build"),
++        )
+       },
+       set(name: string | undefined) {
+         const item = pickAgent(name)

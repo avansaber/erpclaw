@@ -34,7 +34,8 @@ def test_manifest_declares_tables_needs_and_hosts():
         "api.stripe.com", "api-m.paypal.com", "api-m.sandbox.paypal.com"]
     assert manifest.contracts == {"test_payment_keys": "read", "make_pay_link": "write", "check_payments": "read",
                                   "list_provider_results": "read", "list_pay_links": "read", "set_up_payments": "write",
-                                  "post_provider_results": "write"}
+                                  "post_provider_results": "write", "record_hand_paid_refund": "write",
+                                  "close_provider_result": "write", "close_pay_link": "write"}
     assert erpclaw_payments.PLUGIN.kind == "connector"
     assert erpclaw_payments.PLUGIN.title == "Online payments"
     assert "Pay links on invoices" in erpclaw_payments.PLUGIN.adds

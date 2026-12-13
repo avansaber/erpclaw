@@ -108,7 +108,7 @@ def _preflight(conn: Connection) -> dict:
                 and not applied & _branch_ids(p.migrations):
             raise BooksRefused(
                 f"These books have tables for plugin {name}, but their migration history for that "
-                "plugin is missing. An update for existing books is not available yet. "
+                "plugin is missing, so the engine cannot update them. "
                 "Nothing was changed.")
     core_set = set(migrate.core_revisions())
     known_plugin: set[str] = set()

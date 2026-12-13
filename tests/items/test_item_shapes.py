@@ -33,8 +33,11 @@ def test_add_change_and_list_shapes_hold_new_fields():
     assert set(listed) >= {"name_filter", "page", "query"}
     assert listed["query"]["description"] == "Code or name to find."
     assert not _schema("list_items").get("required")
-    for props in (add, change):
+    assert add["name"]["description"] == "The item's name exactly as the owner said it."
+    for tool, props in (("add_item", add), ("change_item", change)):
         for field_name, spec in props.items():
+            if tool == "add_item" and field_name in ("name", "unit", "kind"):
+                continue
             assert "owner" not in spec.get("description", "").lower(), (field_name, spec)
     assert "owner" not in listed["query"].get("description", "").lower()
 

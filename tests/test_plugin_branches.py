@@ -219,5 +219,5 @@ def test_missing_sales_history_refusal_does_not_invent_cause_or_unknown_version(
     with pytest.raises(BooksRefused) as caught:
         check_installed(engine)
     assert str(caught.value) == ("These books have tables for plugin sales, but their migration history for that "
-                                 "plugin is missing. An update for existing books is not available yet. "
+                                 "plugin is missing, so the engine cannot update them. "
                                  "Nothing was changed.")

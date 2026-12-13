@@ -6,8 +6,8 @@ the read renders the same model in the asked form. An order mailed before
 carries the mark "Copy" on every later render; the first mail's PDF is
 rendered before the send, so it carries no mark.
 
-The titles by state, the priced lines and the payment terms line follow
-Odoo's order print; the money block shows subtotal and total, with no
+The document shows a title by state, the priced lines and the payment
+terms line; the money block shows subtotal and total, with no
 paid and no due (the order keeps only its tax total, so no per-rate tax
 rows show). The hub's branding gives the company block.
 """

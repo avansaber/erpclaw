@@ -22,7 +22,7 @@ from conftest import drop_everything, empty_books
 
 def _tests_dir():
     """The folder of recorded trials, or None when the variable is not set."""
-    env = os.environ.get("ERPCLAW_OWNERTESTS")
+    env = os.environ.get("ERPCLAW_ACCEPTANCE_TESTS")
     if env and Path(env).is_dir():
         return Path(env)
     return None

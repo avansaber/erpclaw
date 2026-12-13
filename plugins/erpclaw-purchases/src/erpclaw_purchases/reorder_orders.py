@@ -166,7 +166,7 @@ ORDER_FROM_PROPOSALS = WriteContract(
     "Turn the reorder proposals into submitted purchase orders: one for each warehouse and preferred supplier.",
     OrderFromProposals, preview=preview, commit=commit, read_set=read_set,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
-    moves_money=True, amounts=("total",), planned=None)
+    moves_money=False, amounts=("total",), planned=None)
 
 CONTRACTS = [ORDER_FROM_PROPOSALS]
 

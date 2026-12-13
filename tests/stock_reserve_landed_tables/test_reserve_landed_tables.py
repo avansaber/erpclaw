@@ -276,4 +276,4 @@ def test_new_table_policies_uniques_and_company_keys():
     assert uniques(t.reservation_use) >= {("entry_id",)}
     assert uniques(t.reservation_release) >= {("operation_key",)}
     assert uniques(t.landed_cost) >= {("company_id", "number"), ("operation_key",)}
-    assert uniques(t.landed_cost_line) >= {("receipt_entry_id",), ("landed_cost_id", "line_no")}
+    assert uniques(t.landed_cost_line) >= {("receipt_entry_id", "round"), ("landed_cost_id", "line_no")}

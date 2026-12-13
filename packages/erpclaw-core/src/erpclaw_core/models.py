@@ -171,7 +171,9 @@ account = Table(
     Column("parent_id", String(36), nullable=True),
     Column("frozen", Boolean, nullable=False, default=False),
     Column("normal_side", String(6), nullable=False, default=_side_of_root),
+    Column("merged_into_id", String(36), nullable=True),  # the live account a merged (frozen) account points at
     _company_fk(["parent_id"], "account", "fk_account_parent"),
+    _company_fk(["merged_into_id"], "account", "fk_account_merged_into"),
     UniqueConstraint("company_id", "id", name="uq_account_company_id"),
     UniqueConstraint("company_id", "number", name="uq_account_number"),
     CheckConstraint("root_type in ('asset','liability','equity','income','expense')", name="ck_root_type"),
@@ -608,10 +610,13 @@ approval = Table(  # the card: bound by its digest to everything it was built fr
     Column("approver_grants_version", Integer, nullable=True),
     Column("decision_json", Text, nullable=True),  # what ended it without a commit, returned on a repeat
     Column("request_card_token", String(64), nullable=True),  # the turn's request that made it; never updated
+    # a card parked for another person: it lives the waiting life and stays outside its conversation's one
+    # pending card; set when the card is made, never updated
+    Column("parked", Boolean, nullable=False, default=False, server_default=text("false")),
     CheckConstraint("status in (" + ", ".join(repr(x) for x in CARD_STATUS) + ")", name="ck_approval_status"),
     UniqueConstraint("operation_key", name="uq_approval_operation_key"),
     Index("uq_approval_one_pending", "conversation_id", unique=True,  # one pending card per conversation
-          postgresql_where=text("status = 'pending' AND conversation_id IS NOT NULL")),
+          postgresql_where=text("status = 'pending' AND conversation_id IS NOT NULL AND NOT parked")),
 )
 
 conversation_fence = Table(  # which turn of a conversation may make or approve a card
@@ -838,8 +843,10 @@ RUNTIME = {
                                             "status", "time_zone", "address_line1", "address_line2", "city",
                                             "postcode", "country", "email", "phone", "tax_number",
                                             "logo_sha256", "logo_media_type")),
-    # an account's role is set by the change_account card; nothing else of an account is updated
-    "account": Runtime(insert=True, update=("account_type",)),
+    # change_account sets an account's role, name, number, parent and archive flag (frozen); merge_accounts
+    # sets the source frozen and points it at its target
+    "account": Runtime(insert=True, update=("account_type", "name", "number", "parent_id", "frozen",
+                                            "merged_into_id")),
     "party": Runtime(insert=True, update=("name", "email", "city", "city_key", "code", "phone", "tax_number",
                                           "currency", "payment_days", "on_hold", "hold_until")),
     "item": Runtime(insert=True, update=("kind", "name", "unit", "purchase_unit", "sales_unit", "code", "status",

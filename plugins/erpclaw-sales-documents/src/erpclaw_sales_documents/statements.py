@@ -1,9 +1,8 @@
 """Customer statement: opening, dated rows, totals and closing for one customer.
 
-Ported from ERPNext Customer Ledger Summary
-(`customer_ledger_summary.py`): each line contributes debit minus credit
-(:282); opening is the sum before from-date (:285-286); buckets are opening,
-invoiced, paid, return and closing (:266-283). This port uses exact decimal
+Each line contributes debit minus credit; opening is the sum before the
+from-date; the buckets are opening, invoiced, paid, return and closing. The
+statement uses exact decimal
 text throughout and reads the sales tables and core's hand opening items.
 
 Two currencies are never added: each document counts in its own
@@ -79,41 +78,55 @@ def _payments(ctx: Ctx, customer_id: str) -> list[dict]:
         pay.c.status == "submitted")).mappings()]
 
 
+def _reversed(ctx: Ctx, voucher_type: str) -> set[str]:
+    """The documents of the type whose posting has a reversal posting: an undone credit note, refund,
+    write-off or discount leaves the statement, as a reversed payment does."""
+    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
+    return set(ctx.conn.execute(select(original.c.voucher_id).join(
+        reversal, (reversal.c.company_id == original.c.company_id)
+        & (reversal.c.reverses_posting_id == original.c.id)).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == voucher_type)).scalars())
+
+
 def _credit_notes(ctx: Ctx, customer_id: str) -> list[dict]:
     note = _table("sales_credit_note")
+    undone = _reversed(ctx, "sales_credit_note")
     return [dict(r) for r in ctx.conn.execute(select(note).where(
         note.c.company_id == ctx.company_id,
-        note.c.customer_id == customer_id)).mappings()]
+        note.c.customer_id == customer_id)).mappings() if r["id"] not in undone]
 
 
 def _refunds(ctx: Ctx, customer_id: str) -> list[dict]:
     ref = _table("sales_refund")
+    undone = _reversed(ctx, "sales_refund")
     return [dict(r) for r in ctx.conn.execute(select(ref).where(
         ref.c.company_id == ctx.company_id, ref.c.customer_id == customer_id,
-        ref.c.status == "submitted")).mappings()]
+        ref.c.status == "submitted")).mappings() if r["id"] not in undone]
 
 
 def _writeoffs(ctx: Ctx, customer_id: str) -> list[dict]:
     """Write-offs for the customer's invoices, each with its invoice's number."""
     wo, inv = _table("sales_write_off"), _table("sales_invoice")
+    undone = _reversed(ctx, "sales_write_off")
     rows = ctx.conn.execute(select(
-        wo.c.posting_date, wo.c.amount, wo.c.currency, inv.c.number.label("number"))
+        wo.c.id, wo.c.posting_date, wo.c.amount, wo.c.currency, inv.c.number.label("number"))
         .join(inv, inv.c.id == wo.c.invoice_id)
         .where(wo.c.company_id == ctx.company_id,
                inv.c.customer_id == customer_id)).mappings().all()
-    return [dict(r) for r in rows]
+    return [{k: v for k, v in r.items() if k != "id"} for r in rows if r["id"] not in undone]
 
 
 def _discounts(ctx: Ctx, customer_id: str) -> list[dict]:
     """Discounts granted after submit on the customer's invoices, each with its
-    invoice's number. A discounted invoice cannot be cancelled, so each row stands."""
+    invoice's number. An undone discount leaves the statement, as an undone write-off does."""
     disc, inv = _table("sales_invoice_discount"), _table("sales_invoice")
+    undone = _reversed(ctx, "sales_discount")
     rows = ctx.conn.execute(select(
-        disc.c.posting_date, disc.c.amount, disc.c.currency, inv.c.number.label("number"))
+        disc.c.id, disc.c.posting_date, disc.c.amount, disc.c.currency, inv.c.number.label("number"))
         .join(inv, inv.c.id == disc.c.invoice_id)
         .where(disc.c.company_id == ctx.company_id,
                inv.c.customer_id == customer_id)).mappings().all()
-    return [dict(r) for r in rows]
+    return [{k: v for k, v in r.items() if k != "id"} for r in rows if r["id"] not in undone]
 
 
 def _openings(ctx: Ctx, customer_id: str) -> list[dict]:

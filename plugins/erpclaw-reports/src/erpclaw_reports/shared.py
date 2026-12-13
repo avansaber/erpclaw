@@ -6,7 +6,9 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from erpclaw_core import masters
 from erpclaw_core import models as m
+from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.ledger import CLOSING
 from erpclaw_core.periods import Period, fiscal_year_bounds, fiscal_year_of, period_for
@@ -40,7 +42,21 @@ def resolve_as_of(ctx: Ctx, inp) -> tuple[date, bool]:
     return target, False
 
 
+def is_merged(account) -> bool:
+    """True for an account merged into another (it points at the account that counts its lines)."""
+    return bool(account.get("merged_into_id"))
+
+
+def load_all_accounts(ctx: Ctx) -> list[dict]:
+    """Every account of the company, merged ones included, by number."""
+    q = select(m.account).where(
+        m.account.c.company_id == ctx.company_id).order_by(m.account.c.number)
+    return [dict(r) for r in ctx.conn.execute(q).mappings()]
+
+
 def load_accounts(ctx: Ctx, roots) -> list[dict]:
+    """The accounts a report shows rows for: every account of the given roots (all roots for None) except a
+    merged one, whose lines count on its target. An archived account that is not merged stays."""
     if roots is None:
         q = select(m.account).where(
             m.account.c.company_id == ctx.company_id).order_by(m.account.c.number)
@@ -51,7 +67,57 @@ def load_accounts(ctx: Ctx, roots) -> list[dict]:
         q = select(m.account).where(
             m.account.c.company_id == ctx.company_id,
             m.account.c.root_type.in_(roots)).order_by(m.account.c.number)
-    return [dict(r) for r in ctx.conn.execute(q).mappings()]
+    rows = [dict(r) for r in ctx.conn.execute(q).mappings()]
+    return [a for a in rows if not is_merged(a)]
+
+
+def merge_targets(ctx: Ctx) -> dict:
+    """Each merged account id to the id of the live account it finally ends on (A into B, then B into C: A
+    and B both map to C). The chain is followed by `accounts.merged_ids`, called once for each live account
+    that a merged account points at."""
+    pointed = set(ctx.conn.execute(select(m.account.c.merged_into_id).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.merged_into_id.is_not(None))).scalars())
+    if not pointed:
+        return {}
+    live = set(ctx.conn.execute(select(m.account.c.id).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.id.in_(sorted(pointed)),
+        m.account.c.merged_into_id.is_(None))).scalars())
+    return {source: final for final in sorted(live) for source in merged_ids(ctx, final) if source != final}
+
+
+def with_merged(ids, targets: dict) -> list:
+    """The given ids, then every merged account that ends on one of them: the ids a sum reads before it keys
+    each line by `targets`."""
+    given = list(ids)
+    if not targets:
+        return given
+    wanted = set(given)
+    extra = sorted(src for src, dst in targets.items() if dst in wanted)
+    return given + [src for src in extra if src not in wanted]
+
+
+def merge_line(source: dict, target: dict) -> str:
+    """The text line a report adds when the account it was asked for is merged."""
+    return f"{source['number']} {source['name']} is merged into {target['number']} {target['name']}."
+
+
+def resolve_account(ctx: Ctx, said: str) -> tuple[dict, dict | None]:
+    """The account named by number or name over every account, merged ones included.
+
+    A merged account resolves to the account it finally ends on; the second
+    value is the merged account itself, else None."""
+    rows = load_all_accounts(ctx)
+    numbered = [a for a in rows if said == a["number"] or masters._norm(said) ==
+                masters._norm(f"{a['number']} {a['name']}")]
+    picked = numbered[0] if len(numbered) == 1 else masters._match(rows, said, "account")
+    if not is_merged(picked):
+        return picked, None
+    final_id = merge_targets(ctx).get(picked["id"])
+    by_id = {a["id"]: a for a in rows}
+    final = by_id.get(final_id) if final_id else None
+    if final is None or final["id"] == picked["id"]:
+        return picked, None
+    return final, picked
 
 
 def depths(accounts) -> dict:
@@ -75,21 +141,28 @@ def depths(accounts) -> dict:
 
 
 def leaf_sums(ctx: Ctx, ids, start, end, exclude_closing=True) -> dict:
+    """Debit and credit sums for the given ids over the dates. Lines of a merged account count on the account
+    it ends on, so a merged account's history stays in every total."""
     ids = list(ids)
     if not ids:
         return {}
+    targets = merge_targets(ctx)
+    read_ids = with_merged(ids, targets)
     le, p = m.ledger_entry, m.posting
     q = (select(le.c.account_id, le.c.functional_debit, le.c.functional_credit,
                 p.c.voucher_type)
          .join(p, p.c.id == le.c.posting_id)
-         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(ids),
+         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
                 p.c.posting_date >= start, p.c.posting_date <= end))
     out: dict[str, tuple[Decimal, Decimal]] = {aid: (ZERO, ZERO) for aid in ids}
     for row in ctx.conn.execute(q).all():
         if exclude_closing and row.voucher_type == CLOSING:
             continue
-        debit, credit = out[row.account_id]
-        out[row.account_id] = (debit + row.functional_debit, credit + row.functional_credit)
+        key = targets.get(row.account_id, row.account_id)
+        if key not in out:
+            continue
+        debit, credit = out[key]
+        out[key] = (debit + row.functional_debit, credit + row.functional_credit)
     return out
 
 

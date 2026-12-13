@@ -74,6 +74,10 @@ class OnHandOut(ServiceModel):
     read_set: list[list[str]]
 
 
+class StockItemsOut(ServiceModel):
+    items: list[str]
+
+
 class ChooseIn(ServiceModel):
     item: str
     qty: str
@@ -217,10 +221,11 @@ class Net(ServiceModel):
     currency: str
 
 
-class PreviewReverseOut(ServiceModel):
+class PreviewReverseOut(Omitting):
     mirror_entries: list[Mirror]
     contribution: list[Net]
     read_set: list[list[str]]
+    card_rows: list[CardRow] | None = None
 
 
 class ReverseOut(ServiceModel):
@@ -364,6 +369,16 @@ def _warehouse_row(row: dict) -> dict:
             "company_default": row["is_default"]}
 
 
+def stock_items(ctx, inp: NoInput) -> dict:
+    """The company's stock item ids, in id order: every item the stock plugin keeps on hand."""
+    from sqlalchemy import select
+
+    from .tables import stock_item
+
+    return {"items": list(ctx.conn.execute(select(stock_item.c.item_id).where(
+        stock_item.c.company_id == ctx.company_id).order_by(stock_item.c.item_id)).scalars())}
+
+
 def list_warehouses(ctx, inp: NoInput) -> dict:
     return {"warehouses": [_warehouse_row(row) for row in service.warehouses(ctx)]}
 
@@ -457,6 +472,7 @@ _BASE_SERVICES = [
     Service("preview_opening_stock", "read", OpeningFileInput, OpeningFileOutput, preview_opening_stock_fn),
     Service("make_opening_stock", "write", OpeningFileInput, OpeningFileOutput, make_opening_stock_fn),
     Service("stock_on_hand", "read", ItemIn, OnHandOut, stock_on_hand),
+    Service("stock_items", "read", NoInput, StockItemsOut, stock_items),
     Service("choose_warehouse", "read", ChooseIn, ChooseOut, choose_warehouse),
     Service("preview_issue", "read", IssueIn, PreviewIssueOut, preview_issue),
     Service("issue", "write", IssueIn, IssueOut, issue),

@@ -359,7 +359,8 @@ def _check_engine(manifest: dict) -> None:
     head = core_head()
     if manifest["core_revision"] != head:
         raise BackupRefused(f"the backup is at core revision {manifest['core_revision']}, this engine at {head}; "
-                            "restoring into another engine version is an upgrade, not available yet")
+                            "a backup restores only into an engine at its own core revision, so restore it with "
+                            f"an engine at core revision {manifest['core_revision']}")
     for rec in manifest["plugins"]:
         p = REGISTRY.plugins.get(rec["name"])
         if p is None:
@@ -480,8 +481,31 @@ def _process_identity() -> dict:
     return {"host": socket.gethostname(), "pid": os.getpid(), "started": _process_started(os.getpid())}
 
 
+BOOT_START = "boot:"  # a start read from /proc: "boot:<the boot's id>:<clock ticks after that boot>"
+
+
 def _process_started(pid: int) -> str | None:
-    """The process's start time as `ps` reports it; None when it cannot be told."""
+    """The process's start, as a text that stays the same for the whole life of the process; None when it cannot be
+    told. On Linux it is the boot's id and the start in clock ticks after that boot (/proc), which no change of the
+    clock moves. `ps`'s start time there is not such a text: ps adds those ticks to the boot time, and the kernel
+    works the boot time out from the wall clock, so a step of the clock (a time sync, a machine waking) moves the start
+    time of a process that never stopped. Elsewhere (macOS keeps each process's start time itself) it is `ps`'s."""
+    return _boot_started(pid) or _ps_started(pid)
+
+
+def _boot_started(pid: int) -> str | None:
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    fields = stat.rpartition(")")[2].split()  # the name before it may hold spaces and brackets; field 3 on follows
+    if not boot or len(fields) < 20 or not fields[19].isdigit():
+        return None
+    return f"{BOOT_START}{boot}:{fields[19]}"  # field 22: the start, in clock ticks after boot
+
+
+def _ps_started(pid: int) -> str | None:
     try:
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
@@ -512,9 +536,13 @@ def _alive(identity: dict) -> bool:
     except OSError:
         return True  # exists, not ours to signal: alive
     recorded = identity.get("started") or None  # the PostgreSQL marker writes an unknown start as an empty field
-    started = _process_started(pid)
-    if started is None or recorded is None:
-        return True  # cannot tell, now or when the marker was written: keep it
+    if recorded is None:
+        return True  # unknown when the marker was written: keep it
+    # Read now as it was read then: a marker written by `ps` (another system, or an engine before the /proc read)
+    # is compared with `ps`.
+    started = _boot_started(pid) if recorded.startswith(BOOT_START) else _ps_started(pid)
+    if started is None:
+        return True  # cannot tell now: keep it
     return started == recorded
 
 

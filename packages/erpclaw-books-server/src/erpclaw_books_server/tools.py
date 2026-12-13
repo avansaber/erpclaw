@@ -8,6 +8,7 @@ on the page. The model never gets the card id or the digest.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -15,7 +16,7 @@ from collections.abc import Callable
 from datetime import timedelta
 
 import anyio
-from erpclaw_core import approvals, door, plugins, principals
+from erpclaw_core import approvals, common, door, plugins, principals
 from erpclaw_core.db import read_only
 from erpclaw_core.plugins import REGISTRY
 from mcp.server.elicitation import elicit_url
@@ -25,7 +26,7 @@ from mcp.types import (CallToolResult, ListToolsResult, TextContent, Tool,
                        ToolAnnotations)
 
 from . import areas, cards, held, limits, text
-from .cards import WAITS, Card, CardStore, utcnow
+from .cards import POSTED, WAITS, Card, CardStore, utcnow
 from .kept import KeptSet, loader_on
 from .settings import Settings
 
@@ -35,7 +36,7 @@ STATUS_TOOL = "get_approval_status"
 #: The loader: loads one area of tools into the person's list.
 LOADER_TOOL = "load_tools"
 #: A posted card of one of these actions changes the tools a person is offered.
-CHANGES_TOOLS = frozenset({"set_up_company", "switch_on_plugin"})
+CHANGES_TOOLS = frozenset({"set_up_company", "switch_on_plugin", "switch_off_plugin"})
 SESSION_META_KEY = "ai.opencode/sessionID"
 
 #: How long a tools/call result is kept for a repeated call id: the same
@@ -338,6 +339,41 @@ def route_from_ctx(ctx) -> tuple[str | None, str | None]:
     return route_from_headers(getattr(request, "headers", None))
 
 
+def _books_mark(engine):
+    """A cheap mark of what can change the offered list outside a call here:
+    the record of each plugin (name and status) and whether the set-up is
+    done (the company status, as ``_consent_company`` reads it). None when
+    the books cannot be read."""
+    from erpclaw_core import models as _m
+    from sqlalchemy import select as _select
+
+    try:
+        with read_only(engine) as conn:
+            plugins_mark = tuple(
+                (str(name), str(status))
+                for name, status in conn.execute(
+                    _select(_m.plugin_install.c.name, _m.plugin_install.c.status)
+                    .order_by(_m.plugin_install.c.name)).all())
+            try:
+                ctx = common.company_ctx(conn)
+                status = conn.execute(_select(_m.company.c.status).where(
+                    _m.company.c.id == ctx.company_id)).scalar_one()
+            except Exception:
+                status = None
+            return (status, plugins_mark)
+    except Exception:
+        return None
+
+
+def _list_digest(tools) -> str:
+    """A digest of the whole offered list: each tool's name, description and
+    input schema, in order. Two lists with the same digest offer the same."""
+    payload = [{"name": tool.name, "description": tool.description,
+                "input_schema": tool.input_schema} for tool in tools]
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def _consent_company(engine) -> tuple[str | None, bool]:
     """The company id and whether its setup is done, for the consent check.
 
@@ -515,41 +551,12 @@ def held_field_result(words: str) -> CallToolResult:
         is_error=True)
 
 
-def held_field_named(name: str, arguments) -> str | None:
-    """The words of the first held field of the tool that the call's
-    arguments name, in the list's order; None when it names none."""
-    fields = held.held_fields().get(name)
-    if not fields or not isinstance(arguments, dict):
-        return None
-    return next((words for field, words in fields.items() if field in arguments), None)
-
-
-def without_fields(entry: dict, fields) -> dict:
-    """A copy of a door's tool entry whose input offers none of ``fields``;
-    the entry itself when there is none to leave out. The door's entry is
-    never changed."""
-    if not fields:
-        return entry
-    function = entry["function"]
-    parameters = dict(function.get("parameters") or {})
-    parameters["properties"] = {key: value for key, value
-                                in (parameters.get("properties") or {}).items()
-                                if key not in fields}
-    if "required" in parameters:
-        required = [key for key in parameters["required"] if key not in fields]
-        if required:
-            parameters["required"] = required
-        else:
-            del parameters["required"]
-    return {**entry, "function": {**function, "parameters": parameters}}
-
-
 def not_held(entries: list[dict]) -> list[dict]:
     """The door's tool entries less the tools this release holds, each
     kept entry less the fields this release holds (a copy)."""
     held_now = held.held_tools()
     fields = held.held_fields()
-    return [without_fields(entry, fields.get(entry["function"]["name"]))
+    return [held.without_fields(entry, fields.get(entry["function"]["name"]))
             for entry in entries if entry["function"]["name"] not in held_now]
 
 
@@ -718,6 +725,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
     locks: dict[str, asyncio.Lock] = {}  # by conversation_key: one person's conversation
     relisted: dict[str, asyncio.Event] = {}  # by person: the chat program asked for the tools again
     seen_grants: dict[str, object] = {}  # by person: grants_version when the tools were last listed
+    seen_books: dict[str, object] = {}  # by person: the books mark when the tools were last listed
+    seen_lists: dict[str, str] = {}  # by person: a digest of the list last given
     # by person: the loaded areas (None: the loader is off, or an allow list is set)
     if not loader_on(settings):
         kept = None
@@ -828,17 +837,17 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         pending = {area: tools for area, tools in grouped.items() if area not in loaded}
         return grouped, pending
 
-    async def on_list_tools(ctx, params) -> ListToolsResult:
-        person = resolve(ctx)
+    async def build_offered(person: dict, person_id: str, *, sweep: bool) -> list[Tool]:
+        """The offered list for one person, as ``tools/list`` returns it: the
+        door's entries less the held tools and fields, within the allow list
+        when one is set, with schema "full" or the slim schema. With the
+        loader on: the core and the loaded areas; the others are in its
+        index. The keep rule's sweep runs only when ``sweep`` is set, inside
+        ``tools/list`` and nowhere else."""
         entries = not_held(await anyio.to_thread.run_sync(door.tools, engine, person))
-        person_id = str(person.get("id"))
-        waiting = relisted.get(person_id)
-        if waiting is not None:
-            waiting.set()
-        seen_grants[person_id] = person.get("grants_version")
         allowed = settings.tools
-        # The loader: the core and the loaded areas; the others are in its index.
-        view = loader_view(person_id, [entry["function"]["name"] for entry in entries], sweep=True)
+        view = loader_view(person_id, [entry["function"]["name"] for entry in entries],
+                           sweep=sweep)
         pending = view[1] if view is not None else {}
         found = []
         for entry in entries:
@@ -859,6 +868,22 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         if pending:
             found.append(loader_tool_def(
                 [areas.index_line(area, tools) for area, tools in pending.items()], list(pending)))
+        return found
+
+    async def on_list_tools(ctx, params) -> ListToolsResult:
+        person = resolve(ctx)
+        person_id = str(person.get("id"))
+        # The books mark first: a change between this read and the list build
+        # is in the list, or moves the mark for the next call.
+        mark = await anyio.to_thread.run_sync(_books_mark, engine)
+        found = await build_offered(person, person_id, sweep=True)
+        waiting = relisted.get(person_id)
+        if waiting is not None:
+            waiting.set()
+        seen_grants[person_id] = person.get("grants_version")
+        if mark is not None:
+            seen_books[person_id] = mark
+        seen_lists[person_id] = _list_digest(found)
         return ListToolsResult(tools=found)
 
     async def load_area(ctx, person: dict, person_id: str, arguments: dict) -> CallToolResult:
@@ -913,9 +938,11 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         one. When this person may approve it and the chat side announced URL
         requests (with link requests on), the card goes through the link
         request like any other card, and the tool call waits for the answer
-        on the page. Else the answer is ``card_waits`` at once: "you" with
-        the link when this person may approve it, else "another person" with
-        no link.
+        on the page. A Yes on the page in this same call ends the gate with
+        no result, so the call goes on with its own action at once; every
+        other page answer ends the call with that answer's outcome. Else the
+        answer is ``card_waits`` at once: "you" with the link when this
+        person may approve it, else "another person" with no link.
         """
         from erpclaw_core import hosted_consent
 
@@ -978,7 +1005,14 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                     card.action, page_url(settings, card))), card
             # Like any other card: ask the chat side to show the link and wait
             # for the answer on the page. The tool result holds no link.
-            return await wait_with_elicitation(ctx, engine, settings, validity, card), card
+            result = await wait_with_elicitation(ctx, engine, settings, validity, card)
+            if card.state == POSTED:
+                # The page said Yes: its answer committed the consent before
+                # the card woke this wait, so the call goes on with its own
+                # action and returns that result alone. Every other answer
+                # keeps the call's end as before.
+                return None
+            return result, card
         finally:
             if acquired:
                 consent_lock.release()
@@ -987,11 +1021,35 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                              conversation_id: str | None, own_conversation: str | None,
                              owner_state: dict) -> tuple[CallToolResult, Card | None]:
         """One tools/call with a fresh call id: the behaviour as before."""
-        if person_id in seen_grants and seen_grants[person_id] != person.get("grants_version"):
+        rights_changed = (person_id in seen_grants
+                          and seen_grants[person_id] != person.get("grants_version"))
+        if rights_changed:
             # Rights change outside the server; the offered list already
             # differs, so tell the chat program before this call's result.
             seen_grants[person_id] = person.get("grants_version")
-            await send_list_changed(ctx, person, "rights change")
+        reason: str | None = None
+        if person_id in seen_books:
+            # A card answered on a page after its call ended can switch on a
+            # plugin or finish the set-up with no call of this person in
+            # between. When the books mark moved since the list last given,
+            # build the list now and tell the chat program only when it
+            # differs from the list last given. One notice per call, also
+            # when a rights change is seen with it.
+            try:
+                mark = await anyio.to_thread.run_sync(_books_mark, engine)
+                if mark is not None and mark != seen_books[person_id]:
+                    seen_books[person_id] = mark
+                    found = await build_offered(person, person_id, sweep=False)
+                    if _list_digest(found) != seen_lists.get(person_id):
+                        reason = "books change"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("the books change check failed for %s", name)
+        if reason is None and rights_changed:
+            reason = "rights change"
+        if reason is not None:
+            await send_list_changed(ctx, person, reason)
         if name != STATUS_TOOL and settings.tools is not None and name not in settings.tools:
             try:
                 return ok_result(await nothing_fits_payload(engine, person, name, settings.tools)), None
@@ -1051,7 +1109,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         name = params.name
         if name in held.held_tools():
             return held_result()
-        words = held_field_named(name, params.arguments)
+        words = held.held_field_named(name, params.arguments)
         if words is not None:
             return held_field_result(words)
         arguments = dict(params.arguments or {})

@@ -80,10 +80,10 @@ def test_existing_books_without_self_roots_keep_their_exact_export_order(books, 
                 rows.sort(key=lambda r: (r["company_id"], int(r["seq"])))
             parents = [fk.parent.name for fk in table.foreign_keys
                        if fk.column.table is table and fk.parent.name != "company_id"]
-            # These existing account/reversal chains have at most one parent per row.
-            assert not rows or len(parents) <= 1
+            # An account row names its parent and the account it is merged into; a reversal names one row.
+            assert not rows or len(parents) <= (2 if table.name == "account" else 1)
             if parents:
-                column = parents[0]
+                column = "parent_id" if table.name == "account" else parents[0]
                 assert all(r.get(column) != r["id"] for r in rows)
                 # Move the first out-of-order parent just before its child until no inversion remains.
                 while True:

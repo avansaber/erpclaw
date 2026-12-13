@@ -288,6 +288,20 @@ def _expense_account(ctx: Ctx, bill: dict, charge: Decimal) -> dict:
                   "charge_not_on_bill", bill=bill["number"])
 
 
+def _reversed(landed_cost_id):
+    """The landed cost has a reversal row: its lines no longer hold their receipt lines."""
+    return select(t.landed_cost_reversal.c.id).where(
+        t.landed_cost_reversal.c.landed_cost_id == landed_cost_id).exists()
+
+
+def _round_of(ctx: Ctx, receipt_entry_id: str) -> int:
+    """How many reversed landed costs already covered the receipt entry: the round its next line takes."""
+    line = t.landed_cost_line
+    return len(ctx.conn.execute(select(line.c.id).where(
+        line.c.company_id == ctx.company_id, line.c.receipt_entry_id == receipt_entry_id,
+        _reversed(line.c.landed_cost_id))).all())
+
+
 def _split_bases(lines: list[ReceiptLine], split: str) -> list[Decimal]:
     if split == "by_qty":
         return [row.received for row in lines]
@@ -316,7 +330,8 @@ def plan_landed_cost(ctx: Ctx, inp: AddLandedCost) -> LandedPlan:
         known[row.entry["id"]] = (row.receipt, row.ordinal)
     hit = ctx.conn.execute(select(t.landed_cost_line.c.receipt_entry_id).where(
         t.landed_cost_line.c.company_id == ctx.company_id,
-        t.landed_cost_line.c.receipt_entry_id.in_(list(known)))).first()
+        t.landed_cost_line.c.receipt_entry_id.in_(list(known)),
+        ~_reversed(t.landed_cost_line.c.landed_cost_id))).first()
     if hit is not None:
         number, ordinal = known[hit[0]]
         raise Refusal(f"{number} line {ordinal} already has a landed cost; "
@@ -434,7 +449,8 @@ def commit_landed_cost(ctx: Ctx, inp: AddLandedCost, key: str) -> Result:
             receipt_entry_id=row.entry["id"], item_id=row.entry["item_id"],
             warehouse_id=row.entry["warehouse_id"], currency=ctx.currency,
             received_qty=s.qty_text(row.received), on_hand_qty=s.qty_text(row.on_hand),
-            share=row.share, on_hand_share=row.on_hand_share, sold_share=row.sold_share))
+            share=row.share, on_hand_share=row.on_hand_share, sold_share=row.sold_share,
+            round=_round_of(ctx, row.entry["id"])))
     valued = [{"entry": row.entry["id"], "value": money_text(row.on_hand_share, ctx.currency)}
               for row in plan.lines if row.on_hand_share > 0]
     if valued:
@@ -461,8 +477,10 @@ def _landed_rows(ctx: Ctx) -> list[dict]:
     rows = ctx.conn.execute(select(
         t.landed_cost.c.number.label("voucher"), t.landed_cost_line.c.line_no,
         t.landed_cost_line.c.receipt_entry_id, t.landed_cost_line.c.share,
-        t.landed_cost_line.c.on_hand_share, t.landed_cost_line.c.sold_share).join(
-        t.landed_cost, t.landed_cost.c.id == t.landed_cost_line.c.landed_cost_id).where(
+        t.landed_cost_line.c.on_hand_share, t.landed_cost_line.c.sold_share,
+        t.landed_cost_reversal.c.posting_date.label("reversed_on")).join(
+        t.landed_cost, t.landed_cost.c.id == t.landed_cost_line.c.landed_cost_id).outerjoin(
+        t.landed_cost_reversal, t.landed_cost_reversal.c.landed_cost_id == t.landed_cost.c.id).where(
         t.landed_cost_line.c.company_id == ctx.company_id).order_by(
         t.landed_cost.c.number, t.landed_cost_line.c.line_no)).mappings()
     return [dict(row) for row in rows]
@@ -494,7 +512,10 @@ def run_list_landed_costs(ctx: Ctx, inp: ListLandedCosts) -> Result:
         share = sh.amount(row["share"], "share", of)
         to_stock = sh.amount(row["on_hand_share"], "on_hand_share", of)
         stays = sh.amount(row["sold_share"], "sold_share", of)
-        lines.append(f"{of}: share {share}, {to_stock} to stock, {stays} stays in freight")
+        said = f"{of}: share {share}, {to_stock} to stock, {stays} stays in freight"
+        if row["reversed_on"] is not None:
+            said += f", reversed on {row['reversed_on'].day} {row['reversed_on']:%b %Y}"
+        lines.append(said)
     figures = [figure for row, _ in kept for figure in
                (money_text(row["share"], ctx.currency),
                 money_text(row["on_hand_share"], ctx.currency),
@@ -523,15 +544,18 @@ class LandedCostsOfBillIn(ServiceModel):
 
 class LandedCostsOfBillOut(ServiceModel):
     numbers: list[str]
+    ids: list[str]  # the voucher id each landed cost's posting carries, every one of the bill's
 
 
 def landed_costs_of_bill(ctx: Ctx, inp: LandedCostsOfBillIn) -> dict:
-    """The numbers of this company's landed costs that name the bill, in number order. The bill matches by
-    plain equality with the number each landed cost stored from the purchases plugin's own reading."""
-    found = ctx.conn.execute(select(t.landed_cost.c.number).where(
+    """The numbers of this company's landed costs that name the bill and are not reversed, in number order,
+    and the voucher ids of all its landed costs, reversed or not, in number order. The bill matches by plain
+    equality with the number each landed cost stored from the purchases plugin's own reading."""
+    found = ctx.conn.execute(select(t.landed_cost.c.number, t.landed_cost.c.id,
+                                    _reversed(t.landed_cost.c.id).label("reversed")).where(
         t.landed_cost.c.company_id == ctx.company_id,
-        t.landed_cost.c.bill_number == inp.bill).order_by(t.landed_cost.c.number)).scalars()
-    return {"numbers": list(found)}
+        t.landed_cost.c.bill_number == inp.bill).order_by(t.landed_cost.c.number)).all()
+    return {"numbers": [row.number for row in found if not row.reversed], "ids": [row.id for row in found]}
 
 
 LANDED_COSTS_OF_BILL = Service("landed_costs_of_bill", "read", LandedCostsOfBillIn, LandedCostsOfBillOut,

@@ -1,8 +1,8 @@
 """Files on sales documents: attach, remove, list.
 
-Ported from Frappe File (one row for each link from a file to a document,
-bytes shared by hash), Tryton (files marked "copy to invoice" follow a quote
-conversion) and Odoo (the mail's default files); the core store, the holding
+One row for each link from a file to a document, with the bytes shared by
+hash; files marked "copy to invoice" follow a quote conversion; the mail
+includes the document's files by default. The core store, the holding
 uploads and the mail parts are the core's (`erpclaw_core.attachments`,
 `erpclaw_core.uploads`). Deviations: types by content, the email card includes
 the document's files by default, a file never leaves the books, an upload is

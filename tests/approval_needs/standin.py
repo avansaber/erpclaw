@@ -2,7 +2,8 @@
 
 Tests set `NEXT["needs"]` before they propose; the preview records the
 preparer it saw and states that need. The commit records its preparer too,
-so the path of the preparer id can be seen end to end.
+so the path of the preparer id can be seen end to end. It declares an amount,
+so a plugin may list it in approval_amounts.
 """
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ def _by_key(ctx, key: str):
 
 PLANTED = WriteContract("planted_money", "plantedmoney", "write", "Move planted money.", _In,
                         preview=_preview, commit=_commit, find_by_operation_key=_by_key,
-                        read_set=lambda ctx, inp: [], moves_money=True)
+                        read_set=lambda ctx, inp: [], moves_money=True, amounts=("total",))
 
 
 def reset() -> None:

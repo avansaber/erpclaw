@@ -1,9 +1,8 @@
 """Recurring invoices: schedules, due runs and the batch card.
 
-Ported from Odoo CE `auto_post` for the dates (anchored, no drift; end date
-inclusive; each missed period its own invoice; one check against duplicates)
-and Frappe Auto Repeat for the options (frequencies, submit, email, last day
-of month, pause). Deviations: a card before each made invoice; all missed
+The dates are anchored, with no drift (end date inclusive; each missed period
+its own invoice; one check against duplicates); the options are frequencies,
+submit, email, last day of month and pause. Also: a card before each made invoice; all missed
 runs on one card at once; "end after N invoices"; the schedule keeps its
 own lines.
 
@@ -189,7 +188,7 @@ if "recurring_run_id" not in t.invoice.c:
 from erpclaw_sales.recurring import recurring, recurring_line, run  # noqa: F401,E402,F811
 
 
-# ---------------------------------------------------------------- dates (Odoo anchored, no drift)
+# ---------------------------------------------------------------- dates (anchored, no drift)
 def run_date(start: date, unit: str, interval: int, k: int, month_end: bool = False) -> date:
     """Run k's date (k = 0, 1, 2 ...): start + k x interval, anchored on the
     start, never on run k-1. Months and years keep the start's day, or the
@@ -491,7 +490,8 @@ def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
     """Everything a schedule will store, worked out from the books."""
     start = _create_start(ctx, inp)
     _check_end(inp, start)
-    source = s.find_invoice(ctx, inp.from_invoice) if inp.from_invoice else None
+    source = (s.find_invoice(ctx, inp.from_invoice, field="from_invoice")
+              if inp.from_invoice else None)
     if source is not None:
         if inp.customer:
             cust = find_customer(ctx, inp.customer)
@@ -2016,16 +2016,16 @@ CREATE_CONTRACT = WriteContract(
     "Bill a customer again and again on a schedule.",
     CreateRecurring, preview=preview_create, commit=commit_create,
     find_by_operation_key=create_by_key, read_set=read_set_create, amounts=("total",),
-    # True like a quote (which never posts either): the schedule stores rates and amounts.
-    moves_money=True, no_date_reason={"en": "A schedule posts nothing until its runs are made."})
+    # Like a quote, the schedule stores rates and amounts and posts nothing.
+    moves_money=False, no_date_reason={"en": "A schedule posts nothing until its runs are made."})
 
 CHANGE_CONTRACT = WriteContract(
     "change_recurring_invoice", "sales", "write",
     "Change a recurring invoice's lines, end or options. Runs already made do not change.",
     ChangeRecurring, preview=preview_change, commit=commit_change,
     find_by_operation_key=change_by_key, read_set=read_set_change, amounts=("total",),
-    # True like a quote change: the schedule stores rates and amounts.
-    moves_money=True, no_date_reason={"en": "Changing a schedule posts nothing to the books."})
+    # Like a quote change, the schedule stores rates and amounts and posts nothing.
+    moves_money=False, no_date_reason={"en": "Changing a schedule posts nothing to the books."})
 
 PAUSE_CONTRACT = WriteContract(
     "pause_recurring_invoice", "sales", "write",

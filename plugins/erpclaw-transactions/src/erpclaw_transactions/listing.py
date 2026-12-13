@@ -1,8 +1,7 @@
 """List posted ledger lines with balances, and find one posting line.
 
-`list_transactions` is the read: posting date, seq and line order (ERPNext's
-General Ledger report orders by posting date, account, creation; ours is date,
-seq, line number), an opening balance, one row per line with a running
+`list_transactions` is the read: posting date, seq and line
+number order, an opening balance, one row per line with a running
 balance, and a closing balance. `resolve_posting` and `resolve_line` are the
 shared lookup the recategorize change uses too.
 """
@@ -15,7 +14,7 @@ from decimal import Decimal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import ledger
+from erpclaw_core import accounts, ledger
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal
@@ -272,8 +271,8 @@ def query_lines(ctx: Ctx, *, account_id: str | None, party_id: str | None,
         p.join(e, e.c.posting_id == p.c.id).join(a, a.c.id == e.c.account_id)
         .outerjoin(party, party.c.id == e.c.party_id)).where(
         p.c.company_id == ctx.company_id, p.c.posting_date >= start, p.c.posting_date <= end)
-    if account_id is not None:
-        q = q.where(e.c.account_id == account_id)
+    if account_id is not None:  # the account and every account merged into it
+        q = q.where(e.c.account_id.in_(accounts.merged_ids(ctx, account_id)))
     if party_id is not None:
         q = q.where(e.c.party_id == party_id)
     out = []
@@ -289,12 +288,13 @@ def opening_balance(ctx: Ctx, account_id: str | None, party_id: str | None, star
     """Debit minus credit before the first date, in books money; 0.00 when no account is named."""
     if account_id is None:
         return Decimal("0.00")
+    ids = accounts.merged_ids(ctx, account_id)  # the account and every account merged into it
     if party_id is None:
-        return ledger.balance(ctx, account_id, start - dt.timedelta(days=1))
+        return sum((ledger.balance(ctx, aid, start - dt.timedelta(days=1)) for aid in ids), Decimal("0.00"))
     le, p = m.ledger_entry, m.posting
     rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit).join(
         p, p.c.id == le.c.posting_id).where(
-        le.c.company_id == ctx.company_id, le.c.account_id == account_id,
+        le.c.company_id == ctx.company_id, le.c.account_id.in_(ids),
         le.c.party_id == party_id, p.c.posting_date < start)).all()
     return sum((r.functional_debit - r.functional_credit for r in rows), Decimal("0"))
 

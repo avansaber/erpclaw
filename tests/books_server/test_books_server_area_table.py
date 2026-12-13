@@ -92,7 +92,7 @@ def test_table_has_the_designs_areas_and_tools():
         assert words == found_areas[key][0], key
         size = sum(len(json.dumps(REGISTRY.contracts[tool].tool_schema())) for tool in tools) // 3
         assert size <= AREA_TOKEN_LIMIT, (key, size)
-    assert areas.CORE == ("get_report", "get_metric", "switch_on_plugin", "list_plugins")
+    assert areas.CORE == ("get_report", "get_metric", "switch_on_plugin", "switch_off_plugin", "list_plugins")
     assert not set(placed) & set(areas.CORE)
     unknown = [name for name in [*placed, *areas.CORE] if name not in REGISTRY.contracts]
     assert unknown == [], unknown
