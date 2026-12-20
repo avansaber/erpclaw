@@ -14,7 +14,7 @@ REPORT_NAME = "income_by_customer"
 TITLE = "Income by customer"
 
 ZERO = Decimal("0")
-SALES_OFF_NOTE = "Sales figures are not included: the sales plugin is switched off."
+SALES_OFF_NOTE = "Sales figures are not included: the sales app is switched off."
 
 
 def _when(period) -> str:

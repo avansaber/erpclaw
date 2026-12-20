@@ -120,6 +120,7 @@ def fifo_books(engine, monkeypatch):
 
 
 @pytest.mark.parametrize("exporter", [bk.backup, br.backup], ids=["engine", "reflected"])
+@pytest.mark.postgres_only("created databases")
 def test_m1_backup_and_restore_preserve_fifo_roots_and_children(fifo_books, tmp_path, pg_new, exporter):
     source = tmp_path / "backup"
     exporter(fifo_books, source)

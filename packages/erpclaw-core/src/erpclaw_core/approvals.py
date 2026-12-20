@@ -15,7 +15,7 @@ approve a card: a generation that only grows and a live token, set by
 `activate` under the fence row's lock. A card made with a request token is
 fenced: `propose` and `approve` refuse it unless its token is live. A card that
 ends without a commit keeps its decision, so a repeated approval returns
-the same events and writes nothing.
+the same events, with any key-shaped text removed, and writes nothing.
 
 Approve and commit are one request and one transaction, by an authenticated
 principal holding `approve` and `post`, sending the card's digest. Locks are
@@ -29,16 +29,18 @@ context, in registration order. A refusal from either rolls back the effect
 but not the claim, and the operation outcome, committed or refused (a refusal
 keeps its code, options and data), is written in the same transaction as the
 effect: both exist or neither does. A replay of the same card returns the
-stored outcome. The fence comes before the card in that order: principals,
-the conversation fence, the card, then the rest.
+stored outcome, with any key-shaped text removed. The fence comes before the
+card in that order: principals, the conversation fence, the card, then the
+rest.
 """
 from __future__ import annotations
 
-from . import approval_needs, approval_scope, credentials, repeat_note
+from . import approval_needs, approval_scope, credentials, policy, repeat_note
 
 import hashlib
 import hmac
 import json
+import re
 import secrets
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -47,14 +49,13 @@ from packaging.version import InvalidVersion, Version
 from collections.abc import Callable
 
 from sqlalchemy import select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, Engine
 
-from . import ledger, models as m
+from . import dialect, ledger, models as m, plugin_switch
 from . import principals as pr
-from .common import Ctx, Refusal, audit, company_ctx, new_id, now
-from .contracts import (Contract, Result, amount_dicts, check_amount_names, check_card_amounts, no_date_sentence,
-                        planned_capability, planned_reply)
+from .common import CellRefusal, Ctx, Refusal, audit, company_ctx, new_id, now
+from .contracts import (POLICY_CLASSES, Contract, Result, amount_dicts, check_amount_names, check_card_amounts,
+                        no_date_sentence, planned_capability, planned_reply)
 from .db import metadata, read_only
 from .ledger import _for_share, _for_update
 from .plugin_text import say
@@ -66,6 +67,9 @@ PAYMENT_SWITCH_VERSION = "0.0.3"
 _PAYMENT_SWITCH_CONTRACTS = frozenset({"record_payment", "reverse_payment", "cancel_invoice"})
 
 VALID_FOR = timedelta(minutes=10)
+# The cards whose approval takes the consent lock first, so a consent's commit and its withdrawal of the same route
+# run one after the other, each seeing what the other committed.
+CONSENT_LOCKED = frozenset({"consent_hosted_model", "withdraw_hosted_consent"})
 # A card that waits for another person (its preparer may not approve it) lives as long as a held upload
 # (uploads.HOLD), so a receipt's card never outlives its photo. It is parked in its conversation: no other card
 # and no later turn of that conversation ends it; its answer, its own life or the recheck at approval does.
@@ -234,6 +238,10 @@ def check_date_source(ctx, contract: Contract, inp, source: dict, owner_words: s
         raise bad
 
 
+#: The Company line of a card made while the company is still in setup (the hosted-model consent card).
+PENDING_COMPANY_LINE = "Not set up yet"
+
+
 def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
              principal_id: str | None = None) -> dict:
     """The card the owner sees: the contract's preview, with the company first and the validity footer last,
@@ -242,7 +250,16 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     states what its approver needs, the card keeps it under `needs`, inside the digest."""
     preview = contract.preview(ctx, inp)
     card = preview.card.as_dict()
-    card["lines"] = [["Company", ctx.company_name], *[list(x) for x in card["lines"]]]
+    if (contract.name == "switch_off_plugin"
+            and plugin_switch.books_view_needed(ctx.conn, contract.name, inp.model_dump())):
+        preparer_id = ctx.extra.get("preparer_id")
+        if preparer_id is not None:
+            plugin_switch.require_books_view(ctx.conn, pr.by_id(ctx.conn, preparer_id))
+        card["books_view"] = True
+    # A company still in setup has no name yet: its hosted-model consent card says so (the setup card names the
+    # company it sets up).
+    company = ctx.company_name if ctx.company_name is not None else PENDING_COMPANY_LINE
+    card["lines"] = [["Company", company], *[list(x) for x in card["lines"]]]
     footer = card["footer"]
     card["currency"] = ctx.currency  # the books' functional currency; each amount names its own
     card["amounts"] = [{**a, "index": a["index"] + 1} if a["where"] == "lines" else a for a in card["amounts"]]
@@ -272,6 +289,11 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
                 stated = {**stated, "approvers": sorted(approvers), "waits_for": waits_for}
         if stated is not None:
             card[approval_needs.CARD_KEY] = stated
+    own_class = getattr(preview, "policy_class", None)
+    if own_class is not None:  # beside `needs`, inside the digest: a field made this card ask
+        if own_class not in POLICY_CLASSES:
+            raise RuntimeError(f"the preview of {contract.name} names policy class {own_class!r}")
+        card["policy_class"] = own_class
     # the validity line last: a card that waits for another person names its waiting life. At approval the stored
     # card's own mark decides (`card_parked`), so the recomputed card says what the shown card said.
     parked = ctx.extra.get("card_parked")
@@ -322,15 +344,26 @@ def _gone(status: str, card: dict, default: str | None = None) -> str:
 FRESH = "Something changed since that card was made, so nothing was saved. Here is a fresh card."
 
 
-def _decision(status: str, text: str, refusal: Refusal | None = None, fresh_approval_id: str | None = None) -> str:
+def _display_record(record: dict) -> dict:
+    """A record as stored or replayed: its strings lose any key-shaped text, then each value is screened."""
+    decoded = json.loads(canonical(record))
+    if credentials.check(decoded) is None:
+        return record
+    return credentials.screen(credentials.strip_keys(decoded))
+
+
+def _decision(status: str, text: str, refusal: Refusal | None = None, fresh_approval_id: str | None = None,
+              note: str | None = None) -> str:
     """What ended a card without a commit: a refusal keeps its code, options and complete data (a
     question's field, id and choices with their references), so a repeat restores the question exactly."""
     d = {"status": status, "text": text}
     if refusal is not None:
         d |= refusal_data(refusal)
+    if note:
+        d["note"] = note
     if fresh_approval_id:
         d["fresh_approval_id"] = fresh_approval_id
-    return canonical(d)
+    return canonical({"status": status, **_display_record(d)})
 
 
 def _end(conn: Connection, approval_id: str, status: str, decision: str, unclaim: bool = False) -> bool:
@@ -344,6 +377,29 @@ def _end(conn: Connection, approval_id: str, status: str, decision: str, unclaim
         res = conn.execute(update(a).where(a.c.id == approval_id, a.c.status == "pending").values(
             status=status, decided_at=now(), decision_json=decision))
     return res.rowcount == 1
+
+
+def end_waiting_consent_cards(conn: Connection, company_id: str, route: dict, text: str) -> None:
+    """End the waiting grants for this connection while the withdrawal holds the consent lock."""
+    a = m.approval
+    rows = conn.execute(select(a.c.id, a.c.args_json).where(
+        a.c.company_id == company_id, a.c.contract == "consent_hosted_model", a.c.status == "pending"))
+    for approval_id, args_json in rows:
+        args = json.loads(args_json)
+        if all(args.get(key) == route[key] for key in ("profile_name", "provider", "model_id", "endpoint_host")):
+            _end(conn, approval_id, "superseded", _decision("superseded", text))
+
+
+def _card_rights(action: str, usual: str) -> tuple[str, ...]:
+    if action == "withdraw_hosted_consent":
+        return pr.rights_to_approve("consent_hosted_model")
+    return (usual,)
+
+
+def _lock_consent(conn: Connection, contract: Contract) -> None:
+    if contract.name in CONSENT_LOCKED:
+        dialect.read_committed_isolation(conn)
+        dialect.consent_lock(conn)
 
 
 def _fence_row(conn: Connection, conversation_id: str, *, share: bool, lock: bool = True) -> dict | None:
@@ -389,9 +445,10 @@ def _activate(engine: Engine, conversation_id: str, company_id: str, generation:
         raise ValueError("an activation needs a request token")
     try:
         with engine.begin() as conn:
-            conn.execute(pg_insert(m.conversation_fence).values(
+            conn.execute(dialect.insert_on_conflict_do_nothing(
+                conn, m.conversation_fence, index_elements=["conversation_id"]).values(
                 conversation_id=conversation_id, company_id=company_id, generation=0, live_token=None,
-                updated_at=now()).on_conflict_do_nothing(index_elements=["conversation_id"]))
+                updated_at=now()))
             fence = _fence_row(conn, conversation_id, share=False)
             if fence["company_id"] != company_id:
                 raise Refusal("That conversation belongs to another company.", "fence_company")
@@ -448,14 +505,15 @@ def set_aside(engine: Engine, conversation_id: str, token: str, approval_id: str
                 a["status"] = now_status
         if a["status"] == "pending":
             _end(conn, a["id"], "superseded", _decision("superseded", text, refusal))
-            return Outcome("set_aside", text, a["id"], data={"title": _title(a)})
+            return Outcome("set_aside", credentials.shown_text(text, "card 1"), a["id"], data={"title": _title(a)})
         ended = _ended_text(conn, a)
     return Outcome("replaced_card_ended", ended, approval_id,
                    data={"predecessor": {"approval_id": approval_id, "status": a["status"]}})
 
 
 def _title(card: dict) -> str:
-    return json.loads(card["card_json"]).get("title") or card["contract"].replace("_", " ")
+    title = json.loads(card["card_json"]).get("title") or card["contract"].replace("_", " ")
+    return credentials.shown_text(title, "card 1")
 
 
 def _ended_text(conn: Connection, a: dict) -> str:
@@ -463,11 +521,16 @@ def _ended_text(conn: Connection, a: dict) -> str:
     if a["status"] == "consumed":
         o = conn.execute(select(m.operation_outcome).where(m.operation_outcome.c.key == a["operation_key"])
                          ).mappings().first()
-        r = json.loads(o["result_json"]) if o else {}
+        r = _display_record(json.loads(o["result_json"])) if o else {}
         if o is not None and o["status"] == "committed":
             return f"That card was already approved: {r.get('text') or 'it was saved.'} Your change wasn't applied."
         return f"That card was already approved, and {r.get('text') or 'nothing was saved.'} Your change wasn't applied."
     return f"{_gone(a['status'], a, 'That card can no longer be approved.')} Your change wasn't applied."
+
+
+def _require_person_call() -> None:
+    if approval_scope.running_app() is not None:
+        raise Refusal(say("plugin_boundary_failed"), "forbidden")
 
 
 def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str | None = None,
@@ -483,11 +546,13 @@ def propose(engine: Engine, contract: Contract, args: dict, conversation_id: str
     conversation's fence must hold it live. With `replaces`, the named card must be this conversation's and still
     pending, else no card is made and its outcome is returned; the new card takes the named card's token, if it has
     one, and passes that token's fence. The fence and the named card are checked before the preview. While the company is pending (`init --own-books`),
-    only its setup is accepted."""
+    only setup and hosted-model consent changes are accepted: the consent card may show before setup, so nothing
+    goes to a model's provider before the person approves."""
+    _require_person_call()
     _check_ownership(conversation_id, ownership_check)
     from .core_contracts import SETUP, say as own_books_say
 
-    if contract.name != SETUP:
+    if contract.name != SETUP and contract.name not in CONSENT_LOCKED:
         with read_only(engine) as conn:
             q = select(m.company.c.id).where(m.company.c.status == "pending")
             if conn.execute(q.where(m.company.c.id == company_id) if company_id else q).first() is not None:
@@ -512,17 +577,27 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
     _write_contract(contract)
     if token and conversation_id is None:
         raise ValueError("a request token needs a conversation")
-    inp = contract.input_model.model_validate(args)
-    norm = inp.model_dump(mode="json")
+    with approval_scope._running_as(REGISTRY.contract_plugin[contract.name]):
+        inp = contract.input_model.model_validate(args)
+        norm = inp.model_dump(mode="json")
     credentials.refuse(norm)
     with engine.begin() as conn:
+        _lock_consent(conn, contract)
+        if contract.name == "withdraw_hosted_consent" and not dialect.can_withdraw_consent(conn):
+            from .consent_withdrawal import TEXT as WITHDRAW_TEXT
+
+            raise Refusal(WITHDRAW_TEXT["upgrade"], "upgrade_needed")
         who = principal or _owner(conn)
         ctx = company_ctx(conn, company_id=company_id, business_date=business_date)
         who = pr.by_id(conn, who["id"])
+        if credentials.check(who["name"]):
+            raise Refusal("The preparer of card 1 has a name shaped like a key.", "credential_refused")
         ctx.extra["preparer_id"] = who["id"]
         if waits_on_page:  # the card's footer names the waiting life it is made with
             ctx.extra["card_parked"] = True
-        pr.require(conn, who, ctx.company_id, "draft")
+        pr.require(conn, who, ctx.company_id, *_card_rights(contract.name, "draft"))
+        if plugin_switch.books_view_needed(conn, contract.name, norm):
+            plugin_switch.require_books_view(conn, who)
         ensure_enabled(conn, REGISTRY.contract_plugin[contract.name], contract.name)
         pred_id = replaces or (stale_of or {}).get("id")
         if replaces is not None:
@@ -557,13 +632,19 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
                 text = _ended_text(conn, pred)
                 return Outcome("replaced_card_ended", text, pred["id"],
                                data={"predecessor": {"approval_id": pred["id"], "status": pred["status"]}})
-        if stale_of is not None:  # a fresh card keeps the date source the owner was shown, if the books still agree
-            date_source = _recheck_date_source(ctx, inp, json.loads(stale_of["card_json"]).get("date_source"))
-        elif date_source is not None:
-            check_date_source(ctx, contract, inp, date_source, owner_words)
-        preview = _preview(ctx, contract, inp, date_source, principal_id=who["id"])
+        with approval_scope._running_as(REGISTRY.contract_plugin[contract.name], company_id=ctx.company_id):
+            if stale_of is not None:  # a fresh card keeps the date source the owner was shown, if the books still agree
+                date_source = _recheck_date_source(ctx, inp, json.loads(stale_of["card_json"]).get("date_source"))
+            elif date_source is not None:
+                check_date_source(ctx, contract, inp, date_source, owner_words)
+            if contract.name == "withdraw_hosted_consent":
+                from .consent_withdrawal import bind_selection
+
+                inp = bind_selection(ctx, inp)
+                norm = inp.model_dump(mode="json")
+            preview = _preview(ctx, contract, inp, date_source, principal_id=who["id"])
         approval_needs.check_at_propose(conn, contract.name, preview.get(approval_needs.CARD_KEY))
-        credentials.refuse(preview)
+        credentials.screen(preview, reject=True)
         rs = read_set(conn, contract, ctx, inp)
         new = new_id()
         set_aside = None
@@ -608,7 +689,9 @@ def _propose(engine: Engine, contract: Contract, args: dict, conversation_id: st
                 "policy_version": who["grants_version"], "impl_version": impl_version(contract),
                 "nonce": secrets.token_hex(16), "operation_key": new_id(),
                 "expires_at": now() + life_of(parked)}
-        d = digest(_fields(card, norm, rs, preview))
+        bound = _fields(card, norm, rs, preview)
+        credentials.screen([bound, token], reject=True)
+        d = digest(bound)
         conn.execute(m.approval.insert().values(
             **card, args_json=canonical(norm), read_set_json=canonical(rs), card_json=canonical(preview), digest=d,
             status="pending", created_at=now(), request_card_token=token, parked=parked))
@@ -626,15 +709,19 @@ def card_events(o: Outcome) -> list[dict]:
     """A proposal's events: the notice naming a card it set aside, then its card with
     the card it replaced; a proposal that made no card, what happened instead."""
     if o.card is None:
-        return [{"type": "refused", "code": o.status, "text": o.text}]
+        return [{"type": "refused", "code": credentials.screen(o.status, "card 1"),
+                 "text": credentials.screen(o.text, "card 1")}]
     ev = []
     if o.data.get("set_aside"):
+        title = credentials.screen(o.data["set_aside"].get("title") or "", "card 1")
         ev.append({"type": "notice", "code": "card_set_aside",
-                   "text": f"Your pending card ({o.data['set_aside']['title']}) was set aside; nothing was saved "
+                   "text": f"Your pending card ({title}) was set aside; nothing was saved "
                            "from it."})
-    card = {"type": "card", "approval_id": o.approval_id, "digest": o.digest, "card": o.card}
+    card = {"type": "card", "approval_id": credentials.screen(o.approval_id, "card 1"),
+            "digest": credentials.screen(o.digest, "card 1"),
+            "card": credentials.screen(o.card, "card 1")}
     if o.data.get("replaces"):
-        card["replaces"] = o.data["replaces"]
+        card["replaces"] = credentials.screen(o.data["replaces"], "card 1")
     return [*ev, card]
 
 
@@ -682,12 +769,7 @@ def decline(engine: Engine, approval_id: str, principal: dict | None = None, *,
     if status != "pending":
         return Outcome(status, _gone(status, a, f"That card is {status}."), approval_id)
     with engine.begin() as conn:
-        decision = _decision("declined", GONE["declined"])
-        if note:
-            kept = json.loads(decision)
-            kept["note"] = note
-            decision = canonical(kept)
-        done = _end(conn, approval_id, "declined", decision)
+        done = _end(conn, approval_id, "declined", _decision("declined", GONE["declined"], note=note))
     if not done:
         return Outcome("unknown", "That card is no longer waiting for a decision.", approval_id)
     getattr(engine, "_erpclaw_decision_emit", lambda *args: None)(a["conversation_id"], approval_id, "declined")
@@ -751,11 +833,24 @@ def refusal_data(r: Refusal) -> dict:
     return out
 
 
+def _screened_refusal_data(record: dict) -> dict:
+    """A stored refusal's code, options, data and capability, without their key-shaped text. A code that is not a
+    plain code is left out."""
+    kept = {k: record[k] for k in ("code", "options", "data", "capability") if k in record}
+    code = kept.get("code")
+    if "code" in kept and not (isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_-]*", code)
+                               and not credentials.check(code)):
+        del kept["code"]
+    safe = _display_record(kept)
+    return {k: safe[k] for k in kept if k in safe}
+
+
 def _ended(approval_id: str, r: Refusal) -> Outcome:
     """A card that can no longer be approved as it stands: superseded, nothing saved, the refusal's code, options
     and data kept, so a question reaches the owner as the engine's question."""
-    return Outcome("superseded", f"Something changed since that card was made, so nothing was saved: {r.message}",
-                   approval_id, data=refusal_data(r))
+    text = f"Something changed since that card was made, so nothing was saved: {r.message}"
+    return Outcome("superseded", credentials.shown_text(text, "field 1"), approval_id,
+                   data=_screened_refusal_data(refusal_data(r)))
 
 
 def _end_before_claim(engine: Engine, a, r: Refusal, seen: dict, ownership_check) -> Outcome:
@@ -794,19 +889,28 @@ def approver(ctx: Ctx) -> dict | None:
 
 def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal: dict | None = None,
             actor: str = "owner", *, ownership_check: Callable[[str], bool] | None = None,
-            open_mode: bool = False) -> Outcome:
+            open_mode: bool = False, policy_post: bool = False) -> Outcome:
     """Approve and commit in one transaction. `principal` is the authenticated approver as seen at
     authentication (its grants_version is rechecked under lock); the owner when called in-process.
     `actor` is the approving person's name as the caller saw it; the commit runs as the approving
     person's current name instead (`ctx.actor`), so a rename between sign-in and approval changes
     nothing. In the open mode (`open_mode`) the commit's audit row also carries the mark in its
-    own field of its detail (`open_mode`), in the same transaction."""
+    own field of its detail (`open_mode`), in the same transaction.
+
+    A policy post (`policy_post`, only from the door, for a card it has just made within the owner's limit) takes
+    this same path: the digest, the card's life, the grants versions, the claim, the locks, the recheck and the
+    outcome all stay. It skips only the check of who may approve, so the acting person approves their own routine
+    card even without the approve right. Its audit row carries the policy mark, and its outcome the policy words."""
+    _require_person_call()
     business_date = None
     with read_only(engine) as conn:
         a = _card(conn, approval_id)
         _check_ownership(a["conversation_id"], ownership_check)
         seen = principal or _owner(conn)
-        pr.require(conn, pr.by_id(conn, seen["id"]), a["company_id"], "view")  # before any result is shown
+        viewer = pr.by_id(conn, seen["id"])
+        pr.require(conn, viewer, a["company_id"], *_card_rights(a["contract"], "view"))  # before any result is shown
+        if json.loads(a["card_json"]).get("books_view"):
+            plugin_switch.require_books_view(conn, viewer)
     if not digest_sent or not hmac.compare_digest(str(digest_sent), a["digest"]):
         raise Refusal("That approval does not match the card (its digest differs); nothing was saved.", "digest")
     if a["status"] == "consumed":  # the same card again: the stored outcome, nothing written
@@ -835,17 +939,22 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
     with read_only(engine) as conn:
         business_date = company_ctx(conn, company_id=a["company_id"]).today
     args = json.loads(a["args_json"])
-    credential_match = credentials.check([args, json.loads(a["card_json"])])
-    inp = None if credential_match else contract.input_model.model_validate(args)
-    if inp is not None:
-        credential_match = credentials.check(inp.model_dump(mode="json"))
+    credential_match = credentials.check(args) or credentials.holds_key(json.loads(a["card_json"]))
+    contract_owner = REGISTRY.contract_plugin[contract.name]
+    with approval_scope._running_as(contract_owner, company_id=a["company_id"]):
+        inp = None if credential_match else contract.input_model.model_validate(args)
+        if inp is not None:
+            credential_match = credentials.check(inp.model_dump(mode="json"))
     key = a["operation_key"]
     ended: Refusal | None = None
+    placed: CellRefusal | None = None  # a key in a file's cell, refused with its place
     try:
         with engine.begin() as conn:
-            if contract.name == "consent_hosted_model":
-                conn.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-                conn.exec_driver_sql("SELECT pg_advisory_xact_lock(1919511099)")
+            _lock_consent(conn, contract)
+            if contract.name not in CONSENT_LOCKED and (
+                    contract.name == "switch_off_plugin" or plugin_switch.uses_books_open_work(contract_owner)):
+                # The recount and enablement check must see commits made while waiting for the app lock.
+                dialect.read_committed_isolation(conn)
             # 1. the principals first, by id, FOR SHARE: a grant change either committed before (refused here)
             # or waits until this transaction ends
             ids = sorted({a["principal_id"], seen["id"]})
@@ -853,12 +962,17 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
             drafter, approver = rows[a["principal_id"]], rows[seen["id"]]
             if approver["grants_version"] != seen["grants_version"] or approver["disabled"]:
                 raise Refusal("Your permissions changed since you signed in; nothing was saved.", "forbidden")
-            stored_needs = json.loads(a["card_json"]).get(approval_needs.CARD_KEY)
-            approval_needs.check_may_approve(conn, approver["id"], a["company_id"], contract.name, stored_needs)
+            stored_card = json.loads(a["card_json"])
+            stored_needs = stored_card.get(approval_needs.CARD_KEY)
+            if not policy_post:
+                approval_needs.check_may_approve(conn, approver["id"], a["company_id"], contract.name, stored_needs)
+            elif not policy.within_stated(policy.locked_limit_row(conn, a["company_id"]), stored_needs,
+                                          stored_card.get("currency")):
+                raise Refusal("That entry is no longer within the posting limit; nothing was saved.", "forbidden")
             if contract.name == "consent_hosted_model":
                 pr.require(conn, approver, a["company_id"], "manage_secrets")
             if drafter["grants_version"] != a["policy_version"] or drafter["disabled"] \
-                    or not pr.holds(conn, drafter["id"], a["company_id"], "draft"):
+                    or not pr.holds(conn, drafter["id"], a["company_id"], *_card_rights(contract.name, "draft")):
                 raise _Invalid()
             # 1a. the conversation's fence, FOR SHARE, before the card: a card whose request has
             # ended is superseded, never claimed
@@ -885,7 +999,10 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
             opening_effect = None
             try:
                 if not credential_match:
-                    ensure_enabled(conn, REGISTRY.contract_plugin[contract.name], contract.name)
+                    switch_counts = plugin_switch.lock_books_open_work(conn, contract.name, contract_owner, args)
+                    ensure_enabled(conn, contract_owner, contract.name)
+                    if switch_counts:
+                        plugin_switch.require_books_view(conn, approver)
                     if contract.name == "record_opening_position":
                         # Numbering precedes the chain lock, but rolls back with any
                         # refused or superseded opening, including its number draw.
@@ -898,20 +1015,29 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                     ctx.extra["approval_recheck"] = True
                     try:
                         stored_card = json.loads(a["card_json"])
+                        # The lines the card showed. A line of advice only (an outside reference fetched when
+                        # the card was made) is read back from them by its preview, never fetched again, so a
+                        # slow, failed or changed outside answer never forces a remake. What posts is still
+                        # recomputed here and sealed by the digest.
+                        ctx.extra["shown_lines"] = [list(x) for x in stored_card.get("lines", [])]
                         # A fresh look at which posted document the repeat is (its
                         # approval id or number), never at the note's text: a repeat
                         # committed since the card was shown, or a named one gone,
                         # remakes the card with the note by the stale-card rule;
                         # otherwise the shown wording is carried over unchanged, so
                         # "how long ago" never forces a remake.
-                        preview = _preview(ctx, contract, inp,
-                                           _recheck_date_source(ctx, inp, stored_card.get("date_source")))
+                        with approval_scope._running_as(contract_owner, company_id=a["company_id"]):
+                            preview = _preview(ctx, contract, inp,
+                                               _recheck_date_source(ctx, inp, stored_card.get("date_source")))
+                        if preview.get("books_view"):
+                            plugin_switch.require_books_view(conn, approver)
                         kept = [w for w in stored_card.get("warnings", [])
                                 if repeat_note.is_repeat_note(w)]
                         if kept:
                             preview["warnings"] = [*preview.get("warnings", []), *kept]
                         try:
-                            _norm = inp.model_dump(mode="json")
+                            with approval_scope._running_as(contract_owner, company_id=a["company_id"]):
+                                _norm = inp.model_dump(mode="json")
                         except Exception:
                             _norm = None
                         if _norm is not None and repeat_note.repeat_changed(
@@ -919,13 +1045,15 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                                 norm_args=_norm, stored_warnings=stored_card.get("warnings", []),
                                 current_conversation_id=a["conversation_id"]):
                             raise _Changed()
-                        credential_match = credentials.check(preview)
+                        credential_match = credentials.holds_key(preview)
                         rs = read_set(conn, contract, ctx, inp)
                     finally:
                         ctx.extra.pop("approval_recheck", None)
+                        ctx.extra.pop("shown_lines", None)
             except Refusal as r:
                 if r.code == "credential_refused":
                     credential_match = True
+                    placed = r if isinstance(r, CellRefusal) else None
                 else:
                     if opening_effect is not None:
                         opening_effect.rollback()
@@ -947,23 +1075,29 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                                        REGISTRY.contract_plugin.get(contract.name), effect):
                 try:
                     if credential_match:
-                        raise Refusal(credentials.CREDENTIAL_REFUSED, "credential_refused")
+                        raise placed or Refusal(credentials.CREDENTIAL_REFUSED, "credential_refused")
                     result: Result = contract.commit(ctx, inp, key)
                     check_amount_names(contract, result.amounts)
                     for check_key, check in list(ctx.checks.items()):
-                        with approval_scope._check(ctx, check_key, check):
+                        with approval_scope._check(ctx, check_key, check) as registered:
+                            if not registered:
+                                raise Refusal(say("plugin_boundary_failed"), "forbidden")
                             check(ctx)
                     detail = {"operation_key": key, **result.data}
                     if open_mode:
                         detail["open_mode"] = "open mode"
-                    audit(ctx, f"commit:{contract.name}", approval_id=approval_id, detail=detail)
-                    effect.commit()
+                    if policy_post:
+                        detail[policy.AUDIT_FIELD] = policy.AUDIT_MARK
+                        result = replace(result, text=f"{result.text} {policy.POSTED_WORDS}")
                     stored = {"text": result.text, "data": result.data, "figures": result.figures,
                               "amounts": amount_dicts(result.amounts)}
+                    credentials.screen(json.loads(canonical(stored)), "row 1", reject=True)
+                    audit(ctx, f"commit:{contract.name}", approval_id=approval_id, detail=detail)
+                    effect.commit()
                     outcome = "committed"
                 except Refusal as r:
                     effect.rollback()
-                    stored = {"text": f"Nothing was saved: {r.message}", **refusal_data(r)}
+                    stored = _display_record({"text": f"Nothing was saved: {r.message}", **refusal_data(r)})
                     outcome = "refused"
                 finally:
                     ctx.extra.pop("commit", None)
@@ -974,6 +1108,10 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                 from .hosted_consent import commit_consent
 
                 commit_consent(conn, approval_id, a["company_id"], args["route_digest"])
+            elif contract.name == "withdraw_hosted_consent" and outcome == "committed":
+                from .consent_withdrawal import finish_withdrawal
+
+                finish_withdrawal(conn, approval_id)
     except _Changed:
         # the fresh card replaces this one in one transaction, with this card's token and through its fence
         with read_only(engine) as conn:
@@ -990,6 +1128,9 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
         if fresh.status == "ended":  # claimed or ended meanwhile
             return _now_outcome(engine, approval_id, seen, ownership_check, business_date)
         if fresh.card is not None:
+            if fresh.card.get("books_view"):
+                with read_only(engine) as conn:
+                    plugin_switch.require_books_view(conn, pr.by_id(conn, seen["id"]))
             fresh.status, fresh.text = "superseded", FRESH
             if payment_purpose_recovery:
                 payment_purpose_recovery(engine, fresh, a, business_date=business_date)
@@ -1033,8 +1174,12 @@ def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 
         with read_only(engine) as conn:
             f = _card(conn, fresh_id)
             status, live = _status_now(conn, f), _fenced_live(conn, f, lock=False)
+            fresh_card = json.loads(f["card_json"])
+            if fresh_card.get("books_view"):
+                plugin_switch.require_books_view(conn, pr.by_id(conn, seen["id"]))
         if status == "pending" and live:
-            result = Outcome("superseded", d["text"], f["id"], json.loads(f["card_json"]), f["operation_key"],
+            result = Outcome("superseded", credentials.shown_text(d["text"], "field 1"), f["id"],
+                             credentials.screen(fresh_card), f["operation_key"],
                              digest=f["digest"], data={"replaces": a["id"]})
             if payment_purpose_recovery:
                 payment_purpose_recovery(engine, result, a, business_date=business_date)
@@ -1046,8 +1191,8 @@ def _decided(engine: Engine, a: dict, seen: dict, ownership_check, depth: int = 
         if f["status"] != "pending":
             return _decided(engine, f, seen, ownership_check, depth + 1, business_date)
         return Outcome(status, _gone(status, f, "That card can no longer be approved."), f["id"])
-    return Outcome(d["status"], d["text"], a["id"],
-                   data={k: d[k] for k in ("code", "options", "data", "capability") if k in d})
+    return Outcome(d["status"], credentials.shown_text(d["text"], "field 1"), a["id"],
+                   data=_screened_refusal_data(d))
 
 
 def read_back(engine: Engine, key: str, principal: dict | None = None, *,
@@ -1059,7 +1204,8 @@ def read_back(engine: Engine, key: str, principal: dict | None = None, *,
         card = conn.execute(select(m.approval).where(m.approval.c.operation_key == key)).mappings().first()
         if card is not None:
             _check_ownership(card["conversation_id"], ownership_check)
-            pr.require(conn, pr.by_id(conn, (principal or _owner(conn))["id"]), card["company_id"], "view")
+            pr.require(conn, pr.by_id(conn, (principal or _owner(conn))["id"]), card["company_id"],
+                       *_card_rights(card["contract"], "view"))
     if o is None:
         if card is None:
             return Outcome("unknown", "No card has that operation key, so nothing was saved.", operation_key=key)
@@ -1067,14 +1213,16 @@ def read_back(engine: Engine, key: str, principal: dict | None = None, *,
                        + (" (its card is still waiting for approval)." if card["status"] == "pending" else "."),
                        card["id"], operation_key=key)
     r = json.loads(o["result_json"])
+    text = credentials.shown_text(r.get("text"), "field 1")
     # outcomes carried over by revision 0005 from older books may hold a code and no text
     if o["status"] == "refused":
-        return Outcome("refused", r.get("text") or "That write did not happen; nothing was saved.", o["approval_id"],
-                       operation_key=key, data={"code": r.get("code"), "options": r.get("options") or [],
-                                                "data": r.get("data") or {},
-                                                **({"capability": r["capability"]} if r.get("capability") else {})})
+        return Outcome("refused", text or "That write did not happen; nothing was saved.", o["approval_id"],
+                       operation_key=key, data=_screened_refusal_data(
+                           {"code": r.get("code"), "options": r.get("options") or [], "data": r.get("data") or {},
+                            **({"capability": r["capability"]} if r.get("capability") else {})}))
     # an outcome stored before amounts existed has none: never an invented amount
-    return Outcome("committed", r.get("text") or "That write was saved.", o["approval_id"], operation_key=key,
+    r = _display_record({k: r[k] for k in ("data", "figures", "amounts") if k in r})
+    return Outcome("committed", text or "That write was saved.", o["approval_id"], operation_key=key,
                    figures=r.get("figures"), data=r.get("data") or {}, amounts=r.get("amounts") or [])
 
 
@@ -1113,3 +1261,7 @@ def pending_card(engine: Engine, conversation_id: str, *,
         if row is None or not _fenced_live(conn, dict(row), lock=False):
             return None
     return dict(row)
+
+
+Changed = _Changed
+row_digest = _row_digest

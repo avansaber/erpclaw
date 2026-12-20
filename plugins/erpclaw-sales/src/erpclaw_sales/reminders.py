@@ -19,7 +19,6 @@ one by hand. Nothing is posted to the books.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -33,7 +32,8 @@ from sqlalchemy.exc import IntegrityError
 from erpclaw_core import models as m
 from erpclaw_core import outbox
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, Shown, WriteContract, state_token
+from erpclaw_core.dates import display_day
 from erpclaw_core.db import APPEND, MoneyText, Runtime, metadata, scale_check, sign_check
 from erpclaw_core.masters import customer_label, find_customer
 from erpclaw_core.money import fmt, to_decimal
@@ -47,18 +47,6 @@ STEP_MIN, STEP_MAX = -14, 90
 MAX_STEPS = 10
 BATCH_LIMIT = 20
 DEFAULT_STEPS = [3, 7, 14]
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _display(day) -> str:
-    day = dt.date.fromisoformat(day) if isinstance(day, str) else day
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
     return f"{sh.amount(v, what, of)} {sh.currency}"
@@ -293,7 +281,7 @@ def reminder_email(customer_name: str, number: str, due: date, days_late: int, t
     verb = "was due on" if days_late > 0 else "is due on"
     body = "\n".join([
         f"Hello {customer_name},", "",
-        f"Invoice {number} {verb} {_display(due)}.", "",
+        f"Invoice {number} {verb} {display_day(due)}.", "",
         f"Total: {fmt(total, currency)}. Paid: {fmt(paid, currency)}. "
         f"Still to pay: {fmt(outstanding, currency)} {currency}.", "",
         "Please pay at your earliest convenience. If you have paid already, thank you, "
@@ -367,7 +355,7 @@ def preview_set(ctx: Ctx, inp: SetPlan) -> Preview:
                       "3, 7, 14: you did not send steps, so the default plan is used.")
     sh.book("Nothing is posted.")
     sh.title("Set the payment reminder plan")
-    return Preview(sh.card(), _token(tuple(plan.steps), tuple(plan.old)))
+    return Preview(sh.card(), state_token(tuple(plan.steps), tuple(plan.old)))
 
 
 def read_set_set(ctx: Ctx, inp: SetPlan) -> list[tuple[str, str]]:
@@ -457,7 +445,7 @@ def preview_stop(ctx: Ctx, inp: StopReminders) -> Preview:
     sh.line("Stop", f"{label[0].upper() + label[1:]}: no payment reminders.")
     sh.book("Nothing is posted.")
     sh.title("Stop payment reminders")
-    return Preview(sh.card(), _token("stop", kind, target["id"]))
+    return Preview(sh.card(), state_token("stop", kind, target["id"]))
 
 
 def read_set_target(ctx: Ctx, inp: OneTarget) -> list[tuple[str, str]]:
@@ -516,7 +504,7 @@ def preview_resume(ctx: Ctx, inp: ResumeReminders) -> Preview:
     sh.line("Resume", f"{label[0].upper() + label[1:]}: reminders go on.")
     sh.book("Nothing is posted.")
     sh.title("Resume payment reminders")
-    return Preview(sh.card(), _token("resume", kind, target["id"]))
+    return Preview(sh.card(), state_token("resume", kind, target["id"]))
 
 
 def commit_resume(ctx: Ctx, inp: ResumeReminders, key: str) -> Result:
@@ -549,9 +537,9 @@ def list_due(ctx: Ctx, inp: ListDueReminders) -> Result:
                       {"count": 0, "date": as_of.isoformat(), "steps": [], "rows": [], "cannot": []})
     due, cannot = _due(ctx, as_of)
     if not due and not cannot:
-        return Result(f"No payment reminders are due on or before {_display(as_of)}.",
+        return Result(f"No payment reminders are due on or before {display_day(as_of)}.",
                       {"count": 0, "date": as_of.isoformat(), "steps": steps, "rows": [], "cannot": []})
-    lines = [f"Due payment reminders on or before {_display(as_of)}: {len(due)}."]
+    lines = [f"Due payment reminders on or before {display_day(as_of)}: {len(due)}."]
     data_rows: list[dict] = []
     shown_amounts: list = []
     for r in due:
@@ -561,7 +549,7 @@ def list_due(ctx: Ctx, inp: ListDueReminders) -> Result:
         out_text = sh.amount(r.outstanding, "outstanding", r.invoice["number"])
         shown_amounts.extend(sh.amounts)
         paid_text = fmt(r.paid, ccy)
-        lines.append(f"  {r.invoice['number']}  {r.customer['name']:<18}  due {_display(r.invoice['due_date'])}, "
+        lines.append(f"  {r.invoice['number']}  {r.customer['name']:<18}  due {display_day(r.invoice['due_date'])}, "
                      f"{_late_text(r.days_late)}, step {_step_tag(r.step_days)}  "
                      f"total {total_text} {ccy}, paid {paid_text}, still to pay {out_text} {ccy}")
         data_rows.append({"invoice": r.invoice["number"], "customer": r.customer["name"],
@@ -641,7 +629,7 @@ def _reminder_card_row(ctx: Ctx, sh: Shown, r: DueReminder) -> tuple[str, str, s
     else:  # a foreign invoice's figures, like the batch card's: shown, not recorded
         total, paid, out = fmt(r.total, ccy), fmt(r.paid, ccy), fmt(r.outstanding, ccy)
     summary = (f"To {cust['email']}: invoice {inv['number']} for {customer_label(ctx, cust)}, "
-               f"due {_display(inv['due_date'])} ({_late_text(r.days_late)}). "
+               f"due {display_day(inv['due_date'])} ({_late_text(r.days_late)}). "
                f"Total {total}, paid {paid}, still to pay {out} {ccy}.")
     subject, body = reminder_email(cust["name"], inv["number"], inv["due_date"], r.days_late,
                                    r.total, r.paid, r.outstanding, ccy, ctx.company_name)
@@ -674,7 +662,7 @@ def preview_send(ctx: Ctx, inp: SendDue) -> Preview:
     ctx.extra["reminder_email"] = email_state
     chosen, left, shown_cannot, cannot_left = _choose(due, cannot)
     sh = Shown(ctx.currency)
-    sh.line("Due on or before", _display(as_of))
+    sh.line("Due on or before", display_day(as_of))
     for r in chosen:
         summary, subject, body = _reminder_card_row(ctx, sh, r)
         sh.line("Reminder", summary)
@@ -690,7 +678,7 @@ def preview_send(ctx: Ctx, inp: SendDue) -> Preview:
                    "(no email address).")
     sh.title("Send due payment reminders")
     smtp_ok, sender, folder_ok = email_state
-    token = _token(as_of, tuple(steps), smtp_ok,
+    token = state_token(as_of, tuple(steps), smtp_ok,
                    sender and (sender.from_address, sender.from_name, sender.reply_to), folder_ok,
                    *[(r.invoice["id"], r.invoice["status"], r.outstanding, r.invoice["due_date"],
                       r.customer["email"], r.step_days, r.days_late) for r in chosen],
@@ -762,8 +750,8 @@ def commit_send(ctx: Ctx, inp: SendDue, key: str) -> Result:
         if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_email()
     due, cannot = _due_for_send(ctx, as_of, inp.invoices)
@@ -876,7 +864,7 @@ def preview_one(ctx: Ctx, inp: SendOne) -> Preview:
         out = sh.amount(plan.outstanding)
     else:  # a foreign invoice's figures: shown, not recorded
         total, paid, out = fmt(plan.total, ccy), fmt(plan.paid, ccy), fmt(plan.outstanding, ccy)
-    sh.line("Invoice", f"{inv['number']} for {customer_label(ctx, cust)}: due {_display(inv['due_date'])} "
+    sh.line("Invoice", f"{inv['number']} for {customer_label(ctx, cust)}: due {display_day(inv['due_date'])} "
                        f"({_late_text(plan.days_late)}). Total {total}, paid {paid}, still to pay {out} {ccy}.")
     sh.line("To", cust["email"])
     subject, body = reminder_email(cust["name"], inv["number"], inv["due_date"], plan.days_late,
@@ -887,7 +875,7 @@ def preview_one(ctx: Ctx, inp: SendOne) -> Preview:
     sh.book("Nothing is posted.")
     sh.title("Send a payment reminder")
     ctx.extra["reminder_one_email"] = (plan.smtp_ok, plan.sender, plan.folder_ok)
-    token = _token(inv["id"], inv["status"], plan.outstanding, inv["due_date"], cust["id"], cust["email"],
+    token = state_token(inv["id"], inv["status"], plan.outstanding, inv["due_date"], cust["id"], cust["email"],
                    plan.smtp_ok, plan.sender and (plan.sender.from_address, plan.sender.from_name,
                                                   plan.sender.reply_to), plan.folder_ok)
     return Preview(sh.card(), token)
@@ -928,8 +916,8 @@ def commit_one(ctx: Ctx, inp: SendOne, key: str) -> Result:
 
     def check_email() -> None:
         if outbox.mail_state(ctx) != approved:
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_email()
     smtp_ok, sender, _ = approved
@@ -993,21 +981,22 @@ SET_CONTRACT = WriteContract(
     "Set the company's payment reminder plan: after how many days past the due date each reminder goes.",
     SetPlan, preview=preview_set, commit=commit_set,
     find_by_operation_key=set_by_key, read_set=read_set_set, amounts=(),
-    moves_money=False, no_date_reason={"en": "Setting the reminder plan posts nothing to the books."})
+    moves_money=False, policy_class="ask",
+    no_date_reason={"en": "Setting the reminder plan posts nothing to the books."})
 
 STOP_CONTRACT = WriteContract(
     "stop_reminders", "sales", "write",
     "Stop payment reminders for one customer or one invoice.",
     StopReminders, preview=preview_stop, commit=commit_stop,
     find_by_operation_key=stop_by_key, read_set=read_set_target, amounts=(),
-    moves_money=False, no_date_reason={"en": "Stopping reminders posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Stopping reminders posts nothing to the books."})
 
 RESUME_CONTRACT = WriteContract(
     "resume_reminders", "sales", "write",
     "Resume payment reminders for one customer or one invoice.",
     ResumeReminders, preview=preview_resume, commit=commit_resume,
     find_by_operation_key=resume_by_key, read_set=read_set_target, amounts=(),
-    moves_money=False, no_date_reason={"en": "Resuming reminders posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Resuming reminders posts nothing to the books."})
 
 LIST_DUE_CONTRACT = Contract(
     "list_due_reminders", "sales", "read",
@@ -1019,14 +1008,14 @@ SEND_DUE_CONTRACT = WriteContract(
     "Send the due payment reminders: one card lists each reminder with its exact text.",
     SendDue, preview=preview_send, commit=commit_send,
     find_by_operation_key=send_by_key, read_set=read_set_send, amounts=("outstanding",),
-    moves_money=False, no_date_reason={"en": "Sending reminders posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Sending reminders posts nothing to the books."})
 
 SEND_ONE_CONTRACT = WriteContract(
     "send_payment_reminder", "sales", "write",
     "Send one invoice's payment reminder now, outside the plan.",
     SendOne, preview=preview_one, commit=commit_one,
     find_by_operation_key=one_by_key, read_set=read_set_one, amounts=("outstanding",),
-    moves_money=False, no_date_reason={"en": "Sending a reminder posts nothing to the books."})
+    moves_money=False, policy_class="mails", no_date_reason={"en": "Sending a reminder posts nothing to the books."})
 
 CONTRACTS = [SET_CONTRACT, STOP_CONTRACT, RESUME_CONTRACT, LIST_DUE_CONTRACT, SEND_DUE_CONTRACT,
              SEND_ONE_CONTRACT]

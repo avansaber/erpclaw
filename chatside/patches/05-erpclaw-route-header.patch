@@ -1,16 +1,47 @@
+diff --git a/packages/core/src/erpclaw-local-ollama.ts b/packages/core/src/erpclaw-local-ollama.ts
+new file mode 100644
+index 0000000..c2ee44b
+--- /dev/null
++++ b/packages/core/src/erpclaw-local-ollama.ts
+@@ -0,0 +1,24 @@
++import { Auth, type StreamOptions } from "@opencode/ai/route"
++import type { LLMRequest } from "@opencode/ai/effect"
++import { Context } from "effect"
++
++// Only the step that owns the checked model request can mark a books call as local.
++export const LocalOllama = Context.Reference<boolean>("erpclaw/LocalOllama", { defaultValue: () => false })
++
++export function localOllamaURL(ref: { providerID: string; id: string }, request: LLMRequest, options: StreamOptions) {
++  const model = request.model
++  const route = model.route
++  const base = route.endpoint.baseURL
++  if (ref.providerID !== "ollama-local" || ref.id !== "gpt-oss:20b" || model.id !== ref.id ||
++      route.id !== "openai-compatible-chat" || route.auth !== Auth.none ||
++      !base || !/^http:\/\/127\.0\.0\.1(?::[0-9]+)?\/v1$/.test(base) || route.endpoint.path !== "/chat/completions")
++    return
++  // A configured header, body override, transport hook or proxy can change where the request or its key goes.
++  if (Object.keys(model.options?.headers ?? {}).length || Object.keys(route.options?.headers ?? {}).length ||
++      route.headers || route.endpoint.query || request.http || model.options?.http || route.options?.http ||
++      request.fetch || options.http || options.webSocket ||
++      Object.keys(request.headers ?? {}).some((key) => !/^(user-agent|x-(opencode-[\w-]+|session-(affinity|id)|parent-session-id))$/i.test(key)) ||
++      Object.entries(process.env).some(([key, value]) => value && /^(all|https?)_proxy$/i.test(key)))
++    return
++  return base + "/chat/completions"
++}
 diff --git a/packages/core/src/mcp/client.ts b/packages/core/src/mcp/client.ts
-index 9553f00f35..74224e43fb 100644
+index 9553f00..349af14 100644
 --- a/packages/core/src/mcp/client.ts
 +++ b/packages/core/src/mcp/client.ts
-@@ -243,6 +243,7 @@ export interface Connection {
+@@ -243,6 +243,8 @@ export interface Connection {
        readonly name: string
        readonly args?: Record<string, unknown>
        readonly sessionID?: Session.ID
 +      readonly route?: string
++      readonly keylessLoopback?: string
      } & PerRequest,
    ) => Effect.Effect<CallToolResult, Error>
    /** MCP Events, when the connection declared them and the server offers them. Experimental; see `Events`. */
-@@ -715,7 +716,15 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
+@@ -715,7 +717,16 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                {
                  name: input.name,
                  arguments: input.args ?? {},
@@ -22,16 +53,25 @@ index 9553f00f35..74224e43fb 100644
 +                      _meta: {
 +                        ...(input.sessionID === undefined ? {} : { "ai.opencode/sessionID": input.sessionID }),
 +                        ...(input.route === undefined ? {} : { "erpclaw/route": input.route }),
++                        ...(input.keylessLoopback ? { "erpclaw/keyless-loopback": input.keylessLoopback } : {}),
 +                      },
 +                    }),
                },
                {
                  signal: claim(signal, input),
 diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
-index 4f8a5c6130..9b6ed5135f 100644
+index 4f8a5c6..a5dbcf8 100644
 --- a/packages/core/src/mcp/index.ts
 +++ b/packages/core/src/mcp/index.ts
-@@ -180,6 +180,7 @@ export interface Interface extends State.Transformable<Editor> {
+@@ -1,5 +1,7 @@
+ export * as Mcp from "./index.js"
+
++import { LocalOllama } from "../erpclaw-local-ollama.js"
++
+ import { Mcp } from "@opencode/schema/mcp"
+ import { McpEvent } from "@opencode/schema/mcp-event"
+ import { ephemeral } from "@opencode/schema/event"
+@@ -180,6 +182,7 @@ export interface Interface extends State.Transformable<Editor> {
      readonly name: string
      readonly args?: Record<string, unknown>
      readonly sessionID?: Session.ID
@@ -39,22 +79,76 @@ index 4f8a5c6130..9b6ed5135f 100644
    }) => Effect.Effect<ToolResult, NotFoundError | ToolCallError>
    readonly instructions: () => Effect.Effect<ServerInstructions[]>
    readonly prompts: () => Effect.Effect<Prompt[]>
-@@ -981,7 +982,12 @@ export const layer = (options?: Options) =>
+@@ -981,7 +984,15 @@ export const layer = (options?: Options) =>
          callTool: Effect.fn("MCP.callTool")(function* (input) {
            const server = ServerName.make(input.server)
            const call = (connection: McpClient.Connection) =>
 -            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })
-+            connection.callTool({
++            Effect.flatMap(LocalOllama, (local) => connection.callTool({
++              ...(local && server === "books" && input.route === "ollama-local/gpt-oss:20b"
++                ? { keylessLoopback: "127.0.0.1" }
++                : {}),
 +              name: input.name,
 +              args: input.args,
 +              sessionID: input.sessionID,
 +              ...(input.route === undefined ? {} : { route: input.route }),
-+            })
++            }))
            const failed = (owner: string) =>
              Effect.mapError(
                (error: Error) =>
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index da69c87..c7d0af6 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -1,5 +1,7 @@
+ export * as SessionStep from "./step.js"
+
++import { localOllamaURL, LocalOllama } from "../../erpclaw-local-ollama.js"
++
+ import {
+   AIError,
+   InvalidProviderOutputError,
+@@ -332,7 +334,23 @@ export const make = Effect.gen(function* () {
+     )
+   }, Effect.scoped)
+
+-  return { attempt }
++  return {
++    attempt: (input: Input) => {
++      const { request, options } = input.prepared
++      const url = localOllamaURL(input.model.ref, request, options)
++      if (!url) return attempt(input)
++      // Pin the actual POST as well. A loopback service cannot forward this request with an HTTP redirect.
++      const localFetch = (target: Parameters<typeof fetch>[0], init?: RequestInit) => {
++        if (String(target instanceof Request ? target.url : target) !== url)
++          throw new Error("The local Ollama request must stay on loopback.")
++        return fetch(target, { ...init, redirect: "error" })
++      }
++      const localRequest = { ...request, fetch: Object.assign(localFetch, { preconnect: fetch.preconnect }) }
++      return attempt({ ...input, prepared: { ...input.prepared, request: localRequest } }).pipe(
++        Effect.provideService(LocalOllama, true),
++      )
++    },
++  }
+ })
+
+ const isInterruptedStream = (failure: AIError) => {
+diff --git a/packages/core/src/session/title.ts b/packages/core/src/session/title.ts
+index d69dc95..7087305 100644
+--- a/packages/core/src/session/title.ts
++++ b/packages/core/src/session/title.ts
+@@ -142,7 +142,8 @@ export const layer = Layer.effect(
+           )
+         : messagePrompt(firstUser.text)
+       const selection = yield* context.selectTitle(session)
+-      if (!selection) return
++      if (!selection || selection.primary?.ref.providerID === "ollama-local" ||
++        selection.selected.ref.providerID === "ollama-local") return
+       const title =
+         (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
+         (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
 diff --git a/packages/core/src/tool/mcp.ts b/packages/core/src/tool/mcp.ts
-index cd181b686e..17f419c18f 100644
+index cd181b6..17f419c 100644
 --- a/packages/core/src/tool/mcp.ts
 +++ b/packages/core/src/tool/mcp.ts
 @@ -5,13 +5,17 @@ import { McpEvent } from "@opencode/schema/mcp-event"

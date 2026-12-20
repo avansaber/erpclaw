@@ -6,6 +6,8 @@ import pytest
 from sqlalchemy import insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 
+from conftest import IS_SQLITE_RUN, file_books
+
 from erpclaw_core import backup as bk, ledger, models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.setup import create_company
@@ -54,6 +56,7 @@ SEEDED = {
 
 
 def _company(engine, name="Chart Co") -> str:
+    engine = file_books(engine)
     return create_company(engine, name)
 
 
@@ -156,9 +159,15 @@ def test_the_longest_role_is_stored_whole_and_an_unknown_role_is_refused(engine)
         aid = _account(conn, cid, "8000", "liability", "stock_received_not_billed")
         stored = conn.execute(select(m.account.c.account_type).where(m.account.c.id == aid)).scalar_one()
     assert stored == "stock_received_not_billed" and len(stored) == 25
-    _refused(engine, cid, "8001", "asset", "inventory", "debit", "ck_account_type")
+    if IS_SQLITE_RUN:  # the foreign key to the role rows refuses there, named check or not
+        with pytest.raises(IntegrityError):
+            with engine.begin() as conn:
+                _account(conn, cid, "8001", "asset", "inventory", normal_side="debit")
+    else:
+        _refused(engine, cid, "8001", "asset", "inventory", "debit", "ck_account_type")
 
 
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_each_account_check_in_the_books_is_the_one_the_models_declare(engine):
     """The books are made by the revisions; each check, as PostgreSQL normalises it, equals the models' own check
     put on a scratch table of the same column types."""
@@ -181,7 +190,8 @@ def test_each_account_check_in_the_books_is_the_one_the_models_declare(engine):
 
 def _lookup(engine, cid, role, table_order=False):
     with engine.connect() as conn:
-        if table_order:  # read the table itself, not the (company, number) index, which returns number order anyway
+        if table_order and not IS_SQLITE_RUN:
+            # read the table itself, not the (company, number) index, which returns number order anyway
             for scan in ("indexscan", "indexonlyscan", "bitmapscan"):
                 conn.execute(text(f"SET LOCAL enable_{scan} = off"))
         return ledger.account_by_type(company_ctx(conn, company_id=cid), role)
@@ -240,6 +250,7 @@ def test_the_exchange_accounts_are_found_by_their_roles(engine):
 
 # --- backup and restore -----------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("created databases")
 def test_a_backup_and_restore_carries_each_accounts_side(engine, tmp_path, restored_databases):
     cid = _company(engine)
     bk.backup(engine, tmp_path / "b")

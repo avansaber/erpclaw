@@ -11,19 +11,51 @@ The core is not a plugin and has no `voucher_numbers` service: the
 transactions plugin (`resolve_posting`, `list_transactions`) and the general
 ledger call these two functions beside the plugins' services. Every read is
 the company's own rows only; a missing row stays out, never a failure.
+
+The five models below are the shape of every plugin's `voucher_numbers`
+service, held once: the pairs and the number asked, and the numbers and the
+posting answered.
 """
 from __future__ import annotations
 
+from pydantic import Field
 from sqlalchemy import select
 
 from . import models as m
 from .common import Ctx
+from .contracts import ServiceModel
 from .payable_tables import supplier_payment
 
 SUPPLIER_PAYMENT = "supplier_payment"
 OPENING = "opening"
 
 VOUCHER_TYPES = frozenset({SUPPLIER_PAYMENT, OPENING})
+
+
+class VoucherPair(ServiceModel):
+    voucher_type: str
+    voucher_id: str
+
+
+class VoucherNumbersIn(ServiceModel):
+    pairs: list[VoucherPair] = Field(default_factory=list)
+    number: str | None = None
+
+
+class VoucherNumber(ServiceModel):
+    voucher_type: str
+    voucher_id: str
+    number: str
+
+
+class VoucherPosting(ServiceModel):
+    voucher_type: str
+    voucher_id: str
+
+
+class VoucherNumbersOut(ServiceModel):
+    numbers: list[VoucherNumber] = Field(default_factory=list)
+    posting: VoucherPosting | None = None
 
 
 def numbers_for_pairs(ctx: Ctx, pairs: set[tuple[str, str]]) -> dict[tuple[str, str], str]:

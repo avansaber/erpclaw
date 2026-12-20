@@ -10,6 +10,7 @@ from erpclaw_core.common import company_ctx
 from erpclaw_core.plugins import REGISTRY
 
 from bookdiff import assert_changes, snapshot
+import pytest
 
 
 def owner(engine) -> dict:
@@ -33,6 +34,7 @@ ROLES = {
 }
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_add_person_card_writes_nothing_but_its_approval(engine):
     own = owner(engine)
     before = snapshot(engine)
@@ -48,6 +50,7 @@ def test_add_person_card_writes_nothing_but_its_approval(engine):
     })
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_approves_all_four_roles_with_exact_rights_and_no_ledger(engine):
     display = {"viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager", "owner": "Owner"}
     for role, expect in ROLES.items():

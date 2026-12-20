@@ -18,6 +18,7 @@ from erpclaw_core import models as m
 from tests.support.demo_books import seed_demo
 
 from pay_link_standin import install_into, plant, plant_slot
+from conftest import PG_URL
 
 
 def _play(eng, owner, action, fields):
@@ -55,7 +56,7 @@ def _body(eng, number):
 
 
 def _deliver(eng, monkeypatch):
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     return outbox.deliver_pending(eng)
 
 

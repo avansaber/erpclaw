@@ -4,6 +4,8 @@ from __future__ import annotations
 import pytest
 
 from erpclaw_core.common import company_ctx, new_id
+from conftest import file_books
+
 from erpclaw_core.setup import create_company
 from stock_view_helpers import (amount_rows, figures_in_order, make_item, make_supplier, make_warehouse,
                                 read_list_stock, read_vs_books, receive)
@@ -13,6 +15,7 @@ DAY = "2026-10-20"
 
 @pytest.fixture(params=["JPY", "KWD"])
 def cid(request, engine):
+    engine = file_books(engine)
     return create_company(engine, f"Currency views {new_id()[:8]}", request.param)
 
 

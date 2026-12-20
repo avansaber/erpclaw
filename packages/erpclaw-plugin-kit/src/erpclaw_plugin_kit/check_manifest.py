@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 NUMBER = 1
-TITLE = "The manifest is valid; names carry the plugin's prefix; the contract version is one that the engine has"
+TITLE = "The manifest is valid; names carry the app's prefix; the contract version is one that the engine has"
 
 # The first contract version written for other authors: their plugins need it or later.
 FIRST_CONTRACT_FOR_OTHERS = 5

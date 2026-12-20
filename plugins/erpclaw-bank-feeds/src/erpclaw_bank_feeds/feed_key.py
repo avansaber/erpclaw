@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pydantic import Field
 
+from erpclaw_core import dialect
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.connector_keys import key_test_answer
 from erpclaw_core.contracts import Contract, Input, Result
@@ -50,7 +51,7 @@ def _answer(error: str | None) -> dict:
 
 def run_test_key(ctx: Ctx, inp: TestBankFeedKey) -> Result:
     """Spend one day fetch and report whether the access address works."""
-    with ctx.conn.engine.begin() as conn:
+    with dialect.independent_transaction(ctx.conn) as conn:
         spent = spend_budget(conn, ctx.company_id, inp.connection, ctx.today)
     try:
         accounts(ctx, spent, 0, balances_only=True)

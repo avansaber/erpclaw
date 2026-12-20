@@ -4,7 +4,9 @@ The private server of one `erpclaw run` announces no form, so the books server
 answers a change with `card_waits` "you" and the card's page link. That card
 lives 24 hours: its footer says so, its page counts down from 24 hours, and a
 Yes on its page an hour after the run still posts. The card of a call that can
-show its page (`erpclaw serve` with the web page) keeps its 10 minutes.
+show its page (`erpclaw serve` with the web page) keeps its 10 minutes. Once the
+owner sets a posting limit, a routine entry within it from a run posts at once,
+and no card waits.
 
 The long wait does not skip the recheck: when what the card read changes while
 it waits (the invoice it pays is paid by hand), a Yes on its page an hour later
@@ -100,7 +102,24 @@ def test_card_of_a_call_that_cannot_show_it_lives_the_waiting_life(engine, monke
                                            {"version": page["version"]})
         assert status == 200 and answered["state"] == "posted", answered
 
+        # Once the owner sets a posting limit, a routine entry within it from a run posts at once: no card waits.
+        limit = door.act(engine, "set_policy_limit", {"amount": "500.00"}, owner)
+        assert door.approve(engine, limit["card_id"], limit["digest"], owner)["kind"] == "posted"
+        async with Client(built.mcp_server, mode="legacy") as client:
+            posted = tool_payload(await client.call_tool("create_invoice", dict(INVOICE), meta=meta("s-life-limit")))
+        assert posted["kind"] == "posted", posted
+        assert "Posted within the owner's limit. Rechecked before saving." in posted["text"], posted
+        assert approval_status_of(engine, posted["card_id"]) == "consumed"
+
     asyncio.run(scenario())
+
+
+def approval_status_of(engine, card_id: str) -> str:
+    """The status of one approval row."""
+    from erpclaw_core import models as m
+
+    with engine.connect() as conn:
+        return conn.execute(select(m.approval.c.status).where(m.approval.c.id == card_id)).scalar_one()
 
 
 def test_a_run_card_is_still_rechecked_after_the_long_wait(engine, monkeypatch):

@@ -15,6 +15,8 @@ import pytest
 from sqlalchemy import select
 
 from erpclaw_sales import tables as t
+from conftest import file_books
+
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "sales_stock"))
@@ -27,6 +29,7 @@ D = Decimal
 @pytest.fixture
 def stocked(engine):
     """Copper Wire kept in Main, ten on hand at 20.00, and the deposit account 2160."""
+    engine = file_books(engine)
     b = Books(engine, "Deposit Stock Co")
     b.warehouse("Main", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Acme Corporation")

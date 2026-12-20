@@ -18,7 +18,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from . import files, models as m
+from . import credentials, files, models as m
 from .common import Ctx, Refusal, new_id, now
 from .files import COMPANY_NAME
 from .plugins import enabled_upload_types
@@ -33,9 +33,13 @@ def holding_path(root: Path, company_id: str, upload_id: str) -> Path:
     """An upload's bytes under `root`, only for an engine-made company id and upload id: a name from a row never
     leaves the root."""
     if not isinstance(company_id, str) or not COMPANY_NAME.match(company_id):
-        raise files.FileCheckFailed(f"a held upload's company id is not one the engine makes: {company_id!r:.60}")
+        raise files.FileCheckFailed(
+            "a held upload's company id is not one the engine makes: "
+            f"{credentials.screen(f'{company_id!r:.60}', 'field 1')}")
     if not isinstance(upload_id, str) or not COMPANY_NAME.match(upload_id):
-        raise files.FileCheckFailed(f"a held upload's id is not one the engine makes: {upload_id!r:.60}")
+        raise files.FileCheckFailed(
+            "a held upload's id is not one the engine makes: "
+            f"{credentials.screen(f'{upload_id!r:.60}', 'field 1')}")
     path = root / company_id / HOLDING_FOLDER / upload_id
     if not path.resolve(strict=False).is_relative_to(root.resolve(strict=False)):
         raise files.FileCheckFailed("a held upload's path leaves its root")
@@ -82,26 +86,45 @@ def prune_expired(ctx: Ctx) -> int:
 
 def hold(ctx: Ctx, person: str, name: str, data: bytes | bytearray) -> dict:
     """Hold bytes from outside for 24 hours: checked (`files.prepare_file`), written under the holding folder, one
-    row. Returns the row's id, name, type, size and expiry. Expired uploads of the company are pruned first. CSV
+    row. The row keeps the file's name with any key-shaped text removed, or its position when nothing is left.
+    Returns the id, lookup name, type, size and expiry. Expired uploads of the company are pruned first. CSV
     text is held only while a plugin enabled in these books declares it reads held CSV; the name lets a `.csv` file
     of one column be held as CSV."""
+    if credentials.check(person):
+        raise Refusal("The holder's name is shaped like a password or key; nothing was held.", "credential_refused")
     check_name(name)
+    if credentials.check_typed(name):
+        raise Refusal(credentials.CREDENTIAL_REFUSED, "credential_refused")
+    # The document reader tolerates whitespace before %PDF-. Only a signature at byte zero
+    # exempts the contents from the credential check.
+    signatures = (files.PDF_MAGIC, files.PNG_MAGIC, b"\xff\xd8\xff")
+    if isinstance(data, (bytes, bytearray)) and len(data) <= files.MAX_SIZE and not data.startswith(signatures):
+        if credentials.check_typed(data.decode("utf-8-sig", errors="replace")):
+            raise Refusal(credentials.CREDENTIAL_REFUSED, "credential_refused")
     media_type, clean = files.prepare_file(data, csv=files.CSV_TYPE in enabled_upload_types(ctx.conn), name=name)
+    name = credentials.shown_text(name, "file 1")
     prune_expired(ctx)
     sha, at = hashlib.sha256(clean).hexdigest(), now()
     uid = new_id()
+    path = None
     try:
         root = files._ensure_root(ctx.conn)
         path = holding_path(root, ctx.company_id, uid)
         files._make_dirs(path.parent)
         files._write_durably(path, clean)
     except OSError as exc:
+        if path is not None:
+            _forget(path)
         log.warning("file_not_saved: path=<key>; %s", type(exc).__name__)
         raise Refusal("The file could not be saved safely.", "file_not_saved") from None
     expires = at + HOLD
-    ctx.conn.execute(m.upload.insert().values(
-        id=uid, company_id=ctx.company_id, person=person, name=name, media_type=media_type, size=len(clean),
-        sha256=sha, created_at=at, expires_at=expires))
+    try:
+        ctx.conn.execute(m.upload.insert().values(
+            id=uid, company_id=ctx.company_id, person=person, name=name, media_type=media_type,
+            size=len(clean), sha256=sha, created_at=at, expires_at=expires))
+    except Exception:
+        _forget(path)
+        raise
     return {"id": uid, "name": name, "media_type": media_type, "size": len(clean), "sha256": sha,
             "created_at": at, "expires_at": expires}
 
@@ -111,8 +134,9 @@ def held(ctx: Ctx, person: str) -> list[dict]:
     rows = ctx.conn.execute(select(m.upload).where(
         m.upload.c.company_id == ctx.company_id, m.upload.c.person == person,
         m.upload.c.expires_at > now()).order_by(m.upload.c.created_at, m.upload.c.id)).mappings().all()
-    return [{"id": r["id"], "name": r["name"], "media_type": r["media_type"], "size": r["size"],
-             "sha256": r["sha256"], "created_at": r["created_at"], "expires_at": r["expires_at"]} for r in rows]
+    return [{"id": r["id"], "name": credentials.shown_text(r["name"], f"file {index}"), "media_type": r["media_type"],
+             "size": r["size"], "sha256": r["sha256"], "created_at": r["created_at"],
+             "expires_at": r["expires_at"]} for index, r in enumerate(rows, 1)]
 
 
 def resolve(ctx: Ctx, person: str, names: list[str]) -> list[dict]:
@@ -152,8 +176,9 @@ def read(ctx: Ctx, upload_id: str) -> tuple[dict, bytes]:
         log.warning("upload_expired: a held upload expired after 24 hours")
         raise Refusal("The upload expired after 24 hours. Upload the file again; nothing was changed.",
                       "upload_expired")
+    root = files.root_dir(ctx.conn)
     try:
-        data = holding_path(files.root_dir(ctx.conn), row["company_id"], row["id"]).read_bytes()
+        data = holding_path(root, row["company_id"], row["id"]).read_bytes()
     except OSError:
         data = None
     if data is None or len(data) != row["size"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
@@ -161,6 +186,9 @@ def read(ctx: Ctx, upload_id: str) -> tuple[dict, bytes]:
         log.warning("upload_expired: a held upload's bytes are gone or damaged")
         raise Refusal("The upload expired after 24 hours. Upload the file again; nothing was changed.",
                       "upload_expired")
+    row["name"] = credentials.shown_text(row["name"], "file 1")
+    if "person" in row:
+        row["person"] = credentials.screen(row["person"], "field 1")
     return row, data
 
 

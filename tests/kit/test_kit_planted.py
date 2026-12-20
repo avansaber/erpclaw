@@ -75,7 +75,7 @@ def test_a_scenario_for_no_contract_fails_check_4():
 
 
 def test_a_refused_load_is_the_problem_of_checks_1_2_and_4():
-    refusal = "plugin extra: depends on missing, which is not loaded. Install missing."
+    refusal = "app extra: depends on missing, which is not loaded. Install missing."
     failed = refused_target(None, refusal)
     assert check_manifest.run(failed, None) == [refusal]
     assert check_alone.run(failed, None) == [refusal]
@@ -90,7 +90,7 @@ def test_a_scenarios_module_that_does_not_load_fails_check_4_with_one_line():
 
 def test_check_2_names_a_plugin_that_was_not_loaded_alone():
     assert check_alone.run(Target(plug("extra"), {}, [], False, None), None) == [
-        "plugin extra was not loaded alone"]
+        "app extra was not loaded alone"]
 
 
 def test_a_plugin_whose_dependency_is_not_installed_fails_check_2_with_the_loader_refusal(tmp_path):
@@ -114,4 +114,4 @@ def test_a_plugin_whose_dependency_is_not_installed_fails_check_2_with_the_loade
     proc = subprocess.run([sys.executable, "-I", str(tmp_path / "run_check.py")],
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == ("plugin lonely: depends on missing, which is not loaded. Install missing.")
+    assert proc.stdout.strip() == ("app lonely: depends on missing, which is not loaded. Install missing.")

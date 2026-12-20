@@ -30,7 +30,7 @@ def books():
             ctx = company_ctx(conn)
             accounts.create_account(ctx, number="6020", name="Travel", root="expense",
                                     parent="6000", account_type=None)
-            accounts.create_account(ctx, number="6030", name="Office Supplies", root="expense",
+            accounts.create_account(ctx, number="6030", name="Stationery", root="expense",
                                     parent="6000", account_type=None)
             accounts.create_account(ctx, number="1500", name="Equipment", root="asset",
                                     parent="1000", account_type=None)

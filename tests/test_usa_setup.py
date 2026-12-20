@@ -97,7 +97,7 @@ def test_setup_us_seeds_chart_checked_rates_and_switches_usa_on(monkeypatch):
         assert posted["kind"] == "posted", posted
         assert _usa_status(eng) == "installed"
         accounts = _accounts(eng, cid)
-        assert len(accounts) == 6 + 58 + len(checked)
+        assert len(accounts) == 6 + 62 + len(checked)
         assert accounts["1100"] == "Bank"
         assert accounts["1200"] == "Accounts Receivable"
         assert accounts["2100"] == "Accounts Payable"

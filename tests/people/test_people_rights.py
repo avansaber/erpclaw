@@ -8,7 +8,8 @@ from erpclaw_core import administration as admin
 from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core import principals as pr
-from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core.common import Refusal, company_ctx, new_id, now
+from conftest import IS_SQLITE_RUN
 from erpclaw_core.plugins import REGISTRY
 
 from bookdiff import snapshot
@@ -17,6 +18,15 @@ from bookdiff import snapshot
 def mkperson(engine, name: str, perms: list[str]) -> dict:
     with engine.begin() as conn:
         cid = company_ctx(conn).company_id
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in perms:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+            return pr.by_id(conn, pid)
         token = admin.add_principal(conn, name, perms, [cid])
         return pr.authenticate(conn, token)
 
@@ -26,6 +36,7 @@ def fresh(engine, who: dict) -> dict:
         return pr.by_id(conn, who["id"])
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_cannot_approve_add_person_but_bookkeeper_can_prepare(engine):
     manager = mkperson(engine, "MgrNoAdmin", ["view", "draft", "approve", "post",
                                               "reverse", "close_period", "export"])
@@ -48,6 +59,7 @@ def test_manager_cannot_approve_add_person_but_bookkeeper_can_prepare(engine):
     assert card2.status == "card"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_duplicate_name_refused_case_insensitive_and_bad_role_refused(engine):
     from pydantic import ValidationError
 
@@ -96,7 +108,8 @@ def test_rights_to_approve_adds_reverse_only_for_undo_actions():
                                          "record_supplier_credit", "reverse_landed_cost",
                                          "reverse_credit_note", "reverse_discount", "reverse_write_off",
                                          "reverse_refund",
-                                         "reverse_journal", "reverse_expense", "reverse_transfer"})
+                                         "reverse_journal", "reverse_expense", "reverse_transfer",
+                                         "reverse_pay_run"})
     for action in pr.UNDO_ACTIONS:
         assert pr.rights_to_approve(action) == ("approve", "post", "reverse")
     assert pr.rights_to_approve("add_person") == ("approve", "post", "administer_users")

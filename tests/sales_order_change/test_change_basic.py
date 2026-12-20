@@ -30,18 +30,23 @@ def _lines(b: Books, number: str) -> list[dict]:
             {"c": b.company, "o": order_id}).mappings().all()]
 
 
+def _dated(row) -> dict:
+    return {k: date.fromisoformat(v) if k.endswith("_date") and isinstance(v, str) else v
+            for k, v in row.items()}
+
+
 def _order(b: Books, number: str) -> dict:
     with b.engine.connect() as conn:
-        return dict(conn.execute(text(
+        return _dated(dict(conn.execute(text(
             "SELECT number, revision, delivery_date, total FROM sales_order"
-            " WHERE company_id = :c AND number = :n"), {"c": b.company, "n": number}).mappings().one())
+            " WHERE company_id = :c AND number = :n"), {"c": b.company, "n": number}).mappings().one()))
 
 
 def _revisions(b: Books, number: str) -> list[dict]:
     with b.engine.connect() as conn:
         order_id = conn.execute(text("SELECT id FROM sales_order WHERE company_id = :c AND number = :n"),
                                 {"c": b.company, "n": number}).scalar_one()
-        return [dict(r) for r in conn.execute(text(
+        return [_dated(dict(r)) for r in conn.execute(text(
             "SELECT revision, delivery_date, total, operation_key FROM sales_order_revision"
             " WHERE order_id = :o ORDER BY revision"), {"o": order_id}).mappings().all()]
 

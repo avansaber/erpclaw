@@ -12,8 +12,10 @@ from erpclaw_books_server.app import build_app
 from erpclaw_books_server.settings import Settings
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
-from erpclaw_core.common import company_ctx
+from erpclaw_core.common import company_ctx, new_id, now
+from conftest import IS_SQLITE_RUN
 from erpclaw_core.db import metadata, read_only
+import pytest
 
 
 def _build(engine, person, **overrides):
@@ -39,8 +41,18 @@ def _play(eng, owner, action, fields):
 def _people(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "Viewer", ["view"], [cid])
-        administration.add_principal(conn, "Nobody", [], [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the rows as setup
+            for name, perms in (("Viewer", ["view"]), ("Nobody", [])):
+                pid = new_id()
+                conn.execute(m.principal.insert().values(
+                    id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                    token_sha256=None, created_at=now()))
+                for perm in perms:
+                    conn.execute(m.principal_grant.insert().values(
+                        principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, "Viewer", ["view"], [cid])
+            administration.add_principal(conn, "Nobody", [], [cid])
     return door.person(engine), door.person(engine, "Viewer"), door.person(engine, "Nobody")
 
 
@@ -139,6 +151,7 @@ def _counts(engine) -> dict:
                 for name, table in metadata.tables.items() if name in present}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_signed_in_person_gets_the_pdf_and_nothing_is_written(engine):
     async def scenario():
         owner, _, _ = _people(engine)
@@ -157,6 +170,7 @@ def test_signed_in_person_gets_the_pdf_and_nothing_is_written(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_signed_out_and_no_view_get_no_pdf(engine):
     async def scenario():
         owner, _, _ = _people(engine)
@@ -178,6 +192,7 @@ def test_signed_out_and_no_view_get_no_pdf(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_unknown_number_is_404_and_estimates_serve(engine):
     async def scenario():
         owner, _, _ = _people(engine)

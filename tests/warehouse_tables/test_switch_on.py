@@ -13,6 +13,7 @@ from erpclaw_core import approvals, books_update, door
 from erpclaw_core import models as m
 from erpclaw_core import setup
 from erpclaw_core.plugins import REGISTRY, check_installed, enable_plugin
+import pytest
 
 
 def _installs(eng) -> dict:
@@ -50,11 +51,11 @@ def test_switch_on_card_switches_warehouse_on():
         assert approvals.approve(eng, card.approval_id, card.digest).status == "committed"
         card = approvals.propose(eng, REGISTRY.contracts["switch_on_plugin"], {"plugin": "warehouse"})
         assert card.status == "card", (card.status, card.text)
-        assert card.card["title"] == "Switch on the Warehouse plugin"
+        assert card.card["title"] == "Switch on the Warehouse app"
         assert ["Adds", "Bins, pick lists, packing and labels in a warehouse."] in card.card["lines"]
         out = approvals.approve(eng, card.approval_id, card.digest)
         assert out.status == "committed", (out.status, out.text)
-        assert out.text == "Warehouse is on."
+        assert out.text == "The Warehouse app is on."
         assert out.data == {"plugin": "warehouse", "status": "on"}
         assert _installs(eng)["warehouse"]["status"] == "installed"
         check_installed(eng)
@@ -63,6 +64,7 @@ def test_switch_on_card_switches_warehouse_on():
         eng.dispose()
 
 
+@pytest.mark.postgres_only("migration history")
 def test_books_made_before_gain_warehouse_switched_off_from_the_update(engine, runtime_login):
     from sqlalchemy.engine import make_url
 

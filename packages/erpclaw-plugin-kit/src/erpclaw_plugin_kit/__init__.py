@@ -8,13 +8,13 @@ from __future__ import annotations
 from types import ModuleType
 from typing import Callable
 
-from . import (check_alone, check_books_rules, check_manifest, check_migrations, check_no_money,
+from . import (check_alone, check_books_rules, check_imports, check_manifest, check_migrations, check_no_money,
                  check_refused_twice, check_scenarios, check_switch)
 
 Check = tuple[int, str, Callable]
 
 CHECKS: tuple[ModuleType, ...] = (check_manifest, check_alone, check_scenarios, check_migrations,
-                                  check_books_rules, check_no_money, check_refused_twice, check_switch)
+                                  check_books_rules, check_no_money, check_refused_twice, check_switch, check_imports)
 
 
 def checks(modules=CHECKS) -> list[Check]:

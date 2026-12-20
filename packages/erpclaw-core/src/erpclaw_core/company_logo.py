@@ -18,8 +18,8 @@ from . import files as file_store
 from . import models as m
 from . import uploads as held_uploads
 from .common import Ctx, Refusal, audit
-from .company_contracts import _token, resolution_field
-from .contracts import Input, Preview, Result, Shown, WriteContract
+from .company_contracts import resolution_field
+from .contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from .outcomes import committed_result
 
 MAX_LOGO_BYTES = 1048576
@@ -172,8 +172,8 @@ def preview_company_logo(ctx: Ctx, inp: SetCompanyLogo) -> Preview:
                              "a document already sent keeps its own copy")
         sh.book(NOTHING_POSTED)
         sh.title("Take the logo off")
-        return Preview(sh.card(), _token(ctx.company_id, current_sha or "none",
-                                         current_type or "none"))
+        return Preview(sh.card(), state_token(ctx.company_id, current_sha or "none",
+                                              current_type or "none"))
     row, data, width, height, current_sha, current_type = _set_plan(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("File", f"{row['name']} ({fmt_size(len(data))}, {short_type(row['media_type'])})")
@@ -182,9 +182,9 @@ def preview_company_logo(ctx: Ctx, inp: SetCompanyLogo) -> Preview:
                         "a document already sent keeps its own copy")
     sh.book(NOTHING_POSTED)
     sh.title("Set the company logo")
-    return Preview(sh.card(), _token(ctx.company_id, row["sha256"], row["media_type"],
-                                     width, height, current_sha or "none",
-                                     current_type or "none"))
+    return Preview(sh.card(), state_token(ctx.company_id, row["sha256"], row["media_type"],
+                                          width, height, current_sha or "none",
+                                          current_type or "none"))
 
 
 def read_set_company_logo(ctx: Ctx, inp: SetCompanyLogo) -> list[tuple[str, str]]:
@@ -224,5 +224,5 @@ SET_COMPANY_LOGO = WriteContract(
     find_by_operation_key=_committed, read_set=read_set_company_logo,
     plain="set the company logo", planned_name="setting the company logo",
     moves_money=False,
-    no_date_reason={"en": "setting the company logo posts nothing."})
+    no_date_reason={"en": "setting the company logo posts nothing."}, policy_class="ask")
 

@@ -31,6 +31,7 @@ def books(monkeypatch):
         eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_without_export_refuses_forbidden(books):
     eng, owner = books
     with eng.begin() as conn:

@@ -185,6 +185,6 @@ SET_BILLING_ADDRESS = WriteContract(
     "Set a customer's billing address for the documents.",
     SetBillingAddress, preview=preview_billing_address, commit=commit_billing_address,
     find_by_operation_key=billing_by_key, read_set=read_set_billing_address, amounts=(),
-    moves_money=False, no_date_reason={"en": "Setting a billing address posts nothing."})
+    moves_money=False, policy_class="routine", no_date_reason={"en": "Setting a billing address posts nothing."})
 
 CONTRACTS = [SET_BILLING_ADDRESS]

@@ -12,6 +12,7 @@ from erpclaw_core.common import Refusal
 from erpclaw_core.outbox import OutboundMessage, SendOutcome
 from erpclaw_core.plugins import REGISTRY, install_plugin, uninstall_plugin
 from erpclaw_core.setup import create_company
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
 
 
 MSG = OutboundMessage(id="6d1f3c2e-0000-4000-8000-000000000001", company_id="c0ffee00-0000-4000-8000-000000000001",
@@ -70,6 +71,8 @@ def email_loaded(engine):
 
 
 def test_new_books_keep_the_folder_connector(email_loaded):
+    if IS_SQLITE_RUN and holds_a_company(email_loaded):
+        email_loaded = empty_books()
     create_company(email_loaded, "Wayne Books")  # installs every loaded plugin these books lack
     with email_loaded.connect() as conn:
         installed = set(conn.execute(select(m.plugin_install.c.name)).scalars())
@@ -77,6 +80,8 @@ def test_new_books_keep_the_folder_connector(email_loaded):
 
 
 def test_the_smtp_plugin_is_the_owners_choice_and_refused_beside_the_folder(email_loaded):
+    if IS_SQLITE_RUN and holds_a_company(email_loaded):
+        email_loaded = empty_books()
     create_company(email_loaded, "Wayne Books")
     with pytest.raises(Refusal) as e:
         install_plugin(email_loaded, "email")
@@ -84,6 +89,7 @@ def test_the_smtp_plugin_is_the_owners_choice_and_refused_beside_the_folder(emai
     assert str(e.value) == "These books already send messages through email_folder; disable it first."
 
 
+@pytest.mark.postgres_only(reason="needs a second company in the same books; SQLite books hold one company")
 def test_another_company_keeps_the_owners_chosen_connector(email_loaded):
     """With the folder connector uninstalled and the SMTP plugin installed by the owner, creating another company does
     not try to bring the folder connector back (one message connector per set of books)."""

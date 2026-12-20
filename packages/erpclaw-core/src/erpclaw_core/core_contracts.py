@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
-import hashlib
 import inspect
 import json
 import os
@@ -16,12 +15,13 @@ from typing import Annotated, Literal
 from pydantic import BeforeValidator, Field, WithJsonSchema, StringConstraints, field_validator, model_validator
 from sqlalchemy import exists, func, select
 
-from . import administration, models as m, opening_position, outbox, supplier_payments, supplier_payment_reversals as supplier_reversal
-from . import supplier_payment_service
+from . import administration, feedback, models as m, opening_position, outbox, people, supplier_payments, supplier_payment_reversals as supplier_reversal
+from . import dimension_service, policy, supplier_payment_service
 from .payables import paying_account
 from .catalogue import stock_item_creation_on
-from .common import Ctx, Refusal, audit, new_id, company_today, validate_time_zone
-from .contracts import FIGURES, Amount, Contract, Input, Preview, Result, Shown, WriteContract
+from .common import Ctx, Refusal, audit, company_today, validate_time_zone
+from .contracts import FIGURES, Amount, Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from .accounts import create_account
 from .ledger import account_by_number, cash_account
 from .masters import (_core_words, _distance, _near, _norm, _same_name, create_item, create_party, customer_label, customers, find_customer, find_item,
                       find_supplier, master_page, suppliers)
@@ -29,7 +29,7 @@ from .metrics import Metric, MetricResult, MetricRow, render
 from .periods import Period, fiscal_year_bounds, fiscal_year_of, period_for
 from .manifest import PUBLISHER, Capabilities, Manifest, Source
 from .core_declarations import ACCOUNT_ROLES, AREAS, OWED_SOURCES, POSTING_TYPES, RIGHTS, SERIES, SERVICES, TOOL_AREAS
-from .plugin_switch import LIST_PLUGINS, SWITCH_OFF_PLUGIN, SWITCH_ON_PLUGIN, _check_can_enable
+from .plugin_switch import ADD_APP, LIST_PLUGINS, SWITCH_OFF_PLUGIN, SWITCH_ON_PLUGIN, _check_can_enable
 from .plugins import REGISTRY, Plugin, call_service, enable_plugin, enabled_plugins
 from .textkey import text_key
 from .profit import PROFIT
@@ -44,6 +44,7 @@ from .company_contracts import (GET_COMPANY_PROFILE, SET_UP_COMPANY, SET_COMPANY
                                 commit_set_up, SetCompanyProfile, PROFILE_COLUMNS, _profile_plan,
                                 preview_company_profile, read_set_company_profile, commit_company_profile)
 from .company_logo import SET_COMPANY_LOGO
+from .consent_withdrawal import CONTRACT as WITHDRAW_HOSTED_CONSENT
 from .item_contracts import (ADD_ITEM, LIST_ITEMS, CHANGE_ITEM, Price, _no_float, _price_question, AddItem,
                              _item_kind_unit, _item_plan, _stock_setup_call, _item_stock_plan, preview_add_item,
                              read_set_add_item, commit_add_item, ChangeItem, list_items)
@@ -309,7 +310,7 @@ def get_metric(ctx: Ctx, inp: GetMetric) -> Result:
                       f"Measures I can give you now: {known}. "
                       f"For a cash or bank balance use get_report with account_balances or "
                       f"balance_sheet; for net profit use get_report with profit_and_loss. "
-                      f"If no report holds it, a plugin that is switched off may add it "
+                      f"If no report holds it, an app that is switched off may add it "
                       f"(list_plugins).",
                       {"known": False})
     for filter_name in ("customer", "city", "supplier", "item", "warehouse"):
@@ -480,9 +481,6 @@ def _unquoted(v: str | None) -> str | None:
     return v
 
 
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
     """A committed setup or master by its operation key, from its outcome row (its rows carry no key)."""
@@ -528,7 +526,7 @@ def preview_add_cash_account(ctx: Ctx, inp: AddCashAccount) -> Preview:
     sh.line("Parent", "1000 Assets")
     sh.book("Nothing in the books changes; this only adds the place the money will be paid from.")
     sh.title("Add Cash on Hand")
-    return Preview(sh.card(), _token(number, parent["id"]))
+    return Preview(sh.card(), state_token(number, parent["id"]))
 
 
 def read_set_add_cash_account(ctx: Ctx, inp: AddCashAccount) -> list[tuple[str, str]]:
@@ -539,10 +537,8 @@ def read_set_add_cash_account(ctx: Ctx, inp: AddCashAccount) -> list[tuple[str, 
 
 def commit_add_cash_account(ctx: Ctx, inp: AddCashAccount, key: str) -> Result:
     number, parent = _cash_account_plan(ctx, inp)
-    aid = new_id()
-    ctx.conn.execute(m.account.insert().values(
-        id=aid, company_id=ctx.company_id, number=number, name="Cash on Hand", root_type="asset",
-        account_type="bank", parent_id=parent["id"], normal_side="debit", is_group=False, frozen=False))
+    aid = create_account(ctx, number=number, name="Cash on Hand", root="asset", parent=parent["number"],
+                         account_type="bank", normal_side="debit")["id"]
     detail = {"name": "Cash on Hand", "number": number}
     audit(ctx, "add_cash_account", "account", aid, detail=detail)
     return Result(f"Added {number} Cash on Hand.", detail)
@@ -655,7 +651,7 @@ def preview_resend_message(ctx: Ctx, inp: ResendMessage) -> Preview:
     if row["status"] == "unknown":
         sh.warning("Sending again may mean the recipient gets this message twice.")
     sh.book("The same message will be queued again. Nothing is posted to your books.")
-    return Preview(sh.card(), _token(json.dumps(row, sort_keys=True, default=str)))
+    return Preview(sh.card(), state_token(json.dumps(row, sort_keys=True, default=str)))
 
 
 def read_set_resend_message(ctx: Ctx, inp: ResendMessage) -> list[tuple[str, str]]:
@@ -846,7 +842,7 @@ def preview_consent_card(ctx: Ctx, inp: ConsentHostedModel) -> Preview:
         sh.line(TEXT["details"], f"{inp.endpoint_host}, {inp.model_id}, {inp.provider}")
     for word in card_words(inp.model_dump()):
         sh.book(word)
-    return Preview(sh.card(), _token(*inp.model_dump().values()))
+    return Preview(sh.card(), state_token(*inp.model_dump().values()))
 
 
 def commit_consent_card(ctx: Ctx, inp: ConsentHostedModel, key: str) -> Result:
@@ -860,28 +856,34 @@ MANIFEST = Manifest(
     source=Source(repository="workspace", commit="workspace"), engine=">=0.0.2", after_core_revision="0001",
     depends={}, conflicts=[], owned_tables=[],  # core's tables carry the "core" owner mark (models.py)
     contracts={"get_metric": "read", "list_customers": "read", "list_suppliers": "read", "list_items": "read",
-               "set_up_company": "write", "consent_hosted_model": "write", "set_company_profile": "write",
+               "set_up_company": "write", "consent_hosted_model": "write", "withdraw_hosted_consent": "write",
+               "set_company_profile": "write",
                "get_company_profile": "read",
                "set_company_logo": "write",
                "add_customer": "write", "add_supplier": "write",
                "add_cash_account": "write", "add_item": "write", "change_customer": "write",
                "change_supplier": "write", "change_item": "write", "resend_message": "write",
-               "list_messages": "read", "add_person": "write",
+               "list_messages": "read", "add_person": "write", "list_persons": "read", "list_audit": "read",
+               "change_person": "write", "remove_person": "write",
                supplier_reversal.NAME: "write", opening_position.NAME: "write", "pay_supplier": "write",
                "switch_on_plugin": "write", "switch_off_plugin": "write", "list_plugins": "read",
+               "add_app": "write",
                "add_dimension_kind": "write",
                "add_dimension_value": "write", "freeze_dimension_value": "write", "list_dimensions": "read",
-               "list_tagged_lines": "read", "add_unit": "write", "set_item_units": "write"},
+               "list_tagged_lines": "read", "add_unit": "write", "set_item_units": "write",
+               feedback.CONSENT: "write", feedback.GIVE: "write", feedback.FILE: "read", feedback.WITHDRAW: "write",
+               policy.SET: "write", policy.LIST: "read"},
     calls=[], slots={},
     voucher_types=["journal", "opening", "year_end_close", "supplier_payment"], capabilities=Capabilities(network=[], files=[]),
     metrics=["receivables", "payables", "profit", "unpaid_bill_count"],
     uses=["stock.plan_position_stock?", "stock.write_position_stock?", "stock.list_warehouses?", "stock.preview_create_warehouse?", "stock.create_warehouse?",
           "stock.preview_make_stock_item?", "stock.make_stock_item?", "stock.stock_on_hand?",
-          "currency.lookup_rate?", "currency.convert?", "usa.seed_us_books?", "bank.default_account?",
+          "currency.lookup_rate?", "currency.convert?", "bank.default_account?",
           "bank.unlink_voucher?"],
-    plugin_contract="plugin/5", areas=AREAS, tool_areas=TOOL_AREAS, series=SERIES,
-    posting_types=POSTING_TYPES, rights=RIGHTS, account_roles=ACCOUNT_ROLES,
+    plugin_contract="plugin/6", areas=AREAS, tool_areas={**TOOL_AREAS, **feedback.TOOL_AREAS}, series=SERIES,
+    posting_types=POSTING_TYPES, rights={**RIGHTS, **feedback.RIGHTS}, account_roles=ACCOUNT_ROLES,
     owed_sources=OWED_SOURCES, services=SERVICES,
+    approval_amounts=["pay_supplier", supplier_reversal.NAME, opening_position.NAME],
 )
 
 PLUGIN = Plugin(
@@ -896,7 +898,8 @@ PLUGIN = Plugin(
                              ConsentHostedModel, preview=preview_consent_card, commit=commit_consent_card,
                              find_by_operation_key=_committed, read_set=lambda ctx, inp: [],
                              plain="choose a hosted model", moves_money=False,
-                             no_date_reason={"en": "Choosing a hosted model posts nothing."}),
+                             no_date_reason={"en": "Choosing a hosted model posts nothing."}, policy_class="ask"),
+               WITHDRAW_HOSTED_CONSENT,
                SET_UP_COMPANY,
                SET_COMPANY_PROFILE,
                GET_COMPANY_PROFILE,
@@ -908,7 +911,7 @@ PLUGIN = Plugin(
                              AddCashAccount, preview=preview_add_cash_account, commit=commit_add_cash_account,
                              find_by_operation_key=_committed, read_set=read_set_add_cash_account,
                              plain="add cash accounts", planned_name="adding a cash account", moves_money=False,
-                             no_date_reason={"en": "adding an account posts nothing."}),
+                             no_date_reason={"en": "adding an account posts nothing."}, policy_class="ask"),
                # its selling price is a money figure the books keep, shown on its card
                ADD_ITEM,
                LIST_CUSTOMERS,
@@ -920,7 +923,8 @@ PLUGIN = Plugin(
                              find_by_operation_key=find_resend_message, read_set=read_set_resend_message,
                              planned=outbox.PLANNED,
                              plain="send a message again", planned_name="sending a message again", moves_money=False,
-                             no_date_reason={"en": "Sending a message again posts nothing to the books."}),
+                             no_date_reason={"en": "Sending a message again posts nothing to the books."},
+                             policy_class="mails"),
                Contract("list_messages", "core", "read",
                         "List recent messages from these books with their state: waiting to send, "
                         "sending, written to the mail folder, handed to the mail server, unknown, or "
@@ -933,17 +937,18 @@ PLUGIN = Plugin(
                              commit=commit_supplier_reversal, read_set=read_set_supplier_reversal,
                              find_by_operation_key=supplier_reversal.find_reversal_by_key,
                              planned=None,
-                             plain="reverse supplier payments", moves_money=True, amounts=("amount", "reopened")),
+                             plain="reverse supplier payments", moves_money=True, amounts=("amount", "reopened"),
+                             policy_class="money_out"),
                opening_position.CONTRACT,
-               administration.ADD_PERSON, SWITCH_ON_PLUGIN, SWITCH_OFF_PLUGIN, LIST_PLUGINS,
+               administration.ADD_PERSON, *people.CONTRACTS, SWITCH_ON_PLUGIN, SWITCH_OFF_PLUGIN, LIST_PLUGINS, ADD_APP,
                WriteContract("pay_supplier", "core", "write",
                              "Pay a supplier from an account, with the owner's approval before saving.",
                              PaySupplierInput, preview=preview_pay_supplier, commit=commit_pay_supplier,
                              read_set=read_set_pay_supplier, find_by_operation_key=supplier_payments.find_payment_by_key,
                              plain="pay suppliers", planned_name="paying a supplier", moves_money=True,
-                             amounts=("amount", "outstanding")),
+                             amounts=("amount", "outstanding"), policy_class="money_out"),
                ADD_DIMENSION_KIND, ADD_DIMENSION_VALUE, FREEZE_DIMENSION_VALUE, LIST_DIMENSIONS,
-               LIST_TAGGED_LINES, ADD_UNIT, SET_ITEM_UNITS],
+               LIST_TAGGED_LINES, ADD_UNIT, SET_ITEM_UNITS, *feedback.CONTRACTS, policy.SET_POLICY_LIMIT, policy.LIST_POLICY_LIMITS],
     metrics=[RECEIVABLES, PAYABLES, PROFIT, UNPAID_BILLS],
-    services=[*supplier_payment_service.SERVICES, *opening_position.SERVICES],
+    services=[*dimension_service.SERVICES, *supplier_payment_service.SERVICES, *opening_position.SERVICES],
 )

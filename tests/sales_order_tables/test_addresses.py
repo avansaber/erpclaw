@@ -96,8 +96,8 @@ def test_preview_read_set_commit_and_replay_take_a_kind(engine):
             customer_address.c.customer_id == cust_id,
             customer_address.c.kind == "shipping")).scalar_one()
         assert ("sales_customer_address", ship_id) in rows
-        card, done = b.run("set_billing_address", customer="Acme Corporation", city="Pune")
-        assert done.status == "committed", done.text
+    card, done = b.run("set_billing_address", customer="Acme Corporation", city="Pune")
+    assert done.status == "committed", done.text
     with engine.connect() as conn:
         ctx = company_ctx(conn, company_id=b.company)
         found = billing_by_key(ctx, card.operation_key, kind="shipping")

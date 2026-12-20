@@ -12,7 +12,6 @@ card that shows that photo; code computes nothing from it.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated
@@ -26,9 +25,10 @@ from erpclaw_core import models as m
 from erpclaw_core import uploads as core_uploads
 from erpclaw_core.accounts import SPECIAL_LEAVES
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Input, Preview, Result, Shown
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, state_token
 from erpclaw_core.money import PLAIN, MoneyError, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
+from erpclaw_core.plugins import call_service
 
 from . import tables as t
 
@@ -99,10 +99,6 @@ class ExpensePlan:
     read: bool = False  # the amount was read from the photo, not said
     receipt: dict | None = None  # the held upload the card shows and the commit keeps
     receipt_filled: bool = False  # no photo was named: the one held photo was taken
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _amount(ctx: Ctx, value) -> Decimal:
@@ -210,6 +206,18 @@ def _unkept_photos(ctx: Ctx) -> list[str]:
         if core_attachments.carriable(u["media_type"]) and u["created_at"] >= since))
 
 
+def _budget_preview(ctx, plan):
+    lines = [{"account_id": plan.expense["id"], "date": plan.spent_on.isoformat(),
+              "debit": str(plan.amount), "credit": "0",
+              "dimensions": {name: row["name"] for name, row in (plan.tags or {}).items()}}]
+    try:
+        return call_service(ctx, "expenses", "budgets.spend_left", {"lines": lines})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
+        return {"rows": [], "read_set": [], "asks": False}
+
+
 def preview_expense(ctx: Ctx, inp: RecordExpenseInput) -> Preview:
     plan = _plan(ctx, inp)
     sh = Shown(ctx.currency)
@@ -257,7 +265,11 @@ def preview_expense(ctx: Ctx, inp: RecordExpenseInput) -> Preview:
     if receipt is not None:
         parts += [(receipt["id"], receipt["name"], receipt["size"], receipt["sha256"])]
     parts += [f"{name}={row['id']}" for name, row in sorted((plan.tags or {}).items())]
-    return Preview(sh.card(), _token(*parts))
+    budget = _budget_preview(ctx, plan)
+    for row in budget["rows"]:
+        sh.line("Budget left", row["text"])
+    return Preview(sh.card(), state_token(*parts), needs=ApprovalNeeds(amount=plan.amount),
+                   policy_class="ask" if budget["asks"] else None)
 
 
 def read_set_expense(ctx: Ctx, inp: RecordExpenseInput) -> list[tuple[str, str]]:
@@ -265,7 +277,8 @@ def read_set_expense(ctx: Ctx, inp: RecordExpenseInput) -> list[tuple[str, str]]
     return [("company", ctx.company_id), ("fiscal_period", plan.period["id"]),
             ("account", plan.expense["id"]), ("account", plan.paid_from["id"]),
             *[("dimension_value", row["id"]) for row in (plan.tags or {}).values()],
-            *([("upload", plan.receipt["id"])] if plan.receipt is not None else [])]
+            *([("upload", plan.receipt["id"])] if plan.receipt is not None else []),
+            *map(tuple, _budget_preview(ctx, plan)["read_set"])]
 
 
 def _expense_result(ctx: Ctx, exp: dict) -> Result:
@@ -300,6 +313,12 @@ def commit_expense(ctx: Ctx, inp: RecordExpenseInput, key: str) -> Result:
     lines = [ledger.Line(plan.expense["id"], debit=plan.amount, dimensions=mapping),
              ledger.Line(plan.paid_from["id"], credit=plan.amount)]
     posted = ledger.post(ctx, plan.spent_on, VOUCHER, voucher_id, lines, operation_key=key)
+    try:
+        call_service(ctx, "expenses", "budgets.check_spend", {
+            "posting_ids": [posted.posting_id], "operation_key": key, "document": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
     audit(ctx, "record_expense", "purchase_expense", voucher_id,
           detail={"number": number, "amount": str(plan.amount), "posting_id": posted.posting_id})
     if plan.receipt is not None:

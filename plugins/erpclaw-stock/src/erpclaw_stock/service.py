@@ -464,6 +464,7 @@ class Move:
     serial_id: str | None = None  # a unit with a serial: always one of quantity 1
     serial_number: str | None = None
     reservation_id: str | None = None  # the reservation the line uses up, or none
+    bins: list[dict] = field(default_factory=list)  # a reversal's mirror: the bin parts it puts back or takes out
 
 
 def _apply(p: Pair, mv: Move) -> None:
@@ -543,7 +544,7 @@ def watch_bins(ctx: Ctx, item_id: str, warehouse_id: str) -> None:
         return
     from erpclaw_core import approval_scope
 
-    if approval_scope._can_register(ctx):
+    if approval_scope.can_register(ctx):
         ctx.register_check(BINS_CHECK, check_bins_above_stock)
 
 
@@ -568,16 +569,39 @@ def check_bins_above_stock(ctx: Ctx) -> None:
 
 
 def bins_words(ctx: Ctx, moves: list[Move]) -> list[str]:
-    """The words a stock cancel card adds where bins of a reversal's warehouse hold its item: goods a reversal
-    gives back go to the stock outside bins, and goods it takes out leave it, the bins keeping what they hold."""
-    words = []
+    """The words a stock cancel card adds for the bins of a reversal. A mirror that follows its original's bins
+    names each bin, with what goes back into it or leaves it ("5 unit of Widget go back into bin A-01 of Main
+    Warehouse."), and the part with no bin as stock outside bins. A mirror with no bin, where bins of its warehouse
+    hold the item, says as before that goods given back go to the stock outside bins and goods taken out leave it,
+    the bins keeping what they hold."""
+    words: list[str] = []
+    parts: dict[tuple, Decimal] = {}  # (item, warehouse, direction, bin or None) -> quantity, in card order
     for mv in moves:
-        if held_in_bins(ctx, mv.pair.item["item_id"], mv.pair.wh["id"]) <= 0:
+        key = (mv.pair.item["item_id"], mv.pair.wh["id"], mv.direction)
+        if mv.bins:
+            for part in mv.bins:
+                parts[(*key, part["bin"], part["code"])] = parts.get((*key, part["bin"], part["code"]), ZERO) \
+                    + part["qty"]
+            rest = mv.qty - sum((part["qty"] for part in mv.bins), ZERO)
+            if rest > 0:
+                parts[(*key, None, None)] = parts.get((*key, None, None), ZERO) + rest
+            continue
+        if held_in_bins(ctx, *key[:2]) <= 0:
             continue
         said = ("The goods go back to stock outside bins." if mv.direction == "in" else
                 "The goods leave stock outside bins; the bins keep what they hold.")
         if said not in words:
             words.append(said)
+    for (item_id, warehouse_id, direction, bin_id, code), qty in parts.items():
+        item, wh = company_item(ctx, item_id), warehouse(ctx, warehouse_id)
+        goods = f"{qty_text(qty)} {item['unit']} of {item['name']}"
+        one = qty == ONE
+        if direction == "in":
+            place = f"into bin {code} of {wh['name']}" if bin_id else f"to stock outside bins in {wh['name']}"
+            words.append(f"{goods} {'goes' if one else 'go'} back {place}.")
+        else:
+            place = f"bin {code} of {wh['name']}" if bin_id else f"stock outside bins in {wh['name']}"
+            words.append(f"{goods} {'leaves' if one else 'leave'} {place}.")
     return words
 
 
@@ -891,10 +915,10 @@ class Trusted:
 def authorize(ctx: Ctx, trusted: Trusted | None, write: str) -> None:
     """Require core's current approval or the explicit, non-approval Trusted path."""
     from erpclaw_core import approval_scope, approvals
-    from erpclaw_core.plugins import REGISTRY, declares_service
+    from erpclaw_core.plugins import declares_service, owner_of_contract
 
     if trusted is not None:
-        if ctx.extra.get("commit") or approval_scope._related_issued(ctx):
+        if ctx.extra.get("commit") or approval_scope.related_issued(ctx):
             raise ValueError("a trusted write never runs under an approval's commit flag")
         ledger.lock_chain(ctx)  # preserve chain-first order for the explicit bootstrap path
         ctx.extra["stock_trusted"] = trusted  # where the write's bins guard registers (`watch_bins`)
@@ -903,7 +927,7 @@ def authorize(ctx: Ctx, trusted: Trusted | None, write: str) -> None:
     card = ctx.conn.execute(select(m.approval.c.contract).where(
         m.approval.c.id == approval_id, m.approval.c.company_id == ctx.company_id
     )).first() if approval_id else None
-    plugin = REGISTRY.contract_plugin.get(card.contract) if card is not None else None
+    plugin = owner_of_contract(card.contract) if card is not None else None
     declared = plugin is not None and (plugin == "stock" or declares_service(plugin, f"stock.{write}"))
     if card is None or not declared:
         raise Refusal("A stock write runs only inside the commit of an approved card that declares it.",
@@ -916,7 +940,7 @@ def check_fresh(ctx: Ctx, pairs: list[Pair], extra_rows: list[tuple[str, str]] =
     Backstop: every head it moves, and the entries it reads, must be in that card's read set with the digest stored
     at approval, unless this commit already moved them. A card whose read set left them out, or a row that moved, is
     refused as stale. A trusted internal write has no card, so nothing to compare."""
-    from erpclaw_core.approvals import _row_digest, committing
+    from erpclaw_core.approvals import committing, row_digest
 
     if trusted is not None:  # authorized by the caller's own explicit path (authorize ran first)
         return
@@ -932,7 +956,7 @@ def check_fresh(ctx: Ctx, pairs: list[Pair], extra_rows: list[tuple[str, str]] =
     for tbl, key in rows:
         if (tbl, key) in moved:
             continue
-        if stored.get((tbl, key)) != _row_digest(ctx.conn, tbl, key):
+        if stored.get((tbl, key)) != row_digest(ctx.conn, tbl, key):
             raise Refusal("The stock this card read has changed since it was shown, so nothing was saved; ask again "
                           "for a fresh card.", "stale", table=tbl)
 
@@ -991,7 +1015,15 @@ def _entry_id(ctx: Ctx, mv: Move, posting_date: date, voucher_type: str, voucher
         ctx.conn.execute(t.entry.insert().values(**base))
     _fifo_rows(ctx, mv, eid)
     _move_head(ctx, p, seq, mv, posting_date)
+    note_entry_written(ctx, eid, mv)
     return eid
+
+
+def note_entry_written(ctx: Ctx, eid: str, mv: Move) -> None:
+    """Keep an entry this commit wrote, with its pair, direction and quantity: a bin move may name only such an
+    entry, and records the entry's bin within its quantity."""
+    ctx.extra.setdefault("stock_entries_written", {})[eid] = {
+        "item": mv.pair.item["item_id"], "warehouse": mv.pair.wh["id"], "direction": mv.direction, "qty": mv.qty}
 
 
 def _fifo_rows(ctx: Ctx, mv: Move, eid: str) -> None:
@@ -1261,20 +1293,24 @@ def _serial_receipt_moves(ctx: Ctx, p: Pair, got: serials.ReceiptSerials, value:
     return moves
 
 
-def _receive_lines(ctx: Ctx, moves: list[Move]) -> list[dict]:
+def _receive_lines(ctx: Ctx, moves: list[Move], entry_ids: list[str] | None = None) -> list[dict]:
     """One received line for each input line: a line of serials shows as one line, its units together, with one
-    row for its serials."""
-    by_line: dict[int, list[Move]] = {}
-    for mv in moves:
-        by_line.setdefault(mv.line_no, []).append(mv)
+    row for its serials. Once written (`entry_ids`, one for each move), each line names its own entries: a line of
+    serials has one for each unit, so the owner pairs entries with its lines by these, never by counting."""
+    by_line: dict[int, list[int]] = {}
+    for at, mv in enumerate(moves):
+        by_line.setdefault(mv.line_no, []).append(at)
     out = []
-    for group in by_line.values():
+    for of_line in by_line.values():
+        group = [moves[at] for at in of_line]
         line = _receive_line(ctx, replace(group[0], qty=sum((mv.qty for mv in group), ZERO),
                                           value=sum((mv.value for mv in group), ZERO)))
         received = [mv.serial_number for mv in group if mv.serial_number is not None]
         if received:
             unit_word = company_item(ctx, group[0].pair.item["item_id"]).get("unit") or "unit"
             line["card_rows"] = [*line.get("card_rows", []), serials.range_row(received, unit_word)]
+        if entry_ids is not None:
+            line["entry_ids"] = [entry_ids[at] for at in of_line]
         out.append(line)
     return out
 
@@ -1299,7 +1335,7 @@ def receive_in(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date,
     out = ledger_lines(ctx, moves, inventory_only=True)
     ids = [_entry_id(ctx, mv, posting_date, voucher_type, voucher_id) for mv in moves]
     contribute(ctx, ("voucher", voucher_type, voucher_id), lines_net(out), trusted)
-    res: dict = {"lines": _receive_lines(ctx, moves), "ledger_lines": out, "entry_ids": ids}
+    res: dict = {"lines": _receive_lines(ctx, moves, ids), "ledger_lines": out, "entry_ids": ids}
     warns = [mv.warning for mv in moves if mv.warning]
     if warns:
         res["warnings"] = warns
@@ -1842,15 +1878,41 @@ def _voucher_entries(ctx: Ctx, voucher_type: str, voucher_id: str) -> list[dict]
     return [dict(r) for r in rows]
 
 
-def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: date, *, lock: bool) -> list[Move]:
+def _netted_after(ctx: Ctx, item_id: str, wh_id: str, after_seq: int,
+                  reversed_first: tuple[tuple[str, str], ...]) -> bool:
+    """Whether every movement of the item in the warehouse after `after_seq` leaves the stock as it was before it: an
+    entry of a voucher that the same commit reverses first (`reversed_first`), or an entry and its reversal both
+    after it. Any other movement after it is a later movement of that stock."""
+    e = t.entry
+    later = [dict(r) for r in ctx.conn.execute(
+        select(e.c.id, e.c.voucher_type, e.c.voucher_id, e.c.reverses_entry_id).where(
+            e.c.company_id == ctx.company_id, e.c.item_id == item_id, e.c.warehouse_id == wh_id,
+            e.c.seq > after_seq)).mappings()]
+    ids = {r["id"] for r in later}
+    mirrored = {r["reverses_entry_id"] for r in later if r["reverses_entry_id"] is not None}
+    first = set(reversed_first)
+    return all((r["voucher_type"], r["voucher_id"]) in first or r["id"] in mirrored or r["reverses_entry_id"] in ids
+               for r in later)
+
+
+def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: date, *, lock: bool,
+                   reversed_first: tuple[tuple[str, str], ...] | None = None,
+                   state: dict | None = None) -> list[Move]:
+    """The mirror of every entry of the voucher, while its movements are the latest of each item in its warehouse.
+    With `reversed_first` (a tuple, empty or not), movements after them that leave the stock as it was do not count:
+    those of the vouchers the same commit reverses first, and an entry with its reversal. `state` carries the pairs
+    and the bin figures from one plan to the next, for a preview that plans first the reversals the same commit makes
+    before this one: its checks then see the stock and the bins as those mirrors leave them."""
     entries = _voucher_entries(ctx, voucher_type, voucher_id)
     if not entries:
         raise Refusal("That document moved no stock.", "nothing_to_reverse")
     e = t.entry
     if ctx.conn.execute(select(e.c.id).where(e.c.reverses_entry_id.in_([x["id"] for x in entries]))).first():
         raise Refusal("That document's stock has already been reversed.", "already_reversed")
-    pairs: dict = {}
-    binned: dict = {}
+    state = {} if state is None else state
+    pairs: dict = state.setdefault("pairs", {})
+    binned: dict = state.setdefault("binned", {})
+    in_bins: dict = state.setdefault("in_bins", {})
     moves = []
     by_pair: dict[tuple[str, str], list[dict]] = {}
     for x in entries:
@@ -1859,7 +1921,9 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
         p = _pair(ctx, pairs, item_id, wh_id, reversal_date, lock=lock, dated=False)  # validate the item, its kind and the warehouse
         seqs = sorted(r["seq"] for r in rows)
         # only while its movements are the latest: the pair's last contiguous run, nothing from another voucher after
-        if seqs[-1] != p.head["last_seq"] or seqs != list(range(seqs[0], seqs[-1] + 1)):
+        if seqs != list(range(seqs[0], seqs[-1] + 1)) or (
+                seqs[-1] != p.head["last_seq"]
+                and (reversed_first is None or not _netted_after(ctx, item_id, wh_id, seqs[-1], reversed_first))):
             outgoing = all(r["direction"] == "out" for r in rows)
             raise Refusal("Stock has moved since this document; issue a credit note to take the goods back."
                           if outgoing else "Stock has moved since this document, so it cannot be reversed.",
@@ -1880,13 +1944,103 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
                     layer = ctx.conn.execute(select(t.layer).where(t.layer.c.entry_id == r["id"])).mappings().one()
                     mv.take_layer = layer["id"]
                     mv.takes = [(layer["group_id"], layer["qty"], layer["value"])]
-            if mv.direction == "out":  # goods a bin took in stay there: the reversal takes only unassigned stock
-                check_outside_bins(ctx, p, mv.qty, binned, {}, way="Move it out of the bin first, then reverse.")
+            mv.bins = entry_bin_parts(ctx, r["id"])  # the original's own bins: the mirror undoes its move there
+            _check_bin_parts(ctx, p, mv, binned, in_bins)
+            if mv.direction == "out":  # the part no bin took in comes only from the stock outside bins
+                check_outside_bins(ctx, p, mv.qty, binned, {}, from_bins=sum((b["qty"] for b in mv.bins), ZERO),
+                                   way="Move it out of the bin first, then reverse.")
             _apply(p, mv)
             if mv.take_layer is not None:
                 mv.takes = []  # written once, as the layer's take (_fifo_rows)
             moves.append(mv)
     return moves
+
+
+def entry_bin_parts(ctx: Ctx, entry_id: str) -> list[dict]:
+    """The entry-bin rows of an entry, in bin code order: each bin its goods entered or left, with the bin's code,
+    its active mark and the quantity. None for an entry outside bins, or written before entries had rows."""
+    eb, bn = t.entry_bin, t.bin
+    held = {r["bin_id"]: Decimal(r["qty"]) for r in ctx.conn.execute(select(eb.c.bin_id, eb.c.qty).where(
+        eb.c.company_id == ctx.company_id, eb.c.entry_id == entry_id)).mappings()}
+    if not held:
+        return []
+    bins = ctx.conn.execute(select(bn.c.id, bn.c.code, bn.c.active).where(
+        bn.c.company_id == ctx.company_id, bn.c.id.in_(list(held)))).mappings()
+    return sorted(({"bin": r["id"], "code": r["code"], "active": r["active"], "qty": held[r["id"]]} for r in bins),
+                  key=lambda r: r["code"])
+
+
+def _bin_holds(ctx: Ctx, item_id: str, bin_id: str) -> Decimal:
+    """What one bin holds of the item now; zero where it never held it."""
+    held = ctx.conn.execute(select(t.bin_stock.c.qty).where(
+        t.bin_stock.c.company_id == ctx.company_id, t.bin_stock.c.bin_id == bin_id,
+        t.bin_stock.c.item_id == item_id)).scalar_one_or_none()
+    return Decimal(held) if held is not None else ZERO
+
+
+def _check_bin_parts(ctx: Ctx, p: Pair, mv: Move, binned: dict, in_bins: dict) -> None:
+    """The per-bin holds check of a reversal's mirror that follows its original's bins, before anything is written:
+    goods it puts back go only into an active bin (`bin_inactive`, in the bin rule's words), and goods it takes out
+    never take a bin below zero (`bin_short`, naming the bin). `in_bins` keeps, for each bin the reversal touches,
+    what it holds now plus what earlier mirrors of the reversal put in, and what they take out (with those of the
+    reversals the same commit makes first, where the plan carries them); `binned`, the
+    outside-bins check's figure of the pair's bins, follows what the mirrors put in. Runs at the card and again at
+    the commit, under the head lock there, so a bin that moved since the card is caught before any write."""
+    item_id = p.item["item_id"]
+    for part in mv.bins:
+        key = (item_id, part["bin"])
+        if key not in in_bins:
+            in_bins[key] = [_bin_holds(ctx, item_id, part["bin"]), ZERO]
+        have, taken = in_bins[key]
+        if mv.direction == "in":
+            if not part["active"]:
+                raise Refusal(f"Bin {part['code']} is not active, so goods cannot go into it.", "bin_inactive",
+                              bin=part["code"])
+            in_bins[key] = [have + part["qty"], taken]
+            pair = (item_id, p.wh["id"])
+            if pair not in binned:
+                binned[pair] = _bins_hold(ctx, p)
+            binned[pair] += part["qty"]
+            continue
+        taken += part["qty"]
+        if taken > have:
+            item = company_item(ctx, item_id)
+            raise Refusal(f"This reversal takes {qty_text(taken)} {item['unit']} of {item['name']} out of bin "
+                          f"{part['code']} of {p.wh['name']}, where they went in; the bin now holds "
+                          f"{qty_text(max(have, ZERO))} {item['unit']}. Move them back into bin {part['code']} "
+                          "first, then reverse.", "bin_short", item=item["name"], warehouse=p.wh["name"],
+                          bin=part["code"], asked=qty_text(taken), have=qty_text(max(have, ZERO)))
+        in_bins[key] = [have, taken]
+
+
+def reversal_bin_rows(ctx: Ctx, moves: list[Move]) -> list[tuple[str, str]]:
+    """The rows a reversal's card binds for the bins its mirrors put goods into or take them out of: for each pair
+    with such a mirror, the head, every bin of the warehouse and every bin row of the item, as the bin move reads
+    them. None where no mirror follows a bin."""
+    from .bins import bin_quantities
+
+    rows: set[tuple[str, str]] = set()
+    for key in dict.fromkeys((mv.pair.item["item_id"], mv.pair.wh["id"]) for mv in moves if mv.bins):
+        rows.update(tuple(r) for r in bin_quantities(ctx, *key)["read_set"])
+    return sorted(rows)
+
+
+def mirror_entry(ctx: Ctx, mv: Move, reversal_date: date, reversal_type: str, reversal_id: str, *,
+                 trusted: Trusted | None = None) -> str:
+    """Write one mirror of a reversal, then undo its original's move in its own bins, in the same commit: goods back
+    go from the stock outside bins into each bin they left, goods out leave each bin they went into, each bin move
+    naming the mirror so it gets rows of its own. The part with no bin stays outside bins, as before."""
+    from .bins import bin_move
+
+    eid = _entry_id(ctx, mv, reversal_date, reversal_type, reversal_id)
+    item_id, warehouse_id = mv.pair.item["item_id"], mv.pair.wh["id"]
+    for part in mv.bins:
+        if mv.direction == "in":
+            bin_move(ctx, item_id, warehouse_id, None, part["bin"], part["qty"], entry=eid, trusted=trusted)
+        else:
+            bin_move(ctx, item_id, warehouse_id, part["bin"], None, part["qty"], out=True, entry=eid,
+                     trusted=trusted)
+    return eid
 
 
 def _contribution(ctx: Ctx, moves: list[Move]) -> list[dict]:
@@ -1939,13 +2093,25 @@ def _require_delivery_reversal(ctx: Ctx, voucher_type: str, voucher_id: str) -> 
     raise Refusal(text, "goods_received_reversal_required", points_to="reverse_goods_received")
 
 
+def reversal_bins(moves: list[Move]) -> list[dict]:
+    """The bins a reversal's mirrors touch, mirror by mirror: the item, the warehouse, the bin and its code, the
+    quantity, and whether the goods go `in` to the bin or `out` of it."""
+    return [{"item": mv.pair.item["item_id"], "warehouse": mv.pair.wh["id"], "bin": part["bin"],
+             "code": part["code"], "qty": qty_text(part["qty"]), "direction": mv.direction}
+            for mv in moves for part in mv.bins]
+
+
 def preview_reverse(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: date) -> dict:
     _require_delivery_reversal(ctx, voucher_type, voucher_id)
     moves = _reverse_moves(ctx, voucher_type, voucher_id, reversal_date, lock=False)
     pairs = {id(mv.pair): mv.pair for mv in moves}.values()
     out: dict = {"mirror_entries": [_mirror_entry(mv, ctx) for mv in moves],
                  "contribution": _contribution(ctx, moves),
-                 "read_set": sorted({("stock_head", p.head["id"]) for p in pairs})}
+                 "read_set": sorted({("stock_head", p.head["id"]) for p in pairs}
+                                    | set(reversal_bin_rows(ctx, moves)))}
+    touched = reversal_bins(moves)
+    if touched:
+        out["bins"] = touched
     rows = [{"label": "Bins", "value": said} for said in bins_words(ctx, moves)]
     if rows:
         out["card_rows"] = rows
@@ -1959,7 +2125,7 @@ def reverse_movements(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_dat
     moves = _reverse_moves(ctx, voucher_type, voucher_id, reversal_date, lock=True)
     check_fresh(ctx, list({id(mv.pair): mv.pair for mv in moves}.values()), trusted=trusted)
     contribution = _contribution(ctx, moves)
-    ids = [_entry_id(ctx, mv, reversal_date, reversal_type, reversal_id) for mv in moves]
+    ids = [mirror_entry(ctx, mv, reversal_date, reversal_type, reversal_id, trusted=trusted) for mv in moves]
     contribute(ctx, ("reversal", voucher_type, voucher_id, reversal_type, reversal_id),
                {c["account"]: Decimal(c["net"]) for c in contribution}, trusted)
     return {"contribution": contribution, "entry_ids": ids}

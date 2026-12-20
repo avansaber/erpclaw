@@ -17,7 +17,13 @@
   }
  ],
  "expect": {
-  "refused": "fills slot send_message, already filled by mailer"
+  "loads": true,
+  "fills": {
+   "send_message": [
+    "mailer",
+    "mailer2"
+   ]
+  }
  },
- "note": "send_message has one filler among the loaded plugins."
+ "note": "Two fillers of send_message load side by side; each set of books switches on at most one."
 }

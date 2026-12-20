@@ -263,7 +263,7 @@ def test_sales_switched_off_says_so(books, monkeypatch):
     eng, owner = books
 
     def refused(ctx, _caller, _service, _args):
-        raise Refusal("The sales plugin is not enabled.", "plugin_not_enabled")
+        raise Refusal("The sales app is not enabled.", "plugin_not_enabled")
 
     monkeypatch.setattr(credits_builder, "call_service", refused)
     res = _credits(eng, owner)

@@ -17,6 +17,7 @@ from sqlalchemy import select
 
 from erpclaw_core import door, outbox
 from erpclaw_core import models as m
+from conftest import PG_URL
 
 TODAY = "2026-11-15"
 
@@ -165,7 +166,7 @@ def test_first_mail_queues_one_message_and_moves_the_order_to_sent(engine, monke
     assert _state(engine, number) == {"status": "sent", "sent_at": TODAY}
     document = door.act(engine, "get_purchase_order_document", {"order": number}, owner)
     assert document["data"]["copy"] is True, document
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     assert outbox.deliver_pending(engine)[0]["status"] == "accepted"
     raw = Path(os.environ["ERPCLAW_MAIL_DIR"], f"{rows[0]['id']}.eml").read_bytes()
     mail = BytesParser(policy=policy.default).parsebytes(raw)

@@ -17,6 +17,7 @@ from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.setup import create_company
 
 from test_backup import _databases, _nothing_left, _open, _target, restored_databases  # noqa: F401
+from conftest import IS_SQLITE_RUN
 
 PDF = b"%PDF-1.7\n" + b"an invoice to back up\n" * 25
 
@@ -28,6 +29,14 @@ class Died(BaseException):
 @pytest.fixture
 def stored(engine):
     """Books with stored files for two companies, one file shared by two documents."""
+    if IS_SQLITE_RUN:
+        # File books hold one company: every file sits in its root instead.
+        ids = {}
+        with engine.begin() as conn:
+            ctx = company_ctx(conn, company_name=_first(conn))
+            for doc, data in (("inv-1", PDF), ("inv-2", PDF), ("s-1", PDF + b"s\n")):
+                ids[doc] = files.put(ctx, data, "application/pdf", ("sales_invoice", doc))
+        return engine, ids
     create_company(engine, "Second Co")
     ids = {}
     with engine.begin() as conn:
@@ -94,6 +103,7 @@ def test_a_backup_whose_file_differs_from_its_row_fails(stored, tmp_path, damage
 
 # --- restore ---------------------------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_restore_publishes_the_new_root_with_its_marker_and_leaves_the_live_files_identical(stored, tmp_path):
     engine, ids = stored
     bk.backup(engine, tmp_path / "b")
@@ -116,6 +126,7 @@ def test_a_restore_publishes_the_new_root_with_its_marker_and_leaves_the_live_fi
     assert _snapshot_root(engine) == live_before
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_restored_books_read_files_only_from_their_own_root(stored, tmp_path):
     engine, ids = stored
     bk.backup(engine, tmp_path / "b")
@@ -135,6 +146,7 @@ def test_restored_books_read_files_only_from_their_own_root(stored, tmp_path):
 
 
 @pytest.mark.parametrize("damage", ["missing", "one_byte", "wrong_size"])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_restore_with_a_bad_file_refuses_before_anything_is_published(stored, tmp_path, damage):
     engine, ids = stored
     bk.backup(engine, tmp_path / "b")
@@ -153,6 +165,7 @@ def test_a_restore_with_a_bad_file_refuses_before_anything_is_published(stored, 
     assert not _root_of(target.name).exists() and _stagings() == []
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_restore_never_writes_over_a_root_that_exists(stored, tmp_path):
     engine, _ = stored
     bk.backup(engine, tmp_path / "b")
@@ -186,6 +199,7 @@ def _cleanup() -> dict:
     return bk.clean_restored_files(PG_URL)
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_crash_before_the_files_rename_leaves_a_marked_staging_folder_the_cleanup_removes(stored, tmp_path,
                                                                                            monkeypatch):
     engine, _ = stored
@@ -203,6 +217,7 @@ def test_a_crash_before_the_files_rename_leaves_a_marked_staging_folder_the_clea
     assert _snapshot_root(engine) == live_before
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_crash_between_the_files_rename_and_the_database_leaves_a_marked_root_the_cleanup_removes(
         stored, tmp_path, monkeypatch):
     engine, _ = stored
@@ -219,6 +234,7 @@ def test_a_crash_between_the_files_rename_and_the_database_leaves_a_marked_root_
     assert _snapshot_root(engine) == live_before
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_crash_after_the_database_is_published_leaves_complete_books_whose_files_verify(stored, tmp_path,
                                                                                          monkeypatch):
     engine, ids = stored
@@ -290,6 +306,7 @@ def test_a_marked_root_under_an_hour_old_survives(engine):
     assert root.is_dir()
 
 
+@pytest.mark.postgres_only("created databases")
 def test_a_marked_root_whose_lock_is_held_survives_even_when_older_than_an_hour(engine):
     root = _marked_root("restoring_slowly", _this_server(), hours_old=5)
     fd = files._lock_marker(root / files.RESTORE_MARKER, blocking=True)  # a long restore holds it
@@ -302,6 +319,7 @@ def test_a_marked_root_whose_lock_is_held_survives_even_when_older_than_an_hour(
     assert not root.exists() and out["restore_marks"]["removed"] == [root.name]
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_the_restore_marker_of_a_completed_restore_is_gone(stored, tmp_path):
     engine, _ = stored
     bk.backup(engine, tmp_path / "b")
@@ -312,6 +330,7 @@ def test_the_restore_marker_of_a_completed_restore_is_gone(stored, tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["before_publish", "publishing", "published"])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_failure_at_each_stage_of_publication_keeps_the_restored_files(stored, tmp_path, monkeypatch, stage):
     """Publication can fail before its rename, inside its transaction, or after its commit (a lost connection in its
     own check): whichever, the restored root stays whole with its marker, and the cleanup then clears the marker if
@@ -350,6 +369,7 @@ def test_a_failure_at_each_stage_of_publication_keeps_the_restored_files(stored,
     assert _snapshot_root(engine) == live_before
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_backup_file_that_is_a_link_inside_the_backup_is_refused(stored, tmp_path):
     """A link that stays inside the backup still is not a plain file: refused."""
     engine, ids = stored
@@ -365,6 +385,7 @@ def test_a_backup_file_that_is_a_link_inside_the_backup_is_refused(stored, tmp_p
 
 
 @pytest.mark.parametrize("link", ["file", "folder"])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_backup_whose_file_or_folder_is_a_link_outside_it_is_refused(stored, tmp_path, link):
     """The bytes are right (a copy of the real file), but the backup reaches outside itself: refused before
     anything is staged."""
@@ -390,6 +411,7 @@ def test_a_backup_whose_file_or_folder_is_a_link_outside_it_is_refused(stored, t
     assert not _root_of(target.name).exists() and _stagings() == []
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_backup_naming_a_company_folder_outside_its_root_is_refused_and_the_live_root_is_untouched(stored,
                                                                                                 tmp_path):
     from test_backup import _rewrite
@@ -416,6 +438,7 @@ def test_a_backup_naming_a_company_folder_outside_its_root_is_refused_and_the_li
     assert _snapshot_root(engine) == live_before and _stagings() == []
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_backup_whose_files_folder_is_a_link_outside_it_is_refused(stored, tmp_path):
     """The files folder itself points outside the backup, at a faithful copy: refused, nothing staged."""
     import shutil
@@ -437,6 +460,7 @@ def _aged_mark(name: str) -> Path:
     return _marked_root(name, _this_server(), hours_old=2)
 
 
+@pytest.mark.postgres_only("created databases")
 def test_cleanup_keeps_a_root_whose_database_is_published_after_its_first_look(monkeypatch):
     """The database appears between the cleanup's first look and its decision, as when a restore publishes and
     finishes meanwhile: the server is asked afresh under the lock, so the root stays and only loses its marker."""
@@ -483,6 +507,7 @@ def test_cleanup_skips_a_mark_that_changed_after_its_first_look(monkeypatch, cha
     assert root.is_dir() and out["removed"] == [] and out["unmarked"] == []
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_restore_whose_engine_home_has_no_parent_is_refused_naming_the_paths(stored, tmp_path, monkeypatch):
     """Restore is the operator's command: its refusal names the paths, and nothing is made or published."""
     engine, _ = stored
@@ -497,6 +522,7 @@ def test_a_restore_whose_engine_home_has_no_parent_is_refused_naming_the_paths(s
 
 
 @pytest.mark.parametrize("nth", [1, 2], ids=["home", "files folder"])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_restore_retry_after_an_interrupted_folder_syncs_it_and_the_homes_parent_before_publishing(stored, tmp_path,
                                                                                                   monkeypatch, nth):
     """A restore into a new engine home crashes right after making the home (1) or its files folder (2); the retry
@@ -530,6 +556,7 @@ def test_a_restore_retry_after_an_interrupted_folder_syncs_it_and_the_homes_pare
     assert bk.verify(tmp_path / "b", target) == []
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_put_and_a_restores_staging_sync_through_the_one_routine(stored, tmp_path, monkeypatch):
     engine, _ = stored
     bk.backup(engine, tmp_path / "b")

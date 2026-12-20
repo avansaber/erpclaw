@@ -5,8 +5,10 @@ the map. With stock off, a stock row refuses and a file of services imports.
 """
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from erpclaw_core import door
 from erpclaw_core import models as m
@@ -101,8 +103,9 @@ def test_two_files_of_one_name_read_the_newest(books):
     first = hold_csv(eng, owner["name"], "fixed.csv", HEAD)
     hold_csv(eng, owner["name"], "fixed.csv", HEAD + "Copper Wire,28.00,each,service,,,I-001\n")
     with eng.begin() as conn:
-        conn.execute(text("UPDATE upload SET created_at = created_at - make_interval(hours => 1) "
-                           "WHERE id = :id"), {"id": first["id"]})
+        created = conn.execute(select(m.upload.c.created_at).where(m.upload.c.id == first["id"])).scalar_one()
+        conn.execute(m.upload.update().where(m.upload.c.id == first["id"])
+                     .values(created_at=created - dt.timedelta(hours=1)))
     _card, posted = play(eng, owner, "import_movein_items", item_fields("fixed.csv"))
     assert posted["data"] == {"batch": 1, "count": 1}
     with eng.connect() as conn:

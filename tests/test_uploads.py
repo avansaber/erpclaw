@@ -129,6 +129,7 @@ def test_an_upload_expires_after_24_hours(engine):
     assert not path.exists()
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_read_refuses_an_unknown_upload_and_another_companys(engine):
     from erpclaw_core.setup import create_company
 

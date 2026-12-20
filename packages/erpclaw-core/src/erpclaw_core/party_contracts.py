@@ -5,12 +5,11 @@ Split out of `core_contracts.py`: the party actions live here, following the
 parties' change path. `core_contracts.py` re-exports every moved name, so no import elsewhere changes.
 This module imports nothing from `core_contracts` at load: the owner wording (`say`), the
 posted-nothing line and the e-mail/quote shapes are read lazily inside functions, and the
-`_token`, `_committed` and `resolution_field` copies below are identical to core's.
+`_committed` and `resolution_field` copies below are identical to core's.
 """
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 from typing import Annotated
 
@@ -20,7 +19,8 @@ from sqlalchemy import select
 from . import models as m
 from .codes import ensure_unique_code, next_code, peek_code
 from .common import Ctx, Refusal, audit
-from .contracts import Amount, Contract, Input, Preview, Result, Shown, WriteContract
+from .contracts import Amount, Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from .dates import display_day
 from .masters import (_core_words, _distance, _near, _norm, _same_name, create_party, customer_label, customers,
                       find_customer, find_supplier, master_page, suppliers)
 from .textkey import text_key
@@ -34,9 +34,6 @@ def resolution_field(kind: str, **how) -> dict:
 # Keep existing core declarations compatible; plugins use the public name.
 _mark = resolution_field
 
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -180,7 +177,7 @@ def preview_add_customer(ctx: Ctx, inp: AddCustomer) -> Preview:
         sh.warning(f"{near['name']} is already a customer; this adds {inp.name} as another one.")
     sh.book(NOTHING_POSTED)
     sh.title("Add a customer")
-    return Preview(sh.card(), _token(inp.name, inp.email, inp.city, inp.payment_days, near and near["id"]))
+    return Preview(sh.card(), state_token(inp.name, inp.email, inp.city, inp.payment_days, near and near["id"]))
 
 
 def read_set_add_customer(ctx: Ctx, inp: AddCustomer) -> list[tuple[str, str]]:
@@ -342,8 +339,8 @@ def preview_add_supplier(ctx: Ctx, inp: AddSupplier) -> Preview:
         sh.warning(f"{near['name']} is already a supplier; this adds {inp.name} as another one.")
     sh.book("Nothing in the books changes.")
     sh.title("Add a supplier")
-    return Preview(sh.card(), _token(inp.name, inp.email, inp.city, code, inp.phone, inp.tax_number, currency,
-                                     inp.payment_days, near and near["id"]))
+    return Preview(sh.card(), state_token(inp.name, inp.email, inp.city, code, inp.phone, inp.tax_number, currency,
+                                          inp.payment_days, near and near["id"]))
 
 
 def read_set_add_supplier(ctx: Ctx, inp: AddSupplier) -> list[tuple[str, str]]:
@@ -479,9 +476,6 @@ _CHANGE_LABELS = {"payment_days": "Payment days", "code": "Code", "phone": "Phon
                   "tax_number": "Tax number", "currency": "Currency", "on_hold": "On hold",
                   "hold_until": "Hold until"}
 
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
 def _audit_value(value):
     """An audit detail side: dates as ISO text, everything else as stored."""
     if isinstance(value, dt.date):
@@ -496,7 +490,7 @@ def _change_word(field: str, value, none: str) -> str:
     if field == "on_hold":
         return "yes" if value else "no"
     if field == "hold_until":
-        return f"{value.day} {_MONTHS[value.month - 1]} {value.year}"
+        return display_day(value)
     return str(value)
 
 
@@ -531,8 +525,8 @@ def _preview_change(ctx, inp, what):
     if near is not None:
         sh.warning(f"{near['name']} is already a {what}; this renames {row['name']} to {inp.name} as another one.")
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(row["id"], json.dumps(changes, sort_keys=True, default=str),
-                                     *(row[field] for field in changes)))
+    return Preview(sh.card(), state_token(row["id"], json.dumps(changes, sort_keys=True, default=str),
+                                          *(row[field] for field in changes)))
 
 
 def _read_set_change(ctx, inp, what):
@@ -573,7 +567,7 @@ def _change_contract(what, model):
         read_set=lambda ctx, inp: _read_set_change(ctx, inp, what), find_by_operation_key=_committed,
         plain=f"change {what}s",
         planned_name=f"changing a {what}", moves_money=False,
-        no_date_reason={"en": f"changing a {what} posts nothing."})
+        no_date_reason={"en": f"changing a {what} posts nothing."}, policy_class="routine")
 
 
 # --- contracts ---------------------------------------------------------------------------------------
@@ -583,7 +577,7 @@ ADD_CUSTOMER = WriteContract("add_customer", "core", "write",
               AddCustomer, preview=preview_add_customer, commit=commit_add_customer,
               find_by_operation_key=_committed, read_set=read_set_add_customer,
               plain="add customers", planned_name="adding a customer", moves_money=False,
-              no_date_reason={"en": "adding a customer posts nothing."})
+              no_date_reason={"en": "adding a customer posts nothing."}, policy_class="routine")
 
 
 ADD_SUPPLIER = WriteContract("add_supplier", "core", "write",
@@ -591,7 +585,7 @@ ADD_SUPPLIER = WriteContract("add_supplier", "core", "write",
               AddSupplier, preview=preview_add_supplier, commit=commit_add_supplier,
               find_by_operation_key=_committed, read_set=read_set_add_supplier,
               plain="add suppliers", planned_name="adding a supplier", moves_money=False,
-              no_date_reason={"en": "adding a supplier posts nothing."})
+              no_date_reason={"en": "adding a supplier posts nothing."}, policy_class="routine")
 
 
 LIST_CUSTOMERS = Contract("list_customers", "core", "read", "List customers, or find one by name. Request a page to see more.",

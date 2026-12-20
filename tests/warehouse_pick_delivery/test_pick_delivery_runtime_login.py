@@ -29,6 +29,7 @@ def _approved(rt, b, contract: str, **fields):
     return out
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_confirm_and_the_picked_delivery_run_as_the_runtime_login(engine, rt):
     b = binned(engine)
     number = order(b, "Acme Corporation", ("Widget", "50"))

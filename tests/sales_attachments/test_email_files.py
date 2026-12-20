@@ -19,6 +19,7 @@ from erpclaw_core import uploads as core_uploads
 from erpclaw_core.common import company_ctx
 
 from file_samples import PDF, PNG
+from conftest import PG_URL
 
 MI = 1024 * 1024
 
@@ -69,7 +70,7 @@ def _outbox_parts(eng, number):
 
 
 def _deliver(eng, monkeypatch):
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     return outbox.deliver_pending(eng)
 
 

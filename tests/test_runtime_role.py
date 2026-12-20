@@ -39,6 +39,8 @@ def _runtime_files():
         for f in sorted(root.rglob("*.py")):
             if "migrations" in f.parts or "__pycache__" in f.parts:  # migrations run as the owner
                 continue
+            if f.name == "dialect.py":  # its file-book twin bodies mirror server functions; callers are traced
+                continue
             if re.search(r"^OWNER_ONLY = True", f.read_text(), re.M):  # owner commands: under the runtime role
                 continue                                                # they fail with permission denied
             yield root, f
@@ -150,9 +152,9 @@ def engine_writes() -> tuple[set, list[str]]:
                         tbl = names.table(base.func.value)
                     elif isinstance(base, ast.Call) and isinstance(base.func, ast.Name) and base.func.id == "update":
                         tbl = names.table(base.args[0])
-                    elif isinstance(base, ast.Call) and (getattr(base.func, "attr", None) == "insert"
+                    elif isinstance(base, ast.Call) and (getattr(base.func, "attr", None) in ("insert", "insert_on_conflict_do_nothing")
                                                          or getattr(base.func, "id", None) in ("insert", "pg_insert")):
-                        continue  # an insert's values
+                        continue  # an insert's values, the dialect insert helper included
                     elif not n.args and not n.keywords:
                         continue  # a mapping's values(), not a statement
                     else:  # a statement the scanner cannot trace is not taken for an insert
@@ -179,12 +181,16 @@ def engine_writes() -> tuple[set, list[str]]:
                     tbl = names.table(sel[0].args[0]) if sel and sel[0].args else None
                     if tbl is None and f.read_text().splitlines()[n.lineno - 1].rstrip().endswith("# read-set lock"):
                         continue  # the card commit's document locks: test_the_commit_locks_every_read_set_table
+                    if tbl is None and isinstance(scope, ast.FunctionDef) \
+                            and scope.name in ("_for_update", "_for_share", "for_update", "for_share"):
+                        continue  # a lock wrapper passing its caller's query through: traced at the callers
                     if tbl is None:
                         unknown.append(f"{where} lock whose table cannot be read")
                     else:
                         found.add(("lock", tbl.name))
                 elif isinstance(fn, ast.Attribute) and fn.attr == "with_for_update":
-                    if not (isinstance(scope, ast.FunctionDef) and scope.name in ("_for_update", "_for_share")):
+                    if not (isinstance(scope, ast.FunctionDef)
+                            and scope.name in ("_for_update", "_for_share", "for_update", "for_share")):
                         unknown.append(f"{where} a lock outside ledger._for_update")
     return found, unknown
 
@@ -283,15 +289,18 @@ def test_a_statement_reassigned_through_itself_is_unknown_and_the_scanner_ends(t
 
 # --- the two URLs ---------------------------------------------------------------
 
+@pytest.mark.postgres_only('roles and grants')
 def test_both_urls_name_postgresql_and_the_runtime_url_names_its_role(monkeypatch):
     from erpclaw_core.db import NotPostgreSQL, migration_url, runtime_role
+    from erpclaw_core.dialect import SqliteRefused
 
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", "sqlite:///b.sqlite")
     monkeypatch.setenv("ERPCLAW_MIGRATION_URL", "postgresql+psycopg://o@127.0.0.1/x_test")
-    with pytest.raises(NotPostgreSQL):
-        migration_url()
-    with pytest.raises(NotPostgreSQL):
-        runtime_role()
+    for url, refused in (("mysql://rt@127.0.0.1/b", NotPostgreSQL), ("sqlite:///b.sqlite", SqliteRefused)):
+        monkeypatch.setenv("ERPCLAW_DATABASE_URL", url)  # a SQLite address is the file edition: a full path or none
+        with pytest.raises(refused):
+            migration_url()
+        with pytest.raises(refused):
+            runtime_role()
     monkeypatch.setenv("ERPCLAW_DATABASE_URL", "postgresql+psycopg://rt@127.0.0.1/x_test")
     monkeypatch.setenv("ERPCLAW_MIGRATION_URL", "sqlite:///x_test")
     with pytest.raises(RoleRefused, match="same database"):
@@ -302,6 +311,7 @@ def test_both_urls_name_postgresql_and_the_runtime_url_names_its_role(monkeypatc
         runtime_role()
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_the_two_urls_must_name_one_database_with_two_roles(monkeypatch):
     from erpclaw_core.db import migration_url
 
@@ -337,6 +347,7 @@ def _approve(eng, contract, **args):
     return out
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_the_runtime_login_drafts_submits_and_reads_back_but_cannot_change_a_fixed_figure(engine, rt, runtime_login):
     """The invoice path under a genuine runtime login, and the
     database refusing what its policy or the sales triggers forbid."""
@@ -359,6 +370,7 @@ def test_the_runtime_login_drafts_submits_and_reads_back_but_cannot_change_a_fix
                 conn.execute(text(sql), {"i": inv["id"]})
 
 
+@pytest.mark.postgres_only('database triggers')
 def test_a_temporary_table_cannot_stand_in_for_the_invoice_in_the_line_trigger(engine, rt, runtime_login):
     """PostgreSQL searches pg_temp first unless it is named: the trigger functions pin the books' schema and
     put pg_temp last, so a session's temporary sales_invoice saying 'draft' changes nothing."""
@@ -377,6 +389,7 @@ def test_a_temporary_table_cannot_stand_in_for_the_invoice_in_the_line_trigger(e
     assert "only into a draft" in str(e.value)  # the runtime role may create temporary tables; it changed nothing
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_the_runtime_login_does_the_engines_work(engine, rt, runtime_login):
     from erpclaw_sales import tables as t
 
@@ -429,6 +442,7 @@ def _snapshot(engine):
 
 
 @pytest.mark.parametrize("sql", REFUSED)
+@pytest.mark.postgres_only('roles and grants')
 def test_privilege_refuses_every_mutation_and_schema_change(engine, rt, sql):
     before = _snapshot(engine)
     with pytest.raises(DBAPIError, match="permission denied|must be owner"):
@@ -451,6 +465,7 @@ def _owner(engine) -> str:
         return conn.exec_driver_sql("SELECT tableowner FROM pg_tables WHERE tablename = 'posting'").scalar()
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_an_owner_session_that_switched_role_is_refused(engine, rt, runtime_login):
     from sqlalchemy import event
 
@@ -471,6 +486,7 @@ def test_an_owner_session_that_switched_role_is_refused(engine, rt, runtime_logi
 
 
 @pytest.mark.parametrize("via", ["direct", "intermediate"])
+@pytest.mark.postgres_only('roles and grants')
 def test_a_runtime_login_belonging_to_the_owner_is_refused(engine, rt, runtime_login, via):
     role, owner = _role(runtime_login), _owner(engine)
     middle = f"erpclaw_mid_{secrets.token_hex(3)}"
@@ -491,11 +507,13 @@ def test_a_runtime_login_belonging_to_the_owner_is_refused(engine, rt, runtime_l
                 conn.exec_driver_sql(f"DROP ROLE {middle}")
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_a_superuser_login_is_refused(engine, rt, monkeypatch):
     _refused_open(PG_URL, "superuser")  # the test database's owner is a superuser
 
 
 @pytest.mark.parametrize("via", ["public", "another role"])
+@pytest.mark.postgres_only('roles and grants')
 def test_an_extra_privilege_from_public_or_another_role_is_refused(engine, rt, runtime_login, via):
     role, other = _role(runtime_login), f"erpclaw_x_{secrets.token_hex(3)}"
     with engine.begin() as conn:
@@ -517,6 +535,7 @@ def test_an_extra_privilege_from_public_or_another_role_is_refused(engine, rt, r
 
 
 @pytest.mark.parametrize("via", ["direct", "through another role"])
+@pytest.mark.postgres_only('roles and grants')
 def test_a_membership_without_inheritance_is_refused(engine, rt, runtime_login, via):
     """Exact direct grants are not enough: a role whose privileges are not inherited
     can still be taken on with SET ROLE."""
@@ -555,6 +574,7 @@ def test_a_membership_without_inheritance_is_refused(engine, rt, runtime_login, 
     ("ALTER ROLE {role} CREATEROLE", "ALTER ROLE {role} NOCREATEROLE", "has CREATEROLE"),
     ("ALTER ROLE {role} REPLICATION", "ALTER ROLE {role} NOREPLICATION", "has REPLICATION"),
 ], ids=["database-owner", "database-create", "createrole", "replication"])
+@pytest.mark.postgres_only('roles and grants')
 def test_authority_outside_the_table_privileges_is_refused(engine, rt, runtime_login, grant, undo, why):
     """A database owner is an implicit member of
     pg_database_owner, which no membership list shows; the schema is moved to
@@ -580,6 +600,7 @@ def test_authority_outside_the_table_privileges_is_refused(engine, rt, runtime_l
 TRIGGERS = "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'posting'::regclass AND NOT tgisinternal"
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_a_runtime_role_that_owns_the_trigger_function_is_refused(engine, rt, runtime_login):
     """A function's owner can drop the ledger's
     triggers with CASCADE, with no table privilege at all."""
@@ -604,6 +625,7 @@ def test_a_runtime_role_that_owns_the_trigger_function_is_refused(engine, rt, ru
 
 
 @pytest.mark.parametrize("grantee", ["role", "PUBLIC"])
+@pytest.mark.postgres_only('roles and grants')
 def test_a_parameter_privilege_is_refused(engine, rt, runtime_login, grantee):
     """SET on session_replication_role turns the
     ledger's triggers and foreign keys off for the session."""
@@ -625,6 +647,7 @@ def test_a_parameter_privilege_is_refused(engine, rt, runtime_login, grantee):
             conn.exec_driver_sql(f"REVOKE SET ON PARAMETER session_replication_role FROM {to}")
 
 
+@pytest.mark.postgres_only('created databases')
 def test_the_development_escape_needs_a_test_database(engine, rt, monkeypatch):
     name = f"erpclaw_escape_{secrets.token_hex(3)}"
     admin = make_engine(PG_URL).execution_options(isolation_level="AUTOCOMMIT")
@@ -652,6 +675,7 @@ def _grant_rows(engine, role):
             "WHERE grantee IN (:r, 'PUBLIC') AND table_schema = current_schema()"), {"r": role}).all())
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_apply_grants_is_idempotent_and_removes_privileges_added_by_hand(engine, rt, runtime_login):
     role = _role(runtime_login)
     once = _grant_rows(engine, role)
@@ -671,6 +695,7 @@ def test_apply_grants_is_idempotent_and_removes_privileges_added_by_hand(engine,
     assert grants.validate_runtime_session(rt) is None
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_apply_grants_refuses_a_privilege_it_cannot_revoke(engine, rt, runtime_login):
     """A privilege held through another role is not the owner's to revoke: applying
     the grants verifies effective privileges and fails, rolling back."""
@@ -689,6 +714,71 @@ def test_apply_grants_refuses_a_privilege_it_cannot_revoke(engine, rt, runtime_l
             conn.exec_driver_sql(f"DROP ROLE {other}")
 
 
+@pytest.mark.postgres_only('roles and grants')
+def test_the_runtime_may_run_the_withdraw_function_and_nothing_more(engine, rt, runtime_login):
+    """The runtime login may run the consent withdrawal function, named in the grants beside the consent commit,
+    and not the restore's. It withdraws a consent through its approved card, and nothing more: it cannot change a
+    consent row itself, and the function refuses a card already committed, a consent card, and an approver who
+    lacks a right to withdraw. The limit: the function trusts the approval and outcome rows, as the consent commit
+    does, and the runtime login may write those rows; it cannot tell that the approver it reads there answered.
+    Any other grantee of the function is a difference, and applying the grants ends it."""
+    from erpclaw_core.hosted_consent import route_for_request
+
+    role = _role(runtime_login)
+    with engine.connect() as conn:
+        for signature, may in (("erpclaw_hosted_consent_withdraw(text)", True),
+                               ("erpclaw_hosted_consent_commit(text, text, text)", True),
+                               ("erpclaw_hosted_consent_restore_withdraw()", False)):
+            held = conn.execute(text("SELECT has_function_privilege(:r, CAST(:s AS regprocedure), 'EXECUTE')"),
+                                {"r": role, "s": signature}).scalar_one()
+            assert held is may, signature
+        assert grants.privilege_differences(conn, role) == []
+
+    def statuses() -> list[str]:
+        with engine.connect() as conn:
+            return sorted(conn.execute(select(m.hosted_books_consent.c.status)).scalars())
+
+    route = route_for_request("anthropic", "claude-sonnet-5-5")
+    _approve(rt, "consent_hosted_model", **route)
+    from erpclaw_core import administration
+    with engine.begin() as conn:
+        cid = conn.execute(select(m.company.c.id)).scalar_one()
+        administration.add_principal(conn, "Reviewer", ("approve", "post"), [cid])
+        reviewer = conn.execute(select(m.principal).where(m.principal.c.name == "Reviewer")).mappings().one()
+    pending = approvals.propose(rt, REGISTRY.contracts["withdraw_hosted_consent"],
+                                {"provider": "anthropic", "model": "claude-sonnet-5-5"})
+    with rt.begin() as conn:
+        conn.execute(m.approval.update().where(m.approval.c.id == pending.approval_id).values(
+            status="consumed", approved_by=reviewer["id"], approver_grants_version=reviewer["grants_version"]))
+        conn.execute(m.operation_outcome.insert().values(key=pending.operation_key, approval_id=pending.approval_id,
+                     company_id=cid, card_digest=pending.digest, status="committed", result_json="{}",
+                     committed_at=reviewer["created_at"]))
+    with pytest.raises(DBAPIError, match="invalid"):
+        with rt.begin() as conn:
+            conn.execute(text("SELECT erpclaw_hosted_consent_withdraw(:id)"), {"id": pending.approval_id})
+    assert statuses() == ["live"]
+    with rt.connect() as conn:
+        assert conn.execute(select(m.audit_log.c.id).where(
+            m.audit_log.c.action == "hosted_consent_withdrawn")).first() is None
+    done = _approve(rt, "withdraw_hosted_consent", provider="anthropic", model="claude-sonnet-5-5")
+    assert statuses() == ["withdrawn"]
+    again = _approve(rt, "consent_hosted_model", **route)
+    for sql, params, why in (("UPDATE hosted_books_consent SET status = 'withdrawn'", {}, "permission denied"),
+                             ("SELECT erpclaw_hosted_consent_withdraw(:a)", {"a": done.approval_id}, "is invalid"),
+                             ("SELECT erpclaw_hosted_consent_withdraw(:a)", {"a": again.approval_id}, "is invalid"),
+                             ("SELECT erpclaw_hosted_consent_restore_withdraw()", {}, "permission denied")):
+        with pytest.raises(DBAPIError, match=why):
+            with rt.begin() as conn:
+                conn.execute(text(sql), params)
+    assert statuses() == ["live", "withdrawn"]
+    with engine.begin() as conn:
+        conn.exec_driver_sql("GRANT EXECUTE ON FUNCTION erpclaw_hosted_consent_withdraw(text) TO PUBLIC")
+        assert any("erpclaw_hosted_consent_withdraw" in d for d in grants.privilege_differences(conn, role))
+        grants.apply_grants(conn, role)
+        assert grants.privilege_differences(conn, role) == []
+
+
+@pytest.mark.postgres_only('roles and grants')
 def test_a_table_without_a_policy_refuses_naming_it(engine, rt, runtime_login):
     with pytest.raises(grants.GrantsRefused, match="table stray_thing has no runtime policy"):
         with engine.begin() as conn:

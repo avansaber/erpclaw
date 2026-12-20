@@ -4,8 +4,10 @@ from __future__ import annotations
 from sqlalchemy import text
 
 from erpclaw_core.migrate import applied_core_revision, core_head
+import pytest
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_fresh_books_hold_both_people_triggers(engine):
     assert core_head() >= "0032"
     with engine.connect() as conn:

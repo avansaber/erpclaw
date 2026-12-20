@@ -20,7 +20,7 @@ from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract,
-                                    _inline_refs, planned_text)
+                                    inline_refs, planned_text, state_token)
 from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
@@ -38,7 +38,7 @@ from . import stock_sales as ss
 from . import tables as t
 
 from .invoices import (InvoiceItem, NO_TAX_NOTICE, Number, StockLineFields, _label, _money, _period,
-                       _stock_books, _stock_lines, _token)
+                       _stock_books, _stock_lines)
 
 
 # ---------- create_sales_order ----------
@@ -104,7 +104,7 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
     sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX_NOTICE)
     sh.book("Nothing posts to the books: an order moves no stock and reserves none.")
     sh.title("Create a sales order")
-    return Preview(sh.card(), _token(cust["id"], delivery, s.tax_on(ctx), dpct, damt,
+    return Preview(sh.card(), state_token(cust["id"], delivery, s.tax_on(ctx), dpct, damt,
                                      ship["id"] if ship is not None else None,
                                      *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]),
                   needs=ApprovalNeeds(amount=total))
@@ -229,9 +229,12 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
         sh.book("Nothing posts to the books: the goods delivered cost nothing.")
     sh.title("Deliver a sales order")
     picked = [] if plan.pick is None else [(plan.pick.pick, plan.pick.bins, plan.pick.places)]
-    return Preview(sh.card(), _token(plan.order["id"], plan.order["status"], plan.when,
+    # the approval amount: the goods value the delivery posts, as its books lines show it
+    value = sum((line.debit for line in plan.stock.lines), Decimal(0))
+    return Preview(sh.card(), state_token(plan.order["id"], plan.order["status"], plan.when,
                                      *[(ol["id"], q) for ol, _, q in plan.lines],
-                                     *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued], *picked))
+                                     *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued], *picked),
+                   needs=ApprovalNeeds(amount=value))
 
 
 def read_set_delivery(ctx: Ctx, inp: DeliverOrder) -> list[tuple[str, str]]:
@@ -273,14 +276,14 @@ CREATE_SALES_ORDER = WriteContract(
     "Take a customer's sales order for items, delivered later.",
     CreateSalesOrder, preview=preview_sales_order, commit=commit_sales_order,
     find_by_operation_key=sales_order_by_key, read_set=read_set_sales_order, amounts=("total",),
-    planned=None, moves_money=False)
+    planned=None, moves_money=False, policy_class="routine")
 
 DELIVER_ORDER = WriteContract(
     "deliver_order", "sales", "write",
     "Deliver a sales order, in full or in part, from stock; or deliver what a confirmed pick list picked.",
     DeliverOrder, preview=preview_delivery, commit=commit_delivery, find_by_operation_key=delivery_by_key,
     read_set=read_set_delivery, amounts=("value",),
-    planned=None, moves_money=True)
+    planned=None, moves_money=True, policy_class="routine")
 
 CONTRACTS = [CREATE_SALES_ORDER, DELIVER_ORDER]
 

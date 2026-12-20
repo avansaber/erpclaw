@@ -66,6 +66,7 @@ def test_digests_use_separate_domains_and_document_hash_lookup(engine, helper):
 
 
 @pytest.mark.parametrize("run_id", [None, "a" * 32])
+@pytest.mark.postgres_only("roles and grants")
 def test_mint_format_hash_storage_expiry_actor_and_prior_codes(engine, people, run_id):
     with engine.begin() as conn:
         before = now()
@@ -93,6 +94,7 @@ def test_mint_format_hash_storage_expiry_actor_and_prior_codes(engine, people, r
         assert not re.search(r"\b[0-9a-f]{64}\b", audit_text)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_mint_draws_exactly_sixteen_secure_random_bytes(engine, people, monkeypatch):
     calls = []
 
@@ -109,6 +111,7 @@ def test_mint_draws_exactly_sixteen_secure_random_bytes(engine, people, monkeypa
 
 @pytest.mark.parametrize("name,reason,words", [
     ("alice", "forbidden", "disabled"), ("missing", "no_principal", "no principal")])
+@pytest.mark.postgres_only("roles and grants")
 def test_mint_refuses_disabled_or_unknown_without_writes(engine, people, name, reason, words):
     with engine.begin() as conn:
         conn.execute(m.principal.update().where(m.principal.c.id == people["alice"]).values(disabled=True))
@@ -120,6 +123,7 @@ def test_mint_refuses_disabled_or_unknown_without_writes(engine, people, name, r
         assert audits(conn) == before
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_cancel_uses_only_this_principals_unused_unexpired_codes_and_audits_changes(engine, people):
     with engine.begin() as conn:
         originals = [add_code(conn, people[who], label, **options) for who, label, options in [
@@ -144,6 +148,7 @@ def test_cancel_uses_only_this_principals_unused_unexpired_codes_and_audits_chan
 
 
 @pytest.mark.parametrize("why", ["sign_out", "expired", "disabled", "restored", "engine_start", "sign_out_all"])
+@pytest.mark.postgres_only("roles and grants")
 def test_end_sessions_scopes_open_rows_preserves_history_and_audits_only_changes(engine, people, why):
     with engine.begin() as conn:
         original = {label: add_session(conn, people[who], label, ended=ended)
@@ -167,6 +172,7 @@ def test_end_sessions_scopes_open_rows_preserves_history_and_audits_only_changes
 
 
 @pytest.mark.parametrize("why", ["unknown", "", None])
+@pytest.mark.postgres_only("roles and grants")
 def test_invalid_end_reason_is_a_plain_refusal_before_any_write(engine, people, why):
     with engine.begin() as conn:
         original = add_session(conn, people["alice"], "first")
@@ -176,6 +182,7 @@ def test_invalid_end_reason_is_a_plain_refusal_before_any_write(engine, people, 
         assert audits(conn) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_sign_out_uses_sign_out_all_and_leaks_no_authentication_values_to_audit(engine, people):
     with engine.begin() as conn:
         session = add_session(conn, people["alice"], "first")
@@ -198,6 +205,7 @@ def test_sign_out_uses_sign_out_all_and_leaks_no_authentication_values_to_audit(
         assert not re.search(r"\b[0-9a-f]{64}\b", audit_text)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_list_sessions_returns_only_public_columns_of_open_sessions(engine, people):
     with engine.begin() as conn:
         first = add_session(conn, people["alice"], "first")
@@ -211,6 +219,7 @@ def test_list_sessions_returns_only_public_columns_of_open_sessions(engine, peop
         assert admin.list_sessions(conn, "owner") == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_disable_ends_sessions_uses_all_unused_codes_and_rolls_back_atomically(engine, people):
     with engine.begin() as conn:
         sessions = [add_session(conn, people[who], label, ended=ended) for who, label, ended in
@@ -250,6 +259,7 @@ def test_disable_ends_sessions_uses_all_unused_codes_and_rolls_back_atomically(e
 
 
 @pytest.mark.parametrize("operation", ["mint", "cancel", "end", "sign_out"])
+@pytest.mark.postgres_only("roles and grants")
 def test_mutations_and_audits_belong_to_the_callers_transaction(engine, people, operation):
     with engine.begin() as conn:
         code = add_code(conn, people["alice"], "original")
@@ -272,6 +282,7 @@ def test_mutations_and_audits_belong_to_the_callers_transaction(engine, people, 
         assert audits(conn) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_global_administration_works_with_multiple_companies_and_grants_keep_sessions(engine, people):
     with engine.begin() as conn:
         company = dict(conn.execute(select(m.company)).mappings().one())

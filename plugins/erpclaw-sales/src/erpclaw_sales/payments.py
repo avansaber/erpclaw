@@ -19,10 +19,12 @@ from sqlalchemy import select
 from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract, inline_refs,
+                                    planned_text, state_token)
+from erpclaw_core.dates import display_day
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
-from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.money import upper_code, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.periods import Period
 from erpclaw_core.plugins import call_service
 from erpclaw_core.textkey import text_key
@@ -35,8 +37,8 @@ from . import stock_sales as ss
 from . import tables as t
 from . import writeoff as wo
 
-from .invoices import (NO_TAX_NOTICE, Number, _books, _display, _label, _money, _period, _period_warning,
-                       _rate_row_id, _reversal_posting, _token, _upper)
+from .invoices import (NO_TAX_NOTICE, Number, _books, _label, _money, _period, _period_warning,
+                       _rate_row_id, _reversal_posting)
 
 
 # ---------- record_payment ----------
@@ -64,7 +66,7 @@ class RecordPayment(Input):
         default=None, max_length=60, description="How it was paid if the owner said, e.g. 'bank transfer', 'check'.")
     reference: str | None = Field(
         default=None, max_length=140, description="A reference the owner gave, e.g. a cheque or transfer number.")
-    currency: Annotated[str | None, BeforeValidator(_upper)] = Field(
+    currency: Annotated[str | None, BeforeValidator(upper_code)] = Field(
         default=None, min_length=3, max_length=3,
         description="The payment currency. It must match the invoice currency.")
     rate: str | None = Field(
@@ -114,7 +116,7 @@ def preview_payment(ctx: Ctx, inp: RecordPayment) -> Preview:
         if plan.custom_rate:
             sh.line("Rate", f"1 {pay_ccy} = {plan.rate_spelling} {ctx.currency} (custom)")
         else:
-            sh.line("Rate", f"1 {pay_ccy} = {plan.rate_spelling} {ctx.currency} (stored {_display(plan.rate_date)})")
+            sh.line("Rate", f"1 {pay_ccy} = {plan.rate_spelling} {ctx.currency} (stored {display_day(plan.rate_date)})")
         sh.line("Amount received",
                 f"{fmt(plan.amount, pay_ccy)} {pay_ccy} = {sh.amount(plan.functional_amount)} {ctx.currency}")
     else:
@@ -232,10 +234,12 @@ def preview_payment(ctx: Ctx, inp: RecordPayment) -> Preview:
                        f"{d['posting_date']:%d %b %Y} ({d['number']}). Is this a second payment?")
     link_words = pl.note(ctx, sh, [inv["number"] for inv, _ in plan.allocations], "paid another way")
     sh.title("Record a customer payment")
-    token = _token(plan.customer["id"], plan.received, plan.bank["id"], plan.amount,
+    token = state_token(plan.customer["id"], plan.received, plan.bank["id"], plan.amount,
                    *[(i["id"], i["status"], i["outstanding"]) for i, _ in plan.allocations + plan.opening_allocations],
                    *[d["id"] for d in plan.duplicates], *link_words)
-    return Preview(sh.card(), token)
+    # the approval amount: what the bank receives, in the books currency
+    received = plan.functional_amount if foreign else plan.amount
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=received))
 
 
 def read_set_payment(ctx: Ctx, inp) -> list[tuple[str, str]]:
@@ -526,8 +530,13 @@ def preview_reverse_payment(ctx: Ctx, inp: ReversePayment) -> Preview:
     sh.warning("Use this when the money did not arrive or was recorded by mistake: it takes the money out of the "
                "bank account in the books.")
     sh.title("Reverse a customer payment")
-    return Preview(sh.card(), _token(pay["id"], pay["status"], plan.reversal_date,
-                                     *[(i["id"], i["outstanding"]) for i, _ in plan.invoices + plan.opening_items]))
+    # the approval amount: the payment's books value, at the rate it was received
+    books_value = to_decimal(pay["amount"])
+    if (pay["currency"] or ctx.currency) != ctx.currency and pay["rate"] is not None:
+        books_value = s.convert_to_books(ctx, books_value, pay["currency"], format(to_decimal(pay["rate"]), "f"))
+    return Preview(sh.card(), state_token(pay["id"], pay["status"], plan.reversal_date,
+                                     *[(i["id"], i["outstanding"]) for i, _ in plan.invoices + plan.opening_items]),
+                   needs=ApprovalNeeds(amount=books_value))
 
 
 def read_set_reverse_payment(ctx: Ctx, inp) -> list[tuple[str, str]]:
@@ -587,13 +596,13 @@ RECORD_PAYMENT = WriteContract(
     "Record money received from a customer.",
     RecordPayment, preview=preview_payment, commit=commit_payment, find_by_operation_key=payment_by_key,
     read_set=read_set_payment, amounts=("amount", "applied", "credit"),
-    moves_money=True)
+    moves_money=True, policy_class="routine")
 
 REVERSE_PAYMENT = WriteContract(
     "reverse_payment", "sales", "write",
     "Reverse a customer payment that did not arrive or was recorded by mistake.", ReversePayment,
     preview=preview_reverse_payment, commit=commit_reverse_payment, find_by_operation_key=reverse_by_key,
     read_set=read_set_reverse_payment, amounts=("amount", "reopened", "credit_removed"),
-    moves_money=True)
+    moves_money=True, policy_class="ask")
 
 CONTRACTS = [RECORD_PAYMENT, REVERSE_PAYMENT]

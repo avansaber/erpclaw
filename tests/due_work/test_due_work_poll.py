@@ -4,7 +4,6 @@ the run's budget and deadline refuse with the cursor saved, and the door answers
 from __future__ import annotations
 
 import sys
-import time
 from datetime import date
 from pathlib import Path
 
@@ -72,12 +71,15 @@ def test_budget_refuses_another_plugin():
 
 
 def test_budget_refuses_past_the_deadline(monkeypatch):
-    tick = [1000.0]
-    monkeypatch.setattr(time, "monotonic", lambda: tick[0])
-    with outside_runs.budget("tally", "asked", 20, 60):
+    clock = standin.FakeClock()
+    monkeypatch.setattr(outside_runs, "_clock", clock)
+    with outside_runs.budget("tally", "asked", 20, 60) as info:
+        assert info.deadline == 1060.0
         outside_runs.take("tally", "poll.example")
         assert outside_runs.current().calls_left == 19
-        tick[0] += 61.0
+        clock.advance(60.0)
+        outside_runs.take("tally", "poll.example")  # at the deadline itself, the call still goes
+        clock.advance(0.1)
         with pytest.raises(Refusal) as got:
             outside_runs.take("tally", "poll.example")
     assert got.value.code == "outside_time"
@@ -142,8 +144,9 @@ def test_read_calling_out_at_a_page_load_is_left_out(engine, monkeypatch, caplog
             collected = due_work.collect(engine, date(2026, 12, 4))
     assert line == "3 recurring invoices and 1 payment reminder are due today."
     assert [item["service"] for item in collected["services"]] == [
-        "bank_feeds.due_work", "fetchprobe.probe_tally", "payments.due_work", "purchases.due_work",
-        "purchases.reorder_due_work", "sales.back_ordered_lines", "sales.due_work"]
+        "bank_feeds.due_work", "budgets.due_work", "fetchprobe.probe_tally", "fixed_assets.due_work", "maintenance.due_work", "payments.due_work",
+        "purchases.due_work", "purchases.reorder_due_work", "sales.back_ordered_lines", "sales.due_work",
+        "shop_link.due_work"]
     assert "fetchprobe.probe_live" in caplog.text and "outside_closed" in caplog.text
     assert owner["name"] == "owner"
 
@@ -174,11 +177,18 @@ def test_spent_budget_saves_the_cursor_and_the_next_run_goes_on(engine, monkeypa
 
 
 def test_passed_deadline_saves_the_cursor_and_ends(engine, monkeypatch, tmp_path):
+    """The deadline runs on a fake clock that moves only inside the slow stand-in's first call, so the
+    machine's load cannot change what is staged: the first page is staged, the second call is past the
+    deadline, the cursor is saved at page2 and the run ends unfinished."""
     owner = _quiet(engine, monkeypatch)
     _replay(monkeypatch, tmp_path, standin.pages_of(2))
+    clock = standin.FakeClock()
+    monkeypatch.setattr(outside_runs, "_clock", clock)
     with standin.state_table(engine):
-        sp.install(monkeypatch, engine, standin.fetchprobe_plugin(calls=20, seconds=1, mode="slow"))
+        sp.install(monkeypatch, engine,
+                   standin.fetchprobe_plugin(calls=20, seconds=1, mode="slow", clock=clock))
         answer = door.act(engine, "fetch_probe", {}, owner)
+        assert clock() == 1001.1  # the first call took the run's second and more; nothing else moved it
         assert answer["kind"] == "read"
         assert answer["data"] == {"staged": 2, "cursor": "page2"}
         assert [row["staged"] for row in standin.staged_rows(engine)] == ["page1-row1", "page1-row2"]

@@ -30,7 +30,10 @@ from erpclaw_core import files, uploads
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id, now
 
+from conftest import IS_SQLITE_RUN
+
 from erpclaw_move_in import batches
+import pytest
 
 _CSV = "text/csv"
 _PLANTED = 0
@@ -61,9 +64,13 @@ def _looks_csv(data: bytes) -> bool:
 
 def _hold_check_takes_csv(engine) -> bool:
     with engine.connect() as conn:
-        definition = conn.exec_driver_sql(
-            "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_upload_media_type'"
-        ).scalar()
+        if IS_SQLITE_RUN:  # file books carry the check text in the table definition itself
+            definition = conn.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'upload'").scalar()
+        else:
+            definition = conn.exec_driver_sql(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_upload_media_type'"
+            ).scalar()
     return definition is not None and _CSV in definition
 
 

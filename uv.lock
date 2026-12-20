@@ -8,24 +8,34 @@ members = [
     "erpclaw-bank",
     "erpclaw-bank-feeds",
     "erpclaw-books-server",
+    "erpclaw-budgets",
     "erpclaw-chart",
     "erpclaw-core",
+    "erpclaw-crm",
     "erpclaw-currency",
     "erpclaw-email",
     "erpclaw-email-folder",
     "erpclaw-exchange-rates",
     "erpclaw-expenses",
     "erpclaw-export",
+    "erpclaw-fixed-assets",
     "erpclaw-journal",
+    "erpclaw-ledger-link",
+    "erpclaw-maintenance",
     "erpclaw-manufacturing",
     "erpclaw-move-in",
     "erpclaw-payments",
+    "erpclaw-payroll-import",
     "erpclaw-plugin-kit",
+    "erpclaw-pos",
+    "erpclaw-projects",
     "erpclaw-purchases",
+    "erpclaw-quality",
     "erpclaw-reports",
     "erpclaw-sales",
     "erpclaw-sales-documents",
     "erpclaw-sales-quotes",
+    "erpclaw-shop-link",
     "erpclaw-stock",
     "erpclaw-tax",
     "erpclaw-transactions",
@@ -266,6 +276,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "erpclaw-budgets"
+version = "0.0.2"
+source = { editable = "plugins/erpclaw-budgets" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
 name = "erpclaw-chart"
 version = "0.0.1"
 source = { editable = "plugins/erpclaw-chart" }
@@ -282,6 +303,7 @@ version = "0.0.2"
 source = { editable = "packages/erpclaw-core" }
 dependencies = [
     { name = "alembic" },
+    { name = "cryptography" },
     { name = "packaging" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
@@ -291,11 +313,23 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "alembic", specifier = ">=1.13" },
+    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "packaging", specifier = ">=24.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "sqlalchemy", specifier = ">=2.0" },
 ]
+
+[[package]]
+name = "erpclaw-crm"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-crm" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
 
 [[package]]
 name = "erpclaw-currency"
@@ -364,9 +398,42 @@ dependencies = [
 requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
 
 [[package]]
+name = "erpclaw-fixed-assets"
+version = "0.0.2"
+source = { editable = "plugins/erpclaw-fixed-assets" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
 name = "erpclaw-journal"
 version = "0.0.1"
 source = { editable = "plugins/erpclaw-journal" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
+name = "erpclaw-ledger-link"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-ledger-link" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
+name = "erpclaw-maintenance"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-maintenance" }
 dependencies = [
     { name = "erpclaw-core" },
 ]
@@ -412,9 +479,46 @@ dependencies = [
 requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
 
 [[package]]
+name = "erpclaw-payroll-import"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-payroll-import" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
 name = "erpclaw-plugin-kit"
 version = "0.0.1"
 source = { editable = "packages/erpclaw-plugin-kit" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
+name = "erpclaw-pos"
+version = "0.0.2"
+source = { editable = "plugins/erpclaw-pos" }
+dependencies = [
+    { name = "erpclaw-core" },
+    { name = "erpclaw-sales" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "erpclaw-core", editable = "packages/erpclaw-core" },
+    { name = "erpclaw-sales", editable = "plugins/erpclaw-sales" },
+]
+
+[[package]]
+name = "erpclaw-projects"
+version = "0.0.2"
+source = { editable = "plugins/erpclaw-projects" }
 dependencies = [
     { name = "erpclaw-core" },
 ]
@@ -436,6 +540,17 @@ requires-dist = [
     { name = "erpclaw-core", editable = "packages/erpclaw-core" },
     { name = "python-stdnum", specifier = "==2.2" },
 ]
+
+[[package]]
+name = "erpclaw-quality"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-quality" }
+dependencies = [
+    { name = "erpclaw-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
 
 [[package]]
 name = "erpclaw-reports"
@@ -480,6 +595,21 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "erpclaw-core", editable = "packages/erpclaw-core" }]
+
+[[package]]
+name = "erpclaw-shop-link"
+version = "0.0.1"
+source = { editable = "plugins/erpclaw-shop-link" }
+dependencies = [
+    { name = "erpclaw-core" },
+    { name = "erpclaw-sales" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "erpclaw-core", editable = "packages/erpclaw-core" },
+    { name = "erpclaw-sales", editable = "plugins/erpclaw-sales" },
+]
 
 [[package]]
 name = "erpclaw-stock"
@@ -556,24 +686,34 @@ dependencies = [
     { name = "erpclaw-bank" },
     { name = "erpclaw-bank-feeds" },
     { name = "erpclaw-books-server" },
+    { name = "erpclaw-budgets" },
     { name = "erpclaw-chart" },
     { name = "erpclaw-core" },
+    { name = "erpclaw-crm" },
     { name = "erpclaw-currency" },
     { name = "erpclaw-email" },
     { name = "erpclaw-email-folder" },
     { name = "erpclaw-exchange-rates" },
     { name = "erpclaw-expenses" },
     { name = "erpclaw-export" },
+    { name = "erpclaw-fixed-assets" },
     { name = "erpclaw-journal" },
+    { name = "erpclaw-ledger-link" },
+    { name = "erpclaw-maintenance" },
     { name = "erpclaw-manufacturing" },
     { name = "erpclaw-move-in" },
     { name = "erpclaw-payments" },
+    { name = "erpclaw-payroll-import" },
     { name = "erpclaw-plugin-kit" },
+    { name = "erpclaw-pos" },
+    { name = "erpclaw-projects" },
     { name = "erpclaw-purchases" },
+    { name = "erpclaw-quality" },
     { name = "erpclaw-reports" },
     { name = "erpclaw-sales" },
     { name = "erpclaw-sales-documents" },
     { name = "erpclaw-sales-quotes" },
+    { name = "erpclaw-shop-link" },
     { name = "erpclaw-stock" },
     { name = "erpclaw-tax" },
     { name = "erpclaw-transactions" },
@@ -600,24 +740,34 @@ requires-dist = [
     { name = "erpclaw-bank", editable = "plugins/erpclaw-bank" },
     { name = "erpclaw-bank-feeds", editable = "plugins/erpclaw-bank-feeds" },
     { name = "erpclaw-books-server", editable = "packages/erpclaw-books-server" },
+    { name = "erpclaw-budgets", editable = "plugins/erpclaw-budgets" },
     { name = "erpclaw-chart", editable = "plugins/erpclaw-chart" },
     { name = "erpclaw-core", editable = "packages/erpclaw-core" },
+    { name = "erpclaw-crm", editable = "plugins/erpclaw-crm" },
     { name = "erpclaw-currency", editable = "plugins/erpclaw-currency" },
     { name = "erpclaw-email", editable = "plugins/erpclaw-email" },
     { name = "erpclaw-email-folder", editable = "plugins/erpclaw-email-folder" },
     { name = "erpclaw-exchange-rates", editable = "plugins/erpclaw-exchange-rates" },
     { name = "erpclaw-expenses", editable = "plugins/erpclaw-expenses" },
     { name = "erpclaw-export", editable = "plugins/erpclaw-export" },
+    { name = "erpclaw-fixed-assets", editable = "plugins/erpclaw-fixed-assets" },
     { name = "erpclaw-journal", editable = "plugins/erpclaw-journal" },
+    { name = "erpclaw-ledger-link", editable = "plugins/erpclaw-ledger-link" },
+    { name = "erpclaw-maintenance", editable = "plugins/erpclaw-maintenance" },
     { name = "erpclaw-manufacturing", editable = "plugins/erpclaw-manufacturing" },
     { name = "erpclaw-move-in", editable = "plugins/erpclaw-move-in" },
     { name = "erpclaw-payments", editable = "plugins/erpclaw-payments" },
+    { name = "erpclaw-payroll-import", editable = "plugins/erpclaw-payroll-import" },
     { name = "erpclaw-plugin-kit", editable = "packages/erpclaw-plugin-kit" },
+    { name = "erpclaw-pos", editable = "plugins/erpclaw-pos" },
+    { name = "erpclaw-projects", editable = "plugins/erpclaw-projects" },
     { name = "erpclaw-purchases", editable = "plugins/erpclaw-purchases" },
+    { name = "erpclaw-quality", editable = "plugins/erpclaw-quality" },
     { name = "erpclaw-reports", editable = "plugins/erpclaw-reports" },
     { name = "erpclaw-sales", editable = "plugins/erpclaw-sales" },
     { name = "erpclaw-sales-documents", editable = "plugins/erpclaw-sales-documents" },
     { name = "erpclaw-sales-quotes", editable = "plugins/erpclaw-sales-quotes" },
+    { name = "erpclaw-shop-link", editable = "plugins/erpclaw-shop-link" },
     { name = "erpclaw-stock", editable = "plugins/erpclaw-stock" },
     { name = "erpclaw-tax", editable = "plugins/erpclaw-tax" },
     { name = "erpclaw-transactions", editable = "plugins/erpclaw-transactions" },

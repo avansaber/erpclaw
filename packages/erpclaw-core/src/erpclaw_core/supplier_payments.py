@@ -18,7 +18,8 @@ from sqlalchemy import select
 
 from . import integration, ledger, models as m, payables
 from .common import Ctx, Refusal, audit, new_id, now
-from .contracts import Amount, Preview, Result, Shown
+from .contracts import Amount, ApprovalNeeds, Preview, Result, Shown
+from .dates import display_day
 from .money import MoneyError, fmt, quantize, to_amount, to_decimal
 from .numbering import next_number
 from .payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
@@ -31,13 +32,7 @@ MAX_HISTORY_PER_ITEM = 64
 MAX_HISTORY = 1024
 MAX_SOURCE_LINES = 64
 
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
-
-
-def _display(iso: str) -> str:
-    day = date.fromisoformat(iso) if isinstance(iso, str) else iso
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
 
 
 def _normalize_sent_rate(raw: object) -> str:
@@ -213,8 +208,8 @@ def _bank(ctx: Ctx, key: str) -> dict:
     row = ctx.conn.execute(select(m.account).where(m.account.c.id == key,
                               m.account.c.company_id == ctx.company_id)).mappings().first()
     if (row is None or row["id"] != key or row["company_id"] != ctx.company_id
-            or row["account_type"] != "bank" or row["is_group"]):
-        raise Refusal("Choose a bank-type leaf account in these books to pay from.", "payment_account")
+            or row["account_type"] not in ("bank", "cash") or row["is_group"]):
+        raise Refusal("Choose a bank or cash leaf account in these books to pay from.", "payment_account")
     return dict(row)
 
 
@@ -624,7 +619,7 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
         if plan.custom_rate:
             sh.line("Rate", f"1 {plan.currency} = {plan.rate_spelling} {ctx.currency} (custom)")
         else:
-            when = _display(plan.rate_date.isoformat()) if plan.rate_date is not None else ""
+            when = display_day(plan.rate_date) if plan.rate_date is not None else ""
             sh.line("Rate", f"1 {plan.currency} = {plan.rate_spelling} {ctx.currency} (stored {when})")
     sh.line("Date", request.posting_date.isoformat())
     sh.line("Pay from", f"{plan.bank['number']} {plan.bank['name']}")
@@ -699,8 +694,10 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
     sh.warning(say("payment_reversal_pointer"))
     for entry in getattr(request, "filled", ()):
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
-    # Core hashes the actual Card and read-set; this token is not authority.
-    return Preview(sh.card(), "supplier-payment-plan-v1")
+    # Core hashes the actual Card and read-set; this token is not authority. The approval amount is the payment in
+    # the books currency, converted at the rate the commit posts.
+    paid = plan.amount if home else (plan.functional_amount or Decimal(0))
+    return Preview(sh.card(), "supplier-payment-plan-v1", needs=ApprovalNeeds(amount=paid))
 
 
 def preview_payment(ctx: Ctx, request: PaySupplier) -> Preview:

@@ -16,6 +16,7 @@ from erpclaw_core.db import make_engine
 from erpclaw_core.plugins import REGISTRY, check_books, install_plugin
 from tests.support.demo_books import seed_demo
 from erpclaw_stock import service as stock, tables as st
+import pytest
 
 
 # Computed by erpclaw_stock MANIFEST.digest() and
@@ -25,6 +26,7 @@ OLD_STOCK_MANIFEST = "f9dc98dfb31b3e1f08060e3d6a208e7b8c8f19d342c1f2eb8082ba627e
 OLD_STOCK_ARTIFACT = "1481fae6fb93f5ef5c7f726af322aea8b1f88fc2ebc2a1c9cb9c94007834a159"
 
 
+@pytest.mark.postgres_only("created databases")
 def test_restore_live_stock_then_install_manufacturing(engine, monkeypatch, tmp_path):
     drop_everything(engine)
     order = REGISTRY.order

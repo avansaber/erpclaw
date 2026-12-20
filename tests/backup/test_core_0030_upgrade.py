@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from backup_support import snapshot, upgradeable_books
+from backup_support import assert_currency_rows_upgraded, snapshot, upgradeable_books
 from erpclaw_core import door
 from erpclaw_core.migrate import applied_revisions, core_head, upgrade
 
@@ -58,6 +58,10 @@ def test_books_with_supplier_rows_upgrade_through_core_0030(engine):
     after = snapshot(engine)
     for name, rows in before.items():
         if name in ("alembic_version", "plugin_install"):
+            continue
+        if name == "currency":
+            # On the way to head the currency rows become ISO 4217's: every old code keeps its places.
+            assert_currency_rows_upgraded(after[name], rows)
             continue
         assert len(after[name]) == len(rows), name
         # Every original column, including every amount, kept byte for byte.

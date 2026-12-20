@@ -31,6 +31,7 @@ from test_books_server_helpers import (
     pictures,
     tool_payload,
 )
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 ARGS = {"from_address": "books@example.test", "display_name": "Company Books",
@@ -105,6 +106,7 @@ async def _waiting(app, cookies):
     return json.loads(payload.decode())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_sender_card_survives_a_restart_and_posts(engine):
     async def scenario():
         _email_on(engine)
@@ -154,6 +156,7 @@ def test_owner_sender_card_survives_a_restart_and_posts(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_bookkeeper_invoice_stays_in_mine_with_no_yes_after_a_restart(engine):
     async def scenario():
         priya = _add_person(engine, "Priya", ("view", "draft"))

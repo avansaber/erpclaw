@@ -625,7 +625,7 @@ def test_real_mark_and_result_keep_rows_and_attempts_free_of_secrets(
         command, code, status, source, non_ascii):
     from sqlalchemy import select
 
-    from erpclaw_core import models as m
+    from erpclaw_core import approval_scope, models as m
     from erpclaw_core.common import company_ctx
 
     secret = ("pässwörd-✓-" if non_ascii else "synthetic-") + secrets.token_hex(16)
@@ -680,7 +680,9 @@ def test_real_mark_and_result_keep_rows_and_attempts_free_of_secrets(
                     m.outbox_attempt.c.id == aid)).scalar_one() is not None
             return True
 
-        result = trusted_slot(Settings(fake.port), msg, mark)
+        # as delivery does: inside the email app's callback for the message's company
+        with approval_scope._running_as("email", company_id=msg.company_id):
+            result = trusted_slot(Settings(fake.port), msg, mark)
         assert fake.auth_seen
     outbox.record_result(engine, oid, aid, result)
     with engine.connect() as conn:

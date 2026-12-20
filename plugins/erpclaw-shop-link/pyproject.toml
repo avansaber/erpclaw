@@ -1,0 +1,18 @@
+[project]
+name = "erpclaw-shop-link"
+version = "0.0.1"
+description = "Online shop app for ERPClaw"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core", "erpclaw-sales"]
+
+[project.entry-points."erpclaw.plugins"]
+shop_link = "erpclaw_shop_link:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }
+erpclaw-sales = { workspace = true }

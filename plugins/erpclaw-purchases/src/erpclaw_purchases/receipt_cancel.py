@@ -2,7 +2,9 @@
 
 The card mirrors the receipt posting through the ledger reversal and
 reverses the stock movements through the stock reverse pair, then moves
-the order status back.
+the order status back. Goods the receipt put away into a bin leave that
+same bin: the card names each bin and what leaves it, and the part that
+leaves the stock outside bins.
 """
 from __future__ import annotations
 
@@ -179,6 +181,46 @@ def _request(ctx: Ctx, inp: CancelPurchaseReceiptInput) -> CancelRequest:
     return CancelRequest(receipt, tuple(lines), order, supplier, reversal_date, tuple(filled))
 
 
+def _leave(item: dict, qty: Decimal, place: str) -> dict:
+    goods = f"{fmt_qty(qty)} {item['unit']} of {item['name']}"
+    return {"label": "Bins", "value": f"{goods} {'leaves' if qty == 1 else 'leave'} {place}."}
+
+
+def _bin_rows(ctx: Ctx, request: CancelRequest, previewed: dict) -> tuple[list[dict], list]:
+    """The card's bin rows, and the bin rows they are read from. Where the receipt put no goods away into a bin,
+    stock's own words as they come: where bins hold the item, the goods leave the stock outside bins and the bins
+    keep what they hold. Where it did, the cancel takes them out of the bins they went into, so the words name every
+    place, item by item in the receipt's order: each bin with what leaves it, in code order, then what leaves the
+    stock outside bins, said only where bins of the warehouse hold the item."""
+    parts = previewed.get("bins") or []
+    if not parts:
+        return list(previewed.get("card_rows", [])), []
+    items: dict[str, dict] = {}
+    for line in request.lines:
+        items.setdefault(line.item["id"], line.item)
+    rank = {item_id: n for n, item_id in enumerate(items)}
+    leaving: dict[tuple[str, str], Decimal] = {}
+    for mirror in previewed.get("mirror_entries", []):
+        pair = (mirror["item"], mirror["warehouse"])
+        leaving[pair] = leaving.get(pair, Decimal(0)) + to_decimal(mirror["qty"])
+    in_bins: dict[tuple[str, str], dict[str, Decimal]] = {}
+    for part in parts:
+        held = in_bins.setdefault((part["item"], part["warehouse"]), {})
+        held[part["code"]] = held.get(part["code"], Decimal(0)) + to_decimal(part["qty"])
+    places = {pair: call_service(ctx, "purchases", "stock.bin_quantities",
+                                 {"item": pair[0], "warehouse": pair[1]}) for pair in leaving}
+    rows, read = [], []
+    for pair in sorted(leaving, key=lambda p: (rank[p[0]], places[p]["warehouse_name"])):
+        item, found, held = items[pair[0]], places[pair], in_bins.get(pair, {})
+        where = found["warehouse_name"]
+        rows.extend(_leave(item, held[code], f"bin {code} of {where}") for code in sorted(held))
+        rest = leaving[pair] - sum(held.values(), Decimal(0))
+        if rest > 0 and (held or sum((to_decimal(b["qty"]) for b in found["bins"]), Decimal(0)) > 0):
+            rows.append(_leave(item, rest, f"stock outside bins in {where}"))
+        read.extend(found["read_set"])
+    return rows, read
+
+
 def plan_cancel(ctx: Ctx, request: CancelRequest) -> CancelPlan:
     period = dict(ledger.open_period(ctx, request.reversal_date))
     touched = any(line.receipt_line.get("stock_entry_id") for line in request.lines)
@@ -188,8 +230,8 @@ def plan_cancel(ctx: Ctx, request: CancelRequest) -> CancelPlan:
         previewed = call_service(ctx, "purchases", "stock.preview_reverse", {
             "original": {"voucher_type": VOUCHER, "voucher": request.receipt["id"]},
             "reversal_date": request.reversal_date.isoformat()})
-        card_rows = previewed.get("card_rows", [])
-        stock_read = [(str(table), str(key)) for table, key in previewed.get("read_set", [])]
+        card_rows, bin_read = _bin_rows(ctx, request, previewed)
+        stock_read = [(str(table), str(key)) for table, key in [*previewed.get("read_set", []), *bin_read]]
         original = ledger.posting_for_voucher(ctx, VOUCHER, request.receipt["id"])
         mirror = ledger.check_reverse(ctx, original["id"], request.reversal_date)
     accounts: dict[str, dict] = {}
@@ -328,7 +370,7 @@ CONTRACT = WriteContract(
     NAME, "purchases", "write",
     "Cancel a purchase receipt that no bill line and no return names.",
     CancelPurchaseReceiptInput, preview=preview, commit=commit, read_set=read_set,
-    find_by_operation_key=find_cancel_by_key, moves_money=True, amounts=("total",))
+    find_by_operation_key=find_cancel_by_key, moves_money=True, policy_class="ask", amounts=("total",))
 
 CONTRACTS = [CONTRACT]
 

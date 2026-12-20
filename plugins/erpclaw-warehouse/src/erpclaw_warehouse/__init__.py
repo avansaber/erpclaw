@@ -102,7 +102,7 @@ MANIFEST = Manifest(
     slots={}, voucher_types=_COLLECTED["voucher_types"],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
-    plugin_contract="plugin/5", tier="optional", series=_COLLECTED["series"],
+    plugin_contract="plugin/6", tier="optional", series=_COLLECTED["series"],
     areas=_COLLECTED["areas"], tool_areas=_COLLECTED["tool_areas"],
     posting_types=_COLLECTED["posting_types"], rights=_COLLECTED["rights"],
     uses=_COLLECTED["uses"], approval_amounts=_COLLECTED["approval_amounts"],

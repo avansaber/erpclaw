@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from erpclaw_core import approvals
 
 from pick_books import approved, card, figures, fresh, order
+import pytest
 
 
 def test_the_second_card_for_stock_the_first_took_is_refused(engine):
@@ -30,6 +31,7 @@ def test_a_card_whose_free_figure_moved_is_shown_again(engine):
     assert approvals.approve(b.engine, again.approval_id, again.digest).status == "committed"
 
 
+@pytest.mark.postgres_only("row locks")
 def test_two_approvals_at_once_hold_the_stock_once(engine):
     b = fresh(engine)
     cards = [card(b, "make_pick_list", order=order(b, c, ("Widget", "70"))) for c in ("Acme Corporation", "Hooli")]

@@ -88,6 +88,30 @@ def test_order_with_a_discount(books):
                              ("total", number, "162.00")]
 
 
+def test_revision_one_of_a_changed_order_keeps_its_own_lines_and_figures(books):
+    """After a change, revision 1 still reads as it was: its own lines, delivery date, discount and total."""
+    eng, owner = books
+    number = take_order(eng, owner, [("Circuit Board", "2")], "2026-11-22", discount_percent=10)
+    play(eng, owner, "change_sales_order",
+         {"order": number, "items": [{"item": "Circuit Board", "quantity": 4},
+                                     {"item": "Copper Wire", "quantity": 1}],
+          "delivery_date": "2026-12-01", "clear_discount": True})
+    live = read(eng, owner, "get_sales_order_document", {"order": number})
+    assert (live["data"]["revision"], live["data"]["delivery_date"], live["data"]["discount"],
+            live["data"]["total"]) == (2, "2026-12-01", "0.00", "208.00"), live["data"]
+    old = read(eng, owner, "get_sales_order_document", {"order": number, "revision": 1})
+    assert old["data"] == {
+        "number": "SO-2026-00001", "customer": "Initech", "status": "submitted", "revision": 1,
+        "date": "2026-11-15", "delivery_date": "2026-11-22", "net": "90.00", "discount": "9.00",
+        "total": "81.00", "bill_to": None, "ship_to": None,
+        "lines": [{"line": 1, "item": "Circuit Board", "quantity": "2", "rate": "45.00", "amount": "90.00"}],
+        "parties": [INITECH]}, old["data"]
+    assert "Deliver by 22 Nov 2026." in old["text"], old["text"]
+    assert "Subtotal 90.00. Discount 9.00. Total 81.00." in old["text"], old["text"]
+    assert _amounts(old) == [("net", number, "90.00"), ("discount", number, "9.00"),
+                             ("total", number, "81.00")]
+
+
 def test_order_bill_to_is_the_billing_address(books):
     eng, owner = books
     play(eng, owner, "set_billing_address",

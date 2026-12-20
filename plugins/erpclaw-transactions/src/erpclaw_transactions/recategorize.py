@@ -19,19 +19,18 @@ import json
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
 
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import ledger
+from erpclaw_core import ledger, plugins
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.numbering import next_journal_entry_number
-from erpclaw_core.plugins import REGISTRY
+from erpclaw_core.plugins import call_service
 
 from .listing import CONTROL_TYPES, display_voucher, resolve_line, resolve_posting
 
@@ -48,20 +47,6 @@ class RecategorizeTransaction(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """A recategorize is dated like the posting it fixes, so it takes no date."""
         return True
-
-
-def _posting_decl(voucher_type: str) -> tuple[str | None, Any]:
-    """The voucher type's owner and the posting type it declares for it.
-
-    The owner is the plugin that lists the type in its voucher types; the
-    declaration is what that plugin says about the type, or None when it
-    declares nothing. A type no plugin lists has no owner.
-    """
-    for name, plugin in REGISTRY.plugins.items():
-        if voucher_type in (plugin.manifest.voucher_types or []):
-            decl = (getattr(plugin.manifest, "posting_types", None) or {}).get(voucher_type)
-            return name, decl
-    return None, None
 
 
 def _is_real_sales(posting: dict) -> bool:
@@ -166,7 +151,7 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
                       "already_recategorized")
     src = dict(ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id, m.account.c.id == entry["account_id"])).mappings().one())
-    owner, decl = _posting_decl(posting["voucher_type"])
+    owner, decl = plugins.owner_of_voucher_type(posting["voucher_type"])
     if src["account_type"] in CONTROL_TYPES:
         doc = decl.source if decl is not None and decl.source else "that document"
         who = _party_name(ctx, entry["party_id"])
@@ -186,7 +171,7 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
                 raise Refusal(f"{inp.voucher} is {label}; to fix it, {undo} and record it again.",
                               "document_has_undo")
             if owner is not None:
-                title = REGISTRY.plugins[owner].title or owner
+                title = plugins.title_of(owner) or owner
                 raise Refusal(f"{inp.voucher} is a document of {title}; to fix it, undo that document "
                               "and record it again.", "document_has_undo")
             raise Refusal(f"{inp.voucher} is a document; to fix it, undo that document and record it again.",
@@ -262,6 +247,19 @@ def _moved(sh: Shown, ctx: Ctx, plan: RecatPlan) -> str:
             f"{sh.amount(plan.functional)} {ctx.currency}")
 
 
+def _budget_preview(ctx, when, posting):
+    lines = [{"account_id": ln.account_id, "date": when.isoformat(),
+              "debit": str(ln.debit if ln.functional_debit is None else ln.functional_debit),
+              "credit": str(ln.credit if ln.functional_credit is None else ln.functional_credit),
+              "dimensions": ln.dimensions} for ln in posting]
+    try:
+        return call_service(ctx, "transactions", "budgets.spend_left", {"lines": lines})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
+        return {"rows": [], "read_set": [], "asks": False}
+
+
 def preview_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> Preview:
     plan = plan_recategorize(ctx, inp)
     sh = Shown(ctx.currency)
@@ -286,22 +284,34 @@ def preview_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> Preview:
                     f"{plan.currency} = {sh.amount(func)} {ctx.currency}")
         else:
             sh.book(f"{acc['number']} {acc['name']} {side} {sh.amount(value)}")
+    budget = _budget_preview(ctx, plan.when, plan.lines)
+    for row in budget["rows"]:
+        sh.line("Budget left", row["text"])
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    # the approval amount: the moved line in the books currency
+    moved = plan.functional if plan.foreign else plan.amount
+    return Preview(card, token, needs=ApprovalNeeds(amount=to_decimal(moved)),
+                   policy_class="ask" if budget["asks"] else None)
 
 
 def recategorize_read_set(ctx: Ctx, inp: RecategorizeTransaction) -> list[tuple[str, str]]:
-    return plan_recategorize(ctx, inp).read_set
+    plan = plan_recategorize(ctx, inp)
+    return [*plan.read_set, *map(tuple, _budget_preview(ctx, plan.when, plan.lines)["read_set"])]
 
 
 def commit_recategorize(ctx: Ctx, inp: RecategorizeTransaction, key: str) -> Result:
     plan = plan_recategorize(ctx, inp)
     number = next_journal_entry_number(ctx, plan.when)
-    ledger.post(ctx, plan.when, "journal", number, plan.lines,
-                memo=f"reclassifies posting {plan.posting['seq']} line {plan.line_no}",
-                operation_key=key)
+    posted = ledger.post(ctx, plan.when, "journal", number, plan.lines,
+                         memo=f"reclassifies posting {plan.posting['seq']} line {plan.line_no}", operation_key=key)
+    try:
+        call_service(ctx, "transactions", "budgets.check_spend", {
+            "posting_ids": [posted.posting_id], "operation_key": key, "document": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
     sh = Shown(ctx.currency)
     if not plan.foreign:
         shown = sh.amount(plan.amount, "amount", number)
@@ -336,5 +346,5 @@ CONTRACT = WriteContract(
     "Move one posted line's amount to another account with an adjustment dated like the original.",
     RecategorizeTransaction, preview=preview_recategorize, commit=commit_recategorize,
     find_by_operation_key=recategorize_by_key, read_set=recategorize_read_set,
-    amounts=("amount",), moves_money=True,
+    amounts=("amount",), moves_money=True, policy_class="routine",
     no_date_reason={"en": "A recategorize is dated like the posting it fixes."})

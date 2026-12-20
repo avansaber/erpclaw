@@ -5,8 +5,9 @@ On real books (no test or demo mark), the first books call of a route with no
 live consent makes the consent card. When the chat side announced URL requests
 (and link requests are on), the server asks it to show the link and the tool
 call waits for the answer on the page; the tool result holds no link and no
-token. The fallback stays for a chat side that cannot take a link request:
-card_waits with waits_for "you" and the link. After the owner approves the
+token. A chat side that cannot take a link request gets card_waits with
+waits_for "you" and no link either: the person gets the card from the chat
+program's own consent check. After the owner approves the
 consent card, the waiting call goes on with its own read and returns that
 read; another route gets its own consent card. Marked books need no consent.
 """
@@ -25,6 +26,7 @@ from test_books_server_helpers import (Elicitation, Notes, build_open, meta,
                                        newest_card, tool_payload, wait_for)
 from test_books_server_route_consent import (_approve_on_page, _route_meta,
                                             _sign_in_owner, _unmark)
+import pytest
 
 MUSE_ROUTE = "muse/muse-spark-1.3"
 ANTHROPIC_ROUTE = "anthropic/claude-sonnet-5-5"
@@ -96,10 +98,9 @@ def test_consent_card_fallback_without_url_requests(engine, monkeypatch):
                 meta=_route_meta("s-fallback", MUSE_ROUTE)))
         assert out["kind"] == "card_waits" and out["waits_for"] == "you", out
         assert out["action"] == "consent_hosted_model", out
-        assert out["link"].startswith("http://127.0.0.1:8001/a/"), out
         card = newest_card(built, "s-fallback")
         assert card is not None and card.action == "consent_hosted_model"
-        assert out["link"] == f"http://127.0.0.1:8001/a/{card.page_token}"
+        assert "link" not in out and card.page_token not in json.dumps(out), out
 
     asyncio.run(scenario())
 
@@ -184,12 +185,13 @@ def test_link_request_off_keeps_consent_fallback(engine, monkeypatch):
                 meta=_route_meta("s-off", MUSE_ROUTE)))
             assert out["kind"] == "card_waits" and out["waits_for"] == "you", out
             assert out["action"] == "consent_hosted_model", out
-            assert out["link"].startswith("http://127.0.0.1:8001/a/"), out
+            assert "link" not in out and "/a/" not in json.dumps(out), out
             assert elicit.requests == []
 
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_consent_for_person_who_may_not_approve_sends_no_link_request(engine, monkeypatch):
     monkeypatch.delenv("ERPCLAW_TODAY", raising=False)
     _unmark(engine)

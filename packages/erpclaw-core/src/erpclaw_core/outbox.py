@@ -18,6 +18,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.engine import Connection, Engine
 
 from . import credentials, files, ledger, models as m
+from .approval_scope import _running_as
 from .common import Ctx, Refusal, company_ctx, new_id
 from .db import DEMO_MARK, EVAL_MARK, owner, read_only
 from .plugins import REGISTRY, EmptySlot, enabled_plugins
@@ -124,7 +125,7 @@ class ReadCtx:
         if self._conn is None:
             raise ReadRefused("the settings context is closed")
         if table not in self._tables or not IDENT.match(table):
-            raise ReadRefused(f"{table} is not a table of plugin {self._plugin}")
+            raise ReadRefused(f"{table} is not a table of app {self._plugin}")
         cols = list(where)
         if any(not IDENT.match(c) for c in cols):
             raise ReadRefused("a read names columns by plain names only")
@@ -237,10 +238,11 @@ def sender(ctx: Ctx) -> SenderSnapshot:
     """The company's email sender, from whichever plugin fills message_sender in these books; without one, only
     emailing is refused."""
     try:
-        _, fn = REGISTRY.slot_filler("message_sender", enabled_plugins(ctx.conn))
+        owner, fn = REGISTRY.slot_filler("message_sender", enabled_plugins(ctx.conn))
     except EmptySlot:
         raise Refusal("No email account is set up for this company.", "no_email_sender") from None
-    return fn(ctx)
+    with _running_as(owner, company_id=ctx.company_id):
+        return fn(ctx)
 
 
 def mail_state(ctx: Ctx) -> tuple[bool, SenderSnapshot | None, bool]:
@@ -499,7 +501,8 @@ def _send(engine: Engine, r: dict, plugin: str, fn: Callable) -> None:
     cleaned = False
     try:
         try:
-            outcome = fn(settings, _message(r, attachments), mark)
+            with _running_as(plugin, company_id=r["company_id"]):
+                outcome = fn(settings, _message(r, attachments), mark)
         finally:
             marked, faulted = mark.finish()
             cleaned = True

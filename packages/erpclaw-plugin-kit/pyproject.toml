@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-plugin-kit"
 version = "0.0.1"
-description = "ERPClaw plugin kit: the contract checks for one plugin, run as a command"
+description = "ERPClaw app kit: the contract checks for one app, run as a command"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = [

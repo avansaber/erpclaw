@@ -199,6 +199,7 @@ def test_close_refuses_a_broken_chain(books, owner):
     assert refused["text"] == "The books' chain does not verify; a year is not closed on books that fail it."
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_approve_needs_close_period(books, owner):
     ready_2026(books)
     with books.begin() as conn:

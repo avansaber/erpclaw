@@ -26,7 +26,7 @@ from erpclaw_core.contracts import (Amount, ApprovalNeeds, Input as ContractInpu
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.items import item_allows
 from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
-from erpclaw_core.plugins import enabled_plugins
+from erpclaw_core.plugins import is_enabled
 
 from . import order_tables as ot
 from . import progress as pg
@@ -275,7 +275,7 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
                 raise
             item_allows(ctx, item, "buy", field=f"add_lines.{n}.item")
             found.append(item)
-        if any(item.get("kind") == "stock" for item in found) and "stock" not in enabled_plugins(ctx.conn):
+        if any(item.get("kind") == "stock" for item in found) and not is_enabled(ctx.conn, "stock"):
             raise Refusal(PLANNED_STOCK, "planned", capability="planned.stock")
         for n, (line, item) in enumerate(zip(inp.add_lines, found)):
             account = check_line_account(ctx, item, line.account, f"add_lines.{n}.account")
@@ -692,20 +692,20 @@ CHANGE_PURCHASE_ORDER = WriteContract(
     "The number stays, the revision grows.",
     ChangePurchaseOrder, preview=preview_change, commit=commit_change,
     find_by_operation_key=_by_key, read_set=read_set_change,
-    amounts=("total",), moves_money=False,
+    amounts=("total",), moves_money=False, policy_class="routine",
     no_date_reason={"en": "Changing an order posts nothing to the books."})
 CANCEL_PURCHASE_ORDER = WriteContract(
     CANCEL_NAME, "purchases", "write",
     "Cancel an untouched purchase order by its number.",
     CancelPurchaseOrder, preview=preview_cancel, commit=commit_cancel,
     find_by_operation_key=_by_key, read_set=read_set_cancel,
-    amounts=("total",), moves_money=False)
+    amounts=("total",), moves_money=False, policy_class="ask")
 CLOSE_PURCHASE_ORDERS = WriteContract(
     CLOSE_NAME, "purchases", "write",
     "Close purchase orders by their numbers; orders already closed or cancelled are skipped.",
     ClosePurchaseOrders, preview=preview_close, commit=commit_close,
     find_by_operation_key=_by_key, read_set=read_set_close,
-    amounts=("total",), moves_money=False,
+    amounts=("total",), moves_money=False, policy_class="ask",
     no_date_reason={"en": "Closing orders posts nothing to the books."})
 
 CONTRACTS = [CHANGE_PURCHASE_ORDER, CANCEL_PURCHASE_ORDER, CLOSE_PURCHASE_ORDERS]

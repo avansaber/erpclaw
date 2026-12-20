@@ -11,6 +11,11 @@ from erpclaw_stock import serials
 from erpclaw_stock import service as stock
 
 import serial_books as b
+from conftest import file_books
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 MAIN = {"name": "Main Warehouse", "account": "@acct:inv"}
 LEEDS = {"name": "Leeds", "account": "@acct:inv_raw"}
@@ -18,9 +23,13 @@ LEEDS = {"name": "Leeds", "account": "@acct:inv_raw"}
 
 @pytest.fixture(params=["fifo", "moving_average"])
 def books(engine, monkeypatch, request):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name=f"serial primitives {request.param}", method=request.param,
+                                       warehouses={"@wh:main": MAIN, "@wh:leeds": LEEDS})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    return b.make_books(engine, b.case(name=f"serial primitives {request.param}", method=request.param,
-                                       warehouses={"@wh:main": MAIN, "@wh:leeds": LEEDS}))
+    return b.make_books(engine, _case)
 
 
 def _post(ctx, voucher_type, voucher_id, moves, **how):
@@ -75,8 +84,12 @@ def test_receipt_primitive_refuses_a_count_off_the_quantity(books):
 
 
 def test_receipt_primitive_without_serials_is_one_move(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial primitives plain", method="fifo")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    books = b.make_books(engine, b.case(name="serial primitives plain", method="fifo"), marked=False)
+    books = b.make_books(engine, _case, marked=False)
     with books.engine.begin() as conn:
         ctx = books.ctx(conn)
         moves = stock._receipt_moves(ctx, books.sym("@item:pump"), books.sym("@wh:main"), "3", "180.00", b.DAY,

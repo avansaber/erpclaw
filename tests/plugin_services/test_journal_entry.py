@@ -16,6 +16,8 @@ from erpclaw_core.plugins import REGISTRY, call_service
 
 import services_caller as caller
 from service_plugins import install
+from conftest import empty_books
+
 
 DAY = "2026-10-20"
 

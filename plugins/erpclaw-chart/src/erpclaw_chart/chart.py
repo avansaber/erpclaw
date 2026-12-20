@@ -9,7 +9,6 @@ same root and role, and every old line stays where it is;
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from datetime import date
 
@@ -18,24 +17,16 @@ from sqlalchemy import func, select
 
 from erpclaw_core import accounts, ledger
 from erpclaw_core import models as m
-from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.common import Ctx, Refusal, audit
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.ledger import ZERO
 
 from .roles import _role_words, check_role
 
 PAGE_SIZE = 25
 
-#: Roles many accounts may hold at once: one leaf per card beside 2180; a warehouse's own stock
-#: account beside 1300; each bank or cash account (adding one gives it the role); each fixed asset
-#: class (the US chart holds three); one clearing account per payment provider (Stripe, PayPal).
-#: No lookup asks for just one of them. Every other role has at most one live leaf per company, and
-#: setting it on a second account names the account that holds it.
-MULTI_ACCOUNT_ROLES = frozenset({"credit_card", "stock", "bank", "cash", "fixed_asset", "provider_clearing"})
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+#: Roles many accounts may hold at once, held in core beside the role check; the chart file reads them here.
+MULTI_ACCOUNT_ROLES = accounts.MULTI_ACCOUNT_ROLES
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -199,7 +190,7 @@ def preview_add_account(ctx: Ctx, inp: AddAccount) -> Preview:
     shown.line("Normal side", side)
     shown.book("Nothing is posted.")
     shown.title("Add an account")
-    return Preview(shown.card(), _token(number, parent["id"], _norm_name(name), is_group, root))
+    return Preview(shown.card(), state_token(number, parent["id"], _norm_name(name), is_group, root))
 
 
 def read_set_add_account(ctx: Ctx, inp: AddAccount) -> list[tuple[str, str]]:
@@ -210,10 +201,8 @@ def read_set_add_account(ctx: Ctx, inp: AddAccount) -> list[tuple[str, str]]:
 
 def commit_add_account(ctx: Ctx, inp: AddAccount, key: str) -> Result:
     number, parent, root, _side, name, is_group = _add_account_plan(ctx, inp)
-    aid = new_id()
-    ctx.conn.execute(m.account.insert().values(
-        id=aid, company_id=ctx.company_id, number=number, name=name, root_type=root,
-        account_type=None, is_group=is_group, parent_id=parent["id"], frozen=False))
+    aid = accounts.create_account(ctx, number=number, name=name, root=root, parent=parent["number"],
+                                  account_type=None, is_group=is_group)["id"]
     detail = {"name": name, "number": number, "parent": parent["number"], "is_group": is_group}
     audit(ctx, "add_account", "account", aid, detail=detail)
     return Result(f"Added {number} {name}.", {"name": name, "number": number})
@@ -229,7 +218,7 @@ ADD_ACCOUNT = WriteContract(
     "Add one account under a group.",
     AddAccount, preview=preview_add_account, commit=commit_add_account,
     find_by_operation_key=_committed, read_set=read_set_add_account,
-    moves_money=False, no_date_reason={"en": "Adding an account posts nothing."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Adding an account posts nothing."},
     amounts=())
 
 
@@ -384,7 +373,7 @@ def preview_change_account(ctx: Ctx, inp: ChangeAccount) -> Preview:
             shown.line("Role", f"{words} (no change)")
         shown.book("Nothing is posted.")
         shown.title("Change an account's role")
-        return Preview(shown.card(), _token(row["id"], row["account_type"], role))
+        return Preview(shown.card(), state_token(row["id"], row["account_type"], role))
     row, new, rows, _old_parent = _details_plan(ctx, inp)
     shown = Shown(ctx.currency)
     shown.line("Account", f"{row['number']} {row['name']}")
@@ -395,7 +384,7 @@ def preview_change_account(ctx: Ctx, inp: ChangeAccount) -> Preview:
     shown.book("Nothing is posted.")
     shown.title("Change account")
     before = [row[k] for k in ("number", "name", "parent_id", "frozen", "account_type")]
-    return Preview(shown.card(), _token(row["id"], *before, *sorted(f"{k}={v}" for k, v in new.items())))
+    return Preview(shown.card(), state_token(row["id"], *before, *sorted(f"{k}={v}" for k, v in new.items())))
 
 
 def read_set_change_account(ctx: Ctx, inp: ChangeAccount) -> list[tuple[str, str]]:
@@ -445,7 +434,7 @@ CHANGE_ACCOUNT = WriteContract(
     "Change one account: its name, number, parent group, role, or archive it.",
     ChangeAccount, preview=preview_change_account, commit=commit_change_account,
     find_by_operation_key=_committed, read_set=read_set_change_account,
-    moves_money=False, no_date_reason={"en": "Changing an account's role posts nothing."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Changing an account's role posts nothing."},
     amounts=())
 
 
@@ -511,7 +500,7 @@ def preview_merge_accounts(ctx: Ctx, inp: MergeAccounts) -> Preview:
                   f"New postings to {source['number']} will be refused.")
     shown.book("Nothing is posted.")
     shown.title("Merge accounts")
-    return Preview(shown.card(), _token(source["id"], target["id"], s_bal, t_bal))
+    return Preview(shown.card(), state_token(source["id"], target["id"], s_bal, t_bal))
 
 
 def read_set_merge_accounts(ctx: Ctx, inp: MergeAccounts) -> list[tuple[str, str]]:
@@ -539,7 +528,7 @@ MERGE_ACCOUNTS = WriteContract(
     "Merge one account into another of the same root and role; old entries stay where they are.",
     MergeAccounts, preview=preview_merge_accounts, commit=commit_merge_accounts,
     find_by_operation_key=_committed, read_set=read_set_merge_accounts,
-    moves_money=False, no_date_reason={"en": "A merge posts nothing."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "A merge posts nothing."},
     amounts=())
 
 

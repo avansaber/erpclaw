@@ -16,37 +16,29 @@ was revalued.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Annotated
 
-from pydantic import BeforeValidator, Field
+from pydantic import Field
 from sqlalchemy import select
 
 from erpclaw_core import ledger, principals
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.dates import display_day
 from erpclaw_core.money import quantize
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 
 from . import tables as t
-from .rates import LookupRateIn, _normalize_rate, lookup_rate_fn
+from .rates import Code, LookupRateIn, _normalize_rate, lookup_rate_fn
 
 NAME = "revalue_open_balances"
 RUN_TYPE = "currency_revaluation"
 REVERSAL_TYPE = "currency_revaluation_undo"
 RIGHT = "close_period"
 ZERO = Decimal(0)
-
-
-def _upper(value):
-    return value.upper() if isinstance(value, str) else value
-
-
-Code = Annotated[str, BeforeValidator(_upper)]
 
 
 class ClosingRate(Input):
@@ -95,10 +87,6 @@ class Plan:
     @property
     def total(self) -> Decimal:
         return sum((abs(g.difference) for g in self.groups), ZERO)
-
-
-def _day(value: dt.date) -> str:
-    return f"{value.day} {value:%b %Y}"
 
 
 def _periods(ctx: Ctx) -> list[dict]:
@@ -237,7 +225,7 @@ def plan(ctx: Ctx, inp: RevalueOpenBalances) -> Plan:
         if g.difference != 0:
             groups.append(g)
     if not groups:
-        raise Refusal(f"Every open foreign balance already stands at its closing rate on {_day(as_of)}; "
+        raise Refusal(f"Every open foreign balance already stands at its closing rate on {display_day(as_of)}; "
                       "nothing is posted.", "nothing_to_revalue")
     groups.sort(key=lambda g: (g.account["number"], g.party["name"], g.party["id"], g.currency))
     period = ledger.open_period(ctx, as_of)
@@ -282,9 +270,9 @@ def preview(ctx: Ctx, inp: RevalueOpenBalances) -> Preview:
     unrealised = ledger.account_by_type(ctx, "exchange_gain_loss_unrealised")
     sh = Shown(ctx.currency)
     sh.title("Revalue open balances")
-    sh.line("As of", _day(p.as_of))
+    sh.line("As of", display_day(p.as_of))
     for code, (rate, since) in p.rates.items():
-        source = f" (stored from {_day(dt.date.fromisoformat(since))})" if since else " (sent)"
+        source = f" (stored from {display_day(since)})" if since else " (sent)"
         sh.line(f"Rate {code}", f"1 {code} = {rate} {ctx.currency}{source}")
     for g in p.groups:
         change = _owed(g, g.difference)
@@ -302,17 +290,17 @@ def preview(ctx: Ctx, inp: RevalueOpenBalances) -> Preview:
             acc = accounts[ln.account_id]
             who = f" ({names[ln.party_id]})" if ln.party_id else ""
             side, value = ("debit", ln.debit) if ln.debit else ("credit", ln.credit)
-            sh.book(f"{_day(day)}: {acc['number']} {acc['name']}{who}: {side} {sh.amount(value)} {ctx.currency}")
-    sh.warning(f"This also locks the books through {_day(p.as_of)}.")
+            sh.book(f"{display_day(day)}: {acc['number']} {acc['name']}{who}: {side} {sh.amount(value)} {ctx.currency}")
+    sh.warning(f"This also locks the books through {display_day(p.as_of)}.")
     if p.filled_as_of:
         iso = p.as_of.isoformat()
         sh.filled("as_of", iso, "last_period_end",
                   f"{iso}: you did not send as_of, so the last day of the last period that has ended is used.")
-    token = hashlib.sha256("|".join(
-        [p.as_of.isoformat(), ctx.currency]
-        + [f"{c}:{r}" for c, (r, _) in p.rates.items()]
-        + [f"{g.account['id']}:{g.party['id']}:{g.currency}:{g.foreign}:{g.books}:{g.target}" for g in p.groups]
-        + [f"{r['id']}:{r['status']}" for r in p.periods]).encode()).hexdigest()
+    token = state_token(
+        p.as_of.isoformat(), ctx.currency,
+        *[f"{c}:{r}" for c, (r, _) in p.rates.items()],
+        *[f"{g.account['id']}:{g.party['id']}:{g.currency}:{g.foreign}:{g.books}:{g.target}" for g in p.groups],
+        *[f"{r['id']}:{r['status']}" for r in p.periods])
     return Preview(sh.card(), token, needs=ApprovalNeeds(amount=p.total))
 
 
@@ -357,8 +345,8 @@ def commit(ctx: Ctx, inp: RevalueOpenBalances, key: str) -> Result:
     sh = Shown(ctx.currency)
     shown = f"{sh.amount(p.total, 'total', number)} {ctx.currency}"
     count = f"{len(p.groups)} balance" if len(p.groups) == 1 else f"{len(p.groups)} balances"
-    text = (f"Revalued {count} as of {_day(p.as_of)} ({number}), {shown} in all, reversed on "
-            f"{_day(p.reversal_date)}. The books are locked through {_day(p.as_of)}.")
+    text = (f"Revalued {count} as of {display_day(p.as_of)} ({number}), {shown} in all, reversed on "
+            f"{display_day(p.reversal_date)}. The books are locked through {display_day(p.as_of)}.")
     return Result(text, {"number": number, "as_of": p.as_of.isoformat(),
                          "reversal_date": p.reversal_date.isoformat(), "total": format(p.total, "f")},
                   [shown], sh.amounts)
@@ -374,4 +362,4 @@ CONTRACT = WriteContract(
     "post the difference to unrealized exchange gain or loss, reverse it the next day, and lock the books "
     "through that day.",
     RevalueOpenBalances, preview=preview, commit=commit, read_set=read_set, find_by_operation_key=find_by_key,
-    moves_money=True, amounts=("total",))
+    moves_money=True, policy_class="ask", amounts=("total",))

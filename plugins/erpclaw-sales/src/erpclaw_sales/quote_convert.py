@@ -22,7 +22,6 @@ only submitted (no draft holds a deduction line).
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -33,7 +32,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core import attachments as core_attachments
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import fmt, fmt_qty, to_decimal
@@ -47,10 +46,6 @@ from . import tables as t
 LOST_TEXT = "Cannot convert a Lost quote."
 EXPIRED_TEXT = "Validity period of this quote has ended."
 DRAFT_BOOKS = "Nothing posts to the books until the draft is submitted."
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -236,14 +231,15 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
     ctx.extra["sales_convert_files"] = [
         {"id": f["id"], "file_id": f["file_id"], "name": f["name"], "media_type": f["media_type"],
          "size": f["size"], "sha256": f["sha256"]} for f in follows]
-    token = _token(quote["id"], quote["status"], quote["total"], quote["valid_till"],
+    token = state_token(quote["id"], quote["status"], quote["total"], quote["valid_till"],
                    quote["converted_invoice_id"], cust["id"], ctx.today, total,
                    *[(ln["item_id"], ln["quantity"], ln["rate"]) for ln in quote["lines"]],
                    *[(p.item["id"], p.rate, p.quantity) for p in priced],
                    *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued],
                    *[(f["id"], f["file_id"], f["sha256"]) for f in follows],
                    *[_netted_token(n) for n in plan.netted])
-    return Preview(sh.card(), token)
+    # the approval amount: the converted invoice's total, in the books currency
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=total))
 
 
 def _netted_token(n) -> tuple:
@@ -333,5 +329,5 @@ CONTRACT = WriteContract(
     "Convert an accepted quote to an invoice.",
     ConvertEstimate, preview=preview_convert, commit=commit_convert,
     find_by_operation_key=convert_by_key, read_set=read_set_convert,
-    amounts=("total",), moves_money=True,
+    amounts=("total",), moves_money=True, policy_class="routine",
     no_date_reason={"en": "Converted invoices are dated today."})

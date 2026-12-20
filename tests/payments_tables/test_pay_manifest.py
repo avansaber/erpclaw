@@ -48,7 +48,7 @@ def test_manifest_declares_tables_needs_and_hosts():
     assert [(a.key, a.place) for a in manifest.areas] == [("payments", 84)]
     assert "pay links on invoices" in manifest.areas[0].words
     assert manifest.tier == "optional"
-    assert manifest.plugin_contract == "plugin/5"
+    assert manifest.plugin_contract == "plugin/6"
 
 
 def test_loader_accepts_plugin_with_tables_and_branch(monkeypatch):
@@ -111,7 +111,8 @@ def test_planted_module_is_registered_and_placed_in_the_tool_areas(tmp_path, mon
     assert [c.name for c in planted_payments.PLUGIN.contracts] == ["planted_read"]
     assert [(s.name, s.effect) for s in manifest.services] == [("planted_state", "read")]
     assert set(planted_payments.PLUGIN.slots) == set(manifest.slots) == {"planted_slot"}
-    assert manifest.uses == ["sales.open_invoices"]
+    # the planted module's use, then the two budget uses the init adds itself
+    assert manifest.uses == ["sales.open_invoices", "budgets.spend_left?", "budgets.check_spend?"]
     assert {k: (v.area, v.place) for k, v in manifest.tool_areas.items()} == {"planted_read": ("payments", 10)}
     assert [a.key for a in manifest.areas] == ["payments"]
     assert manifest.owned_tables == list(TABLES)

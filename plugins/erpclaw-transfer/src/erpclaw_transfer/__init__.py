@@ -19,10 +19,11 @@ MANIFEST = Manifest(
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in [numbers.SERVICE, *TRANSFER_SERVICES]],
     uses=["transactions.move_journals?", "bank.unlink_voucher?", "payments.document_undone?"],
     rights={"reverse_transfer": "reverse"},
-    plugin_contract="plugin/5", tier="default", series=["TR"],
+    plugin_contract="plugin/6", tier="default", series=["TR"],
     tool_areas={"record_transfer": ToolPlace(area="bank", place=70),
                 "reverse_transfer": ToolPlace(area="bank", place=500)},
     posting_types={"transfer": PostingType(moves="movable")},
+    approval_amounts=["record_transfer", "reverse_transfer"],
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[CONTRACT, REVERSE_CONTRACT],
     services=[numbers.SERVICE, *TRANSFER_SERVICES],

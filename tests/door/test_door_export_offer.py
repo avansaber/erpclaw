@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
+import pytest
 
 NAME = "export_books"
 REFUSAL_TEXT = "You may not export this company's data."
@@ -32,6 +33,7 @@ def _offered(engine, person) -> list[str]:
     return [entry["function"]["name"] for entry in door.tools(engine, person)]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_and_manager_are_offered_export_books(engine):
     owner = door.person(engine)
     assert NAME in _offered(engine, owner)
@@ -39,21 +41,25 @@ def test_owner_and_manager_are_offered_export_books(engine):
     assert NAME in _offered(engine, manager)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_viewer_is_not_offered_export_books(engine):
     viewer = _add(engine, "Theo", administration.ROLES["viewer"])
     assert NAME not in _offered(engine, viewer)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_bookkeeper_is_not_offered_export_books(engine):
     keeper = _add(engine, "Bella", administration.ROLES["bookkeeper"])
     assert NAME not in _offered(engine, keeper)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_non_owner_with_the_right_is_offered(engine):
     clerk = _add(engine, "Sam", ["view", "export"])
     assert NAME in _offered(engine, clerk)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_direct_call_without_export_still_refuses_forbidden(engine):
     viewer = _add(engine, "Theo", administration.ROLES["viewer"])
     refused = door.act(engine, NAME, {}, viewer)

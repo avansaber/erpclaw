@@ -14,7 +14,7 @@ import datetime as dt
 from dataclasses import dataclass
 from decimal import Decimal
 
-from pydantic import Field
+from pydantic import Field, model_serializer
 from sqlalchemy import select
 
 from erpclaw_core import ledger
@@ -45,6 +45,17 @@ class PreviewEntryOut(PreviewBase):
     currency: str
     total_debit: str
     total_credit: str
+    budget_rows: list[str] = []
+    budget_asks: bool = False
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_budget(self, dump):
+        answer = dump(self)
+        if not self.budget_rows:
+            answer.pop("budget_rows", None)
+        if not self.budget_asks:
+            answer.pop("budget_asks", None)
+        return answer
 
 
 class MakeEntryOut(ServiceModel):
@@ -111,10 +122,15 @@ def preview_entry(ctx: Ctx, inp: EntryIn) -> dict:
     plan = _plan(ctx, inp)
     total_debit = sum((ln.debit for ln in plan.posting), ledger.ZERO)
     total_credit = sum((ln.credit for ln in plan.posting), ledger.ZERO)
+    budget = (journal._budget_preview(ctx, plan.when, plan.posting)
+              if any(a["root_type"] == "expense" for a in plan.accounts)
+              else {"rows": [], "read_set": [], "asks": False})
+    reads = [*[list(row) for row in _read_set(ctx, plan)], *budget["read_set"]]
     return {"date": plan.when.isoformat(), "memo": plan.memo, "currency": ctx.currency,
             "total_debit": format(total_debit, "f"), "total_credit": format(total_credit, "f"),
-            "lines": _lines(plan), "read_set": [[t, k] for t, k in _read_set(ctx, plan)],
-            "card_rows": _card_rows(ctx, plan, total_debit, total_credit)}
+            "lines": _lines(plan), "read_set": reads,
+            "card_rows": _card_rows(ctx, plan, total_debit, total_credit),
+            "budget_rows": [r["text"] for r in budget["rows"]], "budget_asks": budget["asks"]}
 
 
 def make_entry(ctx: Ctx, inp: EntryIn) -> dict:

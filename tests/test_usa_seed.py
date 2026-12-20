@@ -1,13 +1,18 @@
 """US chart and checked state rates: the seed functions on fresh made-up books."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
 
-from erpclaw_core import models as m
+from conftest import file_books
+
+from erpclaw_core import approvals, models as m
 from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core.contracts import Card, Input, Preview, Result, WriteContract
+from erpclaw_core.plugins import REGISTRY, Registry, enable_plugin, is_enabled
 from erpclaw_core.setup import create_company
 from erpclaw_tax import rates as r
 from erpclaw_tax import tables_rates as t
@@ -38,17 +43,43 @@ def _apply(engine, cid) -> dict:
         return apply_usa_chart(company_ctx(conn, company_id=cid))
 
 
-def _seed(engine, cid, **kw) -> dict:
+class SeedSelection(Input):
+    checked_only: bool = False
+
+
+def _seed(engine, cid, **fields) -> dict:
+    def commit(ctx, inp, key):
+        return Result("Seeded state rates.", seed_usa_rates(ctx, checked_only=inp.checked_only))
+
+    contract = WriteContract(
+        "seed_state_rates", "usa", "write", "Seed state rates.", SeedSelection,
+        preview=lambda ctx, inp: Preview(Card("Seed state rates", [], []), "seed"),
+        commit=commit, find_by_operation_key=lambda ctx, key: None,
+        read_set=lambda ctx, inp: [], moves_money=False)
+    usa = REGISTRY.plugins["usa"]
+    manifest = usa.manifest.model_copy(update={"contracts": {**usa.manifest.contracts, contract.name: "write"}})
+    with_seed_card = replace(usa, manifest=manifest, contracts=[*usa.contracts, contract])
+    registered = Registry()
+    registered.fill([with_seed_card if app.name == "usa" else app for app in REGISTRY.plugins.values()])
     with engine.begin() as conn:
-        return seed_usa_rates(company_ctx(conn, company_id=cid), **kw)
+        if not is_enabled(conn, "usa"):
+            enable_plugin(conn, "usa")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(REGISTRY.contracts, contract.name, registered.contracts[contract.name])
+        patch.setitem(REGISTRY.contract_plugin, contract.name, "usa")
+        card = approvals.propose(engine, contract, fields, company_id=cid)
+        result = approvals.approve(engine, card.approval_id, card.digest)
+    assert result.status == "committed", result
+    return result.data
 
 
 def test_apply_usa_chart_replaces_base_with_us(engine):
+    engine = file_books(engine)
     cid = create_company(engine, "US Chart Co")
     assert _account_count(engine, cid) == 33
     out = _apply(engine, cid)
-    assert out == {"accounts": 58}
-    assert _account_count(engine, cid) == 64
+    assert out == {"accounts": 62}
+    assert _account_count(engine, cid) == 68
     assert _account_by_number(engine, cid, "1100")["name"] == "Bank"
     assert _account_by_number(engine, cid, "1200")["name"] == "Accounts Receivable"
     assert _account_by_number(engine, cid, "2100")["name"] == "Accounts Payable"
@@ -62,8 +93,8 @@ def test_apply_usa_chart_replaces_base_with_us(engine):
     for number in ("1000", "2000", "3000", "4000", "5000", "6000"):
         assert _account_by_number(engine, cid, number)["is_group"] is True
     # A second run replaces the same rows and returns the same count.
-    assert _apply(engine, cid) == {"accounts": 58}
-    assert _account_count(engine, cid) == 64
+    assert _apply(engine, cid) == {"accounts": 62}
+    assert _account_count(engine, cid) == 68
 
 
 def test_apply_usa_chart_refused_when_posting_exists(engine):
@@ -83,6 +114,7 @@ def test_apply_usa_chart_refused_when_posting_exists(engine):
 
 
 def test_seed_usa_rates_creates_rates_with_accounts(engine):
+    engine = file_books(engine)
     cid = create_company(engine, "US Rates Co")
     _apply(engine, cid)
     out = _seed(engine, cid)
@@ -90,7 +122,7 @@ def test_seed_usa_rates_creates_rates_with_accounts(engine):
     assert out["rates"][0] == "Ohio 5.75%"
     assert "US ST 0%" in out["rates"]
     assert _tax_count(engine, cid) == 10
-    assert _account_count(engine, cid) == 74
+    assert _account_count(engine, cid) == 78
     with engine.connect() as conn:
         rows = {row["name"]: dict(row) for row in conn.execute(
             select(t.tax_rate).where(t.tax_rate.c.company_id == cid)).mappings()}
@@ -110,18 +142,20 @@ def test_seed_usa_rates_creates_rates_with_accounts(engine):
     # Second run changes nothing.
     assert _seed(engine, cid) == {"rates": []}
     assert _tax_count(engine, cid) == 10
-    assert _account_count(engine, cid) == 74
+    assert _account_count(engine, cid) == 78
 
 
 def test_seed_usa_rates_checked_only_seeds_nothing_when_unchecked(engine):
+    engine = file_books(engine)
     cid = create_company(engine, "US Checked Co")
     _apply(engine, cid)
     assert _seed(engine, cid, checked_only=True) == {"rates": []}
     assert _tax_count(engine, cid) == 0
-    assert _account_count(engine, cid) == 64
+    assert _account_count(engine, cid) == 68
 
 
 def test_tax_compute_with_ohio_rate(engine):
+    engine = file_books(engine)
     cid = create_company(engine, "US Compute Co")
     _apply(engine, cid)
     _seed(engine, cid)

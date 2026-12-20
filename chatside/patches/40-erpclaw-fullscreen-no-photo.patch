@@ -1,9 +1,9 @@
 diff --git a/packages/tui/src/component/prompt/erpclaw-no-photo.ts b/packages/tui/src/component/prompt/erpclaw-no-photo.ts
 new file mode 100644
-index 0000000000..90f1d90a6c
+index 0000000000..f702a3794c
 --- /dev/null
 +++ b/packages/tui/src/component/prompt/erpclaw-no-photo.ts
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,155 @@
 +import { stat } from "node:fs/promises"
 +import path from "node:path"
 +import { normalizePastedFilepath, parsePastedFilepaths } from "./local-attachment"
@@ -11,8 +11,9 @@ index 0000000000..90f1d90a6c
 +/**
 + * ERPClaw: the full-screen chat sends no photo. A photo goes to a model only from the chat page, which asks the person
 + * first, each time. So here an image joins no message: an image from the clipboard, a pasted or dragged image file
-+ * path (a terminal pastes the path of a dragged file), and an image that comes back into the composer (a restored
-+ * message, a draft, the prompt history) are each refused with these words, and the text of the message goes on alone.
++ * path (a terminal pastes the path of a dragged file), an image that comes back into the composer (a restored
++ * message, a draft, the prompt history), and an image that a mention names (an editor's mention of a file names it
++ * with its lines, `@receipt.jpg#3-7`) are each refused with these words, and the text of the message goes on alone.
 + * A PDF is a photo here (a scanned receipt is one to the person), so each of these ways refuses a PDF the same way.
 + */
 +export const ERPCLAW_NO_PHOTO = "Photos are sent only from the chat page, where ERPClaw asks you first."
@@ -47,8 +48,14 @@ index 0000000000..90f1d90a6c
 +// The types of photos: any image, and a PDF.
 +const PHOTO_TYPE = /^(image\/|application\/(x-)?pdf\b)/i
 +
++// What a file's mention may carry after the file's name: its lines, as the composer writes an editor's mention of a
++// file (`name#12`, `name#3-7`, and its address with `?start=3&end=7`), as an editor or a web page writes them (`#L12`,
++// `#L3-L7`, a PDF's `#page=2`), or as a terminal does (`name:12`, `name:12:4`). The name's ending is read without it.
++const AFTER_NAME = /[?#:][^/\\]*$/
++
 +export function erpclawPhotoName(name: string | undefined) {
-+  return name !== undefined && PHOTO_ENDINGS.has(path.extname(name).toLowerCase())
++  if (name === undefined) return false
++  return [name, name.replace(AFTER_NAME, "")].some((one) => PHOTO_ENDINGS.has(path.extname(one).toLowerCase()))
 +}
 +
 +/** Whether a type names a photo: what the clipboard holds, or the type of a `data:` address. */
@@ -68,6 +75,61 @@ index 0000000000..90f1d90a6c
 +/** A pasted text that holds an image: the source of a pasted SVG file. */
 +export function erpclawIsPhotoPaste(part: { source: { text: string } }) {
 +  return SVG_PASTE_LABEL.test(part.source.text)
++}
++
++type Place = { start: number; end: number; text: string }
++
++/** An image or a PDF that its mention names in the text: `@` and the file's path, as an editor's mention puts it. */
++export function erpclawIsPhotoMention(
++  file: { uri: string; name?: string; path?: string; mention?: Place } | undefined,
++) {
++  return file?.mention?.text.startsWith("@") === true && erpclawIsPhoto(file)
++}
++
++/**
++ * The prompt without its images and PDFs that a mention names: each leaves with its label and the space after the
++ * label, so nothing of the file goes, not even its name, and the other mentions keep their places in the shorter text.
++ * Places count as the composer counts them (display width); `index` gives the place of one in the text.
++ */
++export function erpclawWithoutPhotoMentions<
++  F extends { uri: string; name?: string; path?: string; mention?: Place },
++  P extends {
++    text: string
++    files?: F[]
++    agents?: { mention?: Place }[]
++    skills?: { mention?: Place }[]
++    pasted: { source: Place }[]
++  },
++>(prompt: P, index: (text: string, place: number) => number): { prompt: P; refused: number } {
++  const named = (prompt.files ?? []).filter(erpclawIsPhotoMention)
++  if (named.length === 0) return { prompt, refused: 0 }
++  const cuts = named.map(({ mention }) => {
++    const from = index(prompt.text, mention!.start)
++    const to = index(prompt.text, mention!.end)
++    const space = prompt.text[to] === " " ? 1 : 0
++    return { from, to: to + space, start: mention!.start, end: mention!.end + space }
++  })
++  const text = cuts
++    .toSorted((a, b) => b.from - a.from)
++    .reduce((text, cut) => text.slice(0, cut.from) + text.slice(cut.to), prompt.text)
++  const move = <T extends Place | undefined>(place: T): T => {
++    if (!place) return place
++    const by = cuts.filter((cut) => cut.end <= place.start).reduce((sum, cut) => sum + cut.end - cut.start, 0)
++    return { ...place, start: place.start - by, end: place.end - by }
++  }
++  const moved = <T extends { mention?: Place }>(part: T) =>
++    part.mention ? { ...part, mention: move(part.mention) } : part
++  return {
++    prompt: {
++      ...prompt,
++      text,
++      files: prompt.files?.filter((file) => !named.includes(file)).map(moved),
++      agents: prompt.agents?.map(moved),
++      skills: prompt.skills?.map(moved),
++      pasted: prompt.pasted.map((part) => ({ ...part, source: move(part.source) })),
++    },
++    refused: named.length,
++  }
 +}
 +
 +/** The attachments without their images and PDFs, and how many there were. */
@@ -98,24 +160,27 @@ index 0000000000..90f1d90a6c
 +  return (await Promise.all(paths.map((file) => exists(file)))).every(Boolean)
 +}
 diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
-index 03d7584670..40922e92e8 100644
+index 03d7584670..615f00f1b1 100644
 --- a/packages/tui/src/component/prompt/index.tsx
 +++ b/packages/tui/src/component/prompt/index.tsx
-@@ -51,6 +51,13 @@ import { DialogSkill } from "../dialog-skill"
+@@ -51,6 +51,16 @@ import { DialogSkill } from "../dialog-skill"
  import { useConfig, useCursorStyle, useNewDesigns } from "../../config"
  import { usePromptMove } from "./move"
  import { promptFilesForServer, resolvePastedAttachments } from "./local-attachment"
 +import {
 +  ERPCLAW_NO_PHOTO,
++  erpclawIsPhotoMention,
 +  erpclawIsPhotoPaste,
 +  erpclawPastedPhoto,
 +  erpclawPhotoType,
++  erpclawWithoutPhotoMentions,
 +  erpclawWithoutPhotos,
 +} from "./erpclaw-no-photo"
++import { promptOffsetIndex } from "../../prompt/display"
  import { locationKey, useData } from "../../context/data"
  import { useLocation } from "../../context/location"
  import { useArgs } from "../../context/args"
-@@ -210,6 +217,9 @@ export function Prompt(props: PromptProps) {
+@@ -210,6 +220,9 @@ export function Prompt(props: PromptProps) {
    const cursorStyle = useCursorStyle()
    const dialog = useDialog()
    const toast = useToast()
@@ -125,7 +190,7 @@ index 03d7584670..40922e92e8 100644
    const status = createMemo(() => data.session.status(props.sessionID ?? ""))
    const stash = usePromptStash()
    const keymap = Keymap.use()
-@@ -479,11 +489,9 @@ export function Prompt(props: PromptProps) {
+@@ -479,11 +492,9 @@ export function Prompt(props: PromptProps) {
            return enqueuePaste(async (changed) => {
              const content = await clipboard.read()
              if (changed()) return
@@ -140,7 +205,28 @@ index 03d7584670..40922e92e8 100644
                return
              }
              if (content?.mime === "text/plain") {
-@@ -1122,6 +1130,9 @@ export function Prompt(props: PromptProps) {
+@@ -1118,10 +1129,30 @@ export function Prompt(props: PromptProps) {
+     }
+     if (move.creating()) return false
+     if (auto()?.visible) return false
++    // ERPClaw: an image or a PDF that a mention names (an editor's mention of a file names it with its lines) leaves
++    // the composer before the message is read, with its label and the space after it, so not even its name goes; the
++    // words show, and a message of nothing else sends nothing.
++    if (store.prompt.files?.some(erpclawIsPhotoMention)) {
++      syncExtmarksWithPromptParts()
++      const left = erpclawWithoutPhotoMentions(store.prompt, (text, place) =>
++        promptOffsetIndex(text, place, renderer.widthMethod),
++      )
++      if (left.refused > 0) {
++        input.setText(left.prompt.text)
++        setStore("prompt", left.prompt)
++        restoreExtmarksFromPrompt(left.prompt)
++        input.cursorOffset = measure(left.prompt.text)
++        refusePhoto()
++        if (!left.prompt.text.trim()) return false
++      }
++    }
+     const trimmed = store.prompt.text.trim()
      if (!trimmed && (!props.sessionID || store.mode === "shell" || delivery === "queue"))
        return delivery === "steer" ? (await props.onEmptySubmit?.()) === true : false
      const exitWord = trimmed === "exit" || trimmed === "quit" || trimmed === ":q"
@@ -150,7 +236,7 @@ index 03d7584670..40922e92e8 100644
      const inputText = expandTrackedPastedText(
        store.prompt.text,
        input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
-@@ -1129,6 +1140,10 @@ export function Prompt(props: PromptProps) {
+@@ -1129,6 +1160,10 @@ export function Prompt(props: PromptProps) {
          if (ref?.type !== "pasted") return []
          const part = store.prompt.pasted[ref.index]
          if (!part) return []
@@ -161,7 +247,7 @@ index 03d7584670..40922e92e8 100644
          return [{ start: extmark.start, end: extmark.end, text: part.text }]
        }),
        renderer.widthMethod,
-@@ -1181,7 +1196,14 @@ export function Prompt(props: PromptProps) {
+@@ -1181,7 +1216,14 @@ export function Prompt(props: PromptProps) {
      // (which may have absorbed mid-flight typing). Failure paths restore the
      // snapshot unless the user has started typing something new.
      const currentMode = store.mode
@@ -177,7 +263,7 @@ index 03d7584670..40922e92e8 100644
      if (trimmed) {
        resetComposer()
        props.onSubmit?.()
-@@ -1442,6 +1464,11 @@ export function Prompt(props: PromptProps) {
+@@ -1442,6 +1484,11 @@ export function Prompt(props: PromptProps) {
    async function pasteInputText(text: string, changed: () => boolean) {
      const normalizedText = stripAnsiSequences(text).replace(/\r\n?/g, "\n")
      const pastedContent = normalizedText.trim()
@@ -191,10 +277,10 @@ index 03d7584670..40922e92e8 100644
      if (attachments) {
 diff --git a/packages/tui/test/erpclaw-no-photo.test.tsx b/packages/tui/test/erpclaw-no-photo.test.tsx
 new file mode 100644
-index 0000000000..5b31c993db
+index 0000000000..201c9d24c2
 --- /dev/null
 +++ b/packages/tui/test/erpclaw-no-photo.test.tsx
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,467 @@
 +import { afterAll, expect, mock, test } from "bun:test"
 +import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 +import os from "node:os"
@@ -498,4 +584,167 @@ index 0000000000..5b31c993db
 +  expect(body.files ?? []).toEqual([])
 +  expect(pdfLeaks(screen.sent.join("\n"))).toEqual([])
 +  clipboard = undefined
++})
++
++// An editor's mention of a file: the chat beside an editor gets the file the person names there with its lines, and
++// writes it as `@` and the file's path with the lines (`#12`, `#3-7`), its address with `?start=` and `&end=`. These
++// cases are their own part of this suite: they run with ERPCLAW_NO_PHOTO_MENTIONS=1 (tests/chatside runs each part).
++const mentions = process.env.ERPCLAW_NO_PHOTO_MENTIONS === "1" ? test : test.skip
++
++const { erpclawPhotoName, erpclawWithoutPhotoMentions } = await import("../src/component/prompt/erpclaw-no-photo")
++
++mentions.each([
++  ["scan.pdf#3-7", true],
++  ["receipts/receipt.jpg#12", true],
++  ["receipt.jpg#12-", true],
++  ["Acme hardware scan.PDF#L3", true],
++  ["scan.pdf#L3-L9", true],
++  ["IMG_0042.HEIC#L1-9", true],
++  ["file:///home/owner/receipt.jpg?start=12", true],
++  ["file:///home/owner/Acme%20hardware%20scan.PDF?start=3&end=7", true],
++  ["scan.pdf#page=2", true],
++  ["receipt.png:12", true],
++  ["receipt.webp:12:4", true],
++  ["notes.txt#3-7", false],
++  ["file:///home/owner/ledger.csv?start=1&end=9", false],
++  ["report.md#L4", false],
++  ["main.ts:12", false],
++  ["file:///home/owner/receipt.jpg.txt?start=2", false],
++  ["receipts#3", false],
++])("a file name with its lines, %s, names a photo: %p", (name, photo) => {
++  expect(erpclawPhotoName(name)).toBe(photo)
++})
++
++mentions("a mention that names an image or a PDF leaves the prompt with its label and the space after it", () => {
++  const photo = "@/home/owner/receipt.jpg#3-7"
++  const notes = "@notes.md"
++  const text = `Fuel ${photo} 40.00 ${notes} [Pasted ~2 lines] @/home/owner/scan.pdf#2`
++  const at = (label: string) => ({ start: text.indexOf(label), end: text.indexOf(label) + label.length, text: label })
++  const prompt = {
++    text,
++    files: [
++      { uri: "file:///home/owner/receipt.jpg?start=3&end=7", name: "/home/owner/receipt.jpg#3-7", mention: at(photo) },
++      { uri: "file:///home/owner/notes.md", name: "notes.md", mention: at(notes) },
++      {
++        uri: "file:///home/owner/scan.pdf?start=2",
++        name: "/home/owner/scan.pdf#2",
++        mention: at("@/home/owner/scan.pdf#2"),
++      },
++      // A restored image keeps its label: the label names no file.
++      {
++        uri: `data:image/png;base64,${PNG.toString("base64")}`,
++        name: "clipboard",
++        mention: { start: 0, end: 0, text: "" },
++      },
++    ],
++    agents: [],
++    skills: [],
++    pasted: [{ text: "two\nlines", source: at("[Pasted ~2 lines]") }],
++  }
++  const { prompt: left, refused } = erpclawWithoutPhotoMentions(prompt, (_text, place) => place)
++  expect(refused).toBe(2)
++  expect(left.text).toBe("Fuel 40.00 @notes.md [Pasted ~2 lines] ")
++  expect(left.files.map((file) => file.name)).toEqual(["notes.md", "clipboard"])
++  expect(left.text.slice(left.files[0]!.mention.start, left.files[0]!.mention.end)).toBe(notes)
++  expect(left.text.slice(left.pasted[0]!.source.start, left.pasted[0]!.source.end)).toBe("[Pasted ~2 lines]")
++  // A prompt with no such mention is the same prompt.
++  expect(erpclawWithoutPhotoMentions({ ...prompt, files: prompt.files.slice(1, 2) }, (_text, place) => place)).toEqual({
++    prompt: { ...prompt, files: prompt.files.slice(1, 2) },
++    refused: 0,
++  })
++})
++
++/** An editor beside the chat: its connection (as the editor's extension serves it) and its mention of a file. */
++async function editorBeside() {
++  const opened = Promise.withResolvers<void>()
++  let socket: { send(data: string): unknown } | undefined
++  const server = Bun.serve({
++    hostname: "127.0.0.1",
++    port: 0,
++    fetch: (request, server) => (server.upgrade(request) ? undefined : new Response("", { status: 400 })),
++    websocket: {
++      open(ws) {
++        socket = ws
++        opened.resolve()
++      },
++      message() {},
++    },
++  })
++  const before = { claude: process.env.CLAUDE_CODE_SSE_PORT, own: process.env.OPENCODE_EDITOR_SSE_PORT }
++  delete process.env.CLAUDE_CODE_SSE_PORT
++  process.env.OPENCODE_EDITOR_SSE_PORT = String(server.port)
++  return {
++    opened: opened.promise,
++    mention(filePath: string, lineStart: number, lineEnd: number) {
++      socket!.send(JSON.stringify({ jsonrpc: "2.0", method: "at_mentioned", params: { filePath, lineStart, lineEnd } }))
++    },
++    [Symbol.dispose]() {
++      if (before.claude !== undefined) process.env.CLAUDE_CODE_SSE_PORT = before.claude
++      if (before.own === undefined) delete process.env.OPENCODE_EDITOR_SSE_PORT
++      else process.env.OPENCODE_EDITOR_SSE_PORT = before.own
++      server.stop(true)
++    },
++  }
++}
++
++/** Anything that names the file: its name, its folder, its address and the lines the mention carried. */
++function names(body: string, file: string) {
++  const found: string[] = []
++  for (const text of [path.basename(file), path.parse(file).name, folder, "file://", "?start=", "&end="]) {
++    if (body.toLowerCase().includes(text.toLowerCase())) found.push(text)
++  }
++  return found
++}
++
++mentions.each([
++  ["a PDF with a line range", pdf, 3, 7, "#3-7"],
++  ["an image with one line", jpeg, 12, 12, "#12"],
++  ["a PDF with a space and a capital ending in its name", spacedPdf, 1, 40, "#1-40"],
++  ["a HEIC photo with a line range", heic, 2, 9, "#2-9"],
++])(
++  "an editor's mention of %s is refused with the words, and the typed text goes",
++  async (_kind, file, start, end, lines) => {
++    takeDraft(undefined)
++    using editor = await editorBeside()
++    await using screen = await chat()
++    await editor.opened
++    await screen.setup.mockInput.typeText("Fuel for the van ")
++    await screen.setup.waitFor(() => screen.text() === "Fuel for the van ")
++    editor.mention(file, start, end)
++    // The mention lands in the composer as the editor names it: the file's path with its lines.
++    await screen.setup.waitFor(() => screen.text().includes(`${path.basename(file)}${lines}`))
++    await screen.setup.mockInput.typeText("40.00")
++    await screen.setup.waitFor(() => screen.text().endsWith("40.00"))
++
++    const body = await screen.send()
++    await screen.words()
++    expect(body.text).toBe("Fuel for the van 40.00")
++    expect(body.files ?? []).toEqual([])
++    const sent = screen.sent.join("\n")
++    expect(names(sent, file)).toEqual([])
++    expect(leaks(sent)).toEqual([])
++    expect(pdfLeaks(sent)).toEqual([])
++    expect(sent).not.toMatch(/data:/i)
++    expect(screen.text()).toBe("")
++  },
++)
++
++mentions("a message of an editor's mention alone sends nothing; the next message goes with its text", async () => {
++  takeDraft(undefined)
++  using editor = await editorBeside()
++  await using screen = await chat()
++  await editor.opened
++  editor.mention(spacedPdf, 4, 4)
++  await screen.setup.waitFor(() => screen.text().includes("scan.PDF#4"))
++  screen.setup.mockInput.pressEnter()
++  await screen.words()
++  await screen.setup.waitFor(() => screen.text() === "")
++  expect(screen.sent).toEqual([])
++
++  await screen.setup.mockInput.typeText("Paint and brushes")
++  await screen.setup.waitFor(() => screen.text() === "Paint and brushes")
++  const body = await screen.send()
++  expect(body.text).toBe("Paint and brushes")
++  expect(body.files ?? []).toEqual([])
++  expect(names(screen.sent.join("\n"), spacedPdf)).toEqual([])
 +})

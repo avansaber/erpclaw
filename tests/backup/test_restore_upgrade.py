@@ -12,14 +12,16 @@ from pathlib import Path
 import pytest
 from sqlalchemy import inspect, text
 
-from backup_support import (PLUGIN_MINIMUM_CORE, SEEDED_TABLES_SKIPPED, databases, nothing_published,
+from backup_support import (PLUGIN_MINIMUM_CORE, SEEDED_TABLES_SKIPPED, assert_audit_kept_with_upgrade_rows,
+                            assert_currency_rows_upgraded, databases,
+                            nothing_published,
                             older_books, open_target, pg_new, snapshot, upgradeable_books,
                             with_server_defaults)  # noqa: F401  (a fixture)
 from erpclaw_core import backup as bk, backup_reflect as br, files, restore_upgrade as ru
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import make_engine
 from erpclaw_core.migrate import applied_revisions, core_head
-from erpclaw_core.plugins import check_installed
+from erpclaw_core.plugins import REGISTRY, check_installed
 from test_backup_reflect import _tree, books  # noqa: F401 (fixture with currency scales, a reversal and a PDF)
 
 
@@ -98,6 +100,8 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # core 0019;
 # sales_0022 only restates the receivable-source trigger function, so it
 # keeps sales_0021's core 0019;
+# sales_0023 only adds a column and a unique key to the sales invoice, so it
+# keeps sales_0022's core 0019;
 # stock_0004 only rebuilds checks, so it keeps stock_0003's core 0004.
 # stock_0005 only adds stock tables and columns with keys to core 0001's
 # company and currency, core 0004's item and the early stock tables, so it
@@ -111,6 +115,14 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # stock_0008 only adds a stock table with keys to core 0001's company and the
 # landed-cost table, and a column and a key on the landed-cost line, so it
 # keeps stock_0007's core 0004.
+# stock_0009 only adds two columns with a key to stock_0007's bin on the
+# count plan line, and widens two stock keys, so it keeps stock_0008's core
+# 0004.
+# stock_0010 only adds a stock table with keys to core 0001's company, core
+# 0004's item, the warehouse and stock_0007's bin, so it keeps stock_0009's
+# core 0004.
+# stock_0011 only adds a stock table with keys to core 0001's company, the
+# stock ledger and the bins, so it keeps stock_0010's core 0004.
 # Kept here because backup_support.py is not changed here; the
 # coverage test below proves the union is complete.
 PLUGIN_MINIMUM_CORE_EXTRA = {
@@ -132,11 +144,15 @@ PLUGIN_MINIMUM_CORE_EXTRA = {
     "sales_0020": "0019",
     "sales_0021": "0019",
     "sales_0022": "0019",
+    "sales_0023": "0019",
     "stock_0004": "0004",
     "stock_0005": "0004",
     "stock_0006": "0004",
     "stock_0007": "0004",
     "stock_0008": "0004",
+    "stock_0009": "0004",
+    "stock_0010": "0004",
+    "stock_0011": "0004",
 }
 
 
@@ -156,6 +172,20 @@ def _assert_subset_preserved(after_rows: list[dict], before_rows: list[dict], ke
     assert len(after_rows) >= len(before_rows), name
     for row in before_rows:
         assert after_by_key.get(row[key]) == row, name
+
+
+def _assert_only_declared_roles_added(after_rows: list[dict], before_rows: list[dict]) -> None:
+    """Every old role is kept as it was; a new row is a role an app's manifest declares, owned by that app."""
+    after_by_name = {row["name"]: row for row in after_rows}
+    assert len(after_by_name) == len(after_rows)
+    for row in before_rows:
+        assert after_by_name.get(row["name"]) == row, row["name"]
+    declared = {(role.name, plugin): {"name": role.name, "root_type": role.root, "normal_side": role.side,
+                                      "owner": plugin}
+                for plugin in REGISTRY.order for role in REGISTRY.plugins[plugin].manifest.account_roles}
+    for name in set(after_by_name) - {row["name"] for row in before_rows}:
+        row = after_by_name[name]
+        assert row == declared.get((name, row["owner"])), name
 
 
 # --- an older backup ------------------------------------------------------------------------------------------------
@@ -315,7 +345,7 @@ def test_a_plugin_revision_outside_the_installed_chain_is_refused(engine, tmp_pa
              lambda lines: sorted(x.replace(br.chains()[1]["sales"][0], "sales_0099") for x in lines))
     _manifest(tmp_path / "b", lambda m: m["schema_version"]["plugins"].update(sales="sales_0099"))
     target = pg_new()
-    with pytest.raises(bk.BackupRefused, match="sales plugin is at a revision this ERPClaw"):
+    with pytest.raises(bk.BackupRefused, match="sales app is at a revision this ERPClaw"):
         ru.restore(tmp_path / "b", target)
     nothing_published(target)
 
@@ -339,7 +369,7 @@ def test_a_plugin_the_installation_lacks_is_refused(engine, tmp_path, pg_new):
              lambda lines: lines + [json.dumps(ghost, separators=(",", ":"))])
     _manifest(tmp_path / "b", lambda m: m["plugins"].append(ghost))
     target = pg_new()
-    with pytest.raises(bk.BackupRefused, match="ghost plugin, which this ERPClaw does not have"):
+    with pytest.raises(bk.BackupRefused, match="ghost app, which this ERPClaw does not have"):
         ru.restore(tmp_path / "b", target)
     nothing_published(target)
 
@@ -431,8 +461,13 @@ def test_upgrade_refreshes_install_records_as_owner_without_runtime_privileges(
             "WHERE datname = current_database()").one()
         assert user == owner == engine.url.username
         assert user != role
-        # The original digests must survive the initial insert and proof, before the refresh at head.
-        assert snapshot(conn)["plugin_install"] == before["plugin_install"]
+        # The original digests must survive the initial insert and proof, before the refresh at head; a column a
+        # later revision adds on the way to head starts empty.
+        now = snapshot(conn)["plugin_install"]
+        assert [{k: row[k] for k in old} for row, old in zip(now, before["plugin_install"])] == before["plugin_install"]
+        assert len(now) == len(before["plugin_install"])
+        added = {k for row in now for k in row} - {k for row in before["plugin_install"] for k in row}
+        assert all(row[k] is None for row in now for k in added), added
         seen.append(step)
 
     monkeypatch.setattr(ru, "_HOOK", hook)
@@ -505,8 +540,11 @@ def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_n
         after = snapshot(restored)
         for name, rows in before.items():
             if name == "currency":
-                # Migration 0028 seeds the full ISO list on the way to head; every old row survives.
-                _assert_subset_preserved(after[name], rows, "code", name)
+                # On the way to head the currency rows become ISO 4217's: every old code keeps its places.
+                assert_currency_rows_upgraded(after[name], rows, after.get("audit_log", []))
+                continue
+            if name == "audit_log":
+                assert_audit_kept_with_upgrade_rows(after[name], rows)
                 continue
             if name in ("alembic_version", "plugin_install"):
                 from erpclaw_core.backup_reflect import chains as _chains
@@ -524,6 +562,9 @@ def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_n
                     assert len(after[name]) == len(rows) + len(_miss), (name, sorted(_miss))
                     _by = {r["name"]: r for r in after[name]}
                     assert all(_by[n]["status"] == "disabled" for n in _miss), (name, sorted(_miss))
+                continue
+            if name == "account_role":
+                _assert_only_declared_roles_added(after[name], rows)
                 continue
             assert len(after[name]) == len(rows), name
             # Compare every original column, including every amount, rate and quantity, without totals/rounding.
@@ -760,8 +801,11 @@ def test_stock_history_and_amounts_survive_each_plugin_upgrade(engine, tmp_path,
             if name in ("plugin_install", "alembic_version"):
                 continue
             if name == "currency":
-                # Migration 0028 seeds the full ISO list on the way to head; every old row survives.
-                _assert_subset_preserved(after[name], rows, "code", name)
+                # On the way to head the currency rows become ISO 4217's: every old code keeps its places.
+                assert_currency_rows_upgraded(after[name], rows, after.get("audit_log", []))
+                continue
+            if name == "audit_log":
+                assert_audit_kept_with_upgrade_rows(after[name], rows)
                 continue
             assert len(after[name]) == len(rows), name
             # Added columns (company time_zone, payable functional amounts) bring no rows here;

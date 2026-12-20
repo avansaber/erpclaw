@@ -55,7 +55,7 @@ def _missing(model, schema, path: str = "") -> list[str]:
     missing = []
     for name, field in model.model_fields.items():
         here = f"{path}.{name}" if path else name
-        sub = _properties(schema).get(name)
+        sub = _properties(schema).get(field.alias or name)  # a field the model names by its alias (from_ as "from")
         if sub is None:
             missing.append(here)
             continue
@@ -81,6 +81,8 @@ def test_every_door_field_is_offered_or_listed(engine):
         expected = {name for name, contract in REGISTRY.contracts.items()
                     if not contract.planned and REGISTRY.contract_plugin.get(name) in enabled}
         expected.discard("consent_hosted_model")  # the door never offers it
+        expected.discard("withdraw_hosted_consent")  # offered only on books that ask for a consent (no mark)
+        expected.discard("add_app")  # offered only while a checked app candidate waits
         if all(name == "core" or name in enabled for name in REGISTRY.order):
             expected.discard("switch_on_plugin")  # nothing is switched off
         assert set(offered) == expected

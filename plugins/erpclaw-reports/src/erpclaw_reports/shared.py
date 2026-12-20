@@ -4,9 +4,9 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 
-from erpclaw_core import masters
+from erpclaw_core import dialect, masters
 from erpclaw_core import models as m
 from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal
@@ -107,9 +107,9 @@ def resolve_account(ctx: Ctx, said: str) -> tuple[dict, dict | None]:
     A merged account resolves to the account it finally ends on; the second
     value is the merged account itself, else None."""
     rows = load_all_accounts(ctx)
-    numbered = [a for a in rows if said == a["number"] or masters._norm(said) ==
-                masters._norm(f"{a['number']} {a['name']}")]
-    picked = numbered[0] if len(numbered) == 1 else masters._match(rows, said, "account")
+    numbered = [a for a in rows if said == a["number"] or masters.normalise_name(said) ==
+                masters.normalise_name(f"{a['number']} {a['name']}")]
+    picked = numbered[0] if len(numbered) == 1 else masters.match(rows, said, "account")
     if not is_merged(picked):
         return picked, None
     final_id = merge_targets(ctx).get(picked["id"])
@@ -140,29 +140,33 @@ def depths(accounts) -> dict:
     return out
 
 
-def leaf_sums(ctx: Ctx, ids, start, end, exclude_closing=True) -> dict:
-    """Debit and credit sums for the given ids over the dates. Lines of a merged account count on the account
-    it ends on, so a merged account's history stays in every total."""
+def leaf_sums(ctx: Ctx, ids, start, end, exclude_closing=True, *, tag_value_id=None, tag_kind=None) -> dict:
+    """Books debits and credits by final account, including its merged accounts' lines."""
     ids = list(ids)
     if not ids:
         return {}
     targets = merge_targets(ctx)
-    read_ids = with_merged(ids, targets)
     le, p = m.ledger_entry, m.posting
-    q = (select(le.c.account_id, le.c.functional_debit, le.c.functional_credit,
-                p.c.voucher_type)
-         .join(p, p.c.id == le.c.posting_id)
-         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
-                p.c.posting_date >= start, p.c.posting_date <= end))
-    out: dict[str, tuple[Decimal, Decimal]] = {aid: (ZERO, ZERO) for aid in ids}
-    for row in ctx.conn.execute(q).all():
-        if exclude_closing and row.voucher_type == CLOSING:
-            continue
-        key = targets.get(row.account_id, row.account_id)
-        if key not in out:
-            continue
-        debit, credit = out[key]
-        out[key] = (debit + row.functional_debit, credit + row.functional_credit)
+    q = (select(le.c.account_id)
+         .join(p, and_(p.c.id == le.c.posting_id, p.c.company_id == le.c.company_id))
+         .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(with_merged(ids, targets)),
+                p.c.posting_date.between(start, end)))
+    if exclude_closing:
+        q = q.where(p.c.voucher_type != CLOSING)
+    if tag_value_id is not None:
+        tags = m.dimension_set
+        q = q.join(tags, and_(tags.c.id == le.c.dimension_set_id, tags.c.company_id == le.c.company_id))
+        if tag_kind is None:
+            q = q.where(dialect.json_holds_value(ctx, tags.c.content, tag_value_id))
+        else:
+            q = q.where(dialect.json_text_is(ctx, tags.c.content, tag_kind, tag_value_id))
+    q = dialect.summed(ctx, q, (le.c.account_id,), (le.c.functional_debit, le.c.functional_credit))
+    out = {aid: (ZERO, ZERO) for aid in ids}
+    for account_id, debit, credit in ctx.conn.execute(q):
+        key = targets.get(account_id, account_id)
+        if key in out:
+            before_debit, before_credit = out[key]
+            out[key] = (before_debit + debit, before_credit + credit)
     return out
 
 

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from sqlalchemy import text
 
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
+
 from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -41,20 +43,24 @@ def ensure_registered(monkeypatch=None) -> None:
 
 def ensure_revision_schema(engine) -> None:
     """The books hold the order revision columns and table; refuse loudly when they do not."""
+    from sqlalchemy import inspect
+
     with engine.connect() as conn:
-        cols = {r["column_name"] for r in conn.execute(text(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = 'sales_order'")).mappings()}
-        has_table = conn.execute(text(
-            "SELECT 1 FROM information_schema.tables WHERE table_name = 'sales_order_revision'")).first()
-    if "revision" not in cols or has_table is None:
+        insp = inspect(conn)
+        cols = ({c["name"] for c in insp.get_columns("sales_order")}
+                if insp.has_table("sales_order") else set())
+        has_table = insp.has_table("sales_order_revision")
+    if "revision" not in cols or not has_table:
         raise RuntimeError("the books lack the order revision columns")
 
 
 class Books:
     def __init__(self, engine, name: str = "Change Co"):
-        ensure_revision_schema(engine)
+        if IS_SQLITE_RUN and holds_a_company(engine):
+            engine = empty_books()
         self.engine = engine
         self.company = create_company(engine, f"{name} {new_id()[:8]}")
+        ensure_revision_schema(engine)
         self.ids: dict[str, str] = {}
 
     def ctx(self, conn):

@@ -20,6 +20,7 @@ from erpclaw_plugin_kit.target import Target
 from service_plugins import install  # tests/ is on the path
 from test_plugins import plug
 from tests.kit.kit_helpers import all_scenarios, one
+from conftest import IS_SQLITE_RUN
 
 load_plugins()
 
@@ -39,6 +40,9 @@ def test_check_7_lists_every_write():
 
 @pytest.mark.parametrize("name", [n for n in WRITES if n != SET_UP and n not in NEVER_OFFERED])
 def test_check_7_passes_for_a_write(request, engine, name):
+    if IS_SQLITE_RUN and name in ("add_person", "change_person", "remove_person"):
+        # People-change proposals refuse on file books (one person); check 7 names them there instead.
+        pytest.skip(f"people-change scenario on file books: {name}")
     assert check_refused_twice.run(one(name, request), engine) == []
 
 

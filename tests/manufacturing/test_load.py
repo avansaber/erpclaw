@@ -8,10 +8,14 @@ def test_engine_loads_manufacturing_entry_point():
 
 
 def test_entry_point_is_refused_without_allowlist(monkeypatch):
+    import dataclasses
+
     import pytest
-    from erpclaw_core import plugins
+    from erpclaw_core import manifest, plugins
 
     entry = next(ep for ep in metadata.entry_points(group="erpclaw.plugins") if ep.name == "manufacturing")
-    monkeypatch.setattr(plugins, "FIRST_PARTY_DISTRIBUTIONS", plugins.FIRST_PARTY_DISTRIBUTIONS - {entry.dist.name})
-    with pytest.raises(plugins.PluginRefused, match="not a first-party distribution"):
+    record = manifest.build_record()
+    monkeypatch.setattr(manifest, "_build_record",
+                        dataclasses.replace(record, bundled=record.bundled - {entry.dist.name}))
+    with pytest.raises(plugins.PluginRefused, match="which this build did not bundle"):
         plugins._load_entry_point(entry)

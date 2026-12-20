@@ -7,6 +7,8 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
+
 from erpclaw_core import ledger, models as m
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.setup import create_company
@@ -16,6 +18,8 @@ START = date(2026, 1, 1)
 
 
 def fresh_company(engine, name: str | None = None) -> str:
+    if IS_SQLITE_RUN and holds_a_company(engine):
+        engine = empty_books()
     return create_company(engine, name or f"File Co {new_id()[:8]}", "USD", years=range(2026, 2028))
 
 

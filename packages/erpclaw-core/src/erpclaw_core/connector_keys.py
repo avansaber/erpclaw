@@ -4,8 +4,8 @@ At start the server reads one JSON document from the descriptor the launcher han
 keeps each value here as a SecretValue. Nothing writes a value to a file, an environment variable, the books, a log,
 a card, a refusal or an exception; repr stays redacted. A missing key is absent: readers get None.
 
-Only the keyed outside call and the key check read values back; the switch-on card and the connector list read key
-names only. Every platform hands the keys through the same descriptor, so this module uses only os.read and os.close.
+Only the keyed outside call reads a value back, through the private reader, and only for the app whose code is
+running; the key tests read through a keyed call too. The switch-on card and the connector list read key names only. Every platform hands the keys through the same descriptor, so this module uses only os.read and os.close.
 """
 from __future__ import annotations
 
@@ -45,8 +45,9 @@ def install(keys: dict[tuple[str, str], SecretValue]) -> None:
     _KEYS.update(keys)
 
 
-def get(connector: str, key_name: str) -> SecretValue | None:
-    """The value kept for the pair, or None when the launcher gave no key for it."""
+def _get(connector: str, key_name: str) -> SecretValue | None:
+    """The value kept for the pair, or None when the launcher gave no key for it. Its one reader is the keyed
+    call (`connector_call`), which checks first that the app asking is the app running."""
     return _KEYS.get((connector, key_name))
 
 

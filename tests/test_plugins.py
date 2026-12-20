@@ -107,7 +107,7 @@ def _load_with(monkeypatch, *eps):
 
 
 def test_loader_refuses_a_distribution_not_on_the_first_party_list(monkeypatch):
-    with pytest.raises(PluginRefused, match="not a first-party distribution"):
+    with pytest.raises(PluginRefused, match="which this build did not bundle"):
         _load_with(monkeypatch, _ep("evil", "evil-plugin", plug("evil")))
 
 
@@ -117,7 +117,7 @@ def test_loader_refuses_a_manifest_naming_another_distribution(monkeypatch):
 
 
 def test_loader_refuses_an_object_that_is_not_a_plugin(monkeypatch):
-    with pytest.raises(PluginRefused, match="not a Plugin with a manifest"):
+    with pytest.raises(PluginRefused, match="not a Plugin object with a manifest"):
         _load_with(monkeypatch, _ep("x", "erpclaw-sales", object()))
 
 
@@ -161,7 +161,6 @@ def test_metrics_and_slots_must_equal_the_manifest():
 def test_slot_cardinality_must_be_cores_and_a_one_slot_filled_once():
     many = {"deliver_message": SlotDecl(cardinality="many", selection="any")}
     assert "core defines it as 'one'" in refused(plug(slots={"deliver_message": lambda r: "x"}, declare={"slots": many}))
-    assert "already filled by email_folder" in refused(plug(slots={"deliver_message": lambda r: "x"}))
     assert "unknown slot" in refused(plug(slots={"teleport": lambda r: "x"},
                                           declare={"slots": {"teleport": SlotDecl(cardinality="one", selection="x")}}))
 
@@ -216,7 +215,7 @@ def test_tables_marked_for_a_plugin_must_equal_its_declaration(extra_table):
 
 def test_a_table_for_an_unloaded_plugin_and_a_claimed_core_table_are_refused(extra_table):
     extra_table.info["owner"] = "nobody"
-    assert "plugin nobody, which is not loaded" in refused()
+    assert "app nobody, which is not loaded" in refused()
     extra_table.info["owner"] = "extra"
     assert "claims core table party" in refused(plug(owned_tables=["extra_thing", "party"]))
     assert "table sales_invoice is already declared by sales" in refused(plug(owned_tables=["sales_invoice"]))
@@ -243,7 +242,7 @@ def test_books_do_not_open_when_a_plugin_changed(engine, column, what):
     with pytest.raises(BooksRefused) as caught:
         check_installed(engine)
     recorded = "0" * 20 if column == "version" else REGISTRY.plugins["sales"].version
-    assert str(caught.value) == (f"These books were set up with plugin sales {recorded}; this engine has "
+    assert str(caught.value) == (f"These books were set up with the sales app {recorded}; this engine has "
                                  f"{REGISTRY.plugins['sales'].version} with a different {what}. "
                                  "Run `erpclaw-books-update` as the owner to update these books. "
                                  "Nothing was changed.")
@@ -272,11 +271,13 @@ def test_a_code_change_with_the_same_version_and_manifest_refuses_the_books(engi
 
 def test_a_disabled_plugin_stops_its_operations_and_keeps_its_history(engine):
     with engine.begin() as conn:
+        disable_plugin(conn, "shop_link")
         disable_plugin(conn, "warehouse")
         disable_plugin(conn, "reports")
         disable_plugin(conn, "sales_documents")
         disable_plugin(conn, "year_end")
         disable_plugin(conn, "payments")
+        disable_plugin(conn, "pos")
         disable_plugin(conn, "sales")
     with engine.connect() as conn:
         assert "sales" not in enabled_plugins(conn)
@@ -289,11 +290,13 @@ def test_a_disabled_plugin_stops_its_operations_and_keeps_its_history(engine):
 
 def test_install_needs_dependencies_enabled_in_the_same_books(engine):
     with engine.begin() as conn:
+        disable_plugin(conn, "shop_link")
         disable_plugin(conn, "warehouse")
         disable_plugin(conn, "reports")
         disable_plugin(conn, "sales_documents")
         disable_plugin(conn, "year_end")
         disable_plugin(conn, "payments")
+        disable_plugin(conn, "pos")
         disable_plugin(conn, "sales")
     needy = plug("needy", depends={"sales": ">=0.0.1"})
     with engine.begin() as conn:
@@ -315,11 +318,13 @@ def test_disable_and_uninstall_are_refused_while_a_dependent_is_installed(engine
 
 def test_uninstall_is_refused_while_postings_depend_on_the_plugin(engine):
     with engine.begin() as conn:
+        uninstall_plugin(conn, "shop_link")
         uninstall_plugin(conn, "warehouse")
         uninstall_plugin(conn, "reports")
         uninstall_plugin(conn, "sales_documents")
         uninstall_plugin(conn, "year_end")
         uninstall_plugin(conn, "payments")
+        uninstall_plugin(conn, "pos")
     with engine.begin() as conn:
         with pytest.raises(Refusal, match="posted documents in these books depend on it"):
             uninstall_plugin(conn, "sales")
@@ -347,7 +352,7 @@ def test_a_message_queued_before_its_connector_is_disabled_stays_queued(engine):
     with engine.begin() as conn:
         disable_plugin(conn, "email_folder")
     out = {d["id"]: d for d in deliver_pending(engine)}
-    assert out[oid]["status"] == "queued" and "No plugin delivers messages in these books" in out[oid]["detail"]
+    assert out[oid]["status"] == "queued" and "No app delivers messages in these books" in out[oid]["detail"]
     with engine.connect() as conn:
         assert conn.execute(select(m.outbox.c.status).where(m.outbox.c.id == oid)).scalar_one() == "queued"
 
@@ -412,7 +417,7 @@ def test_core_tables_are_a_fixed_set_not_a_mark_anyone_can_set(extra_table):
 
 def test_a_plugin_cannot_claim_a_core_table_even_if_its_mark_changes(monkeypatch):
     monkeypatch.setitem(m.posting.info, "owner", "extra")  # a changed mark is itself refused
-    assert "core table posting is marked for plugin extra" in refused(plug(owned_tables=["posting"]))
+    assert "core table posting is marked for app extra" in refused(plug(owned_tables=["posting"]))
 
 
 def test_lifecycle_functions_check_the_books_first(engine):

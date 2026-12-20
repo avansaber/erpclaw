@@ -19,6 +19,12 @@ from erpclaw_stock import tables as t
 import goods_in_consumer as receiver
 from service_plugins import install  # tests/ is on the path
 from stock_fixtures import Books
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 DAY = date(2026, 10, 20)
 
@@ -35,14 +41,22 @@ def case(name="goods-in pair", currency="USD", method="moving_average", warehous
 
 @pytest.fixture
 def books(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case()
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin())
-    return Books(engine, case())
+    return Books(engine, _case)
 
 
 @pytest.fixture
 def fifo_books(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="goods-in pair fifo", method="fifo")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin())
-    return Books(engine, case(name="goods-in pair fifo", method="fifo"))
+    return Books(engine, _case)
 
 
 def receive(books, voucher, lines, when=DAY, **extra):
@@ -103,7 +117,7 @@ def test_receive_writes_rows_heads_and_inventory_lines_only(books):
     assert before["read_set"] == []  # a first receipt reads no head
     out = receive(books, "rc-1", [{"item": "@item:wire", "warehouse": "@wh:main", "qty": "10", "rate": "2.00"}])
     assert out["lines"] == [{"warehouse": books.sym("@wh:main"), "name": "Main Store", "value": "20.00",
-                             "currency": "USD"}]
+                             "currency": "USD", "entry_ids": out["entry_ids"]}]  # the line names its own entry
     assert "card_rows" not in out["lines"][0]  # left out when empty
     assert out["ledger_lines"] == [{"account": books.sym("@acct:inv"), "debit": "20.00", "credit": "0.00",
                                     "currency": "USD"}]  # the inventory debit only: no cost, no counter
@@ -185,10 +199,14 @@ def test_fifo_receipts_at_one_rate_merge_across_calls(fifo_books):
 
 
 def test_line_without_warehouse_uses_company_default(engine, monkeypatch):
-    install(monkeypatch, engine, receiver.plugin())
-    books = Books(engine, case(name="goods-in default", default="@wh:main", warehouses={
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="goods-in default", default="@wh:main", warehouses={
         "@wh:main": {"name": "Main Store", "account": "@acct:inv"},
-        "@wh:back": {"name": "Back Store", "account": "@acct:inv"}}))
+        "@wh:back": {"name": "Back Store", "account": "@acct:inv"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    install(monkeypatch, engine, receiver.plugin())
+    books = Books(engine, _case)
     out = receive(books, "rc-d", [{"item": "@item:wire", "qty": "10", "rate": "2.00"}])
     assert out["lines"][0]["warehouse"] == books.sym("@wh:main")
     assert out["lines"][0]["name"] == "Main Store"
@@ -197,10 +215,14 @@ def test_line_without_warehouse_uses_company_default(engine, monkeypatch):
 
 
 def test_line_without_warehouse_uses_item_default(engine, monkeypatch):
-    install(monkeypatch, engine, receiver.plugin())
-    books = Books(engine, case(name="goods-in item default", warehouses={
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="goods-in item default", warehouses={
         "@wh:main": {"name": "Main Store", "account": "@acct:inv"},
-        "@wh:back": {"name": "Back Store", "account": "@acct:inv"}}))
+        "@wh:back": {"name": "Back Store", "account": "@acct:inv"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    install(monkeypatch, engine, receiver.plugin())
+    books = Books(engine, _case)
     with books.engine.begin() as conn:  # a second stock item whose default is the back store
         ctx = books.ctx(conn)
         bolt = new_id()
@@ -213,10 +235,14 @@ def test_line_without_warehouse_uses_item_default(engine, monkeypatch):
 
 
 def test_line_without_warehouse_asks_when_ambiguous(engine, monkeypatch):
-    install(monkeypatch, engine, receiver.plugin())
-    books = Books(engine, case(name="goods-in ambiguous", warehouses={
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="goods-in ambiguous", warehouses={
         "@wh:main": {"name": "Main Store", "account": "@acct:inv"},
-        "@wh:back": {"name": "Back Store", "account": "@acct:inv"}}))
+        "@wh:back": {"name": "Back Store", "account": "@acct:inv"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    install(monkeypatch, engine, receiver.plugin())
+    books = Books(engine, _case)
     before = books.snapshot()
     with pytest.raises(Refusal) as caught:
         preview(books, "rc-a", [{"item": "@item:wire", "qty": "10", "rate": "2.00"}])
@@ -229,10 +255,14 @@ def test_line_without_warehouse_asks_when_ambiguous(engine, monkeypatch):
 
 @pytest.mark.parametrize("tamper", ["drop_inventory", "off_by_cent"])
 def test_a_posting_that_differs_from_the_stock_lines_refuses_the_whole_commit(engine, monkeypatch, tamper):
-    install(monkeypatch, engine, receiver.plugin())
-    books = Books(engine, case(name="goods-in tamper", warehouses={
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="goods-in tamper", warehouses={
         "@wh:main": {"name": "Main Store", "account": "@acct:inv"},
-        "@wh:raw": {"name": "Raw Store", "account": "@acct:inv_raw"}}))
+        "@wh:raw": {"name": "Raw Store", "account": "@acct:inv_raw"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    install(monkeypatch, engine, receiver.plugin())
+    books = Books(engine, _case)
     lines = [{"item": "@item:wire", "warehouse": "@wh:main", "qty": "10", "rate": "2.00"},
              {"item": "@item:wire", "warehouse": "@wh:raw", "qty": "5", "rate": "4.00"}]
     before = books.snapshot()

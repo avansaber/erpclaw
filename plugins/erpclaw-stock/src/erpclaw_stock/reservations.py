@@ -6,8 +6,10 @@ issue path consumes it, and the owner frees it back by card. What is used or fre
 and release rows, never from a mark on the reservation; an order that is cancelled now frees every
 reservation that names it, counted when read.
 
-The order is the sales order's number as text, read through shared metadata for its number and
-status; this plugin keeps no reference to the sales row.
+The order is the sales order's number as text, read through the sales plugin's declared order read for its
+stored number and status; this plugin keeps no reference to the sales row. With the sales plugin off, a new
+reservation against a named order cannot be checked, and an old reservation's hold stands, so stock is never
+promised twice.
 """
 from __future__ import annotations
 
@@ -24,8 +26,8 @@ from sqlalchemy import select
 from erpclaw_core import masters
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
-from erpclaw_core.db import metadata
 from erpclaw_core.declarations import ToolPlace
+from erpclaw_core.plugins import call_service
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
@@ -79,46 +81,34 @@ class ReleaseReservation(Input):
         return True
 
 
-def _sales_orders(ctx: Ctx) -> list[tuple[str, str]]:
-    """Number and status of the company's sales orders, through shared metadata: this plugin never imports
-    another plugin's package. In number order, so a repeated read meets the rows in one order."""
-    table = metadata.tables["sales_order"]
-    return [(r["number"], r["status"]) for r in ctx.conn.execute(
-        select(table.c.number, table.c.status).where(
-            table.c.company_id == ctx.company_id).order_by(table.c.number)).mappings()]
+def _order_states(ctx: Ctx, numbers) -> list[dict]:
+    """The stored number and status of each named sales order, through the sales plugin's declared read: an
+    exact number meets first, then a name that reads the same, and a number no order holds stays out."""
+    return call_service(ctx, "stock", "sales.order_states", {"numbers": list(numbers)})["rows"]
 
 
-def _find_order(rows: list[tuple[str, str]], said: str) -> tuple[str, str] | None:
-    """The order said, compared as names compare; None when no row fits. An exact number meets first, then
-    a name that reads the same, so the owner's typing meets the stored number."""
-    for number, status in rows:
-        if number == said:
-            return number, status
-    for number, status in rows:
-        if same_text(number, said):
-            return number, status
-    return None
+def _matched_orders(ctx: Ctx, numbers: set[str]) -> dict:
+    """Each said number mapped to its stored (number, status), or None when no order holds it. With the
+    sales plugin off every number maps to None, so old holds stand."""
+    if not numbers:
+        return {}
+    try:
+        rows = _order_states(ctx, sorted(numbers))
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {said: None for said in numbers}
+    found = {row["said"]: (row["number"], row["status"]) for row in rows}
+    return {said: found.get(said) for said in numbers}
 
 
-def _cancelled(ctx: Ctx, numbers: set[str]) -> set[str]:
+def _cancelled(orders: dict) -> set[str]:
     """The numbers of the set whose sales order is cancelled now. A number no order holds counts as kept:
     what cannot be shown freed stays promised, so stock is never promised twice."""
-    if not numbers:
-        return set()
-    rows = _sales_orders(ctx)
-    exact = {number: status for number, status in rows}
-    out = set()
-    for said in numbers:
-        status = exact.get(said)
-        if status is None:
-            hit = next((row for row in rows if same_text(row[0], said)), None)
-            status = hit[1] if hit is not None else None
-        if status == "cancelled":
-            out.add(said)
-    return out
+    return {said for said, hit in orders.items() if hit is not None and hit[1] == "cancelled"}
 
 
-def _use_sums(ctx: Ctx, reservation_ids: list[str]) -> dict[str, Decimal]:
+def _use_sums(ctx: Ctx, reservation_ids: list[str], read_set: list | None = None) -> dict[str, Decimal]:
     """Live used quantities by reservation: a use counts while its entry stands, so an issue that was
     reversed frees its use again."""
     if not reservation_ids:
@@ -132,6 +122,8 @@ def _use_sums(ctx: Ctx, reservation_ids: list[str]) -> dict[str, Decimal]:
     entries = [dict(r) for r in ctx.conn.execute(select(t.entry).where(
         t.entry.c.company_id == ctx.company_id,
         (t.entry.c.id.in_(entry_ids)) | (t.entry.c.reverses_entry_id.in_(entry_ids)))).mappings()]
+    if read_set is not None:
+        read_set.extend((t.entry.name, row["id"]) for row in entries)
     live = {e["id"] for e in s.live_entries(entries)}
     out: dict[str, Decimal] = {}
     for u in uses:
@@ -153,25 +145,30 @@ def _release_sums(ctx: Ctx, reservation_ids: list[str]) -> dict[str, Decimal]:
     return out
 
 
-def free_quantity(ctx: Ctx, item_id: str, warehouse_id: str | None = None) -> dict:
-    """Free stock of one item, the one place the figure comes from: on hand from the heads less the open
-    rest of its open reservations, each its quantity less live uses less releases. A reservation whose
-    order is now cancelled counts as freed. One row for each warehouse asked: the warehouse alone when
-    named, else every warehouse of the company, each with its on hand, reserved and free; and the read
-    set of the heads and the reservation rows the figures came from."""
-    reservations = [dict(r) for r in ctx.conn.execute(select(t.reservation).where(
+def _reservations(ctx: Ctx, item_id: str, warehouse_id: str | None) -> list[dict]:
+    return [dict(r) for r in ctx.conn.execute(select(t.reservation).where(
         t.reservation.c.company_id == ctx.company_id, t.reservation.c.item_id == item_id,
         *((t.reservation.c.warehouse_id == warehouse_id,) if warehouse_id is not None else ())).order_by(
         t.reservation.c.number)).mappings()]
+
+
+def _open_rests(ctx: Ctx, reservations: list[dict], orders: dict, read_set: list | None = None) -> dict[str, Decimal]:
     ids = [r["id"] for r in reservations]
-    freed_orders = _cancelled(ctx, {r["order_number"] for r in reservations if r["order_number"]})
-    uses = _use_sums(ctx, ids)
+    freed_orders = _cancelled(orders)
+    uses = _use_sums(ctx, ids, read_set)
     freed = _release_sums(ctx, ids)
+    return {r["id"]: max(ZERO, r["qty"] - uses.get(r["id"], ZERO) - freed.get(r["id"], ZERO))
+            for r in reservations if r["order_number"] not in freed_orders}
+
+
+def free_quantity(ctx: Ctx, item_id: str, warehouse_id: str | None = None) -> dict:
+    """On hand less open reservations, with the on-hand and free figures by warehouse."""
+    reservations = _reservations(ctx, item_id, warehouse_id)
+    orders = _matched_orders(ctx, {r["order_number"] for r in reservations if r["order_number"]})
+    rests = _open_rests(ctx, reservations, orders)
     reserved: dict[str, Decimal] = {}
     for r in reservations:
-        if r["order_number"] in freed_orders:
-            continue
-        rest = r["qty"] - uses.get(r["id"], ZERO) - freed.get(r["id"], ZERO)
+        rest = rests.get(r["id"], ZERO)
         if rest > 0:
             reserved[r["warehouse_id"]] = reserved.get(r["warehouse_id"], ZERO) + rest
     heads = {h["warehouse_id"]: h for h in s.stock_heads(ctx, item_id, warehouse_id)}
@@ -241,13 +238,14 @@ def plan_reserve(ctx: Ctx, inp: ReserveStock, *, lock: bool = False) -> ReserveP
     order_number = None
     if inp.order is not None and inp.order.strip():
         said = inp.order.strip()
-        hit = _find_order(_sales_orders(ctx), said)
-        if hit is None:
+        rows = _order_states(ctx, [said])
+        if not rows:
             raise Refusal(f"I can't find sales order '{said}'.", "order_unknown")
-        if hit[1] in ("cancelled", "completed"):
-            raise Refusal(f"Sales order {hit[0]} is {hit[1]}; a reservation needs an open order.",
-                          "order_closed", order=hit[0], status=hit[1])
-        order_number = hit[0]
+        number, status = rows[0]["number"], rows[0]["status"]
+        if status in ("cancelled", "completed"):
+            raise Refusal(f"Sales order {number} is {status}; a reservation needs an open order.",
+                          "order_closed", order=number, status=status)
+        order_number = number
     purpose = inp.purpose.strip()
     if not purpose:
         raise Refusal("Give the purpose of the reservation.", "purpose_missing")
@@ -315,12 +313,9 @@ def find_reservation(ctx: Ctx, said: str) -> dict:
 def _rest_of(ctx: Ctx, reservation: dict) -> Decimal:
     """The reservation's still-open quantity: its quantity less live uses less releases, or nothing when its
     order is now cancelled. Used stock stays used: only the open rest can be freed."""
-    if reservation["order_number"] is not None \
-            and reservation["order_number"] in _cancelled(ctx, {reservation["order_number"]}):
-        return ZERO
-    rest = reservation["qty"] - _use_sums(ctx, [reservation["id"]]).get(reservation["id"], ZERO) \
-        - _release_sums(ctx, [reservation["id"]]).get(reservation["id"], ZERO)
-    return rest if rest > 0 else ZERO
+    number = reservation["order_number"]
+    orders = _matched_orders(ctx, {number} if number is not None else set())
+    return _open_rests(ctx, [reservation], orders).get(reservation["id"], ZERO)
 
 
 def _rest_rows(ctx: Ctx, reservation_id: str) -> list[tuple[str, str]]:
@@ -429,26 +424,65 @@ def free_quantity_fn(ctx: Ctx, inp: FreeQuantityIn) -> dict:
             "read_set": [list(r) for r in found["read_set"]]}
 
 
+class OpenReservationsIn(ServiceModel):
+    item: str
+    warehouse: str
+
+
+class OpenReservation(ServiceModel):
+    order_number: str | None
+    quantity: str
+
+
+class OpenReservationsOut(ServiceModel):
+    reservations: list[OpenReservation]
+    read_set: list[list[str]]
+
+
+def open_reservations(ctx: Ctx, inp: OpenReservationsIn) -> dict:
+    """The open quantity promised to each order, including a separate total for unlinked holds."""
+    s.stock_item(ctx, inp.item)
+    warehouse = s.warehouse(ctx, inp.warehouse)
+    reservations = _reservations(ctx, inp.item, warehouse["id"])
+    orders = _matched_orders(ctx, {r["order_number"] for r in reservations if r["order_number"]})
+    read_set: list[tuple[str, str]] = []
+    rests = _open_rests(ctx, reservations, orders, read_set)
+    by_order: dict[str | None, Decimal] = {}
+    for r in reservations:
+        read_set.append((t.reservation.name, r["id"]))
+        read_set.extend(_rest_rows(ctx, r["id"]))
+        rest = rests.get(r["id"], ZERO)
+        if rest > 0:
+            matched = orders.get(r["order_number"])
+            number = matched[0] if matched is not None else r["order_number"]
+            by_order[number] = by_order.get(number, ZERO) + rest
+    return {"reservations": [{"order_number": number, "quantity": s.qty_text(rest)}
+                             for number, rest in by_order.items()],
+            "read_set": [[str(table), key] for table, key in sorted(set(read_set))]}
+
+
 RESERVE_STOCK = WriteContract(
     NAME, "stock", "write", "Reserve stock for a job or an order; it moves no stock.",
     ReserveStock, preview=preview_reserve, commit=commit_reserve,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
-    read_set=reserve_read_set, amounts=(), moves_money=False,
+    read_set=reserve_read_set, amounts=(), moves_money=False, policy_class="routine",
     no_date_reason={"en": "reserving stock posts nothing."})
 
 RELEASE_RESERVATION = WriteContract(
     RELEASE_NAME, "stock", "write", "Free the stock a reservation still holds; it moves no stock.",
     ReleaseReservation, preview=preview_release, commit=commit_release,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=RELEASE_NAME),
-    read_set=release_read_set, amounts=(), moves_money=False,
+    read_set=release_read_set, amounts=(), moves_money=False, policy_class="ask",
     no_date_reason={"en": "freeing a reservation posts nothing."})
 
 FREE_QUANTITY = Service("free_quantity", "read", FreeQuantityIn, FreeQuantityOut, free_quantity_fn)
+OPEN_RESERVATIONS = Service("open_reservations", "read", OpenReservationsIn, OpenReservationsOut, open_reservations)
 
 CONTRACTS = [RESERVE_STOCK, RELEASE_RESERVATION]
-SERVICES = [FREE_QUANTITY]
+SERVICES = [FREE_QUANTITY, OPEN_RESERVATIONS]
 
 DECLARES = {
     "tool_areas": {"reserve_stock": ToolPlace(area="stock", place=120),
                    "release_reservation": ToolPlace(area="stock", place=130)},
+    "uses": ["sales.order_states?"],
 }

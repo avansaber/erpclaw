@@ -11,6 +11,8 @@ import service_plugins as sp
 from erpclaw_core import plugins
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.contracts import ServiceModel
+from conftest import empty_books
+
 
 PLAIN = "Something went wrong inside your books' software, so nothing was changed."
 CURRENCY = "These books do not have the following currencies, so nothing was changed: XYZ."

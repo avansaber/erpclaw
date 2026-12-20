@@ -61,9 +61,30 @@ def test_frozen_ddl_matches_declared_tables():
         "CONSTRAINT ck_stock_barcode_target CHECK ((item_id is null) <> (bin_id is null)),",
         # exactly one of the two targets is set
     ]
+    # stock_0009: each differing count line line with its reason.
+    old_count_key = "CONSTRAINT uq_stock_count_line_item UNIQUE NULLS NOT DISTINCT (plan_id, item_id, lot_id),"
+    STOCK_0009_LINE = [
+        "bin_id VARCHAR(36),",  # the bin a line counts, if it counts one bin
+        "outside_bins BOOLEAN DEFAULT 'false' NOT NULL,",  # a line of the stock outside bins; false for old rows
+        "CONSTRAINT fk_stock_count_line_bin FOREIGN KEY(company_id, bin_id) "
+        "REFERENCES stock_bin (company_id, id),",  # its company key
+        "CONSTRAINT uq_stock_count_line_item UNIQUE NULLS NOT DISTINCT (plan_id, item_id, lot_id, bin_id),",
+        # the same key name: one line for each bin of an item
+        "CONSTRAINT ck_stock_count_line_place CHECK (bin_id is null or not outside_bins),",
+        # one place: a bin, or with none the stock outside bins or the whole warehouse
+    ]
     for statement, name in zip(rev.DDL, NEW):
         assert statement.startswith(f"CREATE TABLE {name} ("), name
         rendered = str(CreateTable(BY_NAME[name]).compile(dialect=postgresql.dialect()))
+        if name == "stock_count_line":
+            frozen_lines = [normal(line) for line in statement.splitlines() if line.strip()]
+            declared_lines = [normal(line) for line in rendered.splitlines() if line.strip()]
+            assert old_count_key in frozen_lines and old_count_key not in declared_lines
+            assert [line for line in declared_lines if line not in STOCK_0009_LINE] == [
+                line for line in frozen_lines if line != old_count_key]
+            assert [line for line in declared_lines if line in STOCK_0009_LINE] == STOCK_0009_LINE
+            assert frozen_lines.index(old_count_key) == declared_lines.index(STOCK_0009_LINE[3]) - 3
+            continue
         if name != "stock_barcode":
             assert normal(statement) == normal(rendered), name
             continue
@@ -100,6 +121,10 @@ def test_alters_add_nullable_columns_and_the_model_constraints():
             assert BY_NAME[table].c[column].nullable, statement
             compiled = str(BY_NAME[table].c[column].type.compile(dialect=postgresql.dialect()))
             assert dtype == compiled, statement
+        elif added == "uq_stock_voucher_line_pair":
+            kinds["add"] += 1
+            # stock_0009 widens the key under the same name with the bin, so a count holds two bins of one item
+            assert rendered[added] == f"{added} {sql}".replace("lot_id)", "lot_id, bin_id)"), statement
         elif added:
             kinds["add"] += 1
             assert rendered[added] == f"{added} {sql}", statement
@@ -153,6 +178,7 @@ def _triggers(conn, table: str) -> dict:
     return {name: definition for name, definition in rows}
 
 
+@pytest.mark.postgres_only("migration history")
 def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(engine):
     drop_everything(engine)
     with engine.begin() as conn:
@@ -164,7 +190,7 @@ def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(e
         upgrade(conn, "stock_0005")
         assert "stock_0005" in applied_revisions(conn)
         upgrade(conn, "stock@head")
-        assert "stock_0008" in applied_revisions(conn)
+        assert "stock_0011" in applied_revisions(conn)
         names = set(inspect(conn).get_table_names())
         assert set(NEW) <= names
         for name in NEW:

@@ -28,7 +28,7 @@ def books():
             ctx = company_ctx(conn)
             accounts.create_account(ctx, number="6020", name="Travel", root="expense",
                                     parent="6000", account_type=None)
-            accounts.create_account(ctx, number="6030", name="Office Supplies", root="expense",
+            accounts.create_account(ctx, number="6030", name="Stationery", root="expense",
                                     parent="6000", account_type=None)
             accounts.create_account(ctx, number="1500", name="Equipment", root="asset",
                                     parent="1000", account_type=None)
@@ -96,12 +96,12 @@ def test_recategorize_posts_adjustment_and_leaves_original_byte_identical(books)
         ("Voucher", "JE-2026-00004"),
         ("Date", "09 Jan 2026"),
         ("Line", "45.00 debit on 6020 Travel"),
-        ("New account", "6030 Office Supplies"),
+        ("New account", "6030 Stationery"),
     ]
     assert [r["amounts"] for r in card["rows"]] == [[], [], [], ["45.00"], []]
     assert card["books"] == [
         {"text": "6020 Travel credit 45.00", "amount": "45.00"},
-        {"text": "6030 Office Supplies debit 45.00", "amount": "45.00"},
+        {"text": "6030 Stationery debit 45.00", "amount": "45.00"},
     ]
     assert card["warnings"] == []
     assert "business_date" not in card
@@ -109,7 +109,7 @@ def test_recategorize_posts_adjustment_and_leaves_original_byte_identical(books)
         assert conn.execute(select(m.number_series)).all() == []
     posted = door.approve(books, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
-    assert posted["text"] == ("Moved 45.00 USD from 6020 Travel to 6030 Office Supplies "
+    assert posted["text"] == ("Moved 45.00 USD from 6020 Travel to 6030 Stationery "
                               "(JE-2026-00001, dated 09 Jan 2026).")
     assert posted["data"] == {"number": "JE-2026-00001", "amount": "45.00"}
     assert posted["amounts"] == [
@@ -120,7 +120,7 @@ def test_recategorize_posts_adjustment_and_leaves_original_byte_identical(books)
     assert [(ln["account"], ln["name"], ln["side"], ln["amount"], ln["party"])
             for ln in adj["lines"]] == [
         ("6020", "Travel", "credit", "45.00", None),
-        ("6030", "Office Supplies", "debit", "45.00", None)]
+        ("6030", "Stationery", "debit", "45.00", None)]
     assert posting_snapshot(books, seq) == before
     with books.connect() as conn:
         ctx = company_ctx(conn)

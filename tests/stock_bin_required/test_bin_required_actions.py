@@ -79,12 +79,20 @@ def test_a_count_of_a_bin_counts_what_the_bin_holds(b):
     b.verify()
 
 
-def test_a_count_takes_one_bin_of_an_item(b):
+def test_a_count_takes_each_bin_of_an_item_on_its_own_line(b):
     no = refused(b, "record_stock_count", {"lines": [
         {"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-01", "counted": "58"},
-        {"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-02", "counted": "1"}]})
+        {"item": "Widget", "warehouse": "Main Warehouse", "bin": "a-01", "counted": "1"}]})
     assert no.code == "count_duplicate"
-    assert "count its other bins in a count of their own" in str(no)
+    assert str(no) == "Widget in bin A-01 of Main Warehouse appears twice in that count; give one figure for it."
+    _, out = approved(b, "record_stock_count", lines=[
+        {"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-01", "counted": "58"},
+        {"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-02", "counted": "1"}])
+    assert line_bins(b, out.data["number"]) == [(1, "A-01"), (2, "A-02")]
+    # the loss of 2 at moving-average cost, the gain of 1 at the average before the count, 1200.00 / 100
+    assert b.head("Widget", "Main Warehouse") == (D("99"), D("1188.00"))
+    assert places(b, "Widget") == {"A-01": D("58"), "A-02": D("1"), "unassigned": D("40")}
+    b.verify()
 
 
 def test_goods_received_are_put_away_into_a_bin_or_stay_unassigned(b):

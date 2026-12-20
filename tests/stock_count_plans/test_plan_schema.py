@@ -74,9 +74,10 @@ def test_sheet_declares_its_document():
     assert sheet.CONTRACTS == []
 
 
-def test_sheet_columns_are_item_lot_unit_books_counted():
+def test_sheet_columns_are_item_lot_bin_unit_books_counted():
     assert [(c["key"], c["title"]) for c in sheet.COLUMNS] == [
-        ("item", "Item"), ("lot", "Lot"), ("unit", "Unit"), ("books", "Books"), ("counted", "Counted")]
+        ("item", "Item"), ("lot", "Lot"), ("bin", "Bin"), ("unit", "Unit"), ("books", "Books"),
+        ("counted", "Counted")]
 
 
 def test_quantity_figure_falls_back_to_plain_text():

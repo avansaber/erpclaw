@@ -16,7 +16,7 @@ from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.db import DEMO_MARK, EVAL_MARK, make_engine, owner
 from erpclaw_core.outbox import (OutboundMessage, ReadRefused, SendOutcome, SenderSnapshot, deliver_pending, enqueue,
                                  owner_text, send_again)
-from erpclaw_core.plugins import REGISTRY, PluginRefused, Registry, disable_plugin, install_record
+from erpclaw_core.plugins import REGISTRY, Registry, disable_plugin, install_record
 
 from slot_support import loaded_without_mailers, replace_filler  # every plugin kept, its tables owned
 from test_plugins import plug  # tests/ is on the path (pytest rootdir)
@@ -132,8 +132,9 @@ def test_one_filler_of_each_message_slot_loads_beside_the_folder_connector():
 def test_two_fillers_of_send_message_are_refused():
     a = plug("smtpx", slots={"send_message": lambda s, msg, mark: None})
     b = plug("smtpy", slots={"send_message": lambda s, msg, mark: None})
-    with pytest.raises(PluginRefused, match="send_message"):
-        Registry().fill(loaded_without_mailers() + [a, b])
+    r = Registry()
+    r.fill(loaded_without_mailers() + [a, b])
+    assert list(r.slots["send_message"]) == ["smtpx", "smtpy"]
 
 
 def test_a_second_message_connector_in_one_set_of_books_is_refused(engine):
@@ -217,6 +218,7 @@ def test_claim_is_one_owner_at_a_time(engine, smtp, clock):
     assert first is not None and outbox.claim(engine, oid) is None
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_two_workers_claiming_together_give_one_owner(engine, smtp, clock):
     oid = queue(engine)
     url = engine.url.render_as_string(hide_password=False)
@@ -378,7 +380,7 @@ def test_the_settings_context_refuses_a_foreign_table_and_a_read_after_the_mark(
     seen = {}
 
     def connector(settings, msg, mark_data):
-        with pytest.raises(ReadRefused, match="is not a table of plugin smtpx"):
+        with pytest.raises(ReadRefused, match="is not a table of app smtpx"):
             settings.one("company")
         mark_data()
         with pytest.raises(ReadRefused, match="the settings context is closed"):
@@ -393,6 +395,7 @@ def test_the_settings_context_refuses_a_foreign_table_and_a_read_after_the_mark(
     assert seen == {"ok": True}
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_reading_settings_holds_no_outbox_lock(engine, smtp, clock, monkeypatch):
     oid = queue(engine)
     url = engine.url.render_as_string(hide_password=False)

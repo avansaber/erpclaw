@@ -53,6 +53,7 @@ CASE = {"name": "reserve landed upgrade", "books": {
 ]}
 
 
+@pytest.mark.postgres_only("migration history")
 def test_books_with_stock_upgrade_through_stock_0006(engine):
     books = sf.Books(engine, CASE)
     upgradeable_books(engine, core_head(), br.chains()[1]["sales"][0], "stock_0005")
@@ -67,7 +68,7 @@ def test_books_with_stock_upgrade_through_stock_0006(engine):
     with engine.begin() as conn:
         upgrade(conn, "stock@head")
     with engine.connect() as conn:
-        assert "stock_0008" in applied_revisions(conn)
+        assert "stock_0011" in applied_revisions(conn)
     after = snapshot(engine)
     for name, rows in before.items():
         if name in ("alembic_version", "plugin_install"):
@@ -95,6 +96,7 @@ def test_books_with_stock_upgrade_through_stock_0006(engine):
         refused(conn, text("DELETE FROM stock_reservation"), "stock_reservation: DELETE refused")
 
 
+@pytest.mark.postgres_only("migration history")
 def test_a_value_only_entry_passes_the_rebuilt_checks(engine):
     books = sf.Books(engine, CASE)
     upgradeable_books(engine, core_head(), br.chains()[1]["sales"][0], "stock_0005")

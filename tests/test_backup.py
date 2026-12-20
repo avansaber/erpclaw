@@ -20,7 +20,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
-from conftest import PG_URL
+from conftest import IS_SQLITE_RUN, PG_URL
 from erpclaw_core import backup as bk, ledger, models as m
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.db import make_engine
@@ -71,6 +71,9 @@ def _refused(path, match):
 
 def _drop_made() -> None:
     """Every database a test restored into, and any staging database left behind."""
+    if IS_SQLITE_RUN:  # no PostgreSQL restore databases are made on a file books run
+        _MADE.clear()
+        return
     admin = create_engine(ADMIN, isolation_level="AUTOCOMMIT", poolclass=NullPool)
     with admin.connect() as c:
         names = _MADE + list(c.exec_driver_sql("SELECT datname FROM pg_database WHERE datname LIKE 'erpclaw_restore_%%'").scalars())

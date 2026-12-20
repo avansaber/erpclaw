@@ -286,15 +286,36 @@ def _pair_bins(ctx: Ctx, item_id: str, head_row: str, warehouses: list[str]) -> 
     return None
 
 
-def _outside_bins(ctx: Ctx, request: ReturnRequest, heads: list[str | None],
-                  warehouses: dict[str, list[str]]) -> set[tuple[str, str]]:
-    """Return lines that name no bin take the stock outside bins of their warehouse. Stock checks each line on its
-    own; two or more such lines of one item and warehouse must fit there together, so the commit, which writes the
-    lines one after another, cannot refuse what the card allowed. The first line that goes past it is refused as
-    `bin_required`, in stock's words. Gives the rows the figures came from."""
+def _receipt_bins(request: ReturnRequest, receipt_bins: list[dict | None]) -> None:
+    """Return lines that name no bin and leave the bin their receipt put the goods into (stock says which, with
+    what it holds): two or more such lines of one item and bin must fit in it together, so the commit cannot refuse
+    what the card allowed. The first line that goes past it is refused as `bin_required`, in stock's words."""
     groups: dict[tuple[str, str], list[int]] = {}
     for pos, asked in enumerate(request.asked):
-        if heads[pos] is not None and not _named_bin(asked):
+        if receipt_bins[pos] is not None:
+            groups.setdefault((asked.item_id, receipt_bins[pos]["code"]), []).append(pos)
+    for (_, code), positions in groups.items():
+        held, taken = to_decimal(receipt_bins[positions[0]]["held"]), _ZERO
+        for pos in positions:
+            asked = request.asked[pos]
+            taken += asked.qty
+            if taken > held:
+                raise Refusal(f"The receipt put {asked.item_name} into bin {code}, which now holds {fmt_qty(held)} "
+                              f"{asked.unit}; this return takes {fmt_qty(taken)}. Name the bin the goods leave "
+                              "from.", "bin_required", item=asked.item_name, bins=[code], field=f"lines.{pos}.bin")
+
+
+def _outside_bins(ctx: Ctx, request: ReturnRequest, heads: list[str | None],
+                  warehouses: dict[str, list[str]], receipt_bins: list[dict | None]) -> set[tuple[str, str]]:
+    """Return lines that name no bin, and whose receipt put the goods into no bin, take the stock outside bins of
+    their warehouse. Stock checks each line on its own; two or more such lines of one item and warehouse must fit
+    there together, so the commit, which writes the lines one after another, cannot refuse what the card allowed.
+    The first line that goes past it is refused as `bin_required`, in stock's words. Gives the rows the figures came
+    from."""
+    _receipt_bins(request, receipt_bins)
+    groups: dict[tuple[str, str], list[int]] = {}
+    for pos, asked in enumerate(request.asked):
+        if heads[pos] is not None and not _named_bin(asked) and receipt_bins[pos] is None:
             groups.setdefault((asked.item_id, heads[pos]), []).append(pos)
     rows: set[tuple[str, str]] = set()
     for (item_id, head_row), positions in groups.items():
@@ -361,7 +382,7 @@ def plan_return(ctx: Ctx, request: ReturnRequest, *, lock: bool = False) -> Retu
     stock_lines = _stock_line_numbers(lines)
     srnb = ledger.account_by_type(ctx, "stock_received_not_billed")
     variance = ledger.account_by_type(ctx, "purchase_price_variance")
-    planned, read_set, on_hand, heads, stocked = [], set(), {}, [], {}
+    planned, read_set, on_hand, heads, stocked, receipt_bins = [], set(), {}, [], {}, []
     for pos, asked in enumerate(request.asked):
         lid = asked.receipt_line["id"]
         payload = {"voucher_type": VOUCHER, "voucher": "preview",
@@ -378,9 +399,10 @@ def plan_return(ctx: Ctx, request: ReturnRequest, *, lock: bool = False) -> Retu
         read_set.update(tuple(r) for r in out["read_set"])
         read_set.update(held_rows)
         heads.append(next((r[1] for r in out["read_set"] if r[0] == "stock_head"), None))
+        receipt_bins.append(out.get("receipt_bin"))
         planned.append(PlannedLine(asked, to_decimal(out["receipt_cost"]), to_decimal(out["cost"]),
                                    out["ledger_lines"], out.get("card_rows") or [], total_held - asked.qty))
-    read_set.update(_outside_bins(ctx, request, heads, stocked))
+    read_set.update(_outside_bins(ctx, request, heads, stocked, receipt_bins))
     total = sum((p.receipt_cost for p in planned), _ZERO)
     cost = sum((p.cost for p in planned), _ZERO)
     inventory = _summed([ln for p in planned for ln in p.ledger_lines])
@@ -593,7 +615,7 @@ RETURN_CONTRACT = WriteContract(RETURN_NAME, "purchases", "write",
     "Send goods back to a supplier against a purchase receipt. The supplier credit is a second card.",
     ReturnToSupplierInput, preview=preview, commit=commit, read_set=read_set,
     find_by_operation_key=return_by_key,
-    moves_money=True, amounts=("total",))
+    moves_money=True, policy_class="routine", amounts=("total",))
 
 LIST_CONTRACT = Contract(LIST_NAME, "purchases", "read",
     "List returns to suppliers, newest first, for one supplier or one receipt.",

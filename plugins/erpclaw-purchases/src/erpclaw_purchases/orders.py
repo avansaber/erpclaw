@@ -29,7 +29,7 @@ from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.items import item_allows
 from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.numbering import next_number
-from erpclaw_core.plugins import call_service, enabled_plugins
+from erpclaw_core.plugins import call_service, is_enabled
 
 from . import order_tables as ot
 from .bills import NO_TAX_NOTICE
@@ -297,7 +297,7 @@ def check_order(ctx: Ctx, supplier: dict, lines: Sequence, find_item: Callable[[
         if line_check is not None:
             line_check(n, line, item)
         found.append(item)
-    if any(item.get("kind") == "stock" for item in found) and "stock" not in enabled_plugins(ctx.conn):
+    if any(item.get("kind") == "stock" for item in found) and not is_enabled(ctx.conn, "stock"):
         raise Refusal(PLANNED_STOCK, "planned", capability="planned.stock")
     checked = []
     for n, (line, item) in enumerate(zip(lines, found)):
@@ -581,7 +581,7 @@ CREATE_PURCHASE_ORDER = WriteContract(
     "Order goods or services from a supplier, for delivery later.",
     CreatePurchaseOrder, preview=preview, commit=commit, read_set=read_set,
     find_by_operation_key=order_by_key,
-    moves_money=False, amounts=("total",), planned=None)
+    moves_money=False, policy_class="routine", amounts=("total",), planned=None)
 
 CONTRACTS = [CREATE_PURCHASE_ORDER]
 

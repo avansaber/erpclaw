@@ -13,8 +13,7 @@ from datetime import timedelta
 from sqlalchemy import select, update
 from sqlalchemy.engine import Engine
 
-from erpclaw_core import models as m
-from erpclaw_core import principals
+from erpclaw_core import credentials, dialect, models as m, principals
 from erpclaw_core.common import new_id, now
 
 IDLE_MINUTES = 30
@@ -37,6 +36,9 @@ def sign_in(engine: Engine, name: str, code: str, user_agent: str | None) -> str
         person = dict(row)
         if person["disabled"]:
             raise SignInRefused("That name or code does not work.")
+        if dialect.second_person(conn, person["name"]):
+            # The second wall: a dormant second principal still cannot sign in.
+            raise SignInRefused(dialect.SINGLE_PERSON_MESSAGE)
         digest = principals.code_digest(code)
         found = conn.execute(select(m.principal_sign_in).where(
             m.principal_sign_in.c.code_sha256 == digest)).mappings().first()
@@ -48,14 +50,14 @@ def sign_in(engine: Engine, name: str, code: str, user_agent: str | None) -> str
             m.principal_sign_in.c.used_at.is_(None)).values(used_at=at)).rowcount
         if used == 0:
             raise SignInRefused("That name or code does not work.")
-        secret = secrets.token_urlsafe(32)
+        secret = credentials.fresh_token(lambda: secrets.token_urlsafe(32))
         conn.execute(m.principal_session.insert().values(
             id=new_id(), principal_id=person["id"],
             secret_sha256=principals.session_digest(secret),
             created_at=at, last_seen_at=at,
             idle_expires_at=at + timedelta(minutes=IDLE_MINUTES),
             expires_at=at + timedelta(hours=ABSOLUTE_HOURS),
-            user_agent=user_agent[:200] if isinstance(user_agent, str) else None))
+            user_agent=credentials.screen(user_agent[:200]) if isinstance(user_agent, str) else None))
         return secret
 
 
@@ -84,6 +86,8 @@ def who(engine: Engine, secret: str | None) -> dict | None:
             return None
         person = conn.execute(select(m.principal).where(
             m.principal.c.id == session["principal_id"])).mappings().first()
+        if person is not None and dialect.second_person(conn, person["name"]):
+            person = None  # a dormant second person's session ends like a disabled one's
         if person is None or person["disabled"]:
             conn.execute(update(m.principal_session).where(
                 m.principal_session.c.id == session["id"],
@@ -113,7 +117,7 @@ def sign_out(engine: Engine, secret: str | None) -> None:
 
 def new_csrf() -> str:
     """A fresh token against forged requests, for the double-submit cookie."""
-    return secrets.token_urlsafe(32)
+    return credentials.fresh_token(lambda: secrets.token_urlsafe(32))
 
 
 def csrf_ok(cookie_value: str | None, sent_value: str | None) -> bool:

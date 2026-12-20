@@ -62,6 +62,7 @@ def test_an_approved_file_is_queued_with_its_name_type_and_sha256(engine):
     assert (a["file_id"], a["name"], a["media_type"], a["sha256"]) == (fid, "INV-1.pdf", "application/pdf", SHA)
 
 
+@pytest.mark.postgres_only(reason="needs a second company in the same books; SQLite books hold one company")
 def test_another_companys_file_id_is_refused_at_enqueue(engine):
     create_company(engine, "Beta Traders")
     theirs = _store(engine, company="Beta Traders")
@@ -148,6 +149,7 @@ def test_a_file_altered_or_lost_after_enqueue_fails_the_attempt_before_any_conne
 
 # --- retirement ------------------------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only(reason="database foreign keys")
 def test_a_file_a_message_names_cannot_be_removed_even_past_its_date(engine):
     fid = _store(engine)
     with engine.connect() as conn:

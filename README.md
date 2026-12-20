@@ -2,12 +2,12 @@
 
 ERPClaw keeps the books of a small business: customers and suppliers, invoices and bills, payments, stock, bank, tax and reports. You do not fill in forms. You write what you want in plain words, for example *Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour*, and an AI model of your choice prepares it.
 
-**You stay in control.** The AI can read your books, but it cannot change them. Each change (an invoice, a payment, a bill) comes to you first as a card. The card shows what will go into the books. Nothing goes into the books until you click Yes on the card.
+**You stay in control.** The AI can read your books, but it cannot change them. Each change (an invoice, a payment, a bill) comes to you first as a card. The card shows what will go into the books. Nothing goes into the books until you click Yes on the card. The one exception is yours to make: as the owner, you can set a posting limit, and routine entries within it then post with no card.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
-    <img src="docs/images/how-it-works-light.svg" width="860" alt="How ERPClaw works, in four steps. 1. You write: Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour. 2. The AI prepares a card with the invoice and its total, 450.00. 3. You click Yes, go ahead. 4. The invoice goes into the books. Below the steps: the AI can read your books, but it cannot change them.">
+    <img src="docs/images/how-it-works-light.svg" width="860" alt="How ERPClaw works, in four steps. 1. You write: Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour. 2. The AI prepares a card with the invoice and its total, 450.00. 3. You click Yes, go ahead. 4. The invoice goes into the books. Below the steps: the AI can read your books, but it cannot change them, except routine entries within a posting limit that you, the owner, set.">
   </picture>
 </p>
 
@@ -29,15 +29,15 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 - **To check the download** (optional): in Terminal, `shasum -a 256 ~/Downloads/ERPClaw-1.1.1-19.dmg` must print `30e964fdadea7062fb46c2b39feb49e80d9f91924814d5d492e5667fa08721f1` and then the file name.
 - **Install:** open the file, and drag ERPClaw to Applications. If macOS asks whether to open an app from the internet, click Open.
 - **First start:** ERPClaw asks for your AI model: its address, its protocol, the model name and, if your provider needs one, an API key. Then it asks for your company name, your currency and a folder for daily backups. Creating the books can take several minutes. Then you allow the address of your model. On Home, click New session to start a chat.
-- **Your books stay on your Mac.** What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. Payment links and bank feeds send data only when you use them. Read the [privacy policy](https://www.erpclaw.ai/privacy/).
+- **Your books stay on your Mac.** What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. Payment links, bank feeds, exchange-rate lookups and email send data only when you use them. Read the [privacy policy](https://www.erpclaw.ai/privacy/).
 
 ## Is this guide for you?
 
-This guide installs ERPClaw on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose, and to no other place.
+This guide installs ERPClaw 3.14.0 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
-- **You need a key from an AI provider.** A key is a long secret text that the provider gives you, so that it can charge your account. Claude from Anthropic is the default. Other models also work (step 7).
+- **Choose a model in step 7.** Claude from Anthropic is the default and needs a provider key. Local Ollama needs no model key.
 - **If a step shows an error,** stop there, and read "When something goes wrong" near the end of this guide.
 
 **A terminal** is a window where you type commands.
@@ -63,10 +63,10 @@ After the install:
 
 1. The database starts by itself when your computer starts. Only in WSL or a container, start it first with `sudo service postgresql start`.
 2. In one terminal window, start the books with the command of step 5.
-3. In a second window, start the chat with the commands of step 8. Paste the books token and your model key, and type a chat password (you can use the same one each day).
+3. In a second window, start the chat with the commands of step 8. Paste the books token, enter the model key if your route needs one, and type your chat password.
 4. Open `http://127.0.0.1:8201` in your browser. Sign in with the name `opencode` and your chat password.
 5. Ask in plain words, for example *Who owes me money?*, *List my open invoices.* or *Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour.*
-6. When a card comes, read it. Click Yes, go ahead only if it is right. Nothing goes into the books without your Yes.
+6. When a card comes, read it. Click Yes, go ahead only if it is right. Nothing goes into the books without your Yes, except routine entries within a posting limit that the owner set (see "New in 3.14").
 7. To stop, press Ctrl and C together in each of the two windows.
 
 If the chat shows the books sign-in card again, make a new code (see "A sign-in code does not work" in "When something goes wrong"). Make a backup often (see "Back up and update").
@@ -77,25 +77,72 @@ It has three parts:
 
 - **The books server** (`packages/`, `plugins/`): the ledger and the areas of the books (sales, purchases, stock, bank, tax, currencies, reports, the year end, exports). It gives the model its actions as MCP tools, and it serves the approval page.
 - **The chat program** (`chatside/`): built from [opencode](https://github.com/anomalyco/opencode) with ERPClaw's patches. It runs on your computer and shows the chat as a web page. It talks to the model you choose and to your books server.
-- **The approval card.** The model can read your books, but it cannot change them. Every change (an invoice, a payment, a bill) comes back as a card in the chat. You read the card, and you approve or decline it. Only then does anything reach the books.
+- **The approval card.** The model can read your books, but it cannot change them. Every change (an invoice, a payment, a bill) comes back as a card in the chat. You read the card, and you approve or decline it. Only then does anything reach the books, except routine entries within a posting limit that the owner set: those post at once.
 
 What ERPClaw promises:
 
-- Nothing reaches the books without a card that a person approved. The model never approves.
+- Nothing reaches the books without a card that a person approved, and the model never approves one. The one exception is yours to make: as the owner, you can set a posting limit, and routine entries within it then post with no card.
 - The ledger is append-only. An undo is a reversing entry, never an edit.
 - Amounts are exact decimals, and every entry balances.
-- The model never makes up an id or a total: the books server finds and computes them.
+- Totals and ids on a card come from the books server. It finds the names and numbers you send and refuses ones it cannot find.
 
-ERPClaw works with any model that has tool calling. How well it reads your words depends on the model.
+ERPClaw works with any model that opencode supports with tool calling. How well it reads your words depends on the model.
+
+## New in 3.14
+
+ERPClaw 3.14.0, which this guide installs, adds these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
+
+**Books in one file.**
+
+- **SQLite edition:** your books in one SQLite file, for one person on one computer, beside PostgreSQL, which stays the main kind. Its main limits: one person owns and approves, the database has fewer guards than PostgreSQL books have, and outside apps cannot be added. See [Or: one file for the books (SQLite)](#or-one-file-for-the-books-sqlite).
+
+**Apps.** A card switches each one on.
+
+- **Point of sale** (needs Sales): sell over the counter at a till, take returns, and close each session with your drawer count. A counter sale is a routine entry, so within your posting limit it posts with no card.
+- **Online shop:** bring a WooCommerce shop's orders and refunds into the books through the Sales app, one card for each. The books read the shop once a day and when you ask. The app's key is sent to your shop's host. It posts no payouts, no shop fees and no refund of an order with shipping.
+- **Budgets:** monthly expense budgets, set to warn or to stop. They check bills, expenses, journals, expenses booked from a bank line, recategorizing and the payment provider's fees and chargebacks. On pay runs, depreciation and asset disposals they only warn, even under a stop budget. No other posting is checked.
+- **Projects and time:** projects, tasks and time, and a sales invoice for the time to bill.
+- **Fixed assets:** an asset register, monthly depreciation, and the sale or scrap of an asset.
+- **Ledger file link:** write your postings into a journal file for QuickBooks Online, which you import there yourself.
+- **Payroll import:** bring a payroll provider's totals into the books. It runs no payroll. The cash basis cannot show the wages of a pay run: it is refused while the books hold an imported pay run that is not reversed, and for a period that holds a pay run or its reversal.
+- **CRM, Quality and Maintenance:** leads and opportunities; inspections and complaints; customers' equipment and service visits.
+- **Manufacturing:** bills of materials, kits, work orders, work centers and operations, planning what to make and buy, and logging actual time.
+- **Approval rules:** amount ranges for a kind of change, such as a bill, for everyone or for one person. Each range starts at its rule's amount and ends just before the next rule's amount in the same set, if there is one. The card uses the preparer's own rules first and checks the rules for everyone if it reaches none of the preparer's rules. Name someone with the right to approve the change. The books refuse approval from anyone without that right.
+
+**Who does what.**
+
+- **Who did what.** Ask for the audit trail: what happened in your books, newest first, with the time, the person, the action and the document. Ask for the people of your books and their roles. Only a person with the administer_users right can read these: the owner, as books are made (no role below owner holds it).
+- **People.** A card can change a person's role (read only, bookkeeper or manager) or remove a person. A removed person is signed out and loses every right; nothing of theirs is deleted. Only a person with the administer_users right approves these cards: the owner, as books are made.
+- **A posting limit.** You, the owner, can set a posting limit by a card. Then routine entries, such as an invoice, a bill, a payment received or a journal entry, whose amount is at or below the limit post at once with no card, also when a bookkeeper asks for them. An entry that an approval rule sends to another person for approval still asks. A rule whose only approver is you does not stop your own entries: within the limit they post with no card. The answer says so, and the audit trail marks them. With the Budgets app switched on, spending that goes over a budget set to warn also asks, and spending that goes over a budget set to stop is refused. Taking back delivered goods not yet invoiced, stock write-offs, taking a kit apart and a journal entry that credits the bank are routine too. Money going out through a payment, such as paying a supplier or refunding a customer, credit notes, also for goods a customer returns, mail, a return to a supplier, cancels, reversals, removals and changes with no amount on their card, such as a new customer or an item's price, always ask. With no limit, which is how books start, every change asks.
+- **Several cards at once.** On the waiting page, select several cards and approve them together. Each one is checked and saved on its own, and shows its own result.
+
+**Models, consent and keys.**
+
+- **More models.** OpenAI, Google Gemini, xAI Grok and a local Ollama (step 7).
+- **The hosted model's consent card** says that nothing goes to the provider until you approve, including what you type, a photo or file you add, and your books' answers. The chat page, the full-screen chat, and the `erpclaw run`, `mini` and `acp` commands all check for your approval before every request. Your books refuse a change when their key check finds a password or key in a format it knows. For a move-in file, the check reads every row. Because the words changed, your books ask for consent once more for each hosted model.
+- **Withdraw a consent.** A person who may approve a hosted model consent may also withdraw one, by a card or on the books server's waiting page. The next request to that model on that connection then waits for a new consent. A request that already passed the check finishes, and what was already sent cannot be recalled.
+- **The key check** works in more places, in the chat and at the books server. A message you type that holds a key in a shape the check knows is not sent, and a reply from your books that holds a key is withheld whole. The contents of a PDF or a photo are not checked.
+- **Feedback about the app.** It is off until you switch it on. Then people can save their feedback in your books, and you download a feedback file. When the app makes the file, it masks keys, passwords, ids, links, mail addresses, phone numbers and amounts in the shapes it knows, and the names of your company, customers, suppliers, items and people written exactly as your books hold them, also the names of your CRM contacts and leads and the leads' company names. The owner principal's name and names under two letters are not taken out. Other text stays, such as 40 dollars or a street address, and the scan can mask a whole answer, so read the file before you send it. ERPClaw itself sends no feedback anywhere. Messages you send in the chat go to the model's provider. If you ask for the file there, the provider can see it. You choose whether to send the file.
+
+**Also.**
+
+- **Apps made outside ERPClaw.** A card can add one after checks, but this release lists no signing key, so no outside app can be added. An added app is not held in a sandbox.
+- **Bins.** Give an item a default bin for its receipts. Cancels, reversals and returns to a supplier use the bins the goods used (stock that went in or moved before 3.7 carries no bin). A pick list leaves quarantine bins out.
+- **Currencies and the US chart.** Currency names now follow ISO 4217, and no amount changes. A new company in the United States gets four more accounts: Owner's Capital, Owner's Draws, Interest Expense and Income Tax Expense.
+- **Fixed:** a purchase receipt with several serial numbers on one line saves; a cash account can pay a supplier and goods paid on the spot; approving an exchange rate you named no longer asks twice; and in the full-screen chat beside an editor, a photo or a PDF the editor names gets the chat's words, and your typed text still goes.
+
+## Feedback files
+
+If you try to send a message from the chat composer and the app recognizes a key, the message stays there and nothing is sent. When the app makes a feedback file, it masks Stripe live secret keys, Stripe live restricted keys, Stripe webhook signing secrets, Google AIza API keys, Anthropic API keys, GitLab access tokens and Hugging Face access tokens in shapes it knows. If the app's key check holds the reply, the chat gets only a notice. Read the file before you send it.
 
 ## What you need
 
-- **A computer with Ubuntu 24.04, or a Mac with Apple silicon.** To check a Mac: open the Apple menu, then About This Mac. The Chip line must name Apple M1 or a later chip. This version has no chat program for Intel Macs, and this guide does not cover Windows yet. (The chat program builds for the targets `linux-x64`, `darwin-arm64` and `windows-x64`.)
+- **A computer with Ubuntu 24.04, or a Mac with Apple silicon.** To check a Mac: open the Apple menu, then About This Mac. The Chip line must name Apple M1 or a later chip. This version has no chat program for Intel Macs, and this guide does not cover Windows. (The chat program builds for the targets `linux-x64`, `darwin-arm64` and `windows-x64`.)
 - **On a Mac, [Homebrew](https://brew.sh)**, the usual tool that installs other tools. Its page shows the one command that installs it. Its set-up also installs Apple's command line tools, which include git.
 - **PostgreSQL 15 or newer**, the database that keeps your books. Step 2 installs it. Our tests run on PostgreSQL 18.
 - **[uv](https://docs.astral.sh/uv/)**, which installs the Python parts of ERPClaw, and Python 3.12 for them. Install it with this command, then open a new terminal window: `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - **git**, **curl**, **unzip** and **[Bun](https://bun.sh) 1.4.4**, to get the code and to build the chat program. On Ubuntu: `sudo apt install git curl unzip`. A Mac already has curl and unzip. Step 6 installs Bun.
-- **A model and your own key**: Claude through Anthropic, Gemma through Ollama, Qwen through OpenRouter, or any model with tool calling that opencode supports. You get the key on the provider's web site, after you make an account there.
+- **A model with tool calling.** Step 7 gives the model and key names for the hosted choices, including Claude through Anthropic, Gemma through Ollama Cloud and Qwen through OpenRouter. For local Ollama, skip the model key step.
 
 ## 1. Get the code
 
@@ -161,12 +208,85 @@ ERPCLAW_DATABASE_URL=postgresql+psycopg://erpclaw_rt@localhost:5432/erpclaw
 
 **In short:** this makes your empty books in the database. Run it once, in window 1. At the end it prints a line that starts with `books made, company`.
 
-This makes the books' tables as the owner, records the plugins, and gives the runtime role exactly its rights. It runs once; on books that already hold a company it refuses and changes nothing.
+The command uses the owner login to create the tables, record the installed apps and grant the runtime role its permissions. If the books already contain a company, the command refuses and leaves them unchanged.
 
 ```
 set -a; . ~/.erpclaw-db; set +a
 uv run erpclaw-books-create
 ```
+
+## Or: one file for the books (SQLite)
+
+**In short:** one local file holds the books. There is no database server to install, no database role and no password for the books. Use this instead of step 2, with the three addresses below set in place of the addresses from step 2. PostgreSQL is the main kind of books; file books are for one person on one computer.
+
+On SQLite the owner drafts and approves. There is no second person. SQLite books have no database login. Anyone who can read the file can read the books. Keep the file where only you can read it.
+
+Make the folder and set the three addresses. All three name the one file:
+
+```
+mkdir -p "$HOME/erpclaw-books"
+export ERPCLAW_DATABASE_URL="sqlite:///$HOME/erpclaw-books/books.db"
+export ERPCLAW_MIGRATION_URL="$ERPCLAW_DATABASE_URL"
+export ERPCLAW_OWNER_DATABASE_URL="$ERPCLAW_DATABASE_URL"
+```
+
+Make the books, once, in window 1:
+
+```
+uv run erpclaw-books-create
+```
+
+This is the only command that makes a books file; every other command refuses an address where there is none. The file is made readable and writable by you only.
+
+Step 4 still works as written: it gives `owner` a token and a code. Only the owner gets one. Any other name prints the refusal below and no secret.
+
+Start the books in window 2 with the file address:
+
+```
+ERPCLAW_DATABASE_URL="sqlite:///$HOME/erpclaw-books/books.db" ERPCLAW_HOME="$HOME/erpclaw-books" uv run erpclaw-books-server
+```
+
+`uv run erpclaw-books-server --check` prints its settings and exits, as on PostgreSQL.
+
+To update file books, run the same update command with the three addresses set. It makes its own dated backup beside the file first, rebuilds the books, proves them, and keeps the old file beside the new one. It prints both paths. You take no backup step by hand:
+
+```
+uv run erpclaw-books-update
+```
+
+Stop the books server first: the update refuses while another program has the books open. The kept file is the books as they were before the update, under the whole file name with `.prev` added (`books.db.prev`). The dated backup holds the rows as JSON text and no bytes of attached files; the update leaves attached files where they are. If an update stops part way, the server says so, and running the update again finishes it.
+
+### What the SQLite edition does not offer
+
+Where the books refuse one of these, they change nothing.
+
+- **No second person and no roles.** This is a single-person edition. Only the owner can use these books. One person owns and approves.
+- **No second company in one file.** These books already exist.
+- **No books over a network and none in memory.** The SQLite edition needs a local file on this computer.
+- **No older SQLite library.** These books need a newer SQLite library.
+- **No old upgrade step and no older-backup restore into file books.** These SQLite books cannot run an old upgrade step. This backup cannot be restored into these books.
+- **No opening books from a newer engine.** These books are newer than this engine. Update the engine first.
+- **One writer at a time.** The books are busy just now. Try again.
+- **No database refusal of edits to posted rows.** On SQLite the database does not refuse edits to posted rows. ERPClaw still never edits them. On both editions an undo is a reversing entry.
+- **Fewer guards in the database.** PostgreSQL books enforce each rule below in the database itself, also against a mistake in the program or a direct edit. File books enforce none of them in the database; only ERPClaw's own checks stand. Those checks run with the same cards and approvals, but they do not repeat every rule below.
+  - **Recorded rows are never changed or removed,** and their tables are never emptied: postings, ledger lines and their tag sets; stored files (never changed); invoice lines, payment allocations, discounts, write-offs, refunds, credit notes, returns, deliveries, the links between invoices, deliveries and stock, sales order lines and order history, price lists, recurring runs, reminders, opening allocations and the link from a quote to its invoice; purchase order history, receipt lines, returns, supplier credits and their allocations, supplier payments' allocations and reorder levels; stock moves, ledger entries, cost layers, vouchers, item and category records, lots, serials, counts, requests, reservations, landed costs, goods received and bin entries; bills of materials, kit builds, work order lines, completions and time logs. A barcode is never changed.
+  - **What a record belongs to never changes, and the record is never removed:** warehouses, bins, the stock in a bin, default bins, item prices, work orders and their operations, picks and packages. Package lines never change. A customer's price keeps its customer. Purchase matching settings keep their company and are never removed, and the stock ledger's head record is never removed.
+  - **Set amounts, accounts and links stay as they were made:** a work order's quantity, bill of materials version and date; a work order operation's hour rate, minutes, expense account and planned cost; a warehouse's stock account; a pick line's quantity to pick; and a purchase order line's order, item, warehouse, currency and line number.
+  - **Lines go only into drafts or open quotes.** A line goes only into a draft invoice or bill, or an open quote. A quote line leaves only an open quote and is never edited, and a bill line is removed only from a draft bill. A submitted bill's line changes only to take its order match. New invoices and bills start as drafts, and new quotes start open. Only a draft invoice or bill can be deleted; quotes, orders, receipts and payments never are.
+  - **Status only forward, and fixed fields.** Invoices, bills, payments, orders, receipts and quotes keep their main fields once submitted, sent or closed, and their status moves only the allowed ways. An invoice or bill is cancelled only with nothing standing against it and its posting reversed. A customer payment is marked reversed only once its posting is reversed. A sales order is cancelled only with nothing delivered that was not returned. A submitted sales order's total, discount, delivery date and ship-to address change only with the next revision number, only before any delivery, and only when the earlier version is kept. A quote's link to an invoice is recorded only when the quote is ordered with that invoice, and the quote goes back to open only when that invoice is cancelled.
+  - **Amounts of a payable, a receivable or an allocation.** A supplier's open item and a customer's opening receivable change only in what is left and their state (and a payable's hold, and a goods receipt's number becoming its bill's number), and are never removed. An invoice's outstanding amount equals its total less the payments, credit notes, discounts and write-offs that still stand. A payment's unallocated part only goes down, unless a refund is reversed, and never below zero. A supplier credit is allocated only to the company's payable in the same currency. A ledger line for a customer or supplier on a receivable or payable account comes only from the documents meant for it.
+  - **Tax lines** are never edited, and are removed only while their document is not yet posted (for an invoice or bill, also still a draft).
+  - **Items, bills of materials and the company.** A stock item never becomes a service again. A bill of materials' warehouse belongs to its company. The company's name, currency, fiscal year start and date order are fixed once the books are ready, the time zone is set once, and the books' identity is written once.
+  - **Consents and sessions that move one way.** A hosted model consent is made and withdrawn only against its approval, and the only change to it is its withdrawal. An ended session stays ended and a used sign-in code stays used; only a few fields of either change, and neither is removed.
+  - **Person grants.** A person added by card is enabled, has no token, and a card grants only view, draft, approve, post, reverse, close period or export.
+  - **Stored files** are removed only after their retention date (a file without one is never removed), and the database itself writes each removal to the audit trail.
+  - **The server's rights.** The books program's database role cannot change the database's structure, empty a table, or change a row it has no right to change. It can only add to the audit trail and to the record of each operation's outcome, it cannot remove an approval, and in an approval it can change only the status and the decision.
+  - **Types and lengths.** A value of the wrong type or a text longer than its field is refused.
+
+  Table checks, unique rules and links between rows are in file books too.
+- **No outside apps.** SQLite books run only the bundled apps, so an outside app cannot be added.
+- **A failed fetch is not counted.** On file books the count of a day's provider calls is undone when the fetch that spent it fails, so a failing feed can be called again without reaching its daily allowance.
+- **Not all tested on file books.** The whole test suite has not passed on file books, so a feature that no test there covers is unproven on them.
 
 ## 4. You, as the books' owner
 
@@ -255,22 +375,36 @@ cp chatside/customer-opencode.json "$HOME/erpclaw-work/opencode.json"
 Open `~/erpclaw-work/opencode.json` in a text editor (`nano ~/erpclaw-work/opencode.json`; in nano, Ctrl and W finds a word, for example `books.example.com`) and change two things:
 
 1. **Your books address.** Under `mcp` → `servers` → `books`, change `"url": "https://books.example.com/mcp"` to `"url": "http://127.0.0.1:8001/mcp"`.
-2. **Your model.** Three places name it, and all three must agree: `"model"` at the top, `"model"` under `agents` → `erpclaw`, and the provider in `"enabled_providers"`. The default is Claude Haiku 5.5: the model `anthropic/claude-haiku-5-5#high` (with its `high` variant) and the provider `anthropic`. The steps of this README test this default. To use another model with tool calling, put it in the same three places as opencode names it (`provider/model`, and the provider alone), and give its key in step 8. For example:
-   - Gemma through Ollama: the model `ollama-cloud/gemma4:31b`, the provider `ollama-cloud`, your key in `OLLAMA_API_KEY`;
+2. **Your model.** Three places name it, and all three must agree: `"model"` at the top, `"model"` under `agents` → `erpclaw`, and the provider in `"enabled_providers"`. The default is Claude Haiku 5.5: the model `anthropic/claude-haiku-5-5#high` (with its `high` variant) and the provider `anthropic`. The steps of this README test this default. To use another model with tool calling, put it in the same three places as opencode names it (`provider/model`, and the provider alone), and enter its key in step 8 if it needs one. For example:
+   - Gemma through Ollama Cloud: the model `ollama-cloud/gemma4:31b`, the provider `ollama-cloud`, your key in `OLLAMA_API_KEY`;
    - Qwen through OpenRouter: the model `openrouter/qwen/qwen3.5-9b`, the provider `openrouter`, your key in `OPENROUTER_API_KEY`.
+   - OpenAI uses `openai/gpt-5.4-mini` with provider `openai` and key `OPENAI_API_KEY`.
+   - Google Gemini uses `google/gemini-3.5-flash` with provider `google` and key `GOOGLE_GENERATIVE_AI_API_KEY`.
+   - xAI Grok uses `xai/grok-4.3` with provider `xai` and key `XAI_API_KEY`.
+   - Local Ollama uses `ollama-local/gpt-oss:20b` with provider `ollama-local` at `http://127.0.0.1:11434/v1`. Skip the model key step. For real books, the chat skips hosted-model consent for this keyless loopback connection. A remote endpoint or a model key goes through hosted-model consent.
 
-   The chat program uses only the model that its settings name. If that model cannot be used, it says so and sends nothing.
+   For local Ollama, have `gpt-oss:20b` available in the Ollama server on this computer. Add this entry inside the existing `providers` object:
+
+   ```json
+   "ollama-local": {
+     "package": "@opencode/ai/providers/openai-compatible",
+     "settings": {"baseURL": "http://127.0.0.1:11434/v1"},
+     "models": {"gpt-oss:20b": {"package": "@opencode/ai/providers/openai-compatible"}}
+   }
+   ```
+
+   The chat program sends only to a model its settings allow you to choose (the named model, or one you pick from the listed models). It never sends to another model or provider on its own. If the model cannot be used, it says so and sends nothing. Answer quality depends on tool calling. When a model misses a books call, its reply can lack the figure you asked for.
 
 ## 8. Run it
 
 **In short:** this starts the chat, in window 3. Leave the window open: the chat runs while it is open. To stop it, press Ctrl and C in this window.
 
-The chat runs as a small web server on your own computer. `read -rs` takes each secret without showing it and without putting it in your shell history. Paste the books token from step 4, press Enter, then paste your model key and press Enter, then type a chat password you choose and press Enter:
+The chat runs as a small web server on your own computer. `read -rs` takes each secret without showing it and without putting it in your shell history. Paste the books token from step 4, press Enter, then paste your model key if your route uses one and press Enter. Finally, type a chat password you choose and press Enter. Use the key name from step 7 in both places on the model key line.
 
 ```
 cd "$HOME/erpclaw-work"
 read -rs ERPCLAW_BOOKS_TOKEN && export ERPCLAW_BOOKS_TOKEN
-read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY     # or OLLAMA_API_KEY, or OPENROUTER_API_KEY
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY     # use your route's key name, or skip for local Ollama
 read -rs OPENCODE_PASSWORD && export OPENCODE_PASSWORD
 export OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1
 export ERPCLAW_BOOKS_URL=http://127.0.0.1:8001
@@ -281,7 +415,7 @@ erpclaw serve --hostname 127.0.0.1 --port 8201
 
 Then open `http://127.0.0.1:8201` in your browser and sign in with the name `opencode` and the chat password.
 
-`erpclaw run "your question"` prints the answer and ends. When the answer needs a change to the books, it prints "The card waits for you. Answer it on its page:" with the card's link: open that page to answer the card; nothing is saved before your Yes there. The full-screen chat works with the books. It refuses photos and PDFs; send those from the chat page.
+`erpclaw run "your question"` prints the answer and ends. When the answer needs a change to the books, it prints "The card waits for you. Answer it on its page:" with the card's link: open that page to answer the card; nothing is saved before your Yes there. The one exception is yours to make: as the owner, you can set a posting limit, and routine entries within it then post at once, with no card. The full-screen chat works with the books. It sends no photo or PDF: one you paste or drop stays out, a photo or PDF an editor names leaves the message with its label, and the rest of your text still goes; send photos and PDFs from the chat page, where ERPClaw asks you first. A message that mentions any other file is refused whole.
 
 ## 9. The first question and the first card
 
@@ -295,10 +429,9 @@ Then open `http://127.0.0.1:8201` in your browser and sign in with the name `ope
    ```
 
    Enter the name `owner` and the code, and click Sign in. The header then reads "Signed in to books as owner".
-3. The chat shows the set-up card with the company details. Read it and click Yes, go ahead. The company is set up.
-4. Ask: *Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour.* On your own books, the first answer after the set-up is a card that asks once whether you agree to use a hosted model (your words go to the model's provider). Read it and click Yes, go ahead if you agree.
-5. Ask for the invoice once more: *Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour.* On new books, a card for the new customer and a card for the new item come first. Then a card shows the invoice, with its lines and total. Click Yes, go ahead on each card.
-6. Ask: *Who owes me money?* Acme Ltd owes 450.00.
+3. With a hosted model (the default), the first card asks whether you agree to use it: what you type and the parts of your books the model reads go to its provider. Read it and click Yes, go ahead if you agree. Your request then goes on in the same turn. If you decline, nothing is sent. Then the chat shows the set-up card with the company details. Read it and click Yes, go ahead. The company is set up.
+4. Ask: *Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour.* On new books, a card for the new customer and a card for the new item come first. Then a card shows the invoice, with its lines and total. Click Yes, go ahead on each card.
+5. Ask: *Who owes me money?* Acme Ltd owes 450.00.
 
 ## Back up and update
 
@@ -323,6 +456,14 @@ To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2,
 
 4. Start the books server again (step 5). If `chatside/` changed, build the chat program again (step 6).
 
+On SQLite books there is no `pg_dump` step. The update command makes its own dated backup beside the file before it rebuilds, and keeps the old file beside the new one (see "Or: one file for the books (SQLite)"). To copy the books by hand, stop the books server first, then copy the whole folder:
+
+```
+cp -Rp "$HOME/erpclaw-books" "$HOME/erpclaw-books-copy-$(date +%Y-%m-%d-%H%M%S)"
+```
+
+Copy the folder, not only `books.db`: after a stop that was cut short, the newest rows are still in `books.db-wal` beside it, and the attached files are in the folder too. Keep the files of a copy together. Keep the copy somewhere other than this machine, for example on a USB drive.
+
 ## When something goes wrong
 
 - **A command says `command not found`.** Open a new terminal window and try again: a window finds a new tool only after it opens. In the new window, run `cd erpclaw` first for the commands that this guide runs in the `erpclaw` folder. If `erpclaw` is still not found, run this line once, then open a new window. On a Mac: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`. On Ubuntu: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`.
@@ -336,7 +477,7 @@ To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2,
   import os
   from erpclaw_core import db, grants, setup
 
-  # The plugins' tables are part of the runtime role's rights.
+  # Load the apps so the grant policy includes tables such as sales_invoice and sales_invoice_line.
   setup.load_plugins()
   # As the owner, set the runtime role's rights back to exactly what it needs.
   with db.make_engine(os.environ["ERPCLAW_MIGRATION_URL"]).begin() as conn:
@@ -358,7 +499,7 @@ To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2,
 
 - Never put your books token or your model key in a file in your work folder, in a log or in the chat.
 - ERPClaw never updates itself. A new version comes only from a new build.
-- The browser plugin stays off, so the chat program can never click Yes on a card for you. Keep other opencode settings out of your work folder too: an `opencode.json` in a subfolder, an `opencode.json` inside a `.opencode` folder, or the `OPENCODE_CONFIG_CONTENT` variable could switch it back on.
+- With the settings in this guide, the browser plugin stays off, so the chat program cannot click Yes on a card for you. Keep other opencode settings out of your work folder too: an `opencode.json` in a subfolder, an `opencode.json` inside a `.opencode` folder, or the `OPENCODE_CONFIG_CONTENT` variable could switch it back on.
 - The chat program keeps its own settings in its own folder `erpclaw-chat` (for example `~/.config/erpclaw-chat`), never in opencode's.
 
 ## The tests
@@ -372,13 +513,15 @@ ERPCLAW_TEST_DB_PRIVATE=1 ERPCLAW_PG_TEST_URL=postgresql+psycopg://<a role that 
 
 Use a PostgreSQL server of its own for the tests: `ERPCLAW_TEST_DB_PRIVATE=1` says that the server belongs to this test run alone, and the tests refuse to start without it. The tests make and drop their own databases. The live chat tests need a built chat program and are skipped without one.
 
+The test run can also use file books. Set `ERPCLAW_SQLITE_TEST_URL` to a local test file instead, for example `ERPCLAW_SQLITE_TEST_URL=sqlite:////tmp/erpclaw_test.db`. Each test then works on a copy of a test file. Tests that need a database server are skipped there, each with its reason. A chosen set of tests is checked on file books. The whole test suite has not passed on file books, so a feature that no test there covers is unproven on file books.
+
 ## Why ERPClaw has its own engine
 
 ERPClaw v2 was a skill for general AI agents such as OpenClaw and Hermes. ERPClaw v3 has its own books server and its own chat program. We made this change for three reasons:
 
 - **The general agents held us back.** ERPClaw had to fit each agent's own setup and way of working. Now ERPClaw controls the whole path from your words to your books.
 - **Lighter models can do the work.** The model sees only the books' own actions, so smaller and cheaper models can keep the books. The default is Claude Haiku 5.5, and we also test ERPClaw with Gemma 4 31B, an open model.
-- **Focused, with fewer errors.** The model can read your books, but it cannot change them. Each change is a card that you check and approve on the books' own page.
+- **Focused, with fewer errors.** The model can read your books, but it cannot change them. Each change is a card that you check and approve on the books' own page, except routine entries within a posting limit that the owner set.
 
 ERPClaw v2, the OpenClaw skill, stays on the branch [`v2`](https://github.com/avansaber/erpclaw/tree/v2).
 

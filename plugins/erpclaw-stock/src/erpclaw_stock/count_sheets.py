@@ -1,17 +1,20 @@
 """A count entered against its plan; the differences post at book cost.
 
-A plan freezes what the books held. This write takes what was counted,
-compares it with what the books hold now in the plan's warehouse, and posts
-each difference at book cost, as a physical count does. A gain where the
-books hold none takes the line's rate. Lines of the plan that were not
-counted post nothing; the entry still closes the plan. When nothing differs,
-the card posts nothing and still closes the plan. The plan freezes the
-warehouse; where bins of the warehouse hold an item, a line names one bin,
-and the bin's quantity moves with the difference. A line of a lot, or the
-line with no lot of an item whose lots hold stock, still counts that stock
-in the warehouse; any other line counts the bin, whose quantity now is its
-books. Where such a line counts one bin while its plan line holds the whole
-warehouse, the card says how much of the plan's figure lies outside that bin.
+A plan freezes what the books held, one line for each place of an item. This
+write takes what was counted, compares it with what the books hold now in the
+plan's warehouse, and posts each difference at book cost, as a physical count
+does. Every line is read as the count reads it (`count_stock._read_count_lines`):
+where bins of the warehouse hold an item, a line names one bin, or the word for
+stock in no bin, and counts that place; a lot, and the stock outside lots,
+is counted in the whole warehouse and the named bin takes the difference. A
+gain is valued at the average cost before the count, and a gain where the
+books hold none takes the line's rate. Each line matches the plan's line of its
+place, or the plan's line for the whole warehouse. A plan line that froze the
+whole warehouse is never counted into one place: while other places hold the
+item, the count sheet counts each of them on its own line, else it is refused. Lines
+of the plan that were not counted post nothing, and the card names them; the
+entry still closes the plan. When nothing differs, the card posts nothing and
+still closes the plan.
 """
 from __future__ import annotations
 
@@ -34,19 +37,19 @@ from erpclaw_core.money import fmt_qty
 
 from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
-from .bin_rule import LineBin, at_bin, follow, line_bin
-from .count_plans import find_count_plan
-from .count_stock import check_bins_taken, count_loss, lot_in_bin_words, next_stock_count_number
+from .bins import UNASSIGNED, bin_quantities
+from .count_plans import FOLD_AFTER, FOLD_SHOW, OUTSIDE, WHOLE, find_count_plan, plan_place
+from .count_stock import (CountObservation, CountSaid, _note_rows, _read_count_lines, lot_in_bin_words,
+                          next_stock_count_number, place_label, write_count_lines)
 from .entry_posting import EntryPostingError, entry_posting_lines
-from .lots import lots_on_hand
 from .opening_stock import Number
-from .valuation import _rounded, receipt_value
 
 NAME = "record_count_sheet"
 VOUCHER = "stock_count"
 AREA = "stock_counts"
 PLACE = 30
 ZERO = Decimal(0)
+WHOLE_WAREHOUSE = "count_whole_warehouse"
 
 
 def _counted_sheet(value):
@@ -73,7 +76,8 @@ class CountSheetLine(Input):
     lot: str | None = Field(default=None, min_length=1, max_length=60)
     unit: str | None = Field(default=None, min_length=1, max_length=20)
     bin: str | None = Field(default=None, min_length=1, max_length=40,
-                            description="The bin counted, only if the owner named one.")
+                            description="The bin counted, only if the owner named one; unassigned for the stock "
+                                        "outside bins.")
     quantity: SheetCounted
     rate: Number | None = None
 
@@ -93,34 +97,12 @@ class RecordCountSheet(Input):
 
 
 @dataclass
-class SheetObservation:
-    number: int
-    item: dict
-    lot_id: str | None
-    lot_number: str | None
-    unit_name: str | None
-    pair: s.Pair
-    books_qty: Decimal
-    counted: Decimal
-    counted_unit_qty: Decimal | None
-    difference: Decimal
-    move: s.Move | None
-    rate_used: Decimal | None
-    supplied_rate: Decimal | None
-    planned_qty: Decimal | None
-    planned_seq: int | None
-    bin: LineBin | None = None  # the counted bin, None where the line counts the warehouse
-    warehouse_qty: Decimal | None = None  # the warehouse's books before the difference
-    outside_lots: bool = False  # the line counts the stock held outside any lot, as the plan's line with no lot
-
-
-@dataclass
 class SheetPlan:
     date: dt.date
     period: dict
     plan_row: dict
     warehouse: dict
-    observations: list[SheetObservation]
+    observations: list[CountObservation]
     moves: list[s.Move]
     accounts: dict[str, dict]
     lines: list[ledger.Line]
@@ -220,7 +202,7 @@ def _resolve_item(ctx: Ctx, line: CountSheetLine, index: int) -> tuple[dict, str
             raise Refusal(f"No barcode {said_scan} is in these books.", "scan_unknown",
                           field=f"lines.{index}.scan")
         item_full = dict(core)
-        if said_item is not None and masters._norm(said_item) != masters._norm(item_full["name"]):
+        if said_item is not None and masters.normalise_name(said_item) != masters.normalise_name(item_full["name"]):
             raise Refusal(f"The scan {said_scan} is the barcode of {item_full['name']}, "
                           f"not {said_item}.", "scan_mismatch", field=f"lines.{index}.item")
         coded_unit = row.get("unit")
@@ -278,7 +260,7 @@ def _adapt_resolved(ctx: Ctx, out, said_item: str | None, said_unit: str | None,
         raise Refusal(f"No barcode {said_scan} is in these books.", "scan_unknown",
                       field=f"lines.{index}.scan")
     item = masters.find_item(ctx, item_name)
-    if said_item is not None and masters._norm(said_item) != masters._norm(item["name"]):
+    if said_item is not None and masters.normalise_name(said_item) != masters.normalise_name(item["name"]):
         raise Refusal(f"The scan {said_scan} is the barcode of {item['name']}, "
                       f"not {said_item}.", "scan_mismatch", field=f"lines.{index}.item")
     if said_unit is not None and coded_unit is not None and said_unit != coded_unit:
@@ -305,9 +287,10 @@ def _lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str) -> dict[str, dict]:
     return out
 
 
-def _resolve_lot(ctx: Ctx, item: dict, said: str | None, index: int) -> tuple[str | None, str | None]:
+def _resolve_lot(ctx: Ctx, item: dict, said: str | None, index: int) -> dict | None:
+    """The lot row a line names, None where it names none."""
     if said is None or (isinstance(said, str) and said.strip() == ""):
-        return None, None
+        return None
     number = said.strip()
     lots = _lots_on_hand(ctx, item["id"], "")
     hit = lots.get(number.casefold())
@@ -319,12 +302,13 @@ def _resolve_lot(ctx: Ctx, item: dict, said: str | None, index: int) -> tuple[st
                           choices=[{"label": n, "ref": n} for n in names])
         raise Refusal(f"{number} is not a lot of {item['name']}.", "lot_unknown",
                       field=f"lines.{index}.lot")
-    return hit["id"], hit["number"]
+    return hit
 
 
-def _check_lot_tracked(ctx: Ctx, item: dict, lot_id: str | None, lot_number: str | None, index: int) -> None:
-    if lot_id is None:
+def _check_lot_tracked(ctx: Ctx, item: dict, lot: dict | None, index: int) -> None:
+    if lot is None:
         return
+    lot_number = lot["number"]
     tracked = item.get("lot_tracked")
     if tracked is None:
         table = _lot_table()
@@ -367,147 +351,96 @@ def _to_stock_qty(ctx: Ctx, item: dict, quantity: Decimal, unit: str | None, ind
                   field=f"lines.{index}.unit")
 
 
-def _serial_marked(item: dict) -> bool:
-    return bool(item.get("serial_tracked"))
+def _row_place(row: CountObservation) -> str:
+    """Where a sheet line counts, as a plan line's place reads (`plan_place`): a bin's id, the stock outside bins, or
+    the whole warehouse. A lot, and the stock outside lots, is counted in the whole warehouse."""
+    if row.item.get("lot_tracked") or (row.bin is None and not row.outside_bins):
+        return WHOLE
+    return row.bin.bin_id if row.bin is not None else OUTSIDE
 
 
-def _rate_question(item: dict, warehouse: dict, gain: Decimal, index: int) -> Refusal:
-    each = (item.get("unit") or "").casefold() == "each"
-    question = f"What did you pay for {'them' if each else 'it'} per {item['name'] if each else item['unit']}?"
-    return Refusal(f"{warehouse['name']} holds no {item['name']} on the books, so there is no cost to value the "
-                   f"{fmt_qty(gain)} found at. {question}", "rate_missing", field=f"lines.{index}.rate")
+def _plan_match(row: CountObservation, planned: list[dict]) -> dict | None:
+    """The plan line a sheet line matches: the one of the same item, lot and place, else the item's line for the
+    whole warehouse, as a plan made before the item was kept in bins holds it; None where the plan has neither."""
+    lot_id = row.lot["id"] if row.lot is not None else None
+    same = [cand for cand in planned if cand["item_id"] == row.item["id"] and (cand.get("lot_id") or None) == lot_id]
+    place = _row_place(row)
+    return (next((cand for cand in same if plan_place(cand) == place), None)
+            or next((cand for cand in same if plan_place(cand) == WHOLE), None))
 
 
-def _same_head(first: s.Pair, later: s.Pair) -> None:
-    if first.head != later.head:
-        raise Refusal("Stock changed while this count was being prepared; ask again.", "stale")
+def _joined(words: list[str]) -> str:
+    """Words joined with ", " and a final " and "."""
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
 
 
-def _count_one(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot_id: str | None,
-               counted_stock: Decimal, counted_unit: Decimal | None, rate: Decimal | None,
-               unit: str | None, number: int, when: dt.date, index: int, lock: bool,
-               bin_said: str | None = None, lot_number: str | None = None) -> SheetObservation:
-    """One sheet line in the plan's warehouse, with the physical count's math. A line with a lot counts that lot in
-    the warehouse: its books are what the lot holds there, and the difference moves that lot only. Bins hold the
-    item, not the lot, so where bins hold the item the named bin takes the difference. A line with no lot, for an
-    item tracked by lot, counts the stock held outside any lot, as the plan's line with no lot does: its books are
-    the warehouse less what the lots hold, and a loss leaves that stock, never a lot. Where its lots hold stock and
-    the line names a bin, the bin takes the difference, as for a lot. Any other line with a bin counts the bin: its
-    books are what the bin holds now. `pairs` carries the running pairs of the count's lines, so that each move of
-    one item takes the next entry number of that item's books; every line's books are the books before the count,
-    which the running pair's head still holds."""
-    pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
-    # the head is locked now, so the bins read below cannot move under this count
-    place = line_bin(ctx, item["id"], warehouse["id"], bin_said, required=True, into=True,
-                     field=f"lines.{index}.bin")
-    warehouse_qty = pair.head["qty"] if pair.head is not None else ZERO
-    outside_lots = False
-    held = ZERO
-    if lot_id is None and item.get("lot_tracked"):
-        held = sum((h.qty for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0), ZERO)
-    if lot_id is not None:
-        hands = lots_on_hand(ctx, item["id"], warehouse["id"])
-        books_qty = next((h.qty for h in hands if h.lot_id == lot_id and h.qty > 0), ZERO)
-    elif item.get("lot_tracked") and (place is None or held > 0):
-        books_qty = max(warehouse_qty - held, ZERO)
-        outside_lots = True
-    elif place is not None:
-        books_qty = place.qty
-    else:
-        books_qty = warehouse_qty
-    if _serial_marked(item):
-        if counted_stock != books_qty:
-            raise Refusal(f"{item['name']} is tracked by serial number: write off or receive each serial "
-                          "number instead.", "serial_count_unsupported", field=f"lines.{index}.quantity")
-        return SheetObservation(number, item, lot_id, None, unit, pair, books_qty, counted_stock,
-                                counted_unit, ZERO, None, None, rate, None, None, place, warehouse_qty,
-                                outside_lots)
-    difference = counted_stock - books_qty
-    move, rate_used = None, None
-    if difference < 0:
-        # a counted lot's loss leaves that lot as found, expired or not: a count is not a sale
-        move = count_loss(ctx, pair, -difference, number, lot_id, when, lock=lock,
-                          outside_lots=lot_id is None and bool(item.get("lot_tracked")))
-    elif difference > 0:
-        if pair.qty == 0:
-            if rate is None:
-                raise _rate_question(item, warehouse, difference, index)
-            rate_used = rate
-            if unit is not None and counted_unit is not None:
-                value = receipt_value(counted_unit, rate, ctx.currency)
-                if value == 0:
-                    raise Refusal(f"That count gain is worth less than {s.smallest_unit(ctx.currency)} "
-                                  "at book cost.", "receipt_below_minor_unit",
-                                  unit=s.smallest_unit(ctx.currency))
-                move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
-                if move.layer:
-                    move.merge_into = s._merge_target(pair, difference, value, lot_id)
-                s._apply(pair, move)
-            else:
-                move = s._receipt_move(ctx, item["id"], warehouse["id"], difference, rate_used,
-                                       when, lock=lock, pairs=pairs)
-                _same_head(pair, move.pair)
-                pair = move.pair
-                move.line_no = number
+def _refuse_whole_warehouse(ctx: Ctx, plan_row: dict, warehouse: dict, observations: list[CountObservation],
+                            matches: list[dict | None]) -> None:
+    """Refuse a sheet that counts a plan line for the whole warehouse into one place while the item is now held in
+    another, unless the count sheet counts every place that holds it now, each on its own line: the plan's figure takes
+    in every place, so one place counted against it would post a false difference. A lot's line, and the line of
+    the stock outside lots, count the whole warehouse, so they never meet this. The places are read under the head
+    locks the lines took."""
+    counted: dict[str, set[str]] = {}
+    for row in observations:
+        place = _row_place(row)
+        if place != WHOLE:
+            counted.setdefault(row.item["id"], set()).add(place)
+    for row, match in zip(observations, matches):
+        own = _row_place(row)
+        if own == WHOLE or match is None or plan_place(match) != WHOLE:
+            continue
+        found = bin_quantities(ctx, row.item["id"], warehouse["id"])
+        held = [p for p in found["bins"] if p["qty"] > 0]
+        rest = found["unassigned"]["qty"]
+        now = {p["bin"] for p in held} | ({OUTSIDE} if rest > 0 else set())
+        if not now - {own} or now <= counted[row.item["id"]]:
+            continue
+        item, unit = row.item["name"], row.item["unit"]
+        places = [f"bin {p['code']} ({fmt_qty(p['qty'])})" for p in held]
+        if rest > 0:
+            places.append(f"outside bins ({fmt_qty(rest)})")
+        planned = fmt_qty(match["expected_qty"])
+        raise Refusal(f"Plan {plan_row['number']} has one figure for {item} in all of {warehouse['name']}: "
+                      f"{planned} {unit}. {item} is now in {_joined(places)}. Count each of these places on its own "
+                      "line of this sheet.", WHOLE_WAREHOUSE, field=f"lines.{row.number - 1}.bin",
+                      plan=plan_row["number"], item=item, warehouse=warehouse["name"], planned=planned,
+                      places=[p["code"] for p in held] + ([UNASSIGNED] if rest > 0 else []))
+
+
+def _moved_words(observations: list[CountObservation], matches: list[dict | None]) -> list[str]:
+    """The card's words for each matched plan line whose books moved since the plan. A line for one place compares
+    the plan's figure with what that place holds now: a move between bins writes no entry, so only the figures can
+    tell. A line for the whole warehouse speaks when the pair took an entry since the plan, as plans did before
+    they knew bins, and gives the warehouse's books now where the count sheet counts it by place."""
+    words, said = [], set()
+    for row, match in zip(observations, matches):
+        if match is None or match["id"] in said:
+            continue
+        if plan_place(match) == WHOLE:
+            current = row.pair.head["last_seq"] if row.pair.head is not None else 0
+            if current == match["head_seq"]:
+                continue
+            by_place = row.lot is None and not row.outside_lots and (row.bin is not None or row.outside_bins)
+            books_now, label = (row.warehouse_qty if by_place else row.books_qty), row.item["name"]
         else:
-            value = _rounded(pair.value, difference, pair.qty, ctx.currency)
-            if value == 0:
-                raise Refusal(f"That count gain is worth less than {s.smallest_unit(ctx.currency)} at book cost.",
-                              "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
-            move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
-            if move.layer:
-                move.merge_into = s._merge_target(pair, difference, value, lot_id)
-            s._apply(pair, move)
-    _attach_lot_unit(move, lot_id, unit, counted_unit)
-    return SheetObservation(number, item, lot_id, None, unit, pair, books_qty, counted_stock,
-                            counted_unit, difference, move, rate_used, rate, None, None, place, warehouse_qty,
-                            outside_lots)
+            if row.books_qty == match["expected_qty"]:
+                continue
+            books_now, label = row.books_qty, match["label"]
+        said.add(match["id"])
+        words.append(f"{label} moved since the plan: planned {fmt_qty(match['expected_qty'])}, "
+                     f"books now {fmt_qty(books_now)}.")
+    return words
 
 
-def _attach_lot_unit(move: s.Move | None, lot_id: str | None, unit: str | None,
-                     unit_qty: Decimal | None) -> None:
-    if move is None:
-        return
-    fields = getattr(move, "__dataclass_fields__", {})
-    if lot_id is not None and "lot_id" in fields:
-        try:
-            move.lot_id = lot_id
-        except Exception:
-            pass
-    if unit is not None and "unit" in fields:
-        try:
-            move.unit = unit
-        except Exception:
-            pass
-    if unit_qty is not None and "unit_qty" in fields:
-        try:
-            move.unit_qty = unit_qty
-        except Exception:
-            pass
-
-
-def _lot_label(item_name: str, lot_number: str | None, place: LineBin | None = None) -> str:
-    if lot_number:
-        return at_bin(f"{item_name} lot {lot_number}", place)
-    return at_bin(item_name, place)
-
-
-def _bin_only_words(row: SheetObservation, planned: list[dict]) -> str | None:
-    """The card's words for a line that counts one bin while its plan line holds the whole warehouse: the plan froze
-    the warehouse, so its figure takes in the stock in other bins and in no bin, which the line does not count. None
-    for any other line: a line with no bin, a lot's line, the line of the stock outside lots, a line the plan does not
-    hold, a plan line that holds only the stock outside lots, and a bin that holds all the warehouse has."""
-    if row.bin is None or row.lot_id is not None or row.outside_lots or row.planned_qty is None:
-        return None
-    if any(cand.get("item_id") == row.item["id"] and cand.get("lot_id") for cand in planned):
-        return None  # the plan's line with no lot is then the stock outside lots, not the whole warehouse
-    rest = (row.warehouse_qty if row.warehouse_qty is not None else ZERO) - row.books_qty
-    if rest <= 0:
-        return None
-    verb = "is" if rest == 1 else "are"
-    return (f"This line counts bin {row.bin.code} only ({fmt_qty(row.books_qty)} on the books). The plan's "
-            f"{fmt_qty(row.planned_qty)} is the whole warehouse: {fmt_qty(rest)} {verb} in other bins or in no bin, "
-            "and this sheet does not count them.")
+def _not_counted_words(left: list[dict]) -> str:
+    """The card's words for the plan lines no sheet line counted, each named as the plan card names it. "{n} lines
+    not counted" comes first; a long list names the first lines and counts the rest."""
+    names = [line["label"] for line in left]
+    if len(names) > FOLD_AFTER:
+        names = [*names[:FOLD_SHOW], f"{len(names) - FOLD_SHOW} more"]
+    head = "1 line not counted" if len(left) == 1 else f"{len(left)} lines not counted"
+    return f"{head}: {_joined(names)}."
 
 
 def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetPlan:
@@ -521,11 +454,7 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
         raise Refusal(f"The count date {when.isoformat()} is before its plan's date "
                       f"{plan_date.isoformat()}.", "count_date_before_plan", field="date")
     period = ledger.open_period(ctx, when)
-    observations: list[SheetObservation] = []
-    moves: list[s.Move] = []
     accounts: dict[str, dict] = {}
-    seen: set[tuple[str, str | None]] = set()
-    pairs: dict = {}
     rows: set[tuple[str, str]] = {
         ("company", ctx.company_id),
         ("fiscal_year", period["fiscal_year_id"]),
@@ -538,78 +467,32 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
         for planned_line in planned:
             rows.add(("stock_count_line", planned_line["id"]))
     rows.add(("stock_warehouse", warehouse["id"]))
+    said: list[CountSaid] = []
     for index, line in enumerate(inp.lines):
         item, unit = _resolve_item(ctx, line, index)
         if item["kind"] != "stock":
             raise Refusal(f"{item['name']} is a service item, so it cannot have a stock count.",
                           "item_not_stock")
-        lot_id, lot_number = _resolve_lot(ctx, item, line.lot, index)
-        _check_lot_tracked(ctx, item, lot_id, lot_number, index)
-        key = (item["id"], lot_id)
-        if key in seen:
-            if lot_number is not None:
-                text = (f"{item['name']} lot {lot_number} appears twice in that count sheet; "
-                        "give one figure for it.")
-            else:
-                text = (f"{item['name']} appears twice in that count sheet; "
-                        "give one figure for it.")
-            if line.bin is not None:
-                text += " A sheet takes one bin of an item; count its other bins with a stock count."
-            raise Refusal(text, "count_duplicate")
-        seen.add(key)
+        lot = _resolve_lot(ctx, item, line.lot, index)
+        _check_lot_tracked(ctx, item, lot, index)
         counted_stock = _to_stock_qty(ctx, item, line.quantity, unit, index)
-        counted_unit = line.quantity if unit is not None else None
-        number = index + 1
-        row = _count_one(ctx, pairs, item, warehouse, lot_id, counted_stock, counted_unit,
-                         line.rate, unit, number, when, index, lock, bin_said=line.bin, lot_number=lot_number)
-        row.lot_number = lot_number
-        match = None
-        for cand in planned:
-            same_item = cand.get("item_id") == item["id"]
-            same_lot = (cand.get("lot_id") or None) == (lot_id or None)
-            if same_item and same_lot:
-                match = cand
-                break
-        if match is not None:
-            row.planned_qty = match.get("expected_qty")
-            row.planned_seq = match.get("head_seq")
-        observations.append(row)
-        rows.update({("item", item["id"]), ("stock_item", row.pair.item["id"]),
-                     ("stock_warehouse", warehouse["id"]), ("account", row.pair.account)})
-        if row.pair.head is not None:
-            rows.add(("stock_head", row.pair.head["id"]))
-        if row.bin is not None:
-            rows.update(row.bin.read_set)
+        said.append(CountSaid(index, item, warehouse, lot, counted_stock, line.rate, unit,
+                              line.quantity if unit is not None else None, line.bin))
+    observations = _read_count_lines(ctx, said, when, lock=lock, sheet=True)
+    matches = [_plan_match(row, planned) for row in observations]
+    _refuse_whole_warehouse(ctx, plan_row, warehouse, observations, matches)
+    moves: list[s.Move] = []
+    for row in observations:
+        _note_rows(rows, row)
         if row.move is not None:
             accounts[row.pair.account] = s._inventory_account_row(ctx, row.pair.account,
                                                                   warehouse["name"])
             moves.append(row.move)
-    check_bins_taken(ctx, observations)
-    warnings: list[str] = []
-    for row in observations:
-        if row.planned_qty is not None and row.planned_seq is not None:
-            current = row.pair.head["last_seq"] if row.pair.head is not None else 0
-            if current != row.planned_seq:
-                books_now = (row.books_qty if row.bin is None or row.lot_id is not None or row.outside_lots
-                             else row.warehouse_qty)
-                warnings.append(f"{row.item['name']} moved since the plan: planned "
-                                f"{fmt_qty(row.planned_qty)}, books now {fmt_qty(books_now)}.")
-        bin_only = _bin_only_words(row, planned)
-        if bin_only is not None:
-            warnings.append(bin_only)
-    matched = set()
-    for row in observations:
-        for cand in planned:
-            same_item = cand.get("item_id") == row.item["id"]
-            same_lot = (cand.get("lot_id") or None) == (row.lot_id or None)
-            if same_item and same_lot:
-                matched.add(cand["id"])
-                break
-    not_counted = len(planned) - len(matched)
-    if not_counted == 1:
-        warnings.append("1 line not counted")
-    elif not_counted > 1:
-        warnings.append(f"{not_counted} lines not counted")
+    warnings = _moved_words(observations, matches)
+    matched = {match["id"] for match in matches if match is not None}
+    left = [line for line in planned if line["id"] not in matched]
+    if left:
+        warnings.append(_not_counted_words(left))
     gross = sum((mv.value for mv in moves), ZERO)
     gains = sum((mv.value for mv in moves if mv.direction == "in"), ZERO)
     losses = sum((mv.value for mv in moves if mv.direction == "out"), ZERO)
@@ -639,11 +522,17 @@ def plan_sheet(ctx: Ctx, inp: RecordCountSheet, *, lock: bool = False) -> SheetP
             m.account_map.c.account_id.in_(ids)
         )).scalars())
     return SheetPlan(when, dict(period), plan_row, warehouse, observations, moves, accounts,
-                     lines, sorted(rows), mode, external, codes, warnings, not_counted, gross, net)
+                     lines, sorted(rows), mode, external, codes, warnings, len(left), gross, net)
 
 
 def _quantity_text(value: Decimal) -> str:
     return fmt_qty(value)
+
+
+def _row_label(row: CountObservation) -> str:
+    """A sheet line's card label: the item, its lot, and its place ("Gizmo lot L1 @ B-01", "Gizmo @ unassigned")."""
+    label = row.item["name"] if row.lot is None else f"{row.item['name']} lot {row.lot['number']}"
+    return place_label(label, row)
 
 
 def _record_quantities(sh: Shown, books: Decimal, counted: Decimal, difference: Decimal) -> None:
@@ -653,11 +542,11 @@ def _record_quantities(sh: Shown, books: Decimal, counted: Decimal, difference: 
     sh.quantity(difference)
 
 
-def _cost_words(row: SheetObservation, currency: str, sh: Shown) -> str:
+def _cost_words(row: CountObservation, currency: str, sh: Shown) -> str:
     if row.move is None:
         return ""
     if row.rate_used is not None:
-        unit = row.unit_name or row.item.get("unit") or ""
+        unit = row.unit or row.item.get("unit") or ""
         return f" at owner cost {sh.unit_price(row.rate_used)} {currency} per {unit}".rstrip()
     if row.difference > 0:
         return "; average cost on hand"
@@ -665,11 +554,11 @@ def _cost_words(row: SheetObservation, currency: str, sh: Shown) -> str:
     return "; FIFO cost" if method == "fifo" else "; moving-average cost"
 
 
-def _difference_words(row: SheetObservation, currency: str, sh: Shown) -> str:
+def _difference_words(row: CountObservation, currency: str, sh: Shown) -> str:
     if row.move is None:
         return ""
     if row.rate_used is not None:
-        unit = row.unit_name or row.item.get("unit") or ""
+        unit = row.unit or row.item.get("unit") or ""
         return f" at owner cost {sh.unit_price(row.rate_used)} {currency} per {unit}".rstrip()
     if row.difference > 0:
         return " at average cost on hand"
@@ -692,15 +581,15 @@ def preview_sheet(ctx: Ctx, inp: RecordCountSheet) -> Preview:
     matched = [row for row in plan.observations if row.move is None]
     shown = [row for row in plan.observations if row.move is not None] if fold else plan.observations
     for row in shown:
-        label = _lot_label(row.item["name"], row.lot_number, row.bin)
+        label = _row_label(row)
         books_text = _quantity_text(row.books_qty)
         counted_text = _quantity_text(row.counted)
         diff_text = _quantity_text(row.difference)
         _record_quantities(sh, row.books_qty, row.counted, row.difference)
         text = (f"books {books_text}, counted {counted_text}, difference {diff_text} "
                 f"{row.item.get('unit')}")
-        if row.unit_name is not None and row.counted_unit_qty is not None:
-            text += f" (counted {_quantity_text(row.counted_unit_qty)} {row.unit_name})"
+        if row.unit is not None and row.unit_qty is not None:
+            text += f" (counted {_quantity_text(row.unit_qty)} {row.unit})"
         if row.move is None:
             text += "; no adjustment"
         else:
@@ -709,8 +598,8 @@ def preview_sheet(ctx: Ctx, inp: RecordCountSheet) -> Preview:
             if row.supplied_rate is not None and row.rate_used is None:
                 text += "; the supplied rate is not used for this adjustment"
         sh.line(label, text)
-        if row.lot_number is not None and row.bin is not None:
-            sh.line(f"Bin {row.bin.code}", lot_in_bin_words(row.lot_number, row.counted, plan.warehouse["name"],
+        if row.lot is not None and row.bin is not None:
+            sh.line(f"Bin {row.bin.code}", lot_in_bin_words(row.lot["number"], row.counted, plan.warehouse["name"],
                                                             row.bin.code, row.difference))
     if fold and matched:
         if len(matched) == 1:
@@ -720,7 +609,7 @@ def preview_sheet(ctx: Ctx, inp: RecordCountSheet) -> Preview:
     for row in plan.observations:
         if row.move is None:
             continue
-        label = f"Difference {_lot_label(row.item['name'], row.lot_number, row.bin)}"
+        label = f"Difference {_row_label(row)}"
         text = f"{sh.amount(row.move.value)} {ctx.currency}{_difference_words(row, ctx.currency, sh)}"
         sh.line(label, text)
     if plan.moves:
@@ -768,28 +657,7 @@ def commit_sheet(ctx: Ctx, inp: RecordCountSheet, key: str) -> Result:
     if _has_column(t.voucher, "count_plan_id"):
         values["count_plan_id"] = plan.plan_row["id"]
     ctx.conn.execute(t.voucher.insert().values(**values))
-    for row in plan.observations:
-        if row.move is None:
-            continue
-        mv = row.move
-        line_values: dict = dict(id=new_id(), company_id=ctx.company_id, voucher_id=voucher_id,
-                                 line_no=row.number, item_id=row.item["id"],
-                                 warehouse_id=row.pair.wh["id"], currency=ctx.currency,
-                                 qty_moved=s.qty_text(mv.qty), counted_qty=s.qty_text(row.counted),
-                                 books_qty=s.qty_text(row.books_qty),
-                                 rate=s.qty_text(row.rate_used) if row.rate_used is not None else None,
-                                 direction=mv.direction, value=mv.value)
-        if _has_column(t.voucher_line, "lot_id"):
-            line_values["lot_id"] = row.lot_id
-        if _has_column(t.voucher_line, "unit"):
-            line_values["unit"] = row.unit_name
-        if _has_column(t.voucher_line, "unit_qty"):
-            line_values["unit_qty"] = s.qty_text(row.counted_unit_qty) if row.counted_unit_qty is not None else None
-        if row.bin is not None:
-            line_values["bin_id"] = row.bin.bin_id
-        ctx.conn.execute(t.voucher_line.insert().values(**line_values))
-        s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
-        follow(ctx, row.item["id"], row.pair.wh["id"], row.bin, row.difference)
+    write_count_lines(ctx, voucher_id, plan.observations, plan.date)
     if plan.lines:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.lines, operation_key=key)
     sh = Shown(ctx.currency)
@@ -834,7 +702,7 @@ CONTRACT = WriteContract(NAME, "stock", "write",
     "Record what was counted against a count plan (a `CP` number); the differences post at book cost.",
     RecordCountSheet, preview=preview_sheet, commit=commit_sheet,
     find_by_operation_key=find_sheet, read_set=sheet_read_set, planned=None,
-    amounts=("value",), moves_money=True)
+    amounts=("value",), moves_money=True, policy_class="routine")
 
 CONTRACTS = [CONTRACT]
 

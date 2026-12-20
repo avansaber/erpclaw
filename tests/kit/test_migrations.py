@@ -19,6 +19,7 @@ def test_check_3_lists_every_plugin_with_a_branch():
 
 
 @pytest.mark.parametrize("name", BRANCHES)
+@pytest.mark.postgres_only('migration history')
 def test_check_3_passes_for_a_branch(engine, name):
     target = Target(plugin=REGISTRY.plugins[name], scenarios={}, upgrades=[], loaded_alone=False)
     assert check_migrations.run(target, engine) == []

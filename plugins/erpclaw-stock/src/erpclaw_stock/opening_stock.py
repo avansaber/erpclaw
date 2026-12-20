@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from erpclaw_core import integration, ledger, masters, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, Input, Preview, Result, ServiceModel, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, ServiceModel, Shown, WriteContract
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.numbering import next_number
 from erpclaw_core.previews import CardRow, PostingLine, PreviewBase
@@ -114,7 +114,7 @@ def _books_start(ctx: Ctx) -> tuple[dict, dict]:
 def _warehouse(ctx: Ctx, said: str) -> dict:
     # Core's existing raw/exact/ambiguous/near-name rules, without choosing a
     # partial name or silently using the item's/company's default warehouse.
-    return masters._match(s.warehouses(ctx), said, "warehouse")
+    return masters.match(s.warehouses(ctx), said, "warehouse")
 
 
 def _never_moved(ctx: Ctx, item: dict, wh: dict, *, lock: bool) -> None:
@@ -216,7 +216,7 @@ def preview_opening(ctx: Ctx, inp: RecordOpeningStock) -> Preview:
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set,
         "moves": [(mv.pair.item["id"], mv.pair.wh["id"], mv.pair.item["method"],
                    str(mv.qty), str(mv.value)) for mv in plan.moves]}, sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    return Preview(card, token, needs=ApprovalNeeds(amount=total))
 
 
 def opening_read_set(ctx: Ctx, inp: RecordOpeningStock) -> list[tuple[str, str]]:
@@ -412,4 +412,4 @@ def make_opening_stock(ctx: Ctx, inp: OpeningFileInput) -> dict:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Record the goods held when these books began, at the owner's cost.",
     RecordOpeningStock, preview=preview_opening, commit=commit_opening, find_by_operation_key=find_opening,
-    read_set=opening_read_set, planned=None, amounts=("value",), moves_money=True)
+    read_set=opening_read_set, planned=None, amounts=("value",), moves_money=True, policy_class="routine")

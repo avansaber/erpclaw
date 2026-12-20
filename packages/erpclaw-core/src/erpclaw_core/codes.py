@@ -9,9 +9,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from . import models as m
+from . import dialect, models as m
 from .common import Ctx, Refusal
 from .ledger import _for_update
 
@@ -60,7 +59,7 @@ def next_code(ctx: Ctx, series: str, taken: Callable[[str], bool]) -> str:
     ns = m.number_series
     key = (ns.c.company_id == ctx.company_id) & (ns.c.series == series) & (ns.c.fiscal_year == 0)
     first = dict(company_id=ctx.company_id, series=series, fiscal_year=0, next_value=1)
-    ctx.conn.execute(pg_insert(ns).values(**first).on_conflict_do_nothing())
+    ctx.conn.execute(dialect.insert_on_conflict_do_nothing(ctx, ns).values(**first))
     value = ctx.conn.execute(_for_update(ctx, select(ns.c.next_value).where(key))).scalar_one()
     while taken(_code(series, value)):
         value += 1

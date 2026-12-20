@@ -38,12 +38,15 @@ def run_slots(fx, engine):
 
 def run_loader(fx, engine):
     extra = [plug(p["name"], slots={s: (lambda *a: None) for s in p["slots"]}) for p in fx["plugins"]]
-    load = lambda: Registry().fill(loaded_without_mailers() + extra)  # noqa: E731
+    registry = Registry()
+    load = lambda: registry.fill(loaded_without_mailers() + extra)  # noqa: E731
     if "refused" in fx["expect"]:
         with pytest.raises(PluginRefused, match=fx["expect"]["refused"]):
             load()
     else:
         load()
+        for slot, names in fx["expect"].get("fills", {}).items():
+            assert [n for n in registry.slots[slot] if n in names] == names
 
 
 def run_send(fx, engine, monkeypatch):

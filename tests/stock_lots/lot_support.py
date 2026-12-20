@@ -9,6 +9,8 @@ from decimal import Decimal
 
 from sqlalchemy import text
 
+from conftest import IS_SQLITE_RUN, add_missing_columns, empty_books, holds_a_company
+
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -22,16 +24,16 @@ DAY = date(2026, 11, 15)
 
 def setup_schema(engine) -> None:
     with engine.begin() as conn:
-        conn.execute(text(
-            "ALTER TABLE item ADD COLUMN IF NOT EXISTS lot_tracked BOOLEAN NOT NULL DEFAULT false"))
-        conn.execute(text(
-            "ALTER TABLE item ADD COLUMN IF NOT EXISTS lot_required_on VARCHAR(8) NOT NULL DEFAULT 'none'"))
-        conn.execute(text("ALTER TABLE item ADD COLUMN IF NOT EXISTS shelf_life_days INTEGER"))
-        conn.execute(text("ALTER TABLE item ADD COLUMN IF NOT EXISTS min_shelf_life_days INTEGER"))
-        conn.execute(text("ALTER TABLE stock_ledger_entry ADD COLUMN IF NOT EXISTS lot_id VARCHAR(36)"))
-        conn.execute(text("ALTER TABLE stock_ledger_entry ADD COLUMN IF NOT EXISTS unit VARCHAR(20)"))
-        conn.execute(text("ALTER TABLE stock_ledger_entry ADD COLUMN IF NOT EXISTS unit_qty VARCHAR(40)"))
-        conn.execute(text("ALTER TABLE stock_layer ADD COLUMN IF NOT EXISTS lot_id VARCHAR(36)"))
+        add_missing_columns(conn, [
+            ("item", "lot_tracked", "BOOLEAN NOT NULL DEFAULT false"),
+            ("item", "lot_required_on", "VARCHAR(8) NOT NULL DEFAULT 'none'"),
+            ("item", "shelf_life_days", "INTEGER"),
+            ("item", "min_shelf_life_days", "INTEGER"),
+            ("stock_ledger_entry", "lot_id", "VARCHAR(36)"),
+            ("stock_ledger_entry", "unit", "VARCHAR(20)"),
+            ("stock_ledger_entry", "unit_qty", "VARCHAR(40)"),
+            ("stock_layer", "lot_id", "VARCHAR(36)"),
+        ])
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS stock_lot (
                 id VARCHAR(36) PRIMARY KEY,
@@ -60,6 +62,8 @@ def setup_schema(engine) -> None:
 
 
 def make_books(engine, currency: str = "USD", method: str = "fifo"):
+    if IS_SQLITE_RUN and holds_a_company(engine):
+        engine = empty_books()
     company = create_company(engine, f"Lot Co {new_id()[:8]}", currency)
     with engine.begin() as conn:
         ctx = company_ctx(conn, company_id=company)

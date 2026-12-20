@@ -4,13 +4,12 @@ Split out of `core_contracts.py`: the company actions live here, following the
 `dimension_contracts.py` pattern. `core_contracts.py` re-exports every moved name, so no import
 elsewhere changes. This module imports nothing from `core_contracts` at load: the owner wording
 (`say`), the posted-nothing line and the e-mail shape are read lazily inside functions, and the
-`_token`, `_committed` and `resolution_field` copies below are identical to core's.
+`_committed` and `resolution_field` copies below are identical to core's.
 """
 from __future__ import annotations
 
 import calendar
 import datetime as dt
-import hashlib
 import json
 import os
 from typing import Annotated, Literal
@@ -20,10 +19,10 @@ from sqlalchemy import func, select
 
 from . import models as m
 from .common import Ctx, Refusal, audit, company_today, validate_time_zone
-from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from .periods import fiscal_year_bounds, fiscal_year_of
 from .plugin_switch import _check_can_enable
-from .plugins import call_service, enable_plugin
+from .plugins import enable_plugin, pack_for_country, seed_country_pack
 from .setup import CHART, insert_standard_leaves, open_year
 
 
@@ -35,9 +34,6 @@ def resolution_field(kind: str, **how) -> dict:
 # Keep existing core declarations compatible; plugins use the public name.
 _mark = resolution_field
 
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -174,8 +170,9 @@ def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
     from .core_contracts import NOTHING_POSTED
 
     name, code, month, order, zone, books_start, years, country = _setup_plan(ctx, inp)
-    if country == "US":
-        _check_can_enable(ctx.conn, "usa")
+    pack = pack_for_country(country)
+    if pack is not None:
+        _check_can_enable(ctx.conn, pack)
     account_count = ctx.conn.execute(select(func.count()).select_from(m.account).where(
         m.account.c.company_id == ctx.company_id)).scalar_one()
     # the card's Company line and currency are the books being set up (approvals._preview reads them from ctx)
@@ -186,7 +183,7 @@ def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
     currency_name = ctx.conn.execute(select(m.currency.c.name).where(m.currency.c.code == code)).scalar_one()
     sh.line("Currency", f"{currency_name} ({code}). This can't be changed after your first posting.")
     sh.line("Country", country or "not given")
-    if country == "US":
+    if pack is not None:
         sh.line("Chart", "US chart: about 60 accounts")
         sh.line("Tax", "Checked state rates are seeded; unchecked rates wait for a hand check")
     sh.line("Financial year", _year_text(month))
@@ -195,7 +192,7 @@ def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
     sh.line("Dates", DATE_ORDER_LINE[order])
     sh.line("Time zone", zone)
     # the chart the commit will lay, not the 6 pending groups: every row of the standard chart, about 60 for the US one
-    chart_count = "about 60" if country == "US" else str(len(CHART))
+    chart_count = "about 60" if pack is not None else str(len(CHART))
     sh.book(f"Your chart of accounts: {chart_count} accounts for a small business (bank, receivables, sales, cost of "
             "goods, and the rest); more are added when you need them.")
     sh.book(NOTHING_POSTED)
@@ -212,8 +209,8 @@ def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
         sh.filled("books_start", books_start.isoformat(), "today",
                   f"{books_start.isoformat()}: you did not send books_start, so today is used.")
     sh.title("Set up your books")
-    return Preview(sh.card(), _token(ctx.company_id, name, code, month, order, zone, books_start.isoformat(),
-                                     *years, "account_count", account_count, "country", country or "none"))
+    return Preview(sh.card(), state_token(ctx.company_id, name, code, month, order, zone, books_start.isoformat(),
+                                          *years, "account_count", account_count, "country", country or "none"))
 
 
 def read_set_set_up(ctx: Ctx, inp: SetUpCompany) -> list[tuple[str, str]]:
@@ -230,9 +227,10 @@ def commit_set_up(ctx: Ctx, inp: SetUpCompany, key: str) -> Result:
         raise Refusal(SET_UP_ALREADY, "books_ready")
     for fy in years:
         open_year(ctx.conn, ctx.company_id, fy, month)
-    if country == "US":
-        enable_plugin(ctx.conn, "usa")
-        call_service(ctx, "core", "usa.seed_us_books", {})
+    pack = pack_for_country(country)
+    if pack is not None:
+        enable_plugin(ctx.conn, pack)
+        seed_country_pack(ctx, pack)
     else:
         insert_standard_leaves(ctx.conn, ctx.company_id)
     audit(ctx, SETUP, "company", ctx.company_id, detail={"name": name, "currency": code, "fiscal_year_start_month": month,
@@ -322,7 +320,7 @@ def preview_company_profile(ctx: Ctx, inp: SetCompanyProfile) -> Preview:
     sh.line("Tax number", resolved["tax_number"] or "not given")
     sh.book(NOTHING_POSTED)
     sh.title("Set the company profile")
-    return Preview(sh.card(), _token(ctx.company_id, *(resolved[column] for column in PROFILE_COLUMNS)))
+    return Preview(sh.card(), state_token(ctx.company_id, *(resolved[column] for column in PROFILE_COLUMNS)))
 
 
 def read_set_company_profile(ctx: Ctx, inp: SetCompanyProfile) -> list[tuple[str, str]]:
@@ -384,7 +382,7 @@ SET_UP_COMPANY = WriteContract(SETUP, "core", "write",
               SetUpCompany, preview=preview_set_up, commit=commit_set_up,
               find_by_operation_key=_committed, read_set=read_set_set_up,
               plain="set up your books", planned_name="setting up your books", moves_money=False,
-              no_date_reason={"en": "setting up your books posts nothing."})
+              no_date_reason={"en": "setting up your books posts nothing."}, policy_class="ask")
 
 
 SET_COMPANY_PROFILE = WriteContract("set_company_profile", "core", "write",
@@ -394,4 +392,4 @@ SET_COMPANY_PROFILE = WriteContract("set_company_profile", "core", "write",
               find_by_operation_key=_committed, read_set=read_set_company_profile,
               plain="set the company profile", planned_name="setting the company profile",
               moves_money=False,
-              no_date_reason={"en": "setting the company profile posts nothing."})
+              no_date_reason={"en": "setting the company profile posts nothing."}, policy_class="ask")

@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-budgets"
+version = "0.0.2"
+description = "ERPClaw Budgets app for monthly expense budgets"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+budgets = "erpclaw_budgets:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

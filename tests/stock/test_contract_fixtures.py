@@ -15,6 +15,11 @@ from erpclaw_stock import tables as t
 
 from stock_fixtures import Books, FixtureError, all_cases, consumer, load, load_text
 from service_plugins import install  # tests/ is on the path
+from conftest import IS_SQLITE_RUN, empty_books
+
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
 
 WRITES = {"issue", "return_in", "reverse_movements"}
 FIELDS = ("item", "warehouse", "direction", "qty", "value", "qty_after", "value_after")
@@ -22,6 +27,10 @@ FIELDS = ("item", "warehouse", "direction", "qty", "value", "qty_after", "value_
 
 @pytest.fixture
 def stock_consumer(engine, monkeypatch):
+    if IS_SQLITE_RUN:  # fresh books: schema, the caller's company, then the install below
+        engine = empty_books()
+        create_all(engine)
+        create_company(engine, "Stock fixture contract", "USD")
     install(monkeypatch, engine, consumer())  # registered and enabled in the books: its card's commit calls stock
 
 
@@ -58,7 +67,11 @@ def _verify(books: Books) -> None:
         assert stock.verify_stock(books.ctx(conn)) == []
 
 
-@pytest.mark.parametrize("path", all_cases(), ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", [
+    pytest.param(p, marks=pytest.mark.postgres_only(
+        "the shared planted-consumer books hold a USD company"))
+    if p.stem in ("currency_scale_jpy", "currency_scale_kwd") else p
+    for p in all_cases()], ids=lambda p: p.stem)
 def test_every_fixture_against_the_producer(engine, stock_consumer, path):
     case = load(path)
     if case["service"] == "receive_stock":

@@ -41,6 +41,7 @@ def test_branch_base_lists_four_tables():
     assert [s.module.creates for s in scripts[:-1]] == [(), (), (), ()]
 
 
+@pytest.mark.postgres_only("migration history")
 def test_migration_on_empty_books_makes_four_tables():
     from erpclaw_core.migrate import upgrade
     from pay_support import upgrade_payments

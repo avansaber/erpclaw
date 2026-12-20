@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import json
-import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -29,6 +29,21 @@ STATE_TABLE = "fetchprobe_state"
 FETCHPROBE_BRANCH = Path(__file__).parent / "fetchprobe_branch"
 
 Modes = Literal["stage", "writes_books", "slow"]
+
+
+class FakeClock:
+    """The clock of a run's deadline, for a test that puts it in `outside_runs._clock`: it stands still until a
+    stand-in call says that call took time, so the machine's load cannot move the deadline."""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
 
 _STATE: Table | None = None  # the connector's state table, while the fixture holds it
 
@@ -206,9 +221,10 @@ def _stage_row(ctx: Ctx, staged: str) -> None:
                                            resource="pages", cursor=None, checked_at=None, staged=staged))
 
 
-def _poll_run(ctx: Ctx, inp: ProbeEmpty, mode: Modes) -> Result:
+def _poll_run(ctx: Ctx, inp: ProbeEmpty, mode: Modes, slow_call: Callable[[], None] | None = None) -> Result:
     """Fetch each page in turn, stage its rows, and keep the cursor; on a spent budget or a passed deadline,
-    save the cursor and end, so the next run goes on from it."""
+    save the cursor and end, so the next run goes on from it. `slow_call` runs once, after the first call
+    answered: the time that call took."""
     if mode == "writes_books":
         from sqlalchemy import insert as _insert
 
@@ -231,9 +247,9 @@ def _poll_run(ctx: Ctx, inp: ProbeEmpty, mode: Modes) -> Result:
                     _write_cursor(ctx, cursor, complete=False)
                     break
                 raise
-            if mode == "slow" and first:
+            if slow_call is not None and first:
                 first = False
-                time.sleep(1.1)
+                slow_call()
             data = fetched.data if isinstance(fetched.data, dict) else {}
             items = data.get("items")
             if not isinstance(items, list):
@@ -258,10 +274,20 @@ FETCHPROBE_DUE_WORK = [DueWork(service="probe_tally", batches=[]),
                        DueWork(service="probe_live", batches=[])]
 
 
-def fetchprobe_plugin(calls: int = 20, seconds: int = 60, mode: Modes = "stage"):
-    """The planted connector: a poll that stages findings, a local count, and a read that calls out."""
+def fetchprobe_plugin(calls: int = 20, seconds: int = 60, mode: Modes = "stage",
+                      clock: FakeClock | None = None):
+    """The planted connector: a poll that stages findings, a local count, and a read that calls out.
+
+    In the "slow" mode the first call takes the run's whole time and a little more, on `clock` (the fake
+    clock the test put in `outside_runs._clock`): the deadline passes there and nowhere else."""
+    slow_call = None
+    if mode == "slow":
+        if clock is None:
+            raise ValueError("the slow mode takes its time on a fake clock: pass clock=")
+        slow_call = lambda: clock.advance(seconds + 0.1)  # noqa: E731
+
     def run_probe(ctx: Ctx, inp: ProbeEmpty) -> Result:
-        return _poll_run(ctx, inp, mode)
+        return _poll_run(ctx, inp, mode, slow_call)
 
     contract = Contract("fetch_probe", FETCHPROBE, "read",
                         "Check the provider for new findings and stage them.", ProbeEmpty,

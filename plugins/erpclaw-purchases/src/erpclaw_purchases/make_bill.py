@@ -140,7 +140,7 @@ def _taken(ctx: Ctx, supplier: dict, old_number: str) -> None:
 
 def _request(ctx: Ctx, inp: MakeBillIn, maker: str | None) -> bills.BillRequest:
     """The bill request for these inputs, after every refusal of its mode."""
-    supplier = payables._supplier(ctx, inp.supplier_id)
+    supplier = payables.supplier(ctx, inp.supplier_id)
     _check_dimensions(inp)
     reference = inp.reference.strip() if inp.reference and inp.reference.strip() else None
     if inp.opening is None:

@@ -13,17 +13,16 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import cast, select
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import select
 
-from erpclaw_core import dimensions, ledger
+from erpclaw_core import dialect, dimensions, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Shown
-from erpclaw_core.masters import _norm
+from erpclaw_core.masters import normalise_name
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, share_of, to_decimal
 from erpclaw_core.numbering import next_number
-from erpclaw_core.plugins import call_service, enabled_plugins
+from erpclaw_core.plugins import call_service, is_enabled
 
 from . import tables as t
 from .service import (AR, SALES, invoice_lines, live_allocations, next_credit_note_number, note_standing,
@@ -53,7 +52,7 @@ def planned_stock() -> Refusal:
 
 
 def stock_on(ctx: Ctx) -> bool:
-    return "stock" in enabled_plugins(ctx.conn)
+    return is_enabled(ctx.conn, "stock")
 
 
 def is_stock(item: dict) -> bool:
@@ -186,7 +185,7 @@ def short(item: dict, whs: list[dict], qty: Decimal, needs: str) -> Refusal:
 def named_warehouse(ctx: Ctx, item: dict, said: str) -> dict:
     """The warehouse the owner named, by name among the item's warehouses; another name is the warehouse question."""
     whs = holdings(ctx, item)
-    hit = [w for w in whs if _norm(w["name"]) == _norm(said)]
+    hit = [w for w in whs if normalise_name(w["name"]) == normalise_name(said)]
     if hit:
         return hit[0]
     labels, choices = warehouse_choices(whs)
@@ -304,7 +303,7 @@ def _pre_move_bills(ctx: Ctx, *, invoice_line_ids: list[str] | None = None,
     if invoice_line_ids is not None:
         q = q.where(a.c.document_id.in_(invoice_line_ids))
     if order_line_ids is not None:
-        q = q.where(cast(a.c.detail, JSONB)["order_line"].astext.in_(order_line_ids))
+        q = q.where(dialect.json_text_in(ctx, a.c.detail, "order_line", order_line_ids))
     out = []
     for r in ctx.conn.execute(q.order_by(a.c.at, a.c.id)):
         detail = json.loads(r.detail)
@@ -672,8 +671,9 @@ def order_invoice_discount(ctx: Ctx, order: dict, percent, amount,
 @dataclass
 class PickedDelivery:
     """The confirmed pick list a delivery carries: its id, number and warehouse; where each part of the delivery was
-    picked (bin, lot, serial and quantity), for the card; each bin the delivery lowers, with the quantity; and the
-    rows its card binds (the pick and its lines, and each bin's stock)."""
+    picked (bin, lot, serial and quantity), for the card and for the bins each part's entry leaves; each bin the
+    delivery lowers, with the quantity; and the rows its card binds (the pick and its lines, and each bin's
+    stock)."""
     pick: str
     number: str
     warehouse: str
@@ -738,7 +738,7 @@ def warehouse_service(ctx: Ctx, service: str, **inp) -> dict:
         return call_service(ctx, "sales", f"warehouse.{service}", inp)
     except Refusal as r:
         if r.code == "plugin_not_enabled":
-            raise Refusal("Delivering against a pick list needs the warehouse plugin, which is not switched on in "
+            raise Refusal("Delivering against a pick list needs the warehouse app, which is not switched on in "
                           "these books; deliver without the pick.", "pick_not_available") from None
         raise
 
@@ -761,11 +761,11 @@ def _match_pick(number: str, warehouse_name: str, parts: list[dict],
         if not mine:
             raise Refusal(f"Pick list {number} holds no {item['name']}.", "pick_mismatch", item=item["name"],
                           field=f"items.{k}.item")
-        if wh and _norm(wh) != _norm(warehouse_name):
+        if wh and normalise_name(wh) != normalise_name(warehouse_name):
             raise Refusal(f"Pick list {number} was picked in {warehouse_name}, not {wh}.", "pick_mismatch",
                           field=f"items.{k}.warehouse")
         for name in ("lot", "serial"):
-            if fields.get(name) and not any(p[name] and _norm(p[name]) == _norm(fields[name]) for p in mine):
+            if fields.get(name) and not any(p[name] and normalise_name(p[name]) == normalise_name(fields[name]) for p in mine):
                 raise Refusal(f"Pick list {number} holds no {item['name']} with {name} {fields[name]}.",
                               "pick_mismatch", field=f"items.{k}.{name}")
         said[item["id"]] = said.get(item["id"], ZERO) + qty
@@ -804,8 +804,8 @@ def plan_picked_delivery(ctx: Ctx, order: dict, pick_said: str,
             "line": oline, "item": items[pl["item"]], "qty": ZERO, "lot": pl["lot_number"], "serial": pl["serial"],
             "places": []})
         part["qty"] += qty
-        part["places"].append({"code": pl["bin_code"] if pl["bin"] else None, "lot": pl["lot_number"],
-                               "serial": pl["serial"], "qty": qty})
+        part["places"].append({"code": pl["bin_code"] if pl["bin"] else None, "bin": pl["bin"] or None,
+                               "lot": pl["lot_number"], "serial": pl["serial"], "qty": qty})
         left[pl["order_line"]] -= qty
         if left[pl["order_line"]] < 0:
             item = items[pl["item"]]
@@ -834,7 +834,8 @@ def plan_picked_delivery(ctx: Ctx, order: dict, pick_said: str,
 def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
     """The delivery, its stock issued and its cost posted (cost of goods sold against inventory, nothing else), and
     the order's status. The number first, then the chain head, then the stock rows: the engine's one lock order. A
-    delivery that carries a pick also lowers each picked bin and marks the pick done, in the same commit, so a
+    delivery that carries a pick also lowers each picked bin, once for each part and bin and naming the part's
+    entry, so stock records where the entry's goods left; and it marks the pick done, in the same commit, so a
     failure anywhere leaves nothing written."""
     number = next_number(ctx, "DN", plan.when)
     ledger.lock_chain(ctx)
@@ -849,9 +850,14 @@ def deliver(ctx: Ctx, plan: DeliveryPlan, operation_key: str | None) -> dict:
                            use_expired_lot=i.use_expired_lot, reservation=i.reservation, from_bins=i.from_bins)
                     for i in plan.stock.issued])
     if plan.pick is not None:
-        for item_id, bin_id, qty in plan.pick.bins:
-            stock(ctx, "move_bin_stock", item=item_id, warehouse=plan.pick.warehouse, from_bin=bin_id,
-                  quantity=fmt_qty(qty), out=True)
+        for i in issued.issued:  # each part's entry leaves its own bins, so the entry gets a row for each
+            taken: dict[str, Decimal] = {}
+            for place in plan.pick.places[i.key]:
+                if place["bin"] is not None:
+                    taken[place["bin"]] = taken.get(place["bin"], ZERO) + place["qty"]
+            for bin_id, qty in taken.items():
+                stock(ctx, "move_bin_stock", item=i.item["id"], warehouse=plan.pick.warehouse, from_bin=bin_id,
+                      quantity=fmt_qty(qty), out=True, entry=i.entry_id)
         warehouse_service(ctx, "finish_pick", pick=plan.pick.pick, delivery=did)
     done = {i.key: i for i in issued.issued}
     lines = summed(issued.lines)
@@ -1145,7 +1151,7 @@ def plan_stock_return(ctx: Ctx, when: date, parts: list[Part], *, voucher_type: 
 
 
 def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None, dict]] | None,
-                when: date) -> CreditPlan:
+                when: date, *, refunding: Decimal = ZERO) -> CreditPlan:
     """What a credit note takes back: each line against one invoice line (asked when the item is on several), at
     that line's rate, its amount allocated cumulatively from the line's net less its share of the invoice's
     discount; its stock back against the issues it left by, at their cost; never more than the invoice still owes
@@ -1234,7 +1240,7 @@ def plan_credit(ctx: Ctx, inv: dict, asked: list[tuple[dict, Decimal, int | None
     total = sum((c.amount for c in lines), ZERO)
     if total <= 0:
         raise Refusal("That credit comes to nothing at the currency's smallest unit.", "nothing_to_credit")
-    owed = to_decimal(inv["outstanding"])
+    owed = to_decimal(inv["outstanding"]) + refunding
     if total > owed:
         raise Refusal(f"{inv['number']} owes {owed} now; a credit of {total} would leave money owed to the customer, "
                       "and a refund is not available.", "refund_not_available")

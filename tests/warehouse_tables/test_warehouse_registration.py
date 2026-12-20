@@ -29,7 +29,8 @@ PICKS = {"make_pick_list": "write", "cancel_pick_list": "write", "get_pick_list"
 PICK_PLACES = {"make_pick_list": ToolPlace(area="warehouse", place=50),
                "cancel_pick_list": ToolPlace(area="warehouse", place=70),
                "get_pick_list": ToolPlace(area="warehouse", place=80)}
-PICK_USES = ["stock.free_quantity", "stock.lots_on_hand", "stock.serials_on_hand", "sales.undelivered_lines"]
+PICK_USES = ["stock.free_quantity", "stock.lots_on_hand", "stock.serials_on_hand", "sales.undelivered_lines",
+             "sales.order_by_number"]
 # The confirm module, between the two by module name: its tool, its place, and the two services a delivery calls.
 CONFIRM = {"confirm_pick": "write"}
 CONFIRM_PLACES = {"confirm_pick": ToolPlace(area="warehouse", place=60)}
@@ -63,7 +64,7 @@ def test_manifest_names_the_tables_series_and_dependences():
     manifest = warehouse.MANIFEST
     assert (manifest.name, manifest.version, manifest.distribution) == ("warehouse", "0.0.1", "erpclaw-warehouse")
     assert manifest.tier == "optional"
-    assert manifest.plugin_contract == "plugin/5"
+    assert manifest.plugin_contract == "plugin/6"
     assert manifest.depends == {"stock": ">=0.1.5", "sales": ">=0.0.6"}
     assert [(a.key, a.words, a.place) for a in manifest.areas] == [
         ("warehouse", "pick lists and packages in a warehouse", 76)]

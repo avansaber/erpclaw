@@ -17,6 +17,12 @@ not cover are left out, and a waiting card without a link is never
 rendered. The Yes, No and Change forms of a card send the card's
 ``version``, so a page that shows an older card can neither approve nor
 decline a fresh one.
+
+Each waiting card that carries a link and a version also gets a box to
+select it. The boxes sit outside the card's own forms and join the one
+batch form by its id, so no form holds another; the batch form posts each
+selected card as ``token:version`` to ``/api/waiting/yes``. After such a
+Yes the page shows one line for each card, in the order sent.
 """
 from __future__ import annotations
 
@@ -35,6 +41,8 @@ _PILL = {"waits": "Needs your OK", "posted": "Done", "declined": "Not done",
          "replaced": "Replaced", "refused": "Not done"}
 
 _STRIPPED = ("card_id", "digest")
+
+BATCH_FORM = "approve-selected"  # the id the select boxes name in their form attribute
 
 
 def _stamp(card: dict) -> str:
@@ -124,6 +132,11 @@ def _rows_first_company(rows) -> list:
     return rows
 
 
+def _pickable(card: dict) -> bool:
+    """Whether a waiting card can join the batch form: it carries a page link and a version."""
+    return _token_of(card.get("link")) is not None and _is_version(card.get("version"))
+
+
 def _render_card(card: dict, csrf: str, others: bool, now: datetime) -> str | None:
     """One waiting card as a full card, or None when it has no page link."""
     esc = html.escape
@@ -146,9 +159,14 @@ def _render_card(card: dict, csrf: str, others: bool, now: datetime) -> str | No
     left = _seconds_left(card, now)
 
     parts = [f"<tr><td>{label}</td><td>{value}</td></tr>" for label, value in rows]
-    body = [f'<p class="confirm">Confirm</p><h1>{title}</h1>'
-            f'<p class="pill">Needs your OK</p>',
-            f"<table>{''.join(parts)}</table>{photo_html(card.get('photo'), token)}"]
+    body = []
+    if _pickable(card):
+        # Outside the card's own forms; the form attribute joins it to the batch form.
+        body.append(f'<p class="pick"><label><input type="checkbox" form="{BATCH_FORM}" name="card" '
+                    f'value="{safe_token}:{card["version"]}"> Select</label></p>')
+    body += [f'<p class="confirm">Confirm</p><h1>{title}</h1>'
+             f'<p class="pill">Needs your OK</p>',
+             f"<table>{''.join(parts)}</table>{photo_html(card.get('photo'), token)}"]
     if warnings:
         body.append("<ul class=\"warnings\">"
                     + "".join(f"<li>! {item}</li>" for item in warnings) + "</ul>")
@@ -192,8 +210,25 @@ def _render_card(card: dict, csrf: str, others: bool, now: datetime) -> str | No
     return f"<article class=\"card\">{''.join(body)}</article>"
 
 
-def waiting_page(payload, csrf, who, reason=None) -> str:
-    """The full waiting page for one payload."""
+def _result_lines(results) -> str:
+    """The lines of a batch Yes, one for each card in the order sent: its title and its words, and for a card
+    that changed since it was shown the link to its fresh card."""
+    esc = html.escape
+    items = []
+    for line in results:
+        if not isinstance(line, dict):
+            continue
+        title = esc(str(line.get("title") or ""))
+        words = esc(str(line.get("text") or ""))
+        token = _token_of(line.get("link"))
+        fresh = (f' <a href="{esc(f"/a/{token}", quote=True)}">Open this card</a>'
+                 if token is not None else "")
+        items.append(f"<li>{title}: {words}{fresh}</li>" if title else f"<li>{words}{fresh}</li>")
+    return f"<ul class=\"results\">{''.join(items)}</ul>" if items else ""
+
+
+def waiting_page(payload, csrf, who, reason=None, results=None) -> str:
+    """The full waiting page for one payload; ``results``, the lines of a batch Yes, under the reason."""
     esc = html.escape
     now = datetime.now(timezone.utc)
     mine = [shown for shown in
@@ -217,9 +252,17 @@ def waiting_page(payload, csrf, who, reason=None) -> str:
             "<main id=\"lists\">"]
     if reason:
         body.append(f"<p class=\"notice\">{esc(str(reason))}</p>")
+    if results:
+        body.append(_result_lines(results))
     if mine or rest:
         body.extend(mine)
         body.extend(rest)
+        if any(_pickable(card) for key in ("mine", "others") for card in (payload.get(key) or [])
+               if isinstance(card, dict)):
+            body.append(f"<form id=\"{BATCH_FORM}\" class=\"answers\" method=\"post\" "
+                        f"action=\"/api/waiting/yes\">"
+                        f"<input type=\"hidden\" name=\"csrf\" value=\"{esc(csrf, quote=True)}\">"
+                        f"<button type=\"submit\" class=\"yes\">Yes, approve selected</button></form>")
     else:
         body.append("<p>Nothing waits for you.</p>")
     body.append(f"<section><h2>Done today</h2><ul>{''.join(lines)}</ul></section>")
@@ -270,7 +313,8 @@ td:first-child {{ color: #666; width: 30%; }}
         if (!data) return;
         var now = JSON.stringify(data);
         if (seen === null) {{ seen = now; return; }}
-        if (now !== seen) location.reload();
+        // A page with a card selected for the batch Yes stays as it is; the Yes rechecks each card.
+        if (now !== seen && !document.querySelector("input[form='{BATCH_FORM}']:checked")) location.reload();
       }})
       .catch(function () {{}});
   }}, 3000);

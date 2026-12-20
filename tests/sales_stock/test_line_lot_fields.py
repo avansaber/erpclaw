@@ -27,6 +27,8 @@ from erpclaw_sales import tables as sales_t
 from erpclaw_stock import tables as st
 
 from sales_books import Books
+from conftest import file_books
+
 
 D = Decimal
 
@@ -47,6 +49,7 @@ CREDIT_LOT_REFUSAL = "Lot numbers on customer returns are not in ERPClaw yet."
 @pytest.fixture
 def stocked(engine):
     """Copper Wire kept in Main, ten on hand at 20.00; Consulting beside it, a service."""
+    engine = file_books(engine)
     b = Books(engine, "Lot Fields Co")
     b.warehouse("Main", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Acme Corporation")

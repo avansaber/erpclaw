@@ -330,6 +330,7 @@ def test_a_credit_note_whose_line_was_moved_is_refused_naming_the_journal(books,
 
 # 9 --------------------------------------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_database_refuses_a_raise_of_unallocated_with_no_refund_reversal(books, monkeypatch):
     eng, owner = books
     _, paid = _play(eng, owner, "record_payment", {"customer": "Bright Dental", "amount": "300.00"}, monkeypatch)
@@ -342,6 +343,7 @@ def test_the_database_refuses_a_raise_of_unallocated_with_no_refund_reversal(boo
     assert _payment(eng, paid["data"]["number"])["unallocated"] == Decimal("180.00")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_database_refuses_a_written_off_invoice_back_with_no_write_off_reversal(books, monkeypatch):
     eng, owner = books
     number = _make_500(eng, owner, monkeypatch)
@@ -355,6 +357,7 @@ def test_the_database_refuses_a_written_off_invoice_back_with_no_write_off_rever
 
 # The receivable backstop ---------------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_receivable_backstop_still_admits_a_revaluation(books, monkeypatch, tmp_path):
     """The new revision restates the database's receivable backstop: it keeps every type the earlier statement
     admitted, the exchange revaluation's two among them, and adds the four reversals. A euro invoice of 400.00
@@ -365,7 +368,8 @@ def test_the_receivable_backstop_still_admits_a_revaluation(books, monkeypatch, 
     replay.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("ERPCLAW_OUTSIDE_REPLAY_DIR", str(tmp_path / "replay_empty"))
     with eng.connect() as conn:
-        assert "sales_0022" in applied_revisions(conn)
+        # sales_0022 or a later sales revision is the head (the table holds each branch's head only)
+        assert any(r.startswith("sales_") and r >= "sales_0022" for r in applied_revisions(conn))
         source = conn.execute(text("SELECT prosrc FROM pg_proc WHERE proname = 'erpclaw_receivable_source'")
                               ).scalar_one()
     for voucher_type in ("currency_revaluation", "currency_revaluation_undo", "sales_credit_note:reversal",

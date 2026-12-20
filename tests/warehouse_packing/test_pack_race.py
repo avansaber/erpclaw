@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from erpclaw_core import approvals
 
 from packing_books import card, deliver, figures, fresh, lines, packages, picked
+import pytest
 
 
 def _card(b, number: str, qty: str, **fields):
@@ -39,6 +40,7 @@ def test_a_card_whose_rest_moved_is_shown_again(engine):
     assert out.status == "committed" and out.data == {"number": "PKG-2026-00002"}
 
 
+@pytest.mark.postgres_only("row locks")
 def test_two_approvals_at_once_pack_the_goods_once(engine):
     b = fresh(engine)
     number = picked(b, "Hooli", ("Widget", "30"))
@@ -50,6 +52,7 @@ def test_two_approvals_at_once_pack_the_goods_once(engine):
     assert [[q for _, _, q in p["lines"]] for p in packages(b)] == [["20"]]
 
 
+@pytest.mark.postgres_only("row locks")
 def test_two_cards_for_one_barcode_on_two_picks_give_it_once(engine):
     b = fresh(engine)
     cards = [_card(b, picked(b, c, ("Widget", "10")), "10", barcode="BOX-9") for c in ("Acme Corporation", "Hooli")]

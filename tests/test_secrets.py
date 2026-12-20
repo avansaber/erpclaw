@@ -19,6 +19,8 @@ from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.setup import create_company
 from erpclaw_email import smtp
 
+from conftest import IS_SQLITE_RUN
+
 
 @pytest.fixture
 def sentinel():
@@ -57,6 +59,14 @@ def _sample_model_key(monkeypatch):
 
 @pytest.fixture
 def books(engine):
+    if IS_SQLITE_RUN:
+        # File books hold one company and one person: the owner is the actor,
+        # and the second company is the first. The permission-boundary and
+        # disabled-principal tests keep their PostgreSQL marks.
+        with engine.begin() as conn:
+            first = conn.execute(select(m.company.c.id)).scalar_one()
+            owner = principals.owner(conn)["id"]
+        return engine, first, first, owner, owner
     second = create_company(engine, "Other Books", "USD", 1)
     with engine.begin() as conn:
         first = conn.execute(select(m.company.c.id).where(m.company.c.id != second)).scalar_one()
@@ -86,6 +96,7 @@ def assert_clean(value, *outputs):
     ("smtp_password", "first", True), ("smtp_password", "second", False),
     ("model_key", "sample", False),
 ])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_company_permission_boundary(books, memory, sentinel, operation, secret, target, allowed):
     engine, first, second, _, admin = books
     target = {"first": first, "second": second}.get(target, target)
@@ -102,6 +113,7 @@ def test_company_permission_boundary(books, memory, sentinel, operation, secret,
         assert memory.writes == [] and dump_books(engine) == before
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_reloads_disabled_principal_and_grants(books, memory, sentinel):
     engine, first, _, owner, admin = books
     with engine.begin() as conn:
@@ -205,6 +217,7 @@ def test_check_returns_fixed_text_and_keeps_value(books, memory, sentinel, caplo
     assert_clean(sentinel, result, caplog.text)
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_missing_check_does_not_call_probe_or_write(books, memory):
     engine, cid, _, owner, admin = books
     probe = Mock()

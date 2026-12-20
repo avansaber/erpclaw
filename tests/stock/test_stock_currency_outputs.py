@@ -29,6 +29,11 @@ from service_plugins import install
 from stock_fixtures import Books, consumer
 from stock_setup_fixtures import SERVICES as SETUP_SERVICES, all_cases as setup_cases
 from stock_setup_producer import SetupBooks, consumer as setup_consumer
+from conftest import PG_URL, file_books
+from conftest import IS_SQLITE_RUN, empty_books
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
 
 
 DAY = date(2026, 10, 20)
@@ -59,10 +64,12 @@ SERVICE_MONEY = {
     "preview_return_out": ("cost", "receipt_cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "return_out": ("cost", "receipt_cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "goods_receipts": ("receipts[].total", "receipts[].lines[].value"),
+    "receipt_of_voucher": (),
     "count_sheet_model": (),
     "move_note_model": (),
     "due_work": (),
     "free_quantity": (),
+    "open_reservations": (),
     "receipt_warehouse": (),
     "stock_outflow": (),
     "resolve_barcode": (),
@@ -79,6 +86,12 @@ SERVICE_MONEY = {
     "warehouse_bins": (),
     "lots_on_hand": (),
     "serials_on_hand": (),
+    "consume": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "preview_consume": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "receive_at_value": ("line.value", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "preview_receive_at_value": ("line.value", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "reverse_consumed": ("contribution[].net",),
+    "preview_reverse_consumed": ("mirror_entries[].value", "mirror_entries[].value_after", "contribution[].net"),
 }
 CONTRACTS = {
     "record_opening_stock": opening_stock,
@@ -104,6 +117,8 @@ CONTRACTS = {
     "remove_barcode": None,
     # Count plans post nothing; the card freezes the books' figures but declares no approval amount.
     "plan_stock_count": None,
+    # A default bin posts nothing; its card names the item, the warehouse and the bin.
+    "set_default_bin": None,
     # A count sheet posts its differences at book cost.
     "record_count_sheet": count_sheets,
     # Reservations post nothing; their cards show quantities only.
@@ -133,7 +148,8 @@ def test_public_output_inventory_matches_manifest():
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
     assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {
         "stock_items", "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
-        "move_note_model", "due_work", "free_quantity", "receipt_warehouse", "stock_outflow", "resolve_barcode",
+        "move_note_model", "due_work", "free_quantity", "open_reservations", "receipt_warehouse", "receipt_of_voucher",
+        "stock_outflow", "resolve_barcode",
         "item_barcodes",
         "landed_costs_of_bill", "find_bin",
         "preview_make_bin", "make_bin", "preview_change_bin", "change_bin", "warehouse_bins", "lots_on_hand",
@@ -162,6 +178,9 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in plans} == plans
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in plans} == {
         "plan_stock_count": False}
+    defaults = {"set_default_bin": ()}
+    assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in defaults} == defaults
+    assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in defaults} == {"set_default_bin": False}
     traces = {"trace_lot": ("in", "out"), "get_serial": ("in", "out")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in traces} == traces
     views = {"list_stock": ("on_hand", "reserved", "available", "value"), "stock_vs_books": ("ledger", "stock_value", "gap")}
@@ -176,14 +195,14 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in landed} == landed
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in ("add_landed_cost", "reverse_landed_cost")} == {
         "add_landed_cost": True, "reverse_landed_cost": True}
-    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | barcodes | plans | traces | views | reservations | landed | {
+    assert {c.amounts for c in PLUGIN.contracts if c.name not in quantity_only | catalog | barcodes | plans | defaults | traces | views | reservations | landed | {
         "add_warehouse": (), "change_warehouse": ()}} == {("value",)}
 
 
 @pytest.fixture
 def pg_engine(request):
     """Skip only a genuinely unreachable PostgreSQL, before the destructive fixture."""
-    probe = create_engine(os.environ["ERPCLAW_PG_TEST_URL"])
+    probe = create_engine(PG_URL)
     try:
         with probe.connect():
             pass
@@ -254,10 +273,16 @@ def assert_money_fields(out, paths, currency):
 
 @pytest.mark.parametrize("operation", [name for name, fields in SERVICE_MONEY.items() if fields and name not in {
     "plan_position_stock", "preview_opening_stock", "make_opening_stock", "preview_receive", "receive_in",
-    "preview_return_out", "return_out", "goods_receipts", "bin_quantities", "preview_bin_move", "move_bin_stock"}])
+    "preview_return_out", "return_out", "goods_receipts", "bin_quantities", "preview_bin_move", "move_bin_stock",
+    "consume", "preview_consume", "receive_at_value", "preview_receive_at_value", "reverse_consumed",
+    "preview_reverse_consumed"}])
 def test_service_money_outputs(pg_engine, monkeypatch, currency, method, operation):
+    pg_engine = file_books(pg_engine)
+    create_all(pg_engine)
+    _case = books_case(currency, method)
+    create_company(pg_engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, pg_engine, consumer())
-    books = Books(pg_engine, books_case(currency, method))
+    books = Books(pg_engine, _case)
     seed(books)
     issue = {"voucher_type": "sales_invoice", "voucher": "@v:sale", "posting_date": DAY.isoformat(),
              "lines": [{"item": "@item:wire", "warehouse": "@wh:main", "qty": "2.5"}]}
@@ -290,8 +315,12 @@ def test_service_money_outputs(pg_engine, monkeypatch, currency, method, operati
 def test_opening_plan_money_outputs(pg_engine, monkeypatch, currency, rate, value):
     from erpclaw_core.plugins import call_service
 
+    pg_engine = file_books(pg_engine)
+    create_all(pg_engine)
+    _case = books_case(currency, "moving_average")
+    create_company(pg_engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, pg_engine, consumer())
-    books = Books(pg_engine, books_case(currency, "moving_average"))
+    books = Books(pg_engine, _case)
     with pg_engine.begin() as conn:
         out = call_service(books.ctx(conn), "core", "stock.plan_position_stock", {"lines": [{
             "item": "Wire", "warehouse": "Main Store", "quantity": "12.5", "rate": rate}]})
@@ -324,8 +353,12 @@ def test_receipt_and_posting_outputs(pg_engine, currency, method, operation):
 
 
 def test_zero_cost_service_outputs(pg_engine, monkeypatch, currency, method):
+    pg_engine = file_books(pg_engine)
+    create_all(pg_engine)
+    _case = books_case(currency, method)
+    create_company(pg_engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, pg_engine, consumer())
-    books = Books(pg_engine, books_case(currency, method))
+    books = Books(pg_engine, _case)
     empty = books.call("stock_on_hand", {"item": "@item:wire"}, write=False)
     assert_money_fields(empty, SERVICE_MONEY["stock_on_hand"], currency)
     seed(books, qty="1", rate="1" if currency == "JPY" else "0.001")
@@ -472,6 +505,11 @@ def test_setup_outputs_have_no_money(pg_engine, monkeypatch, currency):
         if case is None:
             case = next(case for case in setup_cases() if case["service"] == operation and "output" in case)
             case = {**case, "books": {**case["books"], "currency": currency}}
+        if IS_SQLITE_RUN:  # file books hold one company: start each case fresh
+            pg_engine = empty_books()
+            create_all(pg_engine)
+            create_company(pg_engine, f"Stock fixture {case['name']}", case["books"]["currency"])
+            install(monkeypatch, pg_engine, setup_consumer())
         books = SetupBooks(pg_engine, case)
         out = books.call_setup()
         assert out == books.resolve(case["output"])

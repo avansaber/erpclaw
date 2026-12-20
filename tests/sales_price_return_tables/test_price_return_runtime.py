@@ -74,6 +74,7 @@ def _updatable(conn, role: str, table: str) -> list[str]:
         {"r": role, "t": table}).scalars().all())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_add_and_change_a_rate_but_never_move_or_remove_it(engine, runtime_login):
     b = Books(engine, "Rate Rights Co")
     ids = _seeded(b)
@@ -103,6 +104,7 @@ def test_runtime_may_add_and_change_a_rate_but_never_move_or_remove_it(engine, r
         assert _updatable(conn, make_url(runtime_login).username, "sales_item_price") == ["rate", "updated_at"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_add_move_and_clear_a_link(engine, runtime_login):
     b = Books(engine, "Link Rights Co")
     ids = _seeded(b)
@@ -130,6 +132,7 @@ def test_runtime_may_add_move_and_clear_a_link(engine, runtime_login):
         assert _updatable(conn, make_url(runtime_login).username, "sales_customer_price") == ["price_list_id"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_not_change_a_return_or_its_lines(engine, runtime_login):
     b = Books(engine, "Return Rights Co")
     ids = _seeded(b)
@@ -143,6 +146,7 @@ def test_runtime_may_not_change_a_return_or_its_lines(engine, runtime_login):
         rt.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_holds_exactly_the_policy(engine, runtime_login):
     b = Books(engine, "Policy Co")
     b.customer("Acme Corporation")

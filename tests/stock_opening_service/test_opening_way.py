@@ -12,12 +12,18 @@ from erpclaw_core.plugins import REGISTRY
 import opening_caller as caller
 import opening_setup as setup
 from service_plugins import install
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+
 
 
 @pytest.fixture
 def books(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
+    engine = file_books(engine)
+    create_all(engine)
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.add_clearing(engine, cid)
     setup.stocked(engine, cid, ["Copper Wire", "Motor Housing Unit"])
     return cid
@@ -77,8 +83,8 @@ def test_neither_way_yet_both_previews_work(engine, books):
 
 
 def test_hand_position_stock_counts_as_hand(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.add_clearing(engine, cid)
     setup.stocked(engine, cid, ["Copper Wire", "Motor Housing Unit"])
     card = approvals.propose(engine, REGISTRY.contracts["record_opening_position"],

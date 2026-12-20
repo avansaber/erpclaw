@@ -3,11 +3,12 @@
 After the target's scenarios played, switch it off (its dependents first, as a person must): the books open, its
 tools are gone from the tool list for the owner, no table is dropped and its rows are the same. Then switch it on
 through the switch-on card, and its dependents after it: the tools are back and the rows the same. A plugin that is
-off in the books is first switched on through the card.
+off in the books is first switched on through the card. A connector whose declaration takes a person's host gets
+one on its card there: the host these books record, else the card's own example.
 """
 from __future__ import annotations
 
-from erpclaw_core import door
+from erpclaw_core import dialect, door, plugin_switch
 from erpclaw_core.common import Refusal
 from erpclaw_core.plugins import REGISTRY, BooksRefused, check_books, disable_plugin
 
@@ -19,6 +20,7 @@ NUMBER = 8
 TITLE = "Switch off and on with data: the books open, the tools go and come back, no table is dropped"
 
 SWITCH_ON = "switch_on_plugin"  # the core's card that switches a recorded plugin on
+HOST_EXAMPLE = "shop.example.com"  # the host the switch-on card names as its example, for a connector that takes one
 
 
 def install_rows(engine) -> dict[str, str]:
@@ -42,7 +44,25 @@ def dependents(name: str, rows: dict[str, str]) -> set[str]:
 
 def switch_on(engine, name: str) -> None:
     """Switch the recorded plugin on through its card; anything else is a `CardProblem`."""
-    play(engine, SWITCH_ON, {"plugin": name})
+    play(engine, SWITCH_ON, card_fields(engine, name))
+
+
+def card_fields(engine, name: str) -> dict:
+    """The fields the switch-on card takes for the app: its name, and for a connector whose declaration asks for
+    a person's host one host — the host these books record for it, else the card's own example."""
+    fields = {"plugin": name}
+    plugin = REGISTRY.plugins.get(name)
+    if plugin is not None and plugin.manifest.person_host:
+        fields["host"] = recorded_host(engine, name) or HOST_EXAMPLE
+    return fields
+
+
+def recorded_host(engine, name: str) -> str | None:
+    """The person's host these books record for the app, when one was named on its card."""
+    with engine.connect() as conn:
+        if dialect.is_sqlite(conn):
+            return plugin_switch.recorded_host(conn, name)
+        return conn.exec_driver_sql("SELECT person_host FROM plugin_install WHERE name = %s", (name,)).scalar()
 
 
 def tool_names(engine) -> set[str]:
@@ -53,8 +73,7 @@ def tool_names(engine) -> set[str]:
 def table_names(engine) -> set[str]:
     """Every table the books hold, by name."""
     with engine.connect() as conn:
-        return set(conn.exec_driver_sql(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()").scalars().all())
+        return dialect.user_table_names(conn)
 
 
 def owned_rows(engine, owned: list[str]) -> dict[str, list[str]]:
@@ -71,9 +90,9 @@ def run(target: Target, engine) -> list[str]:
     name, owned = target.plugin.name, list(target.plugin.manifest.owned_tables)
     rows = install_rows(engine)
     if name not in rows:
-        return [f"The {name} plugin is not installed in these books."]
+        return [f"The {name} app is not installed in these books."]
     if name not in REGISTRY.plugins:
-        return [f"The {name} plugin is not loaded here."]
+        return [f"The {name} app is not loaded here."]
     problems = []
     for action in sorted(target.scenarios):
         contract = REGISTRY.contracts.get(action)

@@ -19,14 +19,15 @@ MANIFEST = Manifest(
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     # optional: the checklist and the close list the year's draft invoices, list the stock items and value them
     # through these, and say so when sales or stock is off
-    uses=["sales.draft_invoices?", "stock.stock_items?", "stock.stock_on_hand?"],
-    plugin_contract="plugin/5", tier="default",
+    uses=["sales.draft_invoices?", "stock.stock_items?", "stock.stock_on_hand?", "fixed_assets.due_lines?"],
+    plugin_contract="plugin/6", tier="default",
     areas=[AreaDecl(key="year_end", words="year end, locked periods, the export for the tax preparer", place=110)],
     tool_areas={"close_year": ToolPlace(area="year_end", place=10),
                 "lock_periods": ToolPlace(area="year_end", place=20),
                 "open_fiscal_year": ToolPlace(area="year_end", place=30),
                 "run_year_end_checklist": ToolPlace(area="year_end", place=40)},
     rights={"close_year": "close_period", "lock_periods": "close_period", "open_fiscal_year": "close_period"},
+    approval_amounts=["close_year"],
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module",
                 contracts=[CHECKLIST, LOCK_PERIODS, CLOSE, OPEN_FISCAL_YEAR], title="Year End",

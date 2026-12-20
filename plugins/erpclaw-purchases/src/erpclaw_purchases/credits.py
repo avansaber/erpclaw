@@ -514,7 +514,7 @@ def _allocations(ctx: Ctx, bill: dict, supplier: dict, total: Decimal) -> tuple[
 
 def _plan(ctx: Ctx, inp: RecordSupplierCreditInput) -> CreditPlan:
     bill = _bill(ctx, inp.bill)
-    supplier = payables._supplier(ctx, bill["supplier_id"])
+    supplier = payables.supplier(ctx, bill["supplier_id"])
     when = inp.date or ctx.today
     if when > ctx.today:
         raise Refusal("A supplier credit can't be dated in the future.", "future_date", field="date")
@@ -680,7 +680,8 @@ CONTRACT = WriteContract(
     "Record a supplier's credit against a submitted bill: which items and how many units come off. Code computes "
     "every amount and applies it to what the supplier is owed.",
     RecordSupplierCreditInput, preview=preview, commit=commit, read_set=read_set,
-    find_by_operation_key=credit_by_key, moves_money=True, amounts=("total", "applied", "outstanding"),
+    find_by_operation_key=credit_by_key, moves_money=True, policy_class="ask",
+    amounts=("total", "applied", "outstanding"),
     planned=None)
 
 CONTRACTS = [CONTRACT]

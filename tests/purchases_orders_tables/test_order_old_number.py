@@ -29,6 +29,7 @@ def _insert(engine, cid: str, sid: str, number: str, **over) -> str:
     return order["id"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_old_number_never_changes(engine, runtime_login):
     cid = helpers.company(engine)["id"]
     sid = helpers.supplier(engine)["id"]
@@ -60,6 +61,7 @@ def _migration():
     return module
 
 
+@pytest.mark.postgres_only("migration history")
 def test_books_with_orders_gain_an_empty_old_number(engine):
     load_plugins()
     scripts = branch_scripts(REGISTRY.plugins["purchases"].migrations)

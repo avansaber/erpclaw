@@ -118,6 +118,7 @@ def test_f7_bill_for_received_goods_opens_a_second_payable(engine):
     assert read["data"]["value"] == "300.00"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_goods_receipt_payable_cannot_be_repointed_to_a_bill(engine):
     """The guard accepts exactly the takeover and still refuses every other
     repoint: a taken-over item cannot move again, no amount moves beside a

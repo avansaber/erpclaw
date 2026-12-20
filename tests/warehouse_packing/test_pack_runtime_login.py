@@ -19,6 +19,7 @@ def rt(engine, runtime_login):
     eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_pack_and_its_slip_run_as_the_runtime_login(engine, rt):
     b = fresh(engine)
     number = picked(b, "Acme Corporation", ("Widget", "30"))

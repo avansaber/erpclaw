@@ -13,10 +13,13 @@ from erpclaw_core.plugins import REGISTRY
 from erpclaw_sales import service as sales, tables as t
 from erpclaw_stock import service as stock, tables as st
 from sales_stock.sales_books import Books
+from conftest import file_books
+
 
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     b = Books(engine, "Stark Manufacturing Inc.")
     raw = b.stock_account("1131", "Raw Materials")
     b.warehouse("Stark Manufacturing Inc. - Main Warehouse (the company's default)", raw, default=True)

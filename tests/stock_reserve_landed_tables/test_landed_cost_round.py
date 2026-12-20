@@ -53,6 +53,7 @@ def test_a_receipt_line_takes_a_new_round_after_a_reversal(books, freight):
                 "uq_stock_landed_cost_reversal_operation_key")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_reversal_row_never_changes(books, freight):
     with books.engine.begin() as conn:
         voucher = landed_row(books, freight)

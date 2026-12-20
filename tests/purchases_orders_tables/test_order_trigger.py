@@ -22,6 +22,7 @@ def _order(engine):
     return order
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_fixed_columns_never_change(engine):
     from datetime import datetime, timezone
 
@@ -44,6 +45,7 @@ def test_fixed_columns_never_change(engine):
                     ot.purchase_order.c.id == oid).values(**{column: value}))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_follow_date_is_set_once(engine):
     order = _order(engine)
     oid = order["id"]
@@ -56,6 +58,7 @@ def test_follow_date_is_set_once(engine):
                 ot.purchase_order.c.id == oid).values(sent_at=date(2026, 11, 13)))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_revision_only_grows(engine):
     order = _order(engine)
     oid = order["id"]
@@ -68,6 +71,7 @@ def test_revision_only_grows(engine):
                 ot.purchase_order.c.id == oid).values(revision=1))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_cancelled_only_from_early_statuses(engine):
     order = _order(engine)
     oid = order["id"]
@@ -80,6 +84,7 @@ def test_cancelled_only_from_early_statuses(engine):
                 ot.purchase_order.c.id == oid).values(status="cancelled"))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_change_after_cancelled_is_refused(engine):
     order = _order(engine)
     oid = order["id"]
@@ -93,6 +98,7 @@ def test_change_after_cancelled_is_refused(engine):
                 ot.purchase_order.c.id == oid).values(total=Decimal("310.00")))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_change_after_close_date_is_refused(engine):
     order = _order(engine)
     oid = order["id"]

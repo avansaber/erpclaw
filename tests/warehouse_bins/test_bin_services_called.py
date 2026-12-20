@@ -19,6 +19,8 @@ from erpclaw_core.plugins import REGISTRY, Plugin, call_service
 from service_plugins import install  # tests/ is on the path
 
 from bin_books import approved, fresh, ledger_lines
+from conftest import empty_books
+
 
 USER = "binuser"
 BIN_SERVICES = ("find_bin", "bin_quantities", "preview_bin_move", "move_bin_stock", "preview_make_bin", "make_bin",
@@ -75,8 +77,8 @@ def _user() -> Plugin:
 
 @pytest.fixture
 def books(engine, monkeypatch):
-    install(monkeypatch, engine, _user())
     b = fresh(engine)
+    install(monkeypatch, b.engine, _user())
     approved(b, "add_bin", warehouse="Main Warehouse", code="A-01")
     approved(b, "move_between_bins", warehouse="Main Warehouse", item="Widget", quantity="60", to_bin="A-01")
     return b

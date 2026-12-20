@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from conftest import file_books
+
 from erpclaw_core import masters
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.plugins import REGISTRY
@@ -17,6 +19,7 @@ EAST = "East Store"
 
 
 def _company(engine):
+    engine = file_books(engine)
     return create_company(engine, f"Receipt Warehouse Co {new_id()[:8]}")
 
 

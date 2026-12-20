@@ -276,4 +276,4 @@ def test_params_reach_the_request(probe, monkeypatch):
 
 
 def test_distribution_is_first_party():
-    assert "erpclaw-exchange-rates" in manifest.FIRST_PARTY_DISTRIBUTIONS
+    assert "erpclaw-exchange-rates" in manifest.build_record().bundled

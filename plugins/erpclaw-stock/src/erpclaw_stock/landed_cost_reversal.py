@@ -277,7 +277,7 @@ REVERSE_LANDED_COST = WriteContract(
     "the goods it valued are still on hand. Its receipt lines and its bill are then free again.",
     ReverseLandedCost, preview=preview_reversal, commit=commit_reversal,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
-    read_set=reversal_read_set, planned=None, amounts=("back_to_freight",), moves_money=True)
+    read_set=reversal_read_set, planned=None, amounts=("back_to_freight",), moves_money=True, policy_class="ask")
 
 CONTRACTS = [REVERSE_LANDED_COST]
 

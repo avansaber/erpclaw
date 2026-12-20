@@ -8,10 +8,11 @@ import secrets as random
 import traceback
 
 import pytest
+from sqlalchemy import select
 
 from erpclaw_books_server import app as app_mod
 from erpclaw_books_server.settings import StartupRefused, one_line
-from erpclaw_core import approvals, connector_keys
+from erpclaw_core import approvals, connector_keys, models as m
 from erpclaw_core.plugins import REGISTRY, record_disabled, uninstall_plugin
 from erpclaw_core.secrets import SecretValue
 
@@ -44,10 +45,10 @@ def test_value_stays_out_of_everywhere_it_must_not_reach(engine, monkeypatch, ca
     fd = pipe_document(payload)
     with caplog.at_level(logging.DEBUG):
         app_mod.prepare(for_start=True, connector_keys_fd=fd)
-    assert connector_keys.get("payments", "stripe_restricted_key")._value == sentinel
+    assert connector_keys._get("payments", "stripe_restricted_key")._value == sentinel
     assert_clean(sentinel, "".join(os.environ.values()), caplog.text, dump_books(engine),
-                 repr(connector_keys.get("payments", "stripe_restricted_key")),
-                 str(connector_keys.get("payments", "stripe_restricted_key")))
+                 repr(connector_keys._get("payments", "stripe_restricted_key")),
+                 str(connector_keys._get("payments", "stripe_restricted_key")))
     out = capsys.readouterr()
     assert_clean(sentinel, out.out, out.err)
 
@@ -62,8 +63,12 @@ def test_value_stays_out_of_the_switch_on_card(engine, monkeypatch, capsys, sent
     app_mod.prepare(for_start=True, connector_keys_fd=fd)
     out = approvals.propose(engine, REGISTRY.contracts["switch_on_plugin"], {"plugin": "payments"})
     assert out.status == "card", (out.status, out.text)
-    assert_clean(sentinel, json.dumps(out.card), out.text)
-    assert "stripe restricted key (given by the ERPClaw app)" in json.dumps(out.card)
+    with engine.connect() as conn:
+        saved_card = conn.scalar(select(m.approval.c.card_json).where(m.approval.c.id == out.approval_id))
+    card = json.dumps(out.card)
+    assert_clean(sentinel, card, saved_card, out.text)
+    label = "stripe restricted key (given by the ERPClaw app)"
+    assert label in card and label in saved_card
     printed = capsys.readouterr()
     assert_clean(sentinel, printed.out, printed.err)
 
@@ -78,7 +83,7 @@ def test_refused_document_keeps_the_value_out_of_the_refusal_and_its_traceback(s
     assert caught.value.__cause__ is None and caught.value.__suppress_context__ is True
     assert_clean(sentinel, str(caught.value), one_line(caught.value), repr(caught.value),
                  "".join(traceback.format_exception(caught.value)))
-    assert connector_keys.get("payments", "stripe_restricted_key") is None
+    assert connector_keys._get("payments", "stripe_restricted_key") is None
 
 
 def test_broken_document_keeps_its_bytes_out_of_the_refusal_and_its_traceback(sentinel):

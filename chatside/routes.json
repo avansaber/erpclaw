@@ -1,12 +1,11 @@
 {
   "about": [
-    "The test routes: each route's model, variant, provider standard, address and key by name.",
-    "Read by chatside/settings.py and, with the second file merged in, by the test tools and the stand-in check. A test points ERPCLAW_ROUTES_FILE at another file of this form.",
-    "Each route: name (the --route word), display (the page name), standard (a key of standards), model (provider/id as the chat program names it), variant (the effort the route plays, or null), key (the key's name; the chat program's environment keeps only this key).",
+    "The named routes: each route's model, variant, provider standard, address and key by name.",
+    "Chat settings read these routes alongside the built-in customer choices. A test can point ERPCLAW_ROUTES_FILE at another file of this form.",
+    "Each route: name (the --route word), display (the page name), standard (the wire protocol), model (provider/id as the chat program names it), variant (the effort the route plays, or null), key (the key's name; the chat program's environment keeps only this key).",
     "Only where needed: base_url (the provider's address), prices (US dollars per million tokens, only where the chat program's model table has none), model_settings (the chat program's settings for the model), display_variant (the variant that the display name already stands for).",
-    "A route whose provider is not its standard's own (ollama-cloud is not openai-compatible) gets a provider entry in the chat settings with the standard's package, base_url and the key by name.",
-    "The pin knows ollama-cloud/gemma4:31b with its prices ($0.14 input, $0.05 cached, $0.40 output per million; models-dev/snapshot.txt), so the gemma route names no prices.",
-    "A second file beside this one holds each route's key file and the test tools' routes."
+    "A route with native_provider inherits the named provider and model's adapter at the pin. Otherwise a provider different from its standard gets the standard's package, base_url and a key reference if it needs one.",
+    "The pin knows ollama-cloud/gemma4:31b with its prices ($0.14 input, $0.05 cached, $0.40 output per million; models-dev/snapshot.txt), so the gemma route names no prices."
   ],
   "standards": {
     "openai-compatible": "@opencode/ai/providers/openai-compatible",

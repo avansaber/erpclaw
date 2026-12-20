@@ -3,7 +3,7 @@ import pytest
 
 from erpclaw_core import approvals
 from erpclaw_core.common import Refusal
-from erpclaw_core.hosted_consent import REVIEWED_WORDING, TEXT, WORDING_VERSION, paragraph, route_fields
+from erpclaw_core.hosted_consent import REVIEWED_WORDING, TEXT, WORDING_VERSION, paragraph_parts, route_fields
 from erpclaw_core.plugins import REGISTRY
 
 
@@ -15,13 +15,13 @@ def words():
     return {"recipient": "Your request goes to Example.", "training": "Example does not train on this."}
 
 
-def test_version_1_words_do_not_cover_a_version_2_route(engine, monkeypatch):
-    monkeypatch.setitem(REVIEWED_WORDING, ("other", "1"), words())
+def test_version_9_words_do_not_cover_a_version_10_route(engine, monkeypatch):
+    monkeypatch.setitem(REVIEWED_WORDING, ("other", "9"), words())
     args = route_fields("other", "other", "model", "models.example.test")
-    assert args["wording_version"] == WORDING_VERSION == "3"
+    assert args["wording_version"] == WORDING_VERSION == "10"
     books = proposal(engine, args).card["books"]
-    assert books == [paragraph(args)] + [TEXT[k] for k in ("photo", "guard", "undo", "private",
-                                                           "unknown_retention")]
+    assert books == paragraph_parts(args) + [TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private",
+                                                              "unknown_retention")]
     for word in words().values():
         assert word not in books
 
@@ -30,7 +30,7 @@ def test_current_version_words_are_shown(engine, monkeypatch):
     monkeypatch.setitem(REVIEWED_WORDING, ("other", WORDING_VERSION), words())
     args = route_fields("other", "other", "model", "models.example.test")
     books = proposal(engine, args).card["books"]
-    assert books[0] == paragraph(args)
+    assert books[:2] == paragraph_parts(args)
     for word in words().values():
         assert word in books
 
@@ -49,5 +49,5 @@ def test_muse_route_without_a_host_is_refused(engine):
 def test_non_muse_route_without_a_host_still_gives_a_card(engine):
     args = route_fields("other", "other", "model", "")
     card = proposal(engine, args).card
-    assert card["books"][0] == paragraph(args)
+    assert card["books"][:2] == paragraph_parts(args)
     assert [TEXT["details"], "model, other"] in card["lines"]

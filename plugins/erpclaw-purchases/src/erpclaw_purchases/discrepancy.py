@@ -17,6 +17,7 @@ from erpclaw_core import masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Contract, Input, Result, Shown
+from erpclaw_core.dates import display_day
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import fmt_qty
 
@@ -25,12 +26,6 @@ from . import progress as pg
 
 NAME = "get_discrepancy_report"
 AMOUNTS = ("unbilled_value",)
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _display(day) -> str:
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
 
 
 class GetDiscrepancyReport(Input):
@@ -117,12 +112,12 @@ def get_discrepancy_report(ctx: Ctx, inp: GetDiscrepancyReport) -> Result:
                            "billed": fmt_qty(entry["billed"]), "returned": fmt_qty(entry["returned"]),
                            "credited": fmt_qty(entry["credited"]), "flags": marks})
     if not flagged:
-        text = f"No order lines flag a discrepancy as of {_display(day)}."
+        text = f"No order lines flag a discrepancy as of {display_day(day)}."
     else:
         count = len(flagged)
-        head = (f"{count} order line flags a discrepancy as of {_display(day)}:"
+        head = (f"{count} order line flags a discrepancy as of {display_day(day)}:"
                 if count == 1 else
-                f"{count} order lines flag a discrepancy as of {_display(day)}:")
+                f"{count} order lines flag a discrepancy as of {display_day(day)}:")
         text = " ".join([head, *parts])
     return Result(text, {"count": len(flagged), "as_of": day.isoformat(), "lines": data_lines},
                   values, sh.amounts)

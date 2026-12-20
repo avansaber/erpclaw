@@ -35,6 +35,6 @@ def test_the_card_names_a_declared_setup_action(engine, planted_registry):
 def test_a_plugin_with_no_setup_action_shows_todays_card(engine):
     with engine.connect() as conn:
         preview = preview_switch_on(company_ctx(conn), SwitchOnPlugin(plugin="usa"))
-    assert preview.card.title == "Switch on the United States plugin"
+    assert preview.card.title == "Switch on the United States app"
     assert [label for label, _ in preview.card.lines] == ["Adds", "Connects to", "What is sent", "From",
                                                           "Your books"]

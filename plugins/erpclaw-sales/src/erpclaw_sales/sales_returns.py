@@ -20,7 +20,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import customer_label, find_item
 from erpclaw_core.money import fmt_qty, to_decimal
@@ -30,7 +30,7 @@ from erpclaw_core.outcomes import committed_result
 from . import attachments as at
 from . import stock_sales as ss
 from . import tables as t
-from .invoices import Number, _money, _period, _stock_books, _token
+from .invoices import Number, _money, _period, _stock_books
 
 
 class ReturnItem(Input):
@@ -181,7 +181,7 @@ def preview_return(ctx: Ctx, inp: RecordSalesReturn) -> Preview:
     if not plan.stock_lines:
         sh.book("Nothing posts to the books: the returned goods cost nothing.")
     sh.title("Record a sales return")
-    return Preview(sh.card(), _token(plan.delivery["id"], plan.order["status"], plan.when, plan.total,
+    return Preview(sh.card(), state_token(plan.delivery["id"], plan.order["status"], plan.when, plan.total,
                                      *[(line.delivery_line["id"], line.part.stock_line, line.part.qty,
                                         line.part.lot, line.part.serial, line.part.cost) for line in plan.lines]),
                   needs=ApprovalNeeds(amount=plan.total))
@@ -247,7 +247,7 @@ RECORD_SALES_RETURN = WriteContract(
     "Take delivered but uninvoiced goods back into stock against a delivery.",
     RecordSalesReturn, preview=preview_return, commit=commit_return,
     find_by_operation_key=return_by_key, read_set=read_set_return, amounts=("total",),
-    moves_money=True)
+    moves_money=True, policy_class="routine")
 
 CONTRACTS = [RECORD_SALES_RETURN]
 

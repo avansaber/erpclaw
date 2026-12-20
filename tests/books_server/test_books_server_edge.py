@@ -18,6 +18,8 @@ from test_books_server_helpers import (INVOICE, Elicitation, asgi, asgi_json,
                                        latest_approval, meta, newest_card,
                                        picture, pictures, tool_payload,
                                        wait_for)
+import pytest
+from conftest import PG_URL
 
 
 def test_elicit_decline_declines_and_saves_nothing(engine):
@@ -205,11 +207,12 @@ def test_status_without_conversation_is_none(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("a PostgreSQL server URL in the check output")
 def test_check_prints_settings_without_secrets(engine, monkeypatch, capsys):
     from sqlalchemy.engine import make_url
 
-    password = make_url(os.environ["ERPCLAW_PG_TEST_URL"]).password
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    password = make_url(PG_URL).password
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     assert main(["--check"]) == 0
     out = capsys.readouterr().out
     assert "listen=127.0.0.1:8001" in out
@@ -222,7 +225,7 @@ def test_check_prints_settings_without_secrets(engine, monkeypatch, capsys):
 
 
 def test_check_refuses_bad_config(engine, monkeypatch, capsys):
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     monkeypatch.setenv("ERPCLAW_BOOKS_TOOLS", "add_customer, run_payroll")
     assert main(["--check"]) == 2
     assert "run_payroll" in capsys.readouterr().out
@@ -236,6 +239,7 @@ def test_main_rejects_unknown_arguments(engine, capsys):
     assert "usage" in capsys.readouterr().err
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_unapprovable_card_page_has_no_buttons(engine):
     async def scenario():
         from sqlalchemy import select

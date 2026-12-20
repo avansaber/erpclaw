@@ -8,7 +8,6 @@ without a card.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -20,7 +19,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import MoneyError, to_amount
 from erpclaw_core.payables import paying_account
 
@@ -58,10 +57,6 @@ class ExplainDifference(Input):
                            description="The imported statement name, e.g. january.csv.")
     closing_balance: str = Field(min_length=1, max_length=80,
                                  description="The closing balance on the statement as exact decimal text, e.g. 5008.00.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _lines_word(count: int) -> str:
@@ -519,7 +514,7 @@ def preview_reconcile_account(ctx: Ctx, inp: ReconcileAccount) -> Preview:
     ]
     if found_rules:
         parts.append([(no, rule, kind, value) for no, rule, kind, value in found_rules])
-    return Preview(sh.card(), _token(*parts))
+    return Preview(sh.card(), state_token(*parts))
 
 
 def read_set_reconcile_account(ctx: Ctx, inp: ReconcileAccount) -> list[tuple[str, str]]:
@@ -606,7 +601,7 @@ RECONCILE_ACCOUNT_CONTRACT = WriteContract(
     "and closing balance. The card shows the difference and each proposed match.",
     ReconcileAccount, preview=preview_reconcile_account, commit=commit_reconcile_account,
     find_by_operation_key=reconcile_account_by_key, read_set=read_set_reconcile_account,
-    moves_money=False, amounts=())
+    moves_money=False, policy_class="routine", amounts=())
 
 
 def run_explain_difference(ctx: Ctx, inp: ExplainDifference) -> Result:

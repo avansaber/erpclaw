@@ -15,7 +15,6 @@ from the same commit.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 from dataclasses import dataclass
 
@@ -25,8 +24,8 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.plugins import REGISTRY, call_service
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.plugins import call_service, manifest_of
 
 from .transfer import VOUCHER_TYPE
 
@@ -49,10 +48,6 @@ class UndoPlan:
     mirror: list[ledger.Line]
     when: dt.date
     accounts: dict[str, dict]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _reversal_of(ctx: Ctx, voucher_type: str, voucher_id: str) -> str | None:
@@ -112,7 +107,7 @@ def preview_reverse_transfer(ctx: Ctx, inp: ReverseTransfer) -> Preview:
     if inp.date is None:
         iso = plan.when.isoformat()
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
-    if "bank" in REGISTRY.plugins:
+    if manifest_of("bank") is not None:
         sh.line("Bank line", BANK_WORDS)
     for ln in plan.mirror:
         acc = plan.accounts[ln.account_id]
@@ -120,7 +115,11 @@ def preview_reverse_transfer(ctx: Ctx, inp: ReverseTransfer) -> Preview:
         sh.book(f"{acc['number']} {acc['name']}: {side} {sh.amount(value)} {ln.currency or ctx.currency}")
     sh.book(f"The original entries stay; reversing entries are added on {plan.when:%d %b %Y}.")
     lines = json.dumps([[ln.account_id, str(ln.debit), str(ln.credit)] for ln in plan.mirror])
-    return Preview(sh.card(), _token(NAME, plan.original["id"], plan.when, lines))
+    # the approval amount: the reversed transfer's total in the books currency
+    books = sum((ln.functional_debit if ln.functional_debit is not None else ln.debit
+                 for ln in plan.mirror), ledger.ZERO)
+    return Preview(sh.card(), state_token(NAME, plan.original["id"], plan.when, lines),
+                   needs=ApprovalNeeds(amount=books))
 
 
 def read_set_reverse_transfer(ctx: Ctx, inp: ReverseTransfer) -> list[tuple[str, str]]:
@@ -134,7 +133,7 @@ def _unlink_bank_line(ctx: Ctx, number: str) -> None:
     skips this (no bank links); books with the bank plugin off have none to remove."""
     from erpclaw_core.approvals import committing
 
-    if "bank" not in REGISTRY.plugins or committing(ctx) is None:
+    if manifest_of("bank") is None or committing(ctx) is None:
         return
     try:
         call_service(ctx, CALLER, "bank.unlink_voucher",
@@ -149,7 +148,7 @@ def _undo_provider_rows(ctx: Ctx, number: str) -> None:
     payments plugin skips this; books with it off have no such row."""
     from erpclaw_core.approvals import committing
 
-    if "payments" not in REGISTRY.plugins or committing(ctx) is None:
+    if manifest_of("payments") is None or committing(ctx) is None:
         return
     try:
         call_service(ctx, CALLER, "payments.document_undone", {"voucher_type": VOUCHER_TYPE, "number": number})
@@ -193,4 +192,4 @@ CONTRACT = WriteContract(
     "Undo a transfer by its number: the exact mirror of its posting, dated today unless the owner said a date.",
     ReverseTransfer, preview=preview_reverse_transfer, commit=commit_reverse_transfer,
     find_by_operation_key=reverse_transfer_by_key, read_set=read_set_reverse_transfer,
-    amounts=("amount",), moves_money=True)
+    amounts=("amount",), moves_money=True, policy_class="ask")

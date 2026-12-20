@@ -15,6 +15,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
+from conftest import file_books
+
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "stock"))
@@ -38,6 +40,7 @@ CASE = {"name": "reserve landed runtime", "books": {
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return sf.Books(engine, CASE)
 
 
@@ -91,6 +94,7 @@ def _seeded(books):
                 "landed_cost": voucher["id"], "line": line["id"]}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_insert_into_the_five_tables_but_not_change_or_remove(books, rt):
     ids = _seeded(books)
     with rt.begin() as conn:
@@ -122,6 +126,7 @@ def test_runtime_may_insert_into_the_five_tables_but_not_change_or_remove(books,
             t.landed_cost_line.c.id == ids["line"]), "permission denied")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_triggers_refuse_change_and_removal(books):
     ids = _seeded(books)
     with books.engine.begin() as conn:
@@ -140,6 +145,7 @@ def test_owner_triggers_refuse_change_and_removal(books):
             t.landed_cost_line.c.id == ids["line"]), "stock_landed_cost_line: DELETE refused")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_holds_exactly_the_policy(books, rt, runtime_login):
     role = make_url(runtime_login).username
     with books.engine.connect() as conn:

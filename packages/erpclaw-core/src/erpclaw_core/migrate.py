@@ -6,6 +6,12 @@ name, with its own base and no `depends_on`:
 `alembic_version` holds one row per head, core's and one per installed
 plugin. The order (a plugin after its core revision) is the
 engine's check against the books, not Alembic's.
+
+On SQLite there is no migration history to replay. `upgrade` builds
+the head shape from the models through the dialect builder, stamps
+the same heads, and seeds the currency rows. A named old revision
+refuses before any write. `upgrade_plugin` builds that plugin's
+tables the same way. PostgreSQL runs the migrations as today.
 """
 from __future__ import annotations
 
@@ -51,7 +57,13 @@ CORE_TABLES = ("currency", "company", "fiscal_year", "fiscal_period", "account",
                # revision 0036: held uploads and document attachments
                "upload", "attachment",
                # the 3.x core-schema revision: account roles as data, units of measure
-               "account_role", "uom")
+               "account_role", "uom",
+               # revision 0044: the feedback switch and the saved feedback
+               "feedback_consent", "feedback_answer",
+               # revision 0045: the owner's posting limit
+               "policy_limit",
+               # revision 0050: one person's approval of an outside app's exact files
+               "app_approval")
 
 
 def config(connection: Connection | None = None, *, plugins: bool = True,
@@ -73,12 +85,63 @@ def config(connection: Connection | None = None, *, plugins: bool = True,
     return cfg
 
 
+def _owner_tables(owner: str) -> list:
+    """The shared metadata tables that carry this owner mark."""
+    from .db import metadata
+
+    return [table for table in metadata.tables.values() if table.info.get("owner") == owner]
+
+
+def _branch_head(versions: Path) -> str:
+    """The one head revision of a plugin branch. Anything else is a fault."""
+    heads = [script.revision for script in branch_scripts(versions) if script.is_head]
+    if len(heads) != 1:
+        raise RuntimeError(f"app branch {versions} has {len(heads)} heads, expected one")
+    return heads[0]
+
+
 def upgrade(connection: Connection, revision: str = "core@head") -> None:
+    """Core to its head on the caller's transaction.
+
+    On SQLite only the head build has meaning. Any other revision
+    refuses before any write, with the plain words. On PostgreSQL the
+    core migrations run as today.
+    """
+    from . import dialect
+
+    if dialect.is_sqlite(connection):
+        if revision != "core@head":
+            from .dialect import SQLITE_OLD_REVISION_MESSAGE, SqliteRefused
+
+            raise SqliteRefused(SQLITE_OLD_REVISION_MESSAGE)
+        from . import models  # noqa: F401  (models registers core's tables)
+
+        dialect.create_sqlite_schema(connection, _owner_tables("core"), heads=[core_head()])
+        dialect.seed_currency_rows(connection)
+        dialect.seed_core_roles(connection)
+        return
     command.upgrade(config(connection), revision)
 
 
 def upgrade_plugin(connection: Connection, name: str) -> None:
-    """The plugin's branch to its head, on the caller's transaction (install)."""
+    """The plugin's branch to its head, on the caller's transaction (install).
+
+    On SQLite the builder builds the plugin's tables and stamps its
+    head only. On PostgreSQL the plugin's migrations run as today.
+    """
+    from . import dialect
+
+    if dialect.is_sqlite(connection):
+        from .plugins import REGISTRY, load_plugins
+
+        load_plugins()
+        plugin = REGISTRY.plugins.get(name)
+        if plugin is None:
+            raise KeyError(name)
+        if plugin.migrations is None:
+            return
+        dialect.create_sqlite_schema(connection, _owner_tables(name), heads=[_branch_head(plugin.migrations)])
+        return
     command.upgrade(config(connection), f"{name}@head")
 
 

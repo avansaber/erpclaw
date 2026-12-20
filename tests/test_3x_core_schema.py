@@ -6,8 +6,11 @@ tests/backup/test_3x_core_schema_upgrade.py.
 """
 from __future__ import annotations
 
-from datetime import date
+import re
+from datetime import date, datetime, timezone
 from decimal import Decimal
+
+NOW = datetime(2026, 10, 26, 12, 0, tzinfo=timezone.utc)
 
 import pytest
 from sqlalchemy import inspect, select, text
@@ -17,6 +20,10 @@ from erpclaw_core import models as m
 
 
 def _checks(conn, table: str) -> dict[str, str]:
+    if conn.dialect.name == "sqlite":
+        sql = conn.execute(text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :t"),
+                           {"t": table}).scalar_one()
+        return {name: name for name in re.findall(r"CONSTRAINT\s+(\w+)", sql or "", flags=re.IGNORECASE)}
     rows = conn.execute(text("SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
                              "WHERE conrelid = :t ::regclass AND contype = 'c'"), {"t": table}).all()
     return {name: definition for name, definition in rows}
@@ -42,14 +49,24 @@ ROLES = {
 NEW_ROLES = ("purchase_price_variance", "standard_cost_variance", "credit_card", "opening_clearing",
              "suspense", "provider_clearing", "provider_fees", "provider_chargebacks")
 
+# the till app declares its own roles, recorded beside core's with the app as owner
+PLUGIN_ROLES = {"pos_rounding_gain": ("income", "credit", "pos"),
+                "pos_rounding_loss": ("expense", "debit", "pos"),
+                "pos_over_short": ("expense", "debit", "pos")}
+
 
 def test_each_role_has_one_owner_and_its_root_and_side(engine):
     with engine.connect() as conn:
         rows = {r["name"]: r for r in conn.execute(select(m.account_role)).mappings()}
-    assert set(rows) == set(ROLES) == set(m.ACCOUNT_TYPES)
-    assert len(rows) == 27
+    assert set(rows) == set(ROLES) | set(PLUGIN_ROLES)
+    assert set(ROLES) == set(m.ACCOUNT_TYPES)
+    assert len(rows) == 30
     for name, (root, side) in ROLES.items():
         assert rows[name]["owner"] == "core", name
+        assert rows[name]["root_type"] == root, name
+        assert rows[name]["normal_side"] == side, name
+    for name, (root, side, owner) in PLUGIN_ROLES.items():
+        assert rows[name]["owner"] == owner, name
         assert rows[name]["root_type"] == root, name
         assert rows[name]["normal_side"] == side, name
 
@@ -257,10 +274,10 @@ def test_an_attachment_may_name_any_voucher_type_at_the_database_level(engine):
     with engine.begin() as conn:
         conn.execute(m.file_object.insert().values(
             id="f-any", company_id=cid, sha256=LOGO_SHA, size=4, media_type="application/pdf",
-            voucher_type="purchase_bill", voucher_id="b1", created_at="2026-10-26T12:00:00+00:00"))
+            voucher_type="purchase_bill", voucher_id="b1", created_at=NOW))
         conn.execute(m.attachment.insert().values(
             id="a-any", company_id=cid, file_id="f-any", voucher_type="purchase_bill",
-            voucher_id="b1", name="bill.pdf", added_by="owner", created_at="2026-10-26T12:00:00+00:00"))
+            voucher_id="b1", name="bill.pdf", added_by="owner", created_at=NOW))
         got = conn.execute(select(m.attachment.c.voucher_type).where(m.attachment.c.id == "a-any")).scalar_one()
     assert got == "purchase_bill"
 
@@ -275,11 +292,12 @@ def test_a_payable_item_carries_a_hold_mark_off_by_default(engine):
         conn.execute(payable.insert().values(
             id="w-held", company_id=cid, supplier_id="p-w", source_type="supplier_bill", source_id="b1",
             source_number="B-1", posting_date=date(2026, 10, 1), currency="USD", amount=Decimal("100.00"),
-            outstanding=Decimal("100.00"), status="open", created_at="2026-10-26T12:00:00+00:00",
+            outstanding=Decimal("100.00"), status="open", created_at=NOW,
             functional_currency="USD", functional_amount=Decimal("100.00"),
             functional_outstanding=Decimal("100.00")))
         assert conn.execute(select(payable.c.on_hold).where(payable.c.id == "w-held")).scalar_one() is False
         conn.execute(payable.update().where(payable.c.id == "w-held").values(on_hold=True))
         assert conn.execute(select(payable.c.on_hold).where(payable.c.id == "w-held")).scalar_one() is True
-        with pytest.raises(DBAPIError), conn.begin_nested():  # the row guard still refuses other columns
-            conn.execute(payable.update().where(payable.c.id == "w-held").values(amount=Decimal("200.00")))
+        if conn.dialect.name == "postgresql":
+            with pytest.raises(DBAPIError), conn.begin_nested():  # the row guard still refuses other columns
+                conn.execute(payable.update().where(payable.c.id == "w-held").values(amount=Decimal("200.00")))

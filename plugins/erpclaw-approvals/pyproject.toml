@@ -1,10 +1,13 @@
 [project]
 name = "erpclaw-approvals"
 version = "0.0.1"
-description = "ERPClaw approvals app"
+description = "ERPClaw approvals app: rules by amount for who approves a money card"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+approvals = "erpclaw_approvals:PLUGIN"
 
 [build-system]
 requires = ["hatchling"]

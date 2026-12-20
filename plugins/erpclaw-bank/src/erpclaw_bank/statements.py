@@ -22,7 +22,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import MoneyError, canonical, fmt, to_amount
 from erpclaw_core.payables import paying_account
 from erpclaw_core.text import same_text
@@ -76,10 +76,6 @@ class ListStatements(Input):
         description="The bank account to list statements for, by name or number. Leave empty for all accounts.")
     page: int = Field(default=1, ge=1, le=1000000,
                       description="Page number requested by the owner; the first page is 1.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _lines_word(count: int) -> str:
@@ -436,7 +432,7 @@ def preview_import_statement(ctx: Ctx, inp: ImportStatement) -> Preview:
                 f"{sh.amount(plan.start)} + {sh.amount(running)} = {sh.amount(plan.start + running)}, matches")
     sh.book(BOOKS_LINE)
     sh.title("Import a statement")
-    return Preview(sh.card(), _token(
+    return Preview(sh.card(), state_token(
         plan.account["id"], plan.file_name, plan.format, plan.sha, plan.statement_date.isoformat(),
         plan.total, len(plan.imported), plan.start_text, plan.end_text, plan.skipped,
         plan.date_format, plan.date_format_why,
@@ -507,7 +503,7 @@ IMPORT_STATEMENT_CONTRACT = WriteContract(
     "Nothing posts; matching to the books is a separate step the owner approves.",
     ImportStatement, preview=preview_import_statement, commit=commit_import_statement,
     find_by_operation_key=import_statement_by_key, read_set=read_set_import_statement,
-    moves_money=False, no_date_reason={"en": "importing a statement posts nothing."}, amounts=())
+    moves_money=False, policy_class="ask", no_date_reason={"en": "importing a statement posts nothing."}, amounts=())
 
 
 def run_list_statements(ctx: Ctx, inp: ListStatements) -> Result:

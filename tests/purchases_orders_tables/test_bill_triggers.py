@@ -27,6 +27,7 @@ def _submitted_bill(engine):
     return bill, line
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_hold_reason_alone_may_change_on_submitted(engine):
     bill, _ = _submitted_bill(engine)
     with engine.begin() as conn:
@@ -43,6 +44,7 @@ def test_hold_reason_alone_may_change_on_submitted(engine):
                 hold_reason="again", total=Decimal("300.00")))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_cover_sets_the_link_once(engine):
     cid = helpers.company(engine)["id"]
     sid = helpers.supplier(engine)["id"]
@@ -72,6 +74,7 @@ def test_cover_sets_the_link_once(engine):
                 t.purchase_bill_line.c.id == line["id"]).values(quantity="7"))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_first_clearing_is_allowed_once(engine):
     cid = helpers.company(engine)["id"]
     sid = helpers.supplier(engine)["id"]

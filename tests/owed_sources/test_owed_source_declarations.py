@@ -107,7 +107,7 @@ def test_an_owed_source_is_strict_and_given_by_name_or_position():
 
 
 def test_the_two_fields_are_left_out_of_the_digest_while_empty():
-    assert DIGEST_OPTIONAL[-2:] == ("owed_sources", "cancel_check")
+    assert {"owed_sources", "cancel_check"} <= set(DIGEST_OPTIONAL)
     plain = sp.manifest("owed_probe", voucher_types=["probe_bill"])
     assert plain.digest() == sp.manifest("owed_probe", voucher_types=["probe_bill"], owed_sources=[],
                                          cancel_check=None).digest()

@@ -221,7 +221,7 @@ CONTRACT = WriteContract(
     "Import opening stock from a held CSV file: each row's item, warehouse, quantity and rate posts on the "
     "books' start against Temporary Opening. Call movein_file_header first and map its columns.",
     ImportMoveinStock, preview=preview_stock, commit=commit_stock, find_by_operation_key=find_stock,
-    read_set=stock_read_set, planned=None, amounts=("value",), moves_money=True,
+    read_set=stock_read_set, planned=None, amounts=("value",), moves_money=True, policy_class="ask",
     no_date_reason={"en": "Opening stock posts on the books' start."})
 
 CONTRACTS = [CONTRACT]

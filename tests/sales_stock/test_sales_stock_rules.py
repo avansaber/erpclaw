@@ -21,6 +21,8 @@ from erpclaw_stock import service as stock
 from erpclaw_stock import tables as st
 
 from sales_books import Books
+from conftest import file_books
+
 
 D = Decimal
 
@@ -38,6 +40,7 @@ def _invoices(b: Books) -> int:
 @pytest.fixture
 def wired(engine):
     """Copper Wire kept in two warehouses, neither the item's default; a service item beside it."""
+    engine = file_books(engine)
     b = Books(engine, "Rules Co")
     raw = b.stock_account("1131", "Raw Materials")
     b.warehouse("North", raw)
@@ -59,6 +62,7 @@ def test_making_a_stock_item_marks_the_core_item_stock_in_the_same_transaction(w
     assert _kind(wired, "Copper Wire") == "stock" and _kind(wired, "Consulting") == "service"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_stock_item_never_becomes_a_service_again(wired):
     with pytest.raises(DBAPIError, match="never becomes a service"):
         with wired.engine.begin() as conn:
@@ -216,6 +220,7 @@ def test_a_drafts_named_warehouse_is_kept(wired):
     assert _issue_rows(wired, draft.data["number"]) == [("South", D("110.00"))]
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_an_invoice_line_is_still_never_updated(wired):
     wired.run("create_invoice", customer="Acme Corporation", items=[{"item": "Consulting", "quantity": 1}])
     with pytest.raises(DBAPIError):
@@ -229,6 +234,7 @@ def test_an_invoice_line_is_still_never_updated(wired):
 @pytest.fixture
 def cheap(engine):
     """Three units at 0.3350: the line's amount is 1.01."""
+    engine = file_books(engine)
     b = Books(engine, "Cheap Co")
     b.warehouse("Main", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Acme Corporation")
@@ -326,6 +332,7 @@ def test_reversing_the_only_payment_of_a_partly_credited_invoice_leaves_it_submi
 
 # ---------------------------------------------------------------- the schema
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_invoice_check_refuses_an_outstanding_that_disagrees_with_payments_and_credits(cheap):
     cheap.run("create_credit_note", invoice=cheap.ids["invoice"], items=[{"item": "Washer", "quantity": 1}])
     inv = _invoice(cheap)
@@ -421,6 +428,7 @@ def _threads(fns) -> list[BaseException]:
     return errors
 
 
+@pytest.mark.postgres_only("row locks")
 def test_two_invoices_taking_the_last_stock_one_commits_and_stock_is_never_negative(wired):
     cards = [approvals.propose(wired.engine, REGISTRY.contracts["create_invoice"], dict(
         customer="Acme Corporation", items=[{"item": "Copper Wire", "quantity": 6, "warehouse": "North"}]),

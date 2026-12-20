@@ -163,6 +163,17 @@ class Refusal(Exception):
         self.data = data
 
 
+class CellRefusal(Refusal):
+    """The key check's refusal of one cell of a file. Its words hold the file's name, the row, the column number and
+    the fixed sentence, never anything of the cell, so an approval may keep them."""
+
+    def __init__(self, file: str, row: int, column: int) -> None:
+        from .credentials import CREDENTIAL_REFUSED
+
+        super().__init__(f"{file}, row {row}, column {column}. {CREDENTIAL_REFUSED}", "credential_refused",
+                         field="file")
+
+
 @dataclass
 class Ctx:
     conn: Connection
@@ -187,7 +198,7 @@ class Ctx:
         self.checks.setdefault(key, fn)
         # Observational only: retain original callable, de-duplication and refusal.
         from .approval_scope import _capture_check
-        _capture_check(self, key, self.checks[key])
+        _capture_check(self, key, fn)
 
 
 def company_ctx(conn: Connection, actor: str = "owner", company_name: str | None = None,
@@ -208,10 +219,11 @@ def company_ctx(conn: Connection, actor: str = "owner", company_name: str | None
 
 def audit(ctx: Ctx, action: str, document_type: str | None = None, document_id: str | None = None,
           approval_id: str | None = None, detail: dict | None = None) -> None:
-    ctx.conn.execute(
-        m.audit_log.insert().values(
-            id=new_id(), company_id=ctx.company_id, at=now(), actor=ctx.actor, action=action,
-            document_type=document_type, document_id=document_id, approval_id=approval_id,
-            detail=json.dumps(detail, default=str, sort_keys=True) if detail else None,
-        )
-    )
+    from .credentials import screen
+
+    row = dict(id=new_id(), company_id=ctx.company_id, at=now(), actor=ctx.actor, action=action,
+               document_type=document_type, document_id=document_id, approval_id=approval_id,
+               detail=json.dumps(detail, default=str, sort_keys=True) if detail else None)
+    # The detail is screened as the data it holds, never as the encoded column.
+    screen([{**row, "detail": json.loads(row["detail"]) if detail else None}], reject=True)
+    ctx.conn.execute(m.audit_log.insert().values(**row))

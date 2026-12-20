@@ -130,12 +130,14 @@ def test_read_returns_figures_and_writes_nothing(engine):
     assert_changes(before, snapshot(engine), {})
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_read_without_view_is_forbidden(engine):
     reader = _second(engine, "viewer", ("draft",))
     refused = door.act(engine, "get_metric", {"metric": "receivables"}, reader)
     assert (refused["kind"], refused["code"]) == ("refusal", "forbidden")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_change_without_draft_is_forbidden(engine):
     viewer = _second(engine, "reader", ("view",))
     refused = door.act(engine, "create_invoice", dict(INVOICE), viewer)

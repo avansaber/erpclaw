@@ -7,7 +7,6 @@ Both sides are bank-role leaves of this company. Home currency only.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -18,7 +17,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import MoneyError, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
 
@@ -40,10 +39,6 @@ class RecordTransfer(Input):
     amount: str = Field(min_length=1, max_length=80,
                         description="The amount as exact decimal text, e.g. 1000.00.")
     date: dt.date | None = Field(default=None, description="The transfer date, YYYY-MM-DD. Defaults to today.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _live_bank_labels(ctx: Ctx) -> list[str]:
@@ -132,12 +127,14 @@ def transfer_card(ctx: Ctx, source: dict, destination: dict, amount: Decimal, wh
     if filled_date:
         iso = when.isoformat()
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
-    return Preview(sh.card(), _token(source["id"], destination["id"], amount, when))
+    return Preview(sh.card(), state_token(source["id"], destination["id"], amount, when))
 
 
 def preview_transfer(ctx: Ctx, inp: RecordTransfer) -> Preview:
     plan = _plan(ctx, inp)
-    return transfer_card(ctx, plan.source, plan.destination, plan.amount, plan.when, inp.date is None)
+    preview = transfer_card(ctx, plan.source, plan.destination, plan.amount, plan.when, inp.date is None)
+    preview.needs = ApprovalNeeds(amount=plan.amount)
+    return preview
 
 
 def read_set_transfer(ctx: Ctx, inp: RecordTransfer) -> list[tuple[str, str]]:
@@ -203,4 +200,4 @@ CONTRACT = WriteContract(
     "Move money between two bank or cash accounts.",
     RecordTransfer, preview=preview_transfer, commit=commit_transfer,
     read_set=read_set_transfer, find_by_operation_key=transfer_by_key,
-    moves_money=True, amounts=("amount",))
+    moves_money=True, policy_class="money_out", amounts=("amount",))

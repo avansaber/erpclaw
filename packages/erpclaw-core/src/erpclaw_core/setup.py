@@ -9,10 +9,11 @@ from datetime import date
 from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Connection, Engine
 
-from . import models as m
+from . import dialect, models as m
 from .administration import ensure_owner
 from .common import Refusal, new_id, now, validate_time_zone
 from .db import OWNER_MARK, SETUP_LOCK_KEY, books_identity, create_all, owner
+from .manifest import PUBLISHER
 from .migrate import upgrade, upgrade_plugin
 from .periods import fiscal_year_bounds
 from .plugins import MESSAGE_SLOTS, REGISTRY, install_into, load_plugins, record_disabled
@@ -69,6 +70,8 @@ def create_company(engine: Engine, name: str, currency: str = "USD", fy_start_mo
     create_all(engine)
     load_plugins()
     with engine.begin() as conn:
+        if dialect.is_sqlite(conn) and conn.execute(select(m.company.c.id).limit(1)).first():
+            raise Refusal(ALREADY, "books_exist")  # one file, one company, on every caller
         if conn.execute(select(m.currency.c.code).where(m.currency.c.code == currency)).first() is None:
             raise ValueError(f"currency {currency} is not supported")
         cid = new_id()
@@ -92,7 +95,7 @@ def create_own_books(engine: Engine, runtime_role: str | None = None) -> str:
     stopped) are finished. With `runtime_role`, its grants are applied in the same transaction."""
     load_plugins()
     with engine.begin() as conn:
-        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": SETUP_LOCK_KEY})  # one bootstrap at a time
+        dialect.advisory_lock(conn, SETUP_LOCK_KEY)  # one bootstrap at a time; the file lock itself on SQLite
         if inspect(conn).has_table(m.company.name) and conn.execute(select(m.company.c.id).limit(1)).first():
             raise Refusal(ALREADY, "books_exist")
         _schema(conn)
@@ -103,7 +106,7 @@ def create_own_books(engine: Engine, runtime_role: str | None = None) -> str:
         _chart_groups(conn, cid)
         ensure_owner(conn, cid)
         _record_all_plugins(conn)
-        if runtime_role:
+        if runtime_role and not dialect.is_sqlite(conn):  # SQLite books have no roles or grants.
             from .grants import apply_grants
 
             apply_grants(conn, runtime_role)
@@ -196,7 +199,7 @@ def _record_all_plugins(conn: Connection) -> None:
         if name == "core" or name in recorded:
             continue
         p = REGISTRY.plugins[name]
-        if p.manifest.tier == "default":
+        if p.manifest.tier == "default" and p.manifest.publisher == PUBLISHER:
             install_into(conn, p)  # its branch, its record and the checks, as the company install does
         else:
             if p.migrations is not None:
@@ -217,6 +220,11 @@ def _install_plugins(conn: Connection) -> None:
             continue
         if p.kind == "country-pack":  # a country pack is the owner's choice: recorded off, switched on
             record_disabled(conn, p)  # by its own setup
+            continue
+        if p.manifest.publisher != PUBLISHER:  # never switched on in new books, approval or none
+            if p.migrations is not None:
+                upgrade_plugin(conn, p.name)  # its tables, so the switch-on card has them
+            record_disabled(conn, p)
             continue
         install_into(conn, p)  # its branch, then its record
         connector = connector or bool(MESSAGE_SLOTS & set(p.slots))

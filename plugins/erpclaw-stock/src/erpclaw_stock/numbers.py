@@ -14,11 +14,12 @@ the existing fallback.
 """
 from __future__ import annotations
 
-from pydantic import Field
 from sqlalchemy import select
 
 from erpclaw_core.common import Ctx
-from erpclaw_core.contracts import Service, ServiceModel
+from erpclaw_core.contracts import Service
+from erpclaw_core.voucher_numbers import (VoucherNumber, VoucherNumbersIn, VoucherNumbersOut, VoucherPair,
+                                           VoucherPosting)
 
 from . import tables as t
 
@@ -26,32 +27,6 @@ from . import tables as t
 KINDS = {"opening": "stock_opening", "count": "stock_count", "write_off": "stock_write_off",
          "goods_received": "stock_goods_received", "move": "stock_move"}
 TYPES = {v: k for k, v in KINDS.items()}
-
-
-class VoucherPair(ServiceModel):
-    voucher_type: str
-    voucher_id: str
-
-
-class VoucherNumbersIn(ServiceModel):
-    pairs: list[VoucherPair] = Field(default_factory=list)
-    number: str | None = None
-
-
-class VoucherNumber(ServiceModel):
-    voucher_type: str
-    voucher_id: str
-    number: str
-
-
-class VoucherPosting(ServiceModel):
-    voucher_type: str
-    voucher_id: str
-
-
-class VoucherNumbersOut(ServiceModel):
-    numbers: list[VoucherNumber] = Field(default_factory=list)
-    posting: VoucherPosting | None = None
 
 
 def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:

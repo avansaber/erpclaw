@@ -11,6 +11,8 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.masters import create_party
+from conftest import file_books
+
 from erpclaw_core.setup import create_company
 
 D = date(2026, 10, 1)
@@ -21,6 +23,7 @@ DUSTY_RATE = Decimal("3.33333333")
 @pytest.fixture
 def company(engine):
     """A fresh made-up company in USD with one customer."""
+    engine = file_books(engine)
     name = "Foreign Ledger Co"
     create_company(engine, name)
     with engine.begin() as conn:

@@ -21,10 +21,11 @@ MANIFEST = Manifest(
     contracts={"set_exchange_rate": "write", "revalue_open_balances": "write"}, calls=[],
     slots={}, voucher_types=[RUN_TYPE, REVERSAL_TYPE],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
+    # lookup_rate returns the ID, spelling and date of the same stored rate.
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
     # optional: the reference rate on the rate card comes from the exchange rates plugin when it is on
     uses=["exchange_rates.reference_rate?"],
-    plugin_contract="plugin/5", tier="default", series=["RV"],
+    plugin_contract="plugin/6", tier="default", series=["RV"],
     tool_areas={"set_exchange_rate": ToolPlace(area="ledger", place=60),
                 "revalue_open_balances": ToolPlace(area="ledger", place=80)},
     posting_types={RUN_TYPE: PostingType(moves="protected", label="an exchange revaluation", undo=_REVERSE),

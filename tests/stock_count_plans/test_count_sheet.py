@@ -31,11 +31,13 @@ def test_sheet_model(engine, monkeypatch):
     assert model["date"] == "2026-11-15"
     assert model["currency"] == "USD"
     assert model["references"] == ["Main Warehouse", "Count each line and write the figure."]
-    assert [column["title"] for column in model["table"]["columns"]] == ["Item", "Lot", "Unit", "Books", "Counted"]
+    assert [column["title"] for column in model["table"]["columns"]] == [
+        "Item", "Lot", "Bin", "Unit", "Books", "Counted"]
     assert model["table"]["rows"] == [
-        {"item": "Circuit Board", "lot": "", "unit": "unit", "books": "40", "counted": ""},
-        {"item": "Copper Wire", "lot": "", "unit": "unit", "books": "60", "counted": ""},
-        {"item": "Motor Housing Unit", "lot": "", "unit": "unit", "books": "12", "counted": ""}]
+        {"item": "Circuit Board", "lot": "", "bin": "whole warehouse", "unit": "unit", "books": "40", "counted": ""},
+        {"item": "Copper Wire", "lot": "", "bin": "whole warehouse", "unit": "unit", "books": "60", "counted": ""},
+        {"item": "Motor Housing Unit", "lot": "", "bin": "whole warehouse", "unit": "unit", "books": "12",
+         "counted": ""}]
     assert model["closing"] is False
     assert "money" not in model
 

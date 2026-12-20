@@ -11,6 +11,8 @@ from sqlalchemy import select
 from erpclaw_core import administration, db, door
 from erpclaw_core import models as m
 from test_books_server_helpers import build_open
+from conftest import IS_SQLITE_RUN
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 
@@ -18,8 +20,18 @@ INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "qu
 def _make_bo(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "Bo", ["view"], [cid])
-        administration.grant(conn, "Bo", ["view"], cid)
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name="Bo", kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            conn.execute(m.principal_grant.insert().values(
+                principal_id=pid, company_id=cid, permission="view"))
+        else:
+            administration.add_principal(conn, "Bo", ["view"], [cid])
+            administration.grant(conn, "Bo", ["view"], cid)
     return door.person(engine), door.person(engine, "Bo")
 
 
@@ -181,6 +193,7 @@ def test_3_signed_out_redirects_and_401s(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_4_bo_without_export_right_gets_403(engine):
     async def scenario():
         owner, _ = _make_bo(engine)
@@ -219,6 +232,7 @@ def test_5_open_mode_needs_the_token(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_6_no_secret_leaks_in_pages_or_payloads(engine):
     async def scenario():
         owner, _ = _make_bo(engine)

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from sqlalchemy import func, select
 
+from conftest import file_books
+
 from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.common import new_id
@@ -14,8 +16,9 @@ from service_plugins import install
 
 
 def test_insert_two_rows_without_a_role(engine, monkeypatch):
-    install(monkeypatch, engine, caller_plugin.plugin())
+    engine = file_books(engine)
     cid = create_company(engine, f"Insert co {new_id()[:8]}")
+    install(monkeypatch, engine, caller_plugin.plugin())
     card = approvals.propose(engine, REGISTRY.contracts["chart_insert_run"], {"rows": [
         {"number": "1520", "name": "Lathe", "parent": "1000"},
         {"number": "1521", "name": "Press", "parent": "1000"}]}, company_id=cid)
@@ -29,8 +32,9 @@ def test_insert_two_rows_without_a_role(engine, monkeypatch):
 
 
 def test_insert_row_with_a_role(engine, monkeypatch):
-    install(monkeypatch, engine, caller_plugin.plugin())
+    engine = file_books(engine)
     cid = create_company(engine, f"Insert role co {new_id()[:8]}")
+    install(monkeypatch, engine, caller_plugin.plugin())
     card = approvals.propose(engine, REGISTRY.contracts["chart_insert_run"], {"rows": [
         {"number": "1520", "name": "Savings", "parent": "1000", "role": "bank"}]}, company_id=cid)
     assert card.status == "card", (card.status, card.text)

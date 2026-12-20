@@ -6,18 +6,16 @@ can be sold, with their code, price and on hand, optionally under one category. 
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from decimal import Decimal
 
 from pydantic import Field, field_validator
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from erpclaw_core import masters, models as m
+from erpclaw_core import dialect, masters, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.core_contracts import NOTHING_POSTED, say
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import fmt_qty
@@ -118,10 +116,6 @@ def plan_set_item_category(ctx: Ctx, inp: SetItemCategory) -> CategoryPlan:
                                                  if row is not None])
 
 
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
-
 def preview_set_item_category(ctx: Ctx, inp: SetItemCategory) -> Preview:
     plan = plan_set_item_category(ctx, inp)
     sh = Shown(ctx.currency)
@@ -129,7 +123,7 @@ def preview_set_item_category(ctx: Ctx, inp: SetItemCategory) -> Preview:
     sh.line("Item", plan.item["name"])
     sh.line("Category", plan.stored + (f" (new: {', '.join(plan.new)})" if plan.new else ""))
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(plan.item["id"], plan.stored, ",".join(plan.new)))
+    return Preview(sh.card(), state_token(plan.item["id"], plan.stored, ",".join(plan.new)))
 
 
 def _level_by_id(ctx: Ctx, level_id: str) -> dict | None:
@@ -159,14 +153,14 @@ def commit_set_item_category(ctx: Ctx, inp: SetItemCategory, key: str) -> Result
     for level, row in zip(plan.levels, plan.rows):
         if row is None:
             level_id = new_id()
-            ctx.conn.execute(pg_insert(category).values(
+            ctx.conn.execute(dialect.insert_on_conflict_do_nothing(ctx, category).values(
                 id=level_id, company_id=ctx.company_id, name=level, parent_id=parent,
-                created_at=now()).on_conflict_do_nothing())
+                created_at=now()))
             row = _level_by_id(ctx, level_id) or _level_named(ctx, parent, level)
         parent = row["id"]
-    ctx.conn.execute(pg_insert(link).values(
+    ctx.conn.execute(dialect.insert_on_conflict_do_nothing(ctx, link).values(
         id=new_id(), company_id=ctx.company_id, category_id=parent,
-        item_id=plan.item["id"]).on_conflict_do_nothing())
+        item_id=plan.item["id"]))
     return Result(f"{plan.item['name']} is now in {plan.stored}.",
                   {"item": plan.item["name"], "category": plan.stored}, [], [])
 
@@ -192,7 +186,7 @@ SET_ITEM_CATEGORY = WriteContract(
     "Put an item in a category path such as Fasteners / Metric. Makes levels that do not exist yet. Posts nothing.",
     SetItemCategory, preview=preview_set_item_category, commit=commit_set_item_category,
     find_by_operation_key=find_set_item_category, read_set=read_set_set_item_category,
-    moves_money=False, no_date_reason={"en": "putting an item in a category posts nothing."})
+    moves_money=False, policy_class="routine", no_date_reason={"en": "putting an item in a category posts nothing."})
 
 
 # --- the catalog -----------------------------------------------------------------------------------------
@@ -223,7 +217,7 @@ def _full_path(row: dict, by_id: dict) -> str:
 
 
 def _unknown_category(category: str, levels: list[dict], by_id: dict) -> Refusal:
-    near = masters._near([{"name": _full_path(row, by_id)} for row in levels], category, plural=True)
+    near = masters.near([{"name": _full_path(row, by_id)} for row in levels], category, plural=True)
     labels = [row["name"] for row in near]
     return Refusal(f"I can't find a category called '{category}'.", "category_unknown",
                    options=labels, field="category", choices=[{"label": n, "ref": n} for n in labels])

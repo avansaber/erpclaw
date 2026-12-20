@@ -66,6 +66,7 @@ def _seeded(books):
             qty_moved="1", direction="in", value=Decimal("2.00")))
 
 
+@pytest.mark.postgres_only("migration history")
 def test_books_with_stock_and_barcodes_upgrade_through_stock_0007(engine):
     books = sf.Books(engine, CASE)
     _seeded(books)
@@ -81,7 +82,7 @@ def test_books_with_stock_and_barcodes_upgrade_through_stock_0007(engine):
     with engine.begin() as conn:
         upgrade(conn, "stock@head")
     with engine.connect() as conn:
-        assert "stock_0008" in applied_revisions(conn)
+        assert "stock_0011" in applied_revisions(conn)
     after = snapshot(engine)
     for name, rows in before.items():
         if name in ("alembic_version", "plugin_install"):

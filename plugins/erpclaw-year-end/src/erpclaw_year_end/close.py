@@ -6,7 +6,6 @@ re-checks under its locks. The plugin never posts the closing lines itself.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from decimal import Decimal
 
@@ -16,7 +15,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import canonical
 
 from . import gates
@@ -27,10 +26,6 @@ class CloseYear(Input):
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def preview_close(ctx: Ctx, inp: CloseYear) -> Preview:
@@ -70,12 +65,13 @@ def preview_close(ctx: Ctx, inp: CloseYear) -> Preview:
         sh.book("Nothing is posted: every income and expense balance is zero.")
     sh.warning("Closed years never reopen.")
     sh.title("Close the year")
-    token = _token(inp.year, state.fy["id"], state.fy["status"], re_account["id"], state.chain_bad_seq,
-                   state.trial_diff, state.stock_value, state.inventory_balance,
-                   *[(p["id"], p["status"]) for p in state.periods],
-                   *[(d["id"], d["number"], d["total"]) for d in state.drafts],
-                   *[(b.account_id, b.balance) for b in state.balances], state.net)
-    return Preview(sh.card(), token)
+    token = state_token(inp.year, state.fy["id"], state.fy["status"], re_account["id"], state.chain_bad_seq,
+                        state.trial_diff, state.stock_value, state.inventory_balance,
+                        *[(p["id"], p["status"]) for p in state.periods],
+                        *[(d["id"], d["number"], d["total"]) for d in state.drafts],
+                        *[(b.account_id, b.balance) for b in state.balances], state.net)
+    # the approval amount: the absolute net carried to retained earnings
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=abs(state.net)))
 
 
 def read_set_close(ctx: Ctx, inp: CloseYear) -> list[tuple[str, str]]:
@@ -142,5 +138,5 @@ CONTRACT = WriteContract(
     "close_year", "year_end", "write",
     "Close a fiscal year, carrying its profit or loss to retained earnings.",
     CloseYear, preview=preview_close, commit=commit_close, find_by_operation_key=close_by_key,
-    read_set=read_set_close, amounts=("value",), moves_money=True,
+    read_set=read_set_close, amounts=("value",), moves_money=True, policy_class="ask",
     no_date_reason={"en": "Closing the year posts on the last day of that year."})

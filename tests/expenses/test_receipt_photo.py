@@ -17,7 +17,8 @@ import pytest
 from sqlalchemy import select
 
 from bookdiff import changes, snapshot
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
+from erpclaw_core.common import new_id, now
 from erpclaw_core import administration, db, door, setup
 from erpclaw_core import attachments as core_attachments
 from erpclaw_core import models as m
@@ -72,7 +73,16 @@ def _held(eng, person="owner"):
 def _clerk(eng):
     with eng.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "clerk", ["view", "draft"], [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name="clerk", kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in ("view", "draft"):
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, "clerk", ["view", "draft"], [cid])
     return door.person(eng, "clerk")
 
 

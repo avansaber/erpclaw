@@ -15,11 +15,11 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _parse(argv: list[str]) -> argparse.Namespace:
-    parser = _Parser(prog=PROG, description="Run the contract checks against one plugin.")
+    parser = _Parser(prog=PROG, description="Run the contract checks against one app.")
     target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--plugin", metavar="NAME", help="an installed plugin by name")
-    target.add_argument("--path", metavar="FOLDER", help="a plugin folder (with --object)")
-    parser.add_argument("--object", metavar="MODULE:ATTR", help="the plugin object in the folder")
+    target.add_argument("--plugin", metavar="NAME", help="an installed app by name")
+    target.add_argument("--path", metavar="FOLDER", help="an app folder (with --object)")
+    parser.add_argument("--object", metavar="MODULE:ATTR", help="the app object in the folder")
     parser.add_argument("--scenarios", metavar="FILE", help="a scenarios file (KIT_SCENARIOS, KIT_UPGRADES)")
     parser.add_argument("--only", metavar="N,N", help="run only these checks by number")
     parser.add_argument("--database-url", metavar="URL", help="the _test database (else ERPCLAW_PG_TEST_URL)")
@@ -53,6 +53,7 @@ def _run(args: argparse.Namespace, checks: list) -> int:
     from dataclasses import replace
 
     from .books import database_url, fresh_books
+    from .check_imports import NUMBER as IMPORT_CHECK
     from .target import load_alone, load_scenarios_file
 
     if args.only is not None:
@@ -96,7 +97,8 @@ def _run(args: argparse.Namespace, checks: list) -> int:
                 problems = [f"check raised {type(e).__name__}: {e}"]
             if problems:
                 failed = True
-                print(f"check {number}, {title}: failed: {problems[0]}")
+                for problem in problems if number == IMPORT_CHECK else problems[:1]:
+                    print(f"check {number}, {title}: failed: {problem}")
             else:
                 print(f"check {number}, {title}: passed")
     finally:

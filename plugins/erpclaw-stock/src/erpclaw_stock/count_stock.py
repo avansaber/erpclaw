@@ -6,11 +6,15 @@ retain their original positions. No zero direction or schema extension is used.
 
 A line may name a lot, a unit or a scan instead of only typing the item. The
 counted figure and the rate are in the line's unit; the difference is in stock
-units. Each line of a lot-tracked item counts one lot or the untracked rest; a
-difference on a serial-tracked item is refused. The count sheet reuses the one
-count line below. Where bins of the warehouse hold the item, a line counts one
-bin: its books are the bin's quantity, and the bin's quantity moves with the
-difference.
+units. Each line of a lot-tracked item counts one lot or the untracked rest, in
+the whole warehouse; where bins hold the item, the bin the line names takes the
+difference. A difference on a serial-tracked item is refused. Any other line
+counts one place: where bins of the warehouse hold the item, one bin, whose
+quantity is its books and moves with the difference, or the stock outside bins,
+named by the word for stock in no bin; else the warehouse. A count holds one
+line for each place of an item, and one for each lot. Every gain is valued at
+the item's average cost in the warehouse before the count, so line order never
+changes it. The count sheet reads its lines through the same reading below.
 """
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ import datetime as dt
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Annotated
 
@@ -27,14 +31,16 @@ from sqlalchemy import select
 
 from erpclaw_core import integration, ledger, masters, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.numbering import next_number
+from erpclaw_core.text import same_text
 from erpclaw_core.units import stock_quantity
 
 from . import service as s, tables as t
 from .barcodes import resolve_barcode, scan_line
-from .bin_rule import LineBin, at_bin, check_taken, follow, line_bin
+from .bin_rule import LineBin, at_bin, check_outside, check_taken, follow, line_bin
+from .bins import UNASSIGNED, bin_quantities
 from .entry_posting import EntryPostingError, entry_posting_lines
 from .lots import find_lot, lots_on_hand
 from .opening_stock import Number
@@ -74,7 +80,8 @@ class CountLine(Input):
                              description="The unit the counted figure and the rate are in, e.g. box. "
                                          "Leave out for the item's stock unit.")
     bin: str | None = Field(default=None, min_length=1, max_length=40,
-                            description="The bin counted, only if the owner named one.")
+                            description="The bin counted, only if the owner named one; unassigned for the stock "
+                                        "outside bins.")
 
 
 class RecordStockCount(Input):
@@ -97,6 +104,27 @@ class CountObservation:
     unit: str | None = None  # the line's unit, None for the stock unit
     unit_qty: Decimal | None = None  # the counted figure as said, in the line's unit
     bin: LineBin | None = None  # the counted bin, None where the line counts the warehouse
+    outside_bins: bool = False  # the line names the word for stock in no bin
+    outside_lots: bool = False  # an item tracked by lot, with no lot named: the stock held outside any lot
+    warehouse_qty: Decimal = ZERO  # the warehouse's books before the count
+    place_rows: list[tuple[str, str]] = field(default_factory=list)  # the bin rows the line's place was read from
+
+
+@dataclass
+class CountSaid:
+    """One count line as resolved, before it is read against the books: its item, warehouse and lot row (None for
+    an untracked item or the stock outside lots), the counted figure in stock units, the owner's rate, the line's
+    unit with the figure as said, and the bin as said (a code, the word for stock in no bin, or None). `index` is
+    the line's place in the card, from 0."""
+    index: int
+    item: dict
+    warehouse: dict
+    lot: dict | None
+    counted: Decimal
+    rate: Decimal | None
+    unit: str | None = None
+    unit_qty: Decimal | None = None
+    bin_said: str | None = None
 
 
 @dataclass
@@ -114,8 +142,8 @@ class CountPlan:
 
 
 def _same_head(first: s.Pair, later: s.Pair) -> None:
-    # _issue_moves/_receipt_move own valuation and may reread this pair. A preview
-    # must not mix an earlier count difference with a later stock snapshot.
+    """Refuse a count whose books moved between two reads of one pair: a count never mixes an earlier difference
+    with a later snapshot of the books. The count and the count sheet check through this one."""
     if first.head != later.head:
         raise Refusal("Stock changed while this count was being prepared; ask again.", "stale")
 
@@ -138,89 +166,129 @@ def _lot_choices(hands) -> tuple[list[str], list[dict]]:
     return labels, [{"label": label, "ref": h.number} for label, h in zip(labels, ordered)]
 
 
-def _count_resolved(ctx: Ctx, pairs: dict, item: dict, warehouse: dict, lot: dict | None, counted: Decimal,
-                   rate: Decimal | None, unit: str | None, number: int, when: dt.date, index: int,
-                   unit_qty: Decimal | None = None, *, lock: bool = False,
-                   bin_said: str | None = None) -> CountObservation:
-    """One count line with resolved inputs against the books now: the pair's
-    books (or the lot's, or the untracked rest, or the named bin's), the
-    counted figure in stock units, and the loss or gain at book cost. `lot` is
-    the counted lot's row, None for the rest or an untracked item; `unit` with
-    `unit_qty` is the line's unit and the figure as said; `bin_said` is the
-    bin the line counts, as said. `pairs` carries the voucher's running pairs
-    across lines; `number` is the line number and `index` scopes the refusal
-    fields."""
-    if lot is not None and not item.get("lot_tracked"):
-        raise Refusal(f"{item['name']} is not tracked by lot, so it takes no lot number ({lot['number'].strip()}).",
-                      "lot_not_tracked", field=f"lines.{index}.lot", item=item["name"], lot=lot["number"].strip())
-    hands = []
-    if item.get("lot_tracked") or lot is not None:
-        hands = [h for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0]
-        if lot is None and hands:
-            options, choices = _lot_choices(hands)
-            raise Refusal(f"{item['name']} needs a lot number on each count line.", "lot_required",
-                          field=f"lines.{index}.lot", item=item["name"], options=options, choices=choices)
+def _says_outside(said: str | None) -> bool:
+    """Whether a line's bin, as said, is the word for stock in no bin."""
+    return said is not None and same_text(said, UNASSIGNED)
+
+
+LOT_ONCE = (" A lot-tracked item is counted once per lot for the whole warehouse; the bin on the line takes the "
+            "difference.")
+
+
+def _duplicate(said: CountSaid, place: LineBin | None, outside_bins: bool, *, sheet: bool) -> Refusal:
+    """The refusal of a second line of one item's place, or of one lot, in the words of the count or the count sheet."""
+    name, where = said.item["name"], said.warehouse["name"]
+    if said.item.get("lot_tracked"):
+        named = name if said.lot is None else f"{name} lot {said.lot['number']}"
+        text = (f"{named} appears twice in that count sheet; give one figure for it." if sheet else
+                f"{named} in {where} appears twice in that count; give one figure for it.")
+        if said.bin_said is not None:
+            text += LOT_ONCE
+    elif place is not None:
+        text = (f"{name} in bin {place.code} appears twice in that count sheet; give one figure for it." if sheet
+                else f"{name} in bin {place.code} of {where} appears twice in that count; give one figure for it.")
+    elif outside_bins:
+        text = (f"{name} outside bins appears twice in that count sheet; give one figure for it." if sheet else
+                f"{name} outside bins in {where} appears twice in that count; give one figure for it.")
+    else:
+        text = (f"{name} appears twice in that count sheet; give one figure for it." if sheet else
+                f"{name} in {where} appears twice in that count; give one figure for it.")
+    return Refusal(text, "count_duplicate")
+
+
+def _read_count_lines(ctx: Ctx, said: list[CountSaid], when: dt.date, *, lock: bool, sheet: bool = False,
+                      pairs: dict | None = None, seen: set | None = None) -> list[CountObservation]:
+    """Read resolved count lines against the books, for the count and the count sheet alike, and refuse a count whose
+    losses take more out of a place than it holds. Each line counts one place of its item's warehouse:
+
+    - a lot's line counts the lot in the whole warehouse, and the line of an item tracked by lot that names no lot
+      counts the stock held outside any lot there; where bins hold the item, the bin the line names takes the
+      difference, or the stock outside bins when it names the word for stock in no bin;
+    - any other line that names a bin counts that bin: its books are what the bin holds;
+    - one that names the word for stock in no bin counts the stock outside bins: the head less the bins;
+    - one that names none counts the warehouse, which no bin then holds.
+
+    Every figure is the books before the count, read once the line's head is locked: never the count's running
+    pair, so line order changes no books. A count holds one line for each place of an item and one for each lot
+    (`count_duplicate`, in the words of the count or, with `sheet`, the count sheet). A loss leaves its place on the
+    running pair, at FIFO or moving-average cost. A gain is valued at the item's average cost in the warehouse
+    before the count, round(value x gain / quantity) once; only where the warehouse held none of it does the line
+    give its own rate, and a rate on one line never values another. `pairs` carries the running pairs across the
+    lines and `seen` their places, so that a caller may read its lines one at a time."""
+    pairs = {} if pairs is None else pairs
+    seen = set() if seen is None else seen
+    observations = [_read_count_line(ctx, pairs, seen, one, when, lock=lock, sheet=sheet) for one in said]
+    check_bins_taken(ctx, observations)
+    check_outside_taken(ctx, observations)
+    return observations
+
+
+def _read_count_line(ctx: Ctx, pairs: dict, seen: set, said: CountSaid, when: dt.date, *, lock: bool,
+                     sheet: bool) -> CountObservation:
+    """One line of `_read_count_lines`."""
+    item, warehouse, lot, index = said.item, said.warehouse, said.lot, said.index
+    number = index + 1
     pair = s._pair(ctx, pairs, item["id"], warehouse["id"], when, lock=lock)
     # the head is locked now, so the bins read below cannot move under this count
-    place = line_bin(ctx, item["id"], warehouse["id"], bin_said, required=True, into=True,
-                     field=f"lines.{index}.bin")
+    outside_bins = _says_outside(said.bin_said)
+    place = None if outside_bins else line_bin(ctx, item["id"], warehouse["id"], said.bin_said, required=True,
+                                               into=True, field=f"lines.{index}.bin")
+    tracked = bool(item.get("lot_tracked"))
+    key = (item["id"], warehouse["id"], lot["id"] if lot is not None else None,
+           None if tracked or place is None else place.bin_id)
+    if key in seen:
+        raise _duplicate(said, place, outside_bins, sheet=sheet)
+    seen.add(key)
+    before_qty, before_value = (pair.head["qty"], pair.head["value"]) if pair.head is not None else (ZERO, ZERO)
+    rows = list(place.read_set) if place is not None else []
+    rest = None
+    if outside_bins:
+        found = bin_quantities(ctx, item["id"], warehouse["id"])
+        rest, rows = max(found["unassigned"]["qty"], ZERO), [tuple(r) for r in found["read_set"]]
+    outside_lots = False
     if lot is not None:
-        # a lot is counted in the warehouse; bins hold the item, not the lot, so the named bin takes the difference
-        hand = next((h for h in hands if h.lot_id == lot["id"]), None)
-        books_qty = hand.qty if hand is not None else ZERO
+        hand = next((h for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.lot_id == lot["id"]), None)
+        books = hand.qty if hand is not None and hand.qty > 0 else ZERO
+    elif tracked:
+        held = sum((h.qty for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0), ZERO)
+        books, outside_lots = max(before_qty - held, ZERO), True
     elif place is not None:
-        books_qty = place.qty
-    elif item.get("lot_tracked"):
-        # the books before the count: the running pair may already carry the moves of this count's lot lines
-        before = pair.head["qty"] if pair.head is not None else ZERO
-        books_qty = max(before - sum((h.qty for h in hands), ZERO), ZERO)
+        books = place.qty
+    elif rest is not None:
+        books = rest
     else:
-        books_qty = pair.qty
-    difference = counted - books_qty
+        books = before_qty
+    difference = said.counted - books
     if difference != 0 and item.get("serial_tracked"):
         raise Refusal(f"{item['name']} is tracked by serial number: write off or receive each serial number instead.",
-                      "serial_count_unsupported", field=f"lines.{index}.counted")
+                      "serial_count_unsupported", field=f"lines.{index}.{'quantity' if sheet else 'counted'}")
     move, rate_used = None, None
+    lot_id = lot["id"] if lot is not None else None
     if difference < 0:
-        move = count_loss(ctx, pair, -difference, number, lot["id"] if lot is not None else None, when,
-                          lock=lock, outside_lots=bool(item.get("lot_tracked")))
-        carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
+        move = count_loss(ctx, pair, -difference, number, lot_id, when, lock=lock, outside_lots=outside_lots)
     elif difference > 0:
-        if pair.qty == 0:
-            if rate is None:
-                raise _rate_question(item, pair, difference, index, unit=unit, unit_qty=unit_qty)
-            rate_used = rate
-            if unit is None and lot is None:
-                move = s._receipt_move(ctx, item["id"], warehouse["id"], difference, rate_used, when, lock=lock,
-                                       pairs=pairs)
-                _same_head(pair, move.pair)
-                pair = move.pair
-                move.line_no = number
-            else:
-                gain_unit = unit_qty if unit is not None else difference
-                value = receipt_value(gain_unit, rate_used, ctx.currency)
-                if value == 0:
-                    raise Refusal(f"That receipt is worth less than {s.smallest_unit(ctx.currency)} at that rate.",
-                                  "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
-                move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
-                if move.layer:
-                    move.merge_into = s._merge_target(pair, difference, value,
-                                                      lot["id"] if lot is not None else None)
-                s._apply(pair, move)
-            carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
+        if before_qty <= 0:
+            if said.rate is None:
+                raise _rate_question(item, pair, difference, index, unit=said.unit, unit_qty=said.unit_qty)
+            rate_used = said.rate
+            value = receipt_value(said.unit_qty if said.unit is not None else difference, rate_used, ctx.currency)
+            if value == 0:
+                raise Refusal(f"That receipt is worth less than {s.smallest_unit(ctx.currency)} at that rate.",
+                              "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
         else:
-            value = _rounded(pair.value, difference, pair.qty, ctx.currency)
+            value = _rounded(before_value, difference, before_qty, ctx.currency)
             if value == 0:
                 raise Refusal(f"That count gain is worth less than {s.smallest_unit(ctx.currency)} at book cost.",
                               "receipt_below_minor_unit", unit=s.smallest_unit(ctx.currency))
-            move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo")
-            if move.layer:
-                move.merge_into = s._merge_target(pair, difference, value,
-                                                  lot["id"] if lot is not None else None)
-            s._apply(pair, move)
-            carry_move_extras(move, lot=lot, unit=unit, unit_qty=unit_qty)
-    return CountObservation(number, item, pair, books_qty, counted, difference, move, rate_used, rate,
-                            lot=lot, unit=unit, unit_qty=unit_qty, bin=place)
+        move = s.Move(pair, "in", difference, value, number, layer=pair.item["method"] == "fifo", lot_id=lot_id)
+        if move.layer:
+            move.merge_into = s._merge_target(pair, difference, value, lot_id)
+        s._apply(pair, move)
+    if move is not None:
+        carry_move_extras(move, lot=lot, unit=said.unit, unit_qty=said.unit_qty)
+    return CountObservation(number, item, pair, books, said.counted, difference, move, rate_used, said.rate,
+                            lot=lot, unit=said.unit, unit_qty=said.unit_qty, bin=place, outside_bins=outside_bins,
+                            outside_lots=outside_lots, warehouse_qty=before_qty, place_rows=rows)
 
 
 def count_loss(ctx: Ctx, pair: s.Pair, qty: Decimal, number: int, lot_id: str | None, when: dt.date, *,
@@ -288,14 +356,9 @@ def _resolve_line_counted(ctx: Ctx, item: dict, counted: Decimal, unit: str | No
     return out.stock_quantity, unit.strip(), counted
 
 
-def count_line(ctx: Ctx, pairs: dict, seen: set, rows: set, line: CountLine, index: int,
-               when: dt.date, *, lock: bool = False) -> CountObservation:
-    """One raw count line against the books now: the item by name or by scan,
-    its warehouse, its lot and its unit, one line for each item, warehouse and
-    lot, then the pair's books (or the lot's, or the untracked rest), the
-    counted figure and the loss or gain at book cost. `pairs` carries the
-    voucher's running pairs across lines, `seen` its duplicate keys, `rows`
-    its read-set rows. The count sheet calls this for each of its lines."""
+def _resolve_count_line(ctx: Ctx, line: CountLine, index: int) -> CountSaid:
+    """One raw count line resolved: the item by name or by scan, its warehouse, its lot and its unit. An item kept
+    by lot whose lots hold stock in the warehouse needs a lot on each line."""
     if line.item is None and line.scan is None:
         raise Refusal("Name the item or scan its barcode.", "item_or_scan_required", field=f"lines.{index}.item")
     if line.scan is not None:
@@ -327,26 +390,31 @@ def count_line(ctx: Ctx, pairs: dict, seen: set, rows: set, line: CountLine, ind
         raise
     lot_row = _resolve_line_lot(ctx, item, wh, line.lot, index)
     counted_stock, unit, unit_qty = _resolve_line_counted(ctx, item, line.counted, unit_name, index)
-    number = index + 1
-    key = (item["id"], wh["id"], lot_row["id"] if lot_row is not None else None)
-    if key in seen:
-        if lot_row is None:
-            text = f"{item['name']} in {wh['name']} appears twice in that count; give one figure for it."
-        else:
-            text = (f"{item['name']} lot {lot_row['number']} in {wh['name']} appears twice in that count; "
-                    "give one figure for it.")
-        if line.bin is not None:
-            text += " A count takes one bin of an item; count its other bins in a count of their own."
-        raise Refusal(text, "count_duplicate")
-    seen.add(key)
-    row = _count_resolved(ctx, pairs, item, wh, lot_row, counted_stock, line.rate, unit, number, when, index,
-                          unit_qty, lock=lock, bin_said=line.bin)
-    rows.update({("item", item["id"]), ("stock_item", row.pair.item["id"]),
-                 ("stock_warehouse", wh["id"]), ("account", row.pair.account)})
+    if lot_row is None and item.get("lot_tracked"):
+        hands = [h for h in lots_on_hand(ctx, item["id"], wh["id"]) if h.qty > 0]
+        if hands:
+            options, choices = _lot_choices(hands)
+            raise Refusal(f"{item['name']} needs a lot number on each count line.", "lot_required",
+                          field=f"lines.{index}.lot", item=item["name"], options=options, choices=choices)
+    return CountSaid(index, item, wh, lot_row, counted_stock, line.rate, unit, unit_qty, line.bin)
+
+
+def _note_rows(rows: set, row: CountObservation) -> None:
+    """Add the rows one observation was read from to a card's read set."""
+    rows.update({("item", row.item["id"]), ("stock_item", row.pair.item["id"]),
+                 ("stock_warehouse", row.pair.wh["id"]), ("account", row.pair.account)})
     if row.pair.head is not None:
         rows.add(("stock_head", row.pair.head["id"]))
-    if row.bin is not None:
-        rows.update(row.bin.read_set)
+    rows.update(row.place_rows)
+
+
+def count_line(ctx: Ctx, pairs: dict, seen: set, rows: set, line: CountLine, index: int,
+               when: dt.date, *, lock: bool = False) -> CountObservation:
+    """One raw count line against the books now: resolved, then read as `_read_count_lines` reads every count line.
+    `pairs` carries the voucher's running pairs across lines, `seen` its places, `rows` its read-set rows."""
+    row = _read_count_lines(ctx, [_resolve_count_line(ctx, line, index)], when, lock=lock, pairs=pairs,
+                            seen=seen)[0]
+    _note_rows(rows, row)
     return row
 
 
@@ -411,22 +479,19 @@ def write_count_lines(ctx: Ctx, voucher_id: str, observations: list[CountObserva
         if row.bin is not None:
             values["bin_id"] = row.bin.bin_id
         ctx.conn.execute(t.voucher_line.insert().values(**values))
-        s._entry_id(ctx, mv, when, VOUCHER, voucher_id)
-        follow(ctx, row.item["id"], row.pair.wh["id"], row.bin, row.difference)
+        eid = s._entry_id(ctx, mv, when, VOUCHER, voucher_id)
+        follow(ctx, row.item["id"], row.pair.wh["id"], row.bin, row.difference, [eid])
 
 
 def plan_count(ctx: Ctx, inp: RecordStockCount, *, lock: bool = False) -> CountPlan:
     when = inp.date or ctx.today
     period = ledger.open_period(ctx, when)
-    observations, moves, seen = [], [], set()
-    pairs: dict = {}
     rows = {("company", ctx.company_id), ("fiscal_year", period["fiscal_year_id"]), ("fiscal_period", period["id"])}
-    for index, line in enumerate(inp.lines):
-        row = count_line(ctx, pairs, seen, rows, line, index, when, lock=lock)
-        if row.move is not None:
-            moves.append(row.move)
-        observations.append(row)
-    check_bins_taken(ctx, observations)
+    said = [_resolve_count_line(ctx, line, index) for index, line in enumerate(inp.lines)]
+    observations = _read_count_lines(ctx, said, when, lock=lock)
+    for row in observations:
+        _note_rows(rows, row)
+    moves = [row.move for row in observations if row.move is not None]
     if not moves:
         matches = "; ".join(f"{fmt_qty(row.counted)} {row.item['name']}{_lot_bit(row)} in {_place(row)}"
                             for row in observations)
@@ -450,10 +515,33 @@ def check_bins_taken(ctx: Ctx, observations: list) -> None:
 
 
 def _place(row: CountObservation) -> str:
-    """Where the observation counted: the warehouse, or the bin of it. A lot is counted in the warehouse."""
-    if row.bin is None or row.lot is not None:
+    """Where the observation counted: the warehouse, the stock outside its bins, or one bin of it. A lot, and the
+    stock outside lots, is counted in the warehouse."""
+    if row.lot is not None or row.outside_lots or (row.bin is None and not row.outside_bins):
         return row.pair.wh["name"]
+    if row.bin is None:
+        return f"{row.pair.wh['name']} outside bins"
     return f"bin {row.bin.code} of {row.pair.wh['name']}"
+
+
+def place_label(label: str, row: CountObservation) -> str:
+    """A card label with the line's place: "Gizmo @ B-01", or "Gizmo @ unassigned" for the stock outside bins."""
+    return f"{label} @ {UNASSIGNED}" if row.outside_bins else at_bin(label, row.bin)
+
+
+def check_outside_taken(ctx: Ctx, observations: list) -> None:
+    """Refuse a count whose losses take more out of the stock outside bins than it holds, while bins of the warehouse
+    hold the item, before anything is written. Only a lot's line, or the line of the stock outside lots, can: it
+    counts the warehouse, and names the word for stock in no bin to take its difference there. Any other line that
+    names it counts that stock, so its loss never takes more."""
+    taken: dict[tuple[str, str], tuple[Decimal, int]] = {}
+    for row in observations:
+        if row.outside_bins and row.difference < 0 and (row.lot is not None or row.outside_lots):
+            key = (row.item["id"], row.pair.wh["id"])
+            qty, first = taken.get(key, (ZERO, row.number - 1))
+            taken[key] = (qty - row.difference, first)
+    for (item_id, warehouse_id), (qty, index) in taken.items():
+        check_outside(ctx, item_id, warehouse_id, qty, {"field": f"lines.{index}.bin"}, written=False)
 
 
 def lot_in_bin_words(lot_number: str, counted: Decimal, warehouse_name: str, bin_code: str,
@@ -505,7 +593,7 @@ def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
                 text += f" (less than {s.smallest_unit(ctx.currency)})"
         if row.supplied_rate is not None and row.rate_used is None:
             text += "; the supplied rate is not used for this adjustment"
-        sh.line(at_bin(row.item["name"], row.bin), text)
+        sh.line(place_label(row.item["name"], row), text)
         if row.lot is not None and row.bin is not None:
             sh.line(f"Bin {row.bin.code}", lot_in_bin_words(row.lot["number"], row.counted, row.pair.wh["name"],
                                                             row.bin.code, row.difference))
@@ -522,7 +610,9 @@ def preview_count(ctx: Ctx, inp: RecordStockCount) -> Preview:
             sh.book(f"{account['number']} {account['name']}{mapped}: {side} {sh.amount(value)} {ctx.currency}")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    # the approval amount: the gross value of the gains and losses, as the count sheet states it
+    gross = sum((abs(mv.value) for mv in plan.moves), ZERO)
+    return Preview(card, token, needs=ApprovalNeeds(amount=gross))
 
 
 def count_read_set(ctx: Ctx, inp: RecordStockCount) -> list[tuple[str, str]]:
@@ -580,4 +670,4 @@ def find_count(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Record physical stock counts and adjust the differences at book cost.",
     RecordStockCount, preview=preview_count, commit=commit_count, find_by_operation_key=find_count,
-    read_set=count_read_set, planned=None, amounts=("value",), moves_money=True)
+    read_set=count_read_set, planned=None, amounts=("value",), moves_money=True, policy_class="routine")

@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-expenses"
 version = "0.0.1"
-description = "ERPClaw expenses plugin"
+description = "ERPClaw expenses app"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core"]

@@ -29,6 +29,7 @@ from sqlalchemy.exc import DBAPIError
 from erpclaw_core import db, door, setup
 from erpclaw_core.migrate import applied_revisions, upgrade
 from erpclaw_core import models as m
+from conftest import IS_SQLITE_RUN
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.plugins import REGISTRY, call_service
 from erpclaw_sales import tables as t
@@ -183,6 +184,7 @@ def test_change_estimate_works_after_the_cancel(books, monkeypatch):
 
 # 3. a quote whose invoice is not cancelled stays frozen
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_quote_whose_invoice_stands_stays_frozen(books, monkeypatch):
     eng, owner = books
     _quote(eng, owner, monkeypatch)
@@ -207,6 +209,7 @@ def test_a_quote_whose_invoice_stands_stays_frozen(books, monkeypatch):
     assert refused["text"] == f"Already converted to {first}."
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_after_the_cancel_the_backward_move_needs_that_cancel_in_the_same_transaction(books, monkeypatch):
     """An invoice cancelled in an earlier transaction does not unfreeze a quote linked to it, and the move
     back clears the link and keeps every other column."""
@@ -324,10 +327,11 @@ def test_the_audit_log_records_the_move(books, monkeypatch):
     (cancelled,) = _audit(eng, "cancel_invoice")
     assert moved["actor"] == cancelled["actor"]
     assert moved["at"] <= cancelled["at"]  # the time of the move: the quote goes back, then the cancel's own row
-    with eng.connect() as conn:  # written by the cancel's own transaction
-        xmins = conn.execute(text("SELECT id, xmin::text FROM audit_log WHERE id IN (:a, :b)"),
-                             {"a": moved["id"], "b": cancelled["id"]}).all()
-    assert len(xmins) == 2 and len({x for _, x in xmins}) == 1, xmins
+    if not IS_SQLITE_RUN:  # written by the cancel's own transaction (file books have no xmin)
+        with eng.connect() as conn:
+            xmins = conn.execute(text("SELECT id, xmin::text FROM audit_log WHERE id IN (:a, :b)"),
+                                 {"a": moved["id"], "b": cancelled["id"]}).all()
+        assert len(xmins) == 2 and len({x for _, x in xmins}) == 1, xmins
 
 
 # 6. get_estimate of an ordered quote names its invoice; after the cancel it reads open
@@ -401,11 +405,12 @@ def test_each_conversion_is_recorded_and_the_record_outlives_the_cancel(books, m
     (row,) = _conversions(eng)
     assert (row["company_id"], row["estimate_id"], row["invoice_id"]) == (est["company_id"], est["id"], inv1["id"])
     assert row["converted_at"] is not None
-    with eng.connect() as conn:  # written by the conversion's own transaction
-        xmins = conn.execute(text("SELECT (SELECT xmin::text FROM sales_estimate_conversion WHERE id = :c), "
-                                  "(SELECT xmin::text FROM sales_invoice WHERE id = :i)"),
-                             {"c": row["id"], "i": inv1["id"]}).one()
-    assert xmins[0] == xmins[1], xmins
+    if not IS_SQLITE_RUN:  # written by the conversion's own transaction (file books have no xmin)
+        with eng.connect() as conn:
+            xmins = conn.execute(text("SELECT (SELECT xmin::text FROM sales_estimate_conversion WHERE id = :c), "
+                                      "(SELECT xmin::text FROM sales_invoice WHERE id = :i)"),
+                                 {"c": row["id"], "i": inv1["id"]}).one()
+        assert xmins[0] == xmins[1], xmins
 
     _cancel(eng, owner, monkeypatch, first)  # the quote goes back open, its link cleared: the record stays
     assert (_estimate(eng)["status"], _estimate(eng)["converted_invoice_id"]) == ("open", None)
@@ -424,6 +429,7 @@ def test_each_conversion_is_recorded_and_the_record_outlives_the_cancel(books, m
                             {"invoice_id": inv1["id"], "invoice_number": first}) == {"number": EST, "ordered": False}
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_conversion_record_is_append_only(books, monkeypatch):
     eng, owner = books
     _quote(eng, owner, monkeypatch)
@@ -453,6 +459,7 @@ def test_the_conversion_record_is_append_only(books, monkeypatch):
     assert _conversions(eng) == before
 
 
+@pytest.mark.postgres_only("migration history")
 def test_the_migration_records_the_quotes_already_ordered_from_their_link(books, monkeypatch):
     """Books at sq_0001 with an ordered quote and an open one: sq_0002 records the ordered quote's conversion
     from its link (no time: converted before the record began), and the cancel then gives it back."""

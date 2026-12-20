@@ -133,7 +133,7 @@ def world(monkeypatch):
     def no_map(*args):raise AssertionError("No mapping expected")
     monkeypatch.setattr(o.integration,"account_codes",no_map)
     monkeypatch.setattr(REGISTRY,"contract_plugin",{o.NAME:"stock"})
-    monkeypatch.setattr(approvals,"_row_digest",lambda *args:"digest")
+    monkeypatch.setattr(approvals,"row_digest",lambda *args:"digest")
     authority = RecordedApproval(ctx, lambda: SimpleNamespace(status=conn.status, contract=conn.contract, company_id="co"), lambda: conn.outcome)
     authority.wrap(monkeypatch, o, "commit_count")
     return SimpleNamespace(ctx=ctx,authority=authority,conn=conn,items=items,whs=whs,stocks=stocks,states=states,state=state,
@@ -316,7 +316,7 @@ def test_mixed_commit_has_only_real_movements_with_original_line_number(world,mo
 
 def test_unchanged_head_changes_invalidate_mixed_count_before_any_write(world,monkeypatch):
     inp=mixed();prepare_commit(world,monkeypatch,inp)
-    monkeypatch.setattr(approvals,"_row_digest",lambda conn,t,k:"changed" if (t,k)==("stock_head","head-wire") else "digest")
+    monkeypatch.setattr(approvals,"row_digest",lambda conn,t,k:"changed" if (t,k)==("stock_head","head-wire") else "digest")
     with pytest.raises(Refusal) as exc:o.commit_count(world.ctx,inp,"key")
     assert exc.value.code=="stale" and world.conn.events==["preflight"] and world.conn.inserts==[]
 

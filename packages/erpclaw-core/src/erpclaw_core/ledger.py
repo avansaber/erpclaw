@@ -154,7 +154,9 @@ def cash_account(ctx: Ctx) -> dict:
 
 
 def _for_update(ctx: Ctx, query):
-    return query.with_for_update()
+    from . import dialect
+
+    return dialect.for_update(ctx, query)
 
 
 for_update = _for_update  # a plugin locks its own rows the same way (FOR UPDATE)
@@ -162,7 +164,9 @@ for_update = _for_update  # a plugin locks its own rows the same way (FOR UPDATE
 
 def _for_share(conn, query):
     """FOR SHARE (a principal's row at a card commit)."""
-    return query.with_for_update(read=True)
+    from . import dialect
+
+    return dialect.for_share(conn, query)
 
 
 def _lock_head(ctx: Ctx) -> dict:
@@ -739,6 +743,27 @@ def balance(ctx: Ctx, account_id: str, as_of: date) -> Decimal:
     return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
 
 
+# The refusal sentences of `close_year`, held once: the year-end close preview refuses with these same
+# sentences and codes, so the preview never says what the close would not.
+NO_YEAR = "That fiscal year is not in this company's books."
+EARLIER_YEAR_OPEN = "An earlier fiscal year is still open; years close in order."
+NO_NEXT_YEAR = "Create the next fiscal year first; it is where the year carries forward."
+RETAINED_EARNINGS_NONE = "The company needs exactly one retained earnings account to close a year."
+RETAINED_EARNINGS_BAD = "The retained earnings account must be an equity account, not a group and not frozen."
+CHAIN_BROKEN = "The books' chain does not verify; a year is not closed on books that fail it."
+TRIAL_BALANCE = "The trial balance does not balance; a year is not closed on it."
+
+
+def year_closed_words(label) -> str:
+    """The refusal sentence for a fiscal year that is already closed."""
+    return f"Fiscal year {label} is already closed."
+
+
+def periods_not_locked_words(start_date: date, status: str) -> str:
+    """The refusal sentence for a year with a period not locked: the first such period's start and status."""
+    return f"Lock every period of the year first: the period starting {start_date:%d %b %Y} is {status}."
+
+
 def close_year(ctx: Ctx, fiscal_year_id: str) -> PostingResult | None:
     """Close a fiscal year. Locks, in this
     fixed order: the chain head, the year, its periods by date. Writes the
@@ -750,36 +775,32 @@ def close_year(ctx: Ctx, fiscal_year_id: str) -> PostingResult | None:
     fy = ctx.conn.execute(_for_update(ctx, select(fy_t).where(
         fy_t.c.id == fiscal_year_id, fy_t.c.company_id == ctx.company_id))).mappings().first()
     if fy is None:
-        raise Refusal("That fiscal year is not in this company's books.", "no_year")
+        raise Refusal(NO_YEAR, "no_year")
     if fy["status"] != "open":
-        raise Refusal(f"Fiscal year {fy['label']} is already closed.", "year_closed")
+        raise Refusal(year_closed_words(fy["label"]), "year_closed")
     if ctx.conn.execute(select(fy_t.c.id).where(fy_t.c.company_id == ctx.company_id, fy_t.c.status != "closed",
                                                 fy_t.c.start_date < fy["start_date"]).limit(1)).first():
-        raise Refusal("An earlier fiscal year is still open; years close in order.", "earlier_year_open")
+        raise Refusal(EARLIER_YEAR_OPEN, "earlier_year_open")
     periods = [dict(r) for r in ctx.conn.execute(_for_update(ctx, select(fp).where(
         fp.c.fiscal_year_id == fiscal_year_id).order_by(fp.c.start_date))).mappings()]
     not_locked = [r for r in periods if r["status"] != "locked"]
     if not_locked:
         r = not_locked[0]
-        raise Refusal(f"Lock every period of the year first: the period starting {r['start_date']:%d %b %Y} "
-                      f"is {r['status']}.", "periods_not_locked")
+        raise Refusal(periods_not_locked_words(r["start_date"], r["status"]), "periods_not_locked")
     if not ctx.conn.execute(select(fy_t.c.id).where(fy_t.c.company_id == ctx.company_id,
                                                     fy_t.c.start_date > fy["end_date"]).limit(1)).first():
-        raise Refusal("Create the next fiscal year first; it is where the year carries forward.", "no_next_year",
-                      next_action="open_fiscal_year")
+        raise Refusal(NO_NEXT_YEAR, "no_next_year", next_action="open_fiscal_year")
     re_rows = ctx.conn.execute(select(m.account).where(m.account.c.company_id == ctx.company_id,
                                                        m.account.c.account_type == "retained_earnings")).mappings().all()
     if len(re_rows) != 1:
-        raise Refusal("The company needs exactly one retained earnings account to close a year.",
-                      "retained_earnings")
+        raise Refusal(RETAINED_EARNINGS_NONE, "retained_earnings")
     re_acc = re_rows[0]
     if re_acc["root_type"] != "equity" or re_acc["is_group"] or re_acc["frozen"]:
-        raise Refusal("The retained earnings account must be an equity account, not a group and not frozen.",
-                      "retained_earnings")
+        raise Refusal(RETAINED_EARNINGS_BAD, "retained_earnings")
     if verify_chain(ctx.conn, ctx.company_id) is not None:
-        raise Refusal("The books' chain does not verify; a year is not closed on books that fail it.", "chain_broken")
+        raise Refusal(CHAIN_BROKEN, "chain_broken")
     if trial_balance_difference(ctx) != 0:
-        raise Refusal("The trial balance does not balance; a year is not closed on it.", "trial_balance")
+        raise Refusal(TRIAL_BALANCE, "trial_balance")
     le, p, acc = m.ledger_entry, m.posting, m.account
     rows = ctx.conn.execute(select(acc.c.id, acc.c.number, acc.c.name, acc.c.frozen, le.c.functional_debit,
                                    le.c.functional_credit)

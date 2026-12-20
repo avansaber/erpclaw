@@ -14,7 +14,6 @@ posting, never an edit.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -26,7 +25,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
 
@@ -48,10 +47,6 @@ def _no_float(v):
 
 # A write-off amount as the model sends it: exact decimal text (or a whole number), never a float.
 WriteOffText = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, decimal_places=4)]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -204,8 +199,9 @@ def preview_writeoff(ctx: Ctx, inp: WriteOffInvoice) -> Preview:
     sh.book(f"Bad Debt Expense +{sh.amount(plan.writeoff)}")
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.writeoff)}")
     sh.title("Write off a bad debt")
-    return Preview(sh.card(), _token(plan.invoice["id"], plan.invoice["status"], plan.invoice["outstanding"],
-                                     plan.when, plan.writeoff, inp.reason, *link_words))
+    return Preview(sh.card(), state_token(plan.invoice["id"], plan.invoice["status"], plan.invoice["outstanding"],
+                                     plan.when, plan.writeoff, inp.reason, *link_words),
+                   needs=ApprovalNeeds(amount=plan.writeoff))
 
 
 def read_set_writeoff(ctx: Ctx, inp: WriteOffInvoice) -> list[tuple[str, str]]:
@@ -248,4 +244,4 @@ CONTRACT = WriteContract(
     "Write off an invoice that will never be paid, in full or in part.",
     WriteOffInvoice, preview=preview_writeoff, commit=commit_writeoff,
     find_by_operation_key=writeoff_by_key, read_set=read_set_writeoff,
-    amounts=("amount", "outstanding"), moves_money=True)
+    amounts=("amount", "outstanding"), moves_money=True, policy_class="ask")

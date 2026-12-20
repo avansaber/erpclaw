@@ -24,6 +24,7 @@ from erpclaw_core import administration, door, models as m, plugins
 from erpclaw_email import tables as email_tables
 from erpclaw_email.settings import ONLY_OWNER
 from test_books_server_helpers import build_open, meta, newest_card, tool_payload
+import pytest
 
 ARGS = {"from_address": "books@example.test", "display_name": "Company Books",
         "smtp_host": "smtp.example.test", "port": 587, "security": "starttls",
@@ -116,6 +117,7 @@ def _assert_not_approvable_with_reason(shown: dict) -> None:
     assert ONLY_OWNER in shown["warnings"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_sender_call_by_a_manager_is_refused_and_stores_no_card(engine):
     """A manager cannot prepare a sender card at all; the call is refused at propose."""
     async def scenario():
@@ -157,6 +159,7 @@ def test_the_owners_own_sender_card_is_approvable_and_commits(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_sender_card_of_a_person_with_every_right_is_not_approvable(engine):
     """Rights alone do not make a sender card approvable: the preparer must be the owner."""
     async def scenario():
@@ -173,6 +176,7 @@ def test_a_sender_card_of_a_person_with_every_right_is_not_approvable(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_open_page_refuses_a_manager_and_serves_the_owner(engine):
     """On the open page the owner answers: a manager's sender call is refused, the owner's card is approvable."""
     async def scenario():
@@ -196,6 +200,7 @@ def test_the_open_page_refuses_a_manager_and_serves_the_owner(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_waiting_list_still_offers_other_cards_a_person_prepared(engine):
     """Only owner-only cards leave the owner's waiting list; the person's invoice card stays."""
     _email_on(engine)

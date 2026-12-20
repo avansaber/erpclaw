@@ -60,6 +60,7 @@ def older(engine):
     return before
 
 
+@pytest.mark.postgres_only("migration history")
 def test_each_older_account_gets_its_roots_side_and_nothing_else_changes(engine, older):
     with engine.begin() as conn:
         upgrade(conn, "0008")  # this revision only: later ones add their own tables
@@ -79,6 +80,7 @@ def test_each_older_account_gets_its_roots_side_and_nothing_else_changes(engine,
     assert "exchange_gain_loss_unrealised" in defs["ck_account_type"]
 
 
+@pytest.mark.postgres_only("migration history")
 def test_an_older_company_gets_no_new_account_and_each_new_role_refuses_in_words(engine, older):
     with engine.begin() as conn:
         upgrade(conn, "0010")  # Current lookup uses the pre-format-2 head, before the new refusal.
@@ -93,6 +95,7 @@ def test_an_older_company_gets_no_new_account_and_each_new_role_refuses_in_words
         conn.rollback()
 
 
+@pytest.mark.postgres_only("migration history")
 def test_an_older_frozen_role_account_still_refuses_as_frozen(engine, older):
     """4100 is frozen and the only income account: the lookup names it, as posting to it always did."""
     with engine.begin() as conn:

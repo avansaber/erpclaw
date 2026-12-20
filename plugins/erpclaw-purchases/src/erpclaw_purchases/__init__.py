@@ -28,8 +28,9 @@ _BASE_CONTRACTS = [bills.CONTRACT, submit.CONTRACT, queries.CONTRACT,
                    suppliers.SET_BANK_CONTRACT, suppliers.GET_SUPPLIER_CONTRACT]
 _BASE_SERVICES = [numbers.SERVICE, *make_bill.SERVICES]
 _BASE_REPORTS: list = []
-_BASE_USES = ["currency.lookup_rate?", "currency.convert?", "tax.compute?", "tax.store?",
-              "tax.remove_unposted?", "stock.landed_costs_of_bill?", "transactions.move_journals?"]
+_BASE_USES = ["budgets.spend_left?", "budgets.check_spend?", "currency.lookup_rate?", "currency.convert?", "tax.compute?", "tax.store?",
+              "tax.remove_unposted?", "tax.stored_lines?", "tax.rates_by_id?", "tax.choices_on?",
+              "fixed_assets.assets_of_bill?", "stock.receipt_of_voucher?", "stock.landed_costs_of_bill?", "transactions.move_journals?"]
 _BASE_AREAS = [AreaDecl(key="purchases", words="suppliers, their bills, expenses and payments to suppliers",
                         place=60)]
 _BASE_TOOL_AREAS = {"record_bill": ToolPlace(area="purchases", place=10),
@@ -48,7 +49,7 @@ _BASE_DUE_WORK: list = []
 _BASE_OWED_SOURCES = [OwedSource("supplier_bill", "payable", item=True),
                       OwedSource("supplier_bill:reversal", "payable")]
 _BASE_ATTACHMENT_TYPES: list = []
-_BASE_APPROVAL_AMOUNTS: list = []
+_BASE_APPROVAL_AMOUNTS: list = [bills.NAME, submit.NAME, cancel.CANCEL_NAME]
 # The scan's `registered`: make_bill's services, which this file registers itself.
 _REGISTERED = frozenset(sv.name for sv in make_bill.SERVICES)
 
@@ -160,13 +161,14 @@ def _build(collected):
         capabilities=Capabilities(network=[], files=[]), metrics=[],
         uses=collected["uses"],
         services=[ServiceDecl(name=sv.name, effect=sv.effect) for sv in services],
-        plugin_contract="plugin/5", tier="default", series=collected["series"],
+        plugin_contract="plugin/6", tier="default", series=collected["series"],
         areas=collected["areas"], tool_areas=collected["tool_areas"],
         posting_types=collected["posting_types"], rights=collected["rights"],
         documents=collected["documents"], reports=[r.name for r in collected["reports"]],
         export_files=["bills.csv"], approval_amounts=collected["approval_amounts"],
         due_work=collected["due_work"], attachment_types=collected["attachment_types"],
         owed_sources=collected["owed_sources"],
+        name_columns=["supplier_bank.account_name", "purchase_order.requester"],
     )
     plugin = Plugin(manifest=manifest, kind="business-module", contracts=collected["contracts"],
                     services=services, reports=collected["reports"],

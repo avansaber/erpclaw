@@ -4,40 +4,52 @@ from __future__ import annotations
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
-# Minor units per ISO 4217 code, transcribed from an open currency data file
-# (listed with its licence in THIRD_PARTY_NOTICES.md): decimal places of each record's
-# rounding (1 or 1.00 -> 0, 0.01 -> 2, 0.001 -> 3, 0.0001 -> 4).
-MINOR_UNITS = {
-    "AED": 2, "AFN": 2, "ALL": 2, "AMD": 2, "ANG": 2, "AOA": 2,
-    "ARS": 2, "AUD": 2, "AWG": 2, "AZN": 2, "BAM": 2, "BBD": 2,
-    "BDT": 2, "BGN": 2, "BHD": 3, "BIF": 0, "BMD": 2, "BND": 2,
-    "BOB": 2, "BRL": 2, "BSD": 2, "BTN": 2, "BWP": 2, "BYN": 2,
-    "BYR": 0, "BZD": 2, "CAD": 2, "CDF": 2, "CHF": 2, "CLF": 4,
-    "CLP": 0, "CNH": 2, "CNY": 2, "COP": 2, "COU": 2, "CRC": 2,
-    "CUC": 2, "CUP": 2, "CVE": 2, "CZK": 2, "DJF": 0, "DKK": 2,
-    "DOP": 2, "DZD": 2, "EGP": 2, "ERN": 2, "ETB": 2, "EUR": 2,
-    "FJD": 2, "FKP": 2, "GBP": 2, "GEL": 2, "GHS": 2, "GIP": 2,
-    "GMD": 2, "GNF": 0, "GTQ": 2, "GYD": 2, "HKD": 2, "HNL": 2,
-    "HRK": 2, "HTG": 2, "HUF": 2, "IDR": 2, "ILS": 2, "INR": 2,
-    "IQD": 3, "IRR": 2, "ISK": 0, "JMD": 2, "JOD": 3, "JPY": 0,
-    "KES": 2, "KGS": 2, "KHR": 2, "KMF": 0, "KPW": 2, "KRW": 0,
-    "KWD": 3, "KYD": 2, "KZT": 2, "LAK": 2, "LBP": 2, "LKR": 2,
-    "LRD": 2, "LSL": 2, "LTL": 2, "LVL": 2, "LYD": 3, "MAD": 2,
-    "MDL": 2, "MGA": 2, "MKD": 2, "MMK": 2, "MNT": 2, "MOP": 2,
-    "MRO": 2, "MRU": 2, "MUR": 2, "MVR": 2, "MWK": 2, "MXN": 2,
-    "MYR": 2, "MZN": 2, "NAD": 2, "NGN": 2, "NIO": 2, "NOK": 2,
-    "NPR": 2, "NZD": 2, "OMR": 3, "PAB": 2, "PEN": 2, "PGK": 2,
-    "PHP": 2, "PKR": 2, "PLN": 2, "PYG": 0, "QAR": 2, "RON": 2,
-    "RSD": 2, "RUB": 2, "RWF": 0, "SAR": 2, "SBD": 2, "SCR": 2,
-    "SDG": 2, "SEK": 2, "SGD": 2, "SHP": 2, "SLE": 2, "SLL": 2,
-    "SOS": 2, "SRD": 2, "SSP": 2, "STD": 2, "STN": 2, "SVC": 2,
-    "SYP": 2, "SZL": 2, "THB": 2, "TJS": 2, "TMT": 2, "TND": 3,
-    "TOP": 2, "TRY": 2, "TTD": 2, "TWD": 0, "TZS": 2, "UAH": 2,
-    "UGX": 0, "USD": 2, "UYI": 4, "UYU": 2, "UYW": 4, "UZS": 2,
-    "VEF": 2, "VES": 2, "VND": 0, "VUV": 0, "WST": 2, "XAF": 0,
-    "XCD": 2, "XCG": 2, "XOF": 0, "XPF": 0, "YER": 2, "ZAR": 2,
-    "ZIG": 2, "ZMW": 2,
+# Minor units (decimal places) per currency code, from ISO 4217 as its maintenance agency publishes it.
+#
+# List one (current currencies), published 2026-09-17: every entry whose minor units are a number. The 13
+# entries it marks "N.A." (gold, silver, the bond-market units, SDR, the testing code XXX and the like) are not
+# amounts of money and are left out. Two values here differ from list one and stay as books have always kept
+# them, because changing a currency's places needs every app's scale checks rebuilt first: TWD 0 (list one: 2)
+# and UYI 4 (list one: 0). Eight codes here came after the earlier seed (BOV, CHE, CHW, MXV, USN, VED, XAD, ZWG):
+# books made before them keep scale checks that do not list them, so those books hold no row for them. A set of
+# books can hold a currency only when it has the currency's row.
+_LIST_ONE = {
+    "AED": 2, "AFN": 2, "ALL": 2, "AMD": 2, "AOA": 2, "ARS": 2, "AUD": 2, "AWG": 2,
+    "AZN": 2, "BAM": 2, "BBD": 2, "BDT": 2, "BHD": 3, "BIF": 0, "BMD": 2, "BND": 2,
+    "BOB": 2, "BOV": 2, "BRL": 2, "BSD": 2, "BTN": 2, "BWP": 2, "BYN": 2, "BZD": 2,
+    "CAD": 2, "CDF": 2, "CHE": 2, "CHF": 2, "CHW": 2, "CLF": 4, "CLP": 0, "CNY": 2,
+    "COP": 2, "COU": 2, "CRC": 2, "CUP": 2, "CVE": 2, "CZK": 2, "DJF": 0, "DKK": 2,
+    "DOP": 2, "DZD": 2, "EGP": 2, "ERN": 2, "ETB": 2, "EUR": 2, "FJD": 2, "FKP": 2,
+    "GBP": 2, "GEL": 2, "GHS": 2, "GIP": 2, "GMD": 2, "GNF": 0, "GTQ": 2, "GYD": 2,
+    "HKD": 2, "HNL": 2, "HTG": 2, "HUF": 2, "IDR": 2, "ILS": 2, "INR": 2, "IQD": 3,
+    "IRR": 2, "ISK": 0, "JMD": 2, "JOD": 3, "JPY": 0, "KES": 2, "KGS": 2, "KHR": 2,
+    "KMF": 0, "KPW": 2, "KRW": 0, "KWD": 3, "KYD": 2, "KZT": 2, "LAK": 2, "LBP": 2,
+    "LKR": 2, "LRD": 2, "LSL": 2, "LYD": 3, "MAD": 2, "MDL": 2, "MGA": 2, "MKD": 2,
+    "MMK": 2, "MNT": 2, "MOP": 2, "MRU": 2, "MUR": 2, "MVR": 2, "MWK": 2, "MXN": 2,
+    "MXV": 2, "MYR": 2, "MZN": 2, "NAD": 2, "NGN": 2, "NIO": 2, "NOK": 2, "NPR": 2,
+    "NZD": 2, "OMR": 3, "PAB": 2, "PEN": 2, "PGK": 2, "PHP": 2, "PKR": 2, "PLN": 2,
+    "PYG": 0, "QAR": 2, "RON": 2, "RSD": 2, "RUB": 2, "RWF": 0, "SAR": 2, "SBD": 2,
+    "SCR": 2, "SDG": 2, "SEK": 2, "SGD": 2, "SHP": 2, "SLE": 2, "SOS": 2, "SRD": 2,
+    "SSP": 2, "STN": 2, "SVC": 2, "SYP": 2, "SZL": 2, "THB": 2, "TJS": 2, "TMT": 2,
+    "TND": 3, "TOP": 2, "TRY": 2, "TTD": 2, "TWD": 0, "TZS": 2, "UAH": 2, "UGX": 0,
+    "USD": 2, "USN": 2, "UYI": 4, "UYU": 2, "UYW": 4, "UZS": 2, "VED": 2, "VES": 2,
+    "VND": 0, "VUV": 0, "WST": 2, "XAD": 2, "XAF": 0, "XCD": 2, "XCG": 2, "XOF": 0,
+    "XPF": 0, "YER": 2, "ZAR": 2, "ZMW": 2, "ZWG": 2,
 }
+
+# List three (historic denominations), published 2026-01-01: withdrawn codes that books and their move-ins may
+# still hold. List three records no minor units, so each keeps the places it had while it was current.
+_LIST_THREE = {
+    "ANG": 2, "BGN": 2, "BYR": 0, "CUC": 2, "HRK": 2, "LTL": 2, "LVL": 2, "MRO": 2,
+    "SLL": 2, "STD": 2, "VEF": 2,
+}
+
+# Not ISO 4217 codes. Earlier books were seeded with them; new books are not. An upgrade removes each from books
+# that never name it, and these places keep the books that do name it working. CNH (offshore renminbi) has the
+# places of CNY; ZIG has the places of ZWG, ISO's code for Zimbabwe Gold.
+_NOT_ISO = {"CNH": 2, "ZIG": 2}
+
+MINOR_UNITS = {**_LIST_ONE, **_LIST_THREE, **_NOT_ISO}
 
 
 class MoneyError(ValueError):
@@ -103,9 +115,19 @@ def to_amount(value, currency: str, *, allow_negative: bool = False) -> Decimal:
     return q.copy_abs() if q == 0 else q
 
 
+def _context_prec(*values: Decimal) -> int:
+    """Precision that holds these values exactly: their digits and exponent span, with headroom."""
+    digits = sum(len(value.as_tuple().digits) for value in values)
+    span = max((abs(value.as_tuple().exponent) for value in values), default=0)
+    return max(28, digits + span + 4)
+
+
 def canonical(amount: Decimal, currency: str) -> str:
     """The one stored spelling: the currency's scale, plain notation, no -0."""
-    q = to_decimal(amount).quantize(Decimal(1).scaleb(-MINOR_UNITS[currency]))
+    held = to_decimal(amount)
+    with localcontext() as ctx:
+        ctx.prec = _context_prec(held)
+        q = held.quantize(Decimal(1).scaleb(-MINOR_UNITS[currency]))
     s = format(q, "f")
     return s[1:] if s.startswith("-") and q == 0 else s
 
@@ -113,7 +135,27 @@ def canonical(amount: Decimal, currency: str) -> str:
 def quantize(amount: Decimal, currency: str) -> Decimal:
     places = MINOR_UNITS.get(currency, 2)
     exp = Decimal(1).scaleb(-places)
-    return to_decimal(amount).quantize(exp, rounding=ROUND_HALF_UP)
+    held = to_decimal(amount)
+    with localcontext() as ctx:
+        ctx.prec = _context_prec(held)
+        return held.quantize(exp, rounding=ROUND_HALF_UP)
+
+
+def books_amount(amount, rate, currency: str) -> Decimal:
+    """A foreign amount in books money: the amount times the rate, rounded half up once at the scale of
+    `currency`, the books currency. The one conversion the postings and the reports share; a caller that
+    bounds the size of a rate or an amount checks it before. A float is refused, as everywhere."""
+    held_amount, held_rate = to_decimal(amount), to_decimal(rate)
+    with localcontext() as ctx:
+        ctx.prec = _context_prec(held_amount, held_rate)
+        product = held_amount * held_rate
+    return quantize(product, currency)
+
+
+def upper_code(value):
+    """A code as the owner sent it (a currency code), stripped of spaces and upper-cased; a value that is not
+    text is left for the field's own check."""
+    return value.strip().upper() if isinstance(value, str) else value
 
 
 def share_of(value, done, whole, taken, currency: str) -> Decimal:

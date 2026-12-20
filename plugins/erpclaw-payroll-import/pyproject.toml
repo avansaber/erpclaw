@@ -1,0 +1,17 @@
+[project]
+name = "erpclaw-payroll-import"
+version = "0.0.1"
+description = "ERPClaw Payroll import app: a payroll provider's pay runs and their account map"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core"]
+
+[project.entry-points."erpclaw.plugins"]
+payroll_import = "erpclaw_payroll_import:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }

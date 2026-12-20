@@ -13,7 +13,7 @@ from __future__ import annotations
 from pydantic import Field
 
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import to_decimal
 from erpclaw_core.plugins import call_service
@@ -162,7 +162,7 @@ def _read_set(ctx: Ctx, plan: _Plan) -> list[tuple[str, str]]:
     return list(dict.fromkeys(read))
 
 
-def _token(inp: RecordHandPaidRefund, plan: _Plan) -> str:
+def _refund_token(inp: RecordHandPaidRefund, plan: _Plan) -> str:
     finding = plan.finding
     parts = [inp.invoice, inp.refund or "", inp.payment or "", finding["id"], finding["amount"],
              finding["currency"], finding["occurred_on"], finding["object_id"], plan.payment["number"],
@@ -170,7 +170,7 @@ def _token(inp: RecordHandPaidRefund, plan: _Plan) -> str:
              plan.out.get("rest")]
     parts += [r._line_part(line) for line in plan.lines]
     parts += [repeat["number"] for repeat in plan.repeats]
-    return r._hash(parts)
+    return state_token(*parts)
 
 
 def _card(ctx: Ctx, plan: _Plan, token: str) -> Preview:
@@ -206,7 +206,7 @@ def _card(ctx: Ctx, plan: _Plan, token: str) -> Preview:
 
 def preview_record(ctx: Ctx, inp: RecordHandPaidRefund) -> Preview:
     plan = _plan(ctx, inp)
-    return _card(ctx, plan, _token(inp, plan))
+    return _card(ctx, plan, _refund_token(inp, plan))
 
 
 def read_set_record(ctx: Ctx, inp: RecordHandPaidRefund) -> list[tuple[str, str]]:
@@ -249,7 +249,7 @@ CONTRACT = WriteContract(
     ("Record a staged card refund of an invoice whose payment was recorded by hand: it comes off that "
      "payment, out of the account the payment went into."),
     RecordHandPaidRefund, preview=preview_record, commit=commit_record, read_set=read_set_record,
-    find_by_operation_key=r.results_by_key, moves_money=True, amounts=("refund",),
+    find_by_operation_key=r.results_by_key, moves_money=True, policy_class="money_out", amounts=("refund",),
     no_date_reason={"en": "The refund uses the date the provider reported."})
 
 CONTRACTS = [CONTRACT]

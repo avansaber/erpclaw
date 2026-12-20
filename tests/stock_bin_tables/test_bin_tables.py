@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy.exc import DBAPIError
+from conftest import file_books
+
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "stock"))
@@ -35,10 +37,15 @@ CASE = {"name": "bin tables", "books": {
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return sf.Books(engine, CASE)
 
 
 def refused(conn, statement, match: str) -> None:
+    if match.startswith("uq_"):
+        match = f"(?:{match}|UNIQUE constraint failed)"
+    elif match.startswith("fk_"):
+        match = f"(?:{match}|FOREIGN KEY constraint failed)"
     with pytest.raises(DBAPIError, match=match):
         with conn.begin_nested():
             conn.execute(statement)

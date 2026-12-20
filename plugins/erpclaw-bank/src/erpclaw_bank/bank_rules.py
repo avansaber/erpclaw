@@ -8,7 +8,6 @@ rule posts nothing.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from decimal import Decimal, InvalidOperation
@@ -20,7 +19,7 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import customers, find_customer, find_supplier, suppliers
 from erpclaw_core.previews import require_bank_or_clearing
 from erpclaw_core.text import same_text
@@ -112,10 +111,6 @@ class ChangeBankRule(Input):
 
 class ListBankRules(Input):
     active: bool | None = Field(default=None, description="List only switched-on rules, or only switched-off ones.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _in_class(pattern: str, pos: int) -> bool:
@@ -477,7 +472,7 @@ def preview_add_bank_rule(ctx: Ctx, inp: AddBankRule) -> Preview:
         sh.line(label, value)
     sh.book("Nothing is posted; this only adds the rule.")
     sh.title("Add a bank rule")
-    return Preview(sh.card(), _token(
+    return Preview(sh.card(), state_token(
         plan["name"], plan["text_match"], plan["text"], plan["min_amount"],
         plan["max_amount"], plan["direction"],
         plan["party_row"]["id"] if plan["party_row"] else None,
@@ -602,7 +597,7 @@ def preview_change_bank_rule(ctx: Ctx, inp: ChangeBankRule) -> Preview:
     sh.book("Nothing is posted; this only changes the rule.")
     sh.title("Change a bank rule")
     stored = plan["stored"]
-    return Preview(sh.card(), _token(
+    return Preview(sh.card(), state_token(
         stored["id"], plan["text_match"], plan["text"], plan["min_amount"],
         plan["max_amount"], plan["direction"],
         plan["party_row"]["id"] if plan["party_row"] else None, plan["entry_kind"],
@@ -676,14 +671,14 @@ ADD_BANK_RULE_CONTRACT = WriteContract(
     "Rules propose only; each entry posts through its own card.",
     AddBankRule, preview=preview_add_bank_rule, commit=commit_add_bank_rule,
     find_by_operation_key=_committed, read_set=read_set_add_bank_rule,
-    moves_money=False, no_date_reason={"en": "adding a rule posts nothing."}, amounts=())
+    moves_money=False, policy_class="ask", no_date_reason={"en": "adding a rule posts nothing."}, amounts=())
 
 CHANGE_BANK_RULE_CONTRACT = WriteContract(
     CHANGE_NAME, "bank", "write",
     "Change a bank rule or switch it off. A field left out keeps its value; an empty entry clears it.",
     ChangeBankRule, preview=preview_change_bank_rule, commit=commit_change_bank_rule,
     find_by_operation_key=_committed, read_set=read_set_change_bank_rule,
-    moves_money=False, no_date_reason={"en": "changing a rule posts nothing."}, amounts=())
+    moves_money=False, policy_class="ask", no_date_reason={"en": "changing a rule posts nothing."}, amounts=())
 
 LIST_BANK_RULES_CONTRACT = Contract(
     LIST_NAME, "bank", "read",

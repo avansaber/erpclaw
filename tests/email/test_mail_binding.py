@@ -23,7 +23,7 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import select
 
-from erpclaw_core import approvals, models as m, plugins
+from erpclaw_core import approval_scope, approvals, models as m, plugins
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import data_root
 from erpclaw_core.outbox import OutboundMessage, ReadCtx
@@ -140,6 +140,12 @@ def _save(engine, **over):
     return out
 
 
+def _deliver(settings, msg):
+    """Send as delivery does: inside the email app's callback for the message's company."""
+    with approval_scope._running_as("email", company_id=msg.company_id):
+        return smtp.send_message(settings, msg, lambda: True)
+
+
 def _send(engine, cid):
     msg = OutboundMessage(id="6d1f3c2e-0000-4000-8000-000000000118", company_id=cid,
                           message_id="<msg@example.test>", recipient="to@example.test",
@@ -147,7 +153,7 @@ def _send(engine, cid):
                           reply_to=None, subject="Subject", body="Body")
     settings = ReadCtx(engine, cid, "email")
     try:
-        return smtp.send_message(settings, msg, lambda: True)
+        return _deliver(settings, msg)
     finally:
         settings.close()
 
@@ -390,7 +396,7 @@ def test_a_first_send_where_nothing_can_be_written_gives_no_send(wire, monkeypat
                           message_id="<msg-first@example.test>", recipient="to@example.test",
                           from_address="books@example.test", from_name=None, reply_to=None,
                           subject="Subject", body="Body")
-    _assert_save_again(smtp.send_message(Settings(), msg, lambda: True), wire)
+    _assert_save_again(_deliver(Settings(), msg), wire)
 
 
 def test_a_save_that_cannot_write_the_binding_says_so_and_the_send_refuses(

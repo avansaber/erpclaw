@@ -52,6 +52,7 @@ def test_allocation_to_the_bill_payable_is_written(engine):
     assert got == payable["id"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_allocation_to_an_unknown_payable_is_refused(engine):
     sup, bill, _ = _bill_with_payable(engine)
     credit = _credit(engine, sup, bill)
@@ -61,6 +62,7 @@ def test_allocation_to_an_unknown_payable_is_refused(engine):
             conn.execute(ot.supplier_credit_allocation.insert().values(**row))
 
 
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_no_purchases_key_names_the_payables(engine):
     """A TRUNCATE of the payables meets their own refusal, never a key of these tables."""
     with engine.connect() as conn:

@@ -22,6 +22,8 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from erpclaw_core import credentials
+
 WAITS = "waits"
 POSTED = "posted"
 DECLINED = "declined"
@@ -128,6 +130,7 @@ class Card:
     fresh_note: bool = False
     replaced_by_token: str | None = None
     answered_by: str | None = None
+    answered_by_id: str | None = None
     version: int = 1
     event: asyncio.Event = field(default_factory=asyncio.Event)
     # Serializes the answer door-calls for this card (page yes/no/change, the
@@ -159,7 +162,7 @@ class CardStore:
         with _LOCK:
             self._seq += 1
             expires_at = card_expires_at(card_result, valid_for)
-            card = Card(seq=self._seq, page_token=secrets.token_urlsafe(32),
+            card = Card(seq=self._seq, page_token=credentials.fresh_token(lambda: secrets.token_urlsafe(32)),
                         elicitation_id=secrets.token_urlsafe(16),
                         card_id=card_result["card_id"], digest=card_result["digest"],
                         action=card_result.get("action", ""), card=card_result,
@@ -328,7 +331,7 @@ def refine_stopped(card: Card, result: dict | None) -> None:
 
 
 def apply_door_answer(card: Card, result: dict, *, note: str | None,
-                      valid_for, now: datetime) -> None:
+                      valid_for, now: datetime, person: dict | None = None) -> None:
     """Apply the door's answer to a yes, no, change or chat-side decline.
 
     Total: every door kind maps to a state and an outcome, and a fresh card
@@ -336,6 +339,10 @@ def apply_door_answer(card: Card, result: dict, *, note: str | None,
     """
     with _LOCK:
         _apply_door_answer(card, result, note=note, valid_for=valid_for, now=now)
+        if person is not None and card.state != WAITS and card.answered_by is None:
+            # The shown name is screened; the id is what says whose answer this was.
+            card.answered_by_id = person.get("id")
+            card.answered_by = credentials.screen(person.get("name") or card.card.get("prepared_by"))
 
 
 def _apply_door_answer(card: Card, result: dict | None, *, note: str | None,
@@ -494,7 +501,7 @@ def waiting_consent_for(store: CardStore, conversation_id: str | None, preparer_
         return best
 
 
-def for_waiting(store: CardStore, person_name: str) -> dict:
+def for_waiting(store: CardStore, person_name: str, person_id: str) -> dict:
     """This person's stored cards as JSON with links, newest first: the
     cards they prepared, and the cards they answered (under done)."""
     from .page import card_json
@@ -504,19 +511,26 @@ def for_waiting(store: CardStore, person_name: str) -> dict:
         store.sweep(now)
         own: list[tuple] = []
         done: list[tuple] = []
+        answered: set[str] = set()
         for card in store._cards.values():
+            # An answerer's shown name is screened, so their answer is known by their id.
+            answered_here = card.answered_by_id == person_id
             if not (card.card.get("prepared_by") == person_name
                     or card.preparer.get("name") == person_name
-                    or card.answered_by == person_name):
+                    or answered_here):
                 continue
             entry = card_json(card, now)
+            if card.card.get("books_view"):
+                entry["books_view"] = True
             entry["link"] = f"/a/{card.page_token}"
             key = (card.card.get("prepared_at") or "", card.seq)
             if card.state == WAITS:
                 own.append((key, entry))
             else:
                 done.append((key, entry))
+                if answered_here:
+                    answered.add(entry["link"])
         own.sort(key=lambda item: item[0], reverse=True)
         done.sort(key=lambda item: item[0], reverse=True)
         return {"own": [entry for _, entry in own],
-                "done": [entry for _, entry in done]}
+                "done": [entry for _, entry in done], "answered": answered}

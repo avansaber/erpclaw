@@ -4,7 +4,10 @@ The card resolves the order and its lines, refuses service lines and
 over-receipts, asks stock for the inventory lines and posts them with one
 line to stock received not billed. Rejected units post nothing and stay
 out of stock. A line may name a bin of its warehouse: stock puts the
-line's accepted goods away into it.
+line's accepted goods away into it. A line that names none goes into the
+item's default bin for that warehouse, if it has one, and stock's row on
+the card names that bin, or says the default bin is not active and
+nothing is put away.
 """
 from __future__ import annotations
 
@@ -38,7 +41,7 @@ VOUCHER = "purchase_receipt"
 
 # The unit is not passed on: purchases turns a said unit into the order line's unit first, so stock
 # values each line at the order's rate for each of those units. The bin is: stock puts the line's accepted
-# goods away into it.
+# goods away into it, or with none into the item's default bin for the warehouse.
 PASS_FIELDS = ("lot", "serial", "expiry", "first_serial", "serial_count", "bin")
 
 
@@ -234,6 +237,17 @@ def _stock_receive(ctx: Ctx, receipt_id: str, posting_date: date, lines: list[di
     return call_service(ctx, "purchases", "stock.receive_in", {
         "voucher_type": VOUCHER, "voucher": receipt_id,
         "posting_date": posting_date.isoformat(), "lines": lines})
+
+
+def _line_entries(answered: list[dict], written: list) -> list[str]:
+    """The stock entry each line sent to stock keeps: stock names each answered line's own entries (a line of serials
+    has one for each unit), and the line keeps its first. An answer in which a line has none, or whose lines' entries
+    are not exactly the entries written, is partial: nothing is saved."""
+    own = [list(line.get("entry_ids") or []) for line in answered]
+    if any(not ids for ids in own) or [one for ids in own for one in ids] != list(written):
+        raise Refusal("The stock service answered without an entry for each line, "
+                      "so nothing was saved.", "stale")
+    return [ids[0] for ids in own]
 
 
 def _line_warehouse(out: dict) -> tuple[str | None, str | None]:
@@ -618,10 +632,7 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
                     raise Refusal("The stock value changed; nothing was saved. Ask for a fresh card.",
                                   "stale")
                 cursor += 1
-        entry_ids = list(out.get("entry_ids", []))
-        if len(entry_ids) != len(stock_in):
-            raise Refusal("The stock service answered without an entry for each line, "
-                          "so nothing was saved.", "stale")
+        entry_ids = _line_entries(answered, out.get("entry_ids", []))
     number = next_number(ctx, "PRN", request.receipt_date)
     ctx.conn.execute(purchase_receipt.insert().values(
         id=receipt_id, company_id=ctx.company_id, number=number, order_id=request.order["id"],
@@ -683,7 +694,7 @@ CONTRACT = WriteContract(
     NAME, "purchases", "write",
     "Receive goods against a purchase order, with rejected quantities kept out of stock.",
     ReceivePurchaseOrderInput, preview=preview, commit=commit, read_set=read_set,
-    find_by_operation_key=find_receipt_by_key, moves_money=True, amounts=("total",))
+    find_by_operation_key=find_receipt_by_key, moves_money=True, policy_class="routine", amounts=("total",))
 
 CONTRACTS = [CONTRACT]
 

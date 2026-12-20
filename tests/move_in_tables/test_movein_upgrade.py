@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 from datetime import date
 from pathlib import Path
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backup"))
 
@@ -21,6 +22,7 @@ from erpclaw_core.plugins import check_installed  # noqa: E402
 TABLES = ("movein_batch", "movein_row", "movein_signoff")
 
 
+@pytest.mark.postgres_only("created databases")
 def test_movein_rows_restore_with_the_books(engine, tmp_path, pg_new):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id).order_by(m.company.c.id).limit(1)).scalar_one()

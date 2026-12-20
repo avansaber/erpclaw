@@ -26,7 +26,7 @@ MAX_PER_DOCUMENT = 10  # 10 files a document
 def _gate(voucher_type: str) -> None:
     """Refuse a document type no loaded plugin declares may carry files."""
     if voucher_type not in declared_types():
-        raise ValueError(f"voucher_type {voucher_type!r} is not declared by any loaded plugin")
+        raise ValueError(f"voucher_type {voucher_type!r} is not declared by any loaded app")
 
 
 def carriable(media_type: str) -> bool:

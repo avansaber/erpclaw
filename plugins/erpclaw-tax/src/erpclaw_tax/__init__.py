@@ -14,7 +14,8 @@ from . import sales_tax_report as sales_tax_report
 
 
 MANIFEST = Manifest(
-    uses=["bank.unlink_voucher?"],
+    uses=["bank.unlink_voucher?", "sales.voucher_numbers?", "purchases.voucher_numbers?",
+          "sales.voucher_line_ids?", "purchases.voucher_line_ids?"],
     name="tax", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-tax",
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0026", depends={}, conflicts=[],
@@ -25,8 +26,12 @@ MANIFEST = Manifest(
     calls=[],
     slots={}, voucher_types=["tax_payment"],
     capabilities=Capabilities(network=[], files=[]), metrics=["tax_owed"],
+    # Cleanup is a deletion and rate seeding is routine. Both register as write services.
+    # Approval uses the policy class of the calling card.
+    # remove_unposted asks the owning app for the voucher's line IDs. Older callers may omit them.
+    # seed_rate_facts lists stored names and liability accounts. add_rates inserts new seed rates.
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in (*compute.SERVICES, numbers.SERVICE)],
-    plugin_contract="plugin/5", tier="default", series=["TPAY", "TREF"],
+    plugin_contract="plugin/6", tier="default", series=["TPAY", "TREF"],
     reports=["sales_tax"],
     areas=[AreaDecl(key="tax", words="tax rates, tax-exempt customers, payments to the tax office", place=90)],
     tool_areas={"add_tax_rate": ToolPlace(area="tax", place=10),
@@ -39,6 +44,7 @@ MANIFEST = Manifest(
     posting_types={"tax_payment": PostingType(moves="protected", label="a tax payment",
                                               undo="reverse the tax payment", undo_action="reverse_tax_payment")},
     rights={"reverse_tax_payment": "reverse"},
+    approval_amounts=["record_tax_payment", "record_tax_refund", "reverse_tax_payment"],
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[*rates.CONTRACTS, *payments.CONTRACTS],
                 metrics=[report.TAX_OWED], reports=[sales_tax_report.REPORT],

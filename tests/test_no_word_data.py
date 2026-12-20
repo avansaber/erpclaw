@@ -31,7 +31,6 @@ EXPECTED_CATALOGUE: list[tuple[str, str, str, str]] = [
     ('planned.connector.sso', 'area', 'single sign-on', ''),
     ('planned.connector.xero', 'area', 'Xero connector', ''),
     ('planned.country_packs', 'area', 'country packs: tax and compliance rules per country', ''),
-    ('planned.crm', 'area', 'CRM: leads, contacts and opportunities', ''),
     ('planned.customer_counts', 'area', 'customer counts', 'Customer counts are not in ERPClaw yet.'),
     ('planned.discounts', 'area', 'discounts', ''),
     ('planned.documents', 'area', 'documents and attachments', ''),
@@ -40,7 +39,6 @@ EXPECTED_CATALOGUE: list[tuple[str, str, str, str]] = [
     ('planned.invoice_fields', 'area', 'a rate, an invoice date or a memo on an invoice', ''),
     ('planned.ledger_dimensions', 'area', 'dimensions on the ledger: cost centres, departments, projects', ''),
     ('planned.lending', 'area', 'loans and lending', ''),
-    ('planned.maintenance', 'area', 'maintenance', ''),
     ('planned.manufacturing', 'area', 'manufacturing: bills of materials and work orders', ''),
     ('planned.messaging', 'area', 'plain-text email', ''),
     ('planned.multi_currency', 'area', 'invoices and payments in another currency', ''),
@@ -48,7 +46,6 @@ EXPECTED_CATALOGUE: list[tuple[str, str, str, str]] = [
     ('planned.payments_banking', 'area', 'bank accounts, reconciliation and payment runs', ''),
     ('planned.payroll', 'area', 'payroll', ''),
     ('planned.period_close', 'area', 'closing periods and the year by chat', ''),
-    ('planned.projects', 'area', 'projects and timesheets', ''),
     ('planned.purchasing', 'area', 'purchasing: purchase orders and supplier invoices', ''),
     ('planned.quality', 'area', 'quality inspections', ''),
     ('planned.schedules', 'area', 'accrual and prepaid schedules', ''),
@@ -94,8 +91,12 @@ def test_planned_answers_unchanged(engine):
     """The planned answers are pinned without the "op." rows, which follow the
     tool list that tests/test_manifest_declarations.py already pins."""
     from erpclaw_core.catalogue import catalogue
+    from erpclaw_core.plugins import disable_plugin, is_enabled
 
-    with engine.connect() as conn:
+    with engine.begin() as conn:
+        for name in ("quality", "shop_link", "fixed_assets", "budgets"):  # each answers a planned row while it is on
+            if is_enabled(conn, name):
+                disable_plugin(conn, name)
         entries = catalogue(conn)
     actual = [
         (e.id, e.kind, e.name, e.reply)

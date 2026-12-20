@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import select
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "books_server"))
 
@@ -84,6 +85,7 @@ async def _sign_in(app, engine, name: str):
     return cookies
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_tool_server_names_another_or_you(engine, monkeypatch):
     async def scenario():
         persons = _persons(engine)
@@ -107,6 +109,7 @@ def test_tool_server_names_another_or_you(engine, monkeypatch):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_waiting_page_lists_mine_and_others(engine, monkeypatch):
     async def scenario():
         persons = _persons(engine)

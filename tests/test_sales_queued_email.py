@@ -154,6 +154,7 @@ def test_intervening_invoice_does_not_supersede_and_replay_queues_once(mail):
 
 
 @pytest.mark.parametrize("change", ["email", "name", "city", "unshown"])
+@pytest.mark.postgres_only(reason="roles and grants")
 def test_sender_change_supersedes_with_digest_only_runtime_entry(mail, runtime_login, monkeypatch, change):
     runtime = make_engine(runtime_login)
     locked = []
@@ -300,6 +301,7 @@ def wait_for_lock(conn, pid, future, relation):
 
 
 @pytest.mark.parametrize("initial", ["installed", "absent", "disabled"])
+@pytest.mark.postgres_only(reason="row locks")
 def test_email_row_or_absent_install_waits_through_last_read(mail, runtime_login, monkeypatch, initial):
     """Bare disable/enable prove the email row lock; first install proves the head lock."""
     with mail.engine.begin() as conn:

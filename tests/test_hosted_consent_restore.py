@@ -1,5 +1,7 @@
 """Restore withdraws hosted consent and proves its audit evidence."""
+import datetime
 import json
+import uuid
 
 import pytest
 from sqlalchemy import create_engine, select, text
@@ -34,6 +36,7 @@ def _change(conn, kind):
 
 @pytest.mark.parametrize("upgrade", [False, True])
 @pytest.mark.parametrize("live", [False, True])
+@pytest.mark.postgres_only("created databases")
 def test_restore_withdraws_and_audits(engine, company_id, target, tmp_path, upgrade, live):
     _seed(engine, company_id, live)
     path = tmp_path / "backup"
@@ -55,6 +58,7 @@ def test_restore_withdraws_and_audits(engine, company_id, target, tmp_path, upgr
 
 
 @pytest.mark.parametrize("kind", ["column", "revived", "audit"])
+@pytest.mark.postgres_only("created databases")
 def test_post_commit_proof_refuses_tampering(engine, company_id, target, tmp_path, monkeypatch, kind):
     _seed(engine, company_id, live=kind != "revived")
     path = tmp_path / "backup"
@@ -73,6 +77,7 @@ def test_post_commit_proof_refuses_tampering(engine, company_id, target, tmp_pat
 
 
 @pytest.mark.parametrize("kind", ["column", "revived", "audit"])
+@pytest.mark.postgres_only("created databases")
 def test_verify_refuses_tampering(engine, company_id, target, tmp_path, kind):
     _seed(engine, company_id, live=kind != "revived")
     path = tmp_path / "backup"
@@ -87,6 +92,7 @@ def test_verify_refuses_tampering(engine, company_id, target, tmp_path, kind):
         restored.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_cannot_execute_restore_function(runtime_login):
     runtime = create_engine(runtime_login)
     try:
@@ -98,6 +104,7 @@ def test_runtime_cannot_execute_restore_function(runtime_login):
 
 
 @pytest.mark.parametrize("upgrade", [False, True])
+@pytest.mark.postgres_only("created databases")
 def test_failure_after_withdrawal_rolls_back_and_does_not_publish(engine, company_id, target, tmp_path, monkeypatch, upgrade):
     _seed(engine, company_id)
     path = tmp_path / "backup"
@@ -122,6 +129,7 @@ def test_failure_after_withdrawal_rolls_back_and_does_not_publish(engine, compan
 
 
 @pytest.mark.parametrize("upgrade", [False, True])
+@pytest.mark.postgres_only("created databases")
 def test_restore_refuses_live_row_reinstated_after_commit(engine, company_id, target, tmp_path, monkeypatch, upgrade):
     _seed(engine, company_id)
     path = tmp_path / "backup"
@@ -142,6 +150,7 @@ def test_restore_refuses_live_row_reinstated_after_commit(engine, company_id, ta
         (restore_upgrade.restore if upgrade else bk.restore)(path, target)
 
 
+@pytest.mark.postgres_only("created databases")
 def test_verify_refuses_live_row_reinstated_without_audit(engine, company_id, target, tmp_path):
     _seed(engine, company_id)
     path = tmp_path / "backup"
@@ -157,6 +166,7 @@ def test_verify_refuses_live_row_reinstated_without_audit(engine, company_id, ta
         restored.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_migration_revokes_runtime_default_execute(engine, runtime_login):
     import importlib
     from alembic.migration import MigrationContext
@@ -199,6 +209,7 @@ def test_migration_verifier_refuses_unexpected_grantee(engine, runtime_login, mo
                 migration.upgrade()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_migration_allows_owner_member(engine):
     import importlib
     import secrets
@@ -215,3 +226,110 @@ def test_migration_allows_owner_member(engine):
             migration.downgrade()
             migration.upgrade()
         conn.exec_driver_sql(f'DROP ROLE {role}')
+
+
+def _audit_line(row_id, actor, action="currency_not_added", detail='{"revision": "0046"}'):
+    return json.dumps({"id": row_id, "company_id": "c1", "actor": actor, "action": action, "detail": detail},
+                      separators=(",", ":"))
+
+
+def test_the_upgrade_own_audit_rows_join_the_backup_rows_before_the_consent_proof():
+    """A restore that upgrades older books lets the audit rows of a migration it applied (actor upgrade, naming that
+    revision) join the backup's before it proves the consent; a backup row lost refuses."""
+    backup = [_audit_line("a1", "owner", "commit:create_invoice")]
+    upgraded = backup + [_audit_line("u1", "upgrade")]
+    assert restore_upgrade._upgraded_audit(backup, upgraded, {"0046"}) == upgraded
+    assert restore_upgrade._upgraded_audit(backup, backup, set()) == backup
+    with pytest.raises(bk.BackupRefused, match="removed or changed a row"):
+        restore_upgrade._upgraded_audit(backup, [_audit_line("u1", "upgrade")], {"0046"})
+
+
+def _iso_revision():
+    """The ISO currency revision's own module, so a test writes its audit rows exactly as it does."""
+    import importlib.util
+
+    from erpclaw_core.migrate import CORE_VERSIONS
+
+    [path] = sorted(CORE_VERSIONS.glob("*_iso_currency_rows.py"))
+    spec = importlib.util.spec_from_file_location("iso_currency_rows_revision", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _restore_adding(engine, company_id, target, tmp_path, monkeypatch, add, applied=None):
+    """A restore of books holding a consent, through the upgrade route, where `add` writes into the audit log while
+    the migrations run; `applied` stands for the revisions a restore of older books applies (none for these books)."""
+    _seed(engine, company_id)
+    path = tmp_path / "backup"
+    backup_reflect.backup(engine, path)
+
+    def hook(step, conn=None, **kwargs):
+        if step == "migrating":
+            add(conn)
+
+    monkeypatch.setattr(restore_upgrade, "_HOOK", hook)
+    if applied is not None:
+        monkeypatch.setattr(restore_upgrade, "_applied_revisions", lambda recorded, migrated: set(applied))
+    restore_upgrade.restore(path, target)
+
+
+def _row(company_id, actor, action, detail):
+    return m.audit_log.insert().values(id=str(uuid.uuid4()), company_id=company_id,
+                                       at=datetime.datetime.now(datetime.timezone.utc), actor=actor, action=action,
+                                       detail=json.dumps(detail))
+
+
+@pytest.mark.postgres_only("created databases")
+def test_a_restore_keeps_the_audit_rows_of_a_revision_it_applied(engine, company_id, target, tmp_path, monkeypatch):
+    """The ISO currency revision's own rows (actor upgrade, naming 0046), in a restore that applied 0046, join the
+    backup's rows, and the restore publishes with the consent withdrawn."""
+    iso = _iso_revision()
+    _restore_adding(engine, company_id, target, tmp_path, monkeypatch,
+                    lambda conn: iso._audit(conn, "currency_not_added", "not_added", {"codes": ["VED"],
+                                            "reason": "a scale check of these books does not accept them"}),
+                    applied={"0046"})
+    restored = _target_engine(target)
+    try:
+        with restored.connect() as conn:
+            row = conn.execute(select(m.audit_log).where(m.audit_log.c.action == "currency_not_added")).mappings().one()
+            assert (row["actor"], json.loads(row["detail"])["revision"]) == ("upgrade", "0046")
+            assert conn.execute(select(m.hosted_books_consent.c.status)).scalar_one() == "withdrawn"
+    finally:
+        restored.dispose()
+
+
+@pytest.mark.postgres_only("created databases")
+def test_an_upgrade_row_that_names_no_revision_refuses_the_restore(engine, company_id, target, tmp_path, monkeypatch):
+    with pytest.raises(bk.BackupRefused, match="names no revision this restore applied"):
+        _restore_adding(engine, company_id, target, tmp_path, monkeypatch,
+                        lambda conn: conn.execute(_row(company_id, "upgrade", "currency_not_added", {"codes": ["VED"]})),
+                        applied={"0046"})
+
+
+@pytest.mark.postgres_only("created databases")
+def test_an_upgrade_row_of_a_revision_this_restore_did_not_apply_refuses(engine, company_id, target, tmp_path,
+                                                                          monkeypatch):
+    """Books at this program's head: the restore applies no revision, so a row naming 0046 is not one of its own."""
+    with pytest.raises(bk.BackupRefused, match="names no revision this restore applied"):
+        _restore_adding(engine, company_id, target, tmp_path, monkeypatch,
+                        lambda conn: conn.execute(_row(company_id, "upgrade", "currency_not_added",
+                                                       {"codes": ["VED"], "revision": "0046"})))
+
+
+@pytest.mark.postgres_only("created databases")
+def test_an_upgrade_row_about_the_consent_refuses_the_restore(engine, company_id, target, tmp_path, monkeypatch):
+    with pytest.raises(bk.BackupRefused, match="about the hosted-model consent"):
+        _restore_adding(engine, company_id, target, tmp_path, monkeypatch,
+                        lambda conn: conn.execute(_row(company_id, "upgrade", "hosted_consent_withdrawn",
+                                                       {"revision": "0046"})),
+                        applied={"0046"})
+
+
+@pytest.mark.postgres_only("roles and grants")
+def test_an_added_row_of_another_actor_refuses_the_restore(engine, company_id, target, tmp_path, monkeypatch):
+    with pytest.raises(bk.BackupRefused, match="no migration wrote"):
+        _restore_adding(engine, company_id, target, tmp_path, monkeypatch,
+                        lambda conn: conn.execute(_row(company_id, "owner", "currency_not_added",
+                                                       {"revision": "0046"})),
+                        applied={"0046"})

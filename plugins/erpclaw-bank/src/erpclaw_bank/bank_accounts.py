@@ -1,7 +1,6 @@
 """Add a bank or savings account: one asset leaf plus one detail row, nothing posted."""
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
 from pydantic import Field
@@ -10,12 +9,14 @@ from stdnum import iban
 
 from erpclaw_core import ledger
 from erpclaw_core import models as m
-from erpclaw_core.accounts import next_account_number
+from erpclaw_core.accounts import check_name_free, create_account, next_account_number
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import normalise_name
 
 from . import tables as t
+
+BANK_PARENT_NUMBER = "1000"
 
 
 class AddBankAccount(Input):
@@ -34,10 +35,6 @@ class AddBankAccount(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Adding an account posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 @dataclass
@@ -86,7 +83,8 @@ def _plan(ctx: Ctx, inp: AddBankAccount) -> BankPlan:
         iban_compact = compact
         iban_display = " ".join(compact[i:i + 4] for i in range(0, len(compact), 4))
     number = next_account_number(ctx, 1110, 1190)
-    parent = ledger.account_by_number(ctx, "1000")
+    parent = ledger.account_by_number(ctx, BANK_PARENT_NUMBER)
+    check_name_free(ctx, parent, name)
     bank = inp.bank.strip() if inp.bank is not None and inp.bank.strip() else None
     account_no = inp.account_no.strip() if inp.account_no is not None and inp.account_no.strip() else None
     make_default = inp.make_default is True
@@ -122,9 +120,9 @@ def preview_add_bank_account(ctx: Ctx, inp: AddBankAccount) -> Preview:
     sh.filled("number", plan.number, "first_free",
               f"{plan.number}: the first free number from 1110 in steps of 10.")
     sh.title("Add a bank account")
-    return Preview(sh.card(), _token(plan.name, plan.bank, plan.account_no, plan.iban_compact,
-                                     plan.make_default, plan.number, plan.parent_id,
-                                     plan.current_default["id"] if plan.current_default else None))
+    return Preview(sh.card(), state_token(
+        plan.name, plan.bank, plan.account_no, plan.iban_compact, plan.make_default,
+        plan.number, plan.parent_id, plan.current_default["id"] if plan.current_default else None))
 
 
 def read_set_bank_account(ctx: Ctx, inp: AddBankAccount) -> list[tuple[str, str]]:
@@ -138,11 +136,8 @@ def read_set_bank_account(ctx: Ctx, inp: AddBankAccount) -> list[tuple[str, str]
 
 def commit_add_bank_account(ctx: Ctx, inp: AddBankAccount, key: str) -> Result:
     plan = _plan(ctx, inp)
-    aid = new_id()
-    ctx.conn.execute(m.account.insert().values(
-        id=aid, company_id=ctx.company_id, number=plan.number, name=plan.name, root_type="asset",
-        account_type="bank", parent_id=plan.parent_id, normal_side="debit", is_group=False,
-        frozen=False))
+    aid = create_account(ctx, number=plan.number, name=plan.name, root="asset",
+                         parent=BANK_PARENT_NUMBER, account_type="bank", normal_side="debit")["id"]
     did = new_id()
     ctx.conn.execute(t.detail.insert().values(
         id=did, company_id=ctx.company_id, account_id=aid, bank_name=plan.bank,
@@ -175,4 +170,4 @@ CONTRACT = WriteContract(
     "account number.",
     AddBankAccount, preview=preview_add_bank_account, commit=commit_add_bank_account,
     find_by_operation_key=bank_account_by_key, read_set=read_set_bank_account,
-    moves_money=False, no_date_reason={"en": "adding an account posts nothing."}, amounts=())
+    moves_money=False, policy_class="ask", no_date_reason={"en": "adding an account posts nothing."}, amounts=())

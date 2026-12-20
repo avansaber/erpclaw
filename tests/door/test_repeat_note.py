@@ -7,7 +7,9 @@ from sqlalchemy import select, update
 
 from erpclaw_core import administration, approvals, door
 from erpclaw_core import models as m
-from erpclaw_core.common import now
+from erpclaw_core.common import new_id, now
+from conftest import IS_SQLITE_RUN
+import pytest
 
 
 def _owner(engine):
@@ -17,7 +19,16 @@ def _owner(engine):
 def _second(engine, name="amina", permissions=("view", "draft", "approve", "post")):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, list(permissions), [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in permissions:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, list(permissions), [cid])
     return door.person(engine, name)
 
 

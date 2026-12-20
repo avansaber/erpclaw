@@ -18,6 +18,8 @@ from erpclaw_books_server import waiting as waiting_mod
 from erpclaw_books_server.views import card as card_view
 from erpclaw_core import administration, approvals, door
 from erpclaw_core import models as m
+from conftest import IS_SQLITE_RUN
+import pytest
 
 PRIYA_INVOICE = {
     "customer": "Initech",
@@ -30,7 +32,18 @@ SLACK = 120  # seconds a slow run may take between the card and the reads
 def _priya_card(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "Priya", ["view", "draft"], [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name="Priya", kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in ("view", "draft"):
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, "Priya", ["view", "draft"], [cid])
     owner, priya = door.person(engine), door.person(engine, "Priya")
     card = door.act(engine, "create_invoice", dict(PRIYA_INVOICE), priya)
     assert card["kind"] == "card" and card["approvable"] is False

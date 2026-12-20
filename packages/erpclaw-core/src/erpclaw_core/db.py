@@ -14,13 +14,24 @@ from sqlalchemy import (CheckConstraint, Column, Integer, MetaData, String, Tabl
                         select, text)
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.pool import QueuePool
 from sqlalchemy.sql.functions import FunctionElement
 from sqlalchemy.engine import Engine
 from sqlalchemy.types import TypeDecorator
 
+from . import dialect
 from .money import MINOR_UNITS, PLAIN, MoneyError, to_decimal
 
 metadata = MetaData()
+
+
+def _read_decimal(value, sa_dialect) -> Decimal:
+    if not dialect.reads_checked(sa_dialect):
+        return Decimal(value)
+    stored = value if isinstance(value, str) else str(value)
+    if not PLAIN.match(stored):
+        raise MoneyError(f"not canonical: {stored!r}")
+    return Decimal(stored)
 
 
 class _DecimalText(TypeDecorator):
@@ -34,10 +45,8 @@ class _DecimalText(TypeDecorator):
             return None
         return format(to_decimal(value), "f")
 
-    def process_result_value(self, value, dialect):
-        if value is None:
-            return None
-        return Decimal(value)
+    def process_result_value(self, value, sa_dialect):
+        return None if value is None else _read_decimal(value, sa_dialect)
 
 
 class Money(_DecimalText):
@@ -70,8 +79,8 @@ class MoneyText(TypeDecorator):
             raise MoneyError(f"not canonical: {text_value!r}")
         return text_value
 
-    def process_result_value(self, value, dialect):
-        return None if value is None else Decimal(value)
+    def process_result_value(self, value, sa_dialect):
+        return None if value is None else _read_decimal(value, sa_dialect)
 
 
 def scale_check(column: str, currency_column: str) -> str:
@@ -121,6 +130,14 @@ def _pg_sum(element, compiler, **kw):
     return f"CAST(SUM(CAST({compiler.process(element.clauses, **kw)} AS NUMERIC)) AS TEXT)"
 
 
+@compiles(decimal_sum, "sqlite")
+def _sqlite_sum(element, compiler, **kw):
+    # SQL sums over money text turn money into float on SQLite. Money sums
+    # run in Python there, over the Decimal values the text reads back as.
+    raise dialect.SqliteRefused(
+        "Money sums run in Python on SQLite, never in SQL. Nothing was changed.")
+
+
 def data_root() -> Path:
     """Where local mail, the assistant's own store and eval files live: $ERPCLAW_HOME, else ./var."""
     home = os.environ.get("ERPCLAW_HOME")
@@ -154,17 +171,34 @@ def require_postgresql(url: str | None) -> str:
 
 
 def database_url() -> str:
-    """The runtime's URL: the runtime role's login, from ERPCLAW_DATABASE_URL."""
-    return require_postgresql(os.environ.get("ERPCLAW_DATABASE_URL"))
+    """The runtime's URL: the runtime role's login, from ERPCLAW_DATABASE_URL.
+
+    A SQLite file URL takes the SQLite edition: the file gate runs and
+    the URL stands. Any other URL is PostgreSQL's, as today."""
+    raw = os.environ.get("ERPCLAW_DATABASE_URL")
+    if raw and dialect.is_sqlite_url(raw):
+        return dialect.require_sqlite_url(raw)
+    return require_postgresql(raw)
 
 
 def migration_url() -> str:
     """The owner's URL, for the commands that create tables: ERPCLAW_MIGRATION_URL,
-    which must name the runtime URL's database with a different role."""
+    which must name the runtime URL's database with a different role.
+
+    On SQLite there is one file and no second role: the migration
+    variable, when set, names the same file, and when unset the
+    runtime file URL stands."""
     from sqlalchemy.engine import make_url
 
     mig = os.environ.get("ERPCLAW_MIGRATION_URL")
     url = database_url()
+    if dialect.is_sqlite_url(url):
+        if not mig:
+            return url
+        mig = dialect.require_sqlite_url(mig)
+        if make_url(mig).database != make_url(url).database:
+            raise RoleRefused("ERPCLAW_MIGRATION_URL and ERPCLAW_DATABASE_URL must name the same database.")
+        return mig
     if not mig:
         raise RoleRefused("This command runs as the owner role: set ERPCLAW_MIGRATION_URL.")
     a, b = make_url(url), make_url(mig)
@@ -176,10 +210,16 @@ def migration_url() -> str:
 
 
 def runtime_role() -> str:
-    """The runtime role's name: the user of ERPCLAW_DATABASE_URL."""
+    """The runtime role's name: the user of ERPCLAW_DATABASE_URL.
+
+    SQLite books have no roles, so this is empty there. Callers that
+    apply grants already skip them on SQLite."""
     from sqlalchemy.engine import make_url
 
-    role = make_url(database_url()).username
+    url = database_url()
+    if dialect.is_sqlite_url(url):
+        return ""
+    role = make_url(url).username
     if not role:
         raise RoleRefused("ERPCLAW_DATABASE_URL must name the runtime role.")
     return role
@@ -259,10 +299,28 @@ def _postgres_begin(conn) -> None:
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
 
 
-def make_engine(url: str | None = None) -> Engine:
-    """An engine on the books at `url` (default: ERPCLAW_DATABASE_URL). Refuses any URL that does not
-    name a PostgreSQL database, and books this engine does not own."""
-    url = require_postgresql(url) if url else database_url()
+def make_engine(url: str | None = None, *, create: bool = False) -> Engine:
+    """An engine on the books at `url` (default: the runtime URL in ERPCLAW_DATABASE_URL).
+
+    One URL scheme picks the edition. A SQLite file URL takes the SQLite
+    path: the URL gate and the version check run first, then the pysqlite
+    recipe, and a missing file refuses unless `create` says this caller
+    makes books. Any other URL takes the PostgreSQL path, which refuses any
+    URL that does not name a PostgreSQL database. Both paths refuse books
+    this engine does not own."""
+    if url is None:
+        url = database_url()
+    if dialect.is_sqlite_url(url):
+        dialect.require_sqlite_url(url)
+        dialect.require_sqlite_version()
+        from sqlalchemy.engine import make_url
+
+        dialect.require_books_file(Path(make_url(url).database), create=create)
+        engine = create_engine(url, future=True, hide_parameters=True, poolclass=QueuePool)
+        dialect.configure_sqlite_engine(engine)
+        refuse_foreign_books(engine)
+        return engine
+    url = require_postgresql(url)
     engine = create_engine(url, future=True, hide_parameters=True)
     event.listen(engine, "begin", _postgres_begin)
     refuse_foreign_books(engine)
@@ -299,8 +357,8 @@ def create_all(engine: Engine) -> None:
 
     load_plugins()
     with engine.begin() as conn:
-        conn.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": SETUP_LOCK_KEY})  # one at a time
-        upgrade(conn)  # core's tables, by migration; each plugin's come with its install
+        dialect.advisory_lock(conn, SETUP_LOCK_KEY)  # one at a time; the file lock itself on SQLite
+        upgrade(conn)  # core's tables; by migration on PostgreSQL, by the builder on SQLite
         if not conn.execute(select(owner.c.mark)).first():
             conn.execute(owner.insert().values(mark=OWNER_MARK))
         if not conn.execute(select(books_identity.c.books_id)).first():  # written once, at the books' first init

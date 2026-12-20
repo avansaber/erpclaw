@@ -13,8 +13,10 @@ from erpclaw_core import models as m
 from erpclaw_core import principals as pr
 
 from year_end_books import books, owner  # noqa: F401
+import pytest
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_open_fiscal_year_needs_close_period_to_approve(books, owner):
     assert pr.rights_to_approve("open_fiscal_year") == ("approve", "post", "close_period")
     with books.begin() as conn:

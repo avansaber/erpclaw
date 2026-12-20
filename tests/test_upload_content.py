@@ -63,6 +63,18 @@ def test_a_jpeg_whose_markers_cannot_be_read_is_refused():
         assert e.value.code == "file_type_refused"
 
 
+def test_a_png_loses_its_text_and_exif_chunks():
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return len(payload).to_bytes(4, "big") + kind + payload + b"\x00\x00\x00\x00"
+
+    with_hidden = (PNG[:33] + chunk(b"eXIf", b"GPS-SECRET-PLACE")
+                   + chunk(b"tEXt", b"Comment\x00hidden place") + PNG[33:])
+    assert files.strip_png_metadata(with_hidden) == PNG
+    assert files.prepare_file(with_hidden) == ("image/png", PNG)
+    assert files.strip_png_metadata(PNG + b"\x00\x00") == PNG + b"\x00\x00"
+    assert files.strip_png_metadata(b"not a png") == b"not a png"
+
+
 def test_prepare_file_checks_size_type_and_content():
     media, clean = files.prepare_file(JPG_EXIF)
     assert media == "image/jpeg" and b"GPS-SECRET" not in clean

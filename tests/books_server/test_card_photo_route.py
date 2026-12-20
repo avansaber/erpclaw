@@ -19,6 +19,8 @@ from erpclaw_core import uploads as core_uploads
 from erpclaw_core.common import company_ctx
 from file_samples import JPG_PLAIN
 from test_books_server_helpers import INVOICE, asgi_full, build_open
+from conftest import IS_SQLITE_RUN
+import pytest
 
 RECEIPT = {"amount_read": "23.47", "account": "Office Supplies", "receipt": "receipt.jpg"}
 
@@ -40,7 +42,18 @@ def _headers(answered) -> dict:
 def _clerk(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "clerk", ["view", "draft"], [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name="clerk", kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in ("view", "draft"):
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, "clerk", ["view", "draft"], [cid])
     return door.person(engine, "clerk")
 
 

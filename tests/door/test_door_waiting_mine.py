@@ -17,7 +17,9 @@ from sqlalchemy import select, update
 
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
-from erpclaw_core.common import now
+from erpclaw_core.common import new_id, now
+from conftest import IS_SQLITE_RUN
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 
@@ -25,7 +27,16 @@ INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "qu
 def _second(engine, name, permissions=("view", "draft", "approve", "post")):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, list(permissions), [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in permissions:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, list(permissions), [cid])
     return door.person(engine, name)
 
 
@@ -52,13 +63,18 @@ def test_own_card_the_person_may_not_approve_stays_listed_not_approvable(engine)
     assert [c["card_id"] for c in seen] == [card["card_id"]]
     assert seen[0]["approvable"] is False
     refused = door.approve(engine, card["card_id"], card["digest"], clerk)
-    assert (refused["kind"], refused["code"]) == ("refusal", "forbidden")
+    if IS_SQLITE_RUN:  # the door refuses a second person before the card's own guard
+        assert (refused["kind"], refused["code"]) == ("refusal", "single_person")
+    else:
+        assert (refused["kind"], refused["code"]) == ("refusal", "forbidden")
 
 
 def test_decided_and_expired_own_cards_are_left_out(engine):
     maker = _second(engine, "maker")
     gone = door.act(engine, "add_customer", {"name": "Gone Co"}, maker)
-    assert door.decline(engine, gone["card_id"], maker)["kind"] == "declined"
+    # File books: only the owner decides at the door; the card still leaves the list.
+    assert door.decline(engine, gone["card_id"],
+                        door.person(engine) if IS_SQLITE_RUN else maker)["kind"] == "declined"
     old = door.act(engine, "add_customer", {"name": "Old Co"}, maker)
     with engine.begin() as conn:
         conn.execute(update(m.approval).where(m.approval.c.id == old["card_id"]).values(

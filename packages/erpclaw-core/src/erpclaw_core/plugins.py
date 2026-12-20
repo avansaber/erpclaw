@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import importlib
 import logging
+import re
+import sys
 import types
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from functools import lru_cache
-from importlib.metadata import entry_points, version
+from importlib.metadata import EntryPoint, entry_points, version
 from decimal import Decimal
 from pathlib import Path
 from typing import Callable
@@ -25,25 +27,26 @@ from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
-from packaging.version import Version
-from sqlalchemy import inspect, literal, select
+from packaging.version import InvalidVersion, Version
+from sqlalchemy import String, inspect, literal, select
 from sqlalchemy.engine import Connection, Engine
 
 from . import approval_scope
 from .common import Ctx
-from .contracts import Contract, Money, Service, WriteContract, no_date_reason_problem
-from .declarations import OwedSource, Poll
-from .manifest import (EFFECTS, FIRST_PARTY_DISTRIBUTIONS, PUBLISHER, SERVICE_EFFECTS, Manifest, artifact_digest,
-                       parse_use)
+from .contracts import Contract, Money, Service, WriteContract, no_date_reason_problem, policy_class_problem
+from .declarations import ExportFile, OwedSource, Poll, PostingType, Report
+from .manifest import (EFFECTS, PUBLISHER, SERVICE_EFFECTS, BuildRecord, BuildRecordBad, Manifest, artifact_digest,
+                       build_record, parse_use)
+from .manifest import DISCOVERED_SERVICE
 from .plugin_text import say
 
 log = logging.getLogger(__name__)
 
 # The plugin interface this engine offers: the manifest schema (with services, uses and the declarations), the
 # loader's refusals, Contract's fields, the service declaration and registration, call_service and
-# Ctx.register_check. The names it freezes are in tests/contracts/plugin/v5/; a change that breaks a plugin is a
+# Ctx.register_check. The names it freezes are in tests/contracts/plugin/v6/; a change that breaks a plugin is a
 # new version.
-PLUGIN_CONTRACT = "plugin/5"
+PLUGIN_CONTRACT = "plugin/6"
 GROUP = "erpclaw.plugins"
 MESSAGE_SLOTS = {"deliver_message", "send_message"}
 # Core's slots and their cardinality; a plugin fills only these.
@@ -57,14 +60,17 @@ SLOTS = {"deliver_message": "one",
          # the approver group for an approval amount, by amount and preparer
          "approval_rules": "one",
          # an invoice's pay link from a payment provider
-         "payment_link": "one"}
+         "payment_link": "one",
+         # a country pack's seed for new books of the country it serves
+         "seed_country_books": "many"}
 SLOT_WORDS = {"deliver_message": "delivers messages", "send_message": "sends email",
               "message_sender": "gives the company's email sender", "post_journal": "posts journals to an external system",
               "import_journal": "imports journals", "sync_parties": "syncs customers and suppliers",
               "sync_items": "syncs items", "import_payroll": "imports payroll",
               "fetch_balances": "fetches balances from an external system",
               "approval_rules": "names the approver group for an approval amount",
-              "payment_link": "gives an invoice's pay link"}
+              "payment_link": "gives an invoice's pay link",
+              "seed_country_books": "seeds new books for its country"}
 
 
 class PluginRefused(RuntimeError):
@@ -73,6 +79,17 @@ class PluginRefused(RuntimeError):
 
 class EmptySlot(LookupError):
     """No enabled plugin fills the slot in these books."""
+
+
+class SlotFilledTwice(RuntimeError):
+    """Two or more enabled apps fill a one-filler slot in these books, a state no switch-on path makes: none of them
+    is called, and the caller fails instead of taking one of them."""
+
+    def __init__(self, slot: str, fillers: list[str]):
+        self.slot, self.fillers = slot, sorted(fillers)
+        names = ", ".join(self.fillers[:-1]) + " and " + self.fillers[-1]
+        super().__init__(f"Two apps are switched on for one job in these books: {names} each {SLOT_WORDS[slot]}. "
+                         "Switch one off.")
 
 
 class BooksRefused(RuntimeError):
@@ -136,6 +153,9 @@ class Registry:
                     fn = getattr(c, callback)
                     if fn is not None:
                         setattr(c, callback, approval_scope._wrap_contract(fn, name, c.name, callback))
+                if c.schema_hook is not None:
+                    c.schema_hook = approval_scope._wrap_callback(c.schema_hook, name)
+                c.tool_schema = approval_scope._wrap_callback(c.tool_schema, name)
                 self.contracts[c.name] = c
                 self.contract_plugin[c.name] = name
             for mt in p.metrics:
@@ -143,21 +163,28 @@ class Registry:
                 self.metrics[mt.name] = mt
                 self.metric_plugin[mt.name] = name
             for rp in getattr(p, "reports", []):
+                rp.build = approval_scope._wrap_callback(rp.build, name)
                 self.reports[rp.name] = rp
                 self.report_plugin[rp.name] = name
             for ex in getattr(p, "exports", []):
+                ex.build = approval_scope._wrap_callback(ex.build, name)
                 self.exports[ex.file] = ex
                 self.export_plugin[ex.file] = name
             for slot, fn in p.slots.items():
                 self.slots.setdefault(slot, {})[name] = fn
             for sv in p.services:
-                self.services[f"{name}.{sv.name}"] = sv
+                self.services[f"{name}.{sv.name}"] = replace(sv, fn=approval_scope._wrap_callback(sv.fn, name))
 
     def slot_filler(self, slot: str, enabled: set[str]) -> tuple[str, Callable]:
+        """The enabled filler of the slot. A one-filler slot with two enabled fillers raises SlotFilledTwice before
+        either is called; a many slot answers its first filler."""
         fillers = [(n, fn) for n, fn in self.slots.get(slot, {}).items() if n in enabled]
         if not fillers:
-            raise EmptySlot(f"No plugin {SLOT_WORDS.get(slot, 'fills the ' + slot + ' slot')} in these books.")
-        return fillers[0]
+            raise EmptySlot(f"No app {SLOT_WORDS.get(slot, 'fills the ' + slot + ' slot')} in these books.")
+        if SLOTS.get(slot) == "one" and len(fillers) > 1:
+            raise SlotFilledTwice(slot, [n for n, _ in fillers])
+        owner, fn = fillers[0]
+        return owner, approval_scope._running_as(owner)(fn)
 
 
 REGISTRY = Registry()
@@ -165,10 +192,66 @@ REGISTRY = Registry()
 # plugins' declaration for the whole engine, also where a caller binds REGISTRY to a registry of its own.
 _ENGINE_REGISTRY = REGISTRY
 _loaded = False
+# Outside apps this process let in from approved folders: whether unsigned code ran, each verified
+# statement's maker, signature id and signing key, each revoked app skipped at load, and the approvals
+# and mark of the books the first load read (a new approval takes effect at the next start).
+UNSIGNED_WORDS = "This ERPClaw ran an app that is not signed, so it opens only books with the test or demo mark."
+_unsigned_loaded = False
+_makers: dict[str, str] = {}
+_verified_signatures: dict[str, str] = {}
+_verified_key_ids: dict[str, str] = {}
+_revoked_apps: dict[tuple[str, str], str] = {}
+_process_approvals: tuple = ()
+_process_marked = False
+
+
+def unsigned_loaded() -> bool:
+    """Whether this process has let unsigned outside code run."""
+    return _unsigned_loaded
+
+
+def signed_maker(name: str) -> str | None:
+    """The maker a verified signing statement names for a loaded outside app, or None."""
+    return _makers.get(name)
+
+
+def verified_signature(name: str) -> str | None:
+    """The signature id verified at load for a loaded outside app (empty for
+    an unsigned one), or None when this process verified none for it."""
+    return _verified_signatures.get(name)
+
+
+def verified_key_id(name: str) -> str | None:
+    """The signing key id verified at load for a loaded outside app, or None."""
+    return _verified_key_ids.get(name)
+
+
+def _remember_approvals(approvals: tuple, marked: bool) -> None:
+    global _process_approvals, _process_marked
+    _process_approvals, _process_marked = approvals, marked
+
+
+def _usable_approval(p: Plugin, approvals, marked: bool):
+    """The approval among `approvals` binding exactly this loaded app's files
+    to the signature verified at its load, still usable, or None. An approval
+    in other books stands only through that verified signature: its row alone
+    proves nothing."""
+    from . import admission
+
+    return admission.find_usable_approval(
+        approvals, distribution=p.manifest.distribution, name=p.name, version=p.version,
+        manifest_digest=p.manifest.digest(), files_digest_value=p.artifact_digest, marked=marked,
+        verified_signature_id=_verified_signatures.get(p.name),
+        verified_key_id=_verified_key_ids.get(p.name))
+
+
+def _process_approval_matches(p: Plugin) -> bool:
+    """Whether the approvals this process read bind exactly this loaded app's files, still usable."""
+    return _usable_approval(p, _process_approvals, _process_marked) is not None
 
 
 def _refuse(plugin: str, rule: str, fix: str) -> PluginRefused:
-    return PluginRefused(f"plugin {plugin}: {rule}. {fix}")
+    return PluginRefused(f"app {plugin}: {rule}. {fix}")
 
 
 def _contract_version(value: str) -> int:
@@ -197,7 +280,7 @@ def _check_branch(p: Plugin) -> None:
         if owned:
             raise _refuse(name, "owns tables but ships no migrations", "Add migrations/versions/ with its branch.")
         return
-    outside = "A plugin's branch has its own base and no depends_on; the engine checks the core order."
+    outside = "An app's branch has its own base and no depends_on; the engine checks the core order."
     try:  # read alone: a revision naming one outside the branch does not resolve
         scripts = branch_scripts(p.migrations)
     except Exception as e:  # noqa: BLE001  (any unreadable branch is refused, never loaded)
@@ -206,7 +289,7 @@ def _check_branch(p: Plugin) -> None:
     ids = {sc.revision for sc in scripts}
     bases = [sc for sc in scripts if sc.down_revision is None]
     if len(bases) != 1 or set(bases[0].branch_labels) != {name}:
-        raise _refuse(name, "its migrations need exactly one base, labelled with the plugin's name",
+        raise _refuse(name, "its migrations need exactly one base, labelled with the app's name",
                       f"Give the first revision down_revision = None and branch_labels = ('{name}',).")
     created: list[str] = []
     for sc in scripts:
@@ -244,7 +327,7 @@ def _check_plugin(p: Plugin) -> None:
             raise _refuse(name, f"contract {c.name} has effect {c.effect!r}, not one of {', '.join(EFFECTS)}",
                           "Classify every operation.")
         if c.plugin != name:
-            raise _refuse(name, f"contract {c.name} claims plugin {c.plugin}", "Fix the contract's plugin.")
+            raise _refuse(name, f"contract {c.name} claims app {c.plugin}", "Fix the contract's 'plugin' field.")
         if c.effect in ("write", "destructive") and not (c.preview and c.commit and c.find_by_operation_key
                                                           and c.read_set):
             raise _refuse(name, f"{c.effect} contract {c.name} needs preview, commit, operation-key read-back and "
@@ -285,9 +368,13 @@ def _check_plugin(p: Plugin) -> None:
                           "Use core's cardinality.")
     _check_declarations(p)
     _check_approval_amounts(p)
+    _check_policy_classes(p)
     _check_key_names(p)
+    _check_key_header(p)
     _check_owed_sources(p)
     _check_cancel_check(p)
+    _check_countries(p)
+    _check_name_columns(p)
 
 
 def _models_in(annotation) -> list[type[BaseModel]]:
@@ -333,6 +420,9 @@ def _check_services(p: Plugin) -> None:
         if sv.effect not in SERVICE_EFFECTS or sv.effect != declared[sv.name]:
             raise _refuse(name, f"service {sv.name} is registered as {sv.effect!r}, its manifest declares "
                                 f"{declared[sv.name]!r}", "Make the registration and the manifest agree.")
+        if sv.read_when_disabled and sv.effect != "read":
+            raise _refuse(name, f"write service {sv.name} sets read_when_disabled",
+                          "Use read_when_disabled only on a read service.")
         for role, model in (("input", sv.input_model), ("output", sv.output_model)):
             if not (isinstance(model, type) and issubclass(model, BaseModel)):
                 raise _refuse(name, f"service {sv.name} has no Pydantic {role} model", "Register its models.")
@@ -346,7 +436,7 @@ def _check_services(p: Plugin) -> None:
     for svc in declared:
         if svc not in registered and svc not in left_out:
             raise _refuse(name, f"declares service {svc}, which it does not register",
-                          "Register it in the plugin's services, or remove it from the manifest.")
+                          "Register it in the app's services, or remove it from the manifest.")
 
 
 def _stand_in_core_services(p: Plugin) -> set[str]:
@@ -368,13 +458,21 @@ def _check_declarations(p: Plugin) -> None:
     """Every declaration names the plugin's own contracts, services and voucher types: a set-up action is one of its
     write contracts, an open-work read and a document model one of its read services, a tool place and a right one
     of its contracts, a posting type one of its voucher types with an undo action that is one of its contracts, and
-    a right one of the engine's permissions. A connector is never a default plugin."""
+    a right one of the engine's permissions. A connector is never a default plugin, and only our own apps are default
+    or send the books' email."""
     from .models import PERMISSIONS
 
     m, name = p.manifest, p.manifest.name
     if p.kind == "connector" and m.tier == "default":
         raise _refuse(name, 'declares tier "default", but it is a connector',
-                      'A connector is never a default plugin; declare tier "optional".')
+                      'A connector is never a default app; declare tier "optional".')
+    if m.publisher != PUBLISHER and m.tier == "default":
+        raise _refuse(name, f'declares tier "default", but only {PUBLISHER} apps may be default',
+                      'Declare tier "optional".')
+    if m.publisher != PUBLISHER and "send_message" in {*m.slots, *p.slots}:
+        # The owner update records no mail sender, so an add card could not keep its promise for one.
+        raise _refuse(name, f"sends email through the slot send_message, but only {PUBLISHER} apps may fill that slot",
+                      "Remove send_message from its slots.")
     contracts: dict[str, str] = dict(m.contracts)
     reads = {d.name for d in m.services if d.effect == "read"}
     vouchers = set(m.voucher_types)
@@ -438,16 +536,49 @@ def _check_approval_amounts(p: Plugin) -> None:
                           "List only contracts that declare an amount.")
 
 
+def _check_countries(p: Plugin) -> None:
+    """Countries belong to a country pack: only a country-pack declares the countries it serves."""
+    if p.manifest.countries and p.kind != "country-pack":
+        raise _refuse(p.name, "declares countries but is not a country-pack",
+                      "Declare countries on a country-pack only.")
+
+
+def _check_policy_classes(p: Plugin) -> None:
+    """Each write's policy class, when it declares one, is one of the five the posting limit knows."""
+    name = p.manifest.name
+    for c in p.contracts:
+        if problem := policy_class_problem(c):
+            raise _refuse(name, f"write {c.name} {problem}", "Declare one of the five classes on its contract.")
+
+
 def _check_key_names(p: Plugin) -> None:
-    """A plugin that declares key names is a connector and names the hosts it connects to."""
+    """A plugin that declares key names is a connector and names the hosts it connects to, or takes a host the
+    person names on its card."""
     m, name = p.manifest, p.manifest.name
     if not m.key_names:
         return
     if p.kind != "connector":
         raise _refuse(name, "declares key names but is not a connector", "Declare key names on a connector only.")
-    if not m.capabilities.network:
+    if not m.capabilities.network and not m.person_host:
         raise _refuse(name, "declares key names but names no network host",
                       "Name the hosts it connects to in capabilities.network.")
+
+
+# One plain header name (the token of RFC 9110), and the names the request itself sets, which a key never replaces.
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_REQUEST_HEADERS = frozenset({"host", "content-length", "content-type", "cookie", "transfer-encoding"})
+
+
+def _check_key_header(p: Plugin) -> None:
+    """The key header is one plain header name that the request does not set itself; a person host is a
+    connector's."""
+    m, name = p.manifest, p.manifest.name
+    header = m.key_header
+    if not _HEADER_NAME.fullmatch(header) or header.lower() in _REQUEST_HEADERS:
+        raise _refuse(name, f"declares key header {header!r}, which is not one plain header name it may set",
+                      "Name one header such as Authorization or X-Api-Key.")
+    if m.person_host and p.kind != "connector":
+        raise _refuse(name, "allows a person host but is not a connector", "Allow a person host on a connector only.")
 
 
 REVERSAL = ":reversal"
@@ -486,6 +617,23 @@ def _check_owed_sources(p: Plugin) -> None:
         seen.add((vtype, decl.side))
 
 
+def _check_name_columns(p: Plugin) -> None:
+    """Each name column is a text column of one of the plugin's own tables that hold a company_id, declared once."""
+    from .db import metadata
+
+    name, seen = p.name, set()
+    for entry in p.manifest.name_columns:
+        table, column = entry.split(".")
+        found = metadata.tables.get(table) if table in p.manifest.owned_tables else None
+        if (found is None or "company_id" not in found.c or column not in found.c
+                or not isinstance(found.c[column].type, String)):
+            raise _refuse(name, f"name column {entry} is not a text column of its own company tables",
+                          "Declare a text column of an owned table that has a company_id.")
+        if entry in seen:
+            raise _refuse(name, f"declares name column {entry} twice", "Declare each once.")
+        seen.add(entry)
+
+
 CANCEL_CHECK_INPUT = {"kind": "supplier_bill", "document_id": "0" * 36, "number": "BILL-2026-00001"}
 
 
@@ -501,7 +649,8 @@ def _check_cancel_check(p: Plugin) -> None:
         raise _refuse(name, f"cancel check {m.cancel_check} is not one of its read services",
                       "Declare one of its read services, or none.")
     try:
-        sv.input_model.model_validate(CANCEL_CHECK_INPUT)
+        with approval_scope._running_as(name):
+            sv.input_model.model_validate(CANCEL_CHECK_INPUT)
     except ValidationError:
         raise _refuse(name, f"cancel check {m.cancel_check} does not take a document's kind, id and number",
                       "Take kind, document_id and number in its input.") from None
@@ -571,7 +720,7 @@ def _check_poll(p: Plugin) -> None:
     if p.kind != "connector":
         raise _refuse(name, "declares a poll or state tables, but it is not a connector",
                       "Only a connector declares a poll or state tables.")
-    if not m.capabilities.network:
+    if not m.capabilities.network and not m.person_host:
         raise _refuse(name, "declares a poll or state tables, but it names no network host",
                       "Name each host it reaches in its capabilities.")
     owned = set(m.owned_tables)
@@ -591,7 +740,8 @@ def _check_poll(p: Plugin) -> None:
         raise _refuse(name, f"poll read {m.poll.read} is not one of its read contracts",
                       "Declare one of its read contracts.")
     try:
-        contract.input_model.model_validate({})
+        with approval_scope._running_as(name):
+            contract.input_model.model_validate({})
     except ValidationError:
         raise _refuse(name, f"poll read {m.poll.read} takes more than an empty call",
                       "Give its input no required field.") from None
@@ -603,6 +753,22 @@ def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
         if p.name in by_name:
             raise _refuse(p.name, "is loaded twice", "Remove the duplicate entry point.")
         by_name[p.name] = p
+    # An outside app may not wear another loaded app's name or title: with
+    # case and spacing set aside, either of its words matching either of
+    # another app's refuses, so a person is never shown one app for another.
+    def _squashed(text: str) -> str:
+        return "".join(text.split()).casefold()
+
+    for p in plugins:
+        if p.manifest.publisher == PUBLISHER:
+            continue
+        mine = {_squashed(p.name), _squashed(p.title)} - {""}
+        for other in plugins:
+            if other is p:
+                continue
+            if mine & {_squashed(other.name), _squashed(other.title)} - {""}:
+                raise _refuse(p.name, f"its name or title matches {other.name}'s name or title",
+                              "Give the app its own name and title.")
     _check_unique(plugins, lambda p: [c.name for c in p.contracts], "contract")
     _check_unique(plugins, lambda p: [mt.name for mt in p.metrics], "metric")
     _check_unique(plugins, lambda p: [rp.name for rp in getattr(p, "reports", [])], "report")
@@ -614,12 +780,26 @@ def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
     _check_unique(plugins, lambda p: p.manifest.owned_tables, "table")
     _check_unique(plugins, lambda p: list(p.manifest.series), "series")
     _check_unique(plugins, lambda p: [a.key for a in p.manifest.areas], "area")
+    _check_unique(plugins, lambda p: p.manifest.planned_areas, "planned area")
     _check_unique(plugins, lambda p: [r.name for r in p.manifest.account_roles], "account role")
     _check_unique(plugins, lambda p: [d.kind for d in p.manifest.documents], "document kind")
     _check_unique(plugins, lambda p: [d.series for d in p.manifest.documents], "document series")
+    served: dict[str, str] = {}
+    for p in plugins:
+        for code in p.manifest.countries:
+            if code in served and served[code] != p.name:
+                raise _refuse(p.name, f"Country {code} is already served by {served[code]}; "
+                                      f"{p.name} declares it too", "Install only one pack per country.")
+            served[code] = p.name
     declared_series = {s for p in plugins for s in p.manifest.series}
+    from .catalogue import _planned
+
+    planned_ids = {entry["id"] for entry in _planned()}
     for p in plugins:
         m = p.manifest
+        for area in m.planned_areas:
+            if area not in planned_ids:
+                raise _refuse(p.name, f"planned area {area} is unknown", "Declare an area from the catalogue.")
         for dep, spec in m.depends.items():
             if dep not in by_name:
                 raise _refuse(p.name, f"depends on {dep}, which is not loaded", f"Install {dep}.")
@@ -630,6 +810,8 @@ def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
                 raise _refuse(p.name, f"conflicts with {other}, which is loaded", f"Remove one of {p.name} and {other}.")
         for use, optional in map(parse_use, m.uses):
             dep, _, svc = use.partition(".")
+            if dep == "*":  # the discovered use: whichever loaded plugin declares it, so no dependency to check
+                continue
             if optional:  # checked only when its plugin is loaded; never a dependency
                 if dep in m.depends:
                     raise _refuse(p.name, f"{dep} is both a dependency and an optional use",
@@ -654,12 +836,8 @@ def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
                               "Declare the dependency.")
         for doc in m.documents:
             if doc.series not in declared_series:
-                raise _refuse(p.name, f"document {doc.kind} is on series {doc.series}, which no loaded plugin declares",
-                              "Declare the series in a loaded plugin.")
-    for slot, card in SLOTS.items():
-        fillers = [p.name for p in plugins if slot in p.slots]
-        if card == "one" and len(fillers) > 1:
-            raise _refuse(fillers[1], f"fills slot {slot}, already filled by {fillers[0]}", "Install only one.")
+                raise _refuse(p.name, f"document {doc.kind} is on series {doc.series}, which no loaded app declares",
+                              "Declare the series in a loaded app.")
     _check_tables(by_name)
     for p in plugins:  # after the table marks: each plugin's branch creates exactly its owned tables
         _check_branch(p)
@@ -685,12 +863,12 @@ def _check_tables(by_name: dict[str, Plugin]) -> None:
     for t in metadata.tables.values():
         owner = t.info.get("owner")
         if owner is None:
-            raise PluginRefused(f"table {t.name} has no owner mark: every table declares core or its plugin")
+            raise PluginRefused(f"table {t.name} has no owner mark: every table declares core or its app")
         if (owner == "core") != (t.name in CORE_TABLES):
             raise PluginRefused(f"table {t.name} is marked {owner!r}, but it is not one of core's tables"
-                                if owner == "core" else f"core table {t.name} is marked for plugin {owner}")
+                                if owner == "core" else f"core table {t.name} is marked for app {owner}")
         if owner != "core" and owner not in by_name:
-            raise PluginRefused(f"table {t.name} belongs to plugin {owner}, which is not loaded")
+            raise PluginRefused(f"table {t.name} belongs to app {owner}, which is not loaded")
         marked.setdefault(owner, set()).add(t.name)
     for name, p in by_name.items():
         if name == "core":
@@ -728,22 +906,34 @@ def _dependency_order(by_name: dict[str, Plugin]) -> list[str]:
     return order
 
 
+def _build_record() -> BuildRecord:
+    """The build record that decides which apps may load, read once; a bad one refuses every load."""
+    try:
+        return build_record()
+    except BuildRecordBad as e:
+        raise PluginRefused(f"{e}, so no app loads. Build or install the engine again.") from e
+
+
 def _load_entry_point(ep) -> Plugin:
     dist = canonicalize_name(ep.dist.name) if ep.dist is not None else None
-    if dist not in FIRST_PARTY_DISTRIBUTIONS:
-        raise PluginRefused(f"entry point {ep.name} comes from {dist or 'an unknown distribution'}, which is not "
-                            "a first-party distribution; only first-party plugins run, so uninstall it")
+    record = _build_record()
+    if dist not in record.bundled:  # before any of the app's code is imported
+        if record.store_build:
+            raise PluginRefused(f"entry point {ep.name} comes from {dist or 'an unknown distribution'}; the Store "
+                                f"build runs only its bundled apps, so the app {ep.name} does not load")
+        raise PluginRefused(f"entry point {ep.name} comes from {dist or 'an unknown distribution'}, which this build "
+                            "did not bundle; apps outside the bundle do not run in this build")
     try:
         obj = ep.load()
     except Exception as e:  # a plugin that cannot even import is refused, never skipped
         raise PluginRefused(f"entry point {ep.name} ({dist}) failed to load: {type(e).__name__}: {e}") from e
     if not isinstance(obj, Plugin) or not isinstance(getattr(obj, "manifest", None), Manifest):
-        raise PluginRefused(f"entry point {ep.name} ({dist}) is not a Plugin with a manifest")
+        raise PluginRefused(f"entry point {ep.name} ({dist}) is not a Plugin object with a manifest")
     if obj.name == "core":
-        raise _refuse(obj.name, "uses the reserved name core", "Rename the plugin.")
+        raise _refuse(obj.name, "uses the reserved name core", "Rename the app.")
     if obj.manifest.publisher != PUBLISHER:
         raise _refuse(obj.name, f"publisher {obj.manifest.publisher!r} is not {PUBLISHER!r}",
-                      "Only first-party plugins run: fix the manifest's publisher.")
+                      "Only first-party apps run: fix the manifest's publisher.")
     if canonicalize_name(obj.manifest.distribution) != dist:
         raise _refuse(obj.name, f"manifest names distribution {obj.manifest.distribution}, but it comes from {dist}",
                       "Fix the manifest's distribution.")
@@ -755,6 +945,139 @@ def _load_entry_point(ep) -> Plugin:
     return obj
 
 
+def _load_approved_folder(folder: Path, approval, verified) -> Plugin:
+    """Load one verified approved folder: the folder joins the import path only
+    now, after its check, and the loaded app must still name the approved
+    distribution, version and manifest digest. Its whole-folder files digest
+    is its artifact digest, compared at books open as every app's is."""
+    global _unsigned_loaded
+
+    top = verified.target.partition(":")[0].split(".")[0]
+    folder_text = str(folder.resolve())
+    if folder_text not in sys.path:
+        sys.path.insert(0, folder_text)
+    ep = EntryPoint(name=verified.name, value=verified.target, group=GROUP)
+    # An unsigned folder's code runs from the import below, whatever happens
+    # after it: the process flag is set before the import is attempted, so a
+    # failed import or a manifest refused afterwards still taints the process.
+    if not verified.signature_id:
+        _unsigned_loaded = True
+    _verified_signatures[verified.name] = verified.signature_id
+    _verified_key_ids[verified.name] = verified.key_id
+    never_write_bytecode()
+    try:
+        obj = ep.load()
+    except Exception as e:  # noqa: BLE001 (an approved app that cannot import is refused, never skipped)
+        raise PluginRefused(f"entry point {verified.name} ({verified.distribution}) failed to load: "
+                            f"{type(e).__name__}: {e}") from e
+    if not isinstance(obj, Plugin) or not isinstance(getattr(obj, "manifest", None), Manifest):
+        raise PluginRefused(f"entry point {verified.name} ({verified.distribution}) is not a Plugin object with a manifest")
+    if obj.name == "core":
+        raise _refuse(obj.name, "uses the reserved name core", "Rename the app.")
+    if obj.name != approval.name or canonicalize_name(obj.manifest.distribution) != verified.distribution:
+        raise _refuse(obj.name, f"manifest names app {obj.name} from distribution "
+                                f"{obj.manifest.distribution}, but its approval binds {verified.distribution}",
+                      "Fix the manifest's distribution.")
+    if Version(obj.version) != Version(verified.version):
+        raise _refuse(obj.name, f"manifest is version {obj.version}, its approval binds {verified.version}",
+                      "Install the approved version.")
+    if obj.manifest.digest() != approval.manifest_digest:
+        raise _refuse(obj.name, "its manifest does not match the digest its approval binds",
+                      "Install the approved files.")
+    if obj.manifest.publisher == PUBLISHER:
+        raise _refuse(obj.name, f"publisher {obj.manifest.publisher!r} is ours",
+                      "Only our bundled apps carry our publisher.")
+    obj.artifact_digest = verified.files_digest
+    package = folder / top
+    versions = package / "migrations" / "versions"
+    obj.migrations = versions if versions.is_dir() else None
+    if verified.statement is not None:
+        _makers[obj.name] = verified.statement.maker
+    return obj
+
+
+def _normal_version(version: str) -> str:
+    """The version in its one spelling, as an approval and its folder name it."""
+    try:
+        return str(Version(version))
+    except InvalidVersion:
+        return version
+
+
+def never_write_bytecode() -> None:
+    """For the rest of this process's life, write no bytecode cache. A cache file written into an approved
+    or staged app folder would change the files digest its signature and approval bind, and a migration
+    or a late import reads those folders long after the load."""
+    sys.dont_write_bytecode = True
+
+
+def _approved_plugins(record: BuildRecord, bundled_names: frozenset[str]) -> list[Plugin]:
+    """The outside apps this process's books approve, each checked as data
+    before its folder joins the import path. A folder with no row in these
+    books is ignored; a revoked app is skipped (its books refuse at open);
+    every other mismatch refuses the load, naming the app."""
+    from . import admission
+
+    root = admission.approved_root()
+    if root is None:
+        return []
+    never_write_bytecode()
+    approvals, marked = admission.process_books_approvals()
+    _remember_approvals(approvals, marked)
+    return [_load_approved_folder(folder, approval, verified) for folder, approval, verified
+            in _verified_approved_folders(record, bundled_names, root, approvals, marked)]
+
+
+def _verified_approved_folders(record: BuildRecord, bundled_names: frozenset[str], root: Path,
+                               approvals: tuple, marked: bool) -> list[tuple]:
+    """Each approved folder a load of these approvals imports, as (folder, approval, what its check
+    proved). Data only: nothing is imported here."""
+    from . import admission
+
+    if not root.is_dir():
+        return []
+    found: list[tuple] = []
+    for dist_dir in sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name):
+        # Every approved version is checked as data; only the newest that passes is
+        # imported, since two versions of one package cannot both be in a process.
+        passed: list[tuple] = []
+        for version_dir in sorted((p for p in dist_dir.iterdir() if p.is_dir()), key=lambda p: p.name):
+            candidates = [a for a in approvals
+                          if canonicalize_name(a.distribution) == canonicalize_name(dist_dir.name)
+                          and a.version == version_dir.name]
+            if not candidates:
+                continue
+            if record.store_build:
+                raise PluginRefused(f"app {candidates[0].name}: the Store build runs only its bundled "
+                                    f"apps, so the app {candidates[0].name} does not load")
+            # Several approvals may stand for one folder version (changed files
+            # under one version): only the one binding these exact files passes.
+            chosen = None
+            refusal = None
+            revoked = False
+            for approval in candidates:
+                try:
+                    verified = admission.verify_approved(version_dir, approval, marked=marked,
+                                                         bundled_names=bundled_names)
+                except admission.RevokedApp as exc:
+                    _revoked_apps[(approval.name, _normal_version(approval.version))] = str(exc)
+                    revoked = True
+                except admission.AdmissionRefused as exc:
+                    refusal = exc
+                else:
+                    chosen = (approval, verified)
+                    break
+            if chosen is None:
+                if revoked:
+                    continue
+                raise PluginRefused(str(refusal)) from refusal
+            passed.append((Version(chosen[1].version), version_dir, *chosen))
+        if passed:
+            _, version_dir, approval, verified = max(passed, key=lambda item: item[0])
+            found.append((version_dir, approval, verified))
+    return found
+
+
 def load_plugins() -> Registry:
     global _loaded
     if _loaded:
@@ -762,8 +1085,13 @@ def load_plugins() -> Registry:
     from . import core_contracts  # core's own contracts and metrics, from code
 
     found = [core_contracts.PLUGIN]
-    for ep in sorted(entry_points(group=GROUP), key=lambda e: e.name):
+    record = _build_record()  # read before any app loads, so a bad record refuses even with no entry point
+    eps = sorted(entry_points(group=GROUP), key=lambda e: e.name)
+    for ep in eps:
         found.append(_load_entry_point(ep))
+    bundled_names = frozenset({"core", *(canonicalize_name(p.name) for p in found),
+                               *(canonicalize_name(ep.name) for ep in eps)})
+    found += _approved_plugins(record, bundled_names)
     REGISTRY.fill(found)
     _loaded = True
     return REGISTRY
@@ -784,21 +1112,123 @@ def load_only(found: list[Plugin]) -> Registry:
     return REGISTRY
 
 
+def manifest_of(name: str) -> Manifest | None:
+    """The loaded app's manifest, or None."""
+    plugin = REGISTRY.plugins.get(name)
+    return plugin.manifest.model_copy(deep=True) if plugin is not None else None
+
+
+def loaded_order() -> tuple[str, ...]:
+    """Loaded app names in registry order."""
+    return tuple(REGISTRY.order)
+
+
+def services_of(name: str) -> tuple[str, ...]:
+    """Qualified service names in the loaded app's declaration order."""
+    plugin = REGISTRY.plugins.get(name)
+    return tuple(f"{name}.{s.name}" for s in plugin.manifest.services) if plugin is not None else ()
+
+
+def reports_of(name: str) -> tuple[Report, ...]:
+    """The loaded app's report objects in registry order."""
+    plugin = REGISTRY.plugins.get(name)
+    return tuple(replace(report) for report in plugin.reports) if plugin is not None else ()
+
+
+def exports_of(name: str) -> tuple[ExportFile, ...]:
+    """The loaded app's export file objects in registry order."""
+    plugin = REGISTRY.plugins.get(name)
+    return tuple(replace(export) for export in plugin.exports) if plugin is not None else ()
+
+
+def documents_of(name: str) -> tuple[str, ...]:
+    """Document kinds in the loaded app's declaration order."""
+    plugin = REGISTRY.plugins.get(name)
+    return tuple(document.kind for document in plugin.manifest.documents) if plugin is not None else ()
+
+
+def owner_of_contract(contract: str) -> str | None:
+    """The loaded app that declares this contract, or None."""
+    return REGISTRY.contract_plugin.get(contract)
+
+
+def owner_of_voucher_type(voucher_type: str) -> tuple[str | None, PostingType | None]:
+    """The loaded app that declares this voucher type and its posting declaration, if any."""
+    for name, plugin in REGISTRY.plugins.items():
+        if voucher_type in plugin.manifest.voucher_types:
+            posting = plugin.manifest.posting_types.get(voucher_type)
+            return name, posting.model_copy(deep=True) if posting is not None else None
+    return None, None
+
+
+def title_of(name: str) -> str | None:
+    """The loaded app's title, or None if it is not loaded."""
+    plugin = REGISTRY.plugins.get(name)
+    return plugin.title if plugin is not None else None
+
+
 # --- per set of books -------------------------------------------------------
 
 
 def _install_rows(conn: Connection) -> dict[str, dict]:
-    from . import models as m
-
     if not inspect(conn).has_table("plugin_install"):
         return {}
-    return {r["name"]: dict(r) for r in conn.execute(select(m.plugin_install)).mappings()}
+    return {r["name"]: dict(r) for r in conn.execute(select(*_install_columns())).mappings()}
+
+
+def _install_columns() -> list:
+    """The install record's columns that every core revision's books hold: the reads that may run before the books
+    update (the books check at open, the update's own check) name these and leave out the person's host."""
+    from . import models as m
+
+    return [m.plugin_install.c[name] for name in ("name", "version", "kind", "installed_at", "manifest_digest",
+                                                  "artifact_digest", "after_core_revision", "status")]
+
+
+def _recorded_and_enabled(conn: Connection) -> tuple[set[str], set[str]]:
+    rows = _install_rows(conn)
+    enabled = {"core"} | {name for name, row in rows.items()
+                          if row["status"] == "installed" and name in REGISTRY.plugins}
+    return set(rows), enabled
 
 
 def enabled_plugins(conn: Connection) -> set[str]:
     """Core plus every plugin installed and enabled in these books and loaded here."""
-    rows = _install_rows(conn)
-    return {"core"} | {n for n, r in rows.items() if r["status"] == "installed" and n in REGISTRY.plugins}
+    return _recorded_and_enabled(conn)[1]
+
+
+def is_enabled(conn: Connection, name: str) -> bool:
+    """Whether a loaded app is switched on in these books."""
+    return name in REGISTRY.plugins and name in enabled_plugins(conn)
+
+
+def pack_for_country(country: str | None) -> str | None:
+    """The loaded pack serving `country`: the code upper-cased, then the one pack whose declared countries
+    hold it. None when no country is given or no loaded pack serves it. The loader refuses two packs for
+    one country, so at most one pack answers."""
+    if not country or not country.strip():
+        return None
+    code = country.strip().upper()
+    for name, p in REGISTRY.plugins.items():
+        if code in p.manifest.countries:
+            return name
+    return None
+
+
+def seed_country_pack(ctx: Ctx, pack: str) -> None:
+    """Run `pack`'s seed slot filler once, on the caller's transaction: the pack's own seed of new books.
+    Like a write service, the seed runs only inside an approved commit; outside one it refuses and the
+    filler never runs."""
+    from .common import Refusal
+
+    fn = REGISTRY.slots.get("seed_country_books", {}).get(pack)
+    if fn is None:
+        raise RuntimeError(f"app {pack} declares no seed for new books")
+    if approval_scope.committing(ctx) is None:
+        log.warning("Seed of %s refused (service_outside_commit): outside approved commit", pack)
+        raise Refusal(say("plugin_boundary_failed"), "service_outside_commit")
+    with approval_scope._running_as(pack):
+        fn(ctx)
 
 
 def attachment_types() -> set[str]:
@@ -829,37 +1259,52 @@ def _branch_ids(versions: Path) -> frozenset[str]:
     return frozenset(sc.revision for sc in branch_scripts(versions))
 
 
+def missing_app_message(name: str, version: str) -> str:
+    return f"These books use the app {name} {version}, which this engine does not have."
+
+
 def check_books(conn: Connection) -> None:
     """check_installed on an open connection; lifecycle changes run it first."""
+    from . import admission
     from .migrate import applied_revisions
 
+    if _unsigned_loaded and not admission.books_marked(conn):
+        raise BooksRefused(UNSIGNED_WORDS)
     present, applied = set(inspect(conn).get_table_names()), applied_revisions(conn)
     for name, p in sorted(REGISTRY.plugins.items()):
         if p.migrations is not None and present & set(p.manifest.owned_tables) and not applied & _branch_ids(p.migrations):
-            raise BooksRefused(f"These books have tables for plugin {name}, but their migration history for that "
-                               "plugin is missing, so the engine cannot update them. Nothing was changed.")
+            raise BooksRefused(f"These books have tables for app {name}, but their migration history for that "
+                               "app is missing, so the engine cannot update them. Nothing was changed.")
     rows = _install_rows(conn)
     for name, r in sorted(rows.items()):
         p = REGISTRY.plugins.get(name)
+        recorded = _normal_version(r["version"])
+        if (name, recorded) in _revoked_apps and (p is None or _normal_version(p.version) != recorded):
+            newer = ""
+            if p is not None and Version(p.version) > Version(recorded):
+                newer = f"Run `erpclaw-books-update` as the owner to move these books to {p.version}. Otherwise: "
+            raise BooksRefused(f"These books use the app {name} {r['version']}, whose signing approval was "
+                               f"revoked, so this engine does not run it. {newer}Restore a backup from before the "
+                               "app was approved. Nothing was changed.")
         if p is None:
-            raise BooksRefused(f"These books use the plugin {name} {r['version']}, which this engine does not have.")
+            raise BooksRefused(missing_app_message(name, r["version"]))
         differs = [what for what, rec, now in (("version", r["version"], p.version),
                                                ("manifest", r["manifest_digest"], p.manifest.digest()),
                                                ("code", r["artifact_digest"], p.artifact_digest)) if rec != now]
         if differs:
-            raise BooksRefused(f"These books were set up with plugin {name} {r['version']}; this engine has "
+            raise BooksRefused(f"These books were set up with the {name} app {r['version']}; this engine has "
                                f"{p.version} with a different {' and '.join(differs)}. Run `erpclaw-books-update` "
                                "as the owner to update these books. Nothing was changed.")
         if r["status"] == "installed":
             for dep in p.manifest.depends:
                 if rows.get(dep, {}).get("status") != "installed":
-                    raise BooksRefused(f"Plugin {name} needs {dep}, which is not installed and enabled in these books.")
+                    raise BooksRefused(f"The {name} app needs {dep}, which is not installed and enabled in these books.")
 
 
 def _not_enabled(plugin: str, operation: str | None):
     from .common import Refusal
 
-    return Refusal(f"The {plugin} plugin is not enabled in these books.", "plugin_not_enabled",
+    return Refusal(f"The {plugin} app is not enabled in these books.", "plugin_not_enabled",
                    capability=f"available.op.{operation}" if operation else None, plugin=plugin)
 
 
@@ -1113,10 +1558,25 @@ def _service_uses(caller: str) -> list[tuple[str, bool]]:
     return out
 
 
+def use_matches(use: str, name: str) -> bool:
+    """Whether one parsed use names the service `name` ("<plugin>.<service>", plain): the use itself, or, for the
+    discovered use, a loaded plugin's service of that one name. A name no loaded plugin offers is never discovered,
+    so it stays undeclared; the discovered use is never itself a service."""
+    owner, _, service = use.partition(".")
+    if owner != "*":
+        return use == name
+    return service == DISCOVERED_SERVICE and name.partition(".")[2] == service and name in REGISTRY.services
+
+
 def declares_service(plugin: str, name: str) -> bool:
     """Whether the caller declares the service `name` ("<plugin>.<service>", plain), as a plain use or an optional one:
     the one answer every reader uses, so no plugin re-derives it."""
-    return any(use == name for use, _ in _service_uses(plugin))
+    return any(use_matches(use, name) for use, _ in _service_uses(plugin))
+
+
+_DISABLED_TAX_READS = frozenset({"tax.rates_by_id", "tax.stored_lines", "tax.stored_lines_batch"})
+# The optional-service refusal text is part of plugin/3.
+_OPTIONAL_SERVICE_OFF = "The {name} plugin is not enabled in these books."
 
 
 def call_service(ctx: Ctx, caller: str, name: str, input: dict) -> dict:
@@ -1126,7 +1586,7 @@ def call_service(ctx: Ctx, caller: str, name: str, input: dict) -> dict:
     that model's model_dump(mode="json", by_alias=True), checked to be plain again, since the dump runs the model's
     own serializers. Refused (each a Refusal, nothing written by the call): a service the caller's declaration does
     not list in `uses`, plain or optional (undeclared_service); a callee not enabled in these books, or an optional
-    one not loaded here (plugin_not_enabled); a write
+    one not loaded here (plugin_not_enabled), except an opted-in tax history read recorded in these books; a write
     service on any `Ctx` but an approved card's commit (service_outside_commit); an input or an output that is not
     plain data or does not match its model (service_input, service_output); a `Money` in either whose currency is
     not one of the books' (unknown_currency). A Refusal the service raises reaches
@@ -1135,29 +1595,41 @@ def call_service(ctx: Ctx, caller: str, name: str, input: dict) -> dict:
 
     sv = REGISTRY.services.get(name)
     callee = name.partition(".")[0]
-    optional = (name, True) in _service_uses(caller)
+    optional = any(opt and use_matches(use, name) for use, opt in _service_uses(caller))
     owner = approval_scope._caller_owner(ctx)
     if (not declares_service(caller, name) or (sv is None and not optional)
             or (owner is not None and owner != caller)):
         log.warning("Service %s refused (undeclared_service): caller=%s, owner=%s", name, caller, owner)
         raise Refusal(say("plugin_boundary_failed"), "undeclared_service")
-    if sv is None:  # an optional service whose plugin is not loaded here: as disabled, never a silent no-op
-        raise Refusal(f"The {callee} plugin is not enabled in these books.", "plugin_not_enabled", plugin=callee)
-    ensure_enabled(ctx.conn, callee)
+    try:
+        if sv is None:  # an optional service whose plugin is not loaded here: as disabled, never a silent no-op
+            raise _not_enabled(callee, None)
+        if name in _DISABLED_TAX_READS and sv.effect == "read" and sv.read_when_disabled:
+            if callee not in _install_rows(ctx.conn):
+                raise _not_enabled(callee, None)
+        else:
+            ensure_enabled(ctx.conn, callee)
+    except Refusal as refused:
+        if optional and refused.code == "plugin_not_enabled":
+            raise Refusal(_OPTIONAL_SERVICE_OFF.format(name=callee), "plugin_not_enabled", plugin=callee) from None
+        raise
     if sv.effect == "write" and approval_scope.committing(ctx) is None:
         log.warning("Service %s refused (service_outside_commit): write outside approved commit", name)
         raise Refusal(say("plugin_boundary_failed"), "service_outside_commit")
-    inp = _validated(sv.input_model, input, f"The input to {name}", "service_input")
-    _known_currencies(ctx, inp, f"The input to {name}")  # each Money's currency is a row of the books' currency table
-    what = f"The result the service {name} returned"
+    with approval_scope._service(ctx, caller, callee, "read"):
+        inp = _validated(sv.input_model, input, f"The input to {name}", "service_input")
+        _known_currencies(ctx, inp, f"The input to {name}")  # each Money's currency is a row of the books' currency table
     with approval_scope._service(ctx, caller, callee, sv.effect):
-        out = _validated(sv.output_model, sv.fn(ctx, inp), what, "service_output")
-    _known_currencies(ctx, out, what)
-    try:
-        result = out.model_dump(mode="json", by_alias=True)
-    except Exception as e:  # noqa: BLE001  (a serializer that fails is refused, never passed on)
-        log.warning("%s refused (service_output): serialization failed (%s)", what, type(e).__name__)
-        raise Refusal(say("plugin_boundary_failed"), "service_output") from None
+        raw = sv.fn(ctx, inp)
+    what = f"The result the service {name} returned"
+    with approval_scope._service(ctx, caller, callee, "read"):
+        out = _validated(sv.output_model, raw, what, "service_output")
+        _known_currencies(ctx, out, what)
+        try:
+            result = out.model_dump(mode="json", by_alias=True)
+        except Exception as e:  # noqa: BLE001  (a serializer that fails is refused, never passed on)
+            log.warning("%s refused (service_output): serialization failed (%s)", what, type(e).__name__)
+            raise Refusal(say("plugin_boundary_failed"), "service_output") from None
     if (bad := _not_plain(result, (sv.output_model,))) is not None:  # the model's own serializers ran in the dump
         log.warning("%s refused (service_output): %s", what, bad)
         raise Refusal(say("plugin_boundary_failed"), "service_output")
@@ -1176,6 +1648,13 @@ def owed_sources(side: str) -> list[tuple[str, OwedSource]]:
             if decl.side == side]
 
 
+def name_columns() -> list[tuple[str, str]]:
+    """Every declared name column of the loaded plugins, as (table, column). Like the owed sources, the set is the
+    engine's and holds for all books: an app switched off keeps its records, so it stays in the set."""
+    return [tuple(entry.split(".")) for plugin in _ENGINE_REGISTRY.plugins.values()
+            for entry in plugin.manifest.name_columns]
+
+
 def polls() -> list[tuple[str, Poll]]:
     """Every declared poll of the loaded plugins, in plugin-name order: [(plugin, poll)]."""
     return [(name, REGISTRY.plugins[name].manifest.poll) for name in sorted(REGISTRY.plugins)
@@ -1189,6 +1668,29 @@ def install_preview(p: Plugin) -> dict:
             "slots": sorted(p.manifest.slots)}
 
 
+def _check_filler_slots(rows: dict[str, dict], p: Plugin) -> None:
+    """Switching `p` on leaves at most one enabled app filling each one-filler slot in these books: the install, the
+    straight switch-on and the switch-on card each call this with the books' install rows. The mail pair first, the
+    stricter rule with its own words: one message connector per set of books, whichever of the two message slots
+    each fills. Then each one-filler slot `p` fills, in core's slot order. The enabled apps are read in name order,
+    so a refusal names the same app on every run; `p` itself and an app this engine does not load are skipped."""
+    from .common import Refusal
+
+    on = [n for n in sorted(rows) if n != p.name and rows[n]["status"] == "installed" and n in REGISTRY.plugins]
+    if MESSAGE_SLOTS & set(p.slots):
+        for other in on:
+            if MESSAGE_SLOTS & set(REGISTRY.plugins[other].slots):
+                raise Refusal(f"These books already send messages through {other}; disable it first.",
+                              "message_connector_installed")
+    for slot, cardinality in SLOTS.items():
+        if cardinality != "one" or slot not in p.slots:
+            continue
+        for other in on:
+            if slot in REGISTRY.plugins[other].slots:
+                raise Refusal(f"These books already have {other} switched on as the app that {SLOT_WORDS[slot]}; "
+                              "disable it first.", "slot_already_filled")
+
+
 def _install_checks(conn: Connection, p: Plugin) -> None:
     from .common import Refusal
     from .migrate import applied_core_revision, core_at_or_after
@@ -1200,20 +1702,15 @@ def _install_checks(conn: Connection, p: Plugin) -> None:
             raise Refusal(f"{title} is not switched on in these books. A card can switch it on.",
                           "plugin_installed",
                           next_action="switch_on_plugin", next_fields={"plugin": p.name})
-        raise Refusal(f"The {p.name} plugin is already installed in these books.", "plugin_installed")
+        raise Refusal(f"The {p.name} app is already installed in these books.", "plugin_installed")
     for dep in p.manifest.depends:
         if rows.get(dep, {}).get("status") != "installed":
-            raise Refusal(f"The {p.name} plugin needs {dep} installed and enabled in these books first.",
+            raise Refusal(f"The {p.name} app needs {dep} installed and enabled in these books first.",
                           "plugin_dependency")
-    if MESSAGE_SLOTS & set(p.slots):  # one message connector per set of books
-        for other, row in rows.items():
-            q = REGISTRY.plugins.get(other)
-            if row["status"] == "installed" and q is not None and MESSAGE_SLOTS & set(q.slots):
-                raise Refusal(f"These books already send messages through {other}; disable it first.",
-                              "message_connector_installed")
+    _check_filler_slots(rows, p)
     applied = applied_core_revision(conn)  # the books' core revision, not only the engine's
     if applied is None or not core_at_or_after(applied, p.manifest.after_core_revision):
-        raise Refusal(f"The {p.name} plugin needs these books at core revision {p.manifest.after_core_revision} "
+        raise Refusal(f"The {p.name} app needs these books at core revision {p.manifest.after_core_revision} "
                       f"or later; they are at {applied or 'no core revision'}.", "plugin_core_revision")
 
 
@@ -1280,7 +1777,7 @@ def _record_roles(conn: Connection, p: Plugin) -> None:
     for decl in p.manifest.account_roles:
         if decl.name in have:
             if have[decl.name] != p.name:
-                raise Refusal(f"Account role {decl.name} is already owned by the {have[decl.name]} plugin.",
+                raise Refusal(f"Account role {decl.name} is already owned by the {have[decl.name]} app.",
                               "account_role_owned")
             continue
         conn.execute(table.insert().values(name=decl.name, root_type=decl.root, normal_side=decl.side,
@@ -1294,7 +1791,7 @@ def record_disabled(conn: Connection, p: Plugin) -> None:
 
 def enable_plugin(conn: Connection, name: str) -> None:
     """Switch a recorded plugin on, on the caller's connection and transaction: the books check first, then the chain
-    locks, then the dependency and mail-connector checks, then its status to installed. It makes no table and changes
+    locks, then the dependency and filled-slot checks, then its status to installed. It makes no table and changes
     no grant."""
     from . import models as m
     from .common import Refusal
@@ -1303,20 +1800,15 @@ def enable_plugin(conn: Connection, name: str) -> None:
     p = REGISTRY.plugins.get(name)
     rows = _install_rows(conn)
     if p is None or name not in rows:
-        raise Refusal(f"The {name} plugin is not installed in these books.", "plugin_not_installed")
+        raise Refusal(f"The {name} app is not installed in these books.", "plugin_not_installed")
     if rows[name]["status"] == "installed":
         raise Refusal(f"{p.title or name} is already switched on.", "plugin_already_on")
     _lock_install_chains(conn)
     for dep in p.manifest.depends:
         if rows.get(dep, {}).get("status") != "installed":
-            raise Refusal(f"The {name} plugin needs {dep} installed and enabled in these books first.",
+            raise Refusal(f"The {name} app needs {dep} installed and enabled in these books first.",
                           "plugin_dependency")
-    if MESSAGE_SLOTS & set(p.slots):  # one message connector per set of books
-        for other, row in rows.items():
-            q = REGISTRY.plugins.get(other)
-            if row["status"] == "installed" and q is not None and MESSAGE_SLOTS & set(q.slots):
-                raise Refusal(f"These books already send messages through {other}; disable it first.",
-                              "message_connector_installed")
+    _check_filler_slots(rows, p)
     conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == name).values(status="installed"))
 
 
@@ -1327,7 +1819,7 @@ def install_plugin(engine: Engine, name: str, runtime_role: str | None = None) -
 
     p = REGISTRY.plugins.get(name)
     if p is None or name == "core":
-        raise Refusal(f"This engine has no plugin called {name}.", "no_plugin")
+        raise Refusal(f"This engine has no app called {name}.", "no_plugin")
     check_installed(engine)  # the books' existing installs must match before anything changes
     with engine.begin() as conn:
         install_into(conn, p, runtime_role)
@@ -1346,10 +1838,10 @@ def disable_plugin(conn: Connection, name: str) -> None:
     check_books(conn)
     rows = _install_rows(conn)
     if rows.get(name, {}).get("status") != "installed":
-        raise Refusal(f"The {name} plugin is not enabled in these books.", "plugin_not_enabled")
+        raise Refusal(f"The {name} app is not enabled in these books.", "plugin_not_enabled")
     dependents = _dependents(rows, name, ("installed",))
     if dependents:
-        raise Refusal(f"The {name} plugin cannot be disabled while {', '.join(dependents)} depends on it.",
+        raise Refusal(f"The {name} app cannot be disabled while {', '.join(dependents)} depends on it.",
                       "plugin_has_dependents")
     conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == name).values(status="disabled"))
 
@@ -1363,15 +1855,15 @@ def uninstall_plugin(conn: Connection, name: str) -> None:
     check_books(conn)
     rows = _install_rows(conn)
     if name not in rows:
-        raise Refusal(f"The {name} plugin is not installed in these books.", "plugin_not_installed")
+        raise Refusal(f"The {name} app is not installed in these books.", "plugin_not_installed")
     dependents = _dependents(rows, name, ("installed", "disabled"))
     if dependents:
-        raise Refusal(f"The {name} plugin cannot be uninstalled while {', '.join(dependents)} depends on it.",
+        raise Refusal(f"The {name} app cannot be uninstalled while {', '.join(dependents)} depends on it.",
                       "plugin_has_dependents")
     p = REGISTRY.plugins.get(name)
     types = list(p.manifest.voucher_types) if p else []
     kinds = types + [t + ":reversal" for t in types]
     if kinds and conn.execute(select(m.posting.c.id).where(m.posting.c.voucher_type.in_(kinds)).limit(1)).first():
-        raise Refusal(f"The {name} plugin cannot be uninstalled: posted documents in these books depend on it. "
+        raise Refusal(f"The {name} app cannot be uninstalled: posted documents in these books depend on it. "
                       "It can be disabled instead.", "plugin_has_postings")
     conn.execute(m.plugin_install.delete().where(m.plugin_install.c.name == name))

@@ -24,7 +24,7 @@ from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.document_numbers import numbers_for
 from erpclaw_core.masters import find_item
 from erpclaw_core.money import fmt_qty
-from erpclaw_core.plugins import REGISTRY
+from erpclaw_core.plugins import manifest_of
 
 from . import numbers, service, tables as t
 from .lots import find_lot_in_books
@@ -68,7 +68,7 @@ def document_numbers(ctx: Ctx, pairs: list[tuple[str, str]]) -> dict[tuple[str, 
         for row in out["numbers"]:
             found[(row["voucher_type"], row["voucher_id"])] = row["number"]
     missing = {pair for pair in wanted if pair not in found}
-    if missing and "stock" in REGISTRY.plugins:
+    if missing and manifest_of("stock") is not None:
         found.update(numbers_for(ctx, "stock", missing))
     return {pair: found.get(pair, voucher_words(pair[0])) for pair in wanted}
 

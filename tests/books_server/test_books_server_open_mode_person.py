@@ -20,6 +20,7 @@ from test_books_server_helpers import (
     pictures,
     tool_payload,
 )
+import pytest
 
 PRIYA_INVOICE = {
     "customer": "Initech",
@@ -84,6 +85,7 @@ def _cookies(set_cookies):
     return out
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_open_mode_owner_approves_bookkeeper_card(engine):
     async def scenario():
         from erpclaw_books_server.settings import OPEN_TOKEN_COOKIE
@@ -133,6 +135,7 @@ def test_open_mode_owner_approves_bookkeeper_card(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_open_mode_without_approve_right_sees_false_and_posts_nothing(engine):
     async def scenario():
         from erpclaw_books_server.settings import OPEN_TOKEN_COOKIE
@@ -170,6 +173,7 @@ def test_open_mode_without_approve_right_sees_false_and_posts_nothing(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_sign_in_mode_still_refuses_without_right(engine):
     async def scenario():
         persons = _make_persons(engine)

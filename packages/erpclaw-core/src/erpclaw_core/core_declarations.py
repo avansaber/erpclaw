@@ -38,7 +38,15 @@ TOOL_AREAS = {
     "set_company_logo": ToolPlace(area="company", place=25),
     "add_person": ToolPlace(area="company", place=30),
     "record_opening_position": ToolPlace(area="company", place=40),
+    "list_persons": ToolPlace(area="company", place=50),
+    "list_audit": ToolPlace(area="company", place=60),
+    "change_person": ToolPlace(area="company", place=70),
+    "remove_person": ToolPlace(area="company", place=80),
+    "add_app": ToolPlace(area="company", place=90),
     "get_company_profile": ToolPlace(area="company", place=500),
+    "set_policy_limit": ToolPlace(area="company", place=550),
+    "list_policy_limits": ToolPlace(area="company", place=560),
+    "withdraw_hosted_consent": ToolPlace(area="company", place=570),
 }
 
 SERIES = ["JE", "OP", "SPAY"]
@@ -52,8 +60,9 @@ POSTING_TYPES = {
 }
 
 RIGHTS = {"reverse_supplier_payment": "reverse", "add_person": "administer_users",
+          "change_person": "administer_users", "remove_person": "administer_users",
           "switch_on_plugin": "install_plugins", "switch_off_plugin": "install_plugins",
-          "consent_hosted_model": "manage_secrets"}
+           "add_app": "install_plugins", "consent_hosted_model": "manage_secrets", "withdraw_hosted_consent": "manage_secrets"}
 
 # The older six roles take any root and side; every other role fixes both.
 ACCOUNT_ROLES = [RoleDecl(name=n)
@@ -67,9 +76,9 @@ OWED_SOURCES = [OwedSource("opening", "payable", item=True),
                 OwedSource("supplier_payment:reversal", "payable"),
                 OwedSource("opening", "receivable")]
 
-# The supplier payment for another plugin's card (supplier_payment_service.py registers them), and the opening
-# balances from a trial balance file (opening_position.py registers them).
-SERVICES = [ServiceDecl(name="preview_supplier_payment", effect="read"),
+SERVICES = [ServiceDecl(name="preview_dimension_value", effect="read"),
+            ServiceDecl(name="make_dimension_value", effect="write"),
+            ServiceDecl(name="preview_supplier_payment", effect="read"),
             ServiceDecl(name="make_supplier_payment", effect="write"),
             ServiceDecl(name="preview_opening_balances", effect="read"),
             ServiceDecl(name="make_opening_balances", effect="write")]

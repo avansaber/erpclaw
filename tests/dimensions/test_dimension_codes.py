@@ -288,6 +288,7 @@ def test_a_tag_is_named_by_its_name_never_its_code(books):
     assert changes(before, snapshot(eng)) == {}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_database_holds_the_unique_and_shape_rules(books):
     eng, owner = books
     _approve(eng, owner, "add_dimension_kind", {"name": "Department", "code": "DEPT"})

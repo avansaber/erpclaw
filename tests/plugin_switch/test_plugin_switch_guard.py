@@ -22,6 +22,8 @@ def test_only_approval_row_before_approval_and_decline_changes_no_status():
         out = approvals.decline(eng, card.approval_id)
         assert out.status == "declined", (out.status, out.text)
         with eng.connect() as conn:
+            decision = conn.scalar(select(m.approval.c.status).where(m.approval.c.id == card.approval_id))
+            assert decision == "declined"
             row = conn.execute(select(m.plugin_install).where(
                 m.plugin_install.c.name == "manufacturing")).mappings().one()
         assert row["status"] == "disabled"

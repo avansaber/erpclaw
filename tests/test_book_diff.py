@@ -216,6 +216,7 @@ def test_the_harness_sees_a_change_nobody_expected(engine):
         assert_changes(before, snapshot(engine), {"approval": {"added": [{"status": "declined"}]}})
 
 
+@pytest.mark.postgres_only(reason="triggers")
 def test_the_append_only_trigger_alone_refuses_a_posting_delete(engine):
     """With the foreign keys out of the way, inside a
     transaction that is rolled back, the trigger by itself refuses the delete."""

@@ -243,7 +243,8 @@ voucher_line = Table(
                          name="fk_stock_voucher_line_bin"),
     UniqueConstraint("company_id", "id", name="uq_stock_voucher_line_company_id"),
     UniqueConstraint("voucher_id", "line_no", name="uq_stock_voucher_line_number"),
-    UniqueConstraint("voucher_id", "item_id", "warehouse_id", "lot_id", name="uq_stock_voucher_line_pair",
+    # one line for each lot, or for each place of an item: a count holds two bins of one item on two lines
+    UniqueConstraint("voucher_id", "item_id", "warehouse_id", "lot_id", "bin_id", name="uq_stock_voucher_line_pair",
                      postgresql_nulls_not_distinct=True),
     CheckConstraint("line_no > 0", name="ck_stock_voucher_line_number"),
     CheckConstraint("direction in ('in','out')", name="ck_stock_voucher_line_direction"),
@@ -393,18 +394,25 @@ count_line = Table(
     Column("expected_qty", Qty, nullable=False),
     Column("expected_value", MoneyText, nullable=False),
     Column("head_seq", Integer, nullable=False),
+    # the line's place: one bin; or, with no bin, the stock outside bins (`outside_bins`) or else the whole
+    # warehouse, as every line stored before plans knew bins
+    Column("bin_id", String(36), nullable=True),
+    Column("outside_bins", Boolean, nullable=False, server_default="false"),
     ForeignKeyConstraint(["company_id", "plan_id"], ["stock_count_plan.company_id", "stock_count_plan.id"],
                          name="fk_stock_count_line_plan"),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
                          name="fk_stock_count_line_item"),
     ForeignKeyConstraint(["company_id", "lot_id"], ["stock_lot.company_id", "stock_lot.id"],
                          name="fk_stock_count_line_lot"),
+    ForeignKeyConstraint(["company_id", "bin_id"], ["stock_bin.company_id", "stock_bin.id"],
+                         name="fk_stock_count_line_bin"),
     UniqueConstraint("company_id", "id", name="uq_stock_count_line_company_id"),
     UniqueConstraint("plan_id", "line_no", name="uq_stock_count_line_number"),
-    UniqueConstraint("plan_id", "item_id", "lot_id", name="uq_stock_count_line_item",
+    UniqueConstraint("plan_id", "item_id", "lot_id", "bin_id", name="uq_stock_count_line_item",
                      postgresql_nulls_not_distinct=True),
     CheckConstraint("line_no > 0", name="ck_stock_count_line_number"),
     CheckConstraint("head_seq > 0", name="ck_stock_count_line_head_seq"),
+    CheckConstraint("bin_id is null or not outside_bins", name="ck_stock_count_line_place"),
     *_qty("stock_count_line", "expected_qty"),
     *_value("stock_count_line", "expected_value"),
 )
@@ -643,10 +651,52 @@ bin_stock = Table(
     CheckConstraint(qty_check("qty"), name="ck_stock_bin_stock_qty"),
 )
 
+# The default bin of an item in a warehouse: where a receipt line of the item into the warehouse that names no bin
+# puts its goods away. One row for each item and warehouse; a second set changes its bin. The bin is a bin of that
+# warehouse, which the card that sets it checks.
+default_bin = Table(
+    "stock_default_bin", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("warehouse_id", String(36), nullable=False),
+    Column("bin_id", String(36), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
+                         name="fk_stock_default_bin_item"),
+    ForeignKeyConstraint(["company_id", "warehouse_id"], ["stock_warehouse.company_id", "stock_warehouse.id"],
+                         name="fk_stock_default_bin_warehouse"),
+    ForeignKeyConstraint(["company_id", "bin_id"], ["stock_bin.company_id", "stock_bin.id"],
+                         name="fk_stock_default_bin_bin"),
+    UniqueConstraint("company_id", "id", name="uq_stock_default_bin_company_id"),
+    UniqueConstraint("company_id", "item_id", "warehouse_id", name="uq_stock_default_bin_pair"),
+)
+
+
+# Where an entry's goods went: one row for each stock ledger entry and bin, with the quantity of the entry that
+# entered the bin (an `in` entry) or left it (an `out` entry). Only the bin move writes a row, in the entry's own
+# commit, so a row and a bin figure never disagree. The part of an entry with no row moved the stock outside bins;
+# an entry written before this table has no row. Append only, like the ledger it describes.
+entry_bin = Table(
+    "stock_entry_bin", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("entry_id", String(36), nullable=False),
+    Column("bin_id", String(36), nullable=False),
+    Column("qty", Qty, nullable=False),
+    ForeignKeyConstraint(["company_id", "entry_id"], ["stock_ledger_entry.company_id", "stock_ledger_entry.id"],
+                         name="fk_stock_entry_bin_entry"),
+    ForeignKeyConstraint(["company_id", "bin_id"], ["stock_bin.company_id", "stock_bin.id"],
+                         name="fk_stock_entry_bin_bin"),
+    UniqueConstraint("company_id", "id", name="uq_stock_entry_bin_company_id"),
+    UniqueConstraint("entry_id", "bin_id", name="uq_stock_entry_bin_pair"),
+    *_qty("stock_entry_bin", "qty"),
+)
+
 TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received, lot, serial,
           request, request_line, move, count_plan, count_line, barcode, category, category_item,
           reservation, reservation_use, reservation_release, landed_cost, landed_cost_line,
-          bin, bin_stock, landed_cost_reversal)
+          bin, bin_stock, landed_cost_reversal, default_bin, entry_bin)
 for _table in TABLES:
     _table.info["owner"] = "stock"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges
@@ -660,3 +710,5 @@ barcode.info["runtime"] = Runtime(insert=True, delete=True)
 # Listed in a card's read set, so approval locks the bin rows (the runtime UPDATE mark)
 bin.info["runtime"] = Runtime(insert=True, update=("code", "active"))
 bin_stock.info["runtime"] = Runtime(insert=True, update=("qty",))
+# a default bin keeps its bin changeable, nothing else; listed in a receipt card's read set, so approval locks it
+default_bin.info["runtime"] = Runtime(insert=True, update=("bin_id",))

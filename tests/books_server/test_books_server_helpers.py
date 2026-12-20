@@ -19,6 +19,7 @@ from erpclaw_books_server.settings import Settings  # noqa: E402
 from erpclaw_core import models as m  # noqa: E402
 from erpclaw_core.db import make_engine  # noqa: E402
 from mcp.types import ElicitResult  # noqa: E402
+from conftest import PG_URL
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 
@@ -55,7 +56,7 @@ def build_open(engine, person, **overrides):
 @contextlib.contextmanager
 def pictures():
     """A separate engine on the same trial database, for book pictures."""
-    engine = make_engine(os.environ["ERPCLAW_PG_TEST_URL"])
+    engine = make_engine(PG_URL)
     try:
         yield engine
     finally:

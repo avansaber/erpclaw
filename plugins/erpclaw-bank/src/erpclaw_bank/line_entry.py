@@ -9,7 +9,6 @@ matched afterwards.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import customers, find_customer, find_supplier, suppliers
 from erpclaw_core.money import fmt, to_decimal
 from erpclaw_core.payables import paying_account
@@ -71,10 +70,6 @@ class PostLineEntry(Input):
         description="A customer or supplier name, for a payment.")
     memo: str | None = Field(default=None, max_length=200,
                              description="A short note stored on the entry.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _statements_for(ctx: Ctx, account_id: str, name: str) -> list[dict]:
@@ -376,6 +371,9 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
     if plan.kind in ("expense", "transfer"):
         sh.line("Line amount", sh.amount(plan.signed))
         sh.line("Posted", sh.amount(plan.absolute))
+        if plan.kind == "expense":
+            for row in out.get("budget_rows", ()):
+                sh.line("Budget left", row)
     else:
         for row in out["card_rows"]:
             for found in FIGURE_IN_WORDS.findall(row["value"]):
@@ -387,8 +385,11 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
     for number, name, side, amount in _book_lines(out["lines"]):
         sh.book(f"{number} {name}: {side} {sh.amount(amount)} {ctx.currency}")
     sh.title("Post a bank line entry")
-    return Preview(sh.card(), _token(_digest_text(ctx, plan, out, repeat_of)),
-                   needs=ApprovalNeeds(amount=plan.absolute))
+    # a withdrawal line (an expense, a transfer out, a supplier payment) takes money out: that card asks
+    policy = "ask" if plan.kind == "expense" and out.get("budget_asks") else None
+    return Preview(sh.card(), state_token(_digest_text(ctx, plan, out, repeat_of)),
+                   needs=ApprovalNeeds(amount=plan.absolute),
+                   policy_class="money_out" if plan.signed < 0 else policy)
 
 
 def read_set_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> list[tuple[str, str]]:
@@ -486,7 +487,7 @@ POST_LINE_ENTRY_CONTRACT = WriteContract(
     "Approval posts the entry and matches the line to it.",
     PostLineEntry, preview=preview_post_line_entry, commit=commit_post_line_entry,
     find_by_operation_key=post_line_entry_by_key, read_set=read_set_post_line_entry,
-    moves_money=True, amounts=("amount",))
+    moves_money=True, policy_class="routine", amounts=("amount",))
 
 CONTRACTS = [POST_LINE_ENTRY_CONTRACT]
 SERVICES = []

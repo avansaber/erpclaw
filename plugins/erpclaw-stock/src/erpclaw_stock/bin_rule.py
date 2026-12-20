@@ -3,12 +3,12 @@ one of those bins.
 
 A line that takes goods out of a warehouse, or counts them, is refused as `bin_required` without a bin while bins of
 that warehouse hold the item; the refusal names the bins that hold stock. A return out to a supplier is the one line
-that takes goods out without a bin: it takes the stock outside bins when that covers it (`check_outside`), as a
-delivery does. A line that brings goods in may name a bin
-to put them away into; without one its quantity stays unassigned (the head less the bins). A warehouse with no bins,
-or whose bins hold none of the item, works as it always did. The named bin's quantity moves with the line's entry in
-the same commit, after it, through the bin move; every bin figure and check is the bin module's, applied here to a
-line.
+that takes goods out without a bin: it leaves the bin its receipt entry put the goods into (`receipt_bin`), else it
+takes the stock outside bins when that covers it (`check_outside`), as a delivery does. A line that brings goods in
+may name a bin to put them away into; without one its quantity stays unassigned (the head less the bins). A warehouse
+with no bins, or whose bins hold none of the item, works as it always did. The named bin's quantity moves with the
+line's entries in the same commit, after them, through the bin move, which records each entry's bin (its entry-bin
+row); every bin figure and check is the bin module's, applied here to a line.
 """
 from __future__ import annotations
 
@@ -109,6 +109,29 @@ def check_outside(ctx: Ctx, item_id: str, warehouse_id: str, qty: Decimal, where
     return [tuple(r) for r in found["read_set"]]
 
 
+def receipt_bin(ctx: Ctx, entry_id: str, item_id: str, warehouse_id: str, qty: Decimal,
+                where: dict) -> LineBin | None:
+    """The bin a return out that names no bin leaves: the bin its own receipt entry put the goods into, the one
+    stored fact about where these goods went. Its goods leave that bin when it still holds the return's quantity;
+    when it holds less, the return is refused as `bin_required`, naming that bin and the way: name the bin. None
+    where the receipt entry has no row (put away outside bins, or before entries had rows): the return then takes
+    the stock outside bins, as before. A receipt entry with rows in two bins (none is written today) names no one
+    bin, so the return is refused the same way, naming the bins that hold the item."""
+    parts = s.entry_bin_parts(ctx, entry_id)
+    if not parts:
+        return None
+    if len(parts) > 1:
+        raise _required(ctx, item_id, warehouse_id, where)
+    found = bin_quantities(ctx, item_id, warehouse_id)
+    held = next((p["qty"] for p in found["bins"] if p["bin"] == parts[0]["bin"]), ZERO)
+    if qty > held:
+        item, code = s.company_item(ctx, item_id), parts[0]["code"]
+        raise Refusal(f"The receipt put {item['name']} into bin {code}, which now holds {s.qty_text(held)} "
+                      f"{item['unit']}; this return takes {s.qty_text(qty)}. {RETURN_WAY}", "bin_required",
+                      item=item["name"], warehouse=found["warehouse"]["name"], bins=[code], **where)
+    return LineBin(parts[0]["bin"], parts[0]["code"], held, [tuple(r) for r in found["read_set"]])
+
+
 def check_taken(ctx: Ctx, item_id: str, warehouse_id: str, lb: LineBin | None, qty: Decimal) -> None:
     """Refuse taking more out of the named bin than it holds, in the bin move's own words, before anything is
     written."""
@@ -116,15 +139,23 @@ def check_taken(ctx: Ctx, item_id: str, warehouse_id: str, lb: LineBin | None, q
         preview_bin_move(ctx, item_id, warehouse_id, lb.bin_id, None, qty, out=True)
 
 
-def follow(ctx: Ctx, item_id: str, warehouse_id: str, lb: LineBin | None, moved: Decimal) -> None:
-    """Move the named bin's quantity with the line's entry, in the same commit and after the entry is written:
-    `moved` above zero came in, and goes from the unassigned stock into the bin; below zero it went out of the bin."""
+def follow(ctx: Ctx, item_id: str, warehouse_id: str, lb: LineBin | None, moved: Decimal,
+           entries: list[str]) -> None:
+    """Move the named bin's quantity with the line's entries, in the same commit and after they are written:
+    `moved` above zero came in, and goes from the unassigned stock into the bin; below zero it went out of the bin.
+    One bin move for each of the line's entries (a line of several lots or serials has one entry each), of that
+    entry's whole quantity and naming it, so each entry gets its row for the bin."""
     if lb is None or moved == 0:
         return
-    if moved > 0:
-        move_bin_stock(ctx, item_id, warehouse_id, None, lb.bin_id, moved)
-    else:
-        move_bin_stock(ctx, item_id, warehouse_id, lb.bin_id, None, -moved, out=True)
+    written = ctx.extra.get("stock_entries_written", {})
+    parts = [(eid, written[eid]["qty"]) for eid in entries]
+    if sum((qty for _, qty in parts), ZERO) != abs(moved):
+        raise ValueError("a line's entries carry the quantity its bin moves")
+    for eid, qty in parts:
+        if moved > 0:
+            move_bin_stock(ctx, item_id, warehouse_id, None, lb.bin_id, qty, entry=eid)
+        else:
+            move_bin_stock(ctx, item_id, warehouse_id, lb.bin_id, None, qty, out=True, entry=eid)
 
 
 def at_bin(label: str, lb: LineBin | None) -> str:

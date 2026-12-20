@@ -23,6 +23,7 @@ from erpclaw_core import uploads as core_uploads
 from erpclaw_core.common import company_ctx
 
 from file_samples import PDF, PNG
+from conftest import PG_URL
 
 DAY = "2026-11-15"
 
@@ -165,7 +166,7 @@ def test_recurring_run_copies_the_schedule_files_through_core(engine, monkeypatc
     assert {r["operation_key"] for r in rows} == {_run_key(engine, inv_id)} != {None}
     assert {(r["removed_operation_key"], r["removed_at"], r["removed_by"]) for r in rows} == {(None, None, None)}
     # The returned rows feed the run's mail, as before.
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     assert outbox.deliver_pending(engine)[0]["status"] == "accepted"
     with engine.connect() as conn:
         oid = conn.execute(select(m.outbox.c.id).where(

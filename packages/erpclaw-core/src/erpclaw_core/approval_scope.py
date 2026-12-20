@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -50,6 +50,58 @@ class _Scope:
 # ContextVars carry only a claim. _live owns the actual cursor and lifecycle.
 _claim: ContextVar[tuple[_Scope, int] | None] = ContextVar("erpclaw_approval_observation", default=None)
 _live: dict[tuple, _Scope] = {}
+
+
+@dataclass(frozen=True)
+class _RunningApp:
+    name: str
+    company_id: str | None
+    selected_filler: tuple[Any, str] | None
+
+
+# Identity belongs to the active callback. A copied context cannot retain it after return.
+_running: dict[tuple, _RunningApp] = {}
+# Copied work keeps its source for caller restrictions.
+_source: ContextVar[_RunningApp | None] = ContextVar("erpclaw_running_app", default=None)
+
+
+def _executing_as(app: str, *, company_id: str | None = None) -> bool:
+    current = _running.get(_execution())
+    return (current is not None and current.name == app
+            and (company_id is None or current.company_id == company_id))
+
+
+def running_app() -> str | None:
+    """The current callback's app, including its attribution in copied work."""
+    current = _running.get(_execution()) or _source.get()
+    return current.name if current else None
+
+
+@contextmanager
+def _running_as(app: str, *, company_id: str | None = None, slot_ctx=None):
+    execution = _execution()
+    previous = _running.get(execution)
+    origin = previous or _source.get()
+    selection = origin.selected_filler if origin else None
+    if slot_ctx is not None:
+        selection = (slot_ctx, app)
+    # Nested callbacks keep the dispatch company's identity even if given another context.
+    # A copied source outside a live callback carries no executing company.
+    if previous is not None:
+        company_id = previous.company_id
+    elif origin is not None:
+        company_id = None
+    current = _RunningApp(app, company_id, selection)
+    _running[execution] = current
+    token = _source.set(current)
+    try:
+        yield
+    finally:
+        _source.reset(token)
+        if previous is None:
+            del _running[execution]
+        else:
+            _running[execution] = previous
 
 
 def _execution() -> tuple:
@@ -125,7 +177,11 @@ def committing(ctx) -> str | None:
 
 
 def _caller_owner(ctx) -> str | None:
+    current = _running.get(_execution()) or _source.get()
     scope = _validated_scope(ctx)
+    if current and current.selected_filler is not None:
+        # An empty owner matches no app. None would allow an ordinary, unscoped read.
+        return current.name if scope is not None and scope.cursor.eligible else ""
     if scope is None:
         return None
     return scope.cursor.owner
@@ -217,13 +273,22 @@ def _frame(ctx, owner: str | None, kind: str, *, readonly: bool, eligible: bool 
         _claim.reset(token)
 
 
+def _wrap_callback(fn, owner: str):
+    """Attribute a registered callback even when its dispatcher runs outside a card."""
+    original = getattr(fn, "_approval_scope_original", fn)
+    observed = _running_as(owner)(original)
+    observed._approval_scope_original = original
+    return observed
+
+
 def _wrap_contract(fn, owner: str, contract: str, kind: str):
     original = getattr(fn, "_approval_scope_original", fn)
     @wraps(original)
     def observed(ctx, *args, **kwargs):
         operation_key = (args[1] if len(args) > 1 else kwargs.get("key")) if kind == "commit" else None
-        with _frame(ctx, owner, kind, readonly=kind != "commit",
-                    root_contract=contract if kind == "commit" else None, operation_key=operation_key):
+        with _running_as(owner, company_id=getattr(ctx, "company_id", None)), _frame(
+                ctx, owner, kind, readonly=kind != "commit",
+                root_contract=contract if kind == "commit" else None, operation_key=operation_key):
             return original(ctx, *args, **kwargs)
     observed._approval_scope_original = original
     return observed
@@ -233,7 +298,8 @@ def _wrap_metric(fn, owner: str):
     original = getattr(fn, "_approval_scope_original", fn)
     @wraps(original)
     def observed(ctx, *args, **kwargs):
-        with _frame(ctx, owner, "metric", readonly=True):
+        with _running_as(owner, company_id=getattr(ctx, "company_id", None)), _frame(
+                ctx, owner, "metric", readonly=True):
             return original(ctx, *args, **kwargs)
     observed._approval_scope_original = original
     return observed
@@ -243,14 +309,29 @@ def _wrap_metric(fn, owner: str):
 def _service(ctx, caller: str, owner: str, effect: str):
     scope = _current(ctx)
     caller_matches = bool(scope and scope.cursor and _claimed(scope) and scope.cursor.owner == caller)
-    with _frame(ctx, owner, "service", readonly=effect != "write", eligible=caller_matches):
+    with _running_as(owner, company_id=ctx.company_id), _frame(
+            ctx, owner, "service", readonly=effect != "write", eligible=caller_matches):
+        yield
+
+
+@contextmanager
+def slot_call(ctx, owner: str):
+    """Let a slot filler call its declared read services as itself."""
+    from .common import Refusal
+    from .plugin_text import say
+
+    current = _running.get(_execution())
+    selected = current.selected_filler if current else None
+    if selected is None or selected[0] is not ctx or selected[1] != owner or current.name != owner:
+        raise Refusal(say("plugin_boundary_failed"), "undeclared_service")
+    with _frame(ctx, owner, "slot", readonly=True):
         yield
 
 
 def _capture_check(ctx, key: str, fn) -> None:
     scope = _current(ctx)
     if scope is not None and key not in scope.checks:
-        owner = scope.cursor.owner if _claimed(scope) else None
+        owner = (running_app() or scope.cursor.owner) if _claimed(scope) else None
         scope.checks[key] = (fn, owner)
 
 
@@ -261,5 +342,10 @@ def _check(ctx, key: str, fn):
     owner = registered[1] if registered and registered[0] is fn else None
     # Checks run after the commit frame exits. They cannot authorize writes,
     # but retain observational owner identity for nested reads/registration.
-    with _frame(ctx, owner, "check", readonly=True, eligible=False):
-        yield
+    identity = _running_as(owner, company_id=scope.identity.company_id) if owner is not None else nullcontext()
+    with identity, _frame(ctx, owner, "check", readonly=True, eligible=False):
+        yield owner is not None
+
+
+can_register = _can_register
+related_issued = _related_issued

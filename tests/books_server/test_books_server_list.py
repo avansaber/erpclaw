@@ -12,6 +12,7 @@ from erpclaw_books_server.tools import decimals_as_text, open_schema
 from erpclaw_core import door
 from erpclaw_core.plugins import REGISTRY
 from test_books_server_helpers import build_open, make_settings
+from conftest import PG_URL
 
 
 def _expected_names(engine, person):
@@ -32,11 +33,16 @@ def test_list_holds_door_tools_and_status_with_marks(engine):
                 and status.annotations.destructive_hint is False
                 and status.annotations.idempotent_hint is True
                 and status.annotations.open_world_hint is False)
+        app_titles = {
+            "list_plugins": "List apps",
+            "switch_on_plugin": "Switch on app",
+            "switch_off_plugin": "Switch off app",
+        }
         for entry in door.tools(engine, owner):
             name = entry["function"]["name"]
             tool = tools[name]
             words = name.replace("_", " ")
-            assert tool.title == words[:1].upper() + words[1:], name
+            assert tool.title == app_titles.get(name, words[:1].upper() + words[1:]), name
             assert tool.description == entry["function"]["description"]
             assert tool.input_schema == open_schema(decimals_as_text(entry["function"]["parameters"]))
             assert tool.output_schema is None
@@ -107,7 +113,7 @@ def test_unknown_tool_name_refuses_to_start(engine, monkeypatch):
     import os
 
     monkeypatch.setenv("ERPCLAW_BOOKS_TOOLS", "add_customer, run_payroll")
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     with pytest.raises(StartupRefused, match="run_payroll"):
         build_open(engine, door.person(engine), tools=("add_customer", "run_payroll"))
     assert main([]) == 2

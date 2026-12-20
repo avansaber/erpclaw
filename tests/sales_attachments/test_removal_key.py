@@ -120,6 +120,7 @@ def test_two_removals_cannot_share_one_key_within_a_company(engine):
                                 voucher_id=inv["id"], name="site.png", operation_key=key)
 
 
+@pytest.mark.postgres_only(reason="backup and restore run only on PostgreSQL books")
 def test_a_backup_and_restore_keep_the_column_and_its_values(engine, tmp_path, pg_new):
     owner = _owner(engine)
     inv = _invoice(engine)
@@ -144,6 +145,7 @@ def test_a_backup_and_restore_keep_the_column_and_its_values(engine, tmp_path, p
         restored.dispose()
 
 
+@pytest.mark.postgres_only(reason="runs an old upgrade step; SQLite books start at the current head")
 def test_upgrade_from_the_previous_head_adds_the_column_with_no_value_on_old_removed_rows(engine):
     rev, down = _revisions()
     owner = _owner(engine)

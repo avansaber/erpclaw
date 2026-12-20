@@ -4,9 +4,12 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
+from conftest import empty_books, file_books
+
 from erpclaw_core import door, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core.plugins import REGISTRY
 from erpclaw_core.setup import create_company
 
 FIVE = (
@@ -34,6 +37,7 @@ def _chart(engine, cid) -> dict:
 
 
 def test_new_books_hold_the_five_role_rows(engine):
+    engine = file_books(engine)
     cid = create_company(engine, "Role Rows Co")
     got = _chart(engine, cid)
     assert len(got) == 33
@@ -43,12 +47,17 @@ def test_new_books_hold_the_five_role_rows(engine):
 
 
 def test_the_role_rows_match_the_catalogue_roots_and_sides(engine):
+    engine = file_books(engine)
     cid = create_company(engine, "Catalogue Co")
     with engine.connect() as conn:
         roles = {r["name"]: dict(r) for r in conn.execute(select(m.account_role)).mappings()}
-    assert set(roles) == set(m.ACCOUNT_TYPES)
-    assert len(roles) == 27
-    assert all(r["owner"] == "core" for r in roles.values())
+    core = {name for name, r in roles.items() if r["owner"] == "core"}
+    assert core == set(m.ACCOUNT_TYPES)
+    assert len(core) == 27
+    # every other role is one that an app declares, held by that app
+    assert {name: r["owner"] for name, r in roles.items() if name not in core} == {
+        role.name: plugin.name for plugin in REGISTRY.plugins.values() if plugin.name != "core"
+        for role in plugin.manifest.account_roles}
     for name in ("receivable", "payable", "bank", "rounding", "retained_earnings", "income"):
         assert roles[name]["root_type"] is None and roles[name]["normal_side"] is None
     for number, _name, root, role, _parent, side in FIVE:
@@ -61,6 +70,7 @@ def test_the_role_rows_match_the_catalogue_roots_and_sides(engine):
 
 @pytest.mark.parametrize("role,number", SINGLE, ids=[r for r, _n in SINGLE])
 def test_a_lookup_finds_each_single_holder_role(engine, role, number):
+    engine = file_books(engine)
     cid = create_company(engine, "Lookup Co")
     with engine.connect() as conn:
         found = ledger.account_by_type(company_ctx(conn, company_id=cid), role)

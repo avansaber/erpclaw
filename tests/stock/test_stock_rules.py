@@ -17,6 +17,8 @@ from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.setup import create_company
 from erpclaw_stock import service as stock
 from erpclaw_stock import tables as t
+from conftest import IS_SQLITE_RUN, file_books
+
 from erpclaw_stock.service import Trusted
 
 D = Decimal
@@ -25,6 +27,7 @@ D = Decimal
 @pytest.fixture
 def co(engine):
     """A fresh USD company with one item kept in stock, its method chosen by the test."""
+    engine = file_books(engine)
     cid = create_company(engine, f"Rules Co {new_id()[:8]}")
     return {"engine": engine, "company": cid}
 
@@ -102,6 +105,7 @@ def refused(co, fn) -> Refusal:
 
 # ---------------------------------------------------------------- the rules the fixtures do not pin
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_rule_1_a_warehouse_of_another_company_is_refused_and_its_own_is_taken(co, engine):
     s = stocked(co, "moving_average")
     other = create_company(engine, f"Other Co {new_id()[:8]}")
@@ -242,9 +246,11 @@ def test_two_warehouses_on_one_account_reconcile_and_a_value_moved_without_its_p
     receive(co, s, "5", "3.00", wh=1)
     verify(co)
     with co["engine"].begin() as conn:  # a value changed with no posting (the owner role, past every check)
-        conn.execute(text("ALTER TABLE stock_head DISABLE TRIGGER USER"))
+        if not IS_SQLITE_RUN:  # file books carry no trigger to disable
+            conn.execute(text("ALTER TABLE stock_head DISABLE TRIGGER USER"))
         conn.execute(update(t.head).where(t.head.c.warehouse_id == s["warehouses"][1]).values(value=D("16.00")))
-        conn.execute(text("ALTER TABLE stock_head ENABLE TRIGGER USER"))
+        if not IS_SQLITE_RUN:
+            conn.execute(text("ALTER TABLE stock_head ENABLE TRIGGER USER"))
     with co["engine"].connect() as conn:
         problems = stock.verify_stock(company_ctx(conn, company_id=co["company"]))
     assert any("inventory account" in p for p in problems) and any("head" in p for p in problems)
@@ -254,6 +260,7 @@ def test_two_warehouses_on_one_account_reconcile_and_a_value_moved_without_its_p
 
 @pytest.mark.parametrize("table", ["stock_ledger_entry", "stock_layer", "stock_layer_take", "stock_warehouse",
                                    "stock_item"])
+@pytest.mark.postgres_only("database triggers")
 def test_an_update_or_delete_of_a_stock_row_is_refused_by_the_database(co, table):
     s = stocked(co, "fifo")
     receive(co, s, "10", "1.00")

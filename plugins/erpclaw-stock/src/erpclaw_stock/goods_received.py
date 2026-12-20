@@ -5,8 +5,9 @@ requires its own approved card, and Core owns the transaction and outcome. A
 line may carry a scan, a unit, a lot with its expiry, or serial numbers; each
 resolves through the books' own rows, and a line with none of them behaves as
 it always did. A line may name a bin of its warehouse to put the goods away
-into, and the bin's quantity grows with the entry; with none, the goods stay
-unassigned.
+into, and the bin's quantity grows with the entry; with none, the goods go
+into the item's default bin for the warehouse, as on a purchase receipt, or
+stay unassigned when the item has none there.
 """
 from __future__ import annotations
 
@@ -21,12 +22,11 @@ from typing import Annotated, NamedTuple
 
 from pydantic import BeforeValidator, Field
 from sqlalchemy import column, select, table
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
-from erpclaw_core import integration, ledger, masters, models as m, payables, units
+from erpclaw_core import dialect, integration, ledger, masters, models as m, payables, units
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, Input as ContractInput, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.core_contracts import say
 from erpclaw_core.items import item_allows
 from erpclaw_core.money import MoneyError, fmt_qty, quantize, to_amount
@@ -34,7 +34,7 @@ from erpclaw_core.numbering import next_number
 
 from . import service as s, tables as t
 from .barcodes import scan_line
-from .bin_rule import LineBin, at_bin, follow, line_bin
+from .bin_rule import LineBin, at_bin, follow
 from .lots import Marks, find_lot_or_none, item_marks, resolve_receipt_lot
 from .valuation import receipt_value
 
@@ -98,6 +98,7 @@ class LinePlan:
     shelf_days: int | None = None
     serials: tuple[str, ...] = ()
     bin: LineBin | None = None
+    default: dict | None = None  # the item's default bin in the warehouse, when the line named no bin
 
 
 @dataclass
@@ -145,8 +146,9 @@ def _bank(ctx: Ctx, account_id: str | None) -> dict:
         raise Refusal("Choose the bank or cash account this delivery was paid from.", "account_missing")
     row = ctx.conn.execute(select(m.account).where(m.account.c.company_id == ctx.company_id,
         m.account.c.id == _id(account_id, "paying account"))).mappings().first()
-    if row is None or row["account_type"] != "bank" or row["is_group"]:
-        raise Refusal("The delivery's paying account must be a bank-type account of these books.", "account_not_bank")
+    if row is None or row["account_type"] not in ("bank", "cash") or row["is_group"]:
+        raise Refusal("The delivery's paying account must be a bank or cash account of these books.",
+                      "account_not_bank")
     if row["frozen"]:
         raise Refusal(f"{row['number']} {row['name']} is frozen.", "account_frozen")
     return dict(row)
@@ -283,9 +285,9 @@ def _ensure_lot(ctx: Ctx, item_id: str, item_name: str, number: str, expiry: dat
         t.lot.c.number == number)
     row = ctx.conn.execute(select(t.lot).where(where)).mappings().first()
     if row is None:
-        ctx.conn.execute(pg_insert(t.lot).values(id=new_id(), company_id=ctx.company_id, item_id=item_id,
-                                                 number=number, expiry_date=expiry, created_at=now())
-                         .on_conflict_do_nothing())
+        ctx.conn.execute(dialect.insert_on_conflict_do_nothing(ctx, t.lot).values(
+            id=new_id(), company_id=ctx.company_id, item_id=item_id,
+            number=number, expiry_date=expiry, created_at=now()))
         row = ctx.conn.execute(select(t.lot).where(where)).mappings().one()
     row = dict(row)
     if expiry is not None and row["expiry_date"] is not None and expiry != row["expiry_date"]:
@@ -346,9 +348,9 @@ def _ensure_serial(ctx: Ctx, item_id: str, number: str) -> dict:
     found = _find_serial(ctx, item_id, number)
     if found is not None:
         return found
-    ctx.conn.execute(pg_insert(t.serial).values(id=new_id(), company_id=ctx.company_id, item_id=item_id,
-                                                number=number.strip(), created_at=now())
-                     .on_conflict_do_nothing())
+    ctx.conn.execute(dialect.insert_on_conflict_do_nothing(ctx, t.serial).values(
+        id=new_id(), company_id=ctx.company_id, item_id=item_id,
+        number=number.strip(), created_at=now()))
     return _find_serial(ctx, item_id, number)
 
 
@@ -413,26 +415,16 @@ def _serial_state(ctx: Ctx, item_id: str, number: str) -> tuple[str, str, str | 
 
 
 def _doc_number(ctx: Ctx, voucher_type: str, voucher_id: str) -> str:
-    """The document's number for a refusal: through its owner's number lookup when one answers, else its id."""
+    """The document's number for a refusal: through the number lookups the stock plugin declares, called through the
+    registry, when one answers, else its id. A lookup that fails never replaces the refusal it names the document
+    for."""
+    pair = (voucher_type, voucher_id)
     try:
-        from types import SimpleNamespace
+        from erpclaw_core.document_numbers import numbers_for
 
-        from erpclaw_core.plugins import REGISTRY
-
-        for plugin in ("sales", "purchases"):
-            service = REGISTRY.services.get(f"{plugin}.voucher_numbers")
-            if service is None:
-                continue
-            try:
-                out = service.fn(ctx, SimpleNamespace(
-                    pairs=[SimpleNamespace(voucher_type=voucher_type, voucher_id=voucher_id)], number=None))
-            except Exception:
-                continue
-            for hit in (out or {}).get("numbers", []):
-                return hit["number"]
-    except Exception:
-        pass
-    return voucher_id
+        return numbers_for(ctx, "stock", {pair}).get(pair, voucher_id)
+    except Exception:  # noqa: BLE001 (the refusal stands; its document then shows its id)
+        return voucher_id
 
 
 def _check_serials_fresh(ctx: Ctx, item_id: str, item_name: str, names: tuple[str, ...], field: str) -> None:
@@ -539,6 +531,10 @@ def _grouped(qty: Decimal) -> str:
 
 def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False) -> ReceiptPlan:
     """One shared no-write plan; no number allocation, speculative FIFO moves or owner-name resolution."""
+    # The one place a receipt line's bin is chosen; it reads the package's shared models, which are defined after
+    # this module is imported.
+    from .goods_in import apply_default_bin
+
     if not isinstance(request, GoodsReceived) or not isinstance(request.lines, (tuple, list)) or not 1 <= len(request.lines) <= 20:
         raise Refusal("A delivery needs one to twenty resolved stock lines.", "goods_received_input")
     if not isinstance(request.posting_date, date) or isinstance(request.posting_date, datetime):
@@ -547,7 +543,7 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
         raise Refusal("Say whether this delivery was paid now or is still owed.", "goods_received_settlement")
     if request.settlement == "still_owed" and request.bank_account_id is not None:
         raise Refusal("A delivery still owed cannot also name a paying account.", "goods_received_settlement")
-    supplier = payables._supplier(ctx, _id(request.supplier_id, "supplier"))
+    supplier = payables.supplier(ctx, _id(request.supplier_id, "supplier"))
     period = dict(ledger.open_period(ctx, request.posting_date))
     counter = _bank(ctx, request.bank_account_id) if request.settlement == "paid_now" else payables.payable_account(ctx)
     accounts = {counter["id"]: counter}
@@ -593,17 +589,15 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
             lot = _plan_lot(ctx, item["id"], item["name"], marks, line.lot, line.expiry,
                             request.posting_date, n, lot_peek)
             serials = _plan_serials(ctx, item["id"], item["name"], line, stock_qty, n, serial_seen)
-            place = line_bin(ctx, item["id"], warehouse["id"], line.bin, required=False, into=True,
-                             field=f"lines.{n}.bin")
-            if place is not None:
-                rows.update(place.read_set)
+            put = apply_default_bin(ctx, item["id"], warehouse["id"], line.bin, field=f"lines.{n}.bin")
+            rows.update(put.read_set)
             planned.append(LinePlan(item, stock, warehouse, account, head, stock_qty, rate, value, line,
                                     unit=line.unit, unit_qty=unit_qty, lot_id=lot.lot_id,
                                     lot_number=lot.number, lot_expiry=lot.expiry, lot_new=lot.new,
                                     lot_given=lot.filled_number is not None,
                                     expiry_given=lot.filled_expiry is not None, lot_peeked=lot.peeked,
                                     lot_warning=lot.warning, shelf_days=marks.shelf_days, serials=serials,
-                                    bin=place))
+                                    bin=put.place, default=put.default))
             accounts[account["id"]] = account
             debit_by_account[account["id"]] = debit_by_account.get(account["id"], Decimal(0)) + value
             rows.update({("item", item["id"]), ("stock_item", stock["id"]),
@@ -633,6 +627,8 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
 
 
 def preview_goods_received(ctx: Ctx, request: GoodsReceived) -> Preview:
+    from .goods_in import PutAway, default_bin_row
+
     plan = plan_goods_received(ctx, request)
     sh = Shown(ctx.currency)
     sh.title("Record goods received")
@@ -652,6 +648,9 @@ def preview_goods_received(ctx: Ctx, request: GoodsReceived) -> Preview:
                     f"({_grouped(line.quantity)} {line.item['unit']}) at "
                     f"{sh.unit_price(line.rate)} {ctx.currency} per {line.unit}; "
                     f"into {into} ({held}): {sh.amount(line.value)} {ctx.currency}")
+        if line.default is not None:
+            row = default_bin_row(line.item, PutAway(line.bin, line.default), line.quantity)
+            sh.line(row["label"], row["value"])
         if line.lot_number is not None:
             parts = [f"{_grouped(line.quantity)} {line.item['unit']}"]
             if line.lot_new:
@@ -702,7 +701,9 @@ def preview_goods_received(ctx: Ctx, request: GoodsReceived) -> Preview:
                       f"{line.shelf_days} days gives this date.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    # goods paid now are paid out of the named account: that card asks
+    return Preview(card, token, needs=ApprovalNeeds(amount=plan.total),
+                   policy_class="money_out" if request.settlement == "paid_now" else None)
 
 
 def goods_received_read_set(ctx: Ctx, request: GoodsReceived) -> list[tuple[str, str]]:
@@ -710,15 +711,15 @@ def goods_received_read_set(ctx: Ctx, request: GoodsReceived) -> list[tuple[str,
 
 
 def _authorize(ctx: Ctx) -> None:
-    from erpclaw_core.plugins import REGISTRY
+    from erpclaw_core.plugins import owner_of_contract
     from erpclaw_core.approvals import committing
 
-    payables._authorize(ctx)  # live core authority plus company/core-or-stock checks
+    payables.authorize(ctx)  # live core authority plus company/core-or-stock checks
     approval_id = committing(ctx)
     contract = ctx.conn.execute(select(m.approval.c.contract).where(m.approval.c.id == approval_id,
         m.approval.c.company_id == ctx.company_id)).scalar_one_or_none() if approval_id else None
     # Another registered stock card cannot grant this operation.
-    if contract != NAME or REGISTRY.contract_plugin.get(NAME) != "stock":
+    if contract != NAME or owner_of_contract(NAME) != "stock":
         raise Refusal("Goods received runs only inside its own approved stock card.", "not_approved")
 
 
@@ -788,6 +789,7 @@ def _insert_entry(ctx: Ctx, move, posting_date: date, voucher_type: str, voucher
         ctx.conn.execute(t.entry.insert().values(**base))
     s._fifo_rows(ctx, move, eid)
     s._move_head(ctx, pair, seq, move, posting_date)
+    s.note_entry_written(ctx, eid, move)
     return eid
 
 
@@ -862,17 +864,16 @@ def commit_goods_received(ctx: Ctx, request: GoodsReceived, operation_key: str) 
             if move.qty != line.quantity or move.value != line.value:
                 raise Refusal("The delivery's stock value changed; nothing was saved. Ask for a fresh card.",
                               "stale")
-            s._entry_id(ctx, move, request.posting_date, VOUCHER, voucher_id)
-            follow(ctx, line.item["id"], line.warehouse["id"], line.bin, line.quantity)
+            eid = s._entry_id(ctx, move, request.posting_date, VOUCHER, voucher_id)
+            follow(ctx, line.item["id"], line.warehouse["id"], line.bin, line.quantity, [eid])
             continue
         moves = _commit_line_moves(ctx, line, request.posting_date, n, serial_seen)
         if (sum((move.qty for move, _, _, _, _ in moves), Decimal(0)) != line.quantity
                 or sum((move.value for move, _, _, _, _ in moves), Decimal(0)) != line.value):
             raise Refusal("The delivery's stock value changed; nothing was saved. Ask for a fresh card.", "stale")
-        for move, lot_id, serial_id, unit, unit_qty in moves:
-            _write_entry(ctx, move, request.posting_date, VOUCHER, voucher_id, lot_id, serial_id, unit,
-                         unit_qty)
-        follow(ctx, line.item["id"], line.warehouse["id"], line.bin, line.quantity)
+        written = [_write_entry(ctx, move, request.posting_date, VOUCHER, voucher_id, lot_id, serial_id, unit,
+                                unit_qty) for move, lot_id, serial_id, unit, unit_qty in moves]
+        follow(ctx, line.item["id"], line.warehouse["id"], line.bin, line.quantity, written)
     if request.settlement == "still_owed":
         actual = payables.open_item(ctx, supplier_id=plan.supplier["id"], source_type=VOUCHER, source_id=voucher_id,
             source_number=number, posting_date=request.posting_date, amount=plan.total)
@@ -952,7 +953,7 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
         if refusal.code == "supplier_unknown" and not refusal.options:
             raise Refusal(say("supplier_missing_for_payment", name=inp.supplier), "supplier_unknown") from None
         raise
-    warehouse = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
+    warehouse = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
     bank_row = payables.paying_account(ctx, inp.paid_from, field="paid_from") \
         if inp.paid_from or inp.settlement == "paid_now" else None
     bank = bank_row["id"] if bank_row is not None else None
@@ -1023,4 +1024,4 @@ CONTRACT = WriteContract(NAME, "stock", "write",
     "Record goods received from a supplier at the owner's stated quantities and purchase prices.",
     GoodsReceivedInput, preview=preview, commit=commit_public_goods_received, read_set=read_set,
     find_by_operation_key=find_goods_received,
-    moves_money=True, amounts=("value",), planned=None)
+    moves_money=True, policy_class="routine", amounts=("value",), planned=None)

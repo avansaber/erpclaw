@@ -12,6 +12,8 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from conftest import file_books
+
 from erpclaw_core import integration as ik, ledger, models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id, now
 from erpclaw_core.masters import create_item, create_party
@@ -23,6 +25,7 @@ D = date(2026, 10, 1)
 
 
 def company(engine, name, external=True, mapped=("1100", "1200", "3100", "4100", "6900")) -> str:
+    engine = file_books(engine)
     create_company(engine, name)
     with engine.begin() as conn:
         ctx = ctx_of(conn, name)
@@ -169,6 +172,7 @@ def _rewrite_ledger_kind(engine, tmp_path, company_id, new_kind):
 
 
 @pytest.mark.parametrize("external,new_kind", [(True, "general"), (False, "sub")])
+@pytest.mark.postgres_only("database triggers")
 def test_the_hash_covers_the_ledger_kind_in_both_directions(engine, tmp_path, external, new_kind):
     name = company(engine, f"Hash Co {new_kind}", external=external)
     with engine.begin() as conn:
@@ -179,6 +183,7 @@ def test_the_hash_covers_the_ledger_kind_in_both_directions(engine, tmp_path, ex
     assert _rewrite_ledger_kind(engine, tmp_path, cid, new_kind) == 1
 
 
+@pytest.mark.postgres_only("migration history")
 def test_a_baseline_with_postings_upgrades_without_changing_a_row(engine):
     """0002->0003 keeps the original row and hash; format-2 head refuses old books atomically."""
     from conftest import drop_everything
@@ -253,6 +258,7 @@ def test_external_ref_keys_refuse_duplicates(engine):
                 ik.link_external(ctx_of(conn, name), QB, "party", local, ext)
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_two_companies_with_identical_payloads_each_keep_their_own(engine):
     a, b = company(engine, "Pay A"), company(engine, "Pay B")
     body = {"name": "Acme", "balance": "10.00"}
@@ -287,7 +293,7 @@ def test_inbound_staging_dedupes_per_record_and_never_overwrites(engine):
 
 def test_an_empty_connector_slot_is_reported_plainly(engine):
     load_plugins()
-    with pytest.raises(EmptySlot, match="No plugin posts journals to an external system in these books"):
+    with pytest.raises(EmptySlot, match="No app posts journals to an external system in these books"):
         REGISTRY.slot_filler("post_journal", {"core", "sales", "email_folder"})
 
 

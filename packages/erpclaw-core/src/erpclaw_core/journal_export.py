@@ -131,3 +131,7 @@ def export_journal(conn: Connection, path: Path, *, from_date: str, to_date: str
         raise Refusal("You may not export this company's journal.", "forbidden") from None
     rows = conn.execute(_journal_query(ctx.company_id, lo, hi)).mappings()
     _publish(Path(path), rows)
+
+
+cell = _cell
+journal_query = _journal_query

@@ -39,9 +39,27 @@ def routes_file() -> Path:
     return Path(__file__).resolve().parent / "routes.json"
 
 
+def _customer_routes() -> list[dict]:
+    """Customer choices in addition to the routes of the routes file."""
+    native = [
+        ("openai", "GPT-5.4 mini", "openai-responses", "openai/gpt-5.4-mini", "OPENAI_API_KEY"),
+        ("gemini", "Gemini 3.5 Flash", "google", "google/gemini-3.5-flash", "GOOGLE_GENERATIVE_AI_API_KEY"),
+        ("grok", "Grok 4.3", "openai-responses", "xai/grok-4.3", "XAI_API_KEY"),
+    ]
+    entries = [dict(name=name, display=display, standard=standard, model=model, key=key,
+                    variant=None, native_provider=True) for name, display, standard, model, key in native]
+    entries.append(dict(name="ollama-local", display="GPT OSS 20B", standard="openai-compatible",
+                        model="ollama-local/gpt-oss:20b", variant=None, key=None,
+                        base_url="http://127.0.0.1:11434/v1"))
+    return entries
+
+
 def load_routes() -> dict:
-    """The routes file as a dict."""
-    return json.loads(routes_file().read_text(encoding="utf-8"))
+    """The named chat routes, including the customer choices."""
+    routes = json.loads(routes_file().read_text(encoding="utf-8"))
+    if not os.environ.get(ROUTES_FILE_ENV):
+        routes["routes"].extend(_customer_routes())
+    return routes
 
 
 def route_entry(name: str, routes: dict | None = None) -> dict | None:
@@ -196,10 +214,7 @@ def render(
         # The chat program's own marks carry the lifetime; no code of ours
         # decides when to cache. The customer file carries the same entry.
         config["providers"]["anthropic"] = {"settings": {"cache": {"ttl": "1h"}}}
-    # The route that plays this model (the routes file) adds what the pin
-    # needs for it, and only for its own runs, so every other render keeps
-    # its shape (the customer file pins it): the qwen27b route its
-    # reasoning effort low, the gemma route its provider entry.
+    # Apply the selected route's provider, endpoint and model settings.
     _add_route_entry(config, model)
     if mock_url is not None:
         mock_base = mock_url.rstrip("/")
@@ -230,19 +245,19 @@ def _route_for_model(routes: dict, model: str) -> dict | None:
 def _add_route_entry(config: dict, model: str) -> None:
     """Add the provider entry of the route that plays ``model``.
 
-    A route of its standard's own provider (anthropic, openrouter,
-    google) uses the pin's provider and adds only its model settings,
-    prices or address. Any other provider (ollama-cloud through the
-    openai-compatible standard) gets the standard's package, its address
-    and its key by name (sent as a Bearer header), and the model; a cost
-    only where the route names prices, which it does only for a model
-    the pin's table lacks."""
+    Native routes inherit the catalog adapter even when several providers
+    use the same wire standard. Custom providers get the standard's
+    package, their address, and a key reference when required.
+    """
     routes = load_routes()
     entry = _route_for_model(routes, model)
     if entry is None:
         return
     provider, ident = entry["model"].split("/", 1)
-    own = provider == entry.get("standard")
+    native = entry.get("native_provider", False)
+    own = native or provider == entry.get("standard")
+    if native or entry.get("key") is None:
+        config["enabled_providers"] = [provider]
     block: dict = {}
     if not own:
         block["package"] = routes["standards"][entry["standard"]]
@@ -268,7 +283,7 @@ def _add_route_entry(config: dict, model: str) -> None:
             cache["write"] = prices["cache_write"]
         model_block["cost"] = {"input": prices["input"],
                                "output": prices["output"], "cache": cache}
-    if model_block:
+    if model_block or native:
         block["models"] = {ident: model_block}
     if not block:
         return

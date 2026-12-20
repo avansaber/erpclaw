@@ -1,0 +1,18 @@
+[project]
+name = "erpclaw-pos"
+version = "0.0.2"
+description = "Counter sales and counted till sessions"
+license = "GPL-3.0-only"
+requires-python = ">=3.12,<3.13"
+dependencies = ["erpclaw-core", "erpclaw-sales"]
+
+[project.entry-points."erpclaw.plugins"]
+pos = "erpclaw_pos:PLUGIN"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv.sources]
+erpclaw-core = { workspace = true }
+erpclaw-sales = { workspace = true }

@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 from mcp import Client
 from sqlalchemy import select
 
@@ -20,6 +20,7 @@ from erpclaw_core import setup
 from test_books_server_helpers import (Elicitation, asgi_json, build_open,
                                        meta, newest_card, tool_payload,
                                        wait_for)
+import pytest
 
 LIMIT = 10.0
 
@@ -39,7 +40,18 @@ PRIYA_INVOICE = {"customer": "Initech",
 def _bookkeeper(engine, name="Priya"):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, ["view", "draft"], [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in ("view", "draft"):
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, ["view", "draft"], [cid])
     return door.person(engine, name)
 
 

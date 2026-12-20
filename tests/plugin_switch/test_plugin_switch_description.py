@@ -25,10 +25,12 @@ def test_switch_on_description_says_card_only():
     eng = _new_books()
     try:
         desc = _description(eng, door.person(eng))
-        assert "only prepares a card for the owner" in desc
-        assert "nothing is switched on until the owner approves it" in desc
-        assert "declining changes nothing" in desc
-        assert "prepare this card at once instead of asking the owner whether to" in desc
+        assert "only prepares a card" in desc
+        assert "The owner approves a card first." in desc
+        assert ("Someone else can approve it in the owner's place only if they have permission to approve, "
+                "post and manage apps.") in desc
+        assert "Declining records the decision and leaves the app switched off." in desc
+        assert "prepare this card at once" in desc
     finally:
         drop_everything(eng)
         eng.dispose()

@@ -14,6 +14,7 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Shown
+from erpclaw_core.dates import display_day as _show
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import find_supplier, suppliers
 from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
@@ -25,15 +26,9 @@ from .progress import find_order, net_rate, receipt_line_totals
 GET_NAME = "get_goods_receipt"
 LIST_NAME = "list_goods_receipts"
 
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
 
 def _stock(ctx: Ctx, service: str, payload: dict) -> dict:
     return call_service(ctx, "purchases", f"stock.{service}", payload)
-
-
-def _show(when: date) -> str:
-    return f"{when.day} {_MONTHS[when.month - 1]} {when.year}"
 
 
 def _money(value, currency: str) -> str:

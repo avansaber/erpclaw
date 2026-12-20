@@ -19,6 +19,12 @@ import goods_in_consumer as receiver
 from service_plugins import install  # tests/ is on the path
 from stock_fixtures import Books, consumer as stockuser
 from test_goods_in_pair import DAY, case, entry_of, head_of, receive, verify
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 SUPPLIER = "Acme Parts"
 FIRST = date(2026, 10, 1)
@@ -26,20 +32,32 @@ FIRST = date(2026, 10, 1)
 
 @pytest.fixture(params=["moving_average", "fifo"])
 def books(engine, monkeypatch, request):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name=f"return out {request.param}", method=request.param)
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin(), stockuser())
-    return Books(engine, case(name=f"return out {request.param}", method=request.param))
+    return Books(engine, _case)
 
 
 @pytest.fixture
 def mabooks(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="return out ma")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin(), stockuser())
-    return Books(engine, case(name="return out ma"))
+    return Books(engine, _case)
 
 
 @pytest.fixture
 def fifobooks(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="return out fifo", method="fifo")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin(), stockuser())
-    return Books(engine, case(name="return out fifo", method="fifo"))
+    return Books(engine, _case)
 
 
 def sendback(books, voucher, original_voucher, line, qty, when=DAY, **extra):

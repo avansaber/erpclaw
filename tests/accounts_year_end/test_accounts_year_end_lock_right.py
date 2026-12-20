@@ -18,8 +18,10 @@ from erpclaw_core import principals as pr
 from erpclaw_year_end import gates
 
 from year_end_books import books, close_direct, ctx_of, lock, owner  # noqa: F401
+import pytest
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_lock_periods_needs_close_period_to_approve(books, owner):
     assert pr.rights_to_approve("lock_periods") == ("approve", "post", "close_period")
     with books.begin() as conn:

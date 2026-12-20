@@ -64,6 +64,7 @@ def runtime_books(engine, runtime_login):
         rt.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_login_changes_each_granted_column(runtime_books):
     rt, company, bound = runtime_books
     later = datetime(2026, 10, 27, 9, 30, tzinfo=timezone.utc)
@@ -86,6 +87,7 @@ def test_runtime_login_changes_each_granted_column(runtime_books):
 
 
 @pytest.mark.parametrize("name", sorted(UPDATES))
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_login_changes_no_other_column_and_deletes_nothing(runtime_books, name):
     rt, _, _ = runtime_books
     table = metadata.tables[name]

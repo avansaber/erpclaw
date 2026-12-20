@@ -53,6 +53,7 @@ def test_rights_to_approve_consent_needs_manage_secrets():
         "approve", "post", "manage_secrets")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_consent_card_not_in_manager_waiting(engine):
     manager = _fresh(engine, _manager(engine))
     own = _fresh(engine, _owner(engine))
@@ -61,6 +62,7 @@ def test_consent_card_not_in_manager_waiting(engine):
     assert door.waiting(engine, manager) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_consent_card_not_approvable_for_manager(engine):
     import json
 
@@ -79,6 +81,7 @@ def test_consent_card_not_approvable_for_manager(engine):
     assert shown["approvable"] is False
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_cannot_approve_consent_but_owner_can(engine):
     manager = _fresh(engine, _manager(engine))
     own = _fresh(engine, _owner(engine))
@@ -92,6 +95,7 @@ def test_manager_cannot_approve_consent_but_owner_can(engine):
     assert done.status == "committed"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_waiting_holds_manager_consent_card_as_approvable(engine):
     manager = _fresh(engine, _manager(engine))
     own = _fresh(engine, _owner(engine))

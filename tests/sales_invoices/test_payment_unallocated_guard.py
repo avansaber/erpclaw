@@ -80,6 +80,7 @@ def _refused(eng, sql, params):
             conn.execute(text(sql), params)
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_raising_unallocated_is_refused(books, monkeypatch):
     eng, owner = books
     number = _invoice_180_paid_270(eng, owner, monkeypatch)
@@ -95,6 +96,7 @@ def test_raising_unallocated_is_refused(books, monkeypatch):
     assert _payment(eng, number)["unallocated"] == Decimal("0.00")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_setting_unallocated_below_zero_is_refused(books, monkeypatch):
     eng, owner = books
     number = _invoice_180_paid_270(eng, owner, monkeypatch)
@@ -123,6 +125,7 @@ def test_a_refund_through_the_door_still_lowers_unallocated(books, monkeypatch):
     assert _payment(eng, number)["unallocated"] == Decimal("30.00")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_other_payment_rules_still_hold(books, monkeypatch):
     eng, owner = books
     number = _invoice_180_paid_270(eng, owner, monkeypatch)

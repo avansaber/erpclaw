@@ -53,7 +53,7 @@ def test_system_line_7_keeps_what_the_person_said_after_a_refusal():
 def test_system_line_8_routes_a_missing_tool_and_forbids_stand_ins():
     line = _system_lines()[7]
     assert line == ("- When no tool fits, say so in one sentence and change nothing. "
-                    "A plugin that is off may add the tool: then prepare the "
+                    "An app that is off may add the tool: then prepare the "
                     "switch_on_plugin card. Never use a tool for a purpose that its "
                     "description does not name.")
 
@@ -80,4 +80,4 @@ def test_get_metric_other_answer_points_to_reports_then_to_a_plugin_off():
     assert "get_report" in read.text
     assert "account_balances" in read.text or "balance_sheet" in read.text
     assert "profit_and_loss" in read.text
-    assert "a plugin that is switched off may add it (list_plugins)" in read.text
+    assert "an app that is switched off may add it (list_plugins)" in read.text

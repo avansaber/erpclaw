@@ -9,7 +9,6 @@ accounts go in through its insert, which checks each one again.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 
@@ -19,7 +18,7 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
@@ -60,10 +59,6 @@ class SetUpPayments(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Setting up posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _label(row: dict) -> str:
@@ -257,7 +252,7 @@ def preview_set_up_payments(ctx: Ctx, inp: SetUpPayments) -> Preview:
     for provider in plan.providers:
         token += [provider.provider, provider.clearing_id or "", provider.made_number or "",
                   provider.payout_id or "", str(provider.sandbox), provider.setting_id or ""]
-    return Preview(sh.card(), _token(*token))
+    return Preview(sh.card(), state_token(*token))
 
 
 def read_set_set_up_payments(ctx: Ctx, inp: SetUpPayments) -> list[tuple[str, str]]:
@@ -331,7 +326,8 @@ SET_UP_PAYMENTS = WriteContract(
     "accounts, and record each provider's clearing and payout accounts. Posts nothing.",
     SetUpPayments, preview=preview_set_up_payments, commit=commit_set_up_payments,
     find_by_operation_key=_committed, read_set=read_set_set_up_payments,
-    moves_money=False, no_date_reason={"en": "setting up online payments posts nothing."}, amounts=())
+    moves_money=False, policy_class="ask",
+    no_date_reason={"en": "setting up online payments posts nothing."}, amounts=())
 
 CONTRACTS = [SET_UP_PAYMENTS]
 DECLARES = {"setup_action": "set_up_payments",

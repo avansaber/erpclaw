@@ -42,6 +42,7 @@ def test_roles_hold_the_tested_rights_and_owner_holds_all_ten():
                                   "bookkeeper": "Bookkeeper", "manager": "Manager"}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_adds_viewer_priya(engine):
     from erpclaw_core import door
 
@@ -58,6 +59,7 @@ def test_owner_adds_viewer_priya(engine):
     assert grants_of(engine, "Priya") == ["view"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_bookkeeper_prepares_but_never_approves(engine):
     from erpclaw_core import door
 
@@ -80,6 +82,7 @@ def test_bookkeeper_prepares_but_never_approves(engine):
     assert snapshot(engine) == before
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_approves_invoices_but_never_add_person(engine):
     from erpclaw_core import door
 
@@ -107,6 +110,7 @@ def test_manager_approves_invoices_but_never_add_person(engine):
     assert snapshot(engine) == before
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_role_may_approve_add_person(engine):
     from erpclaw_core import door
 
@@ -128,6 +132,7 @@ def test_owner_role_may_approve_add_person(engine):
     assert done["text"] == "Added Lee as a viewer."
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_set_1_test_17_through_the_door(engine):
     from erpclaw_core import door
 
@@ -178,6 +183,7 @@ def test_set_1_test_17_through_the_door(engine):
 
 
 @pytest.mark.parametrize("role", ["admin", "read_only"])
+@pytest.mark.postgres_only("roles and grants")
 def test_unknown_role_is_refused_and_names_all_four_roles(engine, role):
     from erpclaw_core import door
 

@@ -124,11 +124,11 @@ def world(monkeypatch):
                     plan_date=PLAN_DATE)
     planned = [
         dict(id="pl-1", plan_id="plan-1", line_no=1, item_id="board", lot_id=None,
-             expected_qty=D(40), expected_value=D("1200.00"), head_seq=3),
+             expected_qty=D(40), expected_value=D("1200.00"), head_seq=3, label="Circuit Board"),
         dict(id="pl-2", plan_id="plan-1", line_no=2, item_id="wire", lot_id=None,
-             expected_qty=D(60), expected_value=D("1080.00"), head_seq=3),
+             expected_qty=D(60), expected_value=D("1080.00"), head_seq=3, label="Copper Wire"),
         dict(id="pl-3", plan_id="plan-1", line_no=3, item_id="housing", lot_id=None,
-             expected_qty=D(12), expected_value=D("792.00"), head_seq=3),
+             expected_qty=D(12), expected_value=D("792.00"), head_seq=3, label="Motor Housing Unit"),
     ]
 
     def find_item(ctx, said):
@@ -170,7 +170,7 @@ def world(monkeypatch):
                         lambda ctx, when, kind, vid, lines: lines)
     monkeypatch.setattr(o.integration, "system_of_record", lambda ctx, area: ("native", None))
     monkeypatch.setattr(REGISTRY, "contract_plugin", {o.NAME: "stock"})
-    monkeypatch.setattr(approvals, "_row_digest", lambda *args: "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda *args: "digest")
     monkeypatch.setattr(o, "_read_plan", lambda ctx, number: (dict(plan_row),
                                                               [dict(r) for r in planned],
                                                               dict(wh), None))
@@ -211,7 +211,7 @@ def test_year_end_loss_match_gain(world):
 def test_partial_entry_warns_and_closes(world, monkeypatch):
     world.planned.append(dict(id="pl-4", plan_id="plan-1", line_no=4, item_id="widget",
                               lot_id=None, expected_qty=D(50),
-                              expected_value=D("600.00"), head_seq=3))
+                              expected_value=D("600.00"), head_seq=3, label="Widget"))
     monkeypatch.setattr(o, "_resolve_item",
                         lambda ctx, ln, idx: (dict(world.items["widget"]), None))
     inp = sheet(line(quantity="48", scan="5901234123457"))
@@ -220,9 +220,10 @@ def test_partial_entry_warns_and_closes(world, monkeypatch):
     row = plan.observations[0]
     assert (row.books_qty, row.counted, row.difference) == (D(50), D(48), D(-2))
     assert plan.moves[0].value == D("24.00") and plan.net == D("-24.00")
-    assert plan.warnings == ["3 lines not counted"]
+    not_counted = "3 lines not counted: Circuit Board, Copper Wire and Motor Housing Unit."
+    assert plan.warnings == [not_counted]
     card = o.preview_sheet(world.ctx, inp).card
-    assert card.warnings == ["3 lines not counted"]
+    assert card.warnings == [not_counted]
     assert dict(card.lines)["Total adjustment"] == "-24.00 USD"
     check_card_amounts(card.as_dict())
 
@@ -273,7 +274,7 @@ def test_moved_since_plan_warns(world):
                                   groups=[Group("g-widget", D(48), D("576.00"))])
     world.planned.append(dict(id="pl-4", plan_id="plan-1", line_no=4, item_id="widget",
                               lot_id=None, expected_qty=D(50),
-                              expected_value=D("600.00"), head_seq=1))
+                              expected_value=D("600.00"), head_seq=1, label="Widget"))
     inp = sheet(line("Widget", "48"))
     plan = o.plan_sheet(world.ctx, inp)
     assert "Widget moved since the plan: planned 50, books now 48." in plan.warnings
@@ -331,7 +332,7 @@ def test_more_than_sixty_folds_matches(world, monkeypatch):
                                  groups=[Group(f"g-{key}", D(10), D("100.00"))])
         world.planned.append(dict(id=f"pl-{key}", plan_id="plan-1", line_no=10 + n,
                                   item_id=key, lot_id=None, expected_qty=D(10),
-                                  expected_value=D("100.00"), head_seq=3))
+                                  expected_value=D("100.00"), head_seq=3, label=name))
 
     def find_item(ctx, said):
         for row in world.items.values():

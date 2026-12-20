@@ -9,7 +9,7 @@ import json
 
 from erpclaw_core import door, outside, plugins
 
-OFF_LINE = "No reference rate is fetched while the exchange rates plugin is off."
+OFF_LINE = "No reference rate is fetched while the exchange rates app is off."
 
 
 def _write_reply(tmp_path, monkeypatch, name: str, body) -> None:

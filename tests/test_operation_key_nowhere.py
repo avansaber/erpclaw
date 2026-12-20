@@ -21,6 +21,7 @@ from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
 from erpclaw_core.plugins import REGISTRY
+from conftest import IS_SQLITE_RUN
 
 TESTS = Path(__file__).resolve().parent
 SUPPLIER = "Harbor Paper Supply"
@@ -124,6 +125,9 @@ def _run(engine, name: str, args: dict):
 
 @pytest.mark.parametrize("name", sorted(SCENARIOS))
 def test_operation_key_reaches_no_posted_result_data(request, engine, name):
+    if IS_SQLITE_RUN and name in ("add_person", "change_person", "remove_person"):
+        # People-change proposals refuse on file books (one person); their keys are PostgreSQL-only setup.
+        pytest.skip(f"people-change scenario on file books: {name}")
     args, words = SCENARIOS[name](request, engine)
     contract = REGISTRY.contracts[name]
     key = _key_for(name)

@@ -14,6 +14,8 @@ from erpclaw_core import models as m
 from erpclaw_sales import tables as sales_t
 
 from sales_books import Books
+from conftest import file_books
+
 
 D = Decimal
 
@@ -34,6 +36,7 @@ def count(books: Books, table) -> int:
 
 @pytest.fixture
 def stark(engine):
+    engine = file_books(engine)
     b = Books(engine, "Stark Manufacturing Inc.")
     raw = b.stock_account("1131", "Raw Materials")
     b.warehouse("Stark Manufacturing Inc. - Main Warehouse", raw, default=True)

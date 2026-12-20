@@ -73,7 +73,7 @@ def test_a_second_level_for_one_pair_is_refused(engine):
     second = setup.level_row(cid, iid, wid)
     with engine.begin() as conn:
         conn.execute(rt.purchase_reorder_level.insert().values(**first))
-    with pytest.raises(DBAPIError, match="uq_purchase_reorder_level_pair"):
+    with pytest.raises(DBAPIError, match="(?:uq_purchase_reorder_level_pair|UNIQUE constraint failed)"):
         with engine.begin() as conn:
             conn.execute(rt.purchase_reorder_level.insert().values(**second))
 
@@ -128,7 +128,7 @@ def test_a_level_with_trailing_zeros_is_refused(engine):
 def test_an_unknown_item_is_refused(engine):
     cid, _, _ = _ids(engine)
     bad = setup.level_row(cid, new_id(), new_id())
-    with pytest.raises(DBAPIError, match="fk_purchase_reorder_level_item"):
+    with pytest.raises(DBAPIError, match="(?:fk_purchase_reorder_level_item|FOREIGN KEY constraint failed)"):
         with engine.begin() as conn:
             conn.execute(rt.purchase_reorder_level.insert().values(**bad))
 
@@ -136,7 +136,7 @@ def test_an_unknown_item_is_refused(engine):
 def test_an_unknown_supplier_is_refused(engine):
     cid, _, iid = _ids(engine)
     bad = setup.level_row(cid, iid, new_id(), supplier_id=new_id())
-    with pytest.raises(DBAPIError, match="fk_purchase_reorder_level_supplier"):
+    with pytest.raises(DBAPIError, match="(?:fk_purchase_reorder_level_supplier|FOREIGN KEY constraint failed)"):
         with engine.begin() as conn:
             conn.execute(rt.purchase_reorder_level.insert().values(**bad))
 
@@ -148,7 +148,7 @@ def test_a_second_use_of_one_operation_key_is_refused(engine):
     second = setup.level_row(cid, iid, new_id(), operation_key=key)
     with engine.begin() as conn:
         conn.execute(rt.purchase_reorder_level.insert().values(**first))
-    with pytest.raises(DBAPIError, match="uq_purchase_reorder_level_operation_key"):
+    with pytest.raises(DBAPIError, match="(?:uq_purchase_reorder_level_operation_key|UNIQUE constraint failed)"):
         with engine.begin() as conn:
             conn.execute(rt.purchase_reorder_level.insert().values(**second))
 
@@ -165,6 +165,7 @@ def test_the_factor_defaults_to_100(engine):
     assert found == 100
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_an_update_is_refused(engine):
     cid, _, iid = _ids(engine)
     row = setup.level_row(cid, iid, new_id())
@@ -176,6 +177,7 @@ def test_an_update_is_refused(engine):
                 rt.purchase_reorder_level.c.id == row["id"]).values(level="30"))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_delete_is_refused(engine):
     cid, _, iid = _ids(engine)
     row = setup.level_row(cid, iid, new_id())

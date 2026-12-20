@@ -14,6 +14,8 @@ from erpclaw_core.common import now
 # module was never imported, so no collection-time import may pull it in.
 
 from bookdiff import snapshot
+from conftest import IS_SQLITE_RUN
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 
@@ -33,6 +35,7 @@ def _add_person(engine, name: str, role: str) -> dict:
     return door.approve(engine, card["card_id"], card["digest"], owner)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_conversation_16_owner_adds_priya_she_prepares_owner_approves(engine):
     from erpclaw_core import door
 
@@ -71,10 +74,22 @@ def _second(engine, name: str, permissions) -> dict:
 
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, list(permissions), [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in permissions:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, list(permissions), [cid])
     return door.person(engine, name)
 
 
+@pytest.mark.postgres_only("roles and grants")  # people-change cards prepared by a second person
 def test_waiting_leaves_out_own_declined_expired_and_unapprovable(engine):
     from erpclaw_core import door
 

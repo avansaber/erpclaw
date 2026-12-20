@@ -124,6 +124,7 @@ def books(engine, stripe, monkeypatch):
     return engine
 
 
+@pytest.mark.postgres_only("migration history")
 def test_an_old_twd_link_is_named_closed_at_stripe_and_replaced_and_its_late_payment_waits(books, stripe,
                                                                                              runtime_login):
     """Tests 1 to 5: an old TWD link is listed with its words; close_pay_link switches it off at Stripe and marks

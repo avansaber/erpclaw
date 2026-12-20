@@ -4,6 +4,8 @@ from datetime import date
 import pytest
 from sqlalchemy import select
 
+from conftest import file_books
+
 from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.administration import ensure_owner
@@ -119,6 +121,7 @@ def test_setup_books_start_two_years_back_opens_every_year(engine):
 
 def test_setup_books_start_getter_falls_back_to_first_year(engine):
     # books made by create_company carry no set_up_company audit row
+    engine = file_books(engine)
     cid = setup_mod.create_company(engine, "Legacy Co")
     with engine.connect() as conn:
         ctx = company_ctx(conn, company_id=cid)

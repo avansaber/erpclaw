@@ -109,6 +109,7 @@ def _triggers(conn, table: str) -> dict:
     return {name: definition for name, definition in rows}
 
 
+@pytest.mark.postgres_only("migration history")
 def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(engine):
     drop_everything(engine)
     with engine.begin() as conn:

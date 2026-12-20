@@ -13,6 +13,7 @@ from erpclaw_core.common import company_ctx
 from erpclaw_core.db import read_only
 from erpclaw_core.documents import pdf_url, registry
 from erpclaw_core.plugins import disable_plugin
+import pytest
 
 TESTS = Path(__file__).resolve().parents[1]
 for folder in ("sales_pdf", "sales_order_documents", "stock_moves"):

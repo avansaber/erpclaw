@@ -67,7 +67,8 @@ def test_a_return_that_leaves_the_bins_as_full_as_the_warehouse_passes(engine):
 
 def test_a_return_line_without_a_bin_is_refused_when_the_stock_outside_bins_is_too_small(engine):
     b = books(engine, ("A-01", "100"))
-    number = received(b, "10", bin="A-01")
+    number = received(b, "10")  # no bin of its own, so a return with no bin takes the stock outside bins
+    put(b, "Widget", "10", "A-01")
     before, entries = ledger_lines(b), stock_lines(b, "purchase_return")
     no = refused(b, "return_to_supplier", returning(number, {"item": "Widget", "quantity": "3"}))
     assert (no.code, str(no)) == ("bin_required", "Widget in Main Warehouse is in bin A-01 (110 unit); only 0 unit "

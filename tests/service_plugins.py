@@ -284,8 +284,11 @@ def consumer(uses: list[str] | None = None) -> Plugin:
 
 def register(monkeypatch, *plugins: Plugin) -> None:
     """Validate the plugins with the real loaded set, as the loader would, then add them to the engine's registry
-    for one test (monkeypatch undoes it)."""
+    for one test (monkeypatch undoes it). Report discovery also needs their owners in the loaded order."""
     Registry().fill([REGISTRY.plugins[n] for n in REGISTRY.order] + list(plugins))
+    report_owners = [p.name for p in plugins if p.reports]
+    if report_owners:
+        monkeypatch.setattr(REGISTRY, "order", REGISTRY.order + report_owners)
     for p in plugins:
         monkeypatch.setitem(REGISTRY.plugins, p.name, p)
         for c in p.contracts:

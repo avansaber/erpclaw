@@ -17,6 +17,8 @@ from erpclaw_core.plugins import REGISTRY
 from erpclaw_sales import stock_sales as ss
 
 from sales_books import Books
+from conftest import file_books
+
 
 D = Decimal
 
@@ -33,6 +35,7 @@ ROWS = [
 @pytest.fixture
 def stocked(engine):
     """Copper Wire kept in Main, ten on hand at 20.00."""
+    engine = file_books(engine)
     b = Books(engine, "Card Rows Co")
     b.warehouse("Main", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Acme Corporation")

@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from erpclaw_core import integration, ledger, models as m
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt_qty
 
 from . import service as s, tables as t
@@ -107,6 +107,7 @@ def plan_cancellation(ctx: Ctx, inp: CancelStockMovement, *, lock: bool = False)
             items[iid] = dict(item)
         rows.update({("item", iid), ("stock_item", pair.item["id"]), ("stock_warehouse", pair.wh["id"]),
                      ("account", pair.account), ("stock_head", pair.head["id"]), (t.entry.name, mv.reverses)})
+    rows.update(s.reversal_bin_rows(ctx, moves))  # the bins the mirrors put goods back into or take them out of
     if posting is not None:
         rows.add(("posting", posting["id"]))
         rows.update(("ledger_entry", eid) for eid in ctx.conn.execute(select(m.ledger_entry.c.id).where(
@@ -178,7 +179,7 @@ def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
             sh.line(item["name"], f"{mv.pair.wh['name']}: {action} {fmt_qty(mv.qty)} {item['unit']}, "
                     f"value {sh.amount(mv.value)} {ctx.currency}; afterward {fmt_qty(mv.qty_after)} {item['unit']}, "
                     f"value {sh.amount(mv.value_after)} {ctx.currency}")
-    for said in s.bins_words(ctx, plan.moves):  # only where bins hold the item: the bins stay as they are
+    for said in s.bins_words(ctx, plan.moves):  # the bins the goods go back into or leave, or outside bins
         sh.line("Bins", said)
     if not plan.lines:
         sh.line("Accounting destination", "No ledger posting")
@@ -197,7 +198,9 @@ def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    # the approval amount: the stock value the reversing entries post
+    posted = sum((line.debit for line in plan.lines), Decimal(0))
+    return Preview(card, token, needs=ApprovalNeeds(amount=posted))
 
 
 def cancellation_read_set(ctx: Ctx, inp: CancelStockMovement) -> list[tuple[str, str]]:
@@ -217,8 +220,8 @@ def commit_cancellation(ctx: Ctx, inp: CancelStockMovement, key: str) -> Result:
     for line in plan.lines:
         expected[line.account_id] = expected.get(line.account_id, ZERO) + line.debit - line.credit
     s.contribute(ctx, ("reversal", plan.voucher_type, vid, reversal_type, vid), expected)
-    for mv in plan.moves:
-        s._entry_id(ctx, mv, plan.date, reversal_type, vid)
+    for mv in plan.moves:  # each mirror undoes its original's move in the original's own bins
+        s.mirror_entry(ctx, mv, plan.date, reversal_type, vid)
     if plan.posting is not None:
         ledger.reverse(ctx, plan.posting["id"], plan.date)
     sh = Shown(ctx.currency)
@@ -245,4 +248,4 @@ def find_cancellation(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Cancel an opening stock, stock count, stock write-off or stock move at its original value.",
     CancelStockMovement, preview=preview_cancellation, commit=commit_cancellation, find_by_operation_key=find_cancellation,
-    read_set=cancellation_read_set, planned=None, amounts=("value",), moves_money=True)
+    read_set=cancellation_read_set, planned=None, amounts=("value",), moves_money=True, policy_class="ask")

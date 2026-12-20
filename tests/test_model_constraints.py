@@ -10,6 +10,8 @@ list, and on a listed one that is gone.
 """
 from __future__ import annotations
 
+import pytest
+
 import secrets
 
 from sqlalchemy import create_engine, text
@@ -52,6 +54,7 @@ def _constraint_defs(conn, tables: set[str]) -> dict[tuple[str, str], tuple[str,
     return {(r[0], r[1]): (r[2], r[3]) for r in rows if r[0] in tables}
 
 
+@pytest.mark.postgres_only(reason="migration history")
 def test_migrated_constraints_match_the_models():
     import erpclaw_sales  # noqa: F401  (every plugin's tables, as conftest does)
     from erpclaw_core import outbox  # noqa: F401

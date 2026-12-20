@@ -3,8 +3,8 @@
 `confirm_pick` records what the picker took: each line's picked quantity is its quantity to pick less what the owner
 says could not be picked, and the list becomes picked. Before it records anything it reads the stock again through
 stock's declared services, as a pick list is made: the free figure, the bins, the lots and the serials, each less
-what the other open and picked lists hold. A line whose stock is no longer there is refused as short now. Confirming
-moves no stock and posts nothing: the delivery that carries the pick does.
+what the other open and picked lists hold. A line in a quarantine bin is refused. A line whose stock is no longer
+there is refused as short now. Confirming moves no stock and posts nothing: the delivery that carries the pick does.
 
 Scans are checked, never stored: each scanned text must name, exactly as stored, something on the list. A package's
 barcode is the warehouse's own; a lot or serial number is one the list's items hold in its warehouse; an item's or a
@@ -18,6 +18,7 @@ leaves the list picked.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated
@@ -26,7 +27,7 @@ from pydantic import Field
 from sqlalchemy import select
 
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Service, ServiceModel, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import find_item
 from erpclaw_core.money import fmt_qty, to_decimal
@@ -34,8 +35,9 @@ from erpclaw_core.outcomes import committed_result
 from erpclaw_core.text import same_text
 
 from . import tables as t
-from .bins import UNASSIGNED, Quantity, _stock, _token
-from .picks import ZERO, _find_pick, _holding, _item_stock, _items, _warehouse_name
+from .bins import UNASSIGNED, Quantity, _stock
+from .picks import ZERO, _find_pick, _holding, _item_stock, _items, _quarantine_bins, _quarantine_refusal, \
+    _warehouse_name
 
 NOTHING_POSTS = "Nothing posts to the books: the delivery posts."
 
@@ -208,6 +210,9 @@ def _check_now(pick: dict, warehouse: dict, lines: list[dict], stocks: dict) -> 
     for iid, st in stocks.items():
         mine = [ln for ln in lines if ln["item_id"] == iid and ln["picked"] > 0]
         item = st.item
+        for bin_id, code, _qty in st.quarantined:
+            if any(ln["bin_id"] == bin_id for ln in mine):
+                raise _quarantine_refusal(code)
         total = sum((ln["picked"] for ln in mine), ZERO)
         if total > st.free:
             raise _short_now(pick, warehouse, item, st.free, total, "")
@@ -237,6 +242,7 @@ def _confirm_plan(ctx: Ctx, inp: ConfirmPick) -> ConfirmPlan:
     pick = _find_pick(ctx, inp.pick)
     _refuse_closed(pick, picked_ok=False)
     warehouse = {"id": pick["warehouse_id"], "name": _warehouse_name(ctx, pick["warehouse_id"])}
+    warehouse["quarantine_bins"] = _quarantine_bins(ctx, warehouse["id"])
     lines = _pick_lines(ctx, pick)
     items = _items(ctx, {ln["item_id"] for ln in lines})
     held = _holding(ctx, t.pick.c.warehouse_id == warehouse["id"], t.pick.c.id != pick["id"],
@@ -245,7 +251,8 @@ def _confirm_plan(ctx: Ctx, inp: ConfirmPick) -> ConfirmPlan:
     for ln in lines:
         st = stocks[ln["item_id"]]
         ln["item"], ln["qty"], ln["short"] = st.item, to_decimal(ln["to_pick"]), ZERO
-        ln["code"] = next((code for bin_id, code, _ in st.places if bin_id == ln["bin_id"]), UNASSIGNED)
+        codes = {bin_id: code for bin_id, code, _ in [*st.places, *st.quarantined]}
+        ln["code"] = codes.get(ln["bin_id"], UNASSIGNED)
         ln["lot_number"] = next((e[1] for e in st.lots if e[0] == ln["lot_id"]), None)
     lots = {e[0]: e[1] for st in stocks.values() for e in st.lots}
     scans = check_scans(ctx, pick, lines, items, lots, inp.scans)
@@ -300,7 +307,7 @@ def preview_confirm_pick(ctx: Ctx, inp: ConfirmPick) -> Preview:
         sh.line("Scans", "; ".join(plan.scans))
     sh.book(NOTHING_POSTS)
     card = sh.card()
-    return Preview(card, _token(card, plan.read_set))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True, default=str)))
 
 
 def read_set_confirm_pick(ctx: Ctx, inp: ConfirmPick) -> list[tuple[str, str]]:
@@ -332,7 +339,7 @@ CONFIRM_PICK = WriteContract(
     "stock and posts nothing: the delivery posts.",
     ConfirmPick, preview=preview_confirm_pick, commit=commit_confirm_pick,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="confirm_pick"),
-    read_set=read_set_confirm_pick, moves_money=False,
+    read_set=read_set_confirm_pick, moves_money=False, policy_class="routine",
     no_date_reason={"en": "confirming a pick moves no stock and posts nothing."}, amounts=())
 
 CONTRACTS = [CONFIRM_PICK]

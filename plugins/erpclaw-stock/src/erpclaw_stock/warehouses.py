@@ -7,7 +7,6 @@ and the value its heads hold. Nothing here posts.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from decimal import Decimal
 
@@ -16,10 +15,10 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.core_contracts import NOTHING_POSTED, say
 from erpclaw_core.declarations import AreaDecl, ToolPlace
-from erpclaw_core.masters import _match, normalise_name
+from erpclaw_core.masters import match, normalise_name
 from erpclaw_core.money import quantize
 
 from . import service as s
@@ -37,10 +36,6 @@ DECLARES = {
                    "change_warehouse": ToolPlace(area="stock_setup", place=20),
                    "list_warehouses": ToolPlace(area="stock_setup", place=30)},
 }
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -70,7 +65,7 @@ def _resolve_account(ctx: Ctx, said: str | None) -> dict | None:
     for row in rows:
         if row["number"] == text:
             return row
-    return _match(_stock_accounts(ctx), text, "account")
+    return match(_stock_accounts(ctx), text, "account")
 
 
 # --- add_warehouse -----------------------------------------------------
@@ -120,7 +115,7 @@ def preview_add_warehouse(ctx: Ctx, inp: AddWarehouse) -> Preview:
         sh.filled("account", filled, "only_one",
                   f"{filled}: you did not name an account, and it is the only inventory account.")
     sh.title("Add a warehouse")
-    return Preview(sh.card(), _token(name, account["id"], account["number"], default, filled))
+    return Preview(sh.card(), state_token(name, account["id"], account["number"], default, filled))
 
 
 def read_set_add_warehouse(ctx: Ctx, inp: AddWarehouse) -> list[tuple[str, str]]:
@@ -159,7 +154,7 @@ class ChangeWarehouse(Input):
 def _change_plan(ctx: Ctx, inp: ChangeWarehouse) -> tuple[dict, str | None, bool, dict | None]:
     """The warehouse row, the new name (None when unchanged), whether the
     default moves to it, and the old default (None when none or unchanged)."""
-    row = _match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    row = match(s.warehouses(ctx), inp.warehouse, "warehouse")
     new_name = None
     if inp.name is not None:
         cleaned = warehouse_name(inp.name)
@@ -195,7 +190,7 @@ def preview_change_warehouse(ctx: Ctx, inp: ChangeWarehouse) -> Preview:
             sh.line("Default", "no → yes")
     sh.book(NOTHING_POSTED)
     sh.title("Change a warehouse")
-    return Preview(sh.card(), _token(row["id"], row["name"], new_name, move_default,
+    return Preview(sh.card(), state_token(row["id"], row["name"], new_name, move_default,
                                      old_default["id"] if old_default else None))
 
 
@@ -267,7 +262,7 @@ ADD_WAREHOUSE = WriteContract(
     "Add a warehouse with its inventory account.",
     AddWarehouse, preview=preview_add_warehouse, commit=commit_add_warehouse,
     find_by_operation_key=_committed, read_set=read_set_add_warehouse,
-    moves_money=False, no_date_reason={"en": "adding a warehouse posts nothing."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "adding a warehouse posts nothing."},
     amounts=())
 
 CHANGE_WAREHOUSE = WriteContract(
@@ -275,7 +270,7 @@ CHANGE_WAREHOUSE = WriteContract(
     "Rename a warehouse or move the company's default to it.",
     ChangeWarehouse, preview=preview_change_warehouse, commit=commit_change_warehouse,
     find_by_operation_key=_committed, read_set=read_set_change_warehouse,
-    moves_money=False, no_date_reason={"en": "changing a warehouse posts nothing."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "changing a warehouse posts nothing."},
     amounts=())
 
 LIST_WAREHOUSES = Contract(

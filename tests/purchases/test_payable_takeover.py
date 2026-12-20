@@ -241,6 +241,7 @@ def test_taken_over_bill_is_paid_like_a_bill(engine):
     assert read["data"]["value"] == "0.00"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_guard_still_refuses_a_repoint_that_is_not_the_takeover(engine):
     owner = door.person(engine)
     cid = _company(engine)

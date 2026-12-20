@@ -3,6 +3,7 @@ lock is held, in CI, or when the run's database is its own (a separate clone's).
 from __future__ import annotations
 
 import os
+import pytest
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +23,7 @@ def _base() -> dict:
     return env
 
 
+@pytest.mark.postgres_only(reason="PostgreSQL advisory locks")
 def test_the_suite_refuses_the_shared_database_without_the_suite_lock():
     proc = _import_conftest(_base())
     assert proc.returncode != 0 and "suite lock" in proc.stderr, proc.stderr[-400:]
@@ -32,6 +34,7 @@ def test_the_suite_opens_it_with_the_suite_lock_held(tmp_path):
     assert _import_conftest(env).returncode == 0
 
 
+@pytest.mark.postgres_only(reason="PostgreSQL advisory locks")
 def test_another_lock_alone_is_not_the_suite_lock(tmp_path):
     env = {**_base(), "ERPCLAW_LOCKS_HELD": str(tmp_path / ".lock-model")}
     assert _import_conftest(env).returncode != 0

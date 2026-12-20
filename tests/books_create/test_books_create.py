@@ -13,6 +13,7 @@ from conftest import PG_URL, cli_urls
 from erpclaw_core import books_create
 from erpclaw_core import models as m
 from tests.support.books import picture
+import pytest
 
 
 def test_help_and_bad_arguments(capsys):
@@ -24,6 +25,7 @@ def test_help_and_bad_arguments(capsys):
     assert out == "" and "usage: erpclaw-books-create" in err
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_same_role_gate_refuses(other_database, monkeypatch, capsys):
     monkeypatch.setenv("ERPCLAW_DATABASE_URL", other_database)
     monkeypatch.setenv("ERPCLAW_MIGRATION_URL", other_database)
@@ -32,8 +34,10 @@ def test_same_role_gate_refuses(other_database, monkeypatch, capsys):
     assert out == "" and "different roles" in err and err.endswith("Nothing was changed.\n")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_create_on_empty_database_then_refuses_a_second_run(other_database, monkeypatch, capsys):
     from erpclaw_core.grants import privilege_differences
+    from erpclaw_core.plugins import REGISTRY
 
     role, password = f"erpclaw_rt_{random.token_hex(4)}", random.token_hex(16)
     admin = create_engine(PG_URL, isolation_level="AUTOCOMMIT", poolclass=NullPool)
@@ -54,6 +58,12 @@ def test_create_on_empty_database_then_refuses_a_second_run(other_database, monk
                 row = conn.execute(select(m.company.c.id, m.company.c.status)).one()
                 assert row.id == match.group(1) and row.status == "pending"
                 assert privilege_differences(conn, role) == []
+                recorded = {r["name"]: dict(r) for r in conn.execute(select(m.plugin_install)).mappings()}
+                assert set(recorded) == set(REGISTRY.order) - {"core"}
+                sales = REGISTRY.plugins["sales"]
+                assert recorded["sales"]["manifest_digest"] == sales.manifest.digest()
+                assert recorded["sales"]["artifact_digest"] == sales.artifact_digest
+                assert recorded["sales"]["status"] == "installed"
             assert books_create.main([]) == 1
             out, err = capsys.readouterr()
             assert out == "" and err == "These books already exist. Nothing was changed.\n"

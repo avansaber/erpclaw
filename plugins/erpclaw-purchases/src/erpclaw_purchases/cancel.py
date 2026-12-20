@@ -2,8 +2,7 @@
 
 `cancel_bill` posts the exact mirror of the bill's posting, closes its open
 payable and marks it cancelled; `delete_draft_bill` removes a draft and its
-lines. The mirror itself is posted by `bills.py` (the file the ledger guard
-already knows); this file holds the two new contracts only.
+lines. The mirror itself is posted by `bills.py`.
 """
 from __future__ import annotations
 
@@ -11,6 +10,7 @@ import datetime as dt
 import hashlib
 import json
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import Field
 from sqlalchemy import select
@@ -18,7 +18,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
 from erpclaw_core.db import Runtime
 from erpclaw_core.makers import ask_before_cancel
 from erpclaw_core.money import fmt, quantize, to_decimal
@@ -129,7 +129,9 @@ def preview_cancel(ctx: Ctx, inp: CancelBillInput) -> Preview:
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    # the approval amount: the cancelled bill's total in the books currency, as its Total line shows it
+    total = to_decimal(bill["total"] if home else (bill.get("functional_total") or bill["total"]))
+    return Preview(card, token, needs=ApprovalNeeds(amount=total))
 
 
 def read_set_cancel(ctx: Ctx, inp: CancelBillInput) -> list[tuple[str, str]]:
@@ -217,8 +219,28 @@ def _delete_result(ctx: Ctx, number: str, total: Decimal, bill_currency: str,
                   {"number": number}, [total_text], sh.amounts)
 
 
+class VoucherLineIdsIn(ServiceModel):
+    voucher_type: Literal["supplier_bill"]
+    voucher_id: str
+
+
+class VoucherLineIdsOut(ServiceModel):
+    line_ids: list[str]
+
+
+def voucher_line_ids(ctx: Ctx, inp: VoucherLineIdsIn) -> dict:
+    """Read the company's line IDs for one supplier bill."""
+    line = t.purchase_bill_line.c
+    ids = ctx.conn.execute(select(line.id).where(
+        line.company_id == ctx.company_id, line.bill_id == inp.voucher_id).order_by(line.id)).scalars().all()
+    return {"line_ids": ids}
+
+
+SERVICES = [Service("voucher_line_ids", "read", VoucherLineIdsIn, VoucherLineIdsOut, voucher_line_ids)]
+
+
 def commit_delete(ctx: Ctx, inp: DeleteDraftBillInput, key: str) -> Result:
-    bill, _supplier, _lines = _delete_bill(ctx, inp.bill)
+    bill, _supplier, lines = _delete_bill(ctx, inp.bill)
     number = bill["number"]
     total = to_decimal(bill["total"])
     bill_currency = bill.get("currency") or ctx.currency
@@ -227,7 +249,8 @@ def commit_delete(ctx: Ctx, inp: DeleteDraftBillInput, key: str) -> Result:
 
     try:
         call_service(ctx, "purchases", "tax.remove_unposted",
-                     {"voucher_type": "supplier_bill", "voucher_id": bill["id"]})
+                     {"voucher_type": "supplier_bill", "voucher_id": bill["id"],
+                      "voucher_line_ids": [line["id"] for line in lines]})
     except Refusal as exc:
         if exc.code != "plugin_not_enabled":
             raise
@@ -263,12 +286,12 @@ CANCEL_CONTRACT = WriteContract(
     "Cancel a submitted supplier bill by its number, reversing what it posted.",
     CancelBillInput, preview=preview_cancel, commit=commit_cancel,
     find_by_operation_key=cancel_by_key, read_set=read_set_cancel,
-    amounts=("total",), moves_money=True)
+    amounts=("total",), moves_money=True, policy_class="ask")
 
 DELETE_CONTRACT = WriteContract(
     DELETE_NAME, "purchases", "write",
     "Delete a draft supplier bill by its number.",
     DeleteDraftBillInput, preview=preview_delete, commit=commit_delete,
     find_by_operation_key=delete_by_key, read_set=read_set_delete,
-    amounts=("total",), moves_money=False,
+    amounts=("total",), moves_money=False, policy_class="deletion",
     no_date_reason={"en": "Deleting a draft posts nothing to the books."})

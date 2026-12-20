@@ -94,6 +94,7 @@ class Boundary:
         elif table == "stock_head": row = self.heads.get((q["item_id_1"],q["warehouse_id_1"]))
         elif table == "supplier_payable": return Rows(self.owed)
         elif table == "account_map": return Rows(["map-"+a for a in q["account_id_1"]])
+        elif table == "stock_default_bin": return Rows()  # no default bin: a line with no bin stays outside bins
         else: raise AssertionError((table,q))
         return Rows([] if row is None else [row])
 
@@ -118,7 +119,7 @@ def world(monkeypatch):
         return lines
     monkeypatch.setattr(ledger,"check_post",check)
     monkeypatch.setattr(g.integration,"system_of_record",lambda *a:("native",None))
-    monkeypatch.setattr(approvals,"_row_digest",lambda *a:"same")
+    monkeypatch.setattr(approvals,"row_digest",lambda *a:"same")
     monkeypatch.setattr(s,"fifo_groups",lambda ctx,item,wh:list(c.groups.get((item,wh),[])))
     authority = RecordedApproval(ctx, lambda: c.card, lambda: c.outcome)
     authority.wrap(monkeypatch, g, "commit_goods_received")
@@ -351,7 +352,7 @@ def test_commit_cannot_bypass_missing_public_contract_or_real_authority(world,mo
 
 def test_stale_or_whole_posting_refusal_precedes_number_and_effects(world,monkeypatch):
     prepare_commit(world,monkeypatch,request())
-    monkeypatch.setattr(approvals,"_row_digest",lambda *a:"changed")
+    monkeypatch.setattr(approvals,"row_digest",lambda *a:"changed")
     with pytest.raises(Refusal) as exc:g.commit_goods_received(world.ctx,request(),"operation")
     assert exc.value.code=="stale" and world.c.writes==[] and "number" not in world.c.events
     def reject(*a):raise Refusal("Invalid posting.","bad_posting")

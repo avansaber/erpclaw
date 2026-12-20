@@ -28,7 +28,7 @@ def _item(read: dict, name: str) -> dict:
 def test_checklist_and_close_with_sales_off(books, owner):
     ready_2026(books)
     with books.begin() as conn:  # each needs sales and none has postings in these books
-        for name in ("sales_documents", "payments", "warehouse"):
+        for name in ("pos", "shop_link", "sales_documents", "payments", "warehouse"):
             disable_plugin(conn, name)
     _approve(books, owner, "switch_off_plugin", {"plugin": "sales"})
     read = door.act(books, "run_year_end_checklist", {"year": 2026}, owner)

@@ -16,6 +16,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
+from conftest import file_books
+
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "stock"))
@@ -39,6 +41,7 @@ CASE = {"name": "bin runtime", "books": {
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return sf.Books(engine, CASE)
 
 
@@ -67,6 +70,7 @@ def _seeded(books):
         return {"bin": made["id"], "stock": row["id"]}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_insert_and_change_only_what_the_bin_services_write(books, rt):
     ids = _seeded(books)
     with rt.begin() as conn:
@@ -101,6 +105,7 @@ def test_runtime_may_insert_and_change_only_what_the_bin_services_write(books, r
             t.bin_stock.c.id == ids["stock"]), "permission denied")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_triggers_allow_only_the_named_changes(books):
     ids = _seeded(books)
     with books.engine.begin() as conn:
@@ -118,6 +123,7 @@ def test_owner_triggers_allow_only_the_named_changes(books):
             t.bin_stock.c.id == ids["stock"]), "stock_bin_stock: DELETE refused")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_holds_exactly_the_policy(books, rt, runtime_login):
     role = make_url(runtime_login).username
     with books.engine.connect() as conn:

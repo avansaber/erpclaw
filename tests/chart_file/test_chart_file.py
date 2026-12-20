@@ -12,6 +12,8 @@ from erpclaw_core import approvals, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.plugins import REGISTRY, call_service
+from conftest import file_books
+
 from erpclaw_core.setup import create_company
 
 import caller_plugin
@@ -36,6 +38,7 @@ def row(line, number, name, root, role=None, group=False, parent=None, frozen=Fa
 
 @pytest.fixture
 def company(engine):
+    engine = file_books(engine)
     return create_company(engine, f"Chart file co {new_id()[:8]}")
 
 

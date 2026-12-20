@@ -106,7 +106,8 @@ def world(monkeypatch):
     contract = WriteContract("pay_supplier", "core", "write", "Future resolved supplier payment", FutureInput,
         preview=p.preview_payment, commit=p.commit_payment, read_set=p.payment_read_set,
         find_by_operation_key=lambda ctx,key: None, amounts=("amount", "outstanding"), moves_money=True)
-    manifest = core_contracts.MANIFEST.model_copy(update={"contracts":{"pay_supplier":"write"}, "metrics":[], "uses":[]})
+    manifest = core_contracts.MANIFEST.model_copy(update={"contracts":{"pay_supplier":"write"}, "metrics":[], "uses":[],
+                                                          "approval_amounts":["pay_supplier"]})
     # Model this source candidate's distribution version without installing it.
     # Loader version parsing/constraints and Registry.fill remain real; the reused
     # interpreter's installed metadata is not evidence of a candidate install.

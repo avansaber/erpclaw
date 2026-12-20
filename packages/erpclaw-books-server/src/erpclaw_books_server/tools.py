@@ -16,7 +16,8 @@ from collections.abc import Callable
 from datetime import timedelta
 
 import anyio
-from erpclaw_core import approvals, common, door, plugins, principals
+from erpclaw_core import approvals, common, credentials, door, plugins, principals
+from erpclaw_core.catalogue import operation_label
 from erpclaw_core.db import read_only
 from erpclaw_core.plugins import REGISTRY
 from mcp.server.elicitation import elicit_url
@@ -35,6 +36,10 @@ log = logging.getLogger(__name__)
 STATUS_TOOL = "get_approval_status"
 #: The loader: loads one area of tools into the person's list.
 LOADER_TOOL = "load_tools"
+#: The chat program's own consent check, before each request to a model's provider: live, the route's consent
+#: card, or that the card waits for another person. It runs the consent gate's code, its answer holds no books
+#: data, and it is never offered to the model (it is in no tool list).
+CONSENT_CHECK_TOOL = "check_consent"
 #: A posted card of one of these actions changes the tools a person is offered.
 CHANGES_TOOLS = frozenset({"set_up_company", "switch_on_plugin", "switch_off_plugin"})
 SESSION_META_KEY = "ai.opencode/sessionID"
@@ -54,7 +59,7 @@ PersonResolver = Callable[[object], dict]
 
 def tool_title(name: str) -> str:
     """The action name with spaces and a first capital letter."""
-    words = name.replace("_", " ")
+    words = operation_label(name)
     return words[:1].upper() + words[1:]
 
 
@@ -342,8 +347,7 @@ def route_from_ctx(ctx) -> tuple[str | None, str | None]:
 def _books_mark(engine):
     """A cheap mark of what can change the offered list outside a call here:
     the record of each plugin (name and status) and whether the set-up is
-    done (the company status, as ``_consent_company`` reads it). None when
-    the books cannot be read."""
+    done (the company status). None when the books cannot be read."""
     from erpclaw_core import models as _m
     from sqlalchemy import select as _select
 
@@ -360,7 +364,12 @@ def _books_mark(engine):
                     _m.company.c.id == ctx.company_id)).scalar_one()
             except Exception:
                 status = None
-            return (status, plugins_mark)
+            live_consent = False
+            if status == "pending":
+                c = _m.hosted_books_consent
+                live_consent = conn.scalar(_select(_select(c.c.approval_id).where(
+                    c.c.company_id == ctx.company_id, c.c.status == "live").exists()))
+            return (status, plugins_mark, live_consent)
     except Exception:
         return None
 
@@ -374,26 +383,26 @@ def _list_digest(tools) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _consent_company(engine) -> tuple[str | None, bool]:
-    """The company id and whether its setup is done, for the consent check.
+def _consent_pending(engine, card_id: str) -> bool:
+    from erpclaw_core import models as m
+    from sqlalchemy import select
 
-    (None, False) when there is no company yet or its setup is still
-    pending: set-up and its refusals carry no books data and need no consent.
-    """
+    with read_only(engine) as conn:
+        return conn.scalar(select(m.approval.c.status).where(m.approval.c.id == card_id)) == "pending"
+
+
+def _consent_company(engine) -> str | None:
+    """The company id for the consent check, whether its setup is done or
+    still pending: the consent card may show before setup, so nothing goes
+    to a model's provider before the person approves. None when there is no
+    company yet."""
     from erpclaw_core import common
-    from erpclaw_core import models as _m
-    from sqlalchemy import select as _select
 
     try:
         with read_only(engine) as conn:
-            ctx = common.company_ctx(conn)
-            status = conn.execute(_select(_m.company.c.status).where(
-                _m.company.c.id == ctx.company_id)).scalar_one()
-            if status != "ready":
-                return None, False
-            return ctx.company_id, True
+            return common.company_ctx(conn).company_id
     except Exception:
-        return None, False
+        return None
 
 
 def _consent_card_result(engine, approval_id: str, digest: str, action: str,
@@ -467,6 +476,19 @@ def _propose_consent_sync(engine, route: dict, person: dict) -> dict:
 
 #: The one answer to a request that names no model on books that need a consent.
 ROUTE_UNKNOWN_TEXT = "The chat program did not name its model, so the books cannot answer."
+#: The gate's words to the model for a consent card the chat program could not show: the person gets the card
+#: from the chat program's own check, so the model gets no link and no page token.
+CONSENT_WAITS_YOU_TEXT = "The card is ready. It waits for the person's answer. Then ask for the status."
+
+
+def consent_live_result() -> dict:
+    """The consent check's answer when a live consent covers the route, or none is needed."""
+    return {"kind": "consent", "consent": "live"}
+
+
+def consent_waits_you_result(action: str) -> dict:
+    """The gate's answer to the model for a consent card that waits for this person: no link, no page token."""
+    return {"kind": "card_waits", "action": action, "waits_for": "you", "text": CONSENT_WAITS_YOU_TEXT}
 
 
 def route_unknown_result(action: str) -> dict:
@@ -558,6 +580,42 @@ def not_held(entries: list[dict]) -> list[dict]:
     fields = held.held_fields()
     return [held.without_fields(entry, fields.get(entry["function"]["name"]))
             for entry in entries if entry["function"]["name"] not in held_now]
+
+
+#: What a withheld reply still says of a card the person answered, by the outcome's kind: a saved change must not
+#: read as a plain read, or the model may make it again.
+WITHHELD_OUTCOMES = {
+    "posted": f"The change was saved. Do not make it again. {credentials.WITHHELD}",
+    "declined": f"The change was declined. {credentials.WITHHELD}",
+    "change_asked": f"The person asked for a change. {credentials.WITHHELD}",
+    "too_old": f"The card was too old. {credentials.WITHHELD}",
+}
+
+
+def withheld_result(result: CallToolResult) -> CallToolResult:
+    """The fixed reply in place of one that holds a key. Nothing of the held reply is kept: the outcome's kind is
+    taken from the fixed list above, and a reply of any other kind is a withheld read."""
+    try:
+        kind = json.loads(result.content[0].text).get("kind")
+    except (IndexError, AttributeError, ValueError):
+        kind = None
+    for known, words in WITHHELD_OUTCOMES.items():
+        if kind == known:
+            return ok_result({"kind": known, "text": words})
+    return ok_result({"kind": "read", "text": credentials.WITHHELD})
+
+
+def _reply_values(result: CallToolResult) -> dict:
+    """A tool reply with each text block's JSON decoded, so the check reads value by value."""
+    reply = result.model_dump(exclude_none=True)
+    for block in reply.get("content") or []:
+        try:
+            held_data = json.loads(block["text"])
+        except (KeyError, ValueError, RecursionError):
+            continue
+        if isinstance(held_data, (dict, list)):
+            block["text"] = held_data
+    return reply
 
 
 def failure_result(action: str, exc: BaseException) -> CallToolResult:
@@ -657,14 +715,19 @@ async def finish_answered(session, elicit_task: asyncio.Task, card: Card) -> Cal
 
 
 async def wait_with_elicitation(ctx, engine, settings: Settings, valid_for: timedelta,
-                                card: Card) -> CallToolResult:
+                                card: Card, *, link_in_result: bool = True) -> CallToolResult:
     """Ask the chat side to show the card's link, then wait for the first
     of: an answer on the page, the card too old, or the chat side saying
-    no or cancel. An accept only opens the link; the wait goes on."""
+    no or cancel. An accept only opens the link; the wait goes on. When the
+    chat side refuses the link request, the card waits with its link in the
+    result, or with none when ``link_in_result`` is off (the gate's consent
+    card, whose result goes to the model)."""
     session = ctx.session
     title = card.card.get("title") or card.action
-    message = f"{title}. Open the page to answer."
-    url = page_url(settings, card)
+    notice = door.serialize_reply({"message": f"{title}. Open the page to answer.", "url": page_url(settings, card)})
+    message, url = notice["message"], notice["url"]
+    if url != page_url(settings, card):
+        return ok_result({"kind": "refusal", "action": card.action, "code": "credential_refused", "text": url})
     elicit_task = asyncio.ensure_future(
         elicit_url(session, message=message, url=url, elicitation_id=card.elicitation_id))
     answered_task = asyncio.ensure_future(card.event.wait())
@@ -687,6 +750,8 @@ async def wait_with_elicitation(ctx, engine, settings: Settings, valid_for: time
                 except MCPError:
                     if card.outcome is not None:
                         return ok_result(card.outcome)
+                    if not link_in_result:
+                        return ok_result(consent_waits_you_result(card.action))
                     return ok_result(cards.card_waits_you(card.action, url))
                 if elicited.action == "accept":
                     continue
@@ -745,7 +810,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             rid = str(request_id)
         except Exception:
             return None
-        return (person_id, own_conv, rid)
+        return (person_id, own_conv, hashlib.sha256(rid.encode("utf-8", errors="surrogatepass")).digest())
 
     def sweep_calls(now) -> None:
         """Drop call results older than an hour; past the bound, drop the
@@ -774,6 +839,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                 if payload is None:
                     if not card.card.get("approvable", True):
                         return ok_result(cards.card_waits_another(card.action))
+                    if card.action == "consent_hosted_model":
+                        return ok_result(consent_waits_you_result(card.action))
                     return ok_result(cards.card_waits_you(card.action, page_url(settings, card)))
                 return ok_result(dict(payload))
             outcome = card.outcome if card.outcome is not None else entry.get("payload")
@@ -924,13 +991,14 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         return grew
 
     async def consent_gate(ctx, name: str, person: dict, conversation_id: str | None,
-                           own_conversation: str | None,
-                           owner_state: dict) -> tuple[CallToolResult, Card | None] | None:
+                           own_conversation: str | None, owner_state: dict, *,
+                           for_chat: bool = False) -> tuple[CallToolResult, Card | None] | None:
         """The consent check before any answer from real books, or None to go on.
 
-        Real books (no test or demo mark) whose set-up is done need a live
-        consent for the route of this request before any books data leaves,
-        for every tool, the status tool too. The route comes only from the
+        For hosted models, real books (no test or demo mark) need a live consent for the route
+        of this request before any books data leaves, for every tool, the
+        status tool too, also while the company's setup is pending (the
+        consent card may show before setup). The route comes only from the
         request data, never from the arguments. A request that names no
         route is refused (``route_unknown``): no consent card is made for it
         and no consent covers it. Otherwise the answer is the route's consent
@@ -941,8 +1009,11 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         on the page. A Yes on the page in this same call ends the gate with
         no result, so the call goes on with its own action at once; every
         other page answer ends the call with that answer's outcome. Else the
-        answer is ``card_waits`` at once: "you" with the link when this
-        person may approve it, else "another person" with no link.
+        answer is ``card_waits`` at once: "you" when this person may approve
+        it, else "another person". Neither holds a link for the model: the
+        person gets the card from the chat program's own check. The same code
+        answers that check (``for_chat``): there "you" holds the card's link,
+        for the chat program to give the person, never the model.
         """
         from erpclaw_core import hosted_consent
 
@@ -953,15 +1024,19 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         if marked:
             return None
         try:
-            company_id, ready = await anyio.to_thread.run_sync(_consent_company, engine)
+            company_id = await anyio.to_thread.run_sync(_consent_company, engine)
         except Exception as exc:
             return failure_result(name, exc), None
-        if not (ready and company_id):
+        if not company_id:
             return None
         provider, model = route_from_ctx(ctx)
-        route = hosted_consent.route_for_request(provider, model)
+        meta = getattr(ctx, "meta", None)
+        loopback = meta.get("erpclaw/keyless-loopback") if isinstance(meta, dict) else None
+        route = hosted_consent.route_for_request(provider, model, keyless_loopback=loopback)
         if hosted_consent.route_is_unknown(route):
             return ok_result(route_unknown_result(name)), None
+        if hosted_consent.is_local_ollama(route):
+            return None
         try:
             live, may_approve = await anyio.to_thread.run_sync(
                 _consent_state, engine, company_id, route, person)
@@ -985,6 +1060,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                 if live_again:
                     return None
             card = cards.waiting_consent_for(store, conversation_id, person.get("id"), route, utcnow())
+            if card is not None and not await anyio.to_thread.run_sync(_consent_pending, engine, card.card_id):
+                card = None
             if card is None:
                 try:
                     card_result = await anyio.to_thread.run_sync(
@@ -1001,11 +1078,14 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             if not may_approve:
                 return ok_result(cards.card_waits_another(card.action)), card
             if settings.link_request != "auto" or not can_show_link(ctx):
-                return ok_result(cards.card_waits_you(
-                    card.action, page_url(settings, card))), card
+                if for_chat:
+                    return ok_result(cards.card_waits_you(
+                        card.action, page_url(settings, card))), card
+                return ok_result(consent_waits_you_result(card.action)), card
             # Like any other card: ask the chat side to show the link and wait
             # for the answer on the page. The tool result holds no link.
-            result = await wait_with_elicitation(ctx, engine, settings, validity, card)
+            result = await wait_with_elicitation(ctx, engine, settings, validity, card,
+                                                 link_in_result=for_chat)
             if card.state == POSTED:
                 # The page said Yes: its answer committed the consent before
                 # the card woke this wait, so the call goes on with its own
@@ -1017,10 +1097,20 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             if acquired:
                 consent_lock.release()
 
-    async def run_owned_call(ctx, name: str, arguments: dict, person: dict, person_id: str,
-                             conversation_id: str | None, own_conversation: str | None,
-                             owner_state: dict) -> tuple[CallToolResult, Card | None]:
-        """One tools/call with a fresh call id: the behaviour as before."""
+    async def consent_check(ctx, person: dict, conversation_id: str | None,
+                            own_conversation: str | None) -> CallToolResult:
+        """The chat program's check before each request to a model's provider:
+        live, the route's consent card, or that it waits for another person.
+        The gate's own code with its own rules; the answer holds no books data
+        and goes to the chat program only."""
+        stopped = await consent_gate(ctx, CONSENT_CHECK_TOOL, person, conversation_id,
+                                     own_conversation, {"card": None}, for_chat=True)
+        await refresh_tools(ctx, person, str(person["id"]), CONSENT_CHECK_TOOL)
+        if stopped is None:
+            return ok_result(consent_live_result())
+        return stopped[0]
+
+    async def refresh_tools(ctx, person: dict, person_id: str, name: str) -> None:
         rights_changed = (person_id in seen_grants
                           and seen_grants[person_id] != person.get("grants_version"))
         if rights_changed:
@@ -1050,6 +1140,12 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             reason = "rights change"
         if reason is not None:
             await send_list_changed(ctx, person, reason)
+
+    async def run_owned_call(ctx, name: str, arguments: dict, person: dict, person_id: str,
+                             conversation_id: str | None, own_conversation: str | None,
+                             owner_state: dict) -> tuple[CallToolResult, Card | None]:
+        """One tools/call with a fresh call id: the behaviour as before."""
+        await refresh_tools(ctx, person, person_id, name)
         if name != STATUS_TOOL and settings.tools is not None and name not in settings.tools:
             try:
                 return ok_result(await nothing_fits_payload(engine, person, name, settings.tools)), None
@@ -1109,7 +1205,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             if acquired:
                 lock.release()
 
-    async def on_call_tool(ctx, params) -> CallToolResult:
+    async def call_tool(ctx, params) -> CallToolResult:
         name = params.name
         if name in held.held_tools():
             return held_result()
@@ -1117,6 +1213,11 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         if words is not None:
             return held_field_result(words)
         arguments = dict(params.arguments or {})
+        request_id = getattr(ctx, "request_id", None)
+        get_meta = getattr(ctx.meta, "get", None)
+        incoming_session = get_meta(SESSION_META_KEY) if callable(get_meta) else None
+        if any(isinstance(value, str) and credentials.check_typed(value) for value in (incoming_session, request_id)):
+            return ok_result({"kind": "refusal", "code": "credential_refused", "text": credentials.CREDENTIAL_REFUSED})
         conversation_id = conversation_id_from_meta(ctx.meta)
         try:
             person = resolve(ctx)
@@ -1124,7 +1225,14 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             return failure_result(name, exc)
         person_id = str(person.get("id"))
         own_conversation = conversation_key(conversation_id, person)
-        key = call_key(person_id, own_conversation, getattr(ctx, "request_id", None))
+        if name == CONSENT_CHECK_TOOL:
+            try:
+                return await consent_check(ctx, person, conversation_id, own_conversation)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return failure_result(name, exc)
+        key = call_key(person_id, own_conversation, request_id)
         if key is None:
             result, _card = await run_owned_call(
                 ctx, name, arguments, person, person_id, conversation_id,
@@ -1135,13 +1243,17 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             entry = calls.get(key)
             if entry is not None:
                 if entry["event"].is_set():
+                    if entry["name"] != "set_up_company" or name != "set_up_company":
+                        stopped = await consent_gate(ctx, name, person, conversation_id, own_conversation, {})
+                        if stopped is not None:
+                            return stopped[0]
                     return await replay_call(entry)
                 try:
                     await entry["event"].wait()
                 except asyncio.CancelledError:
                     raise
                 continue
-            entry = {"at": utcnow(), "event": asyncio.Event(),
+            entry = {"name": name, "at": utcnow(), "event": asyncio.Event(),
                      "card": None, "payload": None, "is_error": False}
             calls[key] = entry
             sweep_calls(utcnow())
@@ -1176,6 +1288,14 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             entry["event"].set()
             raise
 
+    async def on_call_tool(ctx, params) -> CallToolResult:
+        # Screen tool-call replies, including approval outcomes, replays and the loader.
+        with credentials.checked_logs(), door.screened_by_caller():
+            result = await call_tool(ctx, params)
+        if credentials.check(_reply_values(result)):
+            return withheld_result(result)
+        return result
+
     async def card_path(ctx, engine, settings: Settings, store: CardStore, validity: timedelta,
                         person: dict, conversation_id: str | None, result: dict,
                         _seen: dict | None = None) -> tuple[CallToolResult, Card]:
@@ -1192,5 +1312,13 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
     # The handshake knows no route (the chat program sends it with each tool
     # call), so on books without the test or demo mark no consent is live for
     # it, and the handshake text holds no books data (text.build).
-    return BooksServer("books", instructions=text.build(engine, loader=kept is not None),
+    with door.screened_by_caller():
+        instructions = text.build(engine, loader=kept is not None)
+    if credentials.check(instructions):
+        instructions = f"{credentials.WITHHELD} {text.TOOLS}"
+        if kept is not None:
+            instructions += f" {text.LOADER}"
+        if credentials.check(instructions):
+            instructions = credentials.WITHHELD
+    return BooksServer("books", instructions=instructions,
                        on_list_tools=on_list_tools, on_call_tool=on_call_tool)

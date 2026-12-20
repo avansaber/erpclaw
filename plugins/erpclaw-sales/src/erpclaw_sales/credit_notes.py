@@ -19,7 +19,8 @@ from sqlalchemy import select
 from erpclaw_core import dimensions, ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract, inline_refs,
+                                    planned_text, state_token)
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
@@ -34,7 +35,7 @@ from . import service as s
 from . import stock_sales as ss
 from . import tables as t
 
-from .invoices import (NO_TAX_NOTICE, Number, _invoice_rows, _label, _money, _period, _stock_books, _token)
+from .invoices import (NO_TAX_NOTICE, Number, _invoice_rows, _label, _money, _period, _stock_books)
 
 
 # ---------- create_credit_note ----------
@@ -69,7 +70,7 @@ class CreateCreditNote(Input):
         return self
 
 
-def _credit_plan(ctx: Ctx, inp: CreateCreditNote) -> ss.CreditPlan:
+def _credit_plan(ctx: Ctx, inp: CreateCreditNote, *, refunding: Decimal = Decimal(0)) -> ss.CreditPlan:
     """A credit note's plan with its tax overlaid: the stock plan, then each credited line's stored invoice
     taxes pro-rated (never recomputed). Untaxed stays the stock plan with empty tax; taxed carries the
     untaxed credit, the per-line and per-tax totals, the sales leg and the tax reads, checked as posted."""
@@ -79,7 +80,7 @@ def _credit_plan(ctx: Ctx, inp: CreateCreditNote) -> ss.CreditPlan:
     asked = None if inp.everything else [(find_item(ctx, li.item), to_decimal(li.quantity), li.line,
                                                  ss.named_fields(lot=li.lot, serial=li.serial))
                                         for li in inp.items]
-    plan = ss.plan_credit(ctx, inv, asked, inp.date or ctx.today)
+    plan = ss.plan_credit(ctx, inv, asked, inp.date or ctx.today, refunding=refunding)
     plan.tag_rows = [dimensions.validate(ctx, mapping)  # type: ignore[attr-defined]  (as below)
                      for mapping in ss.credit_tag_maps(ctx, plan)]
     numbered = ss.invoice_lines_numbered(ctx, inv)
@@ -95,7 +96,7 @@ def _credit_plan(ctx: Ctx, inp: CreateCreditNote) -> ss.CreditPlan:
     if not overlay.by_tax:
         return plan
     taxed_total = plan.total + overlay.excluded  # an included tax is inside plan.total, never added on top
-    owed = to_decimal(inv["outstanding"])
+    owed = to_decimal(inv["outstanding"]) + refunding
     if taxed_total > owed:
         raise Refusal(f"{inv['number']} owes {owed} now; a credit of {taxed_total} would leave money owed to "
                       "the customer, and a refund is not available.", "refund_not_available")
@@ -116,7 +117,10 @@ def _credit_plan(ctx: Ctx, inp: CreateCreditNote) -> ss.CreditPlan:
 
 
 def preview_credit_note(ctx: Ctx, inp: CreateCreditNote) -> Preview:
-    plan = _credit_plan(ctx, inp)
+    return credit_card(ctx, inp, _credit_plan(ctx, inp))
+
+
+def credit_card(ctx, inp, plan, *, refunding=False):
     inv, sh = plan.invoice, Shown(ctx.currency)
     status = inv["status"].replace("_", " ")
     owed = sh.amount(to_decimal(inv["outstanding"]))  # each figure recorded in the order the line reads it
@@ -157,10 +161,13 @@ def preview_credit_note(ctx: Ctx, inp: CreateCreditNote) -> Preview:
         sh.book(f"{item['name']} +{sh.amount(item['amount'])}")
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.total)}")
     _stock_books(sh, ctx, plan.stock_lines)
-    sh.book("The invoice is credited, not paid: no payment or refund is recorded.")
+    if refunding:
+        sh.book("The invoice is credited, and the named payment is refunded with it.")
+    else:
+        sh.book("The invoice is credited, not paid: no payment or refund is recorded.")
     link_words = pl.note(ctx, sh, [inv["number"]], "credited")
     sh.title("Create a credit note")
-    return Preview(sh.card(), _token(inv["id"], inv["status"], inv["outstanding"], plan.when, plan.total,
+    return Preview(sh.card(), state_token(inv["id"], inv["status"], inv["outstanding"], plan.when, plan.total,
                                      s.tax_on(ctx), *link_words,
                                      *[(c.invoice_line["id"], c.qty, c.amount,
                                         *[(p.voucher_id, p.stock_line, p.qty, p.cost) for p in c.parts])
@@ -168,7 +175,8 @@ def preview_credit_note(ctx: Ctx, inp: CreateCreditNote) -> Preview:
                                      *[(item["tax_id"], item["base"], item["amount"])
                                        for slot in plan.line_taxes for item in slot.taxes],
                                      *[f"{name}={row['id']}" for tag in plan.tag_rows
-                                       for name, row in sorted(tag.items())]))
+                                       for name, row in sorted(tag.items())]),
+                   needs=ApprovalNeeds(amount=plan.total))  # the credit total, taxed or untaxed, in books money
 
 
 def read_set_credit_note(ctx: Ctx, inp: CreateCreditNote) -> list[tuple[str, str]]:
@@ -189,7 +197,10 @@ def _credit_result(ctx: Ctx, cn: dict) -> Result:
 
 
 def commit_credit_note(ctx: Ctx, inp: CreateCreditNote, key: str) -> Result:
-    plan = _credit_plan(ctx, inp)
+    return write_credit_plan(ctx, _credit_plan(ctx, inp), key)
+
+
+def write_credit_plan(ctx, plan, key):
     r = s.credit_taxed(ctx, plan, key) if plan.by_tax else ss.credit(ctx, plan, key)
     pl.switch_off(ctx, [plan.invoice["number"]], "credited")
     return _credit_result(ctx, dict(ctx.conn.execute(select(t.credit_note).where(
@@ -209,6 +220,6 @@ CREATE_CREDIT_NOTE = WriteContract(
     CreateCreditNote, preview=preview_credit_note, commit=commit_credit_note,
     find_by_operation_key=credit_note_by_key, read_set=read_set_credit_note,
     amounts=("total", "outstanding"),
-    planned=None, moves_money=True)
+    planned=None, moves_money=True, policy_class="ask")
 
 CONTRACTS = [CREATE_CREDIT_NOTE]

@@ -16,7 +16,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs, planned_text
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, inline_refs, planned_text
 from erpclaw_core.declarations import AreaDecl, DocumentDecl, DueWork, ExportFile, PostingType, ToolPlace
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
@@ -78,15 +78,10 @@ from .invoices import (
     TAX_IGNORED_NOTICE,
     _label,
     _no_float,
-    _upper,
-    _MONTHS,
-    _display,
     _RATE_SHAPE,
-    _normalize_sent_rate,
     _rate_row_id,
     _rate_label,
     Number,
-    _token,
     _money,
     _card_net_discount_ccy,
     InvoiceItem,
@@ -193,10 +188,12 @@ _BASE_USES = (["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_
                "sales_quotes.reopen_estimate", "sales_documents.render_pdf?"]
               # optional: sales loads, and sells services, without the stock plugin (a stock item then gets the
               # planned reply)
-              + [f"stock.{name}?" for name in ("stock_on_hand", "choose_warehouse", "preview_issue", "issue",
+              + [f"stock.{name}?" for name in ("choose_warehouse", "preview_issue", "issue",
                                                 "preview_return", "return_in", "preview_reverse",
                                                 "reverse_movements")]
-              + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "currency.lookup_rate?", "currency.convert?",
+              + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "tax.rates_by_id?", "tax.stored_lines?",
+                 "tax.stored_lines_batch?", "tax.exempt_row?", "tax.choices_on?", "currency.lookup_rate?",
+                 "currency.convert?",
                  "bank.default_account?", "bank.unlink_voucher?",
                  "payments.preview_switch_off_link?", "payments.switch_off_link?", "payments.document_undone?", "payments.pay_link_note?",
                  "transactions.move_journals?"])
@@ -219,13 +216,19 @@ _BASE_CONTRACT_EFFECTS = {
     "list_due_reminders": "read", "send_due_reminders": "write",
     "send_payment_reminder": "write"}
 
+# The writes whose card states its approval amount in the books currency; the modules' own lists follow.
+APPROVAL_AMOUNTS = ["create_invoice", "submit_invoice", "cancel_invoice", "record_payment", "reverse_payment",
+                    "deliver_order", "create_credit_note", "apply_invoice_discount", "write_off_invoice",
+                    "refund_customer", "convert_estimate", "make_due_invoices", "request_deposit",
+                    "reverse_credit_note", "reverse_discount", "reverse_write_off", "reverse_refund"]
+
 # The declarations keys a module's DECLARES may give: the lists are joined, each entry once (an area by its key, a
 # document by its kind, a due-work kind by its service); the maps are merged, each name once.
 _LISTS = {"uses": None, "areas": "key", "documents": "kind", "due_work": "service", "attachment_types": None,
           "approval_amounts": None, "series": None, "voucher_types": None}
 _MAPS = ("tool_areas", "rights", "posting_types")
 _BASE_DECLARED = {"uses": _BASE_USES, "areas": AREAS, "documents": [], "due_work": DUE_WORK,
-                  "attachment_types": ATTACHMENT_TYPES, "approval_amounts": [], "series": SERIES,
+                  "attachment_types": ATTACHMENT_TYPES, "approval_amounts": APPROVAL_AMOUNTS, "series": SERIES,
                   "voucher_types": _BASE_VOUCHER_TYPES, "tool_areas": TOOL_AREAS, "rights": RIGHTS,
                   "posting_types": POSTING_TYPES}
 # The manifest's own type of each declared entry: a module may give it as any object with the same fields.
@@ -361,7 +364,8 @@ def _manifest(collected: dict) -> Manifest:
         # the daily timer's one read: recurring runs and payment reminders under the same name (the combined
         # due_work service; with no reminder due it answers exactly the recurring runs)
         services=[ServiceDecl(name=sv.name, effect=sv.effect) for sv in collected["services"]],
-        plugin_contract="plugin/5", tier="default", open_work="draft_invoices", areas=collected["areas"],
+        planned_areas=["planned.sales"],
+        plugin_contract="plugin/6", tier="default", open_work="draft_invoices", areas=collected["areas"],
         tool_areas=collected["tool_areas"], series=collected["series"], posting_types=collected["posting_types"], rights=collected["rights"],
         due_work=collected["due_work"], documents=collected["documents"],
         approval_amounts=collected["approval_amounts"],

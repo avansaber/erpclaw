@@ -238,5 +238,5 @@ UPDATE_EMAIL_SENDER = WriteContract(
     NAME, "email", "write", "Update the company's email sender settings, with the owner's approval.",
     UpdateEmailSender, preview=preview_sender, commit=commit_sender, find_by_operation_key=find_sender,
     read_set=sender_read_set,
-    moves_money=False, no_date_reason={"en": "Changing email settings posts nothing to the books."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Changing email settings posts nothing to the books."},
 )

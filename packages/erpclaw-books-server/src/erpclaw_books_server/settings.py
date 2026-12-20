@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from erpclaw_core import credentials
+
 
 class StartupRefused(Exception):
     """The server refuses to start. The message names the reason in one line."""
@@ -255,23 +257,33 @@ def open_token_file(port: int) -> Path:
 
 def mint_open_token() -> str:
     """A fresh open-mode token: 43 URL-safe characters of randomness."""
-    return secrets.token_urlsafe(32)
+    return credentials.fresh_token(lambda: secrets.token_urlsafe(32))
 
 
 def write_open_token(path: Path, token: str) -> None:
     """Write the token to its file, readable by this user only (0600).
 
-    The folder is made when missing. The mode is set after the write, so a
-    file left by an earlier start gets 0600 too.
+    The folder is made when missing. The token goes to a new owner-only temp
+    file beside the path, which is then renamed over it: a file or link
+    already at the path is replaced itself, never written through, and the
+    token is never in a wider-moded file.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, f"{token}\n".encode("ascii"))
-    finally:
-        os.close(fd)
-    os.chmod(path, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(f"{token}\n".encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def read_open_token(path: Path) -> str | None:

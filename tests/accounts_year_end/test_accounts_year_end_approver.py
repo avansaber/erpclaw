@@ -18,6 +18,7 @@ from erpclaw_core import administration, door
 from erpclaw_core import models as m
 
 from year_end_books import books, owner, period_statuses, ready_2026, year_row  # noqa: F401
+import pytest
 
 
 def _manager(books, name: str = "manager") -> dict:
@@ -52,6 +53,7 @@ def _close_rows(books, label: int) -> tuple:
         return close, created_by
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_approves_lock_periods_and_is_named(books, owner):
     manager = _manager(books)
     card = door.act(books, "lock_periods", {"through": "2025-12-31"}, owner)
@@ -71,6 +73,7 @@ def test_manager_approves_lock_periods_and_is_named(books, owner):
         assert approved_by == manager["id"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_approves_open_fiscal_year_and_is_named(books, owner):
     manager = _manager(books)
     card = door.act(books, "open_fiscal_year", {}, owner)
@@ -86,6 +89,7 @@ def test_manager_approves_open_fiscal_year_and_is_named(books, owner):
     assert "open_mode" not in json.loads(rows[0].detail)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_approves_close_year_and_closed_by_names_the_manager(books, owner):
     ready_2026(books)
     manager = _manager(books)
@@ -115,6 +119,7 @@ def test_owner_approving_names_the_owner(books, owner):
     assert rows[0].actor == "owner"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_principal_renamed_after_preparing_changes_nothing_for_a_lock(books, owner):
     manager = _manager(books)
     card = door.act(books, "lock_periods", {"through": "2025-12-31"}, owner)
@@ -128,6 +133,7 @@ def test_principal_renamed_after_preparing_changes_nothing_for_a_lock(books, own
     assert rows[0].actor == "head"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_principal_renamed_after_preparing_changes_nothing_for_a_close(books, owner):
     ready_2026(books)
     manager = _manager(books)

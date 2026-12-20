@@ -15,6 +15,7 @@ from erpclaw_core import setup
 from test_books_server_helpers import (Elicitation, Notes, asgi_json,
                                        build_open, make_settings, meta,
                                        newest_card, tool_payload, wait_for)
+import pytest
 
 SETUP_FIELDS = {"name": "Stark Manufacturing", "currency": "USD",
                 "fiscal_year_start_month": 1, "date_order": "MDY", "time_zone": "UTC"}
@@ -127,6 +128,7 @@ def test_set_up_company_notifies_and_new_list():
         eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_rights_change_notifies_before_next_result(engine):
     async def scenario():
         with engine.begin() as conn:

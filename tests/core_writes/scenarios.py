@@ -70,10 +70,44 @@ def switch_off_plugin(request, engine):
     return ({"plugin": "manufacturing"}, "")
 
 
-NO_MONEY_UPDATES = {"change_item": {"item": ("name",)}, "add_item": {"item": None}}
+def add_app(request, engine):
+    """A checked outside app staged for its card, signed with a key made for this run."""
+    import importlib.util
+    from pathlib import Path
+
+    from erpclaw_core import admission
+
+    tmp_path = request.getfixturevalue("tmp_path")
+    monkeypatch = request.getfixturevalue("monkeypatch")
+    wheels_path = Path(__file__).resolve().parent.parent / "admission" / "wheels.py"
+    spec = importlib.util.spec_from_file_location("admission_wheels", wheels_path)
+    wheels = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wheels)
+    staged, approved, staging = tmp_path / "staged", tmp_path / "approved", tmp_path / "staging"
+    for folder in (staged, approved, staging):
+        folder.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ERPCLAW_STAGED_APPS", str(staged))
+    monkeypatch.setenv("ERPCLAW_APPROVED_APPS", str(approved))
+    wheel = wheels.build_wheel(tmp_path / "scenario.whl")
+    statement, signature = wheels.sign_wheel(wheel, monkeypatch)
+    folder, record = admission.check_signature(wheel, statement, signature,
+                                               approved_apps=approved, staging_root=staging)
+    card = admission.check_manifest(folder, record, timeout=120)
+    candidate_id = admission.stage_candidate(folder, record, card, statement=statement,
+                                             signature=signature, staged_apps=staged,
+                                             trial=wheels.passed_trial(record))
+    return ({"candidate_id": candidate_id}, "Add the checked outside app.")
+
+
+NO_MONEY_UPDATES = {"change_item": {"item": ("name",)}, "add_item": {"item": None},
+                    "set_policy_limit": {"policy_limit": None}}
 def add_item(request, engine):
     return ({"name": "Maple Dowel", "price": "12.50", "unit": "each", "kind": "service"},
             "Add Maple Dowel at 12.50 each as a service item.")
+
+
+def set_policy_limit(request, engine):
+    return {"amount": "500.00"}, "Set my posting limit to 500.00."
 
 
 def consent_hosted_model(request, engine):
@@ -82,10 +116,49 @@ def consent_hosted_model(request, engine):
     return route_fields("muse", "muse", "muse-spark-1.3", "api.meta.ai"), ""
 
 
-NO_MONEY_SCENARIOS = {"consent_hosted_model": consent_hosted_model, "change_customer": change_customer, "change_supplier": change_supplier,
+def _feedback_on(engine):
+    """Feedback switched on by the owner's approved consent card."""
+    from erpclaw_core import approvals
+    from erpclaw_core.plugins import REGISTRY
+
+    card = approvals.propose(engine, REGISTRY.contracts["consent_feedback"], {})
+    done = approvals.approve(engine, card.approval_id, card.digest)
+    assert done.status == "committed", done
+
+
+def consent_feedback(request, engine):
+    return {}, "Switch on feedback."
+
+
+def give_feedback(request, engine):
+    _feedback_on(engine)
+    return {"answer": "The invoice card was easy to read."}, "Save my feedback: the invoice card was easy to read."
+
+
+def withdraw_feedback_consent(request, engine):
+    _feedback_on(engine)
+    return {}, "Switch off feedback."
+
+
+def withdraw_hosted_consent(request, engine):
+    """A live consent for the Muse route, approved first; the card withdraws it."""
+    from erpclaw_core import approvals
+    from erpclaw_core.plugins import REGISTRY
+
+    args, _ = consent_hosted_model(request, engine)
+    card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], args)
+    assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
+    return {"provider": "muse", "model": "muse-spark-1.3"}, ""
+
+
+NO_MONEY_SCENARIOS = {"consent_hosted_model": consent_hosted_model, "withdraw_hosted_consent": withdraw_hosted_consent,
+                      "consent_feedback": consent_feedback, "give_feedback": give_feedback,
+                      "withdraw_feedback_consent": withdraw_feedback_consent,
+                      "change_customer": change_customer, "change_supplier": change_supplier,
                       "change_item": change_item, "add_customer": add_customer, "add_supplier": add_supplier, "add_cash_account": add_cash_account,
                       "set_up_company": set_up_company, "resend_message": resend_message,
-                      "switch_on_plugin": switch_on_plugin, "switch_off_plugin": switch_off_plugin, "add_item": add_item}
+                      "switch_on_plugin": switch_on_plugin, "switch_off_plugin": switch_off_plugin, "add_app": add_app, "add_item": add_item,
+                      "set_policy_limit": set_policy_limit}
 
 
 def record_opening_position(request, engine):

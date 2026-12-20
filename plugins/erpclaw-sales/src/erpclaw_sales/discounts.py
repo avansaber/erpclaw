@@ -12,7 +12,6 @@ path writes a posting, never an edit.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -24,7 +23,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import MoneyError, fmt, fmt_qty, quantize, to_amount, to_decimal
 
@@ -51,10 +50,6 @@ Percent = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, de
 
 # A fixed discount as the model sends it: exact decimal text (or a whole number), never a float.
 DiscountText = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, decimal_places=4)]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -266,8 +261,9 @@ def preview_discount(ctx: Ctx, inp: ApplyInvoiceDiscount) -> Preview:
     sh.book(f"Discounts Given +{sh.amount(plan.discount)}")
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.discount)}")
     sh.title("Grant an invoice discount")
-    return Preview(sh.card(), _token(plan.invoice["id"], plan.invoice["status"], plan.invoice["outstanding"],
-                                     plan.when, plan.discount, plan.percent, inp.reason, *link_words))
+    return Preview(sh.card(), state_token(plan.invoice["id"], plan.invoice["status"], plan.invoice["outstanding"],
+                                     plan.when, plan.discount, plan.percent, inp.reason, *link_words),
+                   needs=ApprovalNeeds(amount=plan.discount))
 
 
 def read_set_discount(ctx: Ctx, inp: ApplyInvoiceDiscount) -> list[tuple[str, str]]:
@@ -310,4 +306,4 @@ CONTRACT = WriteContract(
     "Grant an invoice discount after it was submitted, as a percent or a fixed amount.",
     ApplyInvoiceDiscount, preview=preview_discount, commit=commit_discount,
     find_by_operation_key=discount_by_key, read_set=read_set_discount,
-    amounts=("amount", "outstanding"), moves_money=True)
+    amounts=("amount", "outstanding"), moves_money=True, policy_class="ask")

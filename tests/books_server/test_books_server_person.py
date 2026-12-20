@@ -19,6 +19,7 @@ from erpclaw_core import models as m
 from test_books_server_helpers import (INVOICE, Elicitation, build_open,
                                        latest_approval, meta, pictures,
                                        tool_payload)
+import pytest
 
 
 def _clerk(engine):
@@ -28,6 +29,7 @@ def _clerk(engine):
     return door.person(engine, "clerk")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_person_without_approve_right_waits_for_another(engine):
     async def scenario():
         clerk = _clerk(engine)

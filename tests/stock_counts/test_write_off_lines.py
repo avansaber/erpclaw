@@ -219,7 +219,7 @@ def world(monkeypatch):
     def no_map(*args): raise AssertionError("No external mapping should be requested")
     monkeypatch.setattr(o.integration, "account_codes", no_map)
     monkeypatch.setattr(REGISTRY, "contract_plugin", {o.NAME: "stock"})
-    monkeypatch.setattr(approvals, "_row_digest", lambda *a: "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda *a: "digest")
     authority = RecordedApproval(ctx, lambda: SimpleNamespace(status=conn.card_status,
                                                               contract=conn.card_contract, company_id="co"),
                                  lambda: conn.outcome)

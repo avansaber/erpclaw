@@ -22,6 +22,7 @@ def _tables():
     drop_tables()
 
 
+@pytest.mark.postgres_only("migration history")
 def test_restore_then_branch_upgrade_keeps_rows_and_adds_tables(engine, tmp_path, pg_new):
     from erpclaw_core import backup_reflect as br, restore_upgrade as ru
     from pay_support import TABLES, upgrade_payments
@@ -52,6 +53,7 @@ def test_restore_then_branch_upgrade_keeps_rows_and_adds_tables(engine, tmp_path
     assert snapshot(engine) == before
 
 
+@pytest.mark.postgres_only("migration history")
 def test_empty_books_upgrade_to_branch_head(engine, tmp_path, pg_new):
     from erpclaw_core import backup_reflect as br, restore_upgrade as ru
     from erpclaw_core import setup

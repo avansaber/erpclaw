@@ -103,6 +103,7 @@ def test_submitted_bill_keeps_posting_and_open_payable(books):
     assert item["outstanding"] == Decimal("300.00")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_submitted_bill_cannot_become_cancelled(books):
     """Closed: a raw cancel without the mirror is still refused, and the
     proper cancel through the door marks the bill cancelled."""
@@ -119,6 +120,7 @@ def test_submitted_bill_cannot_become_cancelled(books):
     assert _bill(eng, bill["number"])["status"] == "cancelled"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_draft_bill_cannot_be_removed(books):
     """Closed: a draft's lines and the draft delete, while a submitted
     bill's lines still refuse every delete."""
@@ -149,6 +151,7 @@ def test_draft_bill_cannot_be_removed(books):
                 t.purchase_bill_line.c.id == kept["id"]))
 
 
+@pytest.mark.postgres_only("migration history")
 def test_bill_reversal_voucher_is_refused(books):
     """Closed: `supplier_bill:reversal` is admitted by the
     payable-source rule in core and by the database backstop."""

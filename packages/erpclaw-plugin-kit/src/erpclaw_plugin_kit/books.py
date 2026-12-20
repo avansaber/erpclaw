@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 URL_ENV = "ERPCLAW_PG_TEST_URL"
@@ -30,7 +31,10 @@ def check_test_database(url: str) -> None:
     """Refuse a database whose name does not end in `_test`, before anything is dropped."""
     try:
         parts = urlparse(url)
-        database = parts.path.lstrip("/").split("/", 1)[0] if parts.path else ""
+        if parts.scheme == "sqlite":
+            database = Path(parts.path).stem
+        else:
+            database = parts.path.lstrip("/").split("/", 1)[0] if parts.path else ""
         query = parse_qs(parts.query, keep_blank_values=True)
         overrides = {k.lower() for k in query} & OVERRIDES
     except Exception:  # noqa: BLE001 (an unparsable URL refuses, like a wrong name)
@@ -43,38 +47,46 @@ def check_test_database(url: str) -> None:
 def _drop_everything(engine) -> None:
     """Every table and view of the database, the migration version table, and the
     engine's trigger functions: the same empty database the test support leaves."""
+    from erpclaw_core import dialect
+
     with engine.begin() as conn:
-        tables = conn.exec_driver_sql(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()").scalars().all()
-        if tables:
-            quoted = ", ".join('"' + t.replace('"', '""') + '"' for t in tables)
-            conn.exec_driver_sql(f"DROP TABLE {quoted} CASCADE")
-        views = conn.exec_driver_sql(
-            "SELECT viewname FROM pg_views WHERE schemaname = current_schema()").scalars().all()
-        if views:
-            quoted = ", ".join('"' + v.replace('"', '""') + '"' for v in views)
-            conn.exec_driver_sql(f"DROP VIEW {quoted} CASCADE")
-        conn.exec_driver_sql("DROP TABLE IF EXISTS alembic_version")
-        for name in conn.exec_driver_sql(
-                "SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-                "WHERE n.nspname = current_schema() AND p.proname LIKE 'erpclaw%%'").scalars().all():
-            conn.exec_driver_sql(f'DROP FUNCTION IF EXISTS "{name.replace(chr(34), chr(34) * 2)}" CASCADE')
+        dialect.drop_user_objects(conn)
+
+
+def make_company(engine, name: str) -> None:
+    """A made-up company on a kit run's empty database, with the app under test switched on.
+
+    New books record an app of another publisher switched off. A kit run stands for books whose owner
+    switched it on, so that its cards can be played. A country pack stays off until its own setup.
+    """
+    from erpclaw_core.manifest import PUBLISHER
+    from erpclaw_core.plugins import REGISTRY, enable_plugin
+    from erpclaw_core.setup import create_company
+
+    create_company(engine, name)
+    with engine.begin() as conn:
+        off = {n for n, status in conn.exec_driver_sql("SELECT name, status FROM plugin_install").all()
+               if status == "disabled"}
+        for n in REGISTRY.order:  # dependencies first
+            p = REGISTRY.plugins[n]
+            if n in off and p.manifest.publisher != PUBLISHER and p.kind != "country-pack":
+                enable_plugin(conn, n)
 
 
 def fresh_books(url: str):
     """Fresh made-up books on a `_test` database: dropped, one company, marked demo."""
+    from erpclaw_core import dialect
     from erpclaw_core.db import make_engine, mark_demo
-    from erpclaw_core.setup import create_company
 
     check_test_database(url)
-    engine = make_engine(url)
+    engine = make_engine(url, create=True)
     try:
         with engine.connect() as conn:
-            actual = conn.exec_driver_sql("SELECT current_database()").scalar()
+            actual = dialect.database_name(conn)
         if not actual.endswith("_test"):
             raise ValueError(f"connected to {actual!r}, not a *_test database")
         _drop_everything(engine)
-        create_company(engine, "Kit Books")
+        make_company(engine, "Kit Books")
         mark_demo(engine)
     except BaseException:
         engine.dispose()

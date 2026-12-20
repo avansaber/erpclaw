@@ -48,12 +48,12 @@ def _canonical_company_id(company_id: str) -> bool:
 
 def company_password(company_id: str, *, _runner=None) -> str | None:
     """Resolve one company's secret without exposing subprocess output or errors."""
+    if isinstance(company_id, str):
+        company_id = str.__str__(company_id)
     if not _canonical_company_id(company_id):
         return None
-    secret = os.environ.get("ERPCLAW_SMTP_PASSWORD_" + company_id.replace("-", "_"))
-    if secret is not None:
-        return secret
-    return read_secret("smtp_password", company_id, consumer="email", _runner=_runner)
+    return read_secret("smtp_password", company_id, consumer="email", prefer_smtp_environment=True,
+                       _runner=_runner)
 
 
 # The host and user a password belongs to. An environment password cannot be
@@ -351,20 +351,18 @@ def _store_binding_item(company_id: str) -> str:
 
 
 def _usable_store():
-    """The system secret store, or None where this OS has none.
+    """The system secret store for binding records, or None where this OS has none.
 
     The binding is machine state, not a secret the owner manages: it is read and
-    written at send time with no principal, so it bypasses the permission-checked
-    helpers of core.secrets and uses the store directly, beside the password.
-    Where the OS has no store, the files under the data folder hold the binding.
+    written at send time with no principal, beside the password. Core hands out
+    a handle for the executing email company's records only, inside an email
+    callback; a call from anywhere else fails closed. Where the OS has no store,
+    the files under the data folder hold the binding.
     """
     try:
-        store = core_secrets._platform_store()
+        return core_secrets.binding_store()
     except Exception:
         raise _BindingUnusable from None
-    if isinstance(store, core_secrets._UnavailableStore):
-        return None
-    return store
 
 
 def _parse_stored_key(value) -> bytes:

@@ -29,6 +29,7 @@ from erpclaw_sales.attachments import MAX_MAIL_BYTES, fmt_size
 from test_email_smtp_connector import MSG, call  # noqa: F401 (the fake server below)
 from test_email_smtp_connector import certificates, smtp_server  # noqa: F401 (fixtures, registered by import)
 from file_samples import PDF, PNG
+from conftest import PG_URL
 
 MI = 1024 * 1024
 
@@ -80,7 +81,7 @@ def _outbox_parts(eng, number):
 
 
 def _deliver(eng, monkeypatch):
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     return outbox.deliver_pending(eng)
 
 

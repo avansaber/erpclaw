@@ -8,15 +8,17 @@ from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field
 
+from erpclaw_core import plugins
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result
 from erpclaw_core.core_contracts import MetricPeriod
 from erpclaw_core.declarations import Report
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, Source
-from erpclaw_core.plugins import REGISTRY, Plugin, enabled_plugins
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
+from erpclaw_core.plugins import Plugin
 
 from . import builders
 from . import shared
+from .sums_service import SERVICES
 
 
 def _lower_root(v):
@@ -44,6 +46,8 @@ class GetReport(Input):
         "A customer name the report is limited to."))
     supplier: str | None = Field(default=None, description=(
         "A supplier name the report is limited to."))
+    project: str | None = Field(default=None, min_length=1, max_length=40, description=(
+        "Project name or number for project_job_cost. Leave empty for all open projects."))
     order: str | None = Field(default=None, max_length=30, description=(
         "The purchase order a report is limited to."))
     requester: str | None = Field(default=None, max_length=120, description=(
@@ -74,11 +78,11 @@ REPORT_LABELS = {
 }
 
 
-def _registry_reports() -> dict:
-    """Each declared report as (its owner, its Report), from the registry."""
+def _registry_reports() -> dict[str, tuple[str, Report]]:
+    """Each declared report as (its owner, its Report), in loaded app order."""
     out = {}
-    for name, plugin in REGISTRY.plugins.items():
-        for report in getattr(plugin, "reports", None) or []:
+    for name in plugins.loaded_order():
+        for report in plugins.reports_of(name):
             out.setdefault(report.name, (name, report))
     return out
 
@@ -96,16 +100,17 @@ def run_report(ctx: Ctx, inp: GetReport) -> Result:
     if inp.period is not None:
         shared.resolve_period(ctx, inp)
     reports = _registry_reports()
-    enabled = enabled_plugins(ctx.conn)
     found = reports.get(inp.report)
     if found is None:
+        owners = dict.fromkeys(owner for owner, _ in reports.values())
+        enabled = {owner for owner in owners if plugins.is_enabled(ctx.conn, owner)}
         names = sorted(name for name, (owner, _) in reports.items() if owner in enabled)
         raise Refusal(
             f"ERPClaw has no report called {inp.report}. The reports are: {', '.join(names)}. "
             "Nothing was changed.", "report_unknown")
     owner, report = found
-    if owner not in enabled:
-        raise Refusal(f"The {owner} plugin is not enabled in these books.", "plugin_not_enabled",
+    if not plugins.is_enabled(ctx.conn, owner):
+        raise Refusal(f"The {owner} app is not enabled in these books.", "plugin_not_enabled",
                       plugin=owner)
     if inp.basis == "cash" and inp.report != CASH_REPORT:
         raise Refusal(f"{inp.report} is on the accrual basis only; the cash basis is for {CASH_REPORT}. "
@@ -137,16 +142,15 @@ MANIFEST = Manifest(
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     uses=["sales.open_invoices?", "sales.income_by_customer?",
-          "sales.voucher_numbers?", "purchases.voucher_numbers?", "purchases.supplier_credits?",
-          "stock.voucher_numbers?",
-          "expenses.voucher_numbers?", "journal.voucher_numbers?", "tax.voucher_numbers?",
-          "transfer.voucher_numbers?", "transactions.voucher_numbers?",
+          "purchases.supplier_credits?",
+          "*.voucher_numbers?",
           "sales.paid_on_invoices?", "stock.landed_costs_of_bill?"],
-    plugin_contract="plugin/5", tier="default",
+    plugin_contract="plugin/6", tier="default",
     reports=sorted(REPORTS),
+    services=[ServiceDecl(name=service.name, effect=service.effect) for service in SERVICES],
 )
 PLUGIN = Plugin(
-    manifest=MANIFEST, kind="business-module", contracts=[GET_REPORT],
+    manifest=MANIFEST, kind="business-module", contracts=[GET_REPORT], services=SERVICES,
     reports=[Report(name, REPORTS[name].TITLE, REPORTS[name].build) for name in sorted(REPORTS)],
     title="Reports", adds="Profit, balance sheet, cash flow and other reports over these books.", sends="",
 )

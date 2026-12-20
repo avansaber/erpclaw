@@ -10,7 +10,7 @@ from sqlalchemy import MetaData, create_engine, inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
-from conftest import PG_URL, drop_everything
+from conftest import IS_SQLITE_RUN, PG_URL, drop_everything
 from erpclaw_core import backup as bk, files
 from erpclaw_core.db import OWNER_MARK, make_engine
 from erpclaw_core.migrate import upgrade
@@ -88,6 +88,9 @@ def nothing_published(target: bk.NewPostgresDatabase) -> None:
 
 
 def drop_made() -> None:
+    if IS_SQLITE_RUN:  # no PostgreSQL restore databases are made on a file books run
+        _MADE.clear()
+        return
     admin = create_engine(ADMIN, isolation_level="AUTOCOMMIT", poolclass=NullPool)
     try:
         with admin.connect() as c:
@@ -277,3 +280,69 @@ def _hold_chart_numbers(conn) -> None:
                            "ON p.company_id = c.id AND p.number = :parent WHERE NOT EXISTS (SELECT 1 FROM account a "
                            "WHERE a.company_id = c.id AND a.number = :number)").bindparams(
                                number=number, name=name, root=root, parent=parent, side=side))
+
+
+UPGRADE_AUDIT_ACTIONS = ("currency_not_added", "currency_kept")  # the ISO currency revision's own audit rows
+
+
+def _iso_currency_revision():
+    import importlib.util
+
+    from erpclaw_core.migrate import CORE_VERSIONS
+
+    [path] = sorted(CORE_VERSIONS.glob("*_iso_currency_rows.py"))
+    spec = importlib.util.spec_from_file_location("iso_currency_rows_revision", path)
+    revision = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(revision)
+    return revision
+
+
+def assert_currency_rows_upgraded(after_rows: list[dict], before_rows: list[dict], audit_rows: list[dict] = ()) -> None:
+    """At head the currency rows are the ISO currency revision's (ISO 4217's names and codes), and every code the books
+    held before keeps its minor units, so no stored amount changes its scale. The 0028 seed's own names do not survive.
+    Two differences by book are the revision's own, each with its audit row (audit_rows: the restored audit log): a
+    code of ISO's list that a scale check of these books does not accept is not added (currency_not_added), and CNH or
+    ZIG is kept where a row of the books names it (currency_kept). With no such audit row, every ISO code is there and
+    neither CNH nor ZIG is."""
+    import json
+
+    revision = _iso_currency_revision()
+    iso = {code: (name, units) for code, name, units in revision.CURRENCIES}
+    not_added, kept = set(), set()
+    for row in audit_rows:
+        if row.get("actor") == "upgrade" and row.get("action") == "currency_not_added":
+            not_added |= set(json.loads(row["detail"])["codes"])
+        elif row.get("actor") == "upgrade" and row.get("action") == "currency_kept":
+            kept.add(json.loads(row["detail"])["code"])
+    assert not_added <= set(iso) - {r["code"] for r in before_rows}, ("codes not added", sorted(not_added))
+    assert kept <= set(revision.NOT_ISO), ("codes kept", sorted(kept))
+    before = {row["code"]: (row["name"], row["minor_units"]) for row in before_rows}
+    expected = {code: v for code, v in iso.items() if code not in not_added} | {code: before[code] for code in kept}
+    after = {row["code"]: (row["name"], row["minor_units"]) for row in after_rows}
+    assert after == expected, ("currency", sorted(set(after.items()) ^ set(expected.items()))[:12])
+    for row in before_rows:
+        if row["code"] not in revision.NOT_ISO:
+            assert after[row["code"]][1] == row["minor_units"], row["code"]
+
+
+def assert_audit_kept_with_upgrade_rows(after_rows: list[dict], before_rows: list[dict]) -> None:
+    """Every audit row of the books survives byte for byte, and the only rows the upgrade adds are the ISO currency
+    revision's own (actor upgrade, currency_not_added or currency_kept), one for each company and key."""
+    from collections import Counter
+
+    columns = sorted(before_rows[0]) if before_rows else None  # the backup's columns; head may add more
+
+    def key(row):
+        return tuple((k, str(row[k])) for k in (columns or sorted(row)))
+
+    left = Counter(map(key, before_rows))
+    added = []
+    for row in after_rows:
+        if left[key(row)]:
+            left[key(row)] -= 1
+        else:
+            added.append(row)
+    assert not +left, "audit_log: a row of the books did not survive"
+    assert all(r["actor"] == "upgrade" and r["action"] in UPGRADE_AUDIT_ACTIONS for r in added), (
+        "audit_log", sorted((r["actor"], r["action"]) for r in added))
+    assert len({(r["company_id"], r["id"]) for r in added}) == len(added), "audit_log: a repeated upgrade row"

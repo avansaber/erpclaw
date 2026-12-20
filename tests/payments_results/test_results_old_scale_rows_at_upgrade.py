@@ -62,6 +62,7 @@ def _words(what: str, object_id: str, currency: str) -> str:
             f"hand, then close this row with {CLOSE} for {object_id}.")
 
 
+@pytest.mark.postgres_only("migration history")
 def test_old_scale_rows_are_closed_with_words_and_never_post(books, monkeypatch):
     """Stripe rows staged at the old scale: a TWD payment with its fee, an ISK refund, a UGX payout, an MGA payment
     and a TWD dispute opened. The upgrade closes each, and holds it with words; a TWD payment already posted, a USD

@@ -15,7 +15,7 @@ MANIFEST = Manifest(
                "merge_accounts": "write", "list_account_history": "read"}, calls=[],
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
-    plugin_contract="plugin/5", tier="default",
+    plugin_contract="plugin/6", tier="default",
     tool_areas={"add_account": ToolPlace(area="ledger", place=20),
                 "change_account": ToolPlace(area="ledger", place=25),
                 "list_accounts": ToolPlace(area="ledger", place=30),

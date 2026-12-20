@@ -160,7 +160,8 @@ def register(w,monkeypatch):
     contract=WriteContract(r.NAME,"core","write","Future resolved reversal",FutureInput,preview=r.preview_reversal,
         commit=r.commit_reversal,read_set=r.reversal_read_set,find_by_operation_key=r.find_reversal_by_key,
         amounts=("amount","reopened"),moves_money=True)
-    manifest=core_contracts.MANIFEST.model_copy(update={"contracts":{r.NAME:"write"},"metrics":[],"uses":[]})
+    manifest=core_contracts.MANIFEST.model_copy(update={"contracts":{r.NAME:"write"},"metrics":[],"uses":[],
+                                                        "approval_amounts":[r.NAME]})
     candidate_version=manifest.version;installed=plugins.version
     def version(name): return candidate_version if name=="erpclaw-core" else installed(name)
     monkeypatch.setattr(plugins,"version",version);monkeypatch.setattr(approvals,"version",version)

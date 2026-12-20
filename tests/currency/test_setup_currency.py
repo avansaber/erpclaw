@@ -12,7 +12,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.money import MINOR_UNITS, MoneyError, to_amount
 
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 
 
 def _new_pending():
@@ -178,7 +178,9 @@ def test_usd_three_places_still_refused_at_database_level():
                        credit=Decimal("0.00"), currency="USD", rate=Decimal("1"),
                        functional_currency="USD", functional_debit=Decimal("1.001"),
                        functional_credit=Decimal("0.00"), kind="measured", dimension_set_id=None)
-            with pytest.raises(IntegrityError, match="ck_entry_functional_debit_scale"):
+            # File books meet the same-currency consistency check first; both refuse the row.
+            match = "ck_entry_functional_v31" if IS_SQLITE_RUN else "ck_entry_functional_debit_scale"
+            with pytest.raises(IntegrityError, match=match):
                 with conn.begin_nested():
                     conn.execute(m.ledger_entry.insert().values(**bad))
             conn.rollback()

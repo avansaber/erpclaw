@@ -32,3 +32,8 @@ def _reversal_dates(ctx: Ctx, voucher_type: str) -> dict[str, date]:
 def _stood_at(reversals: dict[str, date], voucher_id: str, hi: date) -> bool:
     """A document reversed after hi still stood at hi."""
     return voucher_id not in reversals or reversals[voucher_id] > hi
+
+
+money = _money
+reversal_dates = _reversal_dates
+stood_at = _stood_at

@@ -17,6 +17,11 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
+# The engine's refusal sentences, from `ledger` where `close_year` raises them: the preview refuses with the
+# same code and the same sentence the books would refuse with.
+from erpclaw_core.ledger import (CHAIN_BROKEN, EARLIER_YEAR_OPEN, NO_NEXT_YEAR, NO_YEAR, RETAINED_EARNINGS_BAD,
+                                 RETAINED_EARNINGS_NONE, TRIAL_BALANCE, periods_not_locked_words,
+                                 year_closed_words)
 from erpclaw_core.money import fmt, to_decimal
 from erpclaw_core.periods import fiscal_year_bounds
 from erpclaw_core.plugins import call_service
@@ -48,16 +53,17 @@ def _stock_items(ctx: Ctx) -> list[str] | None:
         m.plugin_install.c.name == "stock")).scalar_one_or_none()
     return [] if status is None else None
 
-# The engine's refusal sentences, verbatim from `ledger.close_year`: the preview refuses with the
-# same code and the same sentence the books would refuse with.
-NO_YEAR = "That fiscal year is not in this company's books."
-EARLIER_YEAR_OPEN = "An earlier fiscal year is still open; years close in order."
-NO_NEXT_YEAR = "Create the next fiscal year first; it is where the year carries forward."
-RETAINED_EARNINGS_NONE = "The company needs exactly one retained earnings account to close a year."
-RETAINED_EARNINGS_BAD = "The retained earnings account must be an equity account, not a group and not frozen."
-CHAIN_BROKEN = "The books' chain does not verify; a year is not closed on books that fail it."
-TRIAL_BALANCE = "The trial balance does not balance; a year is not closed on it."
-STOCK_OFF = "Cannot check the stock value: the stock plugin is off; switch it on, then close."
+# The stock gate's own refusal: the engine's close has no stock check.
+STOCK_OFF = "Cannot check the stock value: the stock app is off; switch it on, then close."
+
+
+def due_depreciation(ctx, cutoff):
+    try:
+        return call_service(ctx, "year_end", "fixed_assets.due_lines", {"date": cutoff.isoformat()})["lines"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return None
 
 
 @dataclass
@@ -97,6 +103,8 @@ class State:
     frozen_nonzero: list  # always empty: the close posts its own line on a frozen income or expense account
     net: Decimal  # books debit minus credit over the year's income and expense; negative is a profit
     sales_off: bool = False  # the drafts could not be read: the sales plugin is off
+
+    depreciation: list | None = None
 
 
 @dataclass(frozen=True)
@@ -253,7 +261,7 @@ def _net_figure(state: State, currency: str) -> str:
 
 def items(state: State, currency: str) -> list[Item]:
     """The nine checklist items in order, each with its figure."""
-    return [
+    found = [
         Item("earlier_years", not state.earlier_open,
              "all closed" if not state.earlier_open else f"{', '.join(map(str, state.earlier_open))} still open"),
         Item("periods", state.first_unlocked is None, f"{state.locked} of {len(state.periods)}"),
@@ -270,6 +278,11 @@ def items(state: State, currency: str) -> list[Item]:
         # the close posts its own line on a frozen (archived or merged) income or expense account too
         Item("balances", True, _net_figure(state, currency)),
     ]
+    if state.depreciation is not None:
+        figure = (f"{len(state.depreciation)} lines up to {state.fy['end_date']} are not posted"
+                  if state.depreciation else "nothing is due")
+        found.append(Item("depreciation", not state.depreciation, figure))
+    return found
 
 
 def refusal_for(state: State, currency: str) -> Refusal | None:
@@ -277,13 +290,12 @@ def refusal_for(state: State, currency: str) -> Refusal | None:
     stock); None when the year would close. Drafts are not refused: they are
     an advisory checklist line, and the engine's close does not check them."""
     if state.fy["status"] != "open":
-        return Refusal(f"Fiscal year {state.label} is already closed.", "year_closed")
+        return Refusal(year_closed_words(state.label), "year_closed")
     if state.earlier_open:
         return Refusal(EARLIER_YEAR_OPEN, "earlier_year_open")
     if state.first_unlocked is not None:
         r = state.first_unlocked
-        return Refusal(f"Lock every period of the year first: the period starting {r['start_date']:%d %b %Y} "
-                       f"is {r['status']}.", "periods_not_locked",
+        return Refusal(periods_not_locked_words(r["start_date"], r["status"]), "periods_not_locked",
                        next_action="lock_periods",
                        next_fields={"through": state.fy["end_date"].isoformat()})
     if state.next_label is None:

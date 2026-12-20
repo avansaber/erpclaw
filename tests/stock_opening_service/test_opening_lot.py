@@ -12,12 +12,18 @@ from erpclaw_core.plugins import REGISTRY
 import opening_caller as caller
 import opening_setup as setup
 from service_plugins import install
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+
 
 
 @pytest.fixture
 def books(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
+    engine = file_books(engine)
+    create_all(engine)
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.add_clearing(engine, cid)
     setup.stocked(engine, cid, ["Copper Wire"])
     real_find = masters.find_item
@@ -61,8 +67,8 @@ def test_file_with_lot_refuses_with_its_row(engine, books):
 
 
 def test_untracked_item_still_works(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.add_clearing(engine, cid)
     setup.stocked(engine, cid, ["Copper Wire"])
     out = setup.run_caller(engine, cid, [{"item": "Copper Wire", "warehouse": "Main Warehouse",

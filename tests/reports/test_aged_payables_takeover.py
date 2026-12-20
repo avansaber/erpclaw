@@ -16,7 +16,7 @@ from datetime import date, datetime, timezone
 import pytest
 from sqlalchemy import func, select, text
 
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 from erpclaw_core import db, door, setup
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -106,7 +106,8 @@ def _plant_opening_reversal(eng, posting_id: str, day: str) -> None:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
         seq = conn.execute(select(func.max(m.posting.c.seq)).where(
             m.posting.c.company_id == cid)).scalar() + 1
-        conn.execute(text("ALTER TABLE posting DISABLE TRIGGER USER"))
+        if not IS_SQLITE_RUN:  # file books carry no trigger to disable
+            conn.execute(text("ALTER TABLE posting DISABLE TRIGGER USER"))
         try:
             conn.execute(m.posting.insert().values(
                 id=new_id(), company_id=cid, seq=seq, posting_date=date.fromisoformat(day),
@@ -115,7 +116,8 @@ def _plant_opening_reversal(eng, posting_id: str, day: str) -> None:
                 created_by="test", prev_hash="0" * 64, hash="0" * 64, hash_format=2,
                 ledger="general"))
         finally:
-            conn.execute(text("ALTER TABLE posting ENABLE TRIGGER USER"))
+            if not IS_SQLITE_RUN:
+                conn.execute(text("ALTER TABLE posting ENABLE TRIGGER USER"))
 
 
 def test_reversed_opening_item_is_out_at_a_later_date(books):

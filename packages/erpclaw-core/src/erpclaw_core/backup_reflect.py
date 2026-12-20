@@ -28,9 +28,9 @@ from sqlalchemy import MetaData, Table, select
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import SAWarning
 
-from . import files as files_mod
-from .backup import (FORMAT, NOTE, VERSION_TABLE, BackupRefused, _dump, _encode, _restore_order, _rows, _sha,
-                     _snapshot)
+from . import dialect, files as files_mod
+from .backup import (FORMAT, NOTE, VERSION_TABLE, BackupRefused, _dump, _encode, _open_snapshot, _restore_order,
+                     _rows, _sha)
 from .migrate import CORE_TABLES, branch_scripts, core_revisions
 
 # Core tables an older revision has and a later one drops: `operation`, made by 0004 and replaced in 0005 (migrate.py).
@@ -62,7 +62,7 @@ FORMAT_KEY_ORDER: dict[str, tuple[str, ...]] = {
                       "outstanding", "rate", "functional_currency", "functional_total", "functional_outstanding",
                       "discount_percent", "discount_amount", "status", "operation_key",
                       "submit_operation_key", "cancel_operation_key", "created_at",
-                      "original_date", "old_number", "opening", "made_by", "recurring_run_id"),
+                      "original_date", "old_number", "opening", "made_by", "outside_order_id", "recurring_run_id"),
     # sales_0008 appended `rate` at the physical end; the model has it after `unallocated`
     "sales_payment": ("id", "company_id", "number", "customer_id", "posting_date", "currency", "amount",
                       "unallocated", "rate", "method", "reference", "status", "operation_key", "created_at",
@@ -102,7 +102,7 @@ def classify(rows: set[str]) -> Revisions:
         if owner is None:
             unknown.append(r)
         elif owner in plugins:
-            raise BackupRefused(f"the books record two revisions of the {owner} plugin ({plugins[owner]}, {r})")
+            raise BackupRefused(f"the books record two revisions of the {owner} app ({plugins[owner]}, {r})")
         else:
             plugins[owner] = r
     if unknown:
@@ -174,7 +174,12 @@ def dump(conn: Connection, table: Table | str, order: list[str] | None = None) -
         return _dump(conn, VERSION_TABLE)
     order = key_order(table) if order is None else order
     cols = {c.name: c for c in table.columns}
-    rows = [{name: _encode(r[name], cols[name].type) for name in order} for r in conn.execute(select(table)).mappings()]
+    # A reflected SQLite datetime column reads back as text under a VARCHAR type, because the builder stores
+    # UTC text. The dialect module names the type that encodes it. PostgreSQL reflection keeps its catalog
+    # types, and this exporter keeps using them there.
+    rows = [{name: _encode(r[name],
+                           dialect.reflected_encode_type(conn, table.name, name, cols[name].type))
+             for name in order} for r in conn.execute(select(table)).mappings()]
     return [json.dumps(r, separators=(",", ":"), ensure_ascii=False) for r in restore_order(table, rows)]
 
 
@@ -188,14 +193,17 @@ def backup(engine: Engine, path: Path, *, schema_release: str | None = None) -> 
     path = Path(path)
     if path.exists():
         raise BackupRefused("The backup destination already exists; a backup never overwrites.")
-    conn = _snapshot(engine)
+    conn, cleanup = _open_snapshot(engine)
     try:
         books = reflect(conn)  # the catalog, read in the same snapshot as the rows
         dumps = {name: dump(conn, table) for name, table in books.tables.items()}
-        source_root = files_mod.root_dir(conn)
+        if dialect.is_sqlite(engine):  # the copy's file name is not the books' name
+            with engine.connect() as live:
+                source_root = files_mod.root_dir(live)
+        else:
+            source_root = files_mod.root_dir(conn)
     finally:
-        conn.rollback()
-        conn.close()
+        cleanup()
     (path / "tables").mkdir(parents=True)
     os.chmod(path, 0o700)
     os.chmod(path / "tables", 0o700)

@@ -14,6 +14,7 @@ from typing import Callable, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 NAME = r"[a-z][a-z0-9_]{1,39}"
+NAME_COLUMN = r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$"  # "<table>.<column>"
 
 
 class _Strict(BaseModel):
@@ -60,7 +61,7 @@ class PostingType(_Strict):
 class RoleDecl(_Strict):
     """An account role this plugin owns: its name, and the root type and normal side it fixes, if any."""
 
-    name: str
+    name: str = Field(pattern=rf"^{NAME}$")
     root: str | None = None
     side: str | None = None
 

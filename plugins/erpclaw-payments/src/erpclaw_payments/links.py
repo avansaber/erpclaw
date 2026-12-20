@@ -10,14 +10,13 @@ until one of them is taken.
 """
 from __future__ import annotations
 
-import hashlib
 from typing import Literal
 
 from pydantic import Field
 from sqlalchemy import select
 
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.db import metadata
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.manifest import SlotDecl
@@ -47,10 +46,6 @@ class MakePayLink(Input):
 class ListPayLinks(Input):
     invoice: str | None = Field(default=None, max_length=40,
                                 description="An invoice number to list the links of; leave it out for every link.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def issued_number(said: str) -> str:
@@ -122,8 +117,8 @@ def preview_make_pay_link(ctx: Ctx, inp: MakePayLink) -> Preview:
     words = getattr(providers.links_module(inp.provider), "CARD_WORDS", None)
     if words:
         sh.line("Note", str(words))
-    return Preview(sh.card(), _token(inv["invoice"], inv["customer_id"], inv["outstanding"], inv["currency"],
-                                     inp.provider))
+    return Preview(sh.card(), state_token(inv["invoice"], inv["customer_id"], inv["outstanding"], inv["currency"],
+                                          inp.provider))
 
 
 def read_set_make_pay_link(ctx: Ctx, inp: MakePayLink) -> list[tuple[str, str]]:
@@ -183,7 +178,7 @@ MAKE_PAY_LINK = WriteContract(
     "Make a card pay link for one payment of an open invoice, through Stripe or PayPal.",
     MakePayLink, preview=preview_make_pay_link, commit=commit_make_pay_link,
     find_by_operation_key=pay_link_by_key, read_set=read_set_make_pay_link,
-    moves_money=False, no_date_reason={"en": "Making a pay link posts nothing."}, amounts=())
+    moves_money=False, policy_class="routine", no_date_reason={"en": "Making a pay link posts nothing."}, amounts=())
 
 
 def run_list_pay_links(ctx: Ctx, inp: ListPayLinks) -> Result:

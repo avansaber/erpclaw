@@ -71,6 +71,7 @@ def test_migration_adds_nullable_time_zone_without_touching_ready_check(engine):
     assert models.company.c.time_zone.nullable
 
 
+@pytest.mark.postgres_only("migration history")
 def test_ready_check_sql_unchanged_after_upgrade(engine):
     from conftest import drop_everything
     from sqlalchemy import text

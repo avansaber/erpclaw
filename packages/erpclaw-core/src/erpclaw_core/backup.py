@@ -23,8 +23,11 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
+import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal, Inexact, Rounded, localcontext
@@ -37,16 +40,22 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 from sqlalchemy.engine import Connection, Engine
 
-from . import files as files_mod  # the module; `files` names a backup's table lines below
+from . import dialect, files as files_mod  # the module; `files` names a backup's table lines below
 from .db import Money, MoneyText, Qty, metadata
 from .migrate import core_head, core_revisions
 
 FORMAT = 1
 VERSION_TABLE = "alembic_version"
 SEEDED = (VERSION_TABLE, "currency", "account_role")  # rows the core migration writes itself
-# account_role needs more here once manifests declare roles: a backup then holds the seed plus declared rows,
-# so compare-only refuses it; restore must then compare the seed and insert the declared rows.
 NOTE = "Not encrypted: this backup holds the whole business. Keep it where the books are kept."
+# The currency rows of books differ by book from the core revision that brings them to ISO 4217
+# (`*_iso_currency_rows.py`): it adds these codes only where every scale check of the books accepts them, and keeps
+# these codes, which are not ISO's, only where a row of the books names them. A restore replays the migrations on
+# a new database, which has every added code and no kept one.
+CURRENCY_ADDED_WHERE_ACCEPTED = frozenset({"BOV", "CHE", "CHW", "MXV", "USN", "VED", "XAD", "ZWG"})
+CURRENCY_KEPT_WHERE_NAMED = frozenset({"CNH", "ZIG"})
+# The one sentence a failed SQLite restore answers with, before anything is published.
+SQLITE_RESTORE_MESSAGE = "This backup cannot be restored into these books. Nothing was changed."
 
 
 class BackupRefused(RuntimeError):
@@ -61,7 +70,15 @@ def _encode(value, coltype):
     if isinstance(coltype, (Money, MoneyText, Qty)):
         return format(Decimal(value), "f")
     if isinstance(coltype, DateTime):
-        return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        moment = value
+        if isinstance(moment, str):  # a reflected SQLite read: stored UTC text, offset kept
+            stored = moment.strip()
+            if stored.endswith(("Z", "z")):
+                stored = stored[:-1] + "+00:00"
+            moment = datetime.fromisoformat(stored)
+        if moment.tzinfo is None:  # stored UTC text carries no offset only by accident; never read it as local time
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     if isinstance(coltype, Date):
         return value.isoformat()
     if isinstance(coltype, Boolean):
@@ -122,17 +139,26 @@ NEWER_BOOKS = "These books are newer than this ERPClaw. Update ERPClaw first."
 
 
 def _check_shape(conn: Connection, versions: set[str], tables: list) -> None:
-    """Refuse books at a revision this engine does not know, and books that lack a table or a column this engine
-    reads from them (the tables of the branches they hold). A branch behind whose tables and columns are this
-    engine's is backed up as before; restore decides what such a backup needs. backup_reflect, which backs up
-    books before an update from their own schema, imports this module at its top: it is imported here, inside."""
+    """Refuse books with a missing app, an unknown revision, or a missing table or column the engine reads.
+
+    A branch behind can be backed up when it has the tables and columns this engine reads. Restore decides what
+    the backup needs. backup_reflect imports this module, so it is imported here.
+    """
     from . import backup_reflect
+    from .models import plugin_install
+    from .plugins import REGISTRY, missing_app_message
+
+    present = {name: {c["name"] for c in columns}
+               for (_, name), columns in inspect(conn).get_multi_columns().items()}
+    if {"name", "version"} <= present.get(plugin_install.name, set()):
+        records = conn.execute(select(plugin_install.c.name, plugin_install.c.version))
+        for name, version in sorted(records, key=lambda row: row.name):
+            if name not in REGISTRY.plugins:
+                raise BackupRefused(missing_app_message(name, version))
 
     core, chains = backup_reflect.chains()
     if versions - set(core).union(*chains.values()):
         raise BackupRefused(NEWER_BOOKS)
-    present = {name: {c["name"] for c in columns}
-               for (_, name), columns in inspect(conn).get_multi_columns().items()}
     for t in tables:
         if t.name not in present or {c.name for c in t.columns} - present[t.name]:
             raise BackupRefused(NEEDS_UPDATE)
@@ -188,6 +214,30 @@ def _dump(conn: Connection, table) -> list[str]:
 
 def _rows(lines: list[str]) -> list[dict]:
     return [json.loads(line) for line in lines]
+
+
+def currency_rows_differ_by_book(lines: list[str], replayed: list[str]) -> tuple[list[str], list[dict]] | None:
+    """The backup's currency rows against those the replay wrote: (the replay's codes to delete, the backup's rows to
+    insert) when they differ only as books may (an added code missing; a kept code present, at the engine's places,
+    with the replay's columns), else None. Every row both hold must be the same row. Before that revision the
+    replay holds the kept codes and none of the added ones, so nothing may differ there."""
+    from .money import MINOR_UNITS
+
+    backup, replay = _rows(lines), _rows(replayed)
+    if not replay or any(set(row) != set(replay[0]) for row in backup + replay):
+        return None
+    by_code = {row["code"]: row for row in backup}
+    replay_by_code = {row["code"]: row for row in replay}
+    if len(by_code) != len(backup) or any(by_code[code] != row for code, row in replay_by_code.items()
+                                          if code in by_code):
+        return None
+    gone = sorted(set(replay_by_code) - set(by_code))
+    extra = sorted(set(by_code) - set(replay_by_code))
+    if not set(gone) <= CURRENCY_ADDED_WHERE_ACCEPTED or not set(extra) <= CURRENCY_KEPT_WHERE_NAMED:
+        return None
+    if any(by_code[code]["minor_units"] != MINOR_UNITS[code] for code in extra):
+        return None
+    return gone, [by_code[code] for code in extra]
 
 
 def _matches_backup(name: str, lines: list[str], restored: list[str]) -> bool:
@@ -276,11 +326,62 @@ def _known_names(versions: set[str] | None = None) -> set[str]:
 
 # --- backup ------------------------------------------------------------------
 
-def _snapshot(engine: Engine) -> Connection:
-    """One REPEATABLE READ, READ ONLY transaction for every table (else a torn snapshot)."""
+def _open_snapshot(engine: Engine):
+    """One snapshot connection for every table (else a torn snapshot), and its cleanup.
+
+    PostgreSQL reads in one REPEATABLE READ, READ ONLY transaction. SQLite
+    has no such statement, so the books file is copied first with the
+    SQLite backup API, which gives one consistent copy even while writers
+    work, and every table is then read from the copy. The cleanup ends the
+    read, disposes the copy's engine and removes the copy file.
+    """
+    if dialect.is_sqlite(engine):
+        source = Path(str(engine.url.database))
+        if not source.is_file():
+            raise BackupRefused("the SQLite books file does not exist; nothing was backed up")
+        fd, temp_name = tempfile.mkstemp(prefix="erpclaw-snapshot-", suffix=".db")
+        os.close(fd)
+        temp = Path(temp_name)
+        src = sqlite3.connect(str(source))
+        dst = sqlite3.connect(str(temp))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        copy_engine = create_engine("sqlite:///" + str(temp), poolclass=NullPool, hide_parameters=True)
+        dialect.configure_sqlite_engine(copy_engine)
+        conn = copy_engine.connect().execution_options(**{dialect.READ_ONLY_OPTION: True})
+        conn.begin()
+
+        def cleanup() -> None:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001 - cleanup never hides the backup's own outcome
+                pass
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            copy_engine.dispose()
+            for path in (temp, Path(str(temp) + "-wal"), Path(str(temp) + "-shm")):
+                path.unlink(missing_ok=True)
+
+        return conn, cleanup
     conn = engine.connect().execution_options(isolation_level="REPEATABLE READ")
     conn.begin()
     conn.execute(text("SET TRANSACTION READ ONLY"))
+
+    def cleanup_pg() -> None:
+        conn.rollback()
+        conn.close()
+
+    return conn, cleanup_pg
+
+
+def _snapshot(engine: Engine) -> Connection:
+    """The snapshot connection alone. Callers that hold it should prefer _open_snapshot, which also cleans up."""
+    conn, _cleanup = _open_snapshot(engine)
     return conn
 
 
@@ -289,7 +390,7 @@ def backup(engine: Engine, path: Path) -> dict:
     path = Path(path)
     if path.exists():
         raise BackupRefused(f"{path} already exists; a backup never overwrites")
-    conn = _snapshot(engine)
+    conn, cleanup = _open_snapshot(engine)
     try:
         versions = _dump(conn, VERSION_TABLE)  # which plugin branches these books hold, in the same snapshot
         tables = _tables(_versions(versions))
@@ -298,10 +399,13 @@ def backup(engine: Engine, path: Path) -> dict:
         if unknown:
             raise BackupRefused(f"the database holds tables this engine does not know: {', '.join(sorted(unknown))}")
         dumps = {VERSION_TABLE: versions} | {t.name: _dump(conn, t) for t in tables}
-        source_root = files_mod.root_dir(conn)
+        if dialect.is_sqlite(engine):  # the copy's file name is not the books' name
+            with engine.connect() as live:
+                source_root = files_mod.root_dir(live)
+        else:
+            source_root = files_mod.root_dir(conn)
     finally:
-        conn.rollback()
-        conn.close()
+        cleanup()
     (path / "tables").mkdir(parents=True)
     os.chmod(path, 0o700)
     os.chmod(path / "tables", 0o700)
@@ -364,11 +468,11 @@ def _check_engine(manifest: dict) -> None:
     for rec in manifest["plugins"]:
         p = REGISTRY.plugins.get(rec["name"])
         if p is None:
-            raise BackupRefused(f"the backup uses plugin {rec['name']}, which this engine does not have")
+            raise BackupRefused(f"the backup uses app {rec['name']}, which this engine does not have")
         for what, mine in (("version", p.version), ("manifest_digest", p.manifest.digest()),
                            ("artifact_digest", p.artifact_digest)):
             if rec[what] != mine:
-                raise BackupRefused(f"the backup's plugin {rec['name']} has a different {what.replace('_', ' ')}")
+                raise BackupRefused(f"the backup's app {rec['name']} has a different {what.replace('_', ' ')}")
 
 
 def _exact():
@@ -461,13 +565,20 @@ class NewPostgresDatabase:
 
 
 @dataclass(frozen=True)
+class NewSqliteFile:
+    """A new SQLite books file at `path` for restore. The file must not exist; restore never writes over one."""
+    path: Path
+
+
+@dataclass(frozen=True)
 class RestoreResult:
-    location: str  # the database name
+    location: str  # the database name, or the SQLite books file's path
     digest: str  # the backup's manifest digest
 
 
 PG_STAGE_PREFIX = "erpclaw_restore_"
 PG_MARKER = "erpclaw-restore"
+PG_TRIAL_ROLE = "erpclaw_trial_"  # an app trial's temporary role, then its staging database's own random part
 _HOOK = None  # tests only: called with a step name, to swap, connect or crash between the steps
 
 
@@ -754,9 +865,225 @@ def _require_identity(manifest: dict, files: dict[str, list[str]]) -> str:
     return rows[0]
 
 
-def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
+def _backfills_to_run(recorded_core: str, backup_versions: set[str]):
+    """The registered backfills between the backup's revisions and this engine's heads, and the columns they
+    may change. A backup at head has none between, so the list is then empty."""
+    from . import backfills as backfills_mod
+    from .backup_reflect import chains
+
+    core_chain, plugin_chains = chains()
+
+    def newer(chain: list[str], since: str | None) -> list[str]:  # chains are newest first
+        return list(chain[:chain.index(since)]) if since in chain else []
+
+    pending = newer(core_chain, recorded_core)
+    for chain in plugin_chains.values():
+        recorded = [v for v in backup_versions if v in chain]
+        pending += newer(chain, recorded[0]) if recorded else []
+    run = [revision for revision in pending if revision in backfills_mod.REGISTRY]
+    return run, (backfills_mod.allowed_columns(run) if run else set())
+
+
+def _rows_match_ignoring(before: list[str], after: list[str], columns: set[str]) -> bool:
+    """The same rows, apart from the named columns a backfill may change."""
+    if len(before) != len(after):
+        return False
+    for before_line, after_line in zip(before, after):
+        before_row, after_row = json.loads(before_line), json.loads(after_line)
+        for column in columns:
+            before_row.pop(column, None)
+            after_row.pop(column, None)
+        if before_row != after_row:
+            return False
+    return True
+
+
+def _restore_sqlite(path: Path, target: NewSqliteFile) -> RestoreResult:
+    """Restore the backup at `path` into a new SQLite books file, then publish it under `target.path`.
+
+    Staging is a temp file beside the target: the head schema is built there, the backup's rows are loaded
+    through the shared row writers, the ledger is re-proved, the files root is published under the target
+    stem, and the temp file is linked to the target name in one step that never replaces anything. Seeded
+    rows (versions, currencies, core roles) must match the backup exactly or the restore refuses before
+    anything is published, with the one SQLite sentence.
+    """
+    from . import models as m
+    from .common import now
+    from .migrate import applied_revisions, branch_scripts, upgrade, upgrade_plugin
+    from .plugins import REGISTRY, BooksRefused, _branch_ids, check_books, load_plugins
+    from .restore_rows import check_account_roles, restore_account_roles
+
+    load_plugins()
+    manifest, files = _read(Path(path))
+    try:
+        _check_engine(manifest)
+    except BackupRefused:
+        raise BackupRefused(SQLITE_RESTORE_MESSAGE) from None
+    if [json.loads(line) for line in files["plugin_install"]] != manifest["plugins"]:
+        raise BackupRefused("the backup's app install records differ from its manifest")
+    _require_mark(files)
+    books = _require_identity(manifest, files)
+    tables = _tables(_versions(files[VERSION_TABLE]))
+    digest = _digest(manifest)
+    target_path = Path(target.path).resolve()
+    if target_path.exists():
+        raise BackupRefused(f"the books file {target_path} already exists; restore never writes over anything")
+    stored = files_mod.RestoreFiles(Path(path) / "files", _rows(files.get("file_object", [])), target_path.stem, books)
+    try:
+        stored.check_backup()  # before anything is staged
+    except files_mod.FileCheckFailed as e:
+        raise BackupRefused(f"the backup's files do not match its rows: {e}") from None
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = target_path.with_name(target_path.name + f".restore-{secrets.token_hex(6)}")
+    versions = _versions(files[VERSION_TABLE])
+    engine = None
+    published = False
+    try:
+        engine = dialect.file_books_engine(temp_path, create=True)
+        with engine.begin() as conn:
+            upgrade(conn)  # core at head, by the builder, with its seeds
+            for name in REGISTRY.order:
+                plugin = REGISTRY.plugins[name]
+                if plugin.migrations is not None and versions & _branch_ids(plugin.migrations):
+                    upgrade_plugin(conn, name)
+            for seeded in SEEDED:  # exact, or refuse before publish: no listed difference passes on SQLite
+                replayed = _dump(conn, seeded if seeded == VERSION_TABLE else metadata.tables[seeded])
+                if seeded == "account_role":
+                    try:
+                        restore_account_roles(conn, metadata.tables[seeded], files, replayed)
+                    except BackupRefused:
+                        raise BackupRefused(SQLITE_RESTORE_MESSAGE) from None
+                    continue
+                if not _matches_backup(seeded, files[seeded], replayed):
+                    raise BackupRefused(SQLITE_RESTORE_MESSAGE)
+            for t in tables:
+                if t.name in SEEDED:
+                    continue
+                for r in _restore_order(t, [json.loads(line) for line in files[t.name]]):
+                    try:
+                        conn.execute(t.insert().values({c.name: _decode(r[c.name], c.type) for c in t.columns}))
+                    except DBAPIError as e:  # a key or CHECK refused the row: the backup breaks a rule
+                        raise BackupRefused(f"the backup's {t.name} rows break the database's rules "
+                                            f"({type(e.orig).__name__}: {str(e.orig).splitlines()[0]})") from None
+            check_account_roles(conn, metadata.tables["account"], metadata.tables["account_role"])
+            run, allowed = _backfills_to_run(manifest["core_revision"], versions)
+            if run:
+                from . import backfills as backfills_mod
+
+                backfills_mod.run_backfills(conn, run)
+            conn.execute(m.principal_session.update().where(m.principal_session.c.ended_at.is_(None)).values(
+                ended_at=now(), ended_why="restored"))
+            conn.execute(m.principal_sign_in.update().where(m.principal_sign_in.c.used_at.is_(None)).values(
+                used_at=now()))
+            if {"mfg_bom_rev", "stock_warehouse"} <= {t.name for t in books_tables(conn)}:
+                scripts = branch_scripts(REGISTRY.plugins["manufacturing"].migrations)
+                head = next(script.revision for script in scripts if script.is_head)
+                if head not in applied_revisions(conn):
+                    raise BackupRefused("These books need a manufacturing update; restore with upgrade to open them.")
+            _integrity(conn)
+            try:
+                check_books(conn)  # the restored install records open with this engine
+            except BooksRefused as e:
+                raise BackupRefused(f"the restored app install records do not open with this engine: {e}") from None
+            if "hosted_books_consent" in files:
+                dialect.restore_withdraw_consents(conn)
+        with engine.connect() as conn:  # prove what was committed, on a new connection
+            for t in [VERSION_TABLE, *tables]:
+                name = t if isinstance(t, str) else t.name
+                restored = _dump(conn, t)
+                if _matches_proof(name, files, conn, restored):
+                    continue
+                ignored = {column for table_name, column in allowed if table_name == name}
+                if ignored and _rows_match_ignoring(files[name], restored, ignored):
+                    continue
+                raise BackupRefused(f"the committed {name} differs from the backup")
+        engine.dispose()
+        engine = None
+        checkpoint = sqlite3.connect(str(temp_path))  # the sole connection now, so the truncate cannot contend
+        try:
+            checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            checkpoint.close()
+        if stored.refs:  # the files first, under the target stem; then the books file
+            try:
+                stored.stage(str(target_path), digest)
+                stored.publish()
+            except files_mod.FileCheckFailed as e:
+                raise BackupRefused(f"the files could not be restored: {e}") from None
+        try:
+            os.link(temp_path, target_path)  # one step, never a replacement
+        except FileExistsError:
+            raise BackupRefused(f"the books file {target_path} already exists; "
+                                "restore never writes over anything") from None
+        published = True
+        files_mod._sync_dir(target_path.parent)
+        temp_path.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm"):
+            Path(str(temp_path) + suffix).unlink(missing_ok=True)
+        stored.finish()
+        return RestoreResult(str(target_path), digest)
+    except BaseException:
+        if engine is not None:
+            engine.dispose()
+        if published:  # the books file was published: its files stay, as on PostgreSQL
+            stored.release()
+        else:
+            stored.abandon()
+            temp_path.unlink(missing_ok=True)
+            for suffix in ("-wal", "-shm"):
+                Path(str(temp_path) + suffix).unlink(missing_ok=True)
+        raise
+
+
+def _verify_sqlite(path: Path, target: NewSqliteFile) -> list[str]:
+    """Whether the SQLite books at `target.path` equal the backup and pass the integrity checks, read-only."""
+    from .db import OWNER_MARK, read_only
+    from .plugins import load_plugins
+
+    load_plugins()
+    manifest, files = _read(Path(path))
+    out: list[str] = []
+    for check in (lambda: _require_mark(files), lambda: _require_identity(manifest, files)):
+        try:
+            check()
+        except BackupRefused as e:
+            out.append(str(e))
+    target_path = Path(target.path).resolve()
+    if not target_path.is_file():
+        return out + ["the books file does not exist"]
+    try:
+        engine = dialect.file_books_engine(target_path)
+    except Exception:  # noqa: BLE001 - verify answers with problems, never with an exception
+        return out + ["the books file is not books this engine opens"]
+    root = None
+    try:
+        with read_only(engine) as conn:
+            marks = set(conn.execute(text("SELECT mark FROM erpclaw_books")).scalars()) \
+                if "erpclaw_books" in inspect(conn).get_table_names() else set()
+            if OWNER_MARK not in marks:
+                out.append("the books do not carry this engine's ownership mark")
+            root = files_mod.root_dir(conn)
+            for t in [VERSION_TABLE, *_tables(_versions(files[VERSION_TABLE]))]:
+                name = t if isinstance(t, str) else t.name
+                if not _matches_proof(name, files, conn, _dump(conn, t)):
+                    out.append(f"{name} differs from the backup")
+            if not out:
+                try:
+                    _integrity(conn)
+                except BackupRefused as e:
+                    out.append(str(e))
+            conn.rollback()
+    finally:
+        engine.dispose()
+    out += files_mod.check_restored(root, _rows(files.get("file_object", [])))
+    return out
+
+
+def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> RestoreResult:
     """Restore the backup at `path` into new books, then publish them.
     Takes no engine and reads no books URL: it never opens books in use."""
+    if isinstance(target, NewSqliteFile):
+        return _restore_sqlite(path, target)
     from . import models as m
     from .grants import apply_grants, revoke_consent_executors
     from .migrate import applied_revisions, branch_scripts, upgrade
@@ -766,7 +1093,7 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
     manifest, files = _read(Path(path))
     _check_engine(manifest)
     if [json.loads(line) for line in files["plugin_install"]] != manifest["plugins"]:
-        raise BackupRefused("the backup's plugin install records differ from its manifest")
+        raise BackupRefused("the backup's app install records differ from its manifest")
     _require_mark(files)
     _require_identity(manifest, files)
     tables = _tables(_versions(files[VERSION_TABLE]))
@@ -792,9 +1119,20 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
             triggers = _plugin_triggers(conn)
             _suspend(conn, triggers)  # a copy of a state, not business steps
             for name in SEEDED:
-                if not _matches_backup(name, files[name], _dump(
-                        conn, name if name == VERSION_TABLE else metadata.tables[name])):
+                replayed = _dump(conn, name if name == VERSION_TABLE else metadata.tables[name])
+                if name == "account_role":
+                    from .restore_rows import restore_account_roles
+
+                    restore_account_roles(conn, metadata.tables[name], files, replayed)
+                    continue
+                if _matches_backup(name, files[name], replayed):
+                    continue
+                differ = currency_rows_differ_by_book(files[name], replayed) if name == "currency" else None
+                if differ is None:
                     raise BackupRefused(f"the backup's {name} rows differ from this engine's")
+                from .restore_rows import restore_currency_rows
+
+                restore_currency_rows(conn, metadata.tables[name], *differ)
             for t in tables:
                 if t.name in SEEDED:
                     continue
@@ -804,9 +1142,12 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
                     except DBAPIError as e:  # a key, CHECK or trigger refused the row: the backup breaks a rule
                         raise BackupRefused(f"the backup's {t.name} rows break the database's rules "
                                             f"({type(e.orig).__name__}: {str(e.orig).splitlines()[0]})") from None
+            from .restore_rows import check_account_roles
+
+            check_account_roles(conn, metadata.tables["account"], metadata.tables["account_role"])
             _resume(conn, triggers)
             if _plugin_triggers(conn) != triggers:
-                raise BackupRefused("restore could not put back the plugin tables' triggers exactly")
+                raise BackupRefused("restore could not put back the app tables' triggers exactly")
             # Invalidate the copied credentials in this staging transaction, before any commit or publication.
             conn.execute(m.principal_session.update().where(m.principal_session.c.ended_at.is_(None)).values(
                 ended_at=func.now(), ended_why="restored"))
@@ -822,8 +1163,8 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
             try:
                 check_books(conn)  # the restored install records open with this engine
             except BooksRefused as e:
-                raise BackupRefused(f"the restored plugin install records do not open with this engine: {e}") from None
-            conn.execute(text("SELECT erpclaw_hosted_consent_restore_withdraw()"))
+                raise BackupRefused(f"the restored app install records do not open with this engine: {e}") from None
+            dialect.restore_withdraw_consents(conn)
             revoke_consent_executors(conn)
             if target.runtime_role:
                 apply_grants(conn, target.runtime_role)
@@ -870,9 +1211,11 @@ def restore(path: Path, target: NewPostgresDatabase) -> RestoreResult:
     return RestoreResult(location, digest)
 
 
-def verify(path: Path, target: NewPostgresDatabase) -> list[str]:
+def verify(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> list[str]:
     """Whether the books at `target` equal the backup and pass the integrity
     checks, read-only; empty when they do (for an uncertain outcome)."""
+    if isinstance(target, NewSqliteFile):
+        return _verify_sqlite(path, target)
     from .plugins import load_plugins
 
     load_plugins()
@@ -949,8 +1292,20 @@ def stale_stagings(server_url: str) -> list[str]:
     return out
 
 
+def trial_role(database: str) -> str:
+    """The temporary role of an app trial's staging database, named by that database."""
+    return PG_TRIAL_ROLE + database.removeprefix(PG_STAGE_PREFIX).removesuffix("_b")
+
+
+def drop_trial_role(c, role: str) -> None:
+    """Remove an app trial's temporary role, when there is one; its staging database goes first."""
+    if c.exec_driver_sql("SELECT 1 FROM pg_roles WHERE rolname = %(r)s", {"r": role}).first():
+        c.exec_driver_sql(f"DROP ROLE {_q(role)}")
+
+
 def clean_staging(item: str, server_url: str) -> None:
-    """Remove one stale staging database listed by `stale_stagings`, and only it, while no client is connected to it.
+    """Remove one stale staging database listed by `stale_stagings`, and only it, while no client is connected to it;
+    with it goes the temporary role of an app trial that made one for it.
     The server's own workers (autovacuum) are not counted (`_client_sessions`): they visit any database, and the
     drop makes them leave, as at publication. A client that connects before the drop makes the drop fail, and that
     is the same refusal. No wait here: an operator's command on a stale database, where no session of restore's is
@@ -971,6 +1326,7 @@ def clean_staging(item: str, server_url: str) -> None:
                 if getattr(e.orig, "sqlstate", None) == "55006":  # object in use: a client arrived after the count
                     raise BackupRefused(in_use) from None
                 raise
+            drop_trial_role(c, trial_role(item))
     finally:
         admin.dispose()
 

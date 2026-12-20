@@ -17,7 +17,6 @@ choices. Limits: 10 files a document, 10 MB a mail.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
 from pydantic import Field
@@ -28,7 +27,8 @@ from erpclaw_core import uploads as core_uploads
 from erpclaw_core import models as m
 from erpclaw_core import outbox
 from erpclaw_core.common import Ctx, Refusal, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.dates import display_day
 from erpclaw_core.plugins import call_service
 
 from . import recurring as rec
@@ -43,10 +43,6 @@ TYPE_SHORT = {"application/pdf": "PDF", "image/png": "PNG", "image/jpeg": "JPEG"
 
 KINDS = {"sales_invoice": "invoice", "sales_estimate": "quote", "sales_recurring": "schedule",
          "sales_order": "sales order", "sales_delivery": "delivery note"}
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def fmt_size(size: int) -> str:
@@ -77,9 +73,10 @@ class Document:
     kind: str
 
 
-def _get_estimate(ctx: Ctx, said: str) -> dict:
-    """The quote through the sales_quotes service (estimate_unknown passes through)."""
-    return call_service(ctx, "sales", "sales_quotes.get_estimate", {"estimate_id": said})
+def _get_estimate(ctx: Ctx, said: str, *, by_row_id: bool = False) -> dict:
+    """The quote through the sales_quotes service (estimate_unknown passes through). `by_row_id` is for a
+    stored file row's voucher id, never for the owner's words."""
+    return call_service(ctx, "sales", "sales_quotes.get_estimate", {"estimate_id": said, "by_row_id": by_row_id})
 
 
 def _invoice_rows(ctx: Ctx) -> list:
@@ -387,7 +384,7 @@ def preview_attach(ctx: Ctx, inp: AttachFiles) -> Preview:
     n = len(uploads)
     sh.title(f"Attach {n} file{'s' if n != 1 else ''} to {document_label(doc)}")
     ctx.extra["sales_attach_uploads"] = [u["id"] for u in uploads]
-    token = _token(doc.voucher_type, doc.id, doc.number, copy,
+    token = state_token(doc.voucher_type, doc.id, doc.number, copy,
                    *[(u["id"], u["name"], u["size"], u["sha256"]) for u in uploads])
     return Preview(sh.card(), token)
 
@@ -444,7 +441,7 @@ def attach_by_key(ctx: Ctx, key: str) -> Result | None:
             t.delivery.c.company_id == ctx.company_id, t.delivery.c.id == voucher_id)).scalar_one_or_none()
     else:
         try:
-            number = _get_estimate(ctx, voucher_id)["number"]
+            number = _get_estimate(ctx, voucher_id, by_row_id=True)["number"]
         except Refusal:
             number = None
     if number is None:
@@ -458,7 +455,7 @@ ATTACH_CONTRACT = WriteContract(
     "Attach held files to an invoice, quote or schedule.",
     AttachFiles, preview=preview_attach, commit=commit_attach,
     find_by_operation_key=attach_by_key, read_set=read_set_attach,
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="routine",
     no_date_reason={"en": "Attaching files posts nothing to the books."})
 
 
@@ -496,7 +493,7 @@ def preview_remove(ctx: Ctx, inp: RemoveAttachment) -> Preview:
     sh.line("Sent mails", "Mails already sent keep their copy.")
     sh.book("Nothing is posted.")
     sh.title(f"Remove a file from {document_label(doc)}")
-    token = _token(doc.voucher_type, doc.id, doc.number, kept["id"], kept["file_id"], kept["sha256"])
+    token = state_token(doc.voucher_type, doc.id, doc.number, kept["id"], kept["file_id"], kept["sha256"])
     return Preview(sh.card(), token)
 
 
@@ -543,7 +540,7 @@ def remove_by_key(ctx: Ctx, key: str) -> Result | None:
             t.delivery.c.company_id == ctx.company_id, t.delivery.c.id == row["voucher_id"])).scalar_one_or_none()
     else:
         try:
-            number = _get_estimate(ctx, row["voucher_id"])["number"]
+            number = _get_estimate(ctx, row["voucher_id"], by_row_id=True)["number"]
         except Refusal:
             number = None
     if number is None:
@@ -557,7 +554,7 @@ REMOVE_CONTRACT = WriteContract(
     "Remove a file from an invoice, quote or schedule. Mails already sent keep their copy.",
     RemoveAttachment, preview=preview_remove, commit=commit_remove,
     find_by_operation_key=remove_by_key, read_set=read_set_remove,
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="deletion",
     no_date_reason={"en": "Removing a file posts nothing to the books."})
 
 
@@ -579,10 +576,6 @@ def _sent_mails(ctx: Ctx, file_id: str) -> list[dict]:
     return [{"to": r["recipient"], "subject": r["subject"], "status": r["status"]} for r in rows]
 
 
-def _display_day(value) -> str:
-    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-    day = value.date() if hasattr(value, "date") else value
-    return f"{day.day} {months[day.month - 1]} {day.year}"
 
 
 def run_list(ctx: Ctx, inp: ListAttachments) -> Result:
@@ -599,7 +592,7 @@ def run_list(ctx: Ctx, inp: ListAttachments) -> Result:
                            "added_by": f["added_by"], "created_at": f["created_at"].isoformat(),
                            "mails": mails})
         line = (f"{f['name']} ({fmt_size(f['size'])}, {short_type(f['media_type'])}), attached by "
-                f"{f['added_by']}, {_display_day(f['created_at'])}")
+                f"{f['added_by']}, {display_day(f['created_at'])}")
         if mails:
             line += "; sent with " + "; ".join(f"{m['subject']} to {m['to']} ({m['status']})" for m in mails)
         lines.append(line)

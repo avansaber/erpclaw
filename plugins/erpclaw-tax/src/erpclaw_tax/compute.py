@@ -9,20 +9,23 @@ returned. Money crosses both ways as canonical decimal text, never floats.
 from __future__ import annotations
 
 import datetime as dt
+import re
 from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field
-from sqlalchemy import select
+from sqlalchemy import String, cast, select, tuple_
 
+from erpclaw_core import dialect, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id
 from erpclaw_core.contracts import Service, ServiceModel
-from erpclaw_core.masters import _match
+from erpclaw_core.masters import match
 from erpclaw_core.money import MINOR_UNITS, canonical, quantize, to_amount, to_decimal
+from erpclaw_core.plugins import call_service
 
 from . import tables_lines as lt
 from . import tables_rates as rt
-from .rates import _company_rates, _latest_versions
+from .rates import ACCOUNT_HIGH, ACCOUNT_LOW, ACCOUNT_PREFIX, _check_percent, _company_rates, _latest_versions
 
 
 def _exact(v):
@@ -113,14 +116,12 @@ def _document_currency(ctx: Ctx, said: str | None) -> str:
     return code
 
 
-DOCUMENT_KINDS = {"invoice": ("sale", "both"), "credit_note": ("sale", "both"), "bill": ("purchase", "both")}
+SIDE_KINDS = {"sale": ("sale", "both"), "purchase": ("purchase", "both"), "both": ("both",)}
+DOCUMENT_KINDS = {"invoice": SIDE_KINDS["sale"], "credit_note": SIDE_KINDS["sale"], "bill": SIDE_KINDS["purchase"]}
 
 
-def _kind_choices(versions: list[dict], document: str, day: dt.date) -> list[str]:
-    """The active taxes valid on the document's day that its kind takes, sorted, each name once: the choices an
-    unmatched tax name comes back with. A tax of the other kind is never offered; named exactly, it keeps its own
-    refusal."""
-    kinds = DOCUMENT_KINDS[document]
+def _choices(versions: list[dict], kinds: tuple[str, ...], day: dt.date) -> list[str]:
+    """The distinct names of active taxes of these kinds on the given day."""
     return sorted({v["name"] for v in versions if v["active"] and v["kind"] in kinds
                    and (v["start_date"] is None or v["start_date"] <= day)
                    and (v["end_date"] is None or day <= v["end_date"])})
@@ -141,11 +142,11 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
     def version_for(said: str) -> dict:
         if said not in matched:
             try:
-                found = _match(latest, said, "tax")
+                found = match(latest, said, "tax")
             except Refusal as refused:
                 if refused.code != "tax_unknown":
                     raise
-                names = _kind_choices(versions, inp.document, day)
+                names = _choices(versions, DOCUMENT_KINDS[inp.document], day)
                 raise Refusal(refused.message, "tax_unknown", options=names, field="tax",
                               choices=[{"label": n, "ref": n} for n in names]) from None
             same = [v for v in versions if v["name"].casefold() == found["name"].casefold()]
@@ -305,6 +306,7 @@ def store_fn(ctx: Ctx, inp: StoreIn) -> dict:
 class RemoveUnpostedIn(ServiceModel):
     voucher_type: str = Field(min_length=1)
     voucher_id: str = Field(min_length=1)
+    voucher_line_ids: list[str] = Field(default_factory=list)
 
 
 class RemoveUnpostedOut(ServiceModel):
@@ -312,48 +314,281 @@ class RemoveUnpostedOut(ServiceModel):
 
 
 _VOUCHER_LINES = {
-    "supplier_bill": ("purchase_bill_line", "bill_id", "bill_line"),
-    "sales_invoice": ("sales_invoice_line", "invoice_id", "sales_invoice_line"),
-    "sales_credit_note": ("sales_credit_note_line", "credit_note_id", "sales_credit_note_line"),
+    "supplier_bill": ("bill_line", "purchases.voucher_line_ids"),
+    "sales_invoice": ("sales_invoice_line", "sales.voucher_line_ids"),
+    "sales_credit_note": ("sales_credit_note_line", "sales.voucher_line_ids"),
 }
 
 
 def remove_unposted_fn(ctx: Ctx, inp: RemoveUnpostedIn) -> dict:
     """Remove the link and report rows of a voucher that has no posting, as a draft's child rows go with the
     draft. A voucher with a posting is refused and nothing is removed."""
-    from erpclaw_core import models as m
-    from erpclaw_core.db import metadata
-
     posted = ctx.conn.execute(select(m.posting.c.id).where(
         m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == inp.voucher_type,
         m.posting.c.voucher_id == inp.voucher_id)).first()
     if posted is not None:
         raise Refusal("That voucher is posted, so its tax rows stay.", "voucher_posted")
+    owner, service = _VOUCHER_LINES.get(inp.voucher_type, (None, None))
+    ids = []
+    if service is not None:
+        ids = call_service(ctx, "tax", service, {
+            "voucher_type": inp.voucher_type, "voucher_id": inp.voucher_id})["line_ids"]
+    if "voucher_line_ids" in inp.model_fields_set:
+        if set(inp.voucher_line_ids) != set(ids):
+            raise Refusal("The line IDs must match the lines of that voucher.", "voucher_lines_mismatch")
+        ids = inp.voucher_line_ids
     res = ctx.conn.execute(lt.tax_line.delete().where(
         lt.tax_line.c.company_id == ctx.company_id,
         lt.tax_line.c.voucher_type == inp.voucher_type,
         lt.tax_line.c.voucher_id == inp.voucher_id))
     line_n = res.rowcount or 0
     link_n = 0
-    mapped = _VOUCHER_LINES.get(inp.voucher_type)
-    if mapped is not None:
-        table_name, fk, owner = mapped
-        parent = metadata.tables.get(table_name)
-        if parent is not None and fk in parent.c:
-            ids = list(ctx.conn.execute(select(parent.c.id).where(
-                parent.c.company_id == ctx.company_id,
-                parent.c[fk] == inp.voucher_id)).scalars())
-            if ids:
-                res_link = ctx.conn.execute(lt.tax_line_tax.delete().where(
-                    lt.tax_line_tax.c.company_id == ctx.company_id,
-                    lt.tax_line_tax.c.owner_type == owner,
-                    lt.tax_line_tax.c.owner_line_id.in_(ids)))
-                link_n = res_link.rowcount or 0
+    if ids:
+        res_link = ctx.conn.execute(lt.tax_line_tax.delete().where(
+            lt.tax_line_tax.c.company_id == ctx.company_id,
+            lt.tax_line_tax.c.owner_type == owner,
+            lt.tax_line_tax.c.owner_line_id.in_(ids)))
+        link_n = res_link.rowcount or 0
     return {"removed": line_n + link_n}
+
+
+class SeedRateFactsIn(ServiceModel):
+    pass
+
+
+class SeedRateFact(ServiceModel):
+    name: str
+    liability_account_id: str
+
+
+class SeedRateFactsOut(ServiceModel):
+    rows: list[SeedRateFact]
+
+
+def seed_rate_facts(ctx: Ctx, inp: SeedRateFactsIn) -> dict:
+    """Names already taken and the accounts used by the company's tax rates."""
+    table = rt.tax_rate
+    rows = ctx.conn.execute(select(table.c.name, table.c.liability_account_id).where(
+        table.c.company_id == ctx.company_id).distinct().order_by(table.c.name, table.c.liability_account_id))
+    return {"rows": [{"name": name, "liability_account_id": account} for name, account in rows]}
+
+
+class SeedRateIn(ServiceModel):
+    name: str = Field(min_length=1, max_length=60)
+    rate: str = Field(max_length=7, pattern=r"^(0|[1-9][0-9]*)(\.[0-9]{1,3})?$")
+    liability_account_id: str = Field(min_length=1, max_length=36)
+    source: str | None = None
+    checked_on: dt.date | None = None
+
+
+class AddRatesIn(ServiceModel):
+    rates: list[SeedRateIn]
+
+
+class AddRatesOut(ServiceModel):
+    rates: list[str]
+
+
+def _check_seed_account(ctx: Ctx, row: SeedRateIn) -> None:
+    """Require the live, dedicated liability leaf allocated for this rate."""
+    account = m.account
+    liabilities = select(account.c.id).where(
+        account.c.company_id == ctx.company_id, account.c.number == "2000",
+        account.c.is_group.is_(True), account.c.frozen.is_(False)).scalar_subquery()
+    rate = rt.tax_rate
+    already_used = select(rate.c.id).where(
+        rate.c.company_id == ctx.company_id, rate.c.liability_account_id == row.liability_account_id).exists()
+    number = ctx.conn.execute(select(account.c.number).where(
+        account.c.company_id == ctx.company_id, account.c.id == row.liability_account_id,
+        account.c.parent_id == liabilities, account.c.name == f"{ACCOUNT_PREFIX}{row.name}",
+        account.c.root_type == "liability", account.c.normal_side == "credit", account.c.account_type.is_(None),
+        account.c.is_group.is_(False), account.c.frozen.is_(False), ~already_used)).scalar_one_or_none()
+    if number is None or not re.fullmatch(r"[0-9]{4}", number) or not ACCOUNT_LOW <= int(number) <= ACCOUNT_HIGH:
+        raise Refusal("The seed rate needs its own tax liability account.", "tax_account_invalid")
+
+
+def add_rates(ctx: Ctx, inp: AddRatesIn) -> dict:
+    """Insert new seed rates in input order inside the caller's approved commit."""
+    if ctx.conn.execute(select(m.posting.c.id).where(
+            m.posting.c.company_id == ctx.company_id).limit(1)).first() is not None:
+        raise Refusal("Rates cannot be seeded once postings exist.", "postings_exist")
+    table = rt.tax_rate
+    have = {name.casefold() for name in ctx.conn.execute(select(table.c.name).where(
+        table.c.company_id == ctx.company_id)).scalars()}
+    added = []
+    for row in inp.rates:
+        name = row.name.casefold()
+        if name in have:
+            continue
+        _check_percent(Decimal(row.rate))
+        _check_seed_account(ctx, row)
+        ctx.conn.execute(table.insert().values(
+            id=new_id(), company_id=ctx.company_id, name=row.name, kind="sale", type="percent",
+            rate=row.rate, fixed_amount=None, price_included=False, start_date=None, end_date=None,
+            active=True, liability_account_id=row.liability_account_id, source=row.source, checked_on=row.checked_on))
+        have.add(name)
+        added.append(row.name)
+    return {"rates": added}
+
+
+# Neither NUL nor a surrogate code point can occur in PostgreSQL UTF-8 text.
+_UNSTORABLE_TEXT = re.compile(r"[\x00\ud800-\udfff]")
+
+
+class RateFacts(ServiceModel):
+    name: str
+    price_included: bool
+    rate: str | None
+    liability_account_id: str
+
+
+class RatesByIdIn(ServiceModel):
+    rate_ids: list[str]
+
+
+class RateVersion(RateFacts):
+    id: str
+
+
+class RatesByIdOut(ServiceModel):
+    rows: list[RateVersion]
+
+
+def rates_by_id(ctx: Ctx, inp: RatesByIdIn) -> dict:
+    """Reads the named tax rate versions and their liability accounts."""
+    ids = list(dict.fromkeys(rate_id for rate_id in inp.rate_ids if not _UNSTORABLE_TEXT.search(rate_id)))
+    if not ids:
+        return {"rows": []}
+    rate = rt.tax_rate.c
+    filters = dialect.id_filters(ctx.conn, rate.id, ids)
+    rows = []
+    for among in filters:
+        query = select(rate.id, rate.name, rate.price_included, rate.rate, rate.liability_account_id).where(
+            rate.company_id == ctx.company_id, among).order_by(rate.id)
+        rows.extend({str(key): value for key, value in row.items()} for row in ctx.conn.execute(query).mappings())
+    if len(filters) > 1:  # each slice came in order; put the whole back in it
+        rows.sort(key=lambda row: row["id"])
+    return {"rows": rows}
+
+
+class StoredLinesIn(ServiceModel):
+    voucher_type: str
+    voucher_id: str
+
+
+class StoredTaxLine(RateFacts):
+    id: str
+    line_no: int
+    kind: Literal["base", "tax"]
+    tax_rate_id: str
+    currency: str
+    base: str
+    amount: str
+
+
+class StoredLinesOut(ServiceModel):
+    rows: list[StoredTaxLine]
+
+
+class StoredLinesBatchIn(ServiceModel):
+    vouchers: list[StoredLinesIn]
+
+
+class VoucherTaxLine(StoredTaxLine):
+    voucher_type: str
+    voucher_id: str
+
+
+class StoredLinesBatchOut(ServiceModel):
+    rows: list[VoucherTaxLine]
+
+
+def _stored_lines(ctx: Ctx, vouchers: list[StoredLinesIn], *, include_voucher: bool) -> dict:
+    pairs = dict.fromkeys((v.voucher_type, v.voucher_id) for v in vouchers
+                          if not _UNSTORABLE_TEXT.search(v.voucher_type) and not _UNSTORABLE_TEXT.search(v.voucher_id))
+    if not pairs:
+        return {"rows": []}
+    line, rate = lt.tax_line.c, rt.tax_rate.c
+    query = select(
+        line.id, line.line_no, line.kind, line.tax_rate_id, line.currency,
+        cast(line.base, String).label("base"), cast(line.amount, String).label("amount"),
+        rate.name, rate.price_included, rate.rate, rate.liability_account_id,
+    ).select_from(lt.tax_line.join(rt.tax_rate, (line.company_id == rate.company_id) & (line.tax_rate_id == rate.id)))
+    if include_voucher:
+        query = query.add_columns(line.voucher_type, line.voucher_id)
+    filters = dialect.pair_filters(ctx.conn, line.voucher_type, line.voucher_id, pairs)
+    rows = []
+    for among in filters:
+        chunk_query = query.where(line.company_id == ctx.company_id, among).order_by(
+            line.voucher_type, line.voucher_id, line.line_no, line.tax_rate_id, line.kind)
+        rows.extend({str(key): value for key, value in row.items()}
+                    for row in ctx.conn.execute(chunk_query).mappings())
+    if len(filters) > 1 and include_voucher:
+        rows.sort(key=lambda row: (row["voucher_type"], row["voucher_id"], row["line_no"],
+                                   row["tax_rate_id"], row["kind"]))
+    return {"rows": rows}
+
+
+def stored_lines(ctx: Ctx, inp: StoredLinesIn) -> dict:
+    """Reads all stored tax rows for one voucher and the facts of the rate versions they cite."""
+    return _stored_lines(ctx, [inp], include_voucher=False)
+
+
+def stored_lines_batch(ctx: Ctx, inp: StoredLinesBatchIn) -> dict:
+    """Reads the stored tax rows of several vouchers in one call, including historical rows."""
+    return _stored_lines(ctx, inp.vouchers, include_voucher=True)
+
+
+class ExemptRowIn(ServiceModel):
+    customer_id: str
+
+
+class ExemptRowOut(ServiceModel):
+    id: str | None
+
+
+def exempt_row(ctx: Ctx, inp: ExemptRowIn) -> dict:
+    """Finds the stored tax exemption row for one customer."""
+    if _UNSTORABLE_TEXT.search(inp.customer_id):
+        return {"id": None}
+    party = rt.tax_exempt_party.c
+    found = ctx.conn.execute(select(party.id).where(
+        party.company_id == ctx.company_id, party.customer_id == inp.customer_id)).scalar_one_or_none()
+    return {"id": found}
+
+
+def _iso_day(value: object) -> dt.date:
+    if isinstance(value, str):
+        day = dt.date.fromisoformat(value)
+        if value == day.isoformat():
+            return day
+    raise ValueError("Use an ISO date in YYYY-MM-DD form.")
+
+
+class ChoicesOnIn(ServiceModel):
+    date: Annotated[dt.date, BeforeValidator(_iso_day)]
+    side: Literal["sale", "purchase", "both"]
+
+
+class ChoicesOnOut(ServiceModel):
+    names: list[str]
+
+
+def choices_on(ctx: Ctx, inp: ChoicesOnIn) -> dict:
+    """Lists the active tax choices for a day and side."""
+    return {"names": _choices(_company_rates(ctx), SIDE_KINDS[inp.side], inp.date)}
 
 
 SERVICES = [
     Service("compute", "read", ComputeIn, ComputeOut, compute_fn),
     Service("store", "write", StoreIn, StoreOut, store_fn),
     Service("remove_unposted", "write", RemoveUnpostedIn, RemoveUnpostedOut, remove_unposted_fn),
+    Service("seed_rate_facts", "read", SeedRateFactsIn, SeedRateFactsOut, seed_rate_facts),
+    Service("add_rates", "write", AddRatesIn, AddRatesOut, add_rates),
+    Service("rates_by_id", "read", RatesByIdIn, RatesByIdOut, rates_by_id, read_when_disabled=True),
+    Service("stored_lines", "read", StoredLinesIn, StoredLinesOut, stored_lines, read_when_disabled=True),
+    Service("exempt_row", "read", ExemptRowIn, ExemptRowOut, exempt_row),
+    Service("choices_on", "read", ChoicesOnIn, ChoicesOnOut, choices_on),
+    Service("stored_lines_batch", "read", StoredLinesBatchIn, StoredLinesBatchOut, stored_lines_batch,
+            read_when_disabled=True),
 ]

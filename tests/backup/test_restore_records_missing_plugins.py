@@ -7,6 +7,7 @@ are left to the company setup, which installs the plugins as in a fresh install.
 """
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import Column, String, Table, select, text
 from sqlalchemy.engine import make_url
 
@@ -41,10 +42,12 @@ def downgrade() -> None:
 
 
 def _installs(engine) -> dict:
+    """The install records with the columns these books have (older books lack the columns later revisions add)."""
     with engine.connect() as conn:
-        return {r["name"]: dict(r) for r in conn.execute(select(m.plugin_install)).mappings()}
+        return {r["name"]: dict(r) for r in conn.execute(text("SELECT * FROM plugin_install")).mappings()}
 
 
+@pytest.mark.postgres_only("created databases")
 def test_restore_records_a_missing_plugin_switched_off_and_offers_it(engine, tmp_path, pg_new,
                                                                      monkeypatch):
     """One plugin fewer than the engine: after the restore it is recorded off, its branch at head."""
@@ -89,6 +92,7 @@ def test_restore_records_a_missing_plugin_switched_off_and_offers_it(engine, tmp
         _branch_ids.cache_clear()
 
 
+@pytest.mark.postgres_only("created databases")
 def test_restore_leaves_a_real_mail_sender_unrecorded(engine, tmp_path, pg_new):
     """A plugin with the send_message slot stays unrecorded after a restore, as after an update."""
     upgradeable_books(engine, "0011", "sales_0001")
@@ -106,6 +110,7 @@ def test_restore_leaves_a_real_mail_sender_unrecorded(engine, tmp_path, pg_new):
         restored.dispose()
 
 
+@pytest.mark.postgres_only("created databases")
 def test_restore_of_an_empty_older_backup_then_setup_matches_a_fresh_setup(engine, tmp_path, pg_new):
     """Empty books hold no install row, so nothing is missing: the later company setup installs as fresh."""
     from conftest import drop_everything, empty_books

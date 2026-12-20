@@ -12,8 +12,9 @@ import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-from sqlalchemy import text
 
+
+from . import dialect
 from .common import Refusal
 
 
@@ -36,6 +37,8 @@ class _Closed:
 _CLOSED = _Closed()
 
 _run: ContextVar[_Run | _Closed | None] = ContextVar("erpclaw_outside_run", default=None)
+
+_clock = time.monotonic  # the clock of a run's deadline; a test puts a fake clock here
 
 
 @dataclass(frozen=True)
@@ -76,7 +79,7 @@ def take(plugin: str, host: str) -> None:
         return
     if run is _CLOSED or run.plugin != plugin:
         raise Refusal(_CLOSED_TEXT, "outside_closed")
-    if time.monotonic() > run.deadline:
+    if _clock() > run.deadline:
         raise Refusal(_time_text(run.seconds), "outside_time")
     if run.left <= 0:
         raise Refusal(_budget_text(run.calls), "outside_budget")
@@ -96,7 +99,7 @@ def current() -> RunInfo | None:
 def budget(plugin: str, kind: str, calls: int, seconds: int):
     """Run with a budget of `calls` outside calls before `seconds` pass, for one plugin."""
     run = _Run(plugin=plugin, kind=kind, left=calls, calls=calls, seconds=seconds,
-               deadline=time.monotonic() + seconds)
+               deadline=_clock() + seconds)
     token = _run.set(run)
     try:
         yield RunInfo(kind=run.kind, calls_left=run.left, deadline=run.deadline)
@@ -117,9 +120,7 @@ def closed():
 def poll_baseline(conn) -> dict[str, tuple[int, int, int]]:
     """Per-table row counts of the current transaction, now: what the poll's run adds to them is what the
     run itself changed. The poll paths snapshot this when their transaction starts."""
-    rows = conn.execute(text("SELECT relname, n_tup_ins, n_tup_upd, n_tup_del "
-                             "FROM pg_stat_xact_user_tables")).all()
-    return {relname: (ins or 0, upd or 0, deleted or 0) for relname, ins, upd, deleted in rows}
+    return dialect.transaction_change_counts(conn)
 
 
 def state_only(conn, plugin: str, baseline: dict[str, tuple[int, int, int]] | None = None) -> None:
@@ -134,12 +135,9 @@ def state_only(conn, plugin: str, baseline: dict[str, tuple[int, int, int]] | No
     from .plugins import REGISTRY
 
     allowed = set(REGISTRY.plugins[plugin].manifest.state_tables)
-    counts = conn.execute(text("SHOW track_counts")).scalar()
-    if str(counts).strip().lower() in ("off", "false", "0", "no"):
+    if not dialect.counts_are_tracked(conn):
         raise Refusal("That check could not prove it left the books alone; nothing was saved.", "state_only")
-    rows = conn.execute(text("SELECT relname, n_tup_ins, n_tup_upd, n_tup_del "
-                             "FROM pg_stat_xact_user_tables")).all()
-    for relname, ins, upd, deleted in rows:
+    for relname, (ins, upd, deleted) in dialect.transaction_change_counts(conn).items():
         grown = (ins or 0) + (upd or 0) + (deleted or 0)
         if baseline is not None:
             base = baseline.get(relname, (0, 0, 0))

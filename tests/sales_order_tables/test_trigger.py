@@ -41,6 +41,7 @@ def _revision_row(b: Books, order: dict, key: str | None = None) -> None:
             created_at=datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_cancel_with_a_delivery_refuses(engine):
     b = _books(engine)
     _, so = b.run("create_sales_order", customer="Acme Corporation",
@@ -57,6 +58,7 @@ def test_a_cancel_with_a_delivery_refuses(engine):
     assert _order(b, number)["status"] != "cancelled"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_second_change_of_a_cancelled_order_refuses(engine):
     b = _books(engine)
     _, so = b.run("create_sales_order", customer="Acme Corporation",
@@ -78,6 +80,7 @@ def test_a_second_change_of_a_cancelled_order_refuses(engine):
                          {"i": order["id"]})
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_total_change_without_a_revision_row_refuses(engine):
     b = _books(engine)
     _, so = b.run("create_sales_order", customer="Acme Corporation",
@@ -104,6 +107,7 @@ def test_a_total_change_without_a_revision_row_refuses(engine):
     assert _order(b, number)["revision"] == 2
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_jump_of_two_revisions_refuses(engine):
     b = _books(engine)
     _, so = b.run("create_sales_order", customer="Acme Corporation",

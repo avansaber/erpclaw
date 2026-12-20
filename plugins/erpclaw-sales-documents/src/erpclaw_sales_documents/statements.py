@@ -3,7 +3,7 @@
 Each line contributes debit minus credit; opening is the sum before the
 from-date; the buckets are opening, invoiced, paid, return and closing. The
 statement uses exact decimal
-text throughout and reads the sales tables and core's hand opening items.
+text throughout and reads through the sales plugin's declared statement rows.
 
 Two currencies are never added: each document counts in its own
 currency, at that currency's scale. A customer whose documents are in one
@@ -19,23 +19,23 @@ from decimal import Decimal
 from typing import Literal
 
 from pydantic import AliasChoices, Field
-from sqlalchemy import select
 
-from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Shown
-from erpclaw_core.db import metadata
 from erpclaw_core.masters import find_customer
 from erpclaw_core.money import fmt, quantize, to_decimal
+from erpclaw_core.plugins import call_service
 
 ZERO = Decimal("0")
 
-
-def _table(name: str):
-    """A table through core's shared metadata: a plugin never imports
-    another plugin's package. Looked up late, so the import order of the
-    plugins cannot matter."""
-    return metadata.tables[name]
+# Invoices, refunds and hand opening items add; payments, credit notes,
+# write-offs and discounts subtract.
+KINDS = ("invoices", "payments", "notes", "refunds", "writeoffs", "discounts", "openings")
+COLUMN = {"invoices": "total", "payments": "amount", "notes": "total", "refunds": "amount",
+          "writeoffs": "amount", "discounts": "amount", "openings": "amount"}
+SIGN = {"invoices": 1, "payments": -1, "notes": -1, "refunds": 1, "writeoffs": -1,
+        "discounts": -1, "openings": 1}
+ROWS_SHOWN = 50
 
 
 class CustomerStatement(Input):
@@ -48,12 +48,6 @@ class CustomerStatement(Input):
         default=False, description="true only if the owner asked for paid items too.")
 
 
-# Invoices that count toward the balance: everything posted. Drafts owe nothing yet; a cancelled invoice counts
-# until the day of its cancel, as every other undone document does (`_undone_on`).
-STATEMENT_INVOICE = ("submitted", "partly_paid", "paid", "credited", "written_off")
-OPEN_INVOICE = ("submitted", "partly_paid")
-
-
 def _q(currency: str, value) -> Decimal:
     """At the currency's scale, with no negative zero."""
     out = quantize(to_decimal(value), currency)
@@ -62,139 +56,6 @@ def _q(currency: str, value) -> Decimal:
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
     return f"{sh.amount(v, what, of)} {sh.currency}"
-
-
-def _undone_on(ctx: Ctx, voucher_type: str) -> dict[str, dt.date]:
-    """Each document of the type whose posting a reversal undid, with the reversal's date. The document stands
-    until that day: a statement to an earlier day still shows it, as the ledger and aged receivables do."""
-    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
-    return dict(ctx.conn.execute(select(original.c.voucher_id, reversal.c.posting_date).join(
-        reversal, (reversal.c.company_id == original.c.company_id)
-        & (reversal.c.reverses_posting_id == original.c.id)).where(
-        original.c.company_id == ctx.company_id, original.c.voucher_type == voucher_type)).all())
-
-
-def _dated(rows, undone: dict[str, dt.date], keep_id: bool = False) -> list[dict]:
-    """The rows, each with the day its undo was posted (`undone_on`, None while it stands)."""
-    out = []
-    for r in rows:
-        row = dict(r)
-        row["undone_on"] = undone.get(row["id"])
-        if not keep_id:
-            row.pop("id")
-        out.append(row)
-    return out
-
-
-def _invoices(ctx: Ctx, customer_id: str) -> list[dict]:
-    inv = _table("sales_invoice")
-    undone = _undone_on(ctx, "sales_invoice")
-    rows = ctx.conn.execute(select(inv).where(
-        inv.c.company_id == ctx.company_id, inv.c.customer_id == customer_id,
-        inv.c.status.in_((*STATEMENT_INVOICE, "cancelled")))).mappings()
-    return _dated([r for r in rows if r["status"] != "cancelled" or r["id"] in undone], undone, keep_id=True)
-
-
-def _payments(ctx: Ctx, customer_id: str) -> list[dict]:
-    """The payments received; a reversed one counts until the day of its reversal."""
-    pay = _table("sales_payment")
-    undone = _undone_on(ctx, "sales_payment")
-    rows = ctx.conn.execute(select(pay).where(
-        pay.c.company_id == ctx.company_id, pay.c.customer_id == customer_id,
-        pay.c.status.in_(("submitted", "cancelled")))).mappings()
-    return _dated([r for r in rows if r["status"] == "submitted" or r["id"] in undone], undone, keep_id=True)
-
-
-def _credit_notes(ctx: Ctx, customer_id: str) -> list[dict]:
-    note = _table("sales_credit_note")
-    return _dated(ctx.conn.execute(select(note).where(
-        note.c.company_id == ctx.company_id,
-        note.c.customer_id == customer_id)).mappings(), _undone_on(ctx, "sales_credit_note"), keep_id=True)
-
-
-def _refunds(ctx: Ctx, customer_id: str) -> list[dict]:
-    ref = _table("sales_refund")
-    return _dated(ctx.conn.execute(select(ref).where(
-        ref.c.company_id == ctx.company_id, ref.c.customer_id == customer_id,
-        ref.c.status == "submitted")).mappings(), _undone_on(ctx, "sales_refund"), keep_id=True)
-
-
-def _writeoffs(ctx: Ctx, customer_id: str) -> list[dict]:
-    """Write-offs for the customer's invoices, each with its invoice's number."""
-    wo, inv = _table("sales_write_off"), _table("sales_invoice")
-    rows = ctx.conn.execute(select(
-        wo.c.id, wo.c.posting_date, wo.c.amount, wo.c.currency, inv.c.number.label("number"))
-        .join(inv, inv.c.id == wo.c.invoice_id)
-        .where(wo.c.company_id == ctx.company_id,
-               inv.c.customer_id == customer_id)).mappings().all()
-    return _dated(rows, _undone_on(ctx, "sales_write_off"))
-
-
-def _discounts(ctx: Ctx, customer_id: str) -> list[dict]:
-    """Discounts granted after submit on the customer's invoices, each with its invoice's number; an undone
-    discount counts until the day of its undo."""
-    disc, inv = _table("sales_invoice_discount"), _table("sales_invoice")
-    rows = ctx.conn.execute(select(
-        disc.c.id, disc.c.posting_date, disc.c.amount, disc.c.currency, inv.c.number.label("number"))
-        .join(inv, inv.c.id == disc.c.invoice_id)
-        .where(disc.c.company_id == ctx.company_id,
-               inv.c.customer_id == customer_id)).mappings().all()
-    return _dated(rows, _undone_on(ctx, "sales_discount"))
-
-
-def _openings(ctx: Ctx, customer_id: str) -> list[dict]:
-    """The hand opening items of the customer: each counts at its full amount,
-    never its open rest, since the payments that settled it are rows of their own."""
-    op = _table("customer_opening_receivable")
-    rows = ctx.conn.execute(select(op).where(
-        op.c.company_id == ctx.company_id, op.c.customer_id == customer_id)).mappings().all()
-    out = []
-    for r in rows:
-        row = dict(r)
-        row["number"] = row["old_reference"] or row["source_number"]
-        out.append(row)
-    return out
-
-
-def _default_from(ctx: Ctx, customer_id: str, to_eff: dt.date, include_paid: bool) -> dt.date:
-    """The first date covered when none was sent: the first open item's date,
-    or, when paid items were asked for too, the first item's date."""
-    if not include_paid:
-        inv = _table("sales_invoice")
-        dates = [r["posting_date"] for r in ctx.conn.execute(select(inv.c.posting_date).where(
-            inv.c.company_id == ctx.company_id, inv.c.customer_id == customer_id,
-            inv.c.status.in_(OPEN_INVOICE))).mappings().all()]
-        op = _table("customer_opening_receivable")
-        dates += [r["posting_date"] for r in ctx.conn.execute(select(op.c.posting_date).where(
-            op.c.company_id == ctx.company_id, op.c.customer_id == customer_id,
-            op.c.status == "open")).mappings().all()]
-        if dates:
-            first = min(dates)
-            return first if first <= to_eff else to_eff
-        return to_eff
-    dates = []
-    dates += [r["posting_date"] for r in _invoices(ctx, customer_id)]
-    dates += [r["posting_date"] for r in _payments(ctx, customer_id)]
-    dates += [r["posting_date"] for r in _credit_notes(ctx, customer_id)]
-    dates += [r["posting_date"] for r in _refunds(ctx, customer_id)]
-    dates += [r["posting_date"] for r in _writeoffs(ctx, customer_id)]
-    dates += [r["posting_date"] for r in _discounts(ctx, customer_id)]
-    dates += [r["posting_date"] for r in _openings(ctx, customer_id)]
-    if not dates:
-        return to_eff
-    first = min(dates)
-    return first if first <= to_eff else to_eff
-
-
-# Each kind of document: its rows' money column and its sign on the balance.
-# Invoices, refunds and hand opening items add; payments, credit notes,
-# write-offs and discounts subtract.
-KINDS = ("invoices", "payments", "notes", "refunds", "writeoffs", "discounts", "openings")
-COLUMN = {"invoices": "total", "payments": "amount", "notes": "total", "refunds": "amount",
-          "writeoffs": "amount", "discounts": "amount", "openings": "amount"}
-SIGN = {"invoices": 1, "payments": -1, "notes": -1, "refunds": 1, "writeoffs": -1,
-        "discounts": -1, "openings": 1}
-ROWS_SHOWN = 50
 
 
 def _block(currency: str, docs: dict[str, list[dict]], from_eff: dt.date, to_eff: dt.date) -> dict:
@@ -281,13 +142,16 @@ def get_customer_statement(ctx: Ctx, inp: CustomerStatement) -> Result:
     if inp.from_date is not None and inp.from_date > to_eff:
         raise Refusal(f"The from date {inp.from_date.isoformat()} is after the to date "
                       f"{to_eff.isoformat()}.", "date_range", field="from_date")
-    from_eff = inp.from_date if inp.from_date is not None else _default_from(
-        ctx, cust["id"], to_eff, inp.include_paid)
-
-    docs = {"invoices": _invoices(ctx, cust["id"]), "payments": _payments(ctx, cust["id"]),
-            "notes": _credit_notes(ctx, cust["id"]), "refunds": _refunds(ctx, cust["id"]),
-            "writeoffs": _writeoffs(ctx, cust["id"]), "discounts": _discounts(ctx, cust["id"]),
-            "openings": _openings(ctx, cust["id"])}
+    rows_out = call_service(ctx, "sales_documents", "sales.statement_rows",
+                            {"customer_id": cust["id"],
+                             "from_date": inp.from_date.isoformat() if inp.from_date is not None else None,
+                             "to_date": to_eff.isoformat(), "include_paid": inp.include_paid})
+    from_eff = dt.date.fromisoformat(rows_out["from_date"])
+    docs = {kind: [{"number": r["number"], "currency": r["currency"],
+                    COLUMN[kind]: to_decimal(r["amount"]),
+                    "posting_date": dt.date.fromisoformat(r["posting_date"]),
+                    "undone_on": dt.date.fromisoformat(r["undone_on"]) if r["undone_on"] else None}
+                   for r in rows_out[kind]] for kind in KINDS}
     # Each currency of a document up to the to date; the books currency first.
     seen = {r["currency"] for k in KINDS for r in docs[k] if r["posting_date"] <= to_eff}
     order = sorted(seen, key=lambda c: (c != ctx.currency, c))

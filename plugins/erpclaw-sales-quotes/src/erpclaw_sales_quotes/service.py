@@ -15,9 +15,9 @@ from sqlalchemy import select
 
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Service, ServiceModel
-from erpclaw_core.db import metadata
 from erpclaw_core.money import quantize, to_decimal
 from erpclaw_core.numbering import next_number
+from erpclaw_core.plugins import call_service
 
 from . import tables as t
 
@@ -119,20 +119,19 @@ def estimate_lines(ctx: Ctx, estimate_id: str) -> list[dict]:
 
 def invoice_number(ctx: Ctx, stored: str | None) -> str | None:
     """The stored invoice link as its number, for owner-facing words. The link is kept exactly as the
-    caller gave it (an id or a number); an id resolves through the books' own invoice rows."""
+    caller gave it (an id or a number); an id resolves through the sales read, an exact issued number
+    next and then the same number upper-cased, as the legacy lookup did. A miss, or the sales app off,
+    keeps the stored text."""
     if not stored:
         return stored
-    inv = metadata.tables.get("sales_invoice")
-    if inv is None:
-        return stored
-    rows = [dict(r) for r in ctx.conn.execute(select(inv.c.id, inv.c.number).where(
-        inv.c.company_id == ctx.company_id)).mappings()]
-    for r in rows:
-        if r["id"] == stored:
-            return r["number"]
-    for r in rows:
-        if r["number"].upper() == stored.strip().upper():
-            return r["number"]
+    for inp in ({"invoice_id": stored}, {"number": stored}, {"number": stored.strip().upper()}):
+        try:
+            return call_service(ctx, "sales_quotes", "sales.invoice_state", inp)["number"]
+        except Refusal as exc:
+            if exc.code == "plugin_not_enabled":
+                return stored
+            if exc.code != "invoice_unknown":
+                raise
     return stored
 
 

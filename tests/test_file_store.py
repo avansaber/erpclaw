@@ -91,6 +91,7 @@ def test_a_missing_file_is_refused_at_get(engine):
     assert e.value.code == "file_altered"
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_another_companys_file_id_is_refused(engine):
     with engine.connect() as conn:
         mine = conn.execute(select(m.company.c.name)).scalar_one()
@@ -325,8 +326,9 @@ def test_no_file_store_or_backup_code_makes_folders_with_parents():
         src = pyinspect.getsource(mod)
         assert not re.search(r"makedirs|parents\s*=\s*True", src), mod.__name__
     src = pyinspect.getsource(bk)
-    assert re.findall(r"makedirs|parents\s*=\s*True", src) == ["parents=True"]
+    assert re.findall(r"makedirs|parents\s*=\s*True", src) == ["parents=True", "parents=True"]
     assert '(path / "tables").mkdir(parents=True)' in src  # the backup's own destination folder
+    assert "target_path.parent.mkdir(parents=True" in src  # the restore's own destination folder
 
 
 def test_a_company_id_or_sha256_that_could_leave_the_root_is_refused():
@@ -474,6 +476,7 @@ def case_twins():
     admin.dispose()
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_two_books_named_only_by_case_apart_keep_separate_roots_and_read_only_their_own(case_twins):
     upper, lower = case_twins
     a = _put(upper, data=PDF + b"upper\n")
@@ -507,18 +510,21 @@ def books_id_of(engine) -> str:
 
 # --- the database keeps the rows -------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("roles and grants")
 def test_an_update_of_a_file_row_is_refused_by_the_database(engine):
     fid = _put(engine)
     with engine.begin() as conn, pytest.raises(DBAPIError, match="append-only"):
         conn.execute(m.file_object.update().where(m.file_object.c.id == fid).values(size=1))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_truncate_is_refused_by_the_database(engine):
     _put(engine)
     with engine.begin() as conn, pytest.raises(DBAPIError, match="append-only"):
         conn.exec_driver_sql("TRUNCATE file_object CASCADE")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_row_kept_as_long_as_the_books_can_never_be_deleted(engine):
     fid = _put(engine)
     with engine.begin() as conn, pytest.raises(DBAPIError, match="only after its retention date"):
@@ -535,6 +541,7 @@ def _insert_dated(engine, retention: dt.date, voucher_id: str = "inv-old") -> st
     return new["id"]
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_row_not_yet_past_its_date_is_refused_and_one_past_it_is_deleted_with_its_audit_row(engine):
     with engine.connect() as conn:
         utc_today = conn.exec_driver_sql("SELECT (now() AT TIME ZONE 'UTC')::date").scalar()
@@ -550,6 +557,7 @@ def test_a_row_not_yet_past_its_date_is_refused_and_one_past_it_is_deleted_with_
     assert audit["document_id"] == "inv-past-dated" and set(detail) == {"file_id", "sha256", "size"}
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_retention_date_is_compared_in_utc_whatever_the_sessions_time_zone(engine):
     with engine.connect() as conn:
         utc_today = conn.exec_driver_sql("SELECT (now() AT TIME ZONE 'UTC')::date").scalar()
@@ -560,6 +568,7 @@ def test_the_retention_date_is_compared_in_utc_whatever_the_sessions_time_zone(e
             conn.execute(m.file_object.delete().where(m.file_object.c.id == fid))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_deleting_a_company_that_has_a_book_lifetime_file_is_refused(engine):
     """The foreign key refuses (RESTRICT); a cascade would reach the row and be refused by its trigger instead."""
     cid = "c0ffee00-0000-4000-8000-000000000001"
@@ -702,6 +711,7 @@ def _invariant(engine) -> None:
 
 
 @pytest.mark.parametrize("point", ["retire_after_delete", "retire_after_lock", "retire_after_check"])
+@pytest.mark.postgres_only("row locks")
 def test_a_put_interleaved_with_retire_at_each_step_never_breaks_a_row(engine, monkeypatch, point):
     import threading
 
@@ -740,6 +750,7 @@ def test_a_put_interleaved_with_retire_at_each_step_never_breaks_a_row(engine, m
     _invariant(engine)
 
 
+@pytest.mark.postgres_only("row locks")
 def test_retire_waits_for_a_put_of_the_same_bytes_that_holds_their_lock(engine, monkeypatch):
     import threading
 

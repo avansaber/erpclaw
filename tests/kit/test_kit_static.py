@@ -20,7 +20,7 @@ PACKAGE = Path(erpclaw_plugin_kit.__file__).resolve().parent
 
 def test_the_checks_are_named_in_one_list_and_sorted_by_number():
     checks = erpclaw_plugin_kit.checks()
-    assert [n for n, _, _ in checks] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert [n for n, _, _ in checks] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     for number, title, run in checks:
         assert isinstance(number, int) and isinstance(title, str) and title
         assert callable(run)
@@ -41,8 +41,8 @@ def _planted(name, number):
 
 
 def test_a_planted_check_module_joins_in_its_place_by_its_number():
-    modules = [*erpclaw_plugin_kit.CHECKS, _planted("check_planted", 9)]
-    assert [n for n, _, _ in erpclaw_plugin_kit.checks(modules)] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    modules = [*erpclaw_plugin_kit.CHECKS, _planted("check_planted", 10)]
+    assert [n for n, _, _ in erpclaw_plugin_kit.checks(modules)] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
 
 def test_two_modules_with_one_number_refuse():

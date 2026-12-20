@@ -22,6 +22,7 @@ from erpclaw_core.db import metadata
 from erpclaw_core.money import fmt_rate, quantize, share_of, to_decimal
 
 from . import match as matchbox
+from . import order_tables as ot
 from . import tables as t
 
 from .progress import find_order, line_of, net_rate, receipt_line_totals, recompute_status
@@ -32,6 +33,10 @@ RECEIPT_TABLE = "purchase_receipt"
 RECEIPT_LINE_TABLE = "purchase_receipt_line"
 CREDIT_TABLE = "supplier_credit"
 CREDIT_LINE_TABLE = "supplier_credit_line"
+
+_RECHECK_TABLES = {table.name: table for table in (
+    m.item, ot.purchase_order, ot.purchase_order_line, ot.purchase_receipt, ot.purchase_receipt_line,
+)}
 
 STOCK_RECEIVED_ROLE = "stock_received_not_billed"
 VARIANCE_ROLE = "purchase_price_variance"
@@ -572,7 +577,7 @@ def resolve_all(ctx: Ctx, supplier: dict, requests: list[dict], currency: str) -
 
 
 def _row_by_id(ctx: Ctx, table_name: str, row_id: str) -> dict | None:
-    table = metadata.tables[table_name]
+    table = _RECHECK_TABLES[table_name]
     row = ctx.conn.execute(select(table).where(
         table.c.company_id == ctx.company_id, table.c.id == row_id)).mappings().first()
     return dict(row) if row is not None else None

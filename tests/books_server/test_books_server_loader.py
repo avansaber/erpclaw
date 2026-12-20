@@ -25,6 +25,7 @@ from mcp.types import Tool
 from test_books_server_helpers import (Elicitation, Notes, asgi_json, build_open,
                                        make_settings, meta, newest_card, tool_payload,
                                        wait_for)
+from conftest import PG_URL
 
 LIST_CHANGED = "notifications/tools/list_changed"
 LINE = re.compile(r"^(?P<area>[a-z_]+)(?: \((?P<purpose>.*)\))?: (?P<tools>.+)$")
@@ -379,6 +380,7 @@ def test_before_the_set_up_the_list_and_text_are_todays_then_the_core_and_start_
         eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_viewer_gets_an_index_of_read_tools_only(engine):
     """A viewer (read rights only)."""
     async def scenario():
@@ -452,5 +454,5 @@ def test_unknown_start_area_refuses_to_start(engine, monkeypatch):
         build_open(engine, door.person(engine), loader=True, start_areas=("invoices", "payroll"))
     monkeypatch.setenv("ERPCLAW_BOOKS_LOADER", "on")
     monkeypatch.setenv("ERPCLAW_BOOKS_START_AREAS", "invoices,payroll")
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     assert main([]) == 2

@@ -5,14 +5,12 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from erpclaw_core import masters
+from erpclaw_core import document_numbers, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
-from erpclaw_core.manifest import parse_use
 from erpclaw_core.money import fmt, quantize
 from erpclaw_core.periods import fiscal_year_bounds, fiscal_year_of
-from erpclaw_core.plugins import REGISTRY, call_service
 
 from erpclaw_reports import shared
 
@@ -41,7 +39,7 @@ def _resolve_parties(ctx: Ctx, said: str) -> list[dict]:
     if exact:
         return exact
     try:
-        return [masters._match(rows, said, "party")]
+        return [masters.match(rows, said, "party")]
     except Refusal as exc:
         if exc.code == "party_ambiguous":
             opts = list(exc.options or [])
@@ -58,65 +56,22 @@ def _resolve_parties(ctx: Ctx, said: str) -> list[dict]:
 
 
 CALLER = "reports"
-SERVICE = "voucher_numbers"
-
-
-def _owners() -> dict[str, str]:
-    """Each voucher type's number lookup, from the registry's manifests: only a
-    type its own plugin lists in voucher_types is ever asked. A journal
-    posting already carries its number and lists no type, so it is never
-    asked; transfer and tax_payment postings already carry their numbers too,
-    but their lookups are asked and stay silent on pairs. The core's own
-    types are answered beside this map, through the core's lookup."""
-    uses = {use for use, _ in map(parse_use, REGISTRY.plugins[CALLER].manifest.uses)}
-    declared = {n for n in uses if n in REGISTRY.services}
-    out: dict[str, str] = {}
-    for plugin in REGISTRY.order:
-        name = f"{plugin}.{SERVICE}"
-        if name not in declared:
-            continue
-        for voucher_type in REGISTRY.plugins[plugin].manifest.voucher_types:
-            out.setdefault(voucher_type, name)
-    return out
 
 
 def _voucher_map(ctx: Ctx, pairs: set[tuple[str, str]]) -> tuple[dict[tuple[str, str], str], str | None]:
-    """The voucher label per (type, id): the core's own types through the
-    core's lookup, the rest through each owning plugin's number lookup, and
-    the one line the report says when a lookup's plugin is switched off (else
-    no line).
+    """The voucher label per (type, id): each document number through every
+    plugin's number lookup the registry has and the core's, and the one line
+    the report says when an asked type's plugin is switched off (else no
+    line).
 
     A sales invoice, payment or credit note, a supplier bill or payment, the
-    opening position, a stock movement and an expense show the owning row's
-    number. A journal, transfer or tax payment posts under its number itself
-    and shows the whole number. A document with no row, and every other
-    voucher with only an internal id, shows the type plus the first 8 of the
-    id: never a bare id, and the report never fails for a missing row."""
-    out: dict[tuple[str, str], str] = {}
-    if not pairs:
-        return out, None
-    from erpclaw_core import voucher_numbers as core_numbers
-    core_wanted = {p for p in pairs if p[0] in core_numbers.VOUCHER_TYPES}
-    if core_wanted:
-        out.update(core_numbers.numbers_for_pairs(ctx, core_wanted))
-    owners = _owners()
-    by_service: dict[str, list[tuple[str, str]]] = {}
-    for voucher_type, voucher_id in pairs:
-        name = owners.get(voucher_type)
-        if name is not None:
-            by_service.setdefault(name, []).append((voucher_type, voucher_id))
-    off: list[str] = []
-    for name, wanted in by_service.items():
-        try:
-            found = call_service(ctx, CALLER, name, {"pairs": [
-                {"voucher_type": t, "voucher_id": i} for t, i in sorted(wanted)]})
-        except Refusal as exc:
-            if exc.code != "plugin_not_enabled":
-                raise
-            off.append(name.partition(".")[0])
-            continue
-        for hit in found.get("numbers", []):
-            out[(hit["voucher_type"], hit["voucher_id"])] = hit["number"]
+    opening position, a stock movement, an expense and a provider fee show
+    the owning row's number. A journal, transfer or tax payment posts under
+    its number itself and shows the whole number. A document with no row,
+    and every other voucher with only an internal id, shows the type plus the
+    first 8 of the id: never a bare id, and the report never fails for a
+    missing row."""
+    out, off = document_numbers.numbers_and_off(ctx, CALLER, pairs)
     import uuid as _uuid
     for typ, vid in pairs:
         if (typ, vid) in out:
@@ -130,7 +85,7 @@ def _voucher_map(ctx: Ctx, pairs: set[tuple[str, str]]) -> tuple[dict[tuple[str,
     note = None
     if off:
         names = sorted(set(off))
-        verb = "plugin is" if len(names) == 1 else "plugins are"
+        verb = "app is" if len(names) == 1 else "apps are"
         note = f"Document numbers are not shown: the {', '.join(names)} {verb} switched off."
     return out, note
 

@@ -29,6 +29,7 @@ from test_books_server_helpers import (
     pictures,
     tool_payload,
 )
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 APPROVER_RIGHTS = ("view", "draft", "approve", "post")
@@ -91,6 +92,7 @@ async def _waiting(app, cookies):
     return json.loads(payload.decode())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_own_waiting_card_survives_a_restart_with_a_fresh_link(engine):
     async def scenario():
         ana = _add_person(engine, "Ana", APPROVER_RIGHTS)
@@ -160,6 +162,7 @@ def test_own_waiting_card_survives_a_restart_with_a_fresh_link(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_own_card_that_needs_another_approver_stays_in_mine_with_no_yes_after_a_restart(engine):
     """A bookkeeper's own card waits for another person: after a restart it
     stays in her "mine" with approvable false and no Yes."""

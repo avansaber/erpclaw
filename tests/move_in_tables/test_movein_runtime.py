@@ -25,6 +25,7 @@ def _company_id(engine):
         return conn.execute(select(m.company.c.id).order_by(m.company.c.id).limit(1)).scalar_one()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_inserts_but_neither_updates_nor_deletes(engine, rt):
     cid = _company_id(engine)
     bid, rid, sid = new_id(), new_id(), new_id()

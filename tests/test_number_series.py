@@ -8,6 +8,8 @@ import pytest
 
 from sqlalchemy import select
 
+from conftest import file_books
+
 from erpclaw_core import approvals, masters, models as m
 from erpclaw_core.common import company_ctx
 from erpclaw_core.plugins import REGISTRY
@@ -16,6 +18,7 @@ from erpclaw_stock import service as stock
 
 
 def test_opening_stock_and_sales_orders_have_independent_gapless_sequences(engine):
+    engine = file_books(engine)
     company = create_company(engine, "Number Series Co", years=range(2026, 2027))
     items = ("Copper Wire", "Circuit Board")
     with engine.begin() as conn:

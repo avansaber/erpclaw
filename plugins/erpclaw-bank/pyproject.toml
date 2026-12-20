@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-bank"
 version = "0.0.1"
-description = "ERPClaw bank plugin"
+description = "ERPClaw bank app"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core", "ofxparse==0.21", "python-stdnum==2.2"]

@@ -19,6 +19,7 @@ from erpclaw_stock.pass_through import refuse_unfilled
 
 from lot_support import DAY, check_ok, ctx_of, make_books, receive_lot, sell, setup_schema
 
+
 WORDS = "Lot numbers on customer returns are not in ERPClaw yet."
 
 

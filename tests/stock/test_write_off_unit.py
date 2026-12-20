@@ -115,7 +115,7 @@ def world(monkeypatch):
     def no_map(*args): raise AssertionError("No external mapping should be requested")
     monkeypatch.setattr(o.integration, "account_codes", no_map)
     monkeypatch.setattr(REGISTRY, "contract_plugin", {o.NAME: "stock"})
-    monkeypatch.setattr(approvals, "_row_digest", lambda *a: "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda *a: "digest")
     authority = RecordedApproval(ctx, lambda: SimpleNamespace(status=conn.card_status, contract=conn.card_contract, company_id="co"), lambda: conn.outcome)
     authority.wrap(monkeypatch, o, "commit_write_off")
     return SimpleNamespace(ctx=ctx,authority=authority, conn=conn, item=item, stock=stock, whs=whs, states=states,
@@ -300,7 +300,7 @@ def test_actual_authority_refuses_before_effects(world, monkeypatch, invalid):
 @pytest.mark.parametrize("table,key", [("stock_head", "head"), ("account", "loss")])
 def test_actual_freshness_refuses_changed_dependencies(world, monkeypatch, table, key):
     prepare_commit(world, monkeypatch)
-    monkeypatch.setattr(approvals, "_row_digest", lambda conn, t, k: "changed" if (t, k) == (table, key) else "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda conn, t, k: "changed" if (t, k) == (table, key) else "digest")
     with pytest.raises(Refusal) as exc: o.commit_write_off(world.ctx, inputs(), "key")
     assert exc.value.code == "stale" and world.conn.events == ["preflight"]
 

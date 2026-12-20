@@ -15,7 +15,7 @@ import erpclaw_exchange_rates.rate as reference
 from erpclaw_core import door, outside, plugins
 from erpclaw_core.common import Refusal, company_ctx
 
-OFF_LINE = "No reference rate is fetched while the exchange rates plugin is off."
+OFF_LINE = "No reference rate is fetched while the exchange rates app is off."
 REPLY = {"base": "EUR", "date": "2026-11-13", "rates": {"USD": 1.08}}
 SERVICE = "exchange_rates.reference_rate"
 

@@ -11,22 +11,35 @@ from erpclaw_stock import service as stock
 from erpclaw_stock.pass_through import refuse_unfilled
 
 import serial_books as b
+from conftest import file_books
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 
 @pytest.fixture(params=["fifo", "moving_average"])
 def books(engine, monkeypatch, request):
-    b.install_serial(monkeypatch, engine)
-    return b.make_books(engine, b.case(name=f"serial sales {request.param}", method=request.param,
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name=f"serial sales {request.param}", method=request.param,
                                        warehouses={"@wh:main": {"name": "Main Warehouse", "account": "@acct:inv"},
-                                                   "@wh:leeds": {"name": "Leeds", "account": "@acct:inv"}}))
+                                                   "@wh:leeds": {"name": "Leeds", "account": "@acct:inv"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    b.install_serial(monkeypatch, engine)
+    return b.make_books(engine, _case)
 
 
 @pytest.fixture
 def mabooks(engine, monkeypatch):
-    b.install_serial(monkeypatch, engine)
-    return b.make_books(engine, b.case(name="serial sales ma", method="moving_average",
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial sales ma", method="moving_average",
                                        warehouses={"@wh:main": {"name": "Main Warehouse", "account": "@acct:inv"},
-                                                   "@wh:leeds": {"name": "Leeds", "account": "@acct:inv"}}))
+                                                   "@wh:leeds": {"name": "Leeds", "account": "@acct:inv"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    b.install_serial(monkeypatch, engine)
+    return b.make_books(engine, _case)
 
 
 def preview_issue(books, voucher, lines, when=b.DAY):
@@ -144,8 +157,12 @@ def test_issue_of_a_never_received_number(mabooks):
 
 
 def test_issue_without_a_serial_takes_only_the_rest(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial rest", method="moving_average")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    books = b.make_books(engine, b.case(name="serial rest", method="moving_average"), marked=False)
+    books = b.make_books(engine, _case, marked=False)
     b.receive(books, "rc-old", [{"item": "@item:pump", "warehouse": "@wh:main", "qty": "5", "rate": "10.00"}])
     with books.engine.begin() as conn:  # the item card refuses this mark with stock on hand; older books hold it
         conn.execute(m.item.update().where(m.item.c.company_id == books.company,
@@ -196,10 +213,14 @@ def test_choose_warehouse_finds_the_number(mabooks):
 
 
 def test_serial_on_an_untracked_issue_is_refused(engine, monkeypatch):
-    b.install_serial(monkeypatch, engine)
-    books = b.make_books(engine, b.case(name="serial untracked issue", method="moving_average",
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial untracked issue", method="moving_average",
                                         items={"@item:pump": {"method": "moving_average"},
-                                               "@item:widget": {"method": "moving_average"}}))
+                                               "@item:widget": {"method": "moving_average"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
+    b.install_serial(monkeypatch, engine)
+    books = b.make_books(engine, _case)
     b.receive(books, "rc-1", [{"item": "@item:widget", "warehouse": "@wh:main", "qty": "2", "rate": "5.00"}])
     before = b.snapshot(books)
     with pytest.raises(Refusal) as caught:

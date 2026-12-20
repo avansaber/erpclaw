@@ -1,3 +1,7 @@
+import pytest
+
+
+@pytest.mark.postgres_only(reason="migration history")
 def test_upgrade_keeps_every_amount_and_date_null_zone(engine):
     from backup.backup_support import snapshot, upgradeable_books
     from erpclaw_core.migrate import upgrade

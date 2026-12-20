@@ -14,6 +14,12 @@ from service_plugins import install  # tests/ is on the path
 from stock_fixtures import Books, consumer as stockuser
 from test_goods_in_pair import DAY, case, receive, verify
 from test_return_out import FIRST, add_supplier, goods_receipt, preview_sendback, sendback
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 SCALES = {"JPY": 0, "KWD": 3}
 RECEIVE_VALUE = {"JPY": "53", "KWD": "53.125"}
@@ -39,8 +45,12 @@ def method(request):
 
 @pytest.fixture
 def books(engine, monkeypatch, currency, method):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="seam currency", currency=currency, method=method)
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin(), stockuser())
-    return Books(engine, case(name="seam currency", currency=currency, method=method))
+    return Books(engine, _case)
 
 
 def money_errors(row, field, currency, path):

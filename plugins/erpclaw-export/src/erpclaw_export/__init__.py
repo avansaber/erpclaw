@@ -15,7 +15,7 @@ MANIFEST = Manifest(
     contracts={"export_books": "read", "export_chart": "read"}, calls=[],
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=["exports/"]), metrics=[],
-    plugin_contract="plugin/5", tier="default",
+    plugin_contract="plugin/6", tier="default",
     tool_areas={"export_books": ToolPlace(area="year_end", place=50),
                 "export_chart": ToolPlace(area="year_end", place=60)},
     export_files=["chart.csv", "journal.csv", "customers.csv", "suppliers.csv", "items.csv"],

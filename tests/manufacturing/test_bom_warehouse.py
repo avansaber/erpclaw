@@ -24,6 +24,7 @@ def test_missing_warehouse_is_refused_at_plan(engine, bom):
     assert_no_bom_rows(engine)
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_other_company_warehouse_is_refused_at_plan(engine, bom):
     args, _ = bom
     other_id = create_company(engine, 'Other company')
@@ -42,6 +43,7 @@ def test_other_company_warehouse_is_refused_at_plan(engine, bom):
 
 
 @pytest.mark.parametrize('warehouse_kind', ['missing', 'other_company'])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_invalid_warehouse_is_refused_in_commit_transaction(engine, bom, warehouse_kind):
     args, _ = bom
     warehouse = new_id()

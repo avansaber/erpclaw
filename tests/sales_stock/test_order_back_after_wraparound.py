@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
 from sqlalchemy import select, text
 
 from erpclaw_core import approvals
@@ -32,6 +33,7 @@ CASES = ((4294967290, 4294967301, 4294967290),
          (3, 8589934586, 8589934595))
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_full_id_across_the_wrap(engine):
     """Each app's rebuild puts the 32-bit id in the epoch nearest the current id's."""
     with engine.connect() as conn:
@@ -45,6 +47,7 @@ def test_full_id_across_the_wrap(engine):
                 assert got == expected, (name, xmin32, current)
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_rules_in_force_have_no_epoch_free_cast(engine):
     """Neither rule in force asks txid_status about the bare 32-bit cast; each asks pg_xact_status about
     the epoch-correct id from its own app's helper."""
