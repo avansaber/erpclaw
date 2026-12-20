@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+from operator import attrgetter
 import re
 from typing import Annotated
 
@@ -22,10 +23,12 @@ from sqlalchemy import select
 from erpclaw_core import accounts, dimensions, ledger, masters, models as m, payables
 from erpclaw_core.accounts import SPECIAL_LEAVES
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Input as ContractInput, Preview, Result, Shown, WriteContract
-from erpclaw_core.money import MoneyError, canonical, fmt, quantize, to_amount, to_decimal
+from erpclaw_core.contracts import ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
+from erpclaw_core.dates import display_day
+from erpclaw_core.money import MAX_INTEGER_DIGITS, MoneyError, canonical, fmt, quantize, to_amount, to_decimal, upper_code
 from erpclaw_core.numbering import next_number
-from erpclaw_core.plugins import call_service, enabled_plugins
+from erpclaw_core.plugin_text import say
+from erpclaw_core.plugins import call_service, is_enabled, pack_for_country
 
 from . import bill_goods
 from . import credits, submit
@@ -38,18 +41,9 @@ NAME = "record_bill"
 VOUCHER = "supplier_bill"
 
 NO_TAX_NOTICE = "No tax calculated: no tax template is set. That is not a statement that no tax is owed."
+NO_LINE_TAX = "No tax on any line."
 
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
-
-
-def _display(iso: str) -> str:
-    day = date.fromisoformat(iso) if isinstance(iso, str) else iso
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
-
-
-def _upper(value):
-    return value.upper() if isinstance(value, str) else value
 
 
 def _normalize_sent_rate(raw: object) -> str:
@@ -62,6 +56,9 @@ def _normalize_sent_rate(raw: object) -> str:
         raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate") from None
     if not number.is_finite():
         raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
+    if number > 0 and number.adjusted() >= MAX_INTEGER_DIGITS:
+        raise Refusal(f"A rate has at most {MAX_INTEGER_DIGITS} digits before the decimal point.",
+                      "rate_too_large", field="rate")
     spelling = format(number.normalize(), "f")
     if not _RATE_SHAPE.match(spelling) or not re.search(r"[1-9]", spelling):
         raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
@@ -86,6 +83,8 @@ def _plain_amount(value):
 
 
 class BillLineInput(ContractInput):
+    asset: bool = Field(default=False, description=(
+        "Mark a line that buys a fixed asset; its account must be a fixed-asset account."))
     account: str | None = Field(default=None, max_length=200, description=(
         "If the owner named an account, send it as said; if not, choose the expense account "
         "that fits what was bought; the card shows it."))
@@ -119,7 +118,7 @@ class RecordBillInput(ContractInput):
     reference: str | None = Field(default=None, max_length=200,
                                   description="The supplier's own bill number, only if said.")
     submit: bool = Field(default=True, description="False only if the owner asked for a draft.")
-    currency: Annotated[str | None, BeforeValidator(_upper)] = Field(
+    currency: Annotated[str | None, BeforeValidator(upper_code)] = Field(
         default=None, max_length=16,
         description="The bill currency, e.g. EUR. Leave empty for the supplier's currency, else the books currency.")
     rate: str | None = Field(default=None, max_length=40,
@@ -142,6 +141,7 @@ class ResolvedLine:
     taxes: tuple[str, ...] = ()
     dimensions: dict | None = None
     pick: object = None
+    asset: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +167,7 @@ class BillRequest:
     old_number: str | None = None
     # The cancelled bill this bill corrects: its id and number, or None.
     corrects: dict | None = None
+    rate_id: str | None = None
 
 
 @dataclass
@@ -215,8 +216,16 @@ def _check_expense(account: dict) -> None:
                       "account_not_expense")
 
 
+def check_bill_line_account(ctx: Ctx, account: dict, asset: bool) -> None:
+    if not asset:
+        _check_expense(account)
+    elif account["is_group"] or account["frozen"] or account["account_type"] != "fixed_asset":
+        raise Refusal(f"{account['number']} {account['name']} is not a fixed-asset account; "
+                      "a line marked as an asset needs one.", "account_not_fixed_asset")
+
+
 def _resolve_currency(ctx: Ctx, inp: RecordBillInput, supplier: dict | None = None) -> str:
-    sent = inp.currency.strip().upper() if isinstance(inp.currency, str) and inp.currency.strip() else ""
+    sent = inp.currency
     if not sent:
         if supplier is not None and supplier.get("currency"):
             return supplier["currency"]
@@ -249,7 +258,7 @@ def _resolve_receipt(ctx: Ctx, supplier: dict, said: str, submit: bool) -> dict:
     hit = _find_receipt(_open_receipts(ctx, supplier["id"]), said)
     if hit is None:
         past = _find_receipt(
-            [r for r in payables._items(ctx, supplier["id"], status=("open", "paid", "reversed"))
+            [r for r in payables.items(ctx, supplier["id"], status=("open", "paid", "reversed"))
              if r["source_type"] == payables.DELIVERY and r["status"] != "open"], said)
         if past is not None:
             state = "paid" if past["status"] == "paid" else "reversed"
@@ -327,11 +336,13 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
     receipt = _resolve_receipt(ctx, supplier, said, inp.submit) if said else None
     checked = []
     for line, kind in zip(inp.lines, kinds):
+        if kind == "goods" and line.asset:
+            raise Refusal("A line marked as an asset needs an account and an amount.", "bill_line_mixed")
         if kind == "goods" or line.account is None:
             checked.append(None)
             continue
         account = accounts.find_account(ctx, line.account)
-        _check_expense(account)
+        check_bill_line_account(ctx, account, line.asset)
         checked.append(account)
     bill_currency = _resolve_currency(ctx, inp, supplier if receipt is None else None)
     if bill_currency != ctx.currency and "goods" in kinds:
@@ -353,6 +364,7 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
     rate: Decimal | None = None
     rate_spelling: str | None = None
     rate_date: date | None = None
+    rate_id = None
     custom = False
     if bill_currency == ctx.currency:
         if normalized is not None and Decimal(normalized) != 1:
@@ -370,6 +382,9 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
             if exc.code == "no_rate":
                 raise Refusal(exc.message, "no_rate", next_action="set_exchange_rate") from None
             raise
+        rate_id = found.get("id")
+        if not rate_id:
+            raise Refusal(say("plugin_boundary_failed"), "service_output")
         rate_spelling = found["rate"]
         rate = Decimal(rate_spelling)
         rate_date = date.fromisoformat(found["rate_date"])
@@ -410,7 +425,7 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
             raise Refusal("The amount must be a plain amount above zero.", "bad_amount") from None
         if amount <= 0:
             raise Refusal("The amount must be a plain amount above zero.", "bad_amount")
-        resolved.append(ResolvedLine(account["id"], amount, note or None, taxes, sent_tags))
+        resolved.append(ResolvedLine(account["id"], amount, note or None, taxes, sent_tags, asset=line.asset))
     reference = inp.reference.strip() if inp.reference else None
     filled = list(goods_pairs)
     if inp.due_date is None:
@@ -430,11 +445,12 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
                                f"so {supplier['name']}'s currency is used."})
     return BillRequest(supplier["id"], tuple(resolved), bill_date, due_date, reference or None, inp.submit,
                        tuple(filled), bill_currency, rate, rate_spelling, rate_date, custom, receipt,
-                       corrects=corrects)
+                       corrects=corrects, rate_id=rate_id)
 
 
-def _usa_on(ctx: Ctx) -> bool:
-    return "usa" in enabled_plugins(ctx.conn)
+def _us_pack_on(ctx: Ctx) -> bool:
+    pack = pack_for_country("US")
+    return pack is not None and is_enabled(ctx.conn, pack)
 
 
 def _compute_bill_tax(ctx: Ctx, request: BillRequest) -> dict | None:
@@ -442,7 +458,7 @@ def _compute_bill_tax(ctx: Ctx, request: BillRequest) -> dict | None:
     off and no line names a tax. The US refusal fires before any compute call.
     A bill line has no quantity of its own, so each line counts as one."""
     any_taxes = any(line.taxes for line in request.lines)
-    if any_taxes and _usa_on(ctx):
+    if any_taxes and _us_pack_on(ctx):
         raise Refusal("US sales tax on a bill is part of the cost. Enter the line total with no tax.",
                       "tax_not_for_us_bill")
     try:
@@ -460,19 +476,8 @@ def _compute_bill_tax(ctx: Ctx, request: BillRequest) -> dict | None:
         return None
 
 
-def _rate_row_id(ctx: Ctx, currency: str, rate_date: date) -> str | None:
-    from erpclaw_core.db import metadata as _metadata
-
-    table = _metadata.tables.get("currency_rate")
-    if table is None:
-        return None
-    return ctx.conn.execute(select(table.c.id).where(
-        table.c.company_id == ctx.company_id, table.c.currency == currency,
-        table.c.rate_date == rate_date)).scalar_one_or_none()
-
-
 def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
-    supplier = payables._supplier(ctx, request.supplier_id)
+    supplier = payables.supplier(ctx, request.supplier_id)
     period = dict(ledger.open_period(ctx, request.bill_date))
     payable = payables.payable_account(ctx)
     rows = {("company", ctx.company_id), ("party", supplier["id"]), ("fiscal_period", period["id"]),
@@ -502,7 +507,7 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
             raise Refusal(f"I can't find an account called '{line.account_id}'.", "account_unknown")
         account = dict(row)
         if not (request.opening and account["account_type"] == "opening_clearing"):
-            _check_expense(account)
+            check_bill_line_account(ctx, account, line.asset)
         foreign = to_amount(line.amount, bill_currency)
         functional = None
         if not home:
@@ -648,10 +653,8 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
         functional_total = total
         exchange = None
         owed_after = owed_before + tax_total
-    if not home and not request.custom_rate and request.rate_date is not None:
-        rate_id = _rate_row_id(ctx, bill_currency, request.rate_date)
-        if rate_id is not None:
-            rows.add(("currency_rate", rate_id))
+    if request.rate_id is not None:
+        rows.add(("currency_rate", request.rate_id))
     if request.corrects is not None:
         rows.add(("purchase_bill", request.corrects["id"]))
     duplicate = None
@@ -681,6 +684,19 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                     tuple(tax_functionals), tags, goods_books, takes)
 
 
+def _budget_preview(ctx, when, posting):
+    lines = [{"account_id": ln.account_id, "date": when.isoformat(),
+              "debit": str(ln.debit if ln.functional_debit is None else ln.functional_debit),
+              "credit": str(ln.credit if ln.functional_credit is None else ln.functional_credit),
+              "dimensions": ln.dimensions} for ln in posting]
+    try:
+        return call_service(ctx, "purchases", "budgets.spend_left", {"lines": lines})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
+        return {"rows": [], "read_set": [], "asks": False}
+
+
 def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
     plan = plan_bill(ctx, request)
     sh = Shown(ctx.currency)
@@ -692,7 +708,7 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
         if plan.custom_rate:
             sh.line("Rate", f"1 {plan.currency} = {plan.rate_spelling} {ctx.currency} (custom)")
         else:
-            when = _display(plan.rate_date.isoformat()) if plan.rate_date is not None else ""
+            when = display_day(plan.rate_date.isoformat()) if plan.rate_date is not None else ""
             sh.line("Rate", f"1 {plan.currency} = {plan.rate_spelling} {ctx.currency} (stored {when})")
     sh.line("Date", f"{request.bill_date:%d %b %Y}")
     sh.line("Due", f"{request.due_date:%d %b %Y}")
@@ -754,7 +770,7 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
         sh.line(f"Credit {take.number} applied", f"{sh.amount(take.amount)} {ctx.currency}")
     sh.line(f"Owed to {plan.supplier['name']} after this bill", f"{sh.amount(plan.owed_after)} {ctx.currency}")
     if not plan.by_tax:
-        sh.line("Tax", "No tax on any line." if plan.tax_on else NO_TAX_NOTICE)
+        sh.line("Tax", NO_LINE_TAX if plan.tax_on else NO_TAX_NOTICE)
     if plan.duplicate is not None:
         sh.warning(f"{plan.supplier['name']} already has a bill with reference {request.reference} "
                    f"({plan.duplicate['number']}). Saving this will create another bill with the same reference.")
@@ -823,14 +839,33 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
         sh.book("Nothing posts to the books until the draft is submitted.")
     for entry in request.filled:
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
+    budget = _budget_preview(ctx, request.bill_date, plan.posting) if request.submit and not request.opening else None
+    if budget:
+        for row in budget["rows"]:
+            sh.line("Budget left", row["text"])
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()
                            ).hexdigest()
-    return Preview(card, token)
+    # the approval amount: the bill's total in the books currency; a draft states the total it would post
+    total = plan.total if home else (plan.functional_total or Decimal(0))
+    return Preview(card, token, needs=ApprovalNeeds(amount=total),
+                   policy_class="ask" if budget and budget["asks"] else None)
 
 
 def bill_read_set(ctx: Ctx, request: BillRequest) -> list[tuple[str, str]]:
-    return plan_bill(ctx, request).read_set
+    plan = plan_bill(ctx, request)
+    if not request.submit or request.opening:
+        return plan.read_set
+    return [*plan.read_set, *map(tuple, _budget_preview(ctx, request.bill_date, plan.posting)["read_set"])]
+
+
+def check_bill_budget(ctx, posting_id, number, operation_key):
+    try:
+        call_service(ctx, "purchases", "budgets.check_spend", {
+            "posting_ids": [posting_id], "operation_key": operation_key, "document": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
 
 
 def _bill_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, outstanding: Decimal,
@@ -885,11 +920,35 @@ def _store_bill_tax(ctx: Ctx, plan: BillPlan, bill_id: str, line_ids: list[str])
                   if slot["taxes"]]})
 
 
+def _post_bill(ctx: Ctx, posting: list[ledger.Line], *, bill_id: str, number: str, supplier_id: str,
+               bill_date: date, due_date: date, amount: Decimal, currency: str, rate: Decimal | None,
+               functional_total: Decimal | None, old_reference: str | None = None,
+               operation_key: str | None = None):
+    """Open the payable in the caller's transaction and post only the lines it approved."""
+    fields = ("account_id", "debit", "credit", "party_id")
+    amounts = {}
+    if currency == ctx.currency:
+        expected = posting[-1]
+    else:
+        expected = next(line for line in posting if line.party_id is not None and line.credit
+                        and line.currency == currency)
+        fields += ("currency", "rate", "functional_debit", "functional_credit")
+        amounts = dict(currency=currency, rate=rate, functional_currency=ctx.currency,
+                       functional_amount=functional_total, functional_outstanding=functional_total)
+    actual = payables.open_item(ctx, supplier_id=supplier_id, source_type=VOUCHER, source_id=bill_id,
+                                source_number=number, posting_date=bill_date, due_date=due_date,
+                                amount=amount, old_reference=old_reference, **amounts)
+    values = attrgetter(*fields)
+    if values(actual) != values(expected):
+        raise Refusal("The bill's payable changed; nothing was saved. Ask for a fresh card.", "stale")
+    key = {"operation_key": operation_key} if operation_key is not None else {}
+    return ledger.post(ctx, bill_date, VOUCHER, bill_id, posting, **key)
+
+
 def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
     plan = plan_bill(ctx, request)
     bill_id = new_id()
     number = next_number(ctx, "BILL", request.bill_date)
-    home = plan.currency == ctx.currency
     rate_value = Decimal(plan.rate_spelling) if plan.rate_spelling is not None else None
     origin: dict = {}
     if request.maker is not None:
@@ -937,44 +996,16 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
             payables.take_over_receipt_item(ctx, item_id=request.receipt["id"],
                                             supplier_id=request.supplier_id, bill_number=number,
                                             total=bill_untaxed)
-            if plan.by_tax:
-                tax_total = sum((item["amount"] for item in plan.by_tax), Decimal(0))
-                actual = payables.open_item(ctx, supplier_id=request.supplier_id, source_type=VOUCHER,
-                                            source_id=bill_id, source_number=number,
-                                            posting_date=request.bill_date, amount=tax_total,
-                                            due_date=request.due_date)
-                expected = plan.posting[-1]
-                if (actual.account_id, actual.debit, actual.credit, actual.party_id) != (
-                        expected.account_id, expected.debit, expected.credit, expected.party_id):
-                    raise Refusal("The bill's payable changed; nothing was saved. Ask for a fresh card.", "stale")
-                ledger.post(ctx, request.bill_date, VOUCHER, bill_id, plan.posting, operation_key=operation_key)
+            amount = sum((item["amount"] for item in plan.by_tax), Decimal(0))
         else:
-            if home:
-                old = {"old_reference": request.old_number} if request.opening else {}
-                actual = payables.open_item(ctx, supplier_id=request.supplier_id, source_type=VOUCHER,
-                                            source_id=bill_id, source_number=number, posting_date=request.bill_date,
-                                            amount=plan.total, due_date=request.due_date, **old)
-            else:
-                actual = payables.open_item(ctx, supplier_id=request.supplier_id, source_type=VOUCHER,
-                                            source_id=bill_id, source_number=number, posting_date=request.bill_date,
-                                            amount=plan.total, due_date=request.due_date,
-                                            currency=plan.currency, rate=plan.rate,
-                                            functional_currency=ctx.currency,
-                                            functional_amount=plan.functional_total,
-                                            functional_outstanding=plan.functional_total)
-            expected = plan.posting[-1] if home else next(
-                ln for ln in plan.posting if ln.party_id is not None and ln.credit and ln.currency == plan.currency)
-            if (actual.account_id, actual.debit, actual.credit, actual.party_id, actual.currency,
-                    actual.rate, actual.functional_debit, actual.functional_credit) != (
-                    expected.account_id, expected.debit, expected.credit, expected.party_id, expected.currency,
-                    expected.rate, expected.functional_debit, expected.functional_credit):
-                # Home lines carry no explicit currency: compare the four stored fields as before.
-                if home and (actual.account_id, actual.debit, actual.credit, actual.party_id) != (
-                        expected.account_id, expected.debit, expected.credit, expected.party_id):
-                    raise Refusal("The bill's payable changed; nothing was saved. Ask for a fresh card.", "stale")
-                elif not home:
-                    raise Refusal("The bill's payable changed; nothing was saved. Ask for a fresh card.", "stale")
-            ledger.post(ctx, request.bill_date, VOUCHER, bill_id, plan.posting, operation_key=operation_key)
+            amount = plan.total
+        if request.receipt is None or plan.by_tax:
+            posted = _post_bill(ctx, plan.posting, bill_id=bill_id, number=number, supplier_id=request.supplier_id,
+                       bill_date=request.bill_date, due_date=request.due_date, amount=amount,
+                       currency=plan.currency, rate=plan.rate, functional_total=plan.functional_total,
+                       old_reference=request.old_number if request.opening else None, operation_key=operation_key)
+            if not request.opening:
+                check_bill_budget(ctx, posted.posting_id, number, operation_key)
         taken = credits.apply_takes(ctx, bill_id, plan.credit_takes)
         res = ctx.conn.execute(t.purchase_bill.update().where(
             t.purchase_bill.c.id == bill_id, t.purchase_bill.c.status == "draft",
@@ -1066,7 +1097,7 @@ CONTRACT = WriteContract(NAME, "purchases", "write",
     "Record a supplier bill for services or costs with its due date. Do not ask for confirmation yourself.",
     RecordBillInput, preview=preview, commit=commit, read_set=read_set,
     find_by_operation_key=find_bill_by_key,
-    moves_money=True, amounts=("total", "outstanding"), planned=None)
+    moves_money=True, policy_class="routine", amounts=("total", "outstanding"), planned=None)
 
 
 @dataclass
@@ -1128,6 +1159,21 @@ def refuse_if_landed(ctx: Ctx, number: str, cannot: str, then: str, **data) -> N
                   next_action="reverse_landed_cost", **data)
 
 
+def refuse_if_asset(ctx: Ctx, number: str) -> None:
+    try:
+        held = call_service(ctx, "purchases", "fixed_assets.assets_of_bill", {"bill": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return
+    if held["numbers"]:
+        asset = held["numbers"][0]
+        way = (f"Reverse the disposal of {asset} and remove it" if asset in held["disposed"]
+               else f"Remove {asset}")
+        raise Refusal(f"{number} is the cost of asset {asset}, so it cannot be cancelled. "
+                      f"{way} first, then cancel the bill.", "bill_is_asset_cost")
+
+
 def refuse_if_moved(ctx: Ctx, number: str, posting_id: str) -> None:
     """The refusal while a move journal that still stands took a line of the bill to another account: the mirror
     would put the line back on its old account while the moved amount stays on the new one. It names the journal
@@ -1175,8 +1221,7 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
                       "Delete it with delete_draft_bill.", "is_draft")
     if when > ctx.today:
         raise Refusal("A reversal can't be dated in the future.", "future_date")
-    supplier = payables._supplier(ctx, bill["supplier_id"])
-    from erpclaw_core.db import metadata as _metadata
+    supplier = payables.supplier(ctx, bill["supplier_id"])
     from erpclaw_core.payable_tables import supplier_payable as _taken_table
 
     taken = ctx.conn.execute(select(_taken_table.c.source_id).where(
@@ -1185,12 +1230,12 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
         _taken_table.c.source_number == bill["number"])).scalar_one_or_none()
     receipt = None
     if taken is not None:
-        gr_table = _metadata.tables.get("stock_goods_received")
-        if gr_table is not None:
-            receipt = ctx.conn.execute(select(gr_table.c.number).where(
-                gr_table.c.company_id == ctx.company_id,
-                gr_table.c.voucher_id == taken)).scalar_one_or_none()
-    if receipt is None:
+        try:
+            receipt = call_service(ctx, "purchases", "stock.receipt_of_voucher", {"voucher_id": taken})["number"]
+        except Refusal as exc:
+            if exc.code != "plugin_not_enabled":
+                raise
+    if not receipt:
         rows = ctx.conn.execute(select(m.audit_log.c.detail).where(
             m.audit_log.c.company_id == ctx.company_id,
             m.audit_log.c.action == "take_over_payable")).scalars().all()
@@ -1199,12 +1244,17 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
                 data = json.loads(detail) if detail else {}
             except ValueError:
                 continue
-            if isinstance(data, dict) and data.get("number") == bill["number"]:
-                receipt = data.get("receipt")
+            if not isinstance(data, dict) or data.get("number") != bill["number"]:
+                continue
+            saved_number = data.get("receipt")
+            if isinstance(saved_number, str) and saved_number.strip():
+                receipt = saved_number
                 break
-    if receipt is not None:
+    if receipt:
         raise Refusal(f"{bill['number']} took over goods receipt {receipt}, "
                       "so it has no posting of its own to cancel.", "took_over_receipt")
+    if taken is not None:
+        raise Refusal(f"{bill['number']} took over a goods receipt, so it cannot be cancelled.", "took_over_receipt")
     credited = credits.credits_on_bill(ctx, bill)
     if credited:
         word = "credit" if len(credited) == 1 else "credits"
@@ -1213,6 +1263,7 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
             text += " To take back more of it, record another supplier credit for its item lines."
         raise Refusal(text, "bill_has_credit")
     refuse_if_landed(ctx, bill["number"], "it cannot be cancelled", "cancel the bill")
+    refuse_if_asset(ctx, bill["number"])
     original = ledger.posting_for_voucher(ctx, VOUCHER, bill["id"])
     refuse_if_moved(ctx, bill["number"], original["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)

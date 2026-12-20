@@ -2,7 +2,8 @@
 
 On real books (no test or demo mark), a request from a route with no live
 consent gets no books data. The server makes the consent card itself and
-answers card_waits with waits_for "you" and the link. Only a signed-in owner
+answers card_waits with waits_for "you" and no link (the person gets the card
+from the chat program's own check). Only a signed-in owner
 with manage_secrets approves it on the page. After approval the same route
 reads; another route gets its own consent card. A request with no route is
 the unknown route. Marked books need no consent. The route comes only from
@@ -115,6 +116,14 @@ async def _approve_on_page(app, cookies, token):
     return answered
 
 
+def _waiting_token(built, session_id: str) -> str:
+    """The page token of the card that waits in this conversation: the gate's
+    answer to the model holds no link, so the test reads the card itself."""
+    card = built.store.newest_for(conv_id(session_id), cards_mod.utcnow())
+    assert card is not None and card.state == "waits"
+    return card.page_token
+
+
 def _company_id(engine):
     with engine.connect() as conn:
         return conn.execute(select(m.company.c.id)).scalar_one()
@@ -132,7 +141,7 @@ def test_real_books_new_route_gets_consent_card_and_no_data(engine, monkeypatch)
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-new", MUSE_ROUTE)))
         assert out["kind"] == "card_waits", out
-        assert out["waits_for"] == "you" and "link" in out, out
+        assert out["waits_for"] == "you" and "link" not in out, out
         assert out["action"] == "consent_hosted_model"
         blob = json.dumps(out)
         assert "4870" not in blob and "585.00" not in blob and "INV-" not in blob
@@ -162,7 +171,7 @@ def test_after_owner_approval_same_route_reads(engine, monkeypatch):
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-ok", ANTHROPIC_ROUTE)))
             assert out["kind"] == "card_waits"
-            token = out["link"].rsplit("/a/", 1)[1]
+            token = _waiting_token(built, "s-ok")
             cookies = await _sign_in_owner(engine, built.app)
             await _approve_on_page(built.app, cookies, token)
             again = tool_payload(await client.call_tool(
@@ -194,15 +203,14 @@ def test_another_route_gets_own_consent_card(engine, monkeypatch):
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-b", MUSE_OTHER)))
             assert first["kind"] == "card_waits" and second["kind"] == "card_waits"
-            assert first["link"] != second["link"]
+            assert "link" not in first and "link" not in second
             card_a = built.store.newest_for(conv_id("s-a"), cards_mod.utcnow())
             card_b = built.store.newest_for(conv_id("s-b"), cards_mod.utcnow())
             assert card_a.card_id != card_b.card_id
             assert card_a.card["fields"]["model_id"] == "muse-spark-1.3"
             assert card_b.card["fields"]["model_id"] == "muse-spark-1.3-contributor"
             cookies = await _sign_in_owner(engine, built.app)
-            await _approve_on_page(
-                built.app, cookies, first["link"].rsplit("/a/", 1)[1])
+            await _approve_on_page(built.app, cookies, card_a.page_token)
             reads = tool_payload(await client.call_tool(
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-a", MUSE_ROUTE)))
@@ -283,8 +291,7 @@ def test_tool_arguments_naming_another_route_change_nothing(engine, monkeypatch)
             with engine.connect() as conn:
                 assert live_consent(conn, _company_id(engine), fields) is None
             cookies = await _sign_in_owner(engine, built.app)
-            await _approve_on_page(
-                built.app, cookies, out["link"].rsplit("/a/", 1)[1])
+            await _approve_on_page(built.app, cookies, card.page_token)
             refused = tool_payload(await client.call_tool(
                 "get_metric", dict(evil), meta=_route_meta("s-evil", MUSE_ROUTE)))
             assert refused["kind"] == "refusal", refused
@@ -327,6 +334,7 @@ def test_route_reads_meta_then_headers():
     assert tools_mod.route_from_ctx(_Ctx({}, None)) == (None, None)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_only_owner_with_manage_secrets_approves_consent(engine, monkeypatch):
     monkeypatch.delenv("ERPCLAW_TODAY", raising=False)
     _unmark(engine)
@@ -342,7 +350,8 @@ def test_only_owner_with_manage_secrets_approves_consent(engine, monkeypatch):
             out = tool_payload(await client.call_tool(
                 "get_metric", {"metric": "receivables"},
                 meta=_route_meta("s-rights", MUSE_ROUTE)))
-            token = out["link"].rsplit("/a/", 1)[1]
+            assert out["kind"] == "card_waits" and "link" not in out, out
+            token = _waiting_token(built, "s-rights")
         with engine.begin() as conn:
             code = administration.mint_sign_in_code(conn, "Mgr", "owner")
         status, headers, payload = await _call(
@@ -378,5 +387,66 @@ def test_consent_card_holds_no_books_data(engine, monkeypatch, route):
         assert_no_books_figures(out, ("4870", "3170", "1340", "360", "INV-"), route=route)
         card = built.store.newest_for(conv_id("s-nodata"), cards_mod.utcnow())
         assert_no_books_figures(card.card, ("4870", "3170", "INV-2026"), route=route)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("route", "provider", "model"), [
+    ("openai/gpt-5.4-mini", "OpenAI", "GPT-5.4 mini"),
+    ("google/gemini-3.5-flash", "Google", "Gemini 3.5 Flash"),
+    ("xai/grok-4.3", "xAI", "Grok 4.3"),
+    ("ollama-cloud/gemma4:31b", "Ollama Cloud", "Gemma 4 31B"),
+    ("ollama-local/gpt-oss:20b", "Ollama", "gpt-oss:20b"),
+], ids=["openai", "gemini", "grok", "ollama-cloud", "ollama-local"])
+def test_named_routes_show_the_provider_before_books_answers(engine, monkeypatch, route, provider, model):
+    """Test 2 follows route metadata from the preflight check to the read and consent page."""
+    from erpclaw_core.hosted_consent import paragraph
+
+    monkeypatch.delenv("ERPCLAW_TODAY", raising=False)
+    _unmark(engine)
+
+    async def scenario():
+        built = build_open(engine, door.person(engine), open_page=False)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            async def read(asked_route):
+                return tool_payload(await client.call_tool(
+                    "get_metric", {"metric": "receivables"}, meta=_route_meta("named", asked_route)))
+
+            first = await read(route)
+            if route.startswith("ollama-local/"):
+                # A route name alone gives neither the chat nor a tool permission.
+                check = tool_payload(await client.call_tool(
+                    tools_mod.CONSENT_CHECK_TOOL, {}, meta=_route_meta("named", route)))
+                assert first["kind"] == check["kind"] == "card_waits"
+                assert "runs on this computer" not in paragraph(route_for_request(*route.split("/", 1)))
+                local = {**_route_meta("on-device", route), "erpclaw/keyless-loopback": "127.0.0.1"}
+                assert tool_payload(await client.call_tool(tools_mod.CONSENT_CHECK_TOOL, {}, meta=local)
+                                    ) == tools_mod.consent_live_result()
+                answer = tool_payload(await client.call_tool("get_metric", {"metric": "receivables"}, meta=local))
+                assert answer["kind"] == "read" and answer["data"]["value"] == "4870.00"
+                assert built.store.newest_for(conv_id("on-device"), cards_mod.utcnow()) is None
+                fields = route_fields("hosted", *route.split("/", 1), "127.0.0.1")
+                words = paragraph(fields)
+                assert f"{model} runs on this computer in {provider}" in words
+                assert "approval rules" in words
+                for invalid in ["127.0.0.1.example", True]:
+                    held = tool_payload(await client.call_tool(
+                        tools_mod.CONSENT_CHECK_TOOL, {}, meta={**local, "erpclaw/keyless-loopback": invalid}))
+                    assert held["kind"] == "card_waits"
+
+            assert first["kind"] == "card_waits" and "link" not in first
+            assert "4870" not in json.dumps(first) and "data" not in first
+            token = _waiting_token(built, "named")
+            cookies = await _sign_in_owner(engine, built.app)
+            status, _, payload = await _call(built.app, "GET", f"/api/cards/{token}", cookies=cookies)
+            assert status == 200
+            shown = json.loads(payload)
+            assert f"{model} from {provider}" in json.dumps(shown, ensure_ascii=False)
+            await _approve_on_page(built.app, cookies, token)
+            again = await read(route)
+            assert again["kind"] == "read" and again["data"]["value"] == "4870.00"
+            provider_id, model_id = route.split("/", 1)
+            other = await read(f"{provider_id}/{model_id}-other")
+            assert other["kind"] == "card_waits" and "data" not in other
 
     asyncio.run(scenario())

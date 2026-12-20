@@ -12,6 +12,7 @@ from erpclaw_books_server.app import build_app, main
 from erpclaw_books_server.settings import StartupRefused
 from erpclaw_core import db, door
 from test_books_server_helpers import asgi, build_open, make_settings
+from conftest import PG_URL
 
 
 def test_page_without_open_mode_answers_403(engine):
@@ -74,7 +75,7 @@ def test_open_mode_on_unmarked_books_refuses_to_start(engine, monkeypatch, capsy
     _unmark(engine)
     with pytest.raises(StartupRefused, match="mark"):
         build_open(engine, owner)
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     monkeypatch.setenv("ERPCLAW_BOOKS_OPEN_PAGE", "1")
     monkeypatch.delenv("ERPCLAW_TODAY")
     assert main([]) == 2
@@ -87,7 +88,7 @@ def test_open_mode_off_loopback_refuses_to_start(engine, monkeypatch, capsys):
         build_app(engine, settings=make_settings(
             listen="0.0.0.0:8001", host="0.0.0.0", port=8001),
             person_resolver=lambda ctx: owner)
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     monkeypatch.setenv("ERPCLAW_BOOKS_OPEN_PAGE", "1")
     monkeypatch.setenv("ERPCLAW_BOOKS_LISTEN", "0.0.0.0:8001")
     assert main([]) == 2

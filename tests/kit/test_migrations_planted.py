@@ -5,6 +5,8 @@ A plugin with no branch passes with the words "no tables"; with no upgrade case,
 """
 from __future__ import annotations
 
+import pytest
+
 from pathlib import Path
 
 from sqlalchemy import text
@@ -32,12 +34,14 @@ def _write_case(table: str, row: str):
     return write
 
 
+@pytest.mark.postgres_only(reason="PostgreSQL catalogs")
 def test_check_3_passes_a_branch_that_runs_clean_from_nothing_to_the_head(engine):
     target = _target("migpass", [("migpass_0001", _write_case("migpass_doc", "case-1"))])
     assert check_migrations.run(target, engine) == []
     assert check_migrations.passed_note(target, engine) is None
 
 
+@pytest.mark.postgres_only(reason="PostgreSQL catalogs")
 def test_check_3_passes_with_no_upgrade_case_when_there_is_none(engine):
     target = _target("migpass")
     assert check_migrations.run(target, engine) == []
@@ -51,11 +55,13 @@ def test_check_3_passes_with_no_tables_when_there_is_no_branch(engine):
     assert check_migrations.passed_note(target, engine) == "no tables"
 
 
+@pytest.mark.postgres_only(reason="PostgreSQL catalogs")
 def test_check_3_names_a_revision_that_changes_a_core_table(engine):
     problems = check_migrations.run(_target("migcore"), engine)
     assert any("party" in p for p in problems), problems
 
 
+@pytest.mark.postgres_only(reason="PostgreSQL catalogs")
 def test_check_3_names_an_upgrade_case_whose_rows_are_gone_at_the_head(engine):
     target = _target("migvanish", [("migvanish_0001", _write_case("migvanish_doc", "case-1"))])
     problems = check_migrations.run(target, engine)

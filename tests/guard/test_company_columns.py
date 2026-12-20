@@ -28,6 +28,8 @@ GLOBAL_TABLES = frozenset({
     "principal_session",
     # installs are per books, not per company (core/setup.py:189,206; the table, core/models.py:620-632)
     "plugin_install",
+    # outside-app approvals are per books, like the installs they allow (core/models.py)
+    "app_approval",
     # the one-row ownership mark (core/db.py:195-202)
     "erpclaw_books",
     # the one-row books id (core/db.py:204-215)

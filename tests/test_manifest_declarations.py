@@ -1,6 +1,6 @@
-"""Every first-party manifest declares what the fixed lists say today: the contract version and tier of each of
-the 24 manifests, the 15 tool areas with their words and tools in order, the 21 number series with their owners, the
-22 posting types with their state and words, and the 15 rights. Today's lists are written here as literals."""
+"""Every first-party manifest declares what the fixed lists say today: the contract version and tier of each
+manifest, the tool areas with their words and tools in order, the number series with their owners, the
+posting types with their state and words, and the rights. Today's lists are written here as literals."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,7 +15,9 @@ ENGINE = Path(__file__).resolve().parents[1]
 
 DEFAULT = ("sales", "sales_quotes", "sales_documents", "purchases", "expenses", "chart", "journal", "transfer",
            "transactions", "year_end", "export", "bank", "tax", "currency", "reports", "stock", "move_in")
-OPTIONAL = ("bank_feeds", "email", "email_folder", "exchange_rates", "manufacturing", "payments", "usa", "warehouse")
+OPTIONAL = ("approvals", "bank_feeds", "email", "email_folder", "exchange_rates", "maintenance", "manufacturing",
+            "payments", "quality", "usa", "warehouse", "projects", "pos", "ledger_link", "payroll_import",
+            "shop_link", "crm", "fixed_assets", "budgets")
 
 # key, words, place, owner
 AREAS = [
@@ -33,6 +35,7 @@ AREAS = [
     ("stock_setup", "warehouses, barcodes, item categories and the catalog; "
      "stock by item, warehouse, lot and serial", 74, "stock"),
     ("warehouse", "pick lists and packages in a warehouse", 76, "warehouse"),
+    ("manufacturing", "recipes (bills of materials), kit builds, work orders and work centers", 78, "manufacturing"),
     ("bank", "bank and cash accounts, statements, reconciling, transfers", 80, "bank"),
     ("payments", "online payments: pay links on invoices, the payments, refunds, disputes and payouts of Stripe, "
      "and the payments of PayPal", 84, "payments"),
@@ -44,6 +47,17 @@ AREAS = [
     ("company", "company set-up: profile, people, opening balances", 130, "core"),
     ("move_in", "moving in from another system: customers, suppliers, items, open invoices and bills, "
      "opening stock and opening balances from CSV files", 140, "move_in"),
+    ("approvals", "approval rules: who approves a money card from which amount", 150, "approvals"),
+    ("quality", "quality inspections", 160, "quality"),
+    ("maintenance", "equipment, service requests, preventive schedules and service visits", 170, "maintenance"),
+    ("crm", "leads, contacts, opportunities and activities", 180, "crm"),
+    ("projects", "projects, tasks, time, billing of time and job cost", 190, "projects"),
+    ("ledger_link", "the account map and journal files for QuickBooks Online", 200, "ledger_link"),
+    ("fixed_assets", "asset categories, the asset register and depreciation", 210, "fixed_assets"),
+    ("payroll_import", "a payroll provider's pay runs and their account map", 220, "payroll_import"),
+    ("pos", "counter sales, tills and cash sessions", 230, "pos"),
+    ("shop_link", "orders and refunds from your online shop", 240, "shop_link"),
+    ("budgets", "expense budgets and actual spending", 250, "budgets"),
 ]
 
 # tool, area, place, the plugin that places it
@@ -74,8 +88,8 @@ TOOLS = [
     ("list_customers", "customers_items", 30, "core"),
     ("set_billing_address", "customers_items", 40, "sales"),
     ("set_ship_to_address", "customers_items", 45, "sales"),
-    ("get_customer_statement", "customers_items", 50, "sales_documents"),
     ("set_customer_price_list", "customers_items", 50, "sales"),
+    ("get_customer_statement", "customers_items", 50, "sales_documents"),
     ("add_item", "customers_items", 60, "core"),
     ("change_item", "customers_items", 70, "core"),
     ("list_items", "customers_items", 80, "core"),
@@ -95,8 +109,8 @@ TOOLS = [
     ("change_sales_order", "quotes_orders", 110, "sales"),
     ("cancel_sales_order", "quotes_orders", 120, "sales"),
     ("get_sales_order_document", "quotes_orders", 130, "sales_documents"),
-    ("get_delivery_note_document", "quotes_orders", 140, "sales_documents"),
     ("set_item_price", "quotes_orders", 140, "sales"),
+    ("get_delivery_note_document", "quotes_orders", 140, "sales_documents"),
     ("list_item_prices", "quotes_orders", 150, "sales"),
     ("record_sales_return", "quotes_orders", 1000, "sales"),
     ("create_recurring_invoice", "recurring", 10, "sales"),
@@ -167,6 +181,7 @@ TOOLS = [
     ("list_catalog", "stock", 110, "stock"),
     ("reserve_stock", "stock", 120, "stock"),
     ("release_reservation", "stock", 130, "stock"),
+    ("set_default_bin", "stock", 140, "stock"),
     ("add_landed_cost", "stock", 1200, "stock"),
     ("list_landed_costs", "stock", 1210, "stock"),
     ("reverse_landed_cost", "stock", 1220, "stock"),
@@ -192,6 +207,27 @@ TOOLS = [
     ("pack_pick", "warehouse", 90, "warehouse"),
     ("get_packing_slip", "warehouse", 100, "warehouse"),
     ("get_labels", "warehouse", 110, "warehouse"),
+    ("mfg_bom_save", "manufacturing", 10, "manufacturing"),
+    ("list_boms", "manufacturing", 20, "manufacturing"),
+    ("get_bom", "manufacturing", 30, "manufacturing"),
+    ("build_kit", "manufacturing", 40, "manufacturing"),
+    ("unbuild_kit", "manufacturing", 50, "manufacturing"),
+    ("create_work_order", "manufacturing", 60, "manufacturing"),
+    ("release_work_order", "manufacturing", 70, "manufacturing"),
+    ("complete_work_order", "manufacturing", 80, "manufacturing"),
+    ("close_work_order", "manufacturing", 90, "manufacturing"),
+    ("cancel_work_order", "manufacturing", 100, "manufacturing"),
+    ("add_work_center", "manufacturing", 110, "manufacturing"),
+    ("change_work_center", "manufacturing", 120, "manufacturing"),
+    ("archive_work_center", "manufacturing", 130, "manufacturing"),
+    ("list_work_centers", "manufacturing", 140, "manufacturing"),
+    ("add_operation", "manufacturing", 150, "manufacturing"),
+    ("list_operations", "manufacturing", 160, "manufacturing"),
+    ("list_planned_work_orders", "manufacturing", 170, "manufacturing"),
+    ("create_planned_work_orders", "manufacturing", 180, "manufacturing"),
+    ("set_planning_settings", "manufacturing", 190, "manufacturing"),
+    ("record_time_log", "manufacturing", 200, "manufacturing"),
+    ("list_time_logs", "manufacturing", 210, "manufacturing"),
     ("add_bank_account", "bank", 10, "bank"),
     ("add_cash_account", "bank", 20, "core"),
     ("import_statement", "bank", 30, "bank"),
@@ -256,7 +292,19 @@ TOOLS = [
     ("set_company_logo", "company", 25, "core"),
     ("add_person", "company", 30, "core"),
     ("record_opening_position", "company", 40, "core"),
+    ("list_persons", "company", 50, "core"),
+    ("list_audit", "company", 60, "core"),
+    ("change_person", "company", 70, "core"),
+    ("remove_person", "company", 80, "core"),
+    ("add_app", "company", 90, "core"),
     ("get_company_profile", "company", 500, "core"),
+    ("consent_feedback", "company", 510, "core"),
+    ("give_feedback", "company", 520, "core"),
+    ("get_feedback_file", "company", 530, "core"),
+    ("withdraw_feedback_consent", "company", 540, "core"),
+    ("set_policy_limit", "company", 550, "core"),
+    ("list_policy_limits", "company", 560, "core"),
+    ("withdraw_hosted_consent", "company", 570, "core"),
     ("movein_file_header", "move_in", 10, "move_in"),
     ("import_movein_customers", "move_in", 20, "move_in"),
     ("import_movein_suppliers", "move_in", 30, "move_in"),
@@ -270,6 +318,119 @@ TOOLS = [
     ("movein_status", "move_in", 110, "move_in"),
     ("import_movein_open_order", "move_in", 1500, "move_in"),
     ("import_movein_open_purchase_order", "move_in", 1510, "move_in"),
+    ("set_approval_rule", "approvals", 500, "approvals"),
+    ("remove_approval_rule", "approvals", 510, "approvals"),
+    ("list_approval_rules", "approvals", 520, "approvals"),
+    ("add_equipment", "maintenance", 10, "maintenance"),
+    ("list_equipment", "maintenance", 20, "maintenance"),
+    ("change_equipment", "maintenance", 30, "maintenance"),
+    ("record_maintenance_request", "maintenance", 40, "maintenance"),
+    ("list_maintenance_requests", "maintenance", 50, "maintenance"),
+    ("close_maintenance_request", "maintenance", 60, "maintenance"),
+    ("add_preventive_schedule", "maintenance", 70, "maintenance"),
+    ("list_preventive_schedules", "maintenance", 80, "maintenance"),
+    ("change_preventive_schedule", "maintenance", 90, "maintenance"),
+    ("record_service_visit", "maintenance", 100, "maintenance"),
+    ("list_service_visits", "maintenance", 110, "maintenance"),
+    ("get_service_visit", "maintenance", 120, "maintenance"),
+    ("bill_service_visit", "maintenance", 130, "maintenance"),
+    ("issue_service_visit_parts", "maintenance", 140, "maintenance"),
+    ("cancel_service_visit", "maintenance", 150, "maintenance"),
+    ("save_inspection_template", "quality", 10, "quality"),
+    ("list_inspection_templates", "quality", 20, "quality"),
+    ("record_inspection", "quality", 30, "quality"),
+    ("record_verdict", "quality", 40, "quality"),
+    ("attach_certificate", "quality", 50, "quality"),
+    ("list_certificates", "quality", 60, "quality"),
+    ("remove_certificate", "quality", 70, "quality"),
+    ("list_inspections", "quality", 80, "quality"),
+    ("get_inspection", "quality", 90, "quality"),
+    ("raise_non_conformance", "quality", 100, "quality"),
+    ("plan_action", "quality", 110, "quality"),
+    ("complete_resolution", "quality", 120, "quality"),
+    ("resolve_non_conformance", "quality", 130, "quality"),
+    ("cancel_non_conformance", "quality", 140, "quality"),
+    ("list_non_conformances", "quality", 150, "quality"),
+    ("get_non_conformance", "quality", 160, "quality"),
+    ("list_actions", "quality", 170, "quality"),
+    ("get_action", "quality", 180, "quality"),
+    ("add_lead", "crm", 10, "crm"),
+    ("list_leads", "crm", 20, "crm"),
+    ("get_lead", "crm", 30, "crm"),
+    ("close_lead", "crm", 40, "crm"),
+    ("convert_lead", "crm", 50, "crm"),
+    ("add_contact", "crm", 60, "crm"),
+    ("list_contacts", "crm", 70, "crm"),
+    ("get_contact", "crm", 80, "crm"),
+    ("add_opportunity", "crm", 90, "crm"),
+    ("list_opportunities", "crm", 100, "crm"),
+    ("get_opportunity", "crm", 110, "crm"),
+    ("change_opportunity_stage", "crm", 120, "crm"),
+    ("record_activity", "crm", 130, "crm"),
+    ("list_activities", "crm", 140, "crm"),
+    ("complete_activity", "crm", 150, "crm"),
+    ("make_estimate_for_opportunity", "crm", 160, "crm"),
+    ("add_project", "projects", 10, "projects"),
+    ("change_project", "projects", 20, "projects"),
+    ("list_projects", "projects", 30, "projects"),
+    ("get_project", "projects", 40, "projects"),
+    ("close_project", "projects", 50, "projects"),
+    ("add_task", "projects", 60, "projects"),
+    ("record_time", "projects", 70, "projects"),
+    ("list_time", "projects", 80, "projects"),
+    ("cancel_time", "projects", 90, "projects"),
+    ("bill_project_time", "projects", 100, "projects"),
+    ("list_project_billings", "projects", 110, "projects"),
+    ("map_ledger_accounts", "ledger_link", 10, "ledger_link"),
+    ("list_ledger_account_map", "ledger_link", 20, "ledger_link"),
+    ("make_ledger_batch", "ledger_link", 30, "ledger_link"),
+    ("confirm_ledger_batch", "ledger_link", 40, "ledger_link"),
+    ("export_ledger_batch_again", "ledger_link", 50, "ledger_link"),
+    ("list_ledger_batches", "ledger_link", 60, "ledger_link"),
+    ("get_ledger_batch", "ledger_link", 70, "ledger_link"),
+    ("add_asset_category", "fixed_assets", 10, "fixed_assets"),
+    ("change_asset_category", "fixed_assets", 20, "fixed_assets"),
+    ("list_asset_categories", "fixed_assets", 30, "fixed_assets"),
+    ("add_asset", "fixed_assets", 40, "fixed_assets"),
+    ("change_asset", "fixed_assets", 50, "fixed_assets"),
+    ("list_assets", "fixed_assets", 60, "fixed_assets"),
+    ("get_asset", "fixed_assets", 70, "fixed_assets"),
+    ("remove_asset", "fixed_assets", 80, "fixed_assets"),
+    ("make_depreciation_schedule", "fixed_assets", 90, "fixed_assets"),
+    ("post_depreciation", "fixed_assets", 100, "fixed_assets"),
+    ("reverse_depreciation", "fixed_assets", 110, "fixed_assets"),
+    ("list_depreciation", "fixed_assets", 120, "fixed_assets"),
+    ("dispose_asset", "fixed_assets", 130, "fixed_assets"),
+    ("reverse_asset_disposal", "fixed_assets", 140, "fixed_assets"),
+    ("set_payroll_map", "payroll_import", 10, "payroll_import"),
+    ("list_payroll_map", "payroll_import", 20, "payroll_import"),
+    ("import_pay_run", "payroll_import", 30, "payroll_import"),
+    ("list_pay_runs", "payroll_import", 40, "payroll_import"),
+    ("get_pay_run", "payroll_import", 50, "payroll_import"),
+    ("reverse_pay_run", "payroll_import", 60, "payroll_import"),
+    ("set_up_till", "pos", 10, "pos"),
+    ("change_till", "pos", 20, "pos"),
+    ("list_tills", "pos", 30, "pos"),
+    ("open_till_session", "pos", 40, "pos"),
+    ("record_counter_sale", "pos", 50, "pos"),
+    ("list_counter_sales", "pos", 60, "pos"),
+    ("get_counter_sale", "pos", 70, "pos"),
+    ("get_counter_receipt", "pos", 80, "pos"),
+    ("close_till_session", "pos", 90, "pos"),
+    ("list_till_sessions", "pos", 100, "pos"),
+    ("return_counter_sale", "pos", 110, "pos"),
+    ("set_up_shop", "shop_link", 10, "shop_link"),
+    ("fetch_shop_orders", "shop_link", 20, "shop_link"),
+    ("list_shop_orders", "shop_link", 30, "shop_link"),
+    ("post_shop_orders", "shop_link", 40, "shop_link"),
+    ("post_shop_refunds", "shop_link", 50, "shop_link"),
+    ("close_shop_row", "shop_link", 70, "shop_link"),
+    ("set_budget", "budgets", 10, "budgets"),
+    ("change_budget", "budgets", 20, "budgets"),
+    ("archive_budget", "budgets", 30, "budgets"),
+    ("list_budgets", "budgets", 40, "budgets"),
+    ("budget_against_actual", "budgets", 50, "budgets"),
+    ("list_budget_warnings", "budgets", 60, "budgets"),
 ]
 
 # series, owner
@@ -279,10 +440,24 @@ SERIES = {"JE": "core", "OP": "core", "SPAY": "core", "INV": "sales", "CN": "sal
           "CP": "stock", "MV": "stock",
           "TPAY": "tax", "TREF": "tax", "EXP": "expenses", "BILL": "purchases", "PO": "purchases",
           "PRN": "purchases", "RTN": "purchases", "PCN": "purchases", "EST": "sales_quotes", "TR": "transfer",
-          "PK": "warehouse", "PKG": "warehouse", "RV": "currency"}
+          "PK": "warehouse", "PKG": "warehouse", "KB": "manufacturing", "WO": "manufacturing", "QI": "quality",
+          "NC": "quality", "QA": "quality",
+          "RV": "currency", "EQ": "maintenance", "MRQ": "maintenance", "MPS": "maintenance", "MSV": "maintenance",
+          "PRJ": "projects", "TE": "projects", "PB": "projects", "PS": "pos", "CS": "pos", "LB": "ledger_link",
+          "PR": "payroll_import", "LD": "crm", "CTC": "crm", "OPP": "crm", "ACT": "crm", "FA": "fixed_assets",
+          "BUD": "budgets"}
 
 # type, owner, moves, label, undo, undo_action, source, direct_lines_move
 POSTING_TYPES = [
+    ("maint_visit_issue", "maintenance", "protected", "a service visit parts issue", "cancel the service visit",
+     "cancel_service_visit", None, False),
+    ("pos_rounding", "pos", "protected", "a counter sale's cash rounding", "return the sale", "return_counter_sale", None, False),
+    ("pos_session_close", "pos", "protected", "a till session's counted difference",
+     "correct it with a journal entry", None, None, False),
+    ("asset_depreciation", "fixed_assets", "protected", "a depreciation line", "reverse the depreciation line",
+     "reverse_depreciation", None, False),
+    ("asset_disposal", "fixed_assets", "protected", "an asset disposal", "reverse the disposal",
+     "reverse_asset_disposal", None, False),
     ("supplier_payment", "core", "protected", "a supplier payment", "reverse the payment",
      "reverse_supplier_payment", "that payment", False),
     ("sales_invoice", "sales", "protected", "an invoice", "cancel the invoice", "cancel_invoice",
@@ -307,6 +482,8 @@ POSTING_TYPES = [
      "reverse_landed_cost", None, False),
     ("supplier_credit", "purchases", "protected", "a supplier credit", "record a new bill for the amount",
      None, None, False),
+    ("payroll_run", "payroll_import", "protected", "a pay run", "reverse the pay run",
+     "reverse_pay_run", None, False),
     ("opening", "core", "movable", None, None, None, "the opening position", False),
     ("sales_credit_note", "sales", "movable", None, None, None, "that credit note", False),
     ("journal", "core", "movable", None, None, None, None, False),
@@ -322,7 +499,11 @@ POSTING_TYPES = [
      "cancel_purchase_receipt", "that receipt", False),
     ("purchase_return", "purchases", "protected", "a supplier return", "receive the goods again against the order",
      None, None, False),
-    ("mfg_completion", "manufacturing", "movable", None, None, None, None, False),
+    ("mfg_completion", "manufacturing", "protected", "a work order completion", "cancel the work order",
+     "cancel_work_order", None, False),
+    ("mfg_kit_build", "manufacturing", "protected", "a kit build", "unbuild the kit", "unbuild_kit", None, False),
+    ("mfg_kit_unbuild", "manufacturing", "protected", "a kit unbuild", "build the kit again", "build_kit", None,
+     False),
     ("transfer", "transfer", "movable", None, None, None, None, False),
     ("provider_fee", "payments", "protected", "a provider fee", "record a journal entry that reverses it", None,
      "that payment result", False),
@@ -340,9 +521,15 @@ POSTING_TYPES = [
 RIGHTS = [
     ("reverse_supplier_payment", "core", "reverse"),
     ("add_person", "core", "administer_users"),
+    ("change_person", "core", "administer_users"),
+    ("remove_person", "core", "administer_users"),
     ("switch_on_plugin", "core", "install_plugins"),
     ("switch_off_plugin", "core", "install_plugins"),
+    ("add_app", "core", "install_plugins"),
     ("consent_hosted_model", "core", "manage_secrets"),
+    ("withdraw_hosted_consent", "core", "manage_secrets"),
+    ("consent_feedback", "core", "manage_secrets"),
+    ("withdraw_feedback_consent", "core", "manage_secrets"),
     ("cancel_invoice", "sales", "reverse"),
     ("reverse_payment", "sales", "reverse"),
     ("write_off_invoice", "sales", "reverse"),
@@ -353,6 +540,9 @@ RIGHTS = [
     ("reverse_journal", "journal", "reverse"),
     ("reverse_expense", "expenses", "reverse"),
     ("reverse_transfer", "transfer", "reverse"),
+    ("make_ledger_batch", "ledger_link", "export"),
+    ("export_ledger_batch_again", "ledger_link", "export"),
+    ("reverse_pay_run", "payroll_import", "reverse"),
     ("cancel_stock_movement", "stock", "reverse"),
     ("reverse_goods_received", "stock", "reverse"),
     ("reverse_landed_cost", "stock", "reverse"),
@@ -371,6 +561,21 @@ RIGHTS = [
 ]
 
 
+# table.column that holds names of people or businesses, and the app that declares it
+NAME_COLUMNS = [
+    ("bank_account_detail.bank_name", "bank"),
+    ("crm_contact.name", "crm"),
+    ("crm_lead.company", "crm"),
+    ("crm_lead.name", "crm"),
+    ("email_sender.display_name", "email"),
+    ("pay_map.provider", "payroll_import"),
+    ("pay_run.provider", "payroll_import"),
+    ("purchase_order.requester", "purchases"),
+    ("quality_resolution.who", "quality"),
+    ("supplier_bank.account_name", "purchases"),
+]
+
+
 @pytest.fixture(autouse=True)
 def _loaded():
     plugins.load_plugins()
@@ -381,16 +586,16 @@ def _manifests() -> dict:
 
 
 def test_every_first_party_manifest_names_the_current_plugin_contract():
-    assert plugins.PLUGIN_CONTRACT == "plugin/5"
+    assert plugins.PLUGIN_CONTRACT == "plugin/6"
     for name, m in _manifests().items():
-        assert m.plugin_contract == "plugin/5", name
+        assert m.plugin_contract == "plugin/6", name
 
 
-def test_the_default_plugins_are_the_seventeen_and_no_connector_is_one():
-    assert len(DEFAULT) == 17 and len(OPTIONAL) == 8
+def test_the_default_and_optional_plugins_match_their_lists_and_no_connector_is_one():
+    assert not (set(DEFAULT) & set(OPTIONAL))
     manifests = _manifests()
-    assert {n for n, m in manifests.items() if m.tier == "default"} == set(DEFAULT)
-    assert {n for n, m in manifests.items() if m.tier == "optional"} == set(OPTIONAL) | {"core"}
+    assert sorted(n for n, m in manifests.items() if m.tier == "default") == sorted(DEFAULT)
+    assert sorted(n for n, m in manifests.items() if m.tier == "optional") == sorted((*OPTIONAL, "core"))
     for name in OPTIONAL:
         assert manifests[name].tier == "optional", name
     for name, p in REGISTRY.plugins.items():
@@ -398,25 +603,30 @@ def test_the_default_plugins_are_the_seventeen_and_no_connector_is_one():
             assert p.manifest.tier == "optional", name
 
 
-def test_the_declared_areas_are_the_fifteen_with_their_words_and_places():
-    assert len(AREAS) == 21
+def test_the_declared_areas_match_the_list_with_their_words_and_places():
     got = [(a.key, a.words, a.place, owner) for owner, m in _manifests().items() for a in m.areas]
     assert sorted(got) == sorted(AREAS)
+    assert len({key for key, _, _, _ in got}) == len(got)
 
 
-def test_the_declared_tool_places_are_the_hundred_tools_in_order():
+def test_the_declared_tool_places_match_the_list_in_order():
+    from erpclaw_books_server import areas
+
     got = [(tool, place.area, place.place, owner)
            for owner, m in _manifests().items() for tool, place in m.tool_areas.items()]
     assert sorted(got) == sorted(TOOLS)
-    assert len({owner for _, _, _, owner in TOOLS}) == 21
-    by_area: dict = {}
-    for tool, area, place, _ in TOOLS:
-        by_area.setdefault(area, []).append((place, tool))
-    for area, tools in by_area.items():
-        assert [t for _, t in sorted(tools)] == [t for t, a, _, _ in TOOLS if a == area], area
+    assert len({tool for tool, _, _, _ in got}) == len(got)
+
+    by_area: dict[str, list[str]] = {}
+    for tool, area, _place, _owner in TOOLS:
+        by_area.setdefault(area, []).append(tool)
+    assert {key: list(tools) for key, _words, tools in areas.AREAS if tools} == by_area
+    # Reverse the input so shared places exercise the registry tie-break.
+    names = [tool for tool, _area, _place, _owner in reversed(TOOLS)]
+    assert areas.group(names) == by_area
 
 
-def test_the_declared_series_are_the_twenty_with_their_owners():
+def test_the_declared_series_match_the_list_with_their_owners():
     got = {s: owner for owner, m in _manifests().items() for s in m.series}
     assert got == SERIES
 
@@ -445,10 +655,15 @@ def test_the_declared_posting_types_keep_todays_state_and_words():
     assert sorted(got) == sorted(POSTING_TYPES)
 
 
-def test_the_declared_rights_are_the_fifteen():
-    assert len(RIGHTS) == 30
+def test_the_declared_rights_match_the_list():
     got = [(c, owner, r) for owner, m in _manifests().items() for c, r in m.rights.items()]
     assert sorted(got) == sorted(RIGHTS)
+    assert len({c for c, _, _ in got}) == len(got)
+
+
+def test_the_declared_name_columns_match_the_list():
+    got = [(entry, owner) for owner, m in _manifests().items() for entry in m.name_columns]
+    assert sorted(got) == sorted(NAME_COLUMNS)
 
 
 def test_a_manifest_with_none_of_the_new_fields_digests_as_without_them():

@@ -465,20 +465,24 @@ def preview_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:
 def make_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:
     """Write the planned refund inside the caller's approved card: one refund posting from the payment's credit,
     or the payment reversed with the rest recorded again."""
-    plan = _refund_plan(ctx, inp)
+    return write_refund_plan(ctx, _refund_plan(ctx, inp), None)
+
+
+def write_refund_plan(ctx: Ctx, plan: _RefundPlan, key: str | None) -> dict:
+    """Apply a checked refund and link any replacement payment to the operation."""
     if plan.path == "credit":
         assert plan.credit is not None
-        made = rf.apply_refund(ctx, plan.credit, None)
+        made = rf.apply_refund(ctx, plan.credit, key)
         audit(ctx, "make_customer_refund", "sales_refund", made["id"],
               detail={"number": made["number"], "calling_plugin": card_plugin(ctx)})
         return {"refund_number": made["number"], "lines": _lines_out(ctx, plan.credit.posting_lines())}
     assert plan.reversal is not None
-    s.reverse_payment(ctx, plan.reversal, None)
+    s.reverse_payment(ctx, plan.reversal, key)
     audit(ctx, "make_customer_refund", "sales_payment", plan.pay["id"],
           detail={"number": plan.pay["number"], "calling_plugin": card_plugin(ctx)})
     out: dict = {"reversed": plan.pay["number"]}
     if plan.rest_plan is not None:
-        made = s.record_payment(ctx, plan.rest_plan, None)
+        made = s.record_payment(ctx, plan.rest_plan, key)
         audit(ctx, "make_customer_refund", "sales_payment", made["id"],
               detail={"number": made["number"], "calling_plugin": card_plugin(ctx)})
         out["new_payment"] = made["number"]

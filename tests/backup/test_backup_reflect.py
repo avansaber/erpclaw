@@ -21,6 +21,8 @@ from erpclaw_core.db import metadata
 from erpclaw_core.migrate import core_head
 from erpclaw_core.setup import create_company
 
+from conftest import IS_SQLITE_RUN
+
 PINNED = datetime(2026, 11, 2, 9, 14, 0, 123456, tzinfo=timezone.utc)
 ADDED = {"schema_version", "format_version", "written_by"}  # the additions to the engine's manifest, nothing else
 PDF = b"%PDF-1.7\n" + b"a document the backup must carry\n" * 20
@@ -51,6 +53,23 @@ def _post(engine, company, amount, d=date(2026, 10, 1), credit="4100"):
 def books(engine):
     """The demo books (every plugin installed), companies at each money scale, a reversal, a message in the outbox
     (a table whose column order in the books differs from the code's) and a stored file."""
+    if IS_SQLITE_RUN:
+        # File books hold one company: the demo company carries the posting,
+        # its reversal, the stored file and the outbox row instead.
+        with engine.begin() as conn:
+            ctx = company_ctx(conn)
+            a = lambda n: ledger.account_by_number(ctx, n)["id"]  # noqa: E731
+            r = ledger.post(ctx, date(2026, 10, 1), "journal", new_id(),
+                            [ledger.Line(a("1100"), debit=Decimal("12.34")),
+                             ledger.Line(a("4100"), credit=Decimal("12.34"))])
+            ledger.reverse(ctx, r.posting_id, date(2026, 10, 2))
+            files.put(ctx, PDF, "application/pdf", ("sales_invoice", "inv-1"))
+            conn.execute(m.outbox.insert().values(
+                id=new_id(), company_id=ctx.company_id, slot="send_message", recipient="ap@acme.test",
+                subject="Invoice", body="Please find it attached.", status="queued",
+                created_at=datetime(2026, 10, 3, 8, 0, tzinfo=timezone.utc),
+                next_try_at=datetime(2026, 10, 3, 9, 0, tzinfo=timezone.utc), tries=2))
+        return engine
     for name, cur, amount in (("Second Co", "USD", "12.34"), ("Yen Co", "JPY", "1500"), ("Dinar Co", "KWD", "1.250")):
         create_company(engine, name, currency=cur)
         r = _post(engine, name, amount)
@@ -135,6 +154,7 @@ def test_the_manifest_records_the_books_schema_apart_from_the_program_that_wrote
     assert on_disk == manifest
 
 
+@pytest.mark.postgres_only("created databases")
 def test_the_reflecting_export_restores_with_the_engines_own_restore(books, tmp_path, pg_new):
     """The same format: the engine's unchanged restore takes it (it ignores the additions)."""
     br.backup(books, tmp_path / "b")
@@ -149,6 +169,7 @@ def test_the_reflecting_export_restores_with_the_engines_own_restore(books, tmp_
 
 # --- older books ---------------------------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("migration history")
 def test_older_books_export_where_the_engines_export_does_not_match_their_schema(engine, tmp_path):
     older_books(engine)
     with pytest.raises((bk.BackupRefused, DBAPIError, KeyError)):
@@ -181,8 +202,8 @@ def test_a_table_nobody_owns_refuses_the_backup(books, tmp_path):
 
 def test_books_at_a_revision_this_program_does_not_know_refuse_the_backup(books, tmp_path):
     with books.begin() as conn:
-        conn.exec_driver_sql("UPDATE alembic_version SET version_num = '0099' WHERE version_num = %(h)s",
-                             {"h": core_head()})
+        conn.execute(text("UPDATE alembic_version SET version_num = '0099' WHERE version_num = :h"),
+                     {"h": core_head()})
     with pytest.raises(bk.BackupRefused, match="0099"):
         br.backup(books, tmp_path / "b")
 
@@ -206,6 +227,7 @@ def test_a_planted_file_mismatch_fails_the_backup(books, tmp_path):
     assert not (tmp_path / "b" / "MANIFEST.json").exists()
 
 
+@pytest.mark.postgres_only("PostgreSQL repeatable-read snapshot")
 def test_the_export_uses_one_read_only_repeatable_snapshot(books, tmp_path, monkeypatch):
     original = br.dump
     changed = []

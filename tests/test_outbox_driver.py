@@ -10,11 +10,12 @@ from email.parser import BytesParser
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.engine import make_url
 
-from erpclaw_core import models as m, outbox
+from erpclaw_core import dialect, models as m, outbox
 from erpclaw_core.common import company_ctx
+from erpclaw_core.db import make_engine
 from erpclaw_core.plugins import disable_plugin, install_plugin
 
 from slot_support import replace_filler
@@ -55,7 +56,7 @@ def mail(engine, runtime_login, monkeypatch):
         disable_plugin(conn, "email_folder")
     # SMTP now owns a table: install its runtime grants as the production CLI does.
     install_plugin(engine, "email", runtime_role=make_url(runtime_login).username)
-    runtime = create_engine(runtime_login)
+    runtime = make_engine(runtime_login)
     now = SimpleNamespace(value=dt.datetime(2026, 11, 7, 12, tzinfo=dt.timezone.utc))
     monkeypatch.setattr(outbox, "clock", lambda: now.value)
     monkeypatch.setenv("ERPCLAW_OUTBOX_SWEEP_SECONDS", "0.02")
@@ -231,8 +232,20 @@ def test_two_sweepers_with_the_same_due_snapshot_send_each_row_once(mail, monkey
         rows = due_rows(conn)
         if ids and {r["id"] for r in rows} == ids:
             snapshots.append({r["id"] for r in rows})
-            rendezvous.wait(5)
+            if not dialect.is_sqlite(conn):
+                rendezvous.wait(5)
         return rows
+
+    send = outbox._send
+    met = threading.local()
+
+    def send_after_both_reads(engine, r, plugin, fn):
+        # File books have one writer, so the two reads come one after the other:
+        # the sweepers meet after both reads and before either claims a row.
+        if not getattr(met, "done", False):
+            met.done = True
+            rendezvous.wait(5)
+        return send(engine, r, plugin, fn)
 
     for sweeper in sweepers:
         sweeper.start()
@@ -240,6 +253,8 @@ def test_two_sweepers_with_the_same_due_snapshot_send_each_row_once(mail, monkey
         # Commit a batch together, then make both queries return the same snapshot.
         with monkeypatch.context() as patch:
             patch.setattr(outbox, "due_rows", same_snapshot)
+            if dialect.is_sqlite(mail.engine):
+                patch.setattr(outbox, "_send", send_after_both_reads)
             with mail.engine.begin() as conn:
                 for _ in range(3):
                     ids.add(outbox.enqueue(company_ctx(conn), "send_message", "customer@example.test", "Batch",

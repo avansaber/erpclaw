@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 
-from conftest import drop_everything
+from conftest import IS_SQLITE_RUN, drop_everything
 from erpclaw_core import models as m
 from erpclaw_core.db import Runtime, metadata
 from erpclaw_core.grants import GrantsRefused, apply_grants
@@ -59,7 +59,8 @@ def db_refusal(conn, statement, state):
         with pytest.raises(DBAPIError) as refused:
             with conn.begin_nested():
                 conn.execute(statement)
-        assert refused.value.orig.sqlstate == state
+        if not IS_SQLITE_RUN:  # file books carry no sqlstate; the refusal itself is the check
+            assert refused.value.orig.sqlstate == state
         return str(refused.value.orig)
 
 
@@ -69,6 +70,7 @@ def safe_refusal(conn, statement, state):
     return message
 
 
+@pytest.mark.postgres_only('PostgreSQL catalogs')
 def test_migration_documents_native_keys_and_history_triggers(engine):
     migration = importlib.import_module("erpclaw_core.migrations.versions.0016_principal_sessions")
     assert "Primary and unique keys are ordinary, non-deferrable constraints." in migration.__doc__
@@ -131,7 +133,8 @@ def test_schema_and_exact_runtime_policy(engine, runtime_login, auth_rows):
             ("secret_sha256",)}
         for name, primary in (("principal_sign_in", "code_sha256"), ("principal_session", "id")):
             assert schema.get_pk_constraint(name)["constrained_columns"] == [primary]
-    assert make_url(runtime_login).password
+    if not IS_SQLITE_RUN:  # the file-books runtime login carries no password
+        assert make_url(runtime_login).password
     runtime = create_engine(runtime_login)
     try:
         with runtime.begin() as conn:
@@ -145,6 +148,7 @@ def test_schema_and_exact_runtime_policy(engine, runtime_login, auth_rows):
 @pytest.mark.parametrize("name,column", [(n, c) for n, cols in COLUMNS.items() for c in cols
                                          if c not in ALLOWED[n]])
 @pytest.mark.parametrize("who", ["runtime", "owner"])
+@pytest.mark.postgres_only('database triggers')
 def test_each_immutable_column_is_refused(engine, runtime_login, auth_rows, name, column, who):
     table = metadata.tables[name]
     value = auth_rows[name][column]
@@ -164,6 +168,7 @@ def test_each_immutable_column_is_refused(engine, runtime_login, auth_rows, name
 
 
 @pytest.mark.parametrize("who", ["runtime", "owner"])
+@pytest.mark.postgres_only('roles and grants')
 def test_allowed_updates_and_insert_authority(engine, runtime_login, auth_rows, who):
     db = create_engine(runtime_login) if who == "runtime" else engine
     try:
@@ -193,6 +198,7 @@ def test_allowed_updates_and_insert_authority(engine, runtime_login, auth_rows, 
 @pytest.mark.parametrize("name", list(COLUMNS))
 @pytest.mark.parametrize("operation", ["DELETE", "TRUNCATE"])
 @pytest.mark.parametrize("who", ["runtime", "owner"])
+@pytest.mark.postgres_only('database triggers')
 def test_history_cannot_be_removed(engine, runtime_login, auth_rows, name, operation, who):
     db = create_engine(runtime_login) if who == "runtime" else engine
     try:
@@ -240,6 +246,7 @@ def test_session_end_reasons_and_idle_boundary(engine, auth_rows):
 
 
 @pytest.mark.parametrize("name", list(COLUMNS))
+@pytest.mark.postgres_only('roles and grants')
 def test_missing_policy_refuses_grants(engine, runtime_login, auth_rows, monkeypatch, name):
     with engine.begin() as conn:
         monkeypatch.delitem(metadata.tables[name].info, "runtime")
@@ -247,6 +254,7 @@ def test_missing_policy_refuses_grants(engine, runtime_login, auth_rows, monkeyp
             apply_grants(conn, make_url(runtime_login).username)
 
 
+@pytest.mark.postgres_only('migration history')
 def test_upgrade_preserves_existing_principals(engine):
     drop_everything(engine)
     with engine.begin() as conn:
@@ -284,6 +292,7 @@ def _reopening(conn):
 
 
 @pytest.mark.parametrize("who", ["runtime", "owner"])
+@pytest.mark.postgres_only('database triggers')
 def test_a_used_code_and_an_ended_session_cannot_be_reopened_or_changed(engine, runtime_login, auth_rows, who):
     t = m.principal_sign_in
     s = m.principal_session

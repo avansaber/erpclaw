@@ -323,10 +323,10 @@ def commit_move(ctx: Ctx, inp: MoveStock, key: str) -> Result:
                                             target_warehouse_id=plan.target["id"],
                                             request_id=plan.request["id"] if plan.request is not None else None))
     for line in plan.lines:
-        for mv in (*line.outs, *line.ins):
-            s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
-        follow(ctx, line.item["id"], plan.source["id"], line.from_bin, -line.stock_qty)
-        follow(ctx, line.item["id"], plan.target["id"], line.to_bin, line.stock_qty)
+        outs = [s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id) for mv in line.outs]
+        ins = [s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id) for mv in line.ins]
+        follow(ctx, line.item["id"], plan.source["id"], line.from_bin, -line.stock_qty, outs)
+        follow(ctx, line.item["id"], plan.target["id"], line.to_bin, line.stock_qty, ins)
     if plan.posting:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.posting, operation_key=key)
     sh = Shown(ctx.currency)
@@ -340,7 +340,7 @@ def commit_move(ctx: Ctx, inp: MoveStock, key: str) -> Result:
 CONTRACT = WriteContract(NAME, "stock", "write", "Move stock from one warehouse to another at book cost.",
     MoveStock, preview=preview_move, commit=commit_move,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
-    read_set=move_read_set, planned=None, amounts=("value",), moves_money=True)
+    read_set=move_read_set, planned=None, amounts=("value",), moves_money=True, policy_class="routine")
 
 CONTRACTS = [CONTRACT]
 SERVICES = []

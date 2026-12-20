@@ -21,6 +21,8 @@ from erpclaw_purchases import tables as t
 from service_plugins import install  # tests/ is on the path
 from test_moves_money import NEVER_EXEMPT, _removed_drafts_left_out, approve_leaves_money, no_money_snapshot
 from test_plugins import plug
+from conftest import empty_books
+
 
 SUPPLIER = "Lakeside Paper Supply"
 # the database refuses to delete a submitted bill or its lines; the planted write lifts these two guards inside its own
@@ -126,6 +128,7 @@ def test_deleting_a_draft_bill_passes(engine):
         {n: r for n, r in after.items() if not n.startswith("purchase_bill")}
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_deleting_a_submitted_bills_rows_fails(engine, planted):
     number = _bill(engine, submit=True)
     assert _bill_rows(engine, number) == (1, 1)

@@ -32,6 +32,7 @@ sys.path.insert(0, str(REPO))
 from chatside import smoke as smoke_mod  # noqa: E402
 
 PATCH = REPO / "chatside" / "patches" / "22-erpclaw-books-ready.patch"
+PATCH_41 = REPO / "chatside" / "patches" / "41-erpclaw-consent-check.patch"
 UA_MARKER = "opencode/erpclaw/0.0.0-standin/cli"
 
 
@@ -167,6 +168,31 @@ def test_the_stand_in_books_answer_the_handshake_and_list_one_harmless_tool(book
         methods = list(books.methods)
     assert methods == ["initialize", "notifications/initialized", "tools/list",
                        "tools/call", "tools/call", "ping"], methods
+
+
+def test_the_stand_in_books_answer_the_consent_check_live_and_do_not_list_it(books):
+    # Patch 41 asks the books before every model request (``check_consent``,
+    # never offered to the model). Books that need no consent answer live, so
+    # the serve check's first request reaches the stand-in model.
+    url = f"http://127.0.0.1:{books.server_address[1]}{smoke_mod.BOOKS_MCP_PATH}"
+    status, _, body = _post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    assert status == 200, body
+    names = [tool["name"] for tool in json.loads(body)["result"]["tools"]]
+    assert smoke_mod.BOOKS_CONSENT_CHECK not in names, names
+
+    status, _, body = _post(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": "check_consent", "arguments": {}}})
+    assert status == 200, body
+    result = json.loads(body)["result"]
+    assert result["isError"] is False
+    assert [part["type"] for part in result["content"]] == ["text"]
+    assert json.loads(result["content"][0]["text"]) == {"kind": "consent", "consent": "live"}
+
+
+def test_the_smoke_consent_check_matches_patch_41():
+    text = PATCH_41.read_text(encoding="utf-8")
+    assert f'export const CHECK_TOOL = "{smoke_mod.BOOKS_CONSENT_CHECK}"' in text
+    assert 'answer.kind === "consent") return answer.consent === "live"' in text
 
 
 def test_the_stand_in_books_refuse_the_event_stream_and_other_paths(books):

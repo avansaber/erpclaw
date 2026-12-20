@@ -530,7 +530,7 @@ ADD_LANDED_COST = WriteContract(
     AddLandedCost, preview=preview_landed_cost, commit=commit_landed_cost,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
     read_set=landed_cost_read_set, planned=None, amounts=("charge", "to_stock", "stays_in_freight"),
-    moves_money=True)
+    moves_money=True, policy_class="routine")
 
 LIST_LANDED_COSTS = Contract(
     LIST_NAME, "stock", "read",

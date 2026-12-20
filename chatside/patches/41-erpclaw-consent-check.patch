@@ -1,0 +1,729 @@
+diff --git a/packages/cli/src/commands/handlers/acp.ts b/packages/cli/src/commands/handlers/acp.ts
+index d729c7c..94fc676 100644
+--- a/packages/cli/src/commands/handlers/acp.ts
++++ b/packages/cli/src/commands/handlers/acp.ts
+@@ -22,6 +22,12 @@ export default Runtime.handler(
+       })
+     }
+     process.env.OPENCODE_CLIENT = "acp"
++    // ERPClaw: the private server that acp starts inherits this and shows no form, as the one of `erpclaw run` does
++    // (core/src/mcp/client.ts): an ACP client gets no link form (it would cancel it, which declines a books card).
++    // So the consent check before every model request ends a turn without a live consent with the line that holds
++    // the card's link (session/runner/erpclaw-consent-check.ts), which reaches the ACP client as the prompt's error,
++    // never the model.
++    process.env.ERPCLAW_RUN_SHOWS_NO_FORM = "1"
+     const endpoint = yield* Standalone.start()
+     const client = yield* OpenCode.make({ baseUrl: endpoint.url }).pipe(
+       Effect.provideServiceEffect(
+diff --git a/packages/cli/test/acp/erpclaw-consent-check.test.ts b/packages/cli/test/acp/erpclaw-consent-check.test.ts
+new file mode 100644
+index 0000000..20a9e91
+--- /dev/null
++++ b/packages/cli/test/acp/erpclaw-consent-check.test.ts
+@@ -0,0 +1,52 @@
++// ERPClaw: `erpclaw acp` and the consent check before every model request. acp's own server shows no card form, so a
++// turn without a live consent ends, with nothing sent, on the line that holds the card's link; the ACP client gets
++// that line as the prompt's error, and the person learns where to approve.
++import { describe, expect, test } from "bun:test"
++import { readFileSync } from "node:fs"
++import { join } from "node:path"
++import { ACPError } from "../../src/acp/error"
++import { ACPTranslate } from "../../src/acp/translate"
++import { ErpclawConsentCheck } from "../../../core/src/session/runner/erpclaw-consent-check"
++
++const LINK = "http://127.0.0.1:8001/a/made-up-page-token-for-unit-tests"
++
++const promptError = (message: string) => {
++  const failure = ACPTranslate.failure({
++    ...ACPTranslate.initial,
++    started: true,
++    stepError: { type: ErpclawConsentCheck.CONSENT_TYPE, message },
++  } as unknown as Parameters<typeof ACPTranslate.failure>[0])
++  expect(failure).toBeInstanceOf(ACPError.ServiceFailureError)
++  return ACPError.toRequestError(failure as ACPError.ServiceFailureError)
++}
++
++describe("ERPClaw consent check: erpclaw acp", () => {
++  test("acp starts its own server with no card form, before the server starts", () => {
++    const handler = readFileSync(join(import.meta.dir, "../../src/commands/handlers/acp.ts"), "utf8")
++    const noForm = handler.indexOf('process.env.ERPCLAW_RUN_SHOWS_NO_FORM = "1"')
++    expect(noForm).toBeGreaterThan(-1)
++    expect(noForm).toBeLessThan(handler.indexOf("yield* Standalone.start()"))
++  })
++
++  test("the line with the card's link reaches the ACP client as the prompt's error", () => {
++    const stop = ErpclawConsentCheck.stopFor(ErpclawConsentCheck.reading({
++      content: [{ type: "text", text: JSON.stringify({ kind: "card_waits", waits_for: "you", link: LINK }) }],
++    }), true)
++    expect(stop).toEqual({ type: ErpclawConsentCheck.CONSENT_TYPE, message: `${ErpclawConsentCheck.RUN_LINK_LINE} ${LINK}` })
++    const error = promptError(stop!.message)
++    expect(error.message).toContain(`${ErpclawConsentCheck.RUN_LINK_LINE} ${LINK}`)
++    expect(JSON.stringify(error.toErrorResponse())).toContain(ErpclawConsentCheck.CONSENT_TYPE)
++  })
++
++  test("the other lines reach the ACP client too, and none of them asks for a sign-in", () => {
++    for (const line of [
++      ErpclawConsentCheck.WAITS_ANOTHER_TEXT,
++      ErpclawConsentCheck.NOT_APPROVED_TEXT,
++      ErpclawConsentCheck.ROUTE_UNKNOWN_TEXT,
++    ]) {
++      const error = promptError(line)
++      expect(error.message).toContain(line)
++      expect(error.code).not.toBe(ACPError.toRequestError(new ACPError.AuthRequiredError()).code)
++    }
++  })
++})
+diff --git a/packages/core/src/session/runner/erpclaw-consent-check.ts b/packages/core/src/session/runner/erpclaw-consent-check.ts
+new file mode 100644
+index 0000000..540bc44
+--- /dev/null
++++ b/packages/core/src/session/runner/erpclaw-consent-check.ts
+@@ -0,0 +1,196 @@
++export * as ErpclawConsentCheck from "./erpclaw-consent-check.js"
++
++// ERPClaw: one consent check before every model request.
++//
++// The books server keeps the person's consent for each model route (the provider and the model id). Its gate holds
++// back the books' answers until that consent is live, but the chat itself sends what the person types, a photo they
++// said yes to, and the whole stored conversation, earlier books answers included, with every request. So before every
++// request to a model's provider (each step of a turn and each retry, step.ts), the chat asks the books server whether
++// a live consent covers the route of that request. The question goes through the chat's own connection to the books
++// server and its sign-in, as the books call `check_consent`, which the books server never offers to the model; the
++// route travels as it does with every books call (the request data `erpclaw/route`), and nothing of the conversation
++// goes with it. The answer:
++//
++// - live, or books that need no consent: the request goes;
++// - the route's consent card: the books server asks the chat to show it, as it does for every card, and the check
++//   waits for the person's answer; after a Yes the request that waited goes, and any other answer sends nothing;
++// - the card waits for another person, the chat cannot show the card, the request names no route, or the books give
++//   no readable answer: nothing is sent, and the turn ends with one plain line. `erpclaw run` and `erpclaw acp` show
++//   no card, so their line holds the card's link for the person; this answer never enters the conversation, so the
++//   model never gets it.
++//
++// Every way in reaches a model through this one step, on the chat server: the chat page and the full-screen chat,
++// `erpclaw mini` (with `--standalone` its own server, with `--server` the one it names), `erpclaw run` (plain, or with
++// `-f` files such as a photo or a PDF, which travel in the message) and `erpclaw acp` each send the person's message
++// to a session on a chat server, whose runner makes every request (the allow list refuses the other routes that
++// make one: compact, generate, command and synthetic). The chat page, the full-screen chat and `erpclaw mini` show
++// the card as a link form while the request waits. `erpclaw run` and `erpclaw acp` start their own server with no
++// form (`ERPCLAW_RUN_SHOWS_NO_FORM`), so their line holds the link: the run prints it on its own output, and acp
++// gives it to its client as the prompt's error.
++//
++// A new conversation's title is a model request too (llm.ts): it waits for the check of the turn's first step and is
++// made only after a live answer.
++
++import { Effect, Exit } from "effect"
++import type { Mcp } from "../../mcp/index.js"
++import { ErpclawBooksReady } from "./erpclaw-books-ready.js"
++
++/** The books server, by its name in the settings, and its consent check. */
++export const BOOKS_SERVER = "books"
++export const CHECK_TOOL = "check_consent"
++
++/** The session error type of the lines below: not a model provider's error, so the page shows each as it is. */
++export const CONSENT_TYPE = "erpclaw.consent"
++
++/** The card waits for a person who may approve it (the books server's own words for such a card). */
++export const WAITS_ANOTHER_TEXT =
++  "Nothing was sent to the model. The card is ready. It waits for a person who may approve it."
++/** The person did not approve the card (No, Change, no answer in time, or the turn was stopped). */
++export const NOT_APPROVED_TEXT =
++  "Nothing was sent to the model, because its card was not approved. Send your message again to see the card."
++/** The card waits for this person, and the chat could not show it here. */
++export const WAITS_YOU_TEXT =
++  "Nothing was sent to the model. Its card waits for your OK with the books; answer it, then send your message again."
++/** `erpclaw run` and `erpclaw acp`: the words before the card's link, for the person, never the model. */
++export const RUN_LINK_LINE = "Nothing was sent to the model. The card waits for you. Answer it on its page:"
++/** The request named no model. */
++export const ROUTE_UNKNOWN_TEXT = "The chat program did not name its model, so nothing was sent."
++
++/** What the books server answered, read by its fields only. */
++export type Answer =
++  | { readonly kind: "live" }
++  | { readonly kind: "waits_another" }
++  | { readonly kind: "waits_you"; readonly link?: string }
++  | { readonly kind: "route_unknown" }
++  | { readonly kind: "not_approved" }
++  | { readonly kind: "no_answer" }
++
++/** The plain line a turn ends with, as a session error. */
++export type Stop = { readonly type: string; readonly message: string }
++
++type Route = { readonly providerID?: string; readonly id?: string }
++type Books = Pick<Mcp.Interface, "callTool">
++
++const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null
++
++// The books server's answers of a card that ended without a Yes.
++const NOT_APPROVED = new Set(["declined", "change_asked", "too_old"])
++
++/** The books server's answer: one text block of JSON. Anything else is no answer. */
++export const reading = (result: unknown): Answer => {
++  if (!record(result) || result.isError === true || !Array.isArray(result.content)) return { kind: "no_answer" }
++  const texts = result.content.flatMap((part) =>
++    record(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [],
++  )
++  if (texts.length !== 1) return { kind: "no_answer" }
++  let answer: unknown
++  try {
++    answer = JSON.parse(texts[0])
++  } catch {
++    return { kind: "no_answer" }
++  }
++  if (!record(answer) || typeof answer.kind !== "string") return { kind: "no_answer" }
++  if (answer.kind === "consent") return answer.consent === "live" ? { kind: "live" } : { kind: "no_answer" }
++  if (answer.kind === "card_waits") {
++    if (answer.waits_for === "another person") return { kind: "waits_another" }
++    if (answer.waits_for !== "you") return { kind: "no_answer" }
++    const link = typeof answer.link === "string" && /^https?:\/\//.test(answer.link) ? answer.link : undefined
++    return link === undefined ? { kind: "waits_you" } : { kind: "waits_you", link }
++  }
++  if (answer.kind === "refusal") return answer.code === "route_unknown" ? { kind: "route_unknown" } : { kind: "not_approved" }
++  // A No, a change asked, or a card too old or stopped: no consent. A refusal above made no card: no consent either.
++  if (NOT_APPROVED.has(answer.kind)) return { kind: "not_approved" }
++  return { kind: "no_answer" }
++}
++
++/**
++ * Whether this chat is the private server of one `erpclaw run` or of `erpclaw acp`, which shows no card
++ * (core/src/mcp/client.ts; each command sets it before it starts its server).
++ */
++const showsNoForm = () => process.env.ERPCLAW_RUN_SHOWS_NO_FORM === "1"
++
++/** The line a turn ends with for an answer, or undefined when the request may go. */
++export const stopFor = (answer: Answer, run: boolean = showsNoForm()): Stop | undefined => {
++  switch (answer.kind) {
++    case "live":
++      return undefined
++    case "waits_another":
++      return { type: CONSENT_TYPE, message: WAITS_ANOTHER_TEXT }
++    case "waits_you":
++      return {
++        type: CONSENT_TYPE,
++        message: run && answer.link !== undefined ? `${RUN_LINK_LINE} ${answer.link}` : WAITS_YOU_TEXT,
++      }
++    case "route_unknown":
++      return { type: CONSENT_TYPE, message: ROUTE_UNKNOWN_TEXT }
++    case "not_approved":
++      return { type: CONSENT_TYPE, message: NOT_APPROVED_TEXT }
++    case "no_answer":
++      return { type: ErpclawBooksReady.BOOKS_NOT_READY_TYPE, message: ErpclawBooksReady.BOOKS_NOT_READY_TEXT }
++  }
++}
++
++/** The route of a request as every books call carries it, `provider/model`, or undefined when a side is missing. */
++export const routeOf = (model: Route): string | undefined =>
++  model.providerID && model.id ? `${model.providerID}/${model.id}` : undefined
++
++/** Asks the books server about one request's route, for one session. A failed call is no answer. */
++export const check = (books: Books, sessionID: string, model: Route) =>
++  Effect.gen(function* () {
++    const route = routeOf(model)
++    const exit = yield* Effect.exit(
++      books.callTool({
++        server: BOOKS_SERVER,
++        name: CHECK_TOOL,
++        args: {},
++        sessionID: sessionID as Parameters<Books["callTool"]>[0]["sessionID"],
++        ...(route === undefined ? {} : { route }),
++      }),
++    )
++    return Exit.isSuccess(exit) ? reading(exit.value) : ({ kind: "no_answer" } satisfies Answer)
++  })
++
++// The MCP service of the runner (llm.ts sets it once, when the runner is made): the check uses the connection the
++// runner's books calls use.
++let runnerBooks: Books | undefined
++
++/** Sets the connection the check asks through. */
++export const install = (books: Books) => {
++  runnerBooks = books
++}
++
++// The title of a new conversation, per session: it waits for the check of the turn's first step.
++type Latch = { readonly done: Promise<boolean>; readonly open: (live: boolean) => void }
++const latches = new Map<string, Latch>()
++
++const opened = (sessionID: string, live: boolean) => {
++  const latch = latches.get(sessionID)
++  if (latch === undefined) return
++  latches.delete(sessionID)
++  latch.open(live)
++}
++
++/**
++ * Before one model request: undefined when it may go, else the line the turn ends with, and nothing is sent. With no
++ * connection to ask through, nothing goes either.
++ */
++export const beforeRequest = (sessionID: string, model: Route, books: Books | undefined = runnerBooks) =>
++  Effect.gen(function* () {
++    const answer: Answer = books === undefined ? { kind: "no_answer" } : yield* check(books, sessionID, model)
++    opened(sessionID, answer.kind === "live")
++    return stopFor(answer)
++  })
++
++/**
++ * The title request of a new conversation: it runs only after the check of the turn's first step answered live, and
++ * never otherwise (a later turn makes the title then). Made when the turn starts, before its first step.
++ */
++export const afterCheck = <E, R>(sessionID: string, title: Effect.Effect<void, E, R>): Effect.Effect<void, E, R> => {
++  latches.get(sessionID)?.open(false)
++  let open: (live: boolean) => void = () => {}
++  const done = new Promise<boolean>((resolve) => {
++    open = resolve
++  })
++  latches.set(sessionID, { done, open })
++  return Effect.promise(() => done).pipe(Effect.flatMap((live) => (live ? title : Effect.void)))
++}
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index a6fe803..75db845 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -37,6 +37,7 @@ import { MAX_STEPS_PROMPT } from "./max-steps.js"
+ import { Mcp } from "../../mcp/index.js"
+ import { ErpclawBooksReady } from "./erpclaw-books-ready.js"
+ import { ErpclawStepLimit } from "./erpclaw-step-limit.js"
++import { ErpclawConsentCheck } from "./erpclaw-consent-check.js"
+ 
+ const CONTINUE_AFTER_OUTPUT_LIMIT =
+   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+@@ -60,6 +61,9 @@ const layer = Layer.effect(
+     const steps = yield* SessionStep.make
+     const pty = yield* PersistentPty.Service
+     const mcp = yield* Mcp.Service
++    // ERPClaw: the consent check before every model request (each step, step.ts) asks the books server through the
++    // same connection as the runner's books calls.
++    ErpclawConsentCheck.install(mcp)
+     // Title generation starts once input is visible and must not delay model execution.
+     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
+ 
+@@ -212,7 +216,9 @@ const layer = Layer.effect(
+                   // connection is refused) end the turn the same way: the model never sees a turn without the books tools.
+                   if (books === "failed") return yield* booksNotReady()
+                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
+-                    yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
++                    // ERPClaw: the title is a model request too: it waits for the consent check of the turn's first
++                    // step, and is made only after a live answer.
++                    yield* FiberMap.run(titles, sessionID, ErpclawConsentCheck.afterCheck(sessionID, title.generate(sessionID)), {
+                       onlyIfMissing: true,
+                     })
+                   if (promoted > 0) step = 1
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index 6dac2e0..31d6404 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -26,6 +26,7 @@ import { SessionUsage } from "../usage.js"
+ import { SessionRunnerModel } from "./model.js"
+ import { createLLMEventPublisher } from "./publish-llm-event.js"
+ import { ErpclawStepLimit } from "./erpclaw-step-limit.js"
++import { ErpclawConsentCheck } from "./erpclaw-consent-check.js"
+ import { SessionRunnerRetry } from "./retry.js"
+ 
+ export type Outcome = Data.TaggedEnum<{
+@@ -89,6 +90,12 @@ export const make = Effect.gen(function* () {
+     let stepText = false
+     const completedStep = (needsContinuation: boolean) =>
+       stepText ? Outcome.Completed({ needsContinuation, hasText: true }) : Outcome.Completed({ needsContinuation })
++    // ERPClaw: before this request goes to the model's provider, the books server says whether a live consent covers
++    // its route (erpclaw-consent-check.ts); the check may show the consent card and wait for the answer. Without a
++    // live consent nothing is sent: not what the person typed, not a photo, not the earlier answers, and the turn
++    // ends with one plain line.
++    const consent = yield* ErpclawConsentCheck.beforeRequest(input.sessionID, input.model.ref)
++    if (consent !== undefined) return yield* new StepFailedError({ error: consent })
+     const modelAttributes = {
+       "gen_ai.provider.name": input.model.ref.providerID,
+       "gen_ai.request.model": input.model.ref.id,
+diff --git a/packages/core/test/erpclaw-consent-check.test.ts b/packages/core/test/erpclaw-consent-check.test.ts
+new file mode 100644
+index 0000000..831395d
+--- /dev/null
++++ b/packages/core/test/erpclaw-consent-check.test.ts
+@@ -0,0 +1,340 @@
++// ERPClaw: the consent check before every model request, alone, with a stand-in books connection whose answers the
++// test gives and a stand-in provider that records each request it receives. `send` does what a step does (step.ts):
++// it asks first, and only a live answer lets the request reach the provider.
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import { ErpclawBooksReady } from "../src/session/runner/erpclaw-books-ready"
++import { ErpclawConsentCheck } from "../src/session/runner/erpclaw-consent-check"
++
++type Asked = { server: string; name: string; args: unknown; sessionID: unknown; route?: string }
++
++const text = (payload: unknown) => ({ content: [{ type: "text", text: JSON.stringify(payload) }] })
++const LIVE = text({ kind: "consent", consent: "live" })
++const declined = text({ kind: "declined", action: "consent_hosted_model", text: "Not saved." })
++const waitsAnother = text({
++  kind: "card_waits",
++  action: "consent_hosted_model",
++  waits_for: "another person",
++  text: "The card is ready. It waits for a person who may approve it.",
++})
++const LINK = "http://127.0.0.1:8001/a/made-up-page-token-for-unit-tests"
++const waitsYou = text({ kind: "card_waits", action: "consent_hosted_model", waits_for: "you", link: LINK })
++
++// The books connection: each check is recorded, and answered by `answer` for its route (a promise stands for the
++// person's answer on the card, which the books server waits for).
++function books(answer: (route: string | undefined) => unknown) {
++  const asked: Asked[] = []
++  const connection = {
++    callTool: (input: Asked) =>
++      Effect.promise(async () => {
++        asked.push(input)
++        return await answer(input.route)
++      }),
++  }
++  return { connection: connection as never, asked }
++}
++
++// The provider: every request that reaches it.
++function provider() {
++  const received: { route: string; messages: unknown[] }[] = []
++  const send = (connection: never, sessionID: string, route: string, messages: unknown[]) =>
++    Effect.runPromise(
++      Effect.gen(function* () {
++        const [providerID, id] = [route.slice(0, route.indexOf("/")), route.slice(route.indexOf("/") + 1)]
++        const stop = yield* ErpclawConsentCheck.beforeRequest(sessionID, { providerID, id }, connection)
++        if (stop === undefined) received.push({ route, messages })
++        return stop
++      }),
++    )
++  return { received, send }
++}
++
++// A person's answer on the card, given later by the test.
++function card() {
++  let answer: (value: unknown) => void = () => {}
++  const given = new Promise((resolve) => {
++    answer = resolve
++  })
++  return { given, answer }
++}
++
++const later = () => new Promise((resolve) => setTimeout(resolve, 30))
++
++const TYPED = { role: "user", content: [{ type: "text", text: "How much do our customers owe us?" }] }
++const PHOTO = {
++  role: "user",
++  content: [
++    { type: "text", text: "Record this receipt" },
++    { type: "media", media: "data:image/png;base64,iVBORw0KGgo=", filename: "receipt.png" },
++  ],
++}
++const BOOKS_ANSWER = {
++  role: "tool",
++  content: [{ type: "text", text: JSON.stringify({ kind: "read", text: "4870.00", data: { value: "4870.00" } }) }],
++}
++
++describe("ERPClaw consent check before every model request", () => {
++  test("the first typed message waits for the consent: nothing goes before the Yes, the message goes after it", async () => {
++    const yes = card()
++    const { connection, asked } = books(() => yes.given)
++    const { received, send } = provider()
++    const sending = send(connection, "ses_first", "mock/mock-small", [TYPED])
++    await later()
++    expect(received).toEqual([])
++    // The check names the session and the request's route, and carries nothing of the conversation.
++    expect(asked).toEqual([
++      { server: "books", name: "check_consent", args: {}, sessionID: "ses_first", route: "mock/mock-small" },
++    ])
++    yes.answer(LIVE)
++    expect(await sending).toBeUndefined()
++    expect(received).toEqual([{ route: "mock/mock-small", messages: [TYPED] }])
++    // The next request is asked about again, and goes at once while the consent is live.
++    expect(await send(connection, "ses_first", "mock/mock-small", [TYPED, TYPED])).toBeUndefined()
++    expect(asked).toHaveLength(2)
++    expect(received).toHaveLength(2)
++  })
++
++  test("a photo after its own yes waits for the consent: a No sends nothing, a Yes sends it", async () => {
++    const answers = [card(), card()]
++    let next = 0
++    const { connection } = books(() => answers[next++].given)
++    const { received, send } = provider()
++    const no = send(connection, "ses_photo", "anthropic/claude-sonnet-5-5", [PHOTO])
++    await later()
++    expect(received).toEqual([])
++    answers[0].answer(declined)
++    expect(await no).toEqual({ type: ErpclawConsentCheck.CONSENT_TYPE, message: ErpclawConsentCheck.NOT_APPROVED_TEXT })
++    expect(received).toEqual([])
++    const yes = send(connection, "ses_photo", "anthropic/claude-sonnet-5-5", [PHOTO])
++    await later()
++    expect(received).toEqual([])
++    answers[1].answer(LIVE)
++    expect(await yes).toBeUndefined()
++    expect(received).toEqual([{ route: "anthropic/claude-sonnet-5-5", messages: [PHOTO] }])
++  })
++
++  test("after a model switch nothing goes to the new provider before its consent, not the earlier books answers", async () => {
++    const other = card()
++    const { connection, asked } = books((route) => (route === "anthropic/claude-sonnet-5-5" ? LIVE : other.given))
++    const { received, send } = provider()
++    const history = [TYPED, BOOKS_ANSWER]
++    expect(await send(connection, "ses_switch", "anthropic/claude-sonnet-5-5", history)).toBeUndefined()
++    const switched = send(connection, "ses_switch", "openrouter/qwen/qwen3.5-9b", [...history, TYPED])
++    await later()
++    expect(asked.map((one) => one.route)).toEqual(["anthropic/claude-sonnet-5-5", "openrouter/qwen/qwen3.5-9b"])
++    expect(received.map((one) => one.route)).toEqual(["anthropic/claude-sonnet-5-5"])
++    other.answer(LIVE)
++    expect(await switched).toBeUndefined()
++    expect(received.map((one) => one.route)).toEqual(["anthropic/claude-sonnet-5-5", "openrouter/qwen/qwen3.5-9b"])
++  })
++
++  test("a card that waits for another person sends nothing", async () => {
++    const { connection } = books(() => waitsAnother)
++    const { received, send } = provider()
++    expect(await send(connection, "ses_other", "mock/mock-small", [TYPED])).toEqual({
++      type: ErpclawConsentCheck.CONSENT_TYPE,
++      message: ErpclawConsentCheck.WAITS_ANOTHER_TEXT,
++    })
++    expect(received).toEqual([])
++  })
++
++  test("erpclaw run prints the card's link for the person; a chat that could not show the card names no link", () => {
++    const answer = ErpclawConsentCheck.reading(waitsYou)
++    expect(answer).toEqual({ kind: "waits_you", link: LINK })
++    expect(ErpclawConsentCheck.stopFor(answer, true)).toEqual({
++      type: ErpclawConsentCheck.CONSENT_TYPE,
++      message: `${ErpclawConsentCheck.RUN_LINK_LINE} ${LINK}`,
++    })
++    const shown = ErpclawConsentCheck.stopFor(answer, false)
++    expect(shown).toEqual({ type: ErpclawConsentCheck.CONSENT_TYPE, message: ErpclawConsentCheck.WAITS_YOU_TEXT })
++    expect(JSON.stringify(shown)).not.toContain("/a/")
++    // A link that is not a web address is never printed.
++    const odd = ErpclawConsentCheck.reading(text({ kind: "card_waits", waits_for: "you", link: "javascript:x" }))
++    expect(ErpclawConsentCheck.stopFor(odd, true)?.message).toBe(ErpclawConsentCheck.WAITS_YOU_TEXT)
++  })
++
++  test("no route, no readable answer, a failed call or no connection: nothing goes", async () => {
++    const notReady = { type: ErpclawBooksReady.BOOKS_NOT_READY_TYPE, message: ErpclawBooksReady.BOOKS_NOT_READY_TEXT }
++    const run = (connection: unknown, model = { providerID: "mock", id: "mock-small" }) =>
++      Effect.runPromise(ErpclawConsentCheck.beforeRequest("ses_none", model, connection as never))
++    const unknown = text({ kind: "refusal", code: "route_unknown", text: "The chat program did not name its model." })
++    const noRoute = books(() => unknown)
++    expect(await run(noRoute.connection, { providerID: "", id: "mock-small" })).toEqual({
++      type: ErpclawConsentCheck.CONSENT_TYPE,
++      message: ErpclawConsentCheck.ROUTE_UNKNOWN_TEXT,
++    })
++    expect(noRoute.asked[0].route).toBeUndefined()
++    const failed = { callTool: () => Effect.fail(new Error("not connected")) }
++    expect(await run(failed)).toEqual(notReady)
++    const died = { callTool: () => Effect.die(new Error("gone")) }
++    expect(await run(died)).toEqual(notReady)
++    expect(await run(undefined)).toEqual(notReady)
++    for (const result of [
++      { content: [] },
++      { content: [{ type: "text", text: "not json" }] },
++      { isError: true, ...text({ kind: "consent", consent: "live" }) },
++      text({ kind: "error", action: "check_consent", text: "The books server failed." }),
++      text({ kind: "consent", consent: "maybe" }),
++      text({ kind: "read", action: "get_metric", text: "1.00" }),
++    ])
++      expect(await run(books(() => result).connection)).toEqual(notReady)
++    // Any other answer is no consent: nothing goes either.
++    expect(await run(books(() => text({ kind: "too_old", action: "consent_hosted_model" })).connection)).toEqual({
++      type: ErpclawConsentCheck.CONSENT_TYPE,
++      message: ErpclawConsentCheck.NOT_APPROVED_TEXT,
++    })
++  })
++
++  test("a new conversation's title waits for the first step's check, and is made only after a live answer", async () => {
++    let titles = 0
++    const title = Effect.sync(() => {
++      titles++
++    })
++    const yes = card()
++    const { connection } = books(() => yes.given)
++    const waiting = Effect.runPromise(ErpclawConsentCheck.afterCheck("ses_title", title))
++    const checking = Effect.runPromise(
++      ErpclawConsentCheck.beforeRequest("ses_title", { providerID: "mock", id: "mock-small" }, connection),
++    )
++    await later()
++    expect(titles).toBe(0)
++    yes.answer(LIVE)
++    await checking
++    await waiting
++    expect(titles).toBe(1)
++
++    // No consent: the title is never made in that turn.
++    const no = books(() => declined)
++    const skipped = Effect.runPromise(ErpclawConsentCheck.afterCheck("ses_title_no", title))
++    await Effect.runPromise(
++      ErpclawConsentCheck.beforeRequest("ses_title_no", { providerID: "mock", id: "mock-small" }, no.connection),
++    )
++    await skipped
++    expect(titles).toBe(1)
++
++    // A turn whose step never asked: the next turn's title ends the one that still waits, unmade.
++    const stale = Effect.runPromise(ErpclawConsentCheck.afterCheck("ses_title_stale", title))
++    const fresh = Effect.runPromise(ErpclawConsentCheck.afterCheck("ses_title_stale", title))
++    await stale
++    expect(titles).toBe(1)
++    await Effect.runPromise(
++      ErpclawConsentCheck.beforeRequest("ses_title_stale", { providerID: "mock", id: "mock-small" }, books(() => LIVE).connection),
++    )
++    await fresh
++    expect(titles).toBe(2)
++  })
++
++  test("the words", () => {
++    expect(ErpclawConsentCheck.CHECK_TOOL).toBe("check_consent")
++    expect(ErpclawConsentCheck.BOOKS_SERVER).toBe("books")
++    expect(ErpclawConsentCheck.CONSENT_TYPE.startsWith("provider.")).toBe(false)
++    expect(ErpclawConsentCheck.WAITS_ANOTHER_TEXT).toBe(
++      "Nothing was sent to the model. The card is ready. It waits for a person who may approve it.",
++    )
++    expect(ErpclawConsentCheck.NOT_APPROVED_TEXT).toBe(
++      "Nothing was sent to the model, because its card was not approved. Send your message again to see the card.",
++    )
++    expect(ErpclawConsentCheck.WAITS_YOU_TEXT).toBe(
++      "Nothing was sent to the model. Its card waits for your OK with the books; answer it, then send your message again.",
++    )
++    expect(ErpclawConsentCheck.RUN_LINK_LINE).toBe(
++      "Nothing was sent to the model. The card waits for you. Answer it on its page:",
++    )
++    expect(ErpclawConsentCheck.ROUTE_UNKNOWN_TEXT).toBe("The chat program did not name its model, so nothing was sent.")
++  })
++})
++
++// The private server of `erpclaw run` and of `erpclaw acp` shows no card: each command sets this before it starts it.
++const NO_FORM = "ERPCLAW_RUN_SHOWS_NO_FORM"
++async function withoutForm<T>(shows: boolean, body: () => Promise<T>): Promise<T> {
++  const before = process.env[NO_FORM]
++  if (shows) delete process.env[NO_FORM]
++  else process.env[NO_FORM] = "1"
++  try {
++    return await body()
++  } finally {
++    if (before === undefined) delete process.env[NO_FORM]
++    else process.env[NO_FORM] = before
++  }
++}
++
++const FILES = {
++  role: "user",
++  content: [
++    { type: "text", text: "Record these" },
++    { type: "media", media: "data:image/png;base64,iVBORw0KGgo=", filename: "receipt.png" },
++    { type: "media", media: "data:application/pdf;base64,JVBERi0xLjQK", filename: "bill.pdf" },
++  ],
++}
++
++describe("ERPClaw consent check: every way in", () => {
++  test("erpclaw run: nothing goes, and the run's line holds the card's link for the person", async () => {
++    await withoutForm(false, async () => {
++      const { connection, asked } = books(() => waitsYou)
++      const { received, send } = provider()
++      const stop = await send(connection, "ses_run", "mock/mock-small", [TYPED])
++      expect(received).toEqual([])
++      expect(asked.map((one) => one.name)).toEqual(["check_consent"])
++      expect(stop).toEqual({ type: ErpclawConsentCheck.CONSENT_TYPE, message: `${ErpclawConsentCheck.RUN_LINK_LINE} ${LINK}` })
++    })
++  })
++
++  test("erpclaw run -f: a photo and a PDF go nowhere before the consent, and go after it", async () => {
++    await withoutForm(false, async () => {
++      let live = false
++      const { connection } = books(() => (live ? LIVE : waitsYou))
++      const { received, send } = provider()
++      const stop = await send(connection, "ses_run_files", "anthropic/claude-sonnet-5-5", [FILES])
++      expect(received).toEqual([])
++      expect(stop?.message).toBe(`${ErpclawConsentCheck.RUN_LINK_LINE} ${LINK}`)
++      // The person said Yes on the card's page; the next run goes.
++      live = true
++      expect(await send(connection, "ses_run_files", "anthropic/claude-sonnet-5-5", [FILES])).toBeUndefined()
++      expect(received).toEqual([{ route: "anthropic/claude-sonnet-5-5", messages: [FILES] }])
++    })
++  })
++
++  for (const way of ["erpclaw mini --standalone", "erpclaw mini --server"]) {
++    test(`${way}: the card shows as in the full-screen chat; nothing goes before the Yes, the message goes after it`, async () => {
++      await withoutForm(true, async () => {
++        const answers = [card(), card()]
++        let next = 0
++        const { connection } = books(() => answers[next++].given)
++        const { received, send } = provider()
++        const no = send(connection, "ses_mini", "mock/mock-small", [TYPED])
++        await later()
++        expect(received).toEqual([])
++        answers[0].answer(declined)
++        expect(await no).toEqual({ type: ErpclawConsentCheck.CONSENT_TYPE, message: ErpclawConsentCheck.NOT_APPROVED_TEXT })
++        expect(received).toEqual([])
++        const yes = send(connection, "ses_mini", "mock/mock-small", [TYPED])
++        await later()
++        expect(received).toEqual([])
++        answers[1].answer(LIVE)
++        expect(await yes).toBeUndefined()
++        expect(received).toEqual([{ route: "mock/mock-small", messages: [TYPED] }])
++        // A server that shows the card never puts a link in the line.
++        expect(ErpclawConsentCheck.stopFor(ErpclawConsentCheck.reading(waitsYou))?.message).toBe(
++          ErpclawConsentCheck.WAITS_YOU_TEXT,
++        )
++      })
++    })
++  }
++
++  test("erpclaw acp: its own server shows no card either: nothing goes, and the line holds the card's link", async () => {
++    await withoutForm(false, async () => {
++      const { connection } = books(() => waitsYou)
++      const { received, send } = provider()
++      const history = [TYPED, BOOKS_ANSWER, FILES]
++      const stop = await send(connection, "ses_acp", "openrouter/qwen/qwen3.5-9b", history)
++      expect(received).toEqual([])
++      expect(stop?.message).toBe(`${ErpclawConsentCheck.RUN_LINK_LINE} ${LINK}`)
++      // A card that waits for another person: no link, and nothing goes either.
++      const other = books(() => waitsAnother)
++      expect((await send(other.connection, "ses_acp", "openrouter/qwen/qwen3.5-9b", history))?.message).toBe(
++        ErpclawConsentCheck.WAITS_ANOTHER_TEXT,
++      )
++      expect(received).toEqual([])
++    })
++  })
++})
+diff --git a/packages/tui/test/mini/erpclaw-consent-card.test.ts b/packages/tui/test/mini/erpclaw-consent-card.test.ts
+new file mode 100644
+index 0000000..2905682
+--- /dev/null
++++ b/packages/tui/test/mini/erpclaw-consent-card.test.ts
+@@ -0,0 +1,42 @@
++// ERPClaw: `erpclaw mini` (with `--standalone` its own server, with `--server` the one it names) and the consent check
++// before every model request. Its server shows the books server's consent card as a link form (one field, the card's
++// page), and the request waits for the answer there; mini shows that form, as the full-screen chat does, so the
++// person learns where to approve. Opening the link answers nothing: only the card's page does.
++import { describe, expect, test } from "bun:test"
++import type { FormInfo } from "@opencode/client/promise"
++import {
++  createFormBodyState,
++  formAcknowledge,
++  formAnswer,
++  formCurrent,
++  formSetExternalReady,
++  formSingle,
++  formUnsupported,
++} from "../../src/mini/form.shared"
++
++const PAGE = "http://127.0.0.1:8001/a/made-up-page-token-for-unit-tests"
++
++// The form a chat server makes of the books server's link request (core/src/mcp/index.ts): global, one link field.
++const consentCard: FormInfo = {
++  id: "frm_consent",
++  sessionID: "global",
++  title: "books is requesting input",
++  metadata: { kind: "mcp-elicitation", server: "books", message: "Use a hosted model. Open the page to answer." },
++  fields: [{ key: "elicitation", type: "external", url: PAGE }],
++} as FormInfo
++
++describe("ERPClaw consent check: erpclaw mini", () => {
++  test("mini shows the consent card's form: one field, the card's page", () => {
++    expect(formUnsupported(consentCard)).toBeUndefined()
++    expect(formSingle(consentCard)).toBe(true)
++    const state = createFormBodyState(consentCard)
++    expect(formCurrent(consentCard, state)).toEqual({ key: "elicitation", type: "external", url: PAGE })
++  })
++
++  test("opening the page only acknowledges the link; the answer is given on the card's page", () => {
++    const state = createFormBodyState(consentCard)
++    expect(formAcknowledge(state, consentCard)).toEqual(state)
++    const opened = formAcknowledge(formSetExternalReady(state, "elicitation"), consentCard)
++    expect(formAnswer(consentCard, opened)).toEqual({ elicitation: true })
++  })
++})

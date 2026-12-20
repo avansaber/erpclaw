@@ -20,6 +20,7 @@ from sqlalchemy import select
 from erpclaw_core import administration, door, outbox, plugins
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id, now
+import pytest
 
 NAME = "resend_message"
 REFUSAL_TEXT = "Only the owner may send a message again."
@@ -81,6 +82,7 @@ def test_owner_is_offered_and_prepares_its_card(engine, monkeypatch):
     assert _resend_cards(engine) != []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_is_not_offered_and_is_refused_at_propose(engine, monkeypatch):
     _switch_on(monkeypatch)
     manager = _add(engine, "Priya", administration.ROLES["manager"])
@@ -93,6 +95,7 @@ def test_manager_is_not_offered_and_is_refused_at_propose(engine, monkeypatch):
     assert _resend_cards(engine) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_non_owner_with_every_grant_is_still_not_offered_and_refused(engine, monkeypatch):
     _switch_on(monkeypatch)
     helper = _add(engine, "helper", list(m.PERMISSIONS))
@@ -115,6 +118,7 @@ def test_unknown_principal_falls_through_to_the_usual_path(engine, monkeypatch):
     assert _resend_cards(engine) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_off_it_is_not_offered_and_propose_answers_as_today(engine, monkeypatch):
     _switch_off(monkeypatch)
     owner = door.person(engine)

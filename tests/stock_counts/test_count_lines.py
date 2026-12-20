@@ -230,7 +230,7 @@ def world(monkeypatch):
     def no_map(*args): raise AssertionError("No mapping expected")
     monkeypatch.setattr(o.integration, "account_codes", no_map)
     monkeypatch.setattr(REGISTRY, "contract_plugin", {o.NAME: "stock"})
-    monkeypatch.setattr(approvals, "_row_digest", lambda *args: "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda *args: "digest")
     authority = RecordedApproval(ctx, lambda: SimpleNamespace(status=conn.status, contract=conn.contract,
                                                               company_id="co"), lambda: conn.outcome)
     authority.wrap(monkeypatch, o, "commit_count")

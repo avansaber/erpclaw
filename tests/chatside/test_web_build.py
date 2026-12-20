@@ -37,6 +37,7 @@ sys.path.insert(0, str(REPO))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+import consent_stand_in  # noqa: E402
 from chatside import smoke as smoke_mod  # noqa: E402
 
 BUILD = REPO / "chatside" / "build.sh"
@@ -501,6 +502,8 @@ def test_session_through_serve_offers_books_tools_only(tmp_path):
                 "metric": {"type": "string"}}, "required": ["metric"]})])
 
     async def _call_tool(ctx, params):
+        if consent_stand_in.is_check(params):
+            return consent_stand_in.live_result()
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(
                 {"kind": "read", "action": "get_metric", "text": "1.00",

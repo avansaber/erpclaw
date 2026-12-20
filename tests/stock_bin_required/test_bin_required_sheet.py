@@ -3,7 +3,7 @@ stock; a line with it counts that bin and posts the difference at book cost.
 
 The worked example: 50 gizmos received from Elm Bearing Foundry at 40.00 into Main Warehouse beside three other
 items, all 50 put into bin B-01, a count of the warehouse planned, then 48 gizmos counted in B-01. The plan froze the
-warehouse; the count sheet's line counts the bin.
+gizmos in B-01; the count sheet's line counts that bin.
 """
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from decimal import Decimal
 import pytest
 
 from rule_books import Books, approved, card, figures, line_bins, places, put, refused, supplier
+from conftest import file_books
+
 
 D = Decimal
 TODAY = "2026-11-15"
@@ -21,6 +23,7 @@ TODAY = "2026-11-15"
 @pytest.fixture
 def counted(engine, monkeypatch):
     """Main Warehouse with three items on hand, 50 gizmos received and put into B-01, and its count planned."""
+    engine = file_books(engine)
     monkeypatch.setenv("ERPCLAW_TODAY", TODAY)
     b = Books(engine, "Bin Count Co")
     b.warehouse("Main Warehouse", default=True)
@@ -36,7 +39,7 @@ def counted(engine, monkeypatch):
     put(b, "Gizmo", "50", "B-01")
     shown, out = approved(b, "plan_stock_count", warehouse="Main Warehouse")
     assert figures(shown) == {"Circuit Board": ["40", "1200.00"], "Copper Wire": ["60", "1080.00"],
-                              "Gizmo": ["50", "2000.00"], "Motor Housing Unit": ["12", "792.00"],
+                              "Gizmo @ B-01": ["50", "2000.00"], "Motor Housing Unit": ["12", "792.00"],
                               "Total": ["5072.00"]}
     return b, out.data["number"]
 
@@ -57,7 +60,7 @@ def test_a_sheet_line_with_its_bin_counts_the_bin_and_posts_the_difference(count
     shown = card(b, "record_count_sheet", plan=plan, lines=[{"item": "Gizmo", "bin": "B-01", "quantity": "48"}])
     assert figures(shown) == {"Gizmo @ B-01": ["50", "48", "-2", "80.00"], "Difference Gizmo @ B-01": ["80.00"],
                               "Total adjustment": ["-80.00"]}
-    assert shown.card["warnings"] == ["3 lines not counted"]
+    assert shown.card["warnings"] == ["3 lines not counted: Circuit Board, Copper Wire and Motor Housing Unit."]
     assert shown.card["filled_in"] == [{"field": "date", "value": TODAY, "why": "today",
                                         "text": f"{TODAY}: you did not send date, so today is used."}]
     _, out = approved(b, "record_count_sheet", plan=plan, lines=[{"item": "Gizmo", "bin": "B-01", "quantity": "48"}])

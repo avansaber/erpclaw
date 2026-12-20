@@ -258,6 +258,7 @@ def test_a_named_card_whose_year_opened_meanwhile_ends(books, owner):
     assert labels(books) == [2025, 2026, 2027, 2028]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_approval_needs_close_period(books, owner):
     with books.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()

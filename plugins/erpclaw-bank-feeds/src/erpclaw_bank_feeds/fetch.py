@@ -23,7 +23,7 @@ from decimal import Decimal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import money, outside_runs
+from erpclaw_core import dialect, money, outside_runs
 from erpclaw_core.common import Ctx, new_id, now
 from erpclaw_core.contracts import Amount, Contract, Input, Result
 from erpclaw_core.declarations import Poll, ToolPlace
@@ -226,7 +226,7 @@ def run_fetch(ctx: Ctx, inp: FetchBankLines) -> Result:
     elif _is_tick() and row["fetch_day"] == today and (row["fetches"] or 0) > 0:
         return _nothing(row["label"], f"{row['label']} has already fetched today; "
                                      "nothing more was fetched.")
-    with ctx.conn.engine.begin() as conn:
+    with dialect.independent_transaction(ctx.conn) as conn:
         spent = spend_budget(conn, ctx.company_id, inp.connection, today)
     fetched = accounts(ctx, spent, _start(today, spent["newest_posted"]))
     staged = _stage(ctx, spent["id"], fetched)

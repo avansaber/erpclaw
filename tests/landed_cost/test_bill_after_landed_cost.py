@@ -25,6 +25,7 @@ from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.payable_tables import supplier_payable
 from erpclaw_purchases import tables as pt
 
+from conftest import IS_SQLITE_RUN
 from landed_cost_books import (SUPPLIER, check_ok, company, head_of, landed_posting, make_supplier, play,
                                propose, receive_gr, record_bill, sell, setup_books)
 from landed_cost_reversal_books import balance
@@ -270,10 +271,12 @@ def test_submit_rechecks_corrects(engine):
     first = _bill_row(engine, cid, "BILL-2026-00001")
     # No tool moves a cancelled bill back; the row is set back here to show the submit checks again.
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE purchase_bill DISABLE TRIGGER USER"))
+        if not IS_SQLITE_RUN:  # file books carry no trigger to disable
+            conn.execute(text("ALTER TABLE purchase_bill DISABLE TRIGGER USER"))
         conn.execute(pt.purchase_bill.update().where(pt.purchase_bill.c.id == first["id"]).values(
             status="submitted"))
-        conn.execute(text("ALTER TABLE purchase_bill ENABLE TRIGGER USER"))
+        if not IS_SQLITE_RUN:
+            conn.execute(text("ALTER TABLE purchase_bill ENABLE TRIGGER USER"))
     refused = _refusal(engine, cid, {"bill": "BILL-2026-00002"}, "submit_bill")
     assert refused.code == "bill_not_cancelled", (refused.code, refused.message)
     assert refused.message.startswith("BILL-2026-00001 is not cancelled;"), refused.message

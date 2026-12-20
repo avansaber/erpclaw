@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from . import ledger, masters, models as m, payables
 from .common import Ctx, Refusal, audit, new_id, now
-from .contracts import Amount, Input, Money, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from .contracts import Amount, ApprovalNeeds, Input, Money, Preview, Result, Service, ServiceModel, Shown, WriteContract
 from .makers import card_plugin
 from .money import MoneyError, to_amount, to_decimal
 from .numbering import next_number
@@ -177,12 +177,12 @@ def opening_ways(ctx: Ctx) -> dict[str, str]:
         ways["suppliers"] = "hand"
     hand_ledger = False
     if hand_ids:
-        bank_ids = _account_ids(ctx, "bank")
-        if bank_ids:
+        money_ids = _account_ids(ctx, "bank") + _account_ids(ctx, "cash")
+        if money_ids:
             hand_ledger = ctx.conn.execute(select(m.ledger_entry.c.posting_id).where(
                 m.ledger_entry.c.company_id == ctx.company_id,
                 m.ledger_entry.c.posting_id.in_(hand_ids),
-                m.ledger_entry.c.account_id.in_(bank_ids)).limit(1)).first() is not None
+                m.ledger_entry.c.account_id.in_(money_ids)).limit(1)).first() is not None
     if hand_ledger:
         ways["ledger"] = "hand"
     elif file_openings:
@@ -300,7 +300,7 @@ def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
         accounts.append(account)
         lines.append(ledger.Line(account["id"], debit=amount))
     for account in accounts:
-        if account["account_type"] != "bank":
+        if account["account_type"] not in ("bank", "cash"):
             raise Refusal(f"{account['name']} is not a bank or cash account.", "account_not_bank")
     if stock:
         for row in stock["lines"]:
@@ -450,7 +450,10 @@ def preview_opening(ctx: Ctx, inp: RecordOpeningPosition) -> Preview:
         sh.warning("The business owes more than it has at the start.")
     sh.footer("The opening position can be posted once. Later bank or equity corrections use a normal journal in an open period. For a wrong supplier amount, pay or reverse against the actual items, or ask your accountant; do not journal the payable account.")
     card = sh.card()
-    return Preview(card, hashlib.sha256(json.dumps(card.as_dict(), sort_keys=True).encode()).hexdigest())
+    # the approval amount: the opening posting's total debit, as its book lines show it
+    debit = sum((line.debit for line in plan.lines), Decimal(0))
+    return Preview(card, hashlib.sha256(json.dumps(card.as_dict(), sort_keys=True).encode()).hexdigest(),
+                   needs=ApprovalNeeds(amount=debit))
 
 
 def opening_read_set(ctx: Ctx, inp: RecordOpeningPosition) -> list[tuple[str, str]]:
@@ -680,4 +683,4 @@ def find_opening(ctx: Ctx, key: str) -> Result | None:
 CONTRACT = WriteContract(NAME, "core", "write", "Record the opening position: starting bank and cash balances (bank_lines), what suppliers were owed (supplier_lines), what customers owed (customer_lines), and stock on hand (stock_lines), with owner's equity derived.",
     RecordOpeningPosition, preview=preview_opening, commit=commit_opening, read_set=opening_read_set,
     find_by_operation_key=find_opening, moves_money=True, amounts=("value",),
-    planned=None, plain="record an opening position", planned_name="recording an opening position")
+    planned=None, plain="record an opening position", planned_name="recording an opening position", policy_class="ask")

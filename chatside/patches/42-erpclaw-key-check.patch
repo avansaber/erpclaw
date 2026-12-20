@@ -1,0 +1,3789 @@
+diff --git a/packages/ai/src/route/client.ts b/packages/ai/src/route/client.ts
+index 9781477..2927ba3 100644
+--- a/packages/ai/src/route/client.ts
++++ b/packages/ai/src/route/client.ts
+@@ -143,6 +143,8 @@ export interface Interface {
+ 
+ export interface StreamOptions {
+   readonly http?: HttpMiddleware
++  /** Runs on the provider body after a request hook has had its chance to replace it. */
++  readonly beforeSend?: HttpMiddleware
+   readonly webSocket?: WebSocketChannelExecutor
+ }
+ 
+@@ -157,7 +159,7 @@ export interface GenerateMethod {
+ export type CompactOperation = (
+   request: LLMRequest,
+   executor: RequestExecutor.Interface,
+-  options?: Pick<StreamOptions, "http">,
++  options?: Pick<StreamOptions, "http" | "beforeSend">,
+ ) => Effect.Effect<CompactionResponse, AIError>
+ 
+ export type TriggerCompactOperation = (
+@@ -172,7 +174,7 @@ export interface CompactionOperations {
+   readonly trigger?: TriggerCompactOperation
+ }
+ 
+-export interface EndpointCompactOptions extends Pick<StreamOptions, "http"> {
++export interface EndpointCompactOptions extends Pick<StreamOptions, "http" | "beforeSend"> {
+   readonly mechanism?: "endpoint"
+   readonly webSocket?: never
+ }
+@@ -607,8 +609,9 @@ export const compileRequest = Effect.fn("LLM.compileRequest")(function* (request
+ const streamRequestWith = (runtime: TransportRuntime) => (request: LLMRequest, options?: StreamOptions) =>
+   Stream.unwrap(
+     Effect.gen(function* () {
+-      const compiled = yield* compile(request, options)
+-      return compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, options)
++      const checked = { ...options, http: RequestExecutor.composeMiddleware(options?.http, options?.beforeSend) }
++      const compiled = yield* compile(request, checked)
++      return compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, checked)
+     }),
+   )
+ 
+@@ -670,10 +673,11 @@ export const layer: Layer.Layer<Service, never, RequestExecutor.Service> = Layer
+     ): Effect.Effect<CompactionResponse, AIError>
+     function compact(request: LLMRequest, options?: EndpointCompactOptions | TriggerCompactOptions) {
+       return Effect.suspend((): Effect.Effect<CompactionResponse | CompactionCheckpointResponse, AIError> => {
++        const http = RequestExecutor.composeMiddleware(options?.http, options?.beforeSend)
+         if (options?.mechanism === "trigger" && canCompact(request, options))
+-          return request.model.route.compact.trigger(prepareRequest(request), executor, options)
++          return request.model.route.compact.trigger(prepareRequest(request), executor, { ...options, http })
+         if ((options?.mechanism === undefined || options.mechanism === "endpoint") && canCompact(request))
+-          return request.model.route.compact.endpoint(prepareRequest(request), executor, options)
++          return request.model.route.compact.endpoint(prepareRequest(request), executor, { http })
+         return unsupportedCompaction(request.model, options?.mechanism)
+       })
+     }
+diff --git a/packages/ai/src/route/executor.ts b/packages/ai/src/route/executor.ts
+index f9b97c2..7d40fc9 100644
+--- a/packages/ai/src/route/executor.ts
++++ b/packages/ai/src/route/executor.ts
+@@ -183,6 +183,7 @@ const httpError = (input: {
+   readonly operation: HttpOperation
+   readonly http?: HttpContext
+ }) => {
++  if (input.error instanceof AIError) return input.error
+   const request = HttpClientError.isHttpClientError(input.error) ? input.error.request : input.request
+   const transportError = (failure: { readonly message: string; readonly code?: string | undefined }) =>
+     new AIError({
+diff --git a/packages/app/src/composer/attachments/attachments.ts b/packages/app/src/composer/attachments/attachments.ts
+index 4b4480f..23d4123 100644
+--- a/packages/app/src/composer/attachments/attachments.ts
++++ b/packages/app/src/composer/attachments/attachments.ts
+@@ -5,6 +5,8 @@ import { uuid } from "@opencode/util/uuid"
+ import type { ComposerPrompt } from "../types"
+ import type { ImageAttachmentPart, PathAttachmentPart } from "../state"
+ import type { AttachmentDestination } from "./destination"
++import { erpclawKeyRefusal, erpclawUploadText } from "../../../../util/src/erpclaw-key-check"
++import { erpclawKeyNotice } from "../erpclaw-key-check"
+ import { uploads } from "./uploads"
+ import { erpclawHoldPhoto, erpclawIsPhoto, erpclawPhotoKeptLine, erpclawPhotoNotice } from "../erpclaw-receipt-photo"
+ 
+@@ -67,6 +69,11 @@ export function createComposerAttachments(
+   const add = async (file: File, target = capture(), clipboard = false) => {
+     if (!target) return false
+     const mime = await attachmentMime(file)
++    const line = erpclawKeyRefusal(file.name) ?? erpclawKeyRefusal(await erpclawUploadText(file))
++    if (line) {
++      erpclawKeyNotice(line)
++      return true
++    }
+     const destination = input.destination()
+ 
+     // ERPClaw: a photo goes to the books first, as the copy the books hold, and only that copy can reach the
+diff --git a/packages/app/src/composer/attachments/destination.ts b/packages/app/src/composer/attachments/destination.ts
+index b2483ea..1bb135f 100644
+--- a/packages/app/src/composer/attachments/destination.ts
++++ b/packages/app/src/composer/attachments/destination.ts
+@@ -1,3 +1,5 @@
++import { erpclawUploadText } from "../../../../util/src/erpclaw-key-check.js"
++import { erpclawOutbound } from "../../../../util/src/erpclaw-outbound.js"
+ import type { Accessor } from "solid-js"
+ import { useServer } from "@/runtime/server/current"
+ import { useServerSDK } from "@/runtime/server/client"
+@@ -69,6 +71,9 @@ function write(
+     xhr.addEventListener("error", () => reject(new Error("Upload failed")))
+     xhr.addEventListener("abort", () => reject(new DOMException("Upload aborted", "AbortError")))
+     signal.addEventListener("abort", () => xhr.abort(), { once: true })
+-    xhr.send(file)
++    void erpclawUploadText(file).then((text) => {
++      signal.throwIfAborted()
++      erpclawOutbound(url, text, () => xhr.send(file))
++    }).catch(reject)
+   })
+ }
+diff --git a/packages/app/src/composer/erpclaw-key-check.test.ts b/packages/app/src/composer/erpclaw-key-check.test.ts
+new file mode 100644
+index 0000000..b71b7b1
+--- /dev/null
++++ b/packages/app/src/composer/erpclaw-key-check.test.ts
+@@ -0,0 +1,453 @@
++// ERPClaw: a message that holds something shaped like a password or key stays in the composer, one fixed line names the
++// kind, and nothing is stored or sent; once the key is taken out, the same composer sends. Driven through the
++// composer's own send (createComposerSubmit). The key is made at run time from its prefix and random characters.
++import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
++import { batch, createRoot } from "solid-js"
++import type { ModelSelection } from "@/providers/models/selection"
++import type { ActiveComposerAdapter, ComposerControls, ComposerSession } from "./adapter"
++import { createComposerState, createMemoryComposerState } from "./state"
++import { ServerScope } from "@/runtime/server/scope"
++import { flushPersisted } from "@/runtime/persistence/persist"
++import type { Platform } from "@/runtime/platform/platform"
++import { FIRST_AGENT_WAIT_MS } from "@/providers/models/erpclaw-first-agent"
++import { erpclawFetch } from "../../../util/src/erpclaw-outbound"
++import { createComposerAttachments } from "./attachments/attachments"
++import { createComposerSubmit } from "./submit"
++import type { ComposerStateTarget } from "./submission-state"
++
++const ALNUM = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789"
++const random = (length: number) =>
++  Array.from({ length }, () => ALNUM[Math.floor(Math.random() * ALNUM.length)]).join("")
++const STRIPE_LINE =
++  "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again."
++
++let fetched: string[] = []
++const realFetch = globalThis.fetch
++
++beforeEach(() => {
++  fetched = []
++  document.body.innerHTML = ""
++  globalThis.fetch = (async (input: RequestInfo | URL) => {
++    if (String(input).startsWith("data:")) return realFetch(input)
++    fetched.push(String(input))
++    return Response.json({})
++  }) as typeof fetch
++})
++
++afterEach(() => {
++  globalThis.fetch = realFetch
++  document.body.innerHTML = ""
++})
++
++const model = { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: { id: "anthropic" }, capabilities: { input: { image: true, pdf: true } } }
++
++function controls(): () => ComposerControls {
++  const selection = {
++    ready: Object.assign(() => true, { promise: undefined }),
++    key: () => ({ providerID: "anthropic", modelID: "claude-sonnet-5-5" }),
++    current: () => model,
++    recent: () => [model],
++    favorite: { list: () => [], toggle() {} },
++    list: () => [model],
++    cycle() {},
++    set() {},
++    visible: () => true,
++    setVisibility() {},
++    variant: { configured: () => undefined, current: () => undefined, list: () => [], set() {}, cycle() {} },
++  } as unknown as ModelSelection
++  return () => ({
++    agents: {
++      available: [{ name: "erpclaw", mode: "primary" }],
++      options: ["erpclaw"],
++      current: "erpclaw",
++      visible: true,
++      select() {},
++    },
++    model: { selection, providerName: "Anthropic", paid: true, loading: false },
++  })
++}
++
++type PromptRequest = Parameters<ComposerSession["data"]["session"]["prompt"]>[0]
++
++function composer(text: string, waiting = false) {
++  const state: ComposerStateTarget = createMemoryComposerState({ prompt: text }).capture()
++  // Every call that would store, send or show the message: the prompt, the shell and command routes, the hold.
++  const calls: string[] = []
++  const requests: PromptRequest[] = []
++  const session = {
++    id: "key-session",
++    directory: "/books",
++    handoff: { set: () => calls.push("handoff"), hold: () => calls.push("hold"), settle() {}, clear() {} },
++    current: () => undefined,
++    admitted: () => false,
++    api: {
++      switchAgent: async () => void calls.push("agent"),
++      switchModel: async () => void calls.push("model"),
++      shell: async () => void calls.push("shell"),
++      command: async () => void calls.push("command"),
++      revert: { commit: async () => undefined },
++    },
++    file: { list: async () => ({ data: [] }) },
++    data: {
++      location: { command: { list: () => [] } },
++      session: {
++        setStatus() {},
++        acceptSend() {},
++        prompt: async (value: PromptRequest) => {
++          calls.push("prompt")
++          await value.prepare?.()
++          requests.push(value)
++          return {
++            id: value.id ?? "msg",
++            sessionID: value.sessionID,
++            time: { created: 0 },
++            type: "user" as const,
++            payload: { text: value.text },
++            delivery: value.delivery ?? "steer",
++          }
++        },
++      },
++    },
++  } as unknown as ComposerSession
++  let cleared = 0
++  const adapter: ActiveComposerAdapter = {
++    kind: "active-session",
++    state,
++    ready: () => true,
++    controls() {
++      const loaded = controls()()
++      return waiting ? {
++        ...loaded,
++        agents: { ...loaded.agents, available: [{ name: "build", mode: "primary" }] },
++        model: { ...loaded.model, loading: true },
++      } : loaded
++    },
++    working: () => false,
++    session: () => session,
++    interrupt: async () => undefined,
++    submitted: () => void cleared++,
++    setEditor() {},
++  }
++  let submit!: ReturnType<typeof createComposerSubmit>
++  const history: string[] = []
++  const dispose = createRoot((dispose) => {
++    submit = createComposerSubmit({
++      adapter,
++      mode: () => "normal",
++      commands: () => [],
++      delivery: () => waiting ? "queue" : "steer",
++      editor: () => undefined,
++      queueScroll() {},
++      addToHistory: (prompt) => void history.push(JSON.stringify(prompt)),
++      removeFromHistory() {},
++      resetHistory() {},
++      closePopover() {},
++      notify: { missingSelection() {}, unqueueable() {}, failed() {} },
++      comments: { capture: () => [], clear() {}, restore() {} },
++    })
++    return dispose
++  })
++  return { state, calls, requests, history, cleared: () => cleared, submit, dispose }
++}
++
++const typed = (state: ComposerStateTarget) =>
++  state
++    .current()
++    .map((part) => ("content" in part ? part.content : ""))
++    .join("")
++const notices = () =>
++  Array.from(document.querySelectorAll('[data-component="erpclaw-key-notice"]')).map((node) =>
++    node.firstChild?.textContent?.trim(),
++  )
++
++async function settle() {
++  for (let tries = 0; tries < 20; tries++) await new Promise((resolve) => setTimeout(resolve, 5))
++}
++
++describe("a typed key stays in the composer", () => {
++  test("nothing is stored or sent, the line names the kind, and the message stays as typed", async () => {
++    const key = "sk_live_" + random(24)
++    const text = `Connect the payments with ${key} please`
++    const view = composer(text)
++    try {
++      await view.submit.submit(new Event("submit"))
++      await settle()
++      expect(view.calls).toEqual([])
++      expect(view.requests).toEqual([])
++      expect(view.history).toEqual([])
++      expect(view.cleared()).toBe(0)
++      expect(fetched).toEqual([])
++      expect(typed(view.state)).toBe(text)
++      expect(notices()).toEqual([STRIPE_LINE])
++      expect(document.body.textContent).not.toContain(key.slice(-8))
++
++      // A second try shows the one line again, never two; there is no way to send it anyway.
++      await view.submit.submit(new Event("submit"))
++      await settle()
++      expect(notices()).toEqual([STRIPE_LINE])
++      expect(view.calls).toEqual([])
++      expect(document.querySelector('[data-component="erpclaw-key-notice"] button')?.textContent).toBe("×")
++
++      // Taken out, the message goes.
++      view.state.set([{ type: "text", content: "Connect the payments please", start: 0, end: 27 }], 27)
++      await view.submit.submit(new Event("submit"))
++      await settle()
++      expect(view.requests.map((one) => one.text)).toEqual(["Connect the payments please"])
++    } finally {
++      view.dispose()
++    }
++  })
++
++  test("a held submit checks the edited text when it retries", async () => {
++    jest.useFakeTimers()
++    const view = composer("Read the receipt", true)
++    try {
++      const sending = view.submit.submit(new Event("submit"))
++      expect(view.submit.state().type).toBe("held")
++      const text = "Check " + "sk_live_" + random(24)
++      // The load deadline fires in the same update as an edit, before edit effects run.
++      batch(() => {
++        view.state.set([{ type: "text", content: text, start: 0, end: text.length }], text.length)
++        jest.advanceTimersByTime(FIRST_AGENT_WAIT_MS)
++      })
++      await sending
++      expect(view.submit.state().type).toBe("idle")
++      expect(notices()).toEqual([STRIPE_LINE])
++      expect(typed(view.state)).toBe(text)
++      expect(view.calls).toEqual([])
++      expect(view.history).toEqual([])
++      expect(view.requests).toEqual([])
++      expect(fetched).toEqual([])
++    } finally {
++      view.dispose()
++      jest.useRealTimers()
++    }
++  })
++
++  test("each kind is named in plain words, and ordinary words with a credential's name are sent", async () => {
++    for (const [text, line] of [
++      ...["\u0085", "\u2028", "\u2029"].map((space) => ["Bearer" + space + random(24), "a sign-in token"]),
++      [`my key is AIza${random(35)}`, "a Google API key"],
++      [`whsec_${random(32)} is the webhook one`, "a Stripe webhook secret"],
++      [`sk-ant-api03-${random(40)}`, "an Anthropic key"],
++      [`password: ${random(12)}`, "a password or key"],
++    ] as const) {
++      document.body.innerHTML = ""
++      const view = composer(text)
++      try {
++        await view.submit.submit(new Event("submit"))
++        await settle()
++        expect(view.calls).toEqual([])
++        expect(typed(view.state)).toBe(text)
++        expect(notices()).toEqual([
++          `This message holds something shaped like ${line}, so nothing was sent. Take it out and send again.`,
++        ])
++      } finally {
++        view.dispose()
++      }
++    }
++    for (const text of ["Secret: Santa gifts budget 200", "Token: 4 bus tokens at 2.50", "[x]".repeat(70)]) {
++      document.body.innerHTML = ""
++      const view = composer(text)
++      try {
++        await view.submit.submit(new Event("submit"))
++        await settle()
++        expect(notices()).toEqual([])
++        expect(view.requests.map((one) => one.text)).toEqual([text])
++      } finally {
++        view.dispose()
++      }
++    }
++  })
++
++  test("a key in a quote's comment stays too", async () => {
++    const view = composer("Look at this")
++    try {
++      view.state.context.add({
++        type: "quote",
++        text: "the total line",
++        comment: `use rk_test_${random(24)}`,
++        commentID: "c1",
++      })
++      await view.submit.submit(new Event("submit"))
++      await settle()
++      expect(view.calls).toEqual([])
++      expect(notices()).toEqual([STRIPE_LINE])
++      expect(view.state.context.items()).toHaveLength(1)
++    } finally {
++      view.dispose()
++    }
++  })
++})
++
++test("autosave keeps a key out of browser draft storage while the draft stays editable", () => {
++  const platform: Platform = { platform: "web", openExternal() {}, restart: async () => {}, notify: async () => {} }
++  const scope = { dir: "/books", id: "draft-reopen" }
++  const openDraft = () =>
++    createRoot((dispose) => ({
++      state: createComposerState(ServerScope.local, scope, undefined, platform),
++      dispose,
++    }))
++  const enter = (state: ComposerStateTarget, content: string) =>
++    state.set([{ type: "text", content, start: 0, end: content.length }], content.length)
++  const browserValues = () =>
++    Array.from({ length: localStorage.length }, (_, i) => localStorage.getItem(localStorage.key(i)!)).join("")
++  const key = "sk_live_" + random(24)
++  const draft = openDraft()
++  try {
++    enter(draft.state, `Connect payments with ${key}`)
++    flushPersisted()
++    expect(notices()).toEqual([STRIPE_LINE])
++    expect(browserValues().includes(key)).toBe(false)
++    expect(typed(draft.state).endsWith(key)).toBe(true)
++
++    const reopened = openDraft()
++    try {
++      expect(typed(reopened.state).includes(key)).toBe(false)
++    } finally {
++      reopened.dispose()
++    }
++
++    enter(draft.state, "Connect payments")
++    flushPersisted()
++    const corrected = openDraft()
++    try {
++      expect(typed(corrected.state)).toBe("Connect payments")
++    } finally {
++      corrected.dispose()
++    }
++  } finally {
++    draft.dispose()
++    localStorage.clear()
++  }
++})
++
++test("the composer checks upload names and only skips PDF contents for PDF media", async () => {
++  const clean = new URL("../../../core/test/plugin/provider/claude-agent/fixtures/marker.pdf", import.meta.url)
++  const pdf = await Bun.file(clean).arrayBuffer()
++  const state = createMemoryComposerState({ prompt: "Read the receipt" }).capture()
++  const editor = document.createElement("div")
++  const { attachments, dispose } = createRoot((dispose) => ({
++    dispose,
++    attachments: createComposerAttachments({
++      capture: () => state, editor: () => editor, focusEditor() {}, addPart: () => false, setDraggingType() {},
++      directory: () => "/books", isDialogActive: () => false, duplicate() {},
++      destination: () => ({ local: false, input: { image: true, pdf: true }, upload: async () => { throw Error() } }),
++      store: async (file) => ({ id: file.name, url: "blob:receipt" }),
++      onError(error) { throw error }, onUploadError(error) { throw error },
++    }),
++  }))
++  try {
++    for (const [key, kind] of [
++      ["sk_live_" + random(24), "a Stripe key"],
++      ["sk-or-v1-" + crypto.randomUUID().replaceAll("-", ""), "an OpenRouter key"],
++    ]) {
++      const name = `receipt_${key}.pdf`
++      const file = new File([pdf], name, { type: "application/pdf" })
++      expect(await attachments.addAttachments([file])).toBe(true)
++      expect(fetched).toHaveLength(0)
++      expect(notices()).toEqual([`This message holds something shaped like ${kind}, so nothing was sent. Take it out and send again.`])
++      expect(state.current()).toHaveLength(1)
++      expect(document.body.textContent?.includes(name)).toBe(false)
++    }
++    const key = "sk_live_" + random(24)
++    const bytes = Buffer.from(Buffer.from(pdf).toString("latin1").replace("startxref", `%${key}\nstartxref`), "latin1")
++    expect(bytes.includes(key)).toBe(true)
++    let expectedBytes = bytes
++    const uploads: { url: string; method?: string; type: string | null; original: boolean }[] = []
++    globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
++      const body = await new Response(init?.body).arrayBuffer()
++      uploads.push({ url: String(url), method: init?.method, type: new Headers(init?.headers).get("content-type"),
++        original: expectedBytes.equals(Buffer.from(body)) })
++      return Response.json({})
++    }) as typeof fetch
++    const name = "receipt.pdf"
++    const before = [...state.current()]
++    const csv = `Customer,Account\nAcme,${key}\n`
++    for (const [filename, type] of [
++      [name, "application/pdf"], ["receipt.png", "image/png"], [name, ""],
++      [name, "application/octet-stream"], ["receipt.txt", "text/plain"],
++    ] as const) {
++      document.body.innerHTML = ""
++      const file = new File([csv], filename, { type })
++      expect(await attachments.addAttachments([file])).toBe(true)
++      expect(uploads).toHaveLength(0)
++      expect(state.current()).toEqual(before)
++      expect(notices()).toEqual([STRIPE_LINE])
++      await expect(erpclawFetch("/books/upload?name=" + filename, { method: "POST", body: file }))
++        .rejects.toThrow(STRIPE_LINE)
++      expect(uploads).toHaveLength(0)
++    }
++    document.body.innerHTML = ""
++    const receipt = new File([bytes], name, { type: "application/pdf" })
++    const readReceipt = jest.spyOn(receipt, "text")
++    expect(await attachments.addAttachments([receipt])).toBe(true)
++    expect(readReceipt).not.toHaveBeenCalled()
++    expect(uploads).toEqual([{ url: `/books/upload?name=${name}`, method: "POST", type: "application/pdf", original: true }])
++    expect(state.current().at(-1)).toMatchObject({ type: "image", filename: name, mime: "application/pdf" })
++    expectedBytes = Buffer.from(pdf)
++    for (const [index, type] of ["application/pdf", "", "application/octet-stream"].entries()) {
++      document.body.innerHTML = ""
++      const filename = `clean-${index}.pdf`
++      const file = new File([pdf], filename, { type })
++      const read = jest.spyOn(file, "text")
++      expect(await attachments.addAttachments([file])).toBe(true)
++      expect(read).not.toHaveBeenCalled()
++      expect(uploads).toHaveLength(2 + index)
++      expect(uploads.at(-1)).toEqual({
++        url: `/books/upload?name=${filename}`, method: "POST", type: "application/pdf", original: true,
++      })
++      expect(state.current().at(-1)).toMatchObject({ filename, mime: "application/pdf" })
++      expect(notices()).toEqual([])
++    }
++  } finally {
++    dispose()
++  }
++})
++
++test("photo and PDF contents can carry a key through the chat page after consent", async () => {
++  const view = composer("Read these receipts")
++  const key = "sk_live_" + random(24)
++  const fixtures = new URL("../../../core/test/plugin/provider/claude-agent/fixtures/", import.meta.url)
++  const png = Buffer.from(await Bun.file(new URL("red.png", fixtures)).arrayBuffer())
++  // Insert a PNG text chunk before IEND and a PDF comment after the cross-reference table.
++  const chunk = Buffer.from("tEXtComment\0" + key)
++  const size = Buffer.alloc(4)
++  size.writeUInt32BE(chunk.length - 4)
++  const crc = Buffer.alloc(4)
++  crc.writeUInt32BE(Bun.hash.crc32(chunk) >>> 0)
++  const image = Buffer.concat([png.subarray(0, -12), size, chunk, crc, png.subarray(-12)]).toString("latin1")
++  const pdf = Buffer.from(await Bun.file(new URL("marker.pdf", fixtures)).arrayBuffer())
++    .toString("latin1").replace("startxref", `%${key}\nstartxref`)
++  const files = [
++    { mime: "image/png", filename: "receipt.png", bytes: image },
++    { mime: "application/pdf", filename: "receipt.pdf", bytes: pdf },
++  ]
++  try {
++    view.state.set([
++      ...view.state.current(),
++      ...files.map(({ mime, filename, bytes }) => ({
++        type: "image" as const, id: filename, filename, mime,
++        blob: { id: filename, url: `data:${mime};base64,${btoa(bytes)}` },
++      })),
++    ], 0)
++    const sending = view.submit.submit(new Event("submit"))
++    await settle()
++    expect(notices()).toEqual([])
++    expect(view.requests).toHaveLength(0)
++    const send = document.querySelector<HTMLButtonElement>('[data-slot="erpclaw-photo-send"]')
++    expect(send).not.toBeNull()
++    send!.click()
++    await sending
++    await settle()
++    expect(view.requests).toHaveLength(1)
++    const sent = view.requests[0]?.files ?? []
++    expect(sent).toHaveLength(files.length)
++    for (const [i, { mime, bytes }] of files.entries()) {
++      expect(bytes.includes(key)).toBe(true)
++      expect(sent[i]?.uri === `data:${mime};base64,${btoa(bytes)}`).toBe(true)
++    }
++  } finally {
++    view.dispose()
++  }
++})
+diff --git a/packages/app/src/composer/erpclaw-key-check.ts b/packages/app/src/composer/erpclaw-key-check.ts
+new file mode 100644
+index 0000000..2c4851b
+--- /dev/null
++++ b/packages/app/src/composer/erpclaw-key-check.ts
+@@ -0,0 +1,43 @@
++// ERPClaw: a message that holds something shaped like a password or key stays in the composer, and one fixed line under
++// it names the kind in plain words (packages/util erpclaw-key-check.ts). Nothing is stored or sent, and there is no way
++// to send it anyway: the person takes it out and sends again. The check runs at the send, before the composer clears
++// and before anything reaches the chat server, on what the person typed: the text and each comment or quote it carries.
++// Photos and PDFs are not checked.
++import { erpclawAttachmentText, erpclawKeyRefusal, erpclawValueRefusal } from "../../../util/src/erpclaw-key-check"
++import type { ContextItem, Prompt } from "./state"
++
++const NOTICE_MS = 12000
++
++/** Check joined composer text, carried context and attachment names before autosave or submission. */
++export function erpclawDraftLine(prompt: Prompt, context: readonly ContextItem[]): string | undefined {
++  const words = prompt.map((part) => ("content" in part ? part.content : "")).join("")
++  return erpclawKeyRefusal(words) ?? erpclawValueRefusal([context, prompt.map((part) => {
++    if (part.type === "image") return {
++      ...part, blob: { id: erpclawAttachmentText(part.blob.id), url: erpclawAttachmentText(part.blob.url) },
++    }
++    if (part.type === "file") return { ...part, url: erpclawAttachmentText(part.url) }
++    return part
++  })])
++}
++
++/** The fixed line under the composer, as the photo refusal shows its words; a new one replaces the one before. */
++export function erpclawKeyNotice(line: string): void {
++  if (typeof document === "undefined") return
++  document.querySelectorAll('[data-component="erpclaw-key-notice"]').forEach((node) => node.remove())
++  const notice = document.createElement("div")
++  notice.setAttribute("data-component", "erpclaw-key-notice")
++  notice.setAttribute("role", "status")
++  notice.style.cssText =
++    "position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:1000;max-width:520px;background:#ffffff;border:1px solid #d6d3cb;border-radius:10px;padding:8px 12px;font-size:13px;color:#1a1814;box-shadow:0 2px 8px rgba(26,24,20,0.12);display:flex;gap:10px;align-items:flex-start"
++  const text = document.createElement("span")
++  text.textContent = line
++  const close = document.createElement("button")
++  close.type = "button"
++  close.textContent = "×"
++  close.setAttribute("aria-label", "Close")
++  close.style.cssText = "background:none;border:none;font-size:15px;line-height:1;cursor:pointer;color:#6b675c"
++  close.addEventListener("click", () => notice.remove())
++  notice.append(text, close)
++  document.body.append(notice)
++  setTimeout(() => notice.remove(), NOTICE_MS)
++}
+diff --git a/packages/app/src/composer/erpclaw-receipt-photo.ts b/packages/app/src/composer/erpclaw-receipt-photo.ts
+index 3594e9d..62d2ac1 100644
+--- a/packages/app/src/composer/erpclaw-receipt-photo.ts
++++ b/packages/app/src/composer/erpclaw-receipt-photo.ts
+@@ -195,7 +195,8 @@ export async function erpclawHoldPhoto(
+         "x-csrf": booksCsrf(),
+         ...(chatAuthorization ? { Authorization: chatAuthorization } : {}),
+       },
+-      body: copy,
++      // Use the resolved MIME type for the upload body as well as its header.
++      body: copy.type === mime ? copy : copy.slice(0, copy.size, mime),
+     })
+   } catch {
+     erpclawPhotoNotice(ERPCLAW_PHOTO_NOT_HELD_LINE)
+@@ -226,19 +227,26 @@ export async function erpclawPhotosToSend<T extends { mime: string }>(
+   images: readonly T[],
+   route: ErpclawPhotoRoute | undefined,
+ ): Promise<T[]> {
+-  if (images.length === 0) return []
++  return (await erpclawReviewPhotos(images, route)).allowed
++}
++
++export async function erpclawReviewPhotos<T extends { mime: string }>(
++  images: readonly T[],
++  route: ErpclawPhotoRoute | undefined,
++): Promise<{ allowed: T[]; decision?: ErpclawPhotoAnswer }> {
++  if (images.length === 0) return { allowed: [] }
+   const sendable = images.filter((image) => readable(image.mime, route))
+   if (sendable.length === 0 || !route) {
+     erpclawPhotoNotice(erpclawPhotoKeptLine())
+-    return []
++    return { allowed: [] }
+   }
+-  const answer = await erpclawAskPhoto(route).catch((): ErpclawPhotoAnswer => "keep")
++  const answer = await erpclawAskPhoto(route).catch(() => undefined)
+   if (answer !== "send") {
+     erpclawPhotoNotice(erpclawPhotoKeptLine())
+-    return []
++    return { allowed: [], decision: answer }
+   }
+   if (sendable.length !== images.length) erpclawPhotoNotice(erpclawPhotoKeptLine())
+-  return sendable
++  return { allowed: sendable, decision: answer }
+ }
+ 
+ // The question, drawn over the page. One question at a time: a second send while one is open waits for it.
+diff --git a/packages/app/src/composer/state.ts b/packages/app/src/composer/state.ts
+index 7660291..08f7144 100644
+--- a/packages/app/src/composer/state.ts
++++ b/packages/app/src/composer/state.ts
+@@ -1,9 +1,12 @@
++import { Schema, SchemaGetter } from "effect"
+ import { batch, getOwner, onCleanup, untrack, type Accessor } from "solid-js"
+ import { createStore, unwrap, type SetStoreFunction } from "solid-js/store"
+ import { Persist, persisted } from "@/runtime/persistence/storage"
+ import { ServerScope } from "@/runtime/server/scope"
+ import type { Platform } from "@/runtime/platform/platform"
+ import { clonePrompt } from "./prompt-parts"
++import { erpclawValueRefusal } from "../../../util/src/erpclaw-key-check"
++import { erpclawDraftLine, erpclawKeyNotice } from "./erpclaw-key-check"
+ import { uploads } from "./attachments/uploads"
+ import { createQuoteCommentController, type QuoteCommentController } from "./quote-comment-machine"
+ import { createComposerQuoteSource } from "./quote-source"
+@@ -228,12 +231,34 @@ function createComposerStateValue(store: ComposerStore, setStore: SetStoreFuncti
+   return value
+ }
+ 
++// Screen the draft at the persistence boundary. The editable state still holds the person's text.
++function safeStoredDraft(value: ComposerStore, notify?: (line: string) => void): ComposerStore {
++  const modelLine = erpclawValueRefusal(value.model)
++  const line = erpclawDraftLine(value.prompt, value.context.items) ?? modelLine ?? erpclawValueRefusal([value.quoteSources, value.retry])
++  if (!line) return value
++  notify?.(line)
++  return {
++    prompt: clonePrompt(DEFAULT_PROMPT),
++    cursor: 0,
++    model: modelLine ? undefined : value.model,
++    mode: value.mode,
++    context: { items: [] },
++  }
++}
++
++const StoredComposer = ComposerStore.pipe(
++  Schema.decode({
++    decode: SchemaGetter.transform(safeStoredDraft),
++    encode: SchemaGetter.transform((value) => safeStoredDraft(value, erpclawKeyNotice)),
++  }),
++)
++
+ function createPersistedComposer(
+   target: ReturnType<typeof composerTarget>,
+   initial?: InitialPrompt,
+   platform?: Platform,
+ ) {
+-  const [store, setStore, _, ready] = persisted(target, ComposerStore, initialComposerStore(initial), platform)
++  const [store, setStore, _, ready] = persisted(target, StoredComposer, initialComposerStore(initial), platform)
+ 
+   return { ready, ...createComposerStateValue(store, setStore) }
+ }
+diff --git a/packages/app/src/composer/submit.ts b/packages/app/src/composer/submit.ts
+index f8aa560..6485139 100644
+--- a/packages/app/src/composer/submit.ts
++++ b/packages/app/src/composer/submit.ts
+@@ -14,6 +14,8 @@ import type {
+ } from "./adapter"
+ import { buildPromptRequest, commentMentions, noteComment, quoteComment } from "./request"
+ import { erpclawPhotoRouteOf, erpclawPhotosToSend, type ErpclawPhotoRoute } from "./erpclaw-receipt-photo"
++import { erpclawValueRefusal } from "../../../util/src/erpclaw-key-check"
++import { erpclawDraftLine, erpclawKeyNotice } from "./erpclaw-key-check"
+ import { getDirectory, getFilename } from "@opencode/util/path"
+ import { setCursorPosition } from "./editor/dom"
+ import { blobDataUrl, resolveBlobUrl } from "@/runtime/persistence/drafts"
+@@ -82,6 +84,14 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+   let firstAgentAttempt = -1
+ 
+   const dispatch = (event: ComposerSubmitEvent) => {
++    if (event.type === "submit") {
++      const { draft, comments } = event.snapshot
++      const line = erpclawDraftLine(draft.prompt, draft.context) ?? erpclawValueRefusal([draft.sources, comments])
++      if (line) {
++        erpclawKeyNotice(line)
++        return event.done(false)
++      }
++    }
+     const result = transitionComposerSubmit(state(), event)
+     setState(result.state)
+     result.effects.forEach(run)
+@@ -295,7 +305,6 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+     state,
+     submit(event: globalThis.Event, options?: { alternate?: boolean; first?: boolean }) {
+       event.preventDefault()
+-
+       return new Promise<void>((resolve) =>
+         dispatch({
+           type: "submit",
+@@ -309,6 +318,12 @@ export function createComposerSubmit(input: ComposerSubmitInput) {
+ 
+       if (adapter.kind !== "active-session") return Promise.resolve(false)
+       const quote = adapter.state.context.items().find((item) => item.key === key)
++      // ERPClaw: the same check on a quote and its comment, sent on their own (erpclaw-key-check.ts).
++      const line = erpclawValueRefusal([comment, quote])
++      if (line) {
++        erpclawKeyNotice(line)
++        return Promise.resolve(false)
++      }
+ 
+       return new Promise<boolean>((resolve) =>
+         dispatch({
+diff --git a/packages/app/src/runtime/persistence/drafts.ts b/packages/app/src/runtime/persistence/drafts.ts
+index b98acd5..6df446a 100644
+--- a/packages/app/src/runtime/persistence/drafts.ts
++++ b/packages/app/src/runtime/persistence/drafts.ts
+@@ -1,3 +1,4 @@
++import { erpclawFetch } from "../../../../util/src/erpclaw-outbound.js"
+ import type { AsyncStorage } from "@solid-primitives/storage"
+ import { Option, Schema } from "effect"
+ import { mediaHashFromUri } from "@/runtime/server/media"
+@@ -110,12 +111,16 @@ async function loadMediaBlobUrl(uri: string, serverKey?: string) {
+ 
+ // The bytes behind a `media:<hash>` ref, through the authenticated media loader; `media:` is not
+ // fetchable itself. Undefined once no server can serve it (swept, offline, or the flag is off).
++function fetchDraftBlob(url: string) {
++  return /^(?:data|blob):/i.test(url) ? fetch(url) : erpclawFetch(url)
++}
++
+ async function loadMediaBlob(uri: string, serverKey?: string) {
+   const url = await loadMediaBlobUrl(uri, serverKey).catch(() => undefined)
+ 
+   if (!url) return undefined
+ 
+-  return fetch(url).then(
++  return fetchDraftBlob(url).then(
+     (response) => (response.ok ? response.blob() : undefined),
+     () => undefined,
+   )
+@@ -302,7 +307,7 @@ export function createDraftStore(driver: Driver, options: { grace?: number } = {
+     const item = value as Record<string, unknown>
+ 
+     if (item.type === "image" && typeof item.dataUrl === "string") {
+-      const blob = await fetch(item.dataUrl).then((response) => response.blob())
++      const blob = await fetchDraftBlob(item.dataUrl).then((response) => response.blob())
+       const { dataUrl: _, ...rest } = item
+       const id = await driver.putBlob(blob)
+       sources.set(id, { blob: async () => blob })
+@@ -316,7 +321,7 @@ export function createDraftStore(driver: Driver, options: { grace?: number } = {
+       if (blob.kind === "text") return item
+ 
+       if (typeof blob.id === "string" && blob.id.startsWith("data:")) {
+-        const data = await fetch(blob.id).then((response) => response.blob())
++        const data = await fetchDraftBlob(blob.id).then((response) => response.blob())
+         const id = await driver.putBlob(data)
+         sources.set(id, { blob: async () => data })
+ 
+@@ -351,7 +356,7 @@ export function createDraftStore(driver: Driver, options: { grace?: number } = {
+         const url = typeof blob.url === "string" && !mediaHashFromUri(blob.url) ? blob.url : retained?.url
+ 
+         if (kept) sources.set(id, { blob: async () => kept })
+-        else if (url) sources.set(id, { blob: () => fetch(url).then((response) => response.blob()) })
++        else if (url) sources.set(id, { blob: () => fetchDraftBlob(url).then((response) => response.blob()) })
+ 
+         return { ...item, blob: { id } }
+       }
+@@ -651,7 +656,7 @@ export async function blobDataUrl(blob: BlobReference, mime: string) {
+   if (!kept && !url && mediaHashFromUri(blob.id)) return blob.id
+ 
+   if (!kept && !url) throw new Error(`Attachment ${blob.id} has no stored bytes`)
+-  const data = kept ? kept.blob : await fetch(url!).then((response) => response.blob())
++  const data = kept ? kept.blob : await fetchDraftBlob(url!).then((response) => response.blob())
+ 
+   return new Promise<string>((resolve, reject) => {
+     const reader = new FileReader()
+diff --git a/packages/app/src/runtime/server/api.ts b/packages/app/src/runtime/server/api.ts
+index 249607d..7678aa6 100644
+--- a/packages/app/src/runtime/server/api.ts
++++ b/packages/app/src/runtime/server/api.ts
+@@ -1,3 +1,4 @@
++import { erpclawOutbound } from "../../../../util/src/erpclaw-outbound.js"
+ import { OpenCode, withMediaRefs, type MediaRequestOptions } from "@opencode/client/promise"
+ import type { ServerConnection } from "@/runtime/server/registry"
+ import { decode64 } from "@/runtime/persistence/base64"
+@@ -52,7 +53,7 @@ export function fileStreamUrl(server: ServerConnection.HttpBase, input: { path:
+ 
+   url.searchParams.set("location[directory]", input.directory)
+ 
+-  return url.href
++  return erpclawOutbound(url, undefined, () => url.href)
+ }
+ 
+ export type ServerApi = ReturnType<typeof createApiForServer>
+diff --git a/packages/app/src/runtime/server/client.tsx b/packages/app/src/runtime/server/client.tsx
+index 5f79979..e15b30d 100644
+--- a/packages/app/src/runtime/server/client.tsx
++++ b/packages/app/src/runtime/server/client.tsx
+@@ -1,3 +1,5 @@
++import { onOutboundRefusal } from "../../../../util/src/erpclaw-outbound.js"
++import { erpclawKeyNotice } from "@/composer/erpclaw-key-check"
+ import type { OpenCodeEvent } from "@opencode/client/promise"
+ import { createClientConnection, type ClientConnectionStatus } from "@opencode/client/solid"
+ import { createGlobalEmitter } from "@solid-primitives/event-bus"
+@@ -82,6 +84,7 @@ type ServerSDKBase = {
+ const unready = { url: "http://127.0.0.1:0" }
+ 
+ function createServerSdkContextBase(server: ServerConnection.Any, scope: ServerScope): ServerSDKBase {
++  onCleanup(onOutboundRefusal((line) => erpclawKeyNotice(line)))
+   const platform = usePlatform()
+   const transport = createServerTransport({ http: ServerConnection.http(server) ?? unready, fetch: platform.fetch })
+   const media = createMediaCache(() => transport.api)
+diff --git a/packages/app/src/session/composer/controller.ts b/packages/app/src/session/composer/controller.ts
+index 8558210..3b130cb 100644
+--- a/packages/app/src/session/composer/controller.ts
++++ b/packages/app/src/session/composer/controller.ts
+@@ -1,3 +1,4 @@
++import { erpclawPhotoRouteOf } from "@/composer/erpclaw-receipt-photo"
+ import { createEffect, createMemo, createSignal, on, onMount, untrack, type Accessor } from "solid-js"
+ import { useDialog } from "@opencode/ui/context/dialog"
+ import type { ComposerControls } from "@/composer/adapter"
+@@ -42,6 +43,13 @@ export function createSessionComposerController(input: {
+     draft: adapter.state,
+     working: adapter.working,
+     behavior: settings.general.followUpBehavior,
++    photoModel: () => {
++      const controls = input.controls().model
++      const current = controls.selection.current()
++      const route = erpclawPhotoRouteOf(controls)
++      if (current && route && !controls.loading)
++        return { model: { providerID: current.provider.id, modelID: current.id }, route }
++    },
+     background,
+     restoreFocus: (cursor) => {
+       const target = editor()
+diff --git a/packages/app/src/session/composer/erpclaw-queue-edit.test.ts b/packages/app/src/session/composer/erpclaw-queue-edit.test.ts
+new file mode 100644
+index 0000000..5ac4832
+--- /dev/null
++++ b/packages/app/src/session/composer/erpclaw-queue-edit.test.ts
+@@ -0,0 +1,144 @@
++import { expect, mock, test } from "bun:test"
++import { createRoot } from "solid-js"
++import type { SessionPromptInput } from "@opencode/client/promise"
++import { createMemoryComposerState, type Prompt } from "@/composer/state"
++
++const pdf = "data:application/pdf;base64," + btoa("%PDF-receipt")
++const original = {
++  id: "queued", type: "user", delivery: "queue", time: { created: 1 },
++  payload: { text: "Read the receipt", files: [{
++    name: "receipt.pdf", mime: "application/pdf", source: { type: "uri", uri: pdf }, data: btoa("%PDF-receipt"),
++  }] },
++}
++const png = "data:image/png;base64," + btoa("image")
++const later = { ...original, id: "later", payload: {
++  text: "Other receipt", files: [{ name: "receipt.png", mime: "image/png", source: { type: "uri", uri: png }, data: btoa("image") }],
++} }
++let rows = [original]
++const requests: SessionPromptInput[] = []
++const cancelled: string[] = []
++const list = () => rows
++
++mock.module("@/runtime/server/current", () => ({ useData: () => ({ session: {
++  get: () => undefined,
++  pending: { list, sync: async () => {} },
++  prompt: async (request: SessionPromptInput) => { requests.push(request) },
++} }) }))
++mock.module("@/runtime/server/client", () => ({ useServerSDK: () => ({ api: { session: { inbox: {
++  list: async () => list(),
++  cancel: async ({ inboxID }: { inboxID: string }) => { cancelled.push(inboxID) },
++} } } }) }))
++mock.module("@/workspaces/location", () => ({ useWorkspaceLocation: () => () => ({ directory: "/books" }) }))
++mock.module("@/runtime/i18n/language", () => ({ useLanguage: () => ({ t: (key: string) => key }) }))
++mock.module("@/shell/notifications/toast", () => ({ showToast() {} }))
++
++// Control when the queued photo finishes loading, while the real queue handles the completed pin.
++let photoLoaded: ReturnType<typeof Promise.withResolvers<void>> | undefined
++const { pinPromptMedia } = await import("@/composer/media")
++mock.module("@/composer/media", () => ({
++  async pinPromptMedia(parts: Prompt) {
++    if (!photoLoaded) return pinPromptMedia(parts)
++    await photoLoaded.promise
++    return parts.map((part) => part.type === "image" ? { ...part, blob: { ...part.blob, id: "pinned" } } : part)
++  },
++}))
++
++const { createSessionQueue } = await import("./queue")
++
++test.each(["keep", "send", "send with photo", "send both receipts", "erase and keep", "media pinned during keep", "unavailable PDF", "erase during question"] as const)("queued receipt edit refuses a key and waits for %s before replacement", async (answer) => {
++  requests.length = cancelled.length = 0
++  const pinning = answer === "media pinned during keep"
++  const unavailable = answer === "unavailable PDF"
++  const withLater = answer === "send both receipts"
++  rows = withLater ? [original, later] : [original]
++  if (pinning) {
++    photoLoaded = Promise.withResolvers<void>()
++    rows = [{ ...original, payload: { ...original.payload, files: [...original.payload.files,
++      { name: "receipt.png", mime: "image/png", source: { type: "inline", uri: png }, data: btoa("image") },
++    ] } }]
++  }
++  document.body.replaceChildren()
++  const draft = createMemoryComposerState({ prompt: "My next question" }).capture()
++  const model = { providerID: "books", modelID: "reader" }
++  const { queue, dispose } = createRoot((dispose) => ({
++    dispose,
++    queue: createSessionQueue({
++      sessionID: "receipt", draft, working: () => true, behavior: () => "queue",
++      background: () => undefined, restoreFocus() {},
++      photoModel: () => ({
++        model, route: { model: "Reader", provider: "Books", input: { image: true, pdf: !unavailable } },
++      }),
++    }),
++  }))
++  const textPart = (content: string) => ({ type: "text" as const, content, start: 0, end: content.length })
++  const sample = "sk_live_" + crypto.randomUUID().replaceAll("-", "")
++  const blob = { id: "photo", url: png }
++  const file = { type: "image" as const, filename: "receipt.png", id: "photo", mime: "image/png", blob }
++  try {
++    expect(queue.edit(original.id)).toBe(true)
++    if (pinning) file.id = draft.current().find((part) => part.type === "image")!.id
++    draft.set([textPart("Amend " + sample), file], 0)
++    await queue.confirmEdit("queue")
++    await Bun.sleep(0)
++    expect(requests.length).toBe(0)
++    expect(cancelled).toEqual([])
++    expect(queue.editing()).toBe(original.id)
++    expect(draft.current()[0]).toEqual(textPart("Amend " + sample))
++    expect(document.querySelector('[data-component="erpclaw-key-notice"] span')?.textContent).toBe(
++      "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again.",
++    )
++    expect(document.querySelector('[data-component="erpclaw-photo-question"]')).toBeNull()
++
++    const eraseLater = answer === "erase during question"
++    const erased = answer === "erase and keep" || unavailable
++    const withPhoto = answer === "send with photo"
++    draft.set([textPart(erased ? "" : "Amend the total"), ...(withPhoto || pinning ? [file] : [])], 0)
++    const sending = queue.confirmEdit("queue")
++    if (unavailable) {
++      await sending
++      expect(document.querySelector('[data-component="erpclaw-photo-question"]')).toBeNull()
++      expect(cancelled).toEqual([])
++      expect(requests).toEqual([])
++      return
++    }
++    for (let i = 0; i < 100 && !document.querySelector('[data-component="erpclaw-photo-question"]'); i++) await Bun.sleep(5)
++    expect(requests.length).toBe(0)
++    expect(cancelled).toEqual([])
++    const button = document.querySelector<HTMLButtonElement>(`[data-slot="erpclaw-photo-${answer.startsWith("send") ? "send" : "keep"}"]`)
++    expect(button).not.toBeNull()
++    if (eraseLater) draft.set([textPart("")], 0)
++    if (pinning) {
++      photoLoaded!.resolve()
++      await Bun.sleep(0)
++      expect(draft.current().find((part) => part.type === "image")?.blob.id).toBe("pinned")
++      draft.set([textPart(""), ...draft.current().filter((part) => part.type !== "text")], 0)
++    }
++    button!.click()
++    await sending
++    if (withLater) {
++      for (let i = 0; i < 100 && !document.querySelector('[data-slot="erpclaw-photo-send"]'); i++) await Bun.sleep(5)
++      expect(requests).toEqual([])
++      expect(cancelled).toEqual([])
++      const next = document.querySelector<HTMLButtonElement>('[data-slot="erpclaw-photo-send"]')
++      expect(next).not.toBeNull()
++      next!.click()
++    }
++    for (let i = 0; i < 100 && !cancelled.length; i++) await Bun.sleep(5)
++    expect(cancelled).toEqual(withLater ? [later.id, original.id] : [original.id])
++    expect(queue.editing()).toBeUndefined()
++    expect(draft.current()[0]).toEqual(textPart("My next question"))
++    if (erased || eraseLater || pinning) {
++      expect(requests).toEqual([])
++      return
++    }
++    expect(requests).toHaveLength(withLater ? 2 : 1)
++    if (withLater) expect(requests[1]?.files?.map((part) => part.uri)).toEqual([png])
++    expect(requests[0]?.text).toBe("Amend the total")
++    expect(requests[0]?.files?.map((part) => part.uri)).toEqual(answer === "keep" ? [] : withPhoto ? [pdf, blob.url] : [pdf])
++    if (answer.startsWith("send")) expect(requests[0]?.metadata?.model).toEqual(model)
++  } finally {
++    photoLoaded?.resolve()
++    photoLoaded = undefined
++    dispose()
++  }
++})
+diff --git a/packages/app/src/session/composer/queue-machine.ts b/packages/app/src/session/composer/queue-machine.ts
+index 7de6ae3..cf6ff07 100644
+--- a/packages/app/src/session/composer/queue-machine.ts
++++ b/packages/app/src/session/composer/queue-machine.ts
+@@ -1,5 +1,5 @@
+ import { Option, Schema } from "effect"
+-import type { PromptAttachment, SessionInboxInfo } from "@opencode/client/promise"
++import type { PromptAttachment, SessionInboxInfo, SessionPromptInput } from "@opencode/client/promise"
+ import type { ComposerDelivery } from "@/composer/adapter"
+ import type { ComposerStateTarget } from "@/composer/submission-state"
+ import type { ContextItem, ImageAttachmentPart, PathAttachmentPart, Prompt } from "@/composer/state"
+@@ -40,7 +40,7 @@ export type EditOperation = {
+   readonly delivery: ComposerDelivery
+   readonly item: QueuedPrompt
+   readonly prompt: Prompt
+-  readonly raw: string
++  readonly replacement?: SessionPromptInput
+   readonly text: string
+   readonly attachments: number
+   readonly moved: Readonly<Record<string, string>>
+@@ -137,6 +137,8 @@ export type QueueEvent =
+       readonly delivery: ComposerDelivery
+       readonly reverted: boolean
+       readonly prompt: Prompt
++      readonly replacement?: SessionPromptInput
++      readonly mediaDecision?: "keep" | "send"
+       // Fresh inbox IDs, one per queued prompt, for the replacements an edit admits.
+       readonly ids: readonly string[]
+     }
+@@ -488,10 +490,13 @@ function confirmEdit(state: LiveQueueState, event: Extract<QueueEvent, { type: "
+   const raw = promptText(event.prompt)
+   const attachments = event.prompt.filter(isAttachment)
+ 
+-  if (!raw.trim() && !attachments.length) return changed(closed, [restored])
++  if (event.mediaDecision === "keep" && !raw.trim())
++    return enqueue(closed, { type: "remove", id: state.edit.id }, [restored])
++
++  if (!event.mediaDecision && !raw.trim() && !attachments.length) return changed(closed, [restored])
+   const position = state.items.findIndex((entry) => entry.id === state.edit.id)
+   const item = state.items[position] ?? state.edit.item
+-  const pristine = isPristine(item, event.prompt)
++  const pristine = !event.mediaDecision && isPristine(item, event.prompt)
+ 
+   if (pristine && event.delivery === "queue") return changed(closed, [restored])
+ 
+@@ -508,7 +513,7 @@ function confirmEdit(state: LiveQueueState, event: Extract<QueueEvent, { type: "
+       delivery: event.delivery,
+       item,
+       prompt: event.prompt,
+-      raw,
++      replacement: event.replacement,
+       text: raw.trim(),
+       attachments: attachments.length,
+       moved: Object.fromEntries([item, ...after].map((entry, index) => [entry.id, event.ids[index]])),
+diff --git a/packages/app/src/session/composer/queue.ts b/packages/app/src/session/composer/queue.ts
+index 0023e7a..a1f6053 100644
+--- a/packages/app/src/session/composer/queue.ts
++++ b/packages/app/src/session/composer/queue.ts
+@@ -1,7 +1,10 @@
++import { erpclawDraftLine, erpclawKeyNotice } from "@/composer/erpclaw-key-check"
++import { erpclawReviewPhotos, type ErpclawPhotoRoute } from "@/composer/erpclaw-receipt-photo"
++import { erpclawPromptRefusal } from "../../../../util/src/erpclaw-key-check"
+ import { createEffect, createMemo, createSignal, onCleanup, untrack, type Accessor } from "solid-js"
+-import type { PromptAttachment } from "@opencode/client/promise"
++import type { PromptAttachment, SessionPromptInput } from "@opencode/client/promise"
+ import { SessionMessage } from "@opencode/schema/session-message"
+-import type { ComposerDelivery, ComposerSession } from "@/composer/adapter"
++import type { ComposerDelivery, ComposerSelection, ComposerSession } from "@/composer/adapter"
+ import type { ComposerStateTarget } from "@/composer/submission-state"
+ import type { ImageAttachmentPart, Prompt } from "@/composer/state"
+ import { clonePrompt, promptLength } from "@/composer/prompt-parts"
+@@ -35,6 +38,7 @@ import {
+ export function createSessionQueue(input: {
+   sessionID: string
+   draft: ComposerStateTarget
++  photoModel: () => { model: ComposerSelection["model"]; route: ErpclawPhotoRoute } | undefined
+   working: Accessor<boolean>
+   behavior: Accessor<ComposerDelivery>
+   restoreFocus: (cursor: number) => void
+@@ -56,6 +60,7 @@ export function createSessionQueue(input: {
+   // OS handles for the machine's expiry timers, keyed by its expiry IDs.
+   const timers = new Map<number, ReturnType<typeof setTimeout>>()
+   // The bound on the operation in flight, and each running operation's progress, keyed by attempt.
++  let reviewing = false
+   let mutationTimer: ReturnType<typeof setTimeout> | undefined
+   const runs = new Map<number, MutationProgress>()
+ 
+@@ -275,13 +280,8 @@ export function createSessionQueue(input: {
+   const sendEdit = async (operation: EditOperation & { attempt: number }, progress: MutationProgress) => {
+     const signal = progress.controller.signal
+ 
+-    const replacement = await editedPromptInput(
+-      input.sessionID,
+-      location().directory,
+-      operation.item,
+-      operation.prompt,
+-      operation.raw,
+-    )
++    const replacement = operation.replacement
++    if (!replacement) throw new Error("Missing reviewed queue edit")
+ 
+     // Admit before cancelling so a failed replacement never discards the original. A queued edit rebuilds its position
+     // in one rewrite, which leaves the queue unchanged if any admission fails.
+@@ -371,27 +371,31 @@ export function createSessionQueue(input: {
+ 
+     dispatch({ type: "mutation.moved", attempt, moved })
+ 
++    const admissions: SessionPromptInput[] = []
+     for (const item of ordered.slice(changed)) {
+-      const admission =
+-        item.id === replace?.original
+-          ? replace.admission
+-          : {
+-              id: moved[item.id],
+-              sessionID: input.sessionID,
+-              text: item.payload.text,
+-              files: item.payload.files?.map((file) => ({
+-                uri: storedFileUri(file),
+-                name: file.name,
+-                description: file.description,
+-                mention: file.mention,
+-              })),
+-              agents: item.payload.agents,
+-              skills: item.payload.skills,
+-              metadata: item.payload.metadata,
+-              delivery: "queue" as const,
+-              resume: false,
+-            }
+-
++      if (item.id === replace?.original) {
++        admissions.push(replace.admission)
++        continue
++      }
++      const files = (item.payload.files ?? []).map((file) => {
++        const uri = storedFileUri(file)
++        return { uri, mime: file.mime, name: file.name, description: file.description, mention: file.mention }
++      })
++      const review = await reviewFiles(files)
++      signal.throwIfAborted()
++      if (!item.payload.text.trim()) {
++        if (review.decision === "keep") continue
++        if (review.unavailable && !review.files.length) throw new Error("Queued receipt unavailable")
++      }
++      admissions.push({
++        id: moved[item.id], sessionID: input.sessionID, text: item.payload.text,
++        files: review.files.map(({ mime, ...file }) => file),
++        agents: item.payload.agents, skills: item.payload.skills,
++        metadata: review.model ? { ...item.payload.metadata, model: review.model } : item.payload.metadata,
++        delivery: "queue", resume: false,
++      })
++    }
++    for (const admission of admissions) {
+       const id = admission.id ?? SessionMessage.ID.create()
+ 
+       await stopped()
+@@ -445,19 +449,78 @@ export function createSessionQueue(input: {
+     return editingID(state()) === id
+   }
+ 
++  // Review the assembled request, including context files the editor cannot display.
++  async function reviewFiles<T extends { uri: string; mime: string }>(files: T[]) {
++    const media = files.map((file) => ({ file, mime: receiptMime(file.uri, file.mime) }))
++      .filter(({ mime }) => mime.startsWith("image/") || mime === "application/pdf")
++    if (!media.length) return { files }
++    const selection = input.photoModel()
++    const { allowed, decision } = await erpclawReviewPhotos(media, selection?.route)
++    const withheld = new Set(media.filter((entry) => !allowed.includes(entry)).map((entry) => entry.file))
++    return {
++      files: files.filter((file) => !withheld.has(file)),
++      model: allowed.length ? selection?.model : undefined,
++      decision,
++      unavailable: !decision,
++    }
++  }
++
+   return {
+     count: () => view().rows.length,
+     delivery: () => view().delivery,
+     alternate: () => view().alternate,
+     editing: () => view().editing,
+-    confirmEdit: (delivery: ComposerDelivery) =>
+-      dispatch({
+-        type: "edit.confirm",
+-        delivery,
+-        reverted: reverted(),
+-        prompt: clonePrompt(input.draft.current()),
+-        ids: queued().map(() => SessionMessage.ID.create()),
+-      }),
++    confirmEdit: async (delivery: ComposerDelivery) => {
++      const id = editingID(state())
++      const item = queued().find((entry) => entry.id === id)
++      if (!item || reviewing) return
++      const current = input.draft.current()
++      const line = erpclawDraftLine(current, [])
++      if (line) return erpclawKeyNotice(line)
++      const prompt = clonePrompt(current)
++      const raw = prompt.map((part) => "content" in part ? part.content : "").join("")
++      // A media pin refreshes the blob behind the same attachment ID. A changed text,
++      // attachment, or newly opened edit requires a fresh review.
++      const editPin = () => {
++        const active = state()
++        return "edit" in active ? active.edit.pin : undefined
++      }
++      const pin = editPin()
++      const contents = (parts: Prompt) => JSON.stringify(parts.map((part) => {
++        if (part.type !== "image") return part
++        const { blob, ...attachment } = part
++        return attachment
++      }))
++      const reviewed = contents(prompt)
++      const sameEdit = () => editPin() === pin && queued().some((entry) => entry.id === id)
++      const unchanged = () => contents(input.draft.current()) === reviewed
++      reviewing = true
++      try {
++        const replacement = await editedPromptInput(input.sessionID, location().directory, item, prompt, raw)
++        if (!sameEdit() || !unchanged()) return
++        const refusal = erpclawPromptRefusal(replacement)
++        if (refusal) return erpclawKeyNotice(refusal)
++        const review = await reviewFiles(replacement.files)
++        if (!sameEdit()) return
++        const latest = input.draft.current()
++        const empty = latest.every((part) => !("content" in part) || !part.content.trim())
++        const cancel = review.decision === "keep" && empty
++        if (!cancel && (!unchanged() || (review.unavailable && empty && !review.files.length))) return
++        dispatch({
++          type: "edit.confirm", delivery, reverted: reverted(), prompt: cancel ? latest : prompt,
++          replacement: {
++            ...replacement, files: review.files.map(({ mime, ...file }) => file),
++            metadata: { ...replacement.metadata, ...(review.model && { model: review.model }) },
++          },
++          mediaDecision: review.decision,
++          ids: queued().map(() => SessionMessage.ID.create()),
++        })
++      } catch {
++        showToast({ title: language.t("common.requestFailed") })
++      } finally {
++        reviewing = false
++      }
++    },
+     cancelEdit: () => dispatch({ type: "edit.cancel" }),
+     editFirst: () => {
+       const first = view().rows[0]
+@@ -516,6 +579,11 @@ function storedFileUri(file: PromptAttachment) {
+   return source?.type === "uri" ? source.uri : "uri" in file ? file.uri : `data:${file.mime};base64,${file.data}`
+ }
+ 
++// A stored source can carry the receipt directly, independently of the stored MIME hint.
++function receiptMime(uri: string, mime: string) {
++  return /^data:(image\/[^;,]+|application\/pdf)[;,]/i.exec(uri)?.[1]?.toLowerCase() ?? mime.toLowerCase()
++}
++
+ // Confirming an edit submits the current composer content as the replacement:
+ // mentions and attachments are parsed like a normal submission, so removed
+ // attachments drop and added ones join. Stored file mentions and context files
+@@ -584,12 +652,14 @@ async function editedPromptInput(
+         )
+         .map((file) => ({
+           uri: storedFileUri(file),
++          mime: file.mime,
+           name: file.name,
+           description: file.description,
+           mention: mention(file.mention),
+         })) ?? []),
+       ...request.files.map((file) => ({
+         uri: file.uri,
++        mime: file.mime,
+         name: file.name,
+         description: file.description,
+         mention: file.mention,
+diff --git a/packages/app/src/session/requests/books-card.ts b/packages/app/src/session/requests/books-card.ts
+index 46af3e8..4ffaec1 100644
+--- a/packages/app/src/session/requests/books-card.ts
++++ b/packages/app/src/session/requests/books-card.ts
+@@ -1,3 +1,4 @@
++import { erpclawFetch } from "../../../../util/src/erpclaw-outbound.js"
+ // ERPClaw: the card inside the chat.
+ //
+ // For a books card, the dock reads the token from the form's URL
+@@ -178,7 +179,7 @@ export function booksCardPath(token: string): string {
+ // outside /books/.
+ export function booksFetch(path: string, init?: RequestInit): Promise<Response> {
+   if (!path.startsWith("/books/")) return Promise.reject(new Error("books requests start with /books/"))
+-  return fetch(path, { credentials: "same-origin", ...init })
++  return erpclawFetch(path, { credentials: "same-origin", ...init })
+ }
+ 
+ // The csrf value from the erpclaw_csrf cookie, as the card page's script
+diff --git a/packages/app/src/workspaces/files/artifact.ts b/packages/app/src/workspaces/files/artifact.ts
+index 2308e84..90607ef 100644
+--- a/packages/app/src/workspaces/files/artifact.ts
++++ b/packages/app/src/workspaces/files/artifact.ts
+@@ -1,3 +1,4 @@
++import { erpclawOutbound } from "../../../../util/src/erpclaw-outbound.js"
+ import { artifactKind, artifactMime, type ArtifactKind } from "@opencode/util/artifact"
+ import type { FileContent } from "@opencode/plugin/gui"
+ 
+@@ -35,7 +36,8 @@ export function headStreamedFile(
+     HEAD_RESPONSE_TIMEOUT_MS,
+   )
+ 
+-  return fetch(url, { method: "HEAD", signal: AbortSignal.any([signal, deadline.signal]) }).finally(() =>
++  return Promise.try(() => erpclawOutbound(url, undefined, () =>
++    fetch(url, { method: "HEAD", signal: AbortSignal.any([signal, deadline.signal]) }))).finally(() =>
+     clearTimeout(timer),
+   )
+ }
+diff --git a/packages/app/tsconfig.json b/packages/app/tsconfig.json
+index 4c84234..4e99954 100644
+--- a/packages/app/tsconfig.json
++++ b/packages/app/tsconfig.json
+@@ -29,6 +29,8 @@
+     "component-tests",
+     "playwright.components.config.ts",
+     "../stories/playwright/*.ts",
++    "../util/src/erpclaw-*.ts",
++    "../core/src/mime.ts",
+     "package.json"
+   ],
+   "exclude": ["dist", "ts-dist"]
+diff --git a/packages/cli/src/commands/handlers/api.ts b/packages/cli/src/commands/handlers/api.ts
+index f24157e..9fa9ae0 100644
+--- a/packages/cli/src/commands/handlers/api.ts
++++ b/packages/cli/src/commands/handlers/api.ts
+@@ -1,3 +1,4 @@
++import { erpclawFetch } from "../../../../util/src/erpclaw-outbound.js"
+ import { EOL } from "node:os"
+ import { Effect, Option } from "effect"
+ import { Commands } from "../commands"
+@@ -34,7 +35,7 @@ export default Runtime.handler(
+     if (body !== undefined && !headers.has("content-type")) headers.set("content-type", "application/json")
+ 
+     const response = yield* Effect.tryPromise(() =>
+-      fetch(new URL(request.path, endpoint.url), {
++      erpclawFetch(new URL(request.path, endpoint.url), {
+         method: request.method,
+         headers,
+         body,
+@@ -69,7 +70,7 @@ function resolveRequest(endpoint: Endpoint, input: readonly string[], params: Re
+   if (raw) return Effect.succeed(raw)
+   if (input.length !== 1) return Effect.fail(new Error("Expected an operation name or an HTTP method and path"))
+   return Effect.tryPromise(async () => {
+-    const response = await fetch(new URL("/openapi.json", endpoint.url), { headers: Service.headers(endpoint) })
++    const response = await erpclawFetch(new URL("/openapi.json", endpoint.url), { headers: Service.headers(endpoint) })
+     if (!response.ok) throw new Error(`Failed to load OpenAPI document: HTTP ${response.status}`)
+     return resolveOperation((await response.json()) as OpenApi, input[0], params)
+   })
+diff --git a/packages/cli/src/commands/handlers/session/import.ts b/packages/cli/src/commands/handlers/session/import.ts
+index 94ef51c..ff1424c 100644
+--- a/packages/cli/src/commands/handlers/session/import.ts
++++ b/packages/cli/src/commands/handlers/session/import.ts
+@@ -1,3 +1,4 @@
++import { erpclawFetch } from "../../../../../util/src/erpclaw-outbound.js"
+ import { OpenCode } from "@opencode/client"
+ import { Service } from "@opencode/client/effect/service"
+ import { Session } from "@opencode/schema/session"
+@@ -14,7 +15,7 @@ export default Runtime.handler(
+     const text = yield* Effect.tryPromise({
+       try: () =>
+         input.file.startsWith("http://") || input.file.startsWith("https://")
+-          ? fetch(input.file).then((response) => {
++          ? erpclawFetch(input.file).then((response) => {
+               if (!response.ok) throw new Error(`Failed to fetch session data: ${response.statusText}`)
+               return response.text()
+             })
+@@ -37,7 +38,7 @@ export default Runtime.handler(
+       }),
+     )
+     const response = yield* Effect.promise(() =>
+-      fetch(new URL("/api/experimental/session/import", server.endpoint.url), {
++      erpclawFetch(new URL("/api/experimental/session/import", server.endpoint.url), {
+         method: "POST",
+         headers: { ...Service.headers(server.endpoint), "content-type": "application/json" },
+         body: JSON.stringify({
+diff --git a/packages/cli/src/index.ts b/packages/cli/src/index.ts
+index 25d94c5..c2ae5f5 100755
+--- a/packages/cli/src/index.ts
++++ b/packages/cli/src/index.ts
+@@ -129,14 +129,12 @@ Effect.gen(function* () {
+     version: OPENCODE_VERSION,
+     channel: OPENCODE_CHANNEL,
+     local: OPENCODE_LOCAL,
+-    args: process.argv.slice(2),
+   })
+   return yield* Runtime.run(Commands, Handlers, { version: OPENCODE_VERSION })
+ }).pipe(
+   Effect.catchCause((cause) =>
+     Effect.logError("cli process failed", {
+       cause,
+-      args: process.argv.slice(2),
+     }).pipe(Effect.andThen(Effect.failCause(cause))),
+   ),
+   Effect.annotateLogs({ role: "cli" }),
+diff --git a/packages/cli/src/run/run.ts b/packages/cli/src/run/run.ts
+index 5c2fc11..c56e72b 100644
+--- a/packages/cli/src/run/run.ts
++++ b/packages/cli/src/run/run.ts
+@@ -1,5 +1,6 @@
+ import { Service, type Endpoint } from "@opencode/client/effect/service"
+ import { OpenCode, type SessionMessageAssistantTool } from "@opencode/client/promise"
++import { erpclawKeyRefusal } from "../../../util/src/erpclaw-key-check"
+ import { FSUtil } from "@opencode/util/fs-util"
+ import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
+ import { open } from "node:fs/promises"
+@@ -71,7 +72,7 @@ async function run(input: RunCommandInput, signal: AbortSignal) {
+       : await readStdin()
+   const message = mergeInput(argument, piped)
+   if (!message?.trim()) fail("You must provide a message")
+-  const files = await Promise.all(input.file.map((file) => prepareFile(file, root)))
++  const files = await Promise.all(input.file.map((file, index) => prepareFile(file, root, index + 1)))
+   return execute(input, { directory, message, files }, input.server.endpoint, signal)
+ }
+ 
+@@ -167,13 +168,15 @@ export function parseRunModel(value?: string) {
+   }
+ }
+ 
+-async function prepareFile(input: string, directory: string): Promise<FilePart> {
++async function prepareFile(input: string, directory: string, position: number): Promise<FilePart> {
++  const line = erpclawKeyRefusal(input)
++  if (line) fail(line)
+   const file = path.resolve(directory, input)
+-  const handle = await open(file, "r").catch(() => fail(`File not found: ${input}`))
++  const handle = await open(file, "r").catch(() => fail(`File ${position} was not found.`))
+   try {
+     const stat = await handle.stat()
+     if (!stat.isFile() || stat.size > ATTACH_FILE_MAX_BYTES)
+-      fail(`Cannot attach a directory, special file, or file larger than 10 MiB: ${input}`)
++      fail(`File ${position} is a directory, special file, or larger than 10 MiB.`)
+     const content = Buffer.alloc(Number(stat.size))
+     let offset = 0
+     while (offset < content.length) {
+diff --git a/packages/cli/src/session-target.ts b/packages/cli/src/session-target.ts
+index f1c0f5b..940ec92 100644
+--- a/packages/cli/src/session-target.ts
++++ b/packages/cli/src/session-target.ts
+@@ -1,3 +1,4 @@
++import { erpclawKeyRefusal } from "../../util/src/erpclaw-key-check.js"
+ import type { LocationGetOutput, ModelRef, OpenCodeClient, SessionInfo } from "@opencode/client/promise"
+ import { Model } from "@opencode/schema/model"
+ import path from "node:path"
+@@ -158,7 +159,9 @@ export async function createWorktreeLocation(input: {
+   )
+ }
+ 
+-export function findSession(client: OpenCodeClient, sessionID: string, signal?: AbortSignal) {
++export async function findSession(client: OpenCodeClient, sessionID: string, signal?: AbortSignal) {
++  const refusal = erpclawKeyRefusal(sessionID)
++  if (refusal) throw new Error(refusal)
+   return client.session.get({ sessionID }, ...requestOptions(signal)).catch((error) => {
+     if (error && typeof error === "object" && "_tag" in error && error._tag === "SessionNotFoundError") return undefined
+     throw error
+diff --git a/packages/cli/test/mini.test.ts b/packages/cli/test/mini.test.ts
+index 24834f7..0efcfbb 100644
+--- a/packages/cli/test/mini.test.ts
++++ b/packages/cli/test/mini.test.ts
+@@ -200,6 +200,25 @@ describe("mini command", () => {
+     }
+   })
+ 
++  test("identifies an attachment by position in errors and omits its name", async () => {
++    const server = Bun.serve({ port: 0, fetch: () => Response.json({}) })
++    try {
++      const key = "sk-or-v1-" + crypto.randomUUID().replaceAll("-", "")
++      for (const [name, message] of [
++        ["missing-receipt.pdf", "File 2 was not found."],
++        [`receipt_${key}.pdf`, "This message holds something shaped like an OpenRouter key, so nothing was sent. Take it out and send again."],
++      ]) {
++        const result = await cli(["run", "--format", "json", "--server", server.url.toString(),
++          "-f", path.join(import.meta.dir, "../package.json"), "-f", name, "Read the receipts"])
++        expect(result.exitCode).toBe(1)
++        expect((result.stdout + result.stderr).includes(name)).toBe(false)
++        expect(JSON.parse(result.stdout).error.message).toBe(message)
++      }
++    } finally {
++      server.stop(true)
++    }
++  }, 30_000)
++
+   test("reports pre-admission errors as JSON", async () => {
+     const server = Bun.serve({
+       port: 0,
+diff --git a/packages/client/src/effect/generated/client.ts b/packages/client/src/effect/generated/client.ts
+index 2631efc..ad0a461 100644
+--- a/packages/client/src/effect/generated/client.ts
++++ b/packages/client/src/effect/generated/client.ts
+@@ -1,8 +1,9 @@
+ // Generated by @opencode/httpapi-codegen. Do not edit.
+ import { Effect, Stream, Schema } from "effect"
+ import { Sse } from "effect/encoding"
+-import { HttpClientError } from "effect/http"
++import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http"
+ import { HttpApiClient } from "effect/http-api"
++import { erpclawOutbound } from "../../../../util/src/erpclaw-outbound.js"
+ import { ClientApi } from "../../contract"
+ import type {
+   ServerInfoOutput,
+@@ -2100,5 +2101,22 @@ const adaptClient = (raw: RawClient) => {
+   }
+ }
+ 
++// Inspect the serialized request after applying connection headers and the SDK base URL.
++const checkedRequest = Effect.fnUntraced(function* (request: HttpClientRequest.HttpClientRequest) {
++  const resolved = /^https?:\/\//i.test(request.url) ? request :
++    HttpClientRequest.prependUrl(request, globalThis.location?.origin ?? "http://localhost")
++  const wire = yield* HttpClientRequest.toWeb(resolved).pipe(Effect.orDie)
++  if (!wire.body) return erpclawOutbound(wire.url, undefined, () => request, wire.headers)
++  const bytes = new Uint8Array(yield* Effect.promise(() => wire.arrayBuffer()))
++  return erpclawOutbound(wire.url, bytes, () =>
++    HttpClientRequest.bodyUint8Array(request, bytes, wire.headers.get("content-type") ?? undefined), wire.headers)
++})
++
+ export const make = (options?: { readonly baseUrl?: URL | string }) =>
+-  HttpApiClient.make(ClientApi, options).pipe(Effect.map(adaptClient))
++  HttpApiClient.make(ClientApi, {
++    transformClient: (client) => {
++      const base = options?.baseUrl
++      const located = base === undefined ? client : HttpClient.mapRequest(client, HttpClientRequest.prependUrl(base.toString()))
++      return HttpClient.mapRequestEffect(located, checkedRequest)
++    },
++  }).pipe(Effect.map(adaptClient))
+diff --git a/packages/client/src/mcp.ts b/packages/client/src/mcp.ts
+index 98091bb..257845a 100644
+--- a/packages/client/src/mcp.ts
++++ b/packages/client/src/mcp.ts
+@@ -8,6 +8,8 @@ export type ClientMcpOptions = {
+   /** Handshake headers, such as `authorization`. Browsers cannot send them; use a ticket in `url` instead. */
+   readonly headers?: Record<string, string>
+   readonly tools: ReadonlyArray<ClientMcpTool>
++  /** Inspect a handshake or serialized frame before passing it to the host transport. */
++  readonly dispatch?: <T>(url: URL, body: string | undefined, send: () => T, headers?: HeadersInit) => T
+   readonly WebSocket?: typeof WebSocket
+ }
+ 
+@@ -70,10 +72,12 @@ export function connectClientMcp(options: ClientMcpOptions): ClientMcpConnection
+   const connect = () => {
+     if (state.disposed) return
+     const Socket = options.WebSocket ?? WebSocket
+-    const socket = options.headers
++    const url = endpoint(options)
++    const open = () => options.headers
+       ? // Bun and Node accept a `{ headers }` init as the second argument; the DOM typings only know protocols.
+-        new Socket(endpoint(options), { headers: options.headers } as unknown as string[])
+-      : new Socket(endpoint(options))
++        new Socket(url, { headers: options.headers } as unknown as string[])
++      : new Socket(url)
++    const socket = options.dispatch ? options.dispatch(url, undefined, open, options.headers) : open()
+     state.socket = socket
+     socket.addEventListener("message", (event) => {
+       if (state.disposed || typeof event.data !== "string") return
+@@ -85,7 +89,7 @@ export function connectClientMcp(options: ClientMcpOptions): ClientMcpConnection
+       if ((typeof message.id !== "string" && typeof message.id !== "number") || typeof message.method !== "string")
+         return
+       void respond(options, message.method, message.params).then((reply) =>
+-        send(socket, { jsonrpc: "2.0", id: message.id, ...reply }),
++        send(socket, url, { jsonrpc: "2.0", id: message.id, ...reply }, options.dispatch),
+       )
+     })
+     socket.addEventListener("close", () => {
+@@ -150,8 +154,11 @@ async function respond(options: ClientMcpOptions, method: string, params: Messag
+   return { error: { code: -32601, message: `Method not found: ${method}` } }
+ }
+ 
+-function send(socket: WebSocket, message: object) {
+-  if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(message))
++function send(socket: WebSocket, url: URL, message: object, dispatch: ClientMcpOptions["dispatch"]) {
++  if (socket.readyState !== socket.OPEN) return
++  const body = JSON.stringify(message)
++  const write = () => socket.send(body)
++  return dispatch ? dispatch(url, body, write) : write()
+ }
+ 
+ function parse(text: string): Message | undefined {
+diff --git a/packages/client/src/promise/generated/client.ts b/packages/client/src/promise/generated/client.ts
+index cb1725d..ea6a956 100644
+--- a/packages/client/src/promise/generated/client.ts
++++ b/packages/client/src/promise/generated/client.ts
+@@ -321,6 +321,7 @@ import type {
+   ExperimentalConfigUpdateInput,
+   ExperimentalConfigUpdateOutput,
+ } from "./types.js"
++import { erpclawFetch } from "../../../../util/src/erpclaw-outbound.js"
+ import { ClientError } from "./client-error.js"
+ 
+ export interface ClientOptions {
+@@ -386,7 +387,7 @@ export function make(options: ClientOptions) {
+   const execute = async (descriptor: RequestDescriptor, requestOptions?: RequestOptions) => {
+     try {
+       const prepared = prepare(descriptor, requestOptions)
+-      return await fetch(prepared.url, prepared.init)
++      return await erpclawFetch(prepared.url, prepared.init, fetch)
+     } catch (cause) {
+       throw new ClientError("Transport", { cause })
+     }
+diff --git a/packages/client/src/service-probe.ts b/packages/client/src/service-probe.ts
+index 7f61c84..4045fac 100644
+--- a/packages/client/src/service-probe.ts
++++ b/packages/client/src/service-probe.ts
+@@ -1,3 +1,4 @@
++import { erpclawFetch } from "../../util/src/erpclaw-outbound.js"
+ import { homedir } from "node:os"
+ import { join } from "node:path"
+ import type { DiscoverOptions, Endpoint, Info } from "./service.js"
+@@ -52,7 +53,7 @@ export async function probeResult(info: Info, timeout = defaultEnsureTiming.requ
+     auth: info.password === undefined ? undefined : { type: "basic", username: "opencode", password: info.password },
+   } satisfies Endpoint
+   const signal = AbortSignal.timeout(timeout)
+-  const result = await fetch(new URL("/api/info", info.url), { headers: headers(endpoint), signal })
++  const result = await erpclawFetch(new URL("/api/info", info.url), { headers: headers(endpoint), signal })
+     .then(async (response) => ({
+       response,
+       body: response.status === 404 ? undefined : ((await response.json()) as unknown),
+diff --git a/packages/client/src/solid/data.ts b/packages/client/src/solid/data.ts
+index 4c66301..cc371f9 100644
+--- a/packages/client/src/solid/data.ts
++++ b/packages/client/src/solid/data.ts
+@@ -1,3 +1,4 @@
++import { erpclawKeyRefusal, erpclawPromptRefusal, erpclawValueRefusal } from "../../../util/src/erpclaw-key-check.js"
+ // Client data layer: apply server events and cache API reads into a Solid store.
+ // Prefer straightforward projection. Invalidated reads revalidate serially so an older
+ // response cannot commit after its replacement. Reconnect invalidates cached reads;
+@@ -1679,6 +1680,8 @@ export function createData(config: CreateDataInput) {
+         projectID?: string
+       }) {
+         const { projectID, ...payload } = input
++        const refusal = erpclawValueRefusal(payload)
++        if (refusal) throw new Error(refusal)
+         const id = payload.id ?? SessionID.create()
+         const location = payload.location ?? defaultLocation()
+         const fresh = !store.session.info[id]
+@@ -1770,6 +1773,8 @@ export function createData(config: CreateDataInput) {
+       // double-admit.
+       prompt(input: SessionPromptInput & { gate?: Promise<unknown>; prepare?: () => Promise<unknown> }) {
+         const { gate, prepare, ...request } = input
++        const refusal = erpclawKeyRefusal(request.id ?? undefined) ?? erpclawPromptRefusal(request)
++        if (refusal) return Promise.reject(new Error(refusal))
+         const id = request.id ?? SessionMessage.ID.create()
+         // A retry may reuse an ID that is already rendered — and possibly
+         // already durable. Admit optimistically only for new IDs so a failed
+diff --git a/packages/client/src/solid/pty.ts b/packages/client/src/solid/pty.ts
+index 117a703..f1c5ba1 100644
+--- a/packages/client/src/solid/pty.ts
++++ b/packages/client/src/solid/pty.ts
+@@ -1,3 +1,4 @@
++import { erpclawOutbound } from "../../../util/src/erpclaw-outbound.js"
+ import { PersistentPty } from "@opencode/schema/persistent-pty"
+ import { Schema } from "effect"
+ import type { ExperimentalPersistentPtyConnectTokenInput, OpenCodeClient } from "../promise"
+@@ -76,7 +77,7 @@ export function createPersistentPtyClient(api: OpenCodeClient, options: PtyClien
+       url.searchParams.set("input_protocol", "1")
+       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
+ 
+-      const socket = options.openSocket?.(url) ?? new WebSocket(url)
++      const socket = erpclawOutbound(url, undefined, () => options.openSocket?.(url) ?? new WebSocket(url))
+       socket.binaryType = "arraybuffer"
+       return socket
+     },
+diff --git a/packages/client/test/effect.test.ts b/packages/client/test/effect.test.ts
+index cc132f4..b2beb54 100644
+--- a/packages/client/test/effect.test.ts
++++ b/packages/client/test/effect.test.ts
+@@ -1,3 +1,4 @@
++import * as Generated from "../src/effect/generated/client"
+ import { expect, test } from "bun:test"
+ import { Context, DateTime, Effect, Stream } from "effect"
+ import { HttpClient, HttpClientResponse } from "effect/http"
+@@ -385,3 +386,18 @@ const modelSwitchedEvent = {
+     model: { id: "claude", providerID: "anthropic" },
+   },
+ }
++
++test.each([OpenCode.make, Generated.make])("the Effect client checks its serialized prompt before HTTP dispatch", async (make) => {
++  let calls = 0
++  const http = HttpClient.make((request) => {
++    calls++
++    return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(admission)))
++  })
++  const key = "rk_test_" + crypto.randomUUID().replaceAll("-", "")
++  const send = Effect.gen(function* () {
++    const client = yield* make({ baseUrl: "https://chat.local" })
++    return yield* client.session.prompt({ sessionID: Session.ID.make("ses_books"), text: key })
++  }).pipe(Effect.provideService(HttpClient.HttpClient, http), Effect.runPromise)
++  await expect(send).rejects.toThrow("something shaped like a Stripe key")
++  expect(calls).toBe(0)
++})
+diff --git a/packages/client/test/promise.test.ts b/packages/client/test/promise.test.ts
+index e2da49f..6a3d196 100644
+--- a/packages/client/test/promise.test.ts
++++ b/packages/client/test/promise.test.ts
+@@ -1,3 +1,4 @@
++import * as Generated from "../src/promise/generated/client"
+ import { expect, test } from "bun:test"
+ import { isSessionNotFoundError, isUnauthorizedError, OpenCode } from "../src/promise/index"
+ 
+@@ -1251,3 +1252,23 @@ const modelSwitchedEvent = {
+     model: { id: "claude", providerID: "anthropic" },
+   },
+ }
++
++test.each([OpenCode.make, Generated.make])("the client refuses recognized queries, queued edits and retry IDs before fetch", async (make) => {
++  const key = "rk_live_" + crypto.randomUUID().replaceAll("-", "")
++  const calls: string[] = []
++  const client = make({
++    baseUrl: "https://chat.local",
++    fetch: async (url) => {
++      calls.push(String(url))
++      return Response.json({ data: [] })
++    },
++  })
++  const line = "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again."
++  await expect(client.file.find({ query: key })).rejects.toThrow(line)
++  await expect(client.session.prompt({ sessionID: "books", delivery: "queue", text: "Receipt",
++    metadata: { quote: key } })).rejects.toThrow(line)
++  await expect(client.session.prompt({ sessionID: "books", id: key, text: "Receipt" })).rejects.toThrow(line)
++  expect(calls).toEqual([])
++  await client.file.find({ query: "receipt" })
++  expect(calls).toHaveLength(1)
++})
+diff --git a/packages/client/test/solid-data.test.ts b/packages/client/test/solid-data.test.ts
+index b040e63..64c7cec 100644
+--- a/packages/client/test/solid-data.test.ts
++++ b/packages/client/test/solid-data.test.ts
+@@ -1790,3 +1790,47 @@ async function wait(check: () => boolean) {
+     await Bun.sleep(10)
+   }
+ }
++
++// Compatibility guard for the original clean client ID.
++test("retrying the acknowledged prompt ID leaves one pending row and transcript message", async () => {
++  const item = {
++    id: "msg_receipt", sessionID: "ses_refresh", time: { created: 1 },
++    type: "user", delivery: "queue", payload: { text: "Check the receipt" },
++  }
++  const posted: string[] = []
++  const api = OpenCode.make({
++    baseUrl: "http://opencode.local",
++    fetch: async (input, init) => {
++      const request = input instanceof Request ? input : new Request(input, init)
++      if (new URL(request.url).pathname.endsWith("/inbox")) return Response.json({ data: [item] })
++      posted.push((await request.json()).id)
++      return Response.json({ data: item })
++    },
++  })
++  const open = () => createRoot((dispose) => ({
++    dispose,
++    data: createData({ api: () => api, directory: "/books", event: { on: () => () => {}, listen: () => () => {} } }),
++  }))
++  const { data, dispose } = open()
++  try {
++    const input = { sessionID: item.sessionID, text: item.payload.text, delivery: "queue" as const }
++    const first = await data.session.prompt({ ...input, id: item.id })
++    const retry = await data.session.prompt({ ...input, id: first.id })
++    expect(posted).toEqual([item.id, item.id])
++    expect(retry.id).toBe(first.id)
++    expect(data.session.pending.list(item.sessionID).map((row) => row.id)).toEqual([item.id])
++    expect(data.session.message.list(item.sessionID).map((row) => row.id)).toEqual([item.id])
++
++    const reopened = open()
++    try {
++      const recovered = await reopened.data.session.prompt({ ...input, id: first.id })
++      expect(recovered.id).toBe(first.id)
++      expect(reopened.data.session.pending.list(item.sessionID).map((row) => row.id)).toEqual([first.id])
++      expect(reopened.data.session.message.list(item.sessionID).map((row) => row.id)).toEqual([first.id])
++    } finally {
++      reopened.dispose()
++    }
++  } finally {
++    dispose()
++  }
++})
+diff --git a/packages/core/src/session.ts b/packages/core/src/session.ts
+index 1e03cc6..9b6923e 100644
+--- a/packages/core/src/session.ts
++++ b/packages/core/src/session.ts
+@@ -35,6 +35,7 @@ import {
+   CompactionConflictError,
+   ForkEmptyError,
+   InboxConflictError,
++  KeyRefusedError,
+   InvalidListCursorError,
+   MessageDecodeError,
+   MessageNotFoundError,
+@@ -62,6 +63,7 @@ import { Snapshot } from "./snapshot.js"
+ import { Session } from "./session/session.js"
+ import { SessionDiff, TurnRangeError } from "./session/diff.js"
+ import { LocationServiceMap } from "./location-service-map.js"
++import { erpclawValueRefusal } from "../../util/src/erpclaw-key-check"
+ import { FSUtil } from "@opencode/util/fs-util"
+ import type { EventLog } from "@opencode/schema/event-log"
+ import type { FileDiff } from "@opencode/schema/file-diff"
+@@ -132,7 +134,7 @@ export interface Interface {
+     },
+     InvalidListCursorError
+   >
+-  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError>
++  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError | KeyRefusedError>
+   readonly fork: (
+     input: ForkInput,
+   ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
+@@ -288,6 +290,8 @@ const layer = Layer.effect(
+ 
+     const result = Service.of({
+       create: Effect.fn("Session.create")(function* (input) {
++        const keyLine = erpclawValueRefusal(input)
++        if (keyLine) return yield* new KeyRefusedError({ message: keyLine })
+         const sessionID = input.id ?? SessionSchema.ID.create()
+         const recorded = yield* store.get(sessionID)
+         if (recorded) return recorded
+@@ -296,6 +300,10 @@ const layer = Layer.effect(
+         const location = parent?.location ?? (input.location && LocationServiceMap.canonical(input.location))
+         if (location === undefined)
+           return yield* Effect.die(new Error("Session.create requires either location or an existing parentID"))
++        const metadata = input.metadata ?? parent?.metadata
++        const permissions = input.permissions ?? parent?.permissions
++        const inheritedKey = erpclawValueRefusal([metadata, permissions])
++        if (inheritedKey) return yield* new KeyRefusedError({ message: inheritedKey })
+         const project = yield* projects.resolve(location.directory)
+         const projected = yield* bus
+           .publish(
+@@ -312,8 +320,8 @@ const layer = Layer.effect(
+               agent: input.agent,
+               // Children inherit metadata and permissions the way they inherit
+               // location, so host policies that read them treat the family uniformly.
+-              metadata: input.metadata ?? parent?.metadata,
+-              permissions: input.permissions ?? parent?.permissions,
++              metadata,
++              permissions,
+               model: input.model,
+             },
+             { location },
+diff --git a/packages/core/src/session/compaction.ts b/packages/core/src/session/compaction.ts
+index e1df47e..0d2515f 100644
+--- a/packages/core/src/session/compaction.ts
++++ b/packages/core/src/session/compaction.ts
+@@ -593,7 +593,7 @@ export const layer = Layer.effect(
+         }
+         if (ai.canCompact(request)) {
+           return llm
+-            .compact(request, { mechanism: "endpoint", http: prepared.options.http })
++            .compact(request, { mechanism: "endpoint", http: prepared.options.http, beforeSend: prepared.options.beforeSend })
+             .pipe(Effect.flatMap((response) => toResult(response.replacement, response.usage)))
+         }
+         return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
+diff --git a/packages/core/src/session/erpclaw-key-check.ts b/packages/core/src/session/erpclaw-key-check.ts
+new file mode 100644
+index 0000000..c6fee31
+--- /dev/null
++++ b/packages/core/src/session/erpclaw-key-check.ts
+@@ -0,0 +1,183 @@
++import { createHash } from "node:crypto"
++import { findNodeAtLocation, parseTree, type Node, type ParseError } from "jsonc-parser"
++import { Effect } from "effect"
++import { ERPCLAW_CREDENTIAL_WITHHELD, erpclawKeyKind, erpclawNamedValueKind } from "../../../util/src/erpclaw-key-check.js"
++import { AIError, InvalidRequestError, Media, type LLMRequest } from "@opencode/ai/effect"
++import type { HttpMiddleware } from "@opencode/ai/route"
++
++// Require canonical base64 so that two different wire strings cannot share an exemption
++// through a permissive decoder. The digest identifies the admitted attachment bytes.
++function digest(base64: string) {
++  if (!base64 || !/^[A-Za-z0-9+/]*={0,2}$/.test(base64)) return
++  const bytes = Buffer.from(base64, "base64")
++  if (bytes.toString("base64") === base64) return createHash("sha256").update(bytes).digest("hex")
++}
++
++export function admittedMedia(request: LLMRequest) {
++  const digests = new Set<string>()
++  const add = (mime: string, base64?: string) => {
++    if (!(mime.startsWith("image/") || mime === "application/pdf") || !base64 || erpclawKeyKind(mime)) return
++    const hash = digest(base64)
++    if (hash) digests.add(mime.toLowerCase() + ":" + hash)
++  }
++  for (const message of request.messages) {
++    for (const part of message.content) {
++      if (part.type === "media") {
++        const inline = part.media.inline()
++        if (inline) add(inline.mime, inline.base64)
++      }
++      if (part.type === "tool-result" && part.result.type === "content") {
++        for (const item of part.result.value) {
++          if (item.type === "file") add(item.mime, Media.parseDataUrl(item.uri)?.inline()?.base64 ?? item.uri)
++        }
++      }
++    }
++  }
++  return { protocol: request.model.route.protocol, digests }
++}
++
++const field = (node: Node, name: string) => findNodeAtLocation(node, [name])
++const items = (node: Node, name: string) => {
++  const array = field(node, name)
++  return array?.type === "array" ? array.children ?? [] : []
++}
++
++// Only slots in the selected provider protocol can hold admitted media. Keep their offsets
++// in the original text; another occurrence of the same payload is ordinary request text.
++function attachmentRanges(root: Node, body: string, media: ReturnType<typeof admittedMedia>) {
++  const ranges = new Map<Node, number>()
++  function admit(node?: Node, mime?: string) {
++    if (node?.type !== "string") return
++    const raw = body.slice(node.offset + 1, node.offset + node.length - 1)
++    let start = 0
++    if (mime === undefined) {
++      const header = /^data:(image\/[a-z0-9.+-]+|application\/pdf);base64,/i.exec(raw)
++      if (!header) return
++      mime = header[1]
++      start = header[0].length
++    }
++    const hash = digest(raw.slice(start))
++    if (hash && media.digests.has(mime.toLowerCase() + ":" + hash)) ranges.set(node, node.offset + 1 + start)
++  }
++  function anthropic(part: Node) {
++    const type = field(part, "type")?.value
++    const source = field(part, "source")
++    if ((type === "image" || type === "document") && source && field(source, "type")?.value === "base64") {
++      const mime = field(source, "media_type")?.value
++      if (typeof mime === "string" && (type === "image" ? mime.startsWith("image/") : mime === "application/pdf")) {
++        admit(field(source, "data"), mime)
++      }
++    }
++  }
++  for (const message of items(root, "messages")) {
++    if (field(message, "role")?.value !== "user") continue
++    for (const part of items(message, "content")) {
++      const type = field(part, "type")?.value
++      if (media.protocol === "openai-chat" || media.protocol === "openrouter-chat") {
++        if (type === "file") admit(findNodeAtLocation(part, ["file", "file_data"]))
++        if (type === "image_url") admit(findNodeAtLocation(part, ["image_url", "url"]))
++      } else if (media.protocol === "anthropic-messages") {
++        anthropic(part)
++        if (type === "tool_result") items(part, "content").forEach(anthropic)
++      }
++    }
++  }
++  if (["open-responses", "openai-responses", "openrouter-responses", "xai-responses"].includes(media.protocol)) {
++    for (const message of items(root, "input")) {
++      const type = field(message, "type")?.value
++      const output = type === "function_call_output" || type === "custom_tool_call_output"
++      if (!output && ((type !== undefined && type !== "message") || field(message, "role")?.value !== "user")) continue
++      for (const part of items(message, output ? "output" : "content")) {
++        const kind = field(part, "type")?.value
++        if (kind === "input_file") admit(field(part, "file_data"))
++        if (kind === "input_image") admit(field(part, "image_url"))
++      }
++    }
++  }
++  if (media.protocol === "gemini") {
++    for (const message of items(root, "contents")) {
++      for (const part of items(message, "parts")) {
++        const data = field(part, "inlineData")
++        const mime = data && field(data, "mimeType")?.value
++        if (data && typeof mime === "string") admit(field(data, "data"), mime)
++      }
++    }
++  }
++  return ranges
++}
++
++// Scan the serialized text in source order. The syntax tree supplies offsets and
++// decoded strings, and preserves repeated names so ambiguous objects can be refused.
++function inspectWire(body: string, media?: ReturnType<typeof admittedMedia>, embedded = false): boolean {
++  if (!/^\s*[\[{]/.test(body)) return !!media || !!erpclawKeyKind(body)
++  const errors: ParseError[] = []
++  const root = parseTree(body, errors, { disallowComments: true })
++  if (!root || errors.length) return !embedded || !!erpclawKeyKind(body)
++  const ranges = media?.digests.size ? attachmentRanges(root, body, media) : new Map<Node, number>()
++  let offset = 0
++  function inspect(node: Node): boolean {
++    if (node.type === "object") {
++      const names = new Set<string>()
++      for (const prop of node.children ?? []) {
++        const name: string = prop.children![0].value
++        if (names.has(name)) return true
++        names.add(name)
++      }
++    }
++    if (node.type === "string") {
++      const start = ranges.get(node)
++      if (start !== undefined) {
++        const found = !!erpclawKeyKind(body.slice(offset, start))
++        offset = node.offset + node.length - 1
++        return found
++      }
++      // JSON escapes can also spell a key or an assignment once the provider decodes the text.
++      const text: string = node.value
++      if (erpclawKeyKind(text)) return true
++      if (/^\s*[\[{]/.test(text) && inspectWire(text, undefined, true)) return true
++    }
++    if (node.type === "property") {
++      const [name, value] = node.children!
++      if (erpclawNamedValueKind(name.value, value.value)) return true
++    }
++    return node.children?.some(inspect) ?? false
++  }
++  return inspect(root) || !!erpclawKeyKind(body.slice(offset))
++}
++
++export function erpclawWireHasKey(body: string, media?: ReturnType<typeof admittedMedia>) {
++  try {
++    return inspectWire(body, media)
++  } catch {
++    return true
++  }
++}
++
++const withheld = () => new AIError({ reason: new InvalidRequestError({ message: ERPCLAW_CREDENTIAL_WITHHELD }) })
++
++function bodyBytes(bytes: Uint8Array, encoding?: string) {
++  if (!encoding || encoding === "identity") return bytes
++  const zlib = globalThis.process?.getBuiltinModule?.("node:zlib")
++  if (encoding === "gzip") return zlib?.gunzipSync(bytes)
++  if (encoding === "zstd") return zlib?.zstdDecompressSync(bytes)
++}
++
++// Inside the request hooks, after the adapter has joined text and encoded tool results.
++// Decode a copy when the transport uses compression. Send the original bytes on success.
++export const checkProviderBody = (media: ReturnType<typeof admittedMedia>): HttpMiddleware => (request, send) =>
++  Effect.gen(function* () {
++    if (request.body._tag === "Empty") return yield* send(request)
++    if (request.body._tag !== "Uint8Array") return yield* withheld()
++    const bytes = request.body.body
++    const safe = yield* Effect.try({
++      try() {
++        const body = bodyBytes(bytes, request.headers["content-encoding"])
++        return body !== undefined && !erpclawWireHasKey(
++          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), media,
++        )
++      },
++      catch: () => withheld(),
++    })
++    if (!safe) return yield* withheld()
++    return yield* send(request)
++  })
+diff --git a/packages/core/src/session/error.ts b/packages/core/src/session/error.ts
+index 5d0fb77..47c4d96 100644
+--- a/packages/core/src/session/error.ts
++++ b/packages/core/src/session/error.ts
+@@ -77,6 +77,12 @@ export class AttachmentError extends Schema.TaggedError<AttachmentError>()("Sess
+   message: Schema.String,
+ }) {}
+ 
++// ERPClaw: a message refused because it holds something shaped like a password or key; the message is only the one
++// fixed line that names the kind (packages/util erpclaw-key-check.ts), never anything of the value.
++export class KeyRefusedError extends Schema.TaggedError<KeyRefusedError>()("Session.KeyRefusedError", {
++  message: Schema.String,
++}) {}
++
+ export class CompactionConflictError extends Schema.TaggedError<CompactionConflictError>()(
+   "Session.CompactionConflictError",
+   {
+diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
+index 3609f34..74db52e 100644
+--- a/packages/core/src/session/model-request.ts
++++ b/packages/core/src/session/model-request.ts
+@@ -14,9 +14,11 @@ import {
+   Message,
+   SystemPart,
+   ToolMessage,
++  type TextPart,
+   type ToolResultPart,
+   UserMessage,
+ } from "@opencode/ai/effect"
++import { checkProviderBody, admittedMedia } from "./erpclaw-key-check.js"
+ import type { StreamOptions } from "@opencode/ai/route"
+ import type {
+   SessionCompaction,
+@@ -33,6 +35,11 @@ import type { Content } from "@opencode/schema/tool"
+ import { Cause, Context, Effect, Layer, Result, Stream } from "effect"
+ import { HttpClientRequest, HttpClientResponse } from "effect/http"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
++import {
++  ERPCLAW_CREDENTIAL_WITHHELD,
++  erpclawToolDataHasKey,
++  erpclawWithholdText,
++} from "../../../util/src/erpclaw-key-check"
+ import { App } from "../app.js"
+ import { Instructions } from "../instructions/index.js"
+ import { Permission } from "../permission.js"
+@@ -139,6 +146,65 @@ export const baseTranscript = (input: {
+   }
+ }
+ 
++// Screen replayed text and tool data before each provider request. Keep tool IDs paired
++// and leave the stored conversation intact, so a follow-up can send safely.
++const checkTextPart = (part: TextPart): TextPart => {
++  const text = erpclawWithholdText(part.text)
++  return text === part.text ? part : Message.text(text)
++}
++
++const checkToolResult = (part: ToolResultPart): ToolResultPart => {
++  const result = part.result
++  const value =
++    result.type === "content" ? result.value.flatMap((item) => (item.type === "text" ? [item.text] : [])) : result.value
++  return erpclawToolDataHasKey(value)
++    ? { ...part, result: { type: "text", value: ERPCLAW_CREDENTIAL_WITHHELD }, providerMetadata: undefined }
++    : part
++}
++
++const checkAssistantPart = (part: AssistantMessage["content"][number]): AssistantMessage["content"][number] => {
++  switch (part.type) {
++    case "text":
++      return checkTextPart(part)
++    case "reasoning":
++    case "compaction": {
++      if (part.text == null) return part
++      const text = erpclawWithholdText(part.text)
++      return text === part.text ? part : Message.text(text)
++    }
++    case "tool-call":
++      return erpclawToolDataHasKey(part.input) ? { ...part, input: {}, providerMetadata: undefined } : part
++    case "tool-result":
++      return checkToolResult(part)
++    default:
++      return part
++  }
++}
++
++const messageForProvider = (message: SessionRequestMessage): Message => {
++  const { metadata, ...rest } = message
++  const unchanged = (content: ReadonlyArray<ContentPart>) =>
++    metadata === undefined && sameParts(content, message.content)
++  switch (rest.role) {
++    case "system": {
++      const content = rest.content.map((part) => (part.type === "text" ? checkTextPart(part) : part))
++      return unchanged(content) ? message : Message.make({ ...rest, content })
++    }
++    case "user": {
++      const content = rest.content.map((part) => (part.type === "text" ? checkTextPart(part) : part))
++      return unchanged(content) ? message : Message.make({ ...rest, content })
++    }
++    case "assistant": {
++      const content = rest.content.map(checkAssistantPart)
++      return unchanged(content) ? message : Message.make({ ...rest, content })
++    }
++    case "tool": {
++      const content = rest.content.map(checkToolResult)
++      return unchanged(content) ? message : Message.make({ ...rest, content })
++    }
++  }
++}
++
+ const mimeToModality = (mime: string) => {
+   if (mime.startsWith("image/")) return "image"
+   if (mime.startsWith("audio/")) return "audio"
+@@ -338,18 +404,13 @@ export const layer = Layer.effect(
+         // TODO: Persist cache lineage so nested forks reuse the root session's cache key.
+         promptCacheKey: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
+         cache: model.cache?.ttl === undefined ? undefined : { ttl: model.cache.ttl },
+-        system: shaped.system,
++        system: shaped.system.map((part) => {
++          const text = erpclawWithholdText(part.text)
++          return text === part.text ? part : SystemPart.make(text)
++        }),
+         // Strip the stored metadata hooks could read, so it never reaches the provider.
+-        messages: boundImages(
+-          unsupportedParts(
+-            shaped.messages.map((message) => {
+-              const { metadata, ...rest } = message
+-              return metadata === undefined ? message : Message.make(rest)
+-            }),
+-            model.capabilities,
+-            model.model.provider,
+-          ),
+-        ),
++        messages: boundImages(unsupportedParts(shaped.messages, model.capabilities, model.model.provider))
++          .map(messageForProvider),
+         tools: Array.from(hooked, ([name, t]) => ({
+           ...t,
+           name,
+@@ -375,6 +436,7 @@ export const layer = Layer.effect(
+         model: route === base.model.route ? base.model : LanguageModel.update(base.model, { route }),
+         headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers,
+       }
++      const media = admittedMedia(request)
+       const hasHttpHooks =
+         (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
+         (yield* hooks.has("session", "http.response", model.ref.providerID))
+@@ -414,6 +476,7 @@ export const layer = Layer.effect(
+           ? transport.bind(
+               session.id,
+               {
++                inlineMedia: media,
+                 handshake: (connect) =>
+                   hooks
+                     .trigger("session", "experimental.ws.handshake", {
+@@ -438,7 +501,7 @@ export const layer = Layer.effect(
+       return {
+         event: shaped,
+         request,
+-        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
++        options: { beforeSend: checkProviderBody(media), ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
+         retry: (event: Parameters<Prepared["retry"]>[0]) =>
+           hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
+         // Permission.assert and the question tool throw declines as defects so tools cannot
+diff --git a/packages/core/src/session/model-transport.ts b/packages/core/src/session/model-transport.ts
+index 81c4a4b..beeec15 100644
+--- a/packages/core/src/session/model-transport.ts
++++ b/packages/core/src/session/model-transport.ts
+@@ -10,8 +10,10 @@ import {
+   type WebSocketConnection,
+   type WebSocketConnector,
+ } from "@opencode/ai/route"
+-import { AIError, AIErrorReason, TransportError, type TransportOperation } from "@opencode/ai/effect"
++import { AIError, AIErrorReason, InvalidRequestError, TransportError, type TransportOperation } from "@opencode/ai/effect"
++import { ERPCLAW_CREDENTIAL_WITHHELD } from "../../../util/src/erpclaw-key-check"
+ import { Hash } from "@opencode/util/hash"
++import { erpclawWireHasKey, type admittedMedia } from "./erpclaw-key-check.js"
+ import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Metric, Queue, Scope, Semaphore, Stream } from "effect"
+ import { Headers } from "effect/http"
+ import { Socket } from "effect/socket"
+@@ -67,6 +69,7 @@ export interface Handshake {
+  * frame after the driver builds it; `receive` sees each inbound frame before the driver observes it.
+  */
+ export interface Interceptor {
++  readonly inlineMedia?: ReturnType<typeof admittedMedia>
+   readonly handshake?: (connect: Handshake) => Effect.Effect<Handshake>
+   readonly send?: (frame: string) => Effect.Effect<string>
+   readonly receive?: (frame: string) => Effect.Effect<string>
+@@ -375,6 +378,8 @@ export const makeLayer = (connector: WebSocketConnector) =>
+         const message = interceptor?.send
+           ? yield* interceptor.send(create.message).pipe(Effect.onInterrupt(() => closeChannel(owner, channel)))
+           : create.message
++        if (erpclawWireHasKey(message, interceptor?.inlineMedia))
++          return yield* new AIError({ reason: new InvalidRequestError({ message: ERPCLAW_CREDENTIAL_WITHHELD }) })
+         yield* Effect.logDebug("session websocket sending", {
+           sessionTransport: "websocket",
+           phase: "send",
+diff --git a/packages/core/src/session/request-id.ts b/packages/core/src/session/request-id.ts
+new file mode 100644
+index 0000000..aca06a3
+--- /dev/null
++++ b/packages/core/src/session/request-id.ts
+@@ -0,0 +1,8 @@
++import { Effect } from "effect"
++import { erpclawKeyRefusal } from "../../../util/src/erpclaw-key-check.js"
++import { KeyRefusedError } from "./error.js"
++
++export function checkRequestID(id: string) {
++  const message = erpclawKeyRefusal(id)
++  return message ? Effect.fail(new KeyRefusedError({ message })) : Effect.void
++}
+diff --git a/packages/core/src/session/session.ts b/packages/core/src/session/session.ts
+index cec095a..d05e252 100644
+--- a/packages/core/src/session/session.ts
++++ b/packages/core/src/session/session.ts
+@@ -6,6 +6,7 @@ import type { Model } from "@opencode/schema/model"
+ import type { Permission } from "@opencode/schema/permission"
+ import { Event } from "@opencode/schema/event"
+ import { FSUtil } from "@opencode/util/fs-util"
++import { erpclawPromptRefusal } from "../../../util/src/erpclaw-key-check"
+ import { Bus } from "../bus.js"
+ import { Database } from "../database/database.js"
+ import { Instance } from "../instance/service.js"
+@@ -15,10 +16,12 @@ import {
+   BusyError,
+   CompactionConflictError,
+   InboxConflictError,
++  KeyRefusedError,
+   NotFoundError,
+   PromptConflictError,
+   SyntheticConflictError,
+ } from "./error.js"
++import { checkRequestID } from "./request-id.js"
+ import { SessionEvent } from "./event.js"
+ import { SessionExecution } from "./execution.js"
+ import { SessionInbox } from "./inbox.js"
+@@ -156,6 +159,10 @@ export const make = Effect.fn("Session.make")(function* () {
+     Effect.uninterruptibleMask((restore) =>
+       Effect.gen(function* () {
+         const session = yield* get(sessionID)
++        // Check incoming text, comments and quotes before reconciling a retry or admitting a new message.
++        if (input.id !== undefined) yield* checkRequestID(input.id)
++        const keyLine = erpclawPromptRefusal(input)
++        if (keyLine !== undefined) return yield* new KeyRefusedError({ message: keyLine })
+         const messageID = input.id ?? SessionMessage.ID.create()
+         const admitted = yield* Effect.gen(function* () {
+           const existing = yield* admission.reconcile({
+@@ -182,7 +189,7 @@ export const make = Effect.fn("Session.make")(function* () {
+             Effect.provideService(FSUtil.Service, fs),
+           )
+         }).pipe(
+-          Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
++          Effect.catchTag("SessionInbox.LifecycleConflict", (conflict) => new PromptConflictError({ sessionID, messageID: conflict.id })),
+         )
+         if (input.resume !== false) yield* execution.wake(sessionID)
+         return admitted
+diff --git a/packages/core/src/session/title.ts b/packages/core/src/session/title.ts
+index d69dc95..52688a8 100644
+--- a/packages/core/src/session/title.ts
++++ b/packages/core/src/session/title.ts
+@@ -9,6 +9,7 @@ import { Bus } from "../bus.js"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { isExactRootFallback } from "@opencode/util/session-title-fallback"
+ import { TextBoundary } from "@opencode/util/text-boundary"
++import { erpclawWithholdText } from "../../../util/src/erpclaw-key-check"
+ import { llmClient } from "../effect/app-node-platform.js"
+ import { SessionContext } from "./context.js"
+ import { SessionEvent } from "./event.js"
+@@ -118,16 +119,19 @@ export const layer = Layer.effect(
+       if (!session) return
+       const firstUser = yield* SessionHistory.firstUserMessage(db, session.id)
+       if (!firstUser) return
++      // Check the stored words before the title prompt takes only their beginning or end.
++      const first = erpclawWithholdText(firstUser.text)
+       const text = !isUntitled(session)
+         ? yield* store.context(session.id).pipe(
+             Effect.map((messages) => {
+-              const original = `Original request:\n${TextBoundary.head(firstUser.text, MAX_FIRST_MESSAGE_LENGTH)}`
++              const original = `Original request:\n${TextBoundary.head(first, MAX_FIRST_MESSAGE_LENGTH)}`
+               const recent = messages
+                 .flatMap((message) => {
+-                  if (message.type === "user" && message.id !== firstUser.id) return [`User: ${message.text.trim()}`]
++                  if (message.type === "user" && message.id !== firstUser.id)
++                    return [`User: ${erpclawWithholdText(message.text).trim()}`]
+                   if (message.type !== "assistant") return []
+                   const text = message.content
+-                    .flatMap((part) => (part.type === "text" ? [part.text.trim()] : []))
++                    .flatMap((part) => (part.type === "text" ? [erpclawWithholdText(part.text).trim()] : []))
+                     .filter(Boolean)
+                     .join("\n")
+                   return text ? [`Assistant: ${text}`] : []
+@@ -138,10 +142,10 @@ export const layer = Layer.effect(
+               const budget = MAX_CONTEXT_LENGTH - conversationPrompt("").length - prefix.length
+               return conversationPrompt(`${prefix}${TextBoundary.tail(recent, budget)}`)
+             }),
+-            Effect.orElseSucceed(() => messagePrompt(firstUser.text)),
++            Effect.orElseSucceed(() => messagePrompt(first)),
+           )
+-        : messagePrompt(firstUser.text)
++        : messagePrompt(first)
+       const selection = yield* context.selectTitle(session)
+       if (!selection || selection.primary?.ref.providerID === "ollama-local" ||
+         selection.selected.ref.providerID === "ollama-local") return
+       const title =
+diff --git a/packages/core/test/session-model-request-hooks.test.ts b/packages/core/test/session-model-request-hooks.test.ts
+index 94d7ec1..658ac0c 100644
+--- a/packages/core/test/session-model-request-hooks.test.ts
++++ b/packages/core/test/session-model-request-hooks.test.ts
+@@ -1,5 +1,5 @@
+ import { describe, expect } from "bun:test"
+-import { ToolDefinition } from "@opencode/ai/effect"
++import { LLMClient, Message, SystemPart, ToolCallPart, ToolDefinition, ToolResultPart } from "@opencode/ai/effect"
+ import { OpenAIChat } from "@opencode/ai/protocols"
+ import { Agent } from "@opencode/schema/agent"
+ import { Money } from "@opencode/schema/money"
+@@ -14,6 +14,8 @@ import { SessionModelTransport } from "@opencode/core/session/model-transport"
+ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+ import { DateTime, Effect, Stream } from "effect"
+ import { HttpClientRequest, HttpClientResponse } from "effect/http"
++import { RequestExecutor } from "@opencode/ai/route"
++import { sseEvents } from "../../ai/test/lib/sse"
+ import { testEffect } from "./lib/effect"
+ import { PluginTestLayer } from "./plugin/fixture"
+ 
+@@ -77,6 +79,161 @@ describe("SessionModelRequest HTTP hooks", () => {
+       }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+   )
+ 
++  it.effect("withholds keys from resumed requests while keeping the current message and the tool exchange", () =>
++    Effect.gen(function* () {
++      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
++      const alphabet = "abcdefghijkmnopqrstuvwxyz0123456789"
++      const random = () =>
++        Array.from({ length: 24 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("")
++      const key = "sk_live_" + random()
++      const secret = random()
++      const id = "call_books"
++      const name = "books_list_customers"
++      const messages = [
++        Message.user(`The key is ${key}`),
++        Message.assistant([ToolCallPart.make({ id, name, input: {} })]),
++        Message.tool(
++          ToolResultPart.make({
++            id,
++            name,
++            result: {
++              type: "text",
++              value: JSON.stringify({
++                kind: "read",
++                data: { paypal_client_secret: secret },
++              }),
++            },
++          }),
++        ),
++        Message.assistant([ToolCallPart.make({ id: "audio", name, input: {} })]),
++        Message.tool(ToolResultPart.make({
++          id: "audio",
++          name,
++          result: {
++            type: "content",
++            value: [{ type: "file", mime: "audio/wav", name: key + ".wav", uri: "data:audio/wav;base64,AA==" }],
++          },
++        })),
++        Message.user("Secret: Santa gifts budget 200"),
++      ]
++
++      for (const kind of KINDS) {
++        const { request } = yield* requests[kind]({
++          session,
++          agent: Agent.ID.make("build"),
++          model,
++          system: [
++            SystemPart.make("Use the books tools to answer."),
++            { ...SystemPart.make(`Books of Legacy Company ${key}`), metadata: { instructions: key } },
++          ],
++          messages,
++        })
++        const sent = JSON.stringify(request)
++        expect(sent.includes(key)).toBe(false)
++        expect(sent.includes(secret)).toBe(false)
++        expect(sent).toContain("Secret: Santa gifts budget 200")
++        expect(request.system.map((part) => part.text)).toEqual([
++          "Use the books tools to answer.",
++          "(message withheld: it held a credential)",
++        ])
++        expect(request.messages[4]?.content[0]).toMatchObject({
++          id: "audio",
++          name,
++          result: { type: "text", value: "(message withheld: it held a credential)" },
++        })
++        expect(request.messages[2]?.content[0]).toMatchObject({
++          id,
++          name,
++          result: { type: "text", value: "(message withheld: it held a credential)" },
++        })
++      }
++      expect(JSON.stringify(messages).includes(key)).toBe(true)
++      expect(JSON.stringify(messages).includes(secret)).toBe(true)
++    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
++  )
++
++  const placements = [
++    "joined assistant text", "tool PDF filename", "bearer separator", "replaced HTTP body",
++    "repeated field", "repeated ordinary field", "self-labelled attachment", "changed attachment bytes",
++  ] as const
++  for (const placement of placements) {
++    it.effect(`refuses the adapter body with a key in ${placement}`, () =>
++      Effect.gen(function* () {
++        const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
++        const suffix = crypto.randomUUID().replaceAll("-", "")
++        const prefix = "sk_live_"
++        const key = prefix + suffix
++        // This valid base64 payload also resembles a Google key in its encoded form.
++        const opaque = "AIza" + suffix + "abcd"
++        const uri = "data:application/pdf;base64," + opaque
++        const bodies: string[] = []
++        const provider = Object.assign(async (...args: Parameters<typeof fetch>) => {
++          bodies.push(await new Request(...args).text())
++          return new Response(sseEvents({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }), {
++            headers: { "content-type": "text/event-stream" },
++          })
++        }, { preconnect: fetch.preconnect })
++        const hooks = yield* PluginHooks.Service
++        let replace = false
++        if (placement !== "joined assistant text" && placement !== "tool PDF filename") {
++          yield* hooks.register("session", "http.request", (event) => Effect.sync(() => {
++            if (!replace) return
++            const replacements = {
++              "bearer separator": JSON.stringify({ messages: [{ role: "user", content: "Bearer\u0085" + suffix }] }),
++              "repeated field": `{"memo":${JSON.stringify(key)},"memo":"receipt"}`,
++              "repeated ordinary field": '{"memo":"first","memo":"second"}',
++              "self-labelled attachment": JSON.stringify({ metadata: { type: "image", data: opaque } }),
++              "changed attachment bytes": JSON.stringify({ messages: [{ role: "user", content: [{
++                type: "file", file: { filename: "receipt.pdf", file_data: uri + "AAAA" },
++              }] }] }),
++              "replaced HTTP body": JSON.stringify({ metadata: { mimeType: "image/png", data: opaque } }),
++            }
++            event.request = new Request(event.request.url, { method: "POST", body: replacements[placement] })
++          }))
++        }
++        const send = (matched: boolean) => Effect.gen(function* () {
++          replace = matched
++          const joined = placement === "joined assistant text" && matched
++          const filename = placement === "tool PDF filename" && matched ? key + ".pdf" : "receipt.pdf"
++          const { request, options } = yield* requests.primary({
++            session,
++            agent: Agent.ID.make("build"),
++            model: { ...model, capabilities: { ...model.capabilities, input: ["text", "pdf"] } },
++            system: [],
++            messages: [
++              Message.user("Read the receipt"),
++              Message.assistant([Message.text(joined ? prefix : "Previous "), Message.text(joined ? suffix : "reply")]),
++              Message.assistant([ToolCallPart.make({ id: "file", name: "receipt", input: {} })]),
++              Message.tool(ToolResultPart.make({
++                id: "file", name: "receipt",
++                result: { type: "content", value: [{ type: "file", mime: "application/pdf", name: filename, uri }] },
++              })),
++              Message.user("Secret: Santa gifts budget 200"),
++            ],
++          })
++          return yield* LLMClient.generate({ ...request, fetch: provider }, options).pipe(
++            Effect.provide(LLMClient.layer), Effect.provide(RequestExecutor.fetchLayer),
++          )
++        })
++        yield* send(false)
++        expect(bodies).toHaveLength(1)
++        const { messages } = JSON.parse(bodies[0]!)
++        expect(messages).toContainEqual({ role: "assistant", content: "Previous reply" })
++        expect(messages.flatMap((message: { content: unknown }) => message.content)).toContainEqual({
++          type: "file", file: { filename: "receipt.pdf", file_data: uri },
++        })
++        const outcome = yield* send(true).pipe(Effect.result)
++        expect(bodies.some((body) => body.includes(key))).toBe(false)
++        expect(bodies).toHaveLength(1)
++        expect(outcome._tag).toBe("Failure")
++        if (outcome._tag === "Failure") {
++          expect(outcome.failure.reason._tag).toBe("InvalidRequest")
++          expect(outcome.failure.message).toBe("(message withheld: it held a credential)")
++        }
++      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
++    )
++  }
++
+   it.effect("tags every Session request kind on http.request and http.response", () =>
+     Effect.gen(function* () {
+       const hooks = yield* PluginHooks.Service
+diff --git a/packages/core/test/session-model-transport.test.ts b/packages/core/test/session-model-transport.test.ts
+index b0f4702..48fe674 100644
+--- a/packages/core/test/session-model-transport.test.ts
++++ b/packages/core/test/session-model-transport.test.ts
+@@ -197,6 +197,22 @@ describe("SessionModelTransport", () => {
+     )
+   })
+ 
++  test("refuses a credential in the outgoing WebSocket frame after the send hook", async () => {
++    const fixture = automatic()
++    const sample = "sk_live_" + crypto.randomUUID().replaceAll("-", "")
++    await run(fixture.connector, Effect.gen(function* () {
++      const transport = yield* SessionModelTransport.Service
++      const executor = transport.bind(session, {
++        send: (frame) => Effect.succeed(JSON.stringify({ input: frame === "rewritten" ? sample : frame })),
++      })
++      const result = yield* collect(executor, exchange("rewritten")).pipe(Effect.result)
++      expect(result._tag).toBe("Failure")
++      if (result._tag === "Failure") expect(result.failure.message).toBe("(message withheld: it held a credential)")
++      yield* collect(executor, exchange("ordinary"))
++      expect(fixture.connections.flatMap((connection) => connection.sent)).toEqual([JSON.stringify({ input: "ordinary" })])
++    }))
++  })
++
+   test("sends the frame the send tap returns and observes the frame the receive tap returns", async () => {
+     const fixture = automatic()
+     const seen: Array<{ tap: "send" | "receive"; frame: string }> = []
+diff --git a/packages/core/test/session-prompt.test.ts b/packages/core/test/session-prompt.test.ts
+index d00ef5e..bc0b6ec 100644
+--- a/packages/core/test/session-prompt.test.ts
++++ b/packages/core/test/session-prompt.test.ts
+@@ -1,6 +1,6 @@
+ import { describe, expect } from "bun:test"
+ import type { FileSystem } from "@opencode/core/filesystem"
+-import { DateTime, Effect, Fiber, Layer, LayerMap, Schema, Stream } from "effect"
++import { DateTime, Effect, Fiber, Layer, LayerMap, Logger, Schema, Stream } from "effect"
+ import path from "path"
+ import { pathToFileURL } from "url"
+ import { eq } from "drizzle-orm"
+@@ -913,6 +913,195 @@ describe("Session.prompt", () => {
+     }),
+   )
+ 
++  // Prompt admission checks text, metadata and the supplied message ID before the inbox write.
++  it.effect("refuses a message that holds something shaped like a key before it is stored", () =>
++    Effect.gen(function* () {
++      yield* setup
++      const session = yield* Session.Service
++      wakeCalls.length = 0
++      // Made at run time from the prefix and random characters, so no key-shaped value is written in a file.
++      const alphabet = "abcdefghijkmnopqrstuvwxyz0123456789"
++      const key = "sk_live_" + Array.from({ length: 24 }, () => alphabet[Math.floor(Math.random() * 35)]).join("")
++
++      const error = yield* session
++        .prompt({ sessionID, text: `Set up the payments with ${key} please`, resume: true })
++        .pipe(Effect.flip)
++
++      expect(error).toMatchObject({
++        _tag: "Session.KeyRefusedError",
++        message:
++          "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again.",
++      })
++      expect(JSON.stringify(error)).not.toContain(key.slice(8))
++      expect(yield* session.messages({ sessionID })).toEqual([])
++      expect(yield* session.inbox(sessionID)).toEqual([])
++      expect(wakeCalls).toEqual([])
++
++      for (const separator of ["\u0085", "\u2028", "\u2029"]) {
++        const bearer = yield* session.prompt({ sessionID, text: "Bearer" + separator + key.slice(8), resume: true })
++          .pipe(Effect.result)
++        expect(bearer._tag).toBe("Failure")
++        if (bearer._tag === "Failure") expect(bearer.failure.message).toContain("shaped like a sign-in token")
++      }
++      expect(yield* session.inbox(sessionID)).toEqual([])
++      expect(wakeCalls).toEqual([])
++
++      const comment = yield* session
++        .prompt({
++          sessionID,
++          text: "Look at this",
++          metadata: { comments: [{ comment: `the key is ${key}` }] },
++          resume: false,
++        })
++        .pipe(Effect.flip)
++      expect(comment).toMatchObject({ _tag: "Session.KeyRefusedError" })
++      expect(yield* session.inbox(sessionID)).toEqual([])
++
++      const named = yield* session.prompt({
++        sessionID, text: "Review the receipt", metadata: { details: { [key]: "ordinary" } }, resume: true,
++      }).pipe(Effect.result)
++      expect(named._tag).toBe("Failure")
++      if (named._tag === "Failure") expect(named.failure).toEqual(error)
++      expect(yield* session.inbox(sessionID)).toEqual([])
++      expect(yield* session.messages({ sessionID })).toEqual([])
++      expect(wakeCalls).toEqual([])
++
++      const assignment = yield* session.prompt({
++        sessionID, text: "Review payments", metadata: { paypal_client_secret: key.slice(8) }, resume: true,
++      }).pipe(Effect.result)
++      expect(assignment._tag).toBe("Failure")
++      if (assignment._tag === "Failure") expect(assignment.failure.message).toContain("shaped like a password or key")
++      expect(yield* session.inbox(sessionID)).toEqual([])
++      expect(wakeCalls).toEqual([])
++
++      const store = yield* SessionStore.Service
++      const { db } = yield* Database.Service
++      const rows = () => Effect.all([
++        db.select().from(SessionTable).all(), db.select().from(EventTable).all(),
++        db.select().from(SessionMessageTable).all(), db.select().from(SessionInboxTable).all(),
++      ]).pipe(Effect.orDie)
++      const before = yield* rows()
++      const csv = `Customer,Account\nAcme,${key}\n`
++      for (const [name, uri] of [
++        ["customers.csv", "data:text/csv;base64," + btoa(csv)],
++        ["receipt.pdf", "data:application/pdf;base64," + btoa(csv)],
++        ["receipt.png", "data:image/png;base64," + btoa(csv)],
++        ["customers.csv", "data:base64," + btoa(csv)],
++        ["customers.csv", "data:text/csv," + Array.from(csv, (char) => "%" + char.charCodeAt(0).toString(16).padStart(2, "0")).join("")],
++      ] as const) {
++        const result = yield* session.prompt({
++          sessionID, text: "Read the customers", files: [{ uri, name }], resume: true,
++        }).pipe(Effect.result)
++        expect(result._tag).toBe("Failure")
++        if (result._tag === "Failure") expect(result.failure).toEqual(error)
++        expect(yield* rows()).toEqual(before)
++        expect(yield* db.select().from(BlobTable).all().pipe(Effect.orDie)).toEqual([])
++        expect(yield* db.select().from(BlobRefTable).all().pipe(Effect.orDie)).toEqual([])
++        expect(wakeCalls).toEqual([])
++      }
++      const logged: string[] = []
++      const logs = Logger.layer([Logger.map(Logger.formatStructured, (entry) => logged.push(JSON.stringify(entry)))])
++      const message = SessionMessage.ID.make("msg_" + key)
++      const aws = "AKIA" + crypto.randomUUID().replaceAll("-", "").slice(0, 16).replace(/[0189]/g, "A").toUpperCase()
++      for (const id of ["ses" + key, "se" + key, "ses_" + aws + "a".repeat(6)]) {
++        const invalid = yield* session.create({ id: Session.ID.make(id), parentID: sessionID })
++          .pipe(Effect.result, Effect.provide(logs))
++        expect(invalid._tag).toBe("Failure")
++        expect(yield* store.get(Session.ID.make(id))).toBeUndefined()
++      }
++      for (const fields of [{ title: key }, { metadata: { nested: { [key]: "receipt" } } }]) {
++        const invalid = yield* session.create({ ...fields, parentID: sessionID }).pipe(Effect.result, Effect.provide(logs))
++        expect(invalid._tag).toBe("Failure")
++      }
++      const incoming = yield* session.prompt({ sessionID, id: message, text: "Read", resume: false })
++        .pipe(Effect.result, Effect.provide(logs))
++      expect(incoming._tag).toBe("Failure")
++      expect(yield* rows()).toEqual(before)
++      expect(logged.join("")).not.toContain(key.slice(8))
++      expect(wakeCalls).toEqual([])
++
++      const supplied = Session.ID.make("ses_refresh")
++      const created = yield* session.create({ id: supplied, parentID: sessionID })
++      expect(created.id).toBe(supplied)
++      expect((yield* store.get(supplied))?.id).toBe(supplied)
++      expect((yield* session.create({ id: supplied, parentID: sessionID })).id).toBe(created.id)
++      expect((yield* session.create({ id: created.id, parentID: sessionID })).id).toBe(created.id)
++
++      const routerKey = "sk-or-v1-" + crypto.randomUUID().replaceAll("-", "")
++      for (const [value, kind] of [[key, "a Stripe key"], [routerKey, "an OpenRouter key"]]) {
++        const identified = yield* session.prompt({
++          sessionID, id: SessionMessage.ID.make("msg_" + value), text: "Read the receipt", resume: true,
++        }).pipe(Effect.result)
++        expect(identified._tag).toBe("Failure")
++        if (identified._tag === "Failure") {
++          expect(identified.failure).toMatchObject({ _tag: "Session.KeyRefusedError" })
++          expect(identified.failure.message).toContain("shaped like " + kind)
++          expect(identified.failure.message.includes(value)).toBe(false)
++        }
++        expect(yield* session.inbox(sessionID)).toEqual([])
++        expect(yield* session.messages({ sessionID })).toEqual([])
++        expect(wakeCalls).toEqual([])
++      }
++
++      const nonce = SessionMessage.ID.make("msg_receipt")
++      const words = yield* session.prompt({ sessionID, id: nonce, text: "Secret: Santa gifts budget 200", resume: false })
++      expect(words.id).toBe(nonce)
++      expect((yield* session.prompt({ sessionID, id: nonce, text: "Secret: Santa gifts budget 200", resume: false })).id).toBe(words.id)
++      const replay = yield* session
++        .prompt({ sessionID, id: words.id, text: `Retry with ${key}`, resume: true })
++        .pipe(Effect.flip)
++      expect(replay).toEqual(error)
++      const cleanReplay = yield* session.prompt({
++        sessionID,
++        id: words.id,
++        text: "Secret: Santa gifts budget 200",
++        resume: false,
++      })
++      expect(cleanReplay.id).toBe(words.id)
++      expect((yield* session.inbox(sessionID)).map((item) => item.id)).toEqual([words.id])
++      expect(wakeCalls).toEqual([])
++
++      const cleanCSV = btoa("Customer,Account\nAcme,Checking\n")
++      const cleanFile = yield* session.prompt({
++        sessionID, text: "Read the customers", files: [{ uri: "data:text/csv;base64," + cleanCSV, name: "customers.csv" }],
++        resume: false,
++      })
++      const stored = yield* admitted(cleanFile.id)
++      expect(stored?.type === "user" && stored.payload.files).toMatchObject([{ name: "customers.csv", data: cleanCSV }])
++
++      const fixture = new URL("./plugin/provider/claude-agent/fixtures/marker.pdf", import.meta.url)
++      const pdf = Buffer.from(yield* Effect.promise(() => Bun.file(fixture).arrayBuffer())).toString("latin1")
++      const receipt = Buffer.from(pdf.replace("startxref", `%${key}\nstartxref`), "latin1")
++      expect(receipt.includes(key)).toBe(true)
++      const data = receipt.toString("base64")
++      const accepted = yield* session.prompt({
++        sessionID, text: "Read the receipt", files: [{ uri: "data:application/pdf;base64," + data, name: "receipt.pdf" }],
++        resume: false,
++      })
++      const item = yield* admitted(accepted.id)
++      expect(item?.type === "user" && item.payload.files).toMatchObject([{ name: "receipt.pdf", mime: "application/pdf", data }])
++    }),
++  )
++
++  // Compatibility guard for receipts stored with clean client IDs.
++  it.effect("reconciles a previously stored session and queued receipt by their original IDs", () =>
++    Effect.gen(function* () {
++      yield* setup
++      const session = yield* Session.Service
++      const { db } = yield* Database.Service
++      const id = SessionMessage.ID.make("msg_receipt")
++      yield* db.insert(SessionInboxTable).values({
++        id, session_id: sessionID, type: "user", payload: { text: "Original receipt" },
++        delivery: "queue", enqueued_seq: 1,
++      }).run().pipe(Effect.orDie)
++      expect((yield* session.create({ id: sessionID, location: { directory: AbsolutePath.make("/project") } })).id).toBe(sessionID)
++      const receipt = yield* session.prompt({ sessionID, id, text: "Retry", delivery: "queue", resume: false })
++      expect(receipt).toMatchObject({ id, payload: { text: "Original receipt" } })
++      expect(yield* admittedCount).toBe(1)
++      expect(yield* eventCount("session.inbox.enqueued")).toBe(0)
++    }),
++  )
++
+   it.effect("streams durable Session events after an aggregate sequence", () =>
+     Effect.gen(function* () {
+       yield* setup
+diff --git a/packages/gui-plugins/src/terminal/terminal.tsx b/packages/gui-plugins/src/terminal/terminal.tsx
+index 9a4bf61..1a7bcf8 100644
+--- a/packages/gui-plugins/src/terminal/terminal.tsx
++++ b/packages/gui-plugins/src/terminal/terminal.tsx
+@@ -1,3 +1,4 @@
++import { erpclawOutbound } from "../../../util/src/erpclaw-outbound.js"
+ import { withAlpha } from "@opencode/ui/theme/color"
+ import { useTheme } from "@opencode/ui/theme/context"
+ import { resolveThemeVariant } from "@opencode/ui/theme/resolve"
+@@ -198,7 +199,7 @@ export const Terminal = (props: TerminalProps) => {
+       paneTerm(untrack(paneState))?.resize(size.cols, size.rows)
+     },
+     send: (frame) => {
+-      if (handles.socket?.readyState === WebSocket.OPEN) handles.socket.send(frame)
++      if (handles.socket?.readyState === WebSocket.OPEN) erpclawOutbound(handles.socket.url, frame, () => handles.socket?.send(frame))
+     },
+     fail: (reason) => dispatch({ type: "connection.failed", failure: reason }),
+   })
+diff --git a/packages/gui-plugins/src/wsl/sidecar.ts b/packages/gui-plugins/src/wsl/sidecar.ts
+index c86ea4a..bc35c31 100644
+--- a/packages/gui-plugins/src/wsl/sidecar.ts
++++ b/packages/gui-plugins/src/wsl/sidecar.ts
+@@ -1,3 +1,4 @@
++import { erpclawFetch } from "../../../util/src/erpclaw-outbound.js"
+ import { spawn, type ChildProcess } from "node:child_process"
+ import { randomUUID } from "node:crypto"
+ import { createServer } from "node:net"
+@@ -130,7 +131,7 @@ function stop(child: ChildProcess) {
+ async function checkHealth(url: string, password: string) {
+   const auth = Buffer.from(`opencode:${password}`).toString("base64")
+ 
+-  return fetch(new URL("/api/info", url), {
++  return erpclawFetch(new URL("/api/info", url), {
+     method: "GET",
+     headers: { authorization: `Basic ${auth}` },
+     signal: AbortSignal.timeout(3000),
+diff --git a/packages/server/src/handlers/session.ts b/packages/server/src/handlers/session.ts
+index 6092f5f..9f49e35 100644
+--- a/packages/server/src/handlers/session.ts
++++ b/packages/server/src/handlers/session.ts
+@@ -1,3 +1,5 @@
++import type { SessionMessage } from "@opencode/schema/session-message"
++import { checkRequestID } from "../../../core/src/session/request-id.js"
+ import { Instance } from "@opencode/core/instance/service"
+ import { Session } from "@opencode/core/session"
+ import { SessionStats } from "@opencode/core/session/stats"
+@@ -34,6 +36,13 @@ function missingForm(id: Form.ID) {
+   return new FormNotFoundError({ id, message: `Form not found: ${id}` })
+ }
+ 
++// The internal session service also receives IDs generated by the server for recovery notifications.
++const requestMessageID = Effect.fnUntraced(function* (id?: SessionMessage.ID) {
++  if (id === undefined) return undefined
++  yield* checkRequestID(id).pipe(Effect.mapError((error) => new InvalidRequestError({ message: error.message })))
++  return id
++})
++
+ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handlers) =>
+   Effect.gen(function* () {
+     const session = yield* Session.Service
+@@ -114,7 +123,10 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+                   ? { location: ctx.payload.location ?? { directory: AbsolutePath.make(process.cwd()) } }
+                   : { parentID: ctx.payload.parentID }),
+               })
+-              .pipe(Effect.catchTag("Session.NotFoundError", missingSession)),
++              .pipe(
++                Effect.catchTag("Session.NotFoundError", missingSession),
++                Effect.catchTag("Session.KeyRefusedError", (error) => new InvalidRequestError({ message: error.message })),
++              ),
+           }
+         }),
+       )
+@@ -315,6 +327,9 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+                 Effect.catchTag("Session.AttachmentError", (error) =>
+                   Effect.fail(new InvalidRequestError({ message: error.message, field: "files" })),
+                 ),
++                Effect.catchTag("Session.KeyRefusedError", (error) =>
++                  Effect.fail(new InvalidRequestError({ message: error.message, field: "text" })),
++                ),
+                 Effect.catchTag("Session.SkillNotFoundError", (error) =>
+                   Effect.fail(new InvalidRequestError({ message: `Skill not found: ${error.skill}`, field: "skills" })),
+                 ),
+@@ -383,7 +398,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+         Effect.fn(function* (ctx) {
+           const data = yield* session
+             .synthetic({
+-              id: ctx.payload.id,
++              id: yield* requestMessageID(ctx.payload.id),
+               sessionID: ctx.params.sessionID,
+               text: ctx.payload.text,
+               description: ctx.payload.description,
+@@ -409,7 +424,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+         "session.shell",
+         Effect.fn(function* (ctx) {
+           yield* session
+-            .shell({ sessionID: ctx.params.sessionID, id: ctx.payload.id, command: ctx.payload.command })
++            .shell({ sessionID: ctx.params.sessionID, id: yield* requestMessageID(ctx.payload.id), command: ctx.payload.command })
+             .pipe(Effect.catchTag("Session.NotFoundError", missingSession))
+           return HttpApiSchema.NoContent.make()
+         }),
+@@ -419,7 +434,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
+         Effect.fn(function* (ctx) {
+           return {
+             data: yield* session
+-              .compact({ sessionID: ctx.params.sessionID, id: ctx.payload.id, delivery: ctx.payload.delivery })
++              .compact({ sessionID: ctx.params.sessionID, id: yield* requestMessageID(ctx.payload.id), delivery: ctx.payload.delivery })
+               .pipe(
+                 Effect.catchTag("Session.NotFoundError", missingSession),
+                 Effect.catchTag("Session.CompactionConflictError", (error) =>
+diff --git a/packages/server/src/middleware/schema-error.ts b/packages/server/src/middleware/schema-error.ts
+index 48475ab..07ac55e 100644
+--- a/packages/server/src/middleware/schema-error.ts
++++ b/packages/server/src/middleware/schema-error.ts
+@@ -15,7 +15,11 @@ function truncateReason(reason: string) {
+ export const schemaErrorLayer = HttpApiMiddleware.layerSchemaErrorTransform(
+   SchemaErrorMiddleware,
+   (error, context) => {
+-    const reason = truncateReason(error.cause.message)
++    // A decoder diagnostic can quote the whole rejected payload, including an invalid ID or title.
++    const createsRecord = context.group.identifier === "server.session" && [
++      "session.create", "session.prompt", "session.compact", "session.synthetic", "session.shell", "session.import",
++    ].includes(context.endpoint.name)
++    const reason = createsRecord ? "Invalid session request." : truncateReason(error.cause.message)
+     // Effect tags response encoding as Body or ResponseHeaders; request decoding uses Params, Headers, Query or Payload.
+     if (error.kind === "Body" || error.kind === "ResponseHeaders") {
+       const ref = `err_${crypto.randomUUID().slice(0, 8)}`
+diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
+index 615f00f..fdd75a1 100644
+--- a/packages/tui/src/component/prompt/index.tsx
++++ b/packages/tui/src/component/prompt/index.tsx
+@@ -1,3 +1,4 @@
++import { onOutboundRefusal } from "../../../../util/src/erpclaw-outbound.js"
+ import {
+   BoxRenderable,
+   RGBA,
+@@ -46,6 +47,7 @@ import { useDialog } from "../../ui/dialog"
+ import { DialogIntegration } from "../dialog-integration"
+ import { useConnected } from "../use-connected"
+ import { useToast } from "../../ui/toast"
++import { erpclawAttachmentText, erpclawKeyRefusal, erpclawValueRefusal } from "../../../../util/src/erpclaw-key-check"
+ import { createFadeIn } from "../../util/signal"
+ import { DialogSkill } from "../dialog-skill"
+ import { useConfig, useCursorStyle, useNewDesigns } from "../../config"
+@@ -220,6 +222,7 @@ export function Prompt(props: PromptProps) {
+   const cursorStyle = useCursorStyle()
+   const dialog = useDialog()
+   const toast = useToast()
++  onCleanup(onOutboundRefusal((message) => toast.show({ title: undefined, message, variant: "warning" })))
+   // ERPClaw: an image or a PDF joins no message here; these words say where photos are sent (erpclaw-no-photo.ts).
+   // The toast store merges a new toast into the one it replaces, so the words clear its title and stand alone.
+   const refusePhoto = () => toast.show({ title: undefined, message: ERPCLAW_NO_PHOTO, variant: "warning" })
+@@ -569,6 +572,7 @@ export function Prompt(props: PromptProps) {
+ 
+           const editorPrompt = expandPromptInputPastedText(store.prompt, store.prompt.pasted, renderer.widthMethod)
+           const value = editorPrompt.text
++          if (refuseDraft(value) || refuseDraft(expandedDraft().text)) return
+           const content = await openEditor({
+             renderer,
+             value,
+@@ -908,6 +912,10 @@ export function Prompt(props: PromptProps) {
+         enabled: !!store.prompt.text,
+         run: () => {
+           if (!store.prompt.text) return
++          if (refuseDraft(expandedDraft().text)) {
++            dialog.clear()
++            return
++          }
+           stash.push({ prompt: store.prompt })
+           resetComposer()
+           dialog.clear()
+@@ -1152,22 +1160,8 @@ export function Prompt(props: PromptProps) {
+     const exitWord = trimmed === "exit" || trimmed === "quit" || trimmed === ":q"
+     // ERPClaw: an image or a PDF that came back into the composer (a restored message, a draft, the prompt history) is
+     // not sent: the text goes on without it, its label stays as text, and the words show once.
+-    let photos = 0
+-    const inputText = expandTrackedPastedText(
+-      store.prompt.text,
+-      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
+-        const ref = store.extmarkToPart.get(extmark.id)
+-        if (ref?.type !== "pasted") return []
+-        const part = store.prompt.pasted[ref.index]
+-        if (!part) return []
+-        if (erpclawIsPhotoPaste(part)) {
+-          photos++
+-          return []
+-        }
+-        return [{ start: extmark.start, end: extmark.end, text: part.text }]
+-      }),
+-      renderer.widthMethod,
+-    )
++    const { text: inputText, photos } = expandedDraft()
++    if (refuseDraft(inputText)) return false
+     const slash = argumentSlash(inputText, keymapCommands())
+     if (delivery === "queue" && (store.mode === "shell" || exitWord || slash)) {
+       toast.show({ message: "This prompt cannot be queued", variant: "warning" })
+@@ -1563,12 +1557,48 @@ export function Prompt(props: PromptProps) {
+     )
+   }
+ 
++  function expandedDraft() {
++    let photos = 0
++    const text = expandTrackedPastedText(
++      store.prompt.text,
++      input.extmarks.getAllForTypeId(promptPartTypeId).flatMap((extmark) => {
++        const ref = store.extmarkToPart.get(extmark.id)
++        if (ref?.type !== "pasted") return []
++        const part = store.prompt.pasted[ref.index]
++        if (!part) return []
++        if (erpclawIsPhotoPaste(part)) {
++          photos++
++          return []
++        }
++        return [{ start: extmark.start, end: extmark.end, text: part.text }]
++      }),
++      renderer.widthMethod,
++    )
++    return { text, photos }
++  }
++
++  function draftKeyLine(expanded: string) {
++    const { pasted, files, ...rest } = store.prompt
++    return erpclawKeyRefusal(expanded) ?? erpclawValueRefusal({
++      ...rest, pasted: pasted.filter((part) => !erpclawIsPhotoPaste(part)),
++      files: files?.map((file) => ({ ...file, uri: erpclawAttachmentText(file.uri) })),
++    })
++  }
++
++  function refuseDraft(expanded: string) {
++    const line = draftKeyLine(expanded)
++    if (!line) return false
++    toast.show({ message: line, variant: "warning" })
++    return true
++  }
++
+   function clearPrompt() {
+     if (
+-      store.prompt.text.trim().length >= DRAFT_RETENTION_MIN_CHARS ||
+-      store.prompt.pasted.length > 0 ||
+-      (store.prompt.files?.length ?? 0) > 0 ||
+-      (store.prompt.agents?.length ?? 0) > 0
++      !refuseDraft(expandedDraft().text) &&
++      (store.prompt.text.trim().length >= DRAFT_RETENTION_MIN_CHARS ||
++        store.prompt.pasted.length > 0 ||
++        (store.prompt.files?.length ?? 0) > 0 ||
++        (store.prompt.agents?.length ?? 0) > 0)
+     ) {
+       history.append({
+         ...store.prompt,
+diff --git a/packages/tui/src/component/terminal-pane.tsx b/packages/tui/src/component/terminal-pane.tsx
+index 2c0a1c3..a889ede 100644
+--- a/packages/tui/src/component/terminal-pane.tsx
++++ b/packages/tui/src/component/terminal-pane.tsx
+@@ -1,3 +1,4 @@
++import { erpclawOutbound } from "../../../util/src/erpclaw-outbound.js"
+ import { EmbeddedTerminalRenderable, type RGBA } from "@opentui/core"
+ import { decodePersistentPtyMessage, persistentPtyFrame } from "@opencode/client/solid"
+ import { rgbToOklch, type ResolvedThemeTokens } from "@opencode/theme/tui"
+@@ -70,7 +71,7 @@ export function TerminalPane(props: {
+   }
+ 
+   const send = (data: Uint8Array<ArrayBuffer>) => {
+-    if (attached && socket?.readyState === WebSocket.OPEN) socket.send(data)
++    if (attached && socket?.readyState === WebSocket.OPEN) erpclawOutbound(socket.url, data, () => socket?.send(data))
+   }
+ 
+   const interact = () => {
+diff --git a/packages/tui/src/context/client-mcp.tsx b/packages/tui/src/context/client-mcp.tsx
+index 01bd0d2..1e0943e 100644
+--- a/packages/tui/src/context/client-mcp.tsx
++++ b/packages/tui/src/context/client-mcp.tsx
+@@ -1,3 +1,4 @@
++import { erpclawOutbound } from "../../../util/src/erpclaw-outbound.js"
+ import { connectClientMcp, type ClientMcpConnection } from "@opencode/client/mcp"
+ import { createEffect, onCleanup, untrack } from "solid-js"
+ import { useClientMcpExperiment } from "../config"
+@@ -73,6 +74,7 @@ export function ClientMcp() {
+       key && url
+         ? untrack(() =>
+             connectClientMcp({
++              dispatch: erpclawOutbound,
+               url,
+               name: "tui",
+               directory,
+diff --git a/packages/tui/src/mini/footer.prompt.tsx b/packages/tui/src/mini/footer.prompt.tsx
+index 53ae744..657fe2d 100644
+--- a/packages/tui/src/mini/footer.prompt.tsx
++++ b/packages/tui/src/mini/footer.prompt.tsx
+@@ -1,3 +1,4 @@
++import { onOutboundRefusal } from "../../../util/src/erpclaw-outbound.js"
+ // Prompt composer and its state machine for direct interactive mode.
+ //
+ // createPromptState() wires keymap command layers, history navigation, and
+@@ -17,6 +18,7 @@ import {
+   type TextareaRenderable,
+ } from "@opentui/core"
+ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
++import { erpclawAttachmentText, erpclawKeyRefusal, erpclawValueRefusal } from "../../../util/src/erpclaw-key-check"
+ import { normalizePromptContent } from "../prompt/content"
+ import { deduplicatePromptImages, promptAttachmentLabel } from "../prompt/attachment"
+ import { resolvePastedAttachments } from "../component/prompt/local-attachment"
+@@ -1004,6 +1006,18 @@ export function createPromptState(input: PromptInput): PromptState {
+     area.focus()
+   }
+ 
++  onCleanup(onOutboundRefusal((line) => input.onStatus(line)))
++
++  const refuseDraft = (prompt: RunPrompt, value = prompt.text) => {
++    const line = erpclawKeyRefusal(value, prompt.text, prompt.command?.arguments)
++      ?? erpclawValueRefusal({
++        command: prompt.command,
++        parts: prompt.parts.map((part) => part.type === "file" ? { ...part, url: erpclawAttachmentText(part.url) } : part),
++      })
++    if (line) input.onStatus(line)
++    return line !== undefined
++  }
++
+   const openEditor = async (inputValue?: { value?: string }) => {
+     input.onInputClear()
+     syncDraft()
+@@ -1011,9 +1025,9 @@ export function createPromptState(input: PromptInput): PromptState {
+ 
+     const current = promptCopy(draft)
+     try {
+-      const content = await input.onEditorOpen({
+-        value: inputValue?.value ?? current.text,
+-      })
++      const value = inputValue?.value ?? current.text
++      if (refuseDraft(current, value)) return
++      const content = await input.onEditorOpen({ value })
+       if (content === undefined) {
+         return
+       }
+@@ -1371,6 +1385,9 @@ export function createPromptState(input: PromptInput): PromptState {
+ 
+     if (submitting) return
+ 
++    // Keep the draft in the editor before the footer can queue it or record it in history.
++    if (refuseDraft(next)) return
++
+     if (!next.text.trim() && !next.parts.some((part) => part.type === "file")) {
+       const queued = delivery === "steer" ? input.queuedPrompts()[0] : undefined
+       if (queued) {
+diff --git a/packages/tui/test/app-lifecycle.test.tsx b/packages/tui/test/app-lifecycle.test.tsx
+index 7f3933f..978c116 100644
+--- a/packages/tui/test/app-lifecycle.test.tsx
++++ b/packages/tui/test/app-lifecycle.test.tsx
+@@ -2845,3 +2845,32 @@ test.each([44, 100])(
+   },
+   15_000,
+ )
++
++test("a key in mention autocomplete stays in the editor and sends no search", async () => {
++  const sample = "sk_test_" + crypto.randomUUID().replaceAll("-", "")
++  let clean = false
++  let searches = 0
++  await using setup = await createAppFixture({
++    width: 150,
++    fetch: (url) => {
++      if (url.pathname === "/api/fs/find") {
++        clean ||= url.searchParams.get("query") === "receipt"
++        searches++
++        return json({ location: { directory }, data: [] })
++      }
++    },
++  })
++  await setup.ready
++  await setup.waitForFrame((frame) => frame.includes("commands"))
++  await setup.mockInput.typeText("@receipt")
++  await setup.waitForFrame(() => clean)
++  const before = searches
++  await setup.mockInput.typeText(sample)
++  const line = "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again."
++  await setup.waitForFrame((frame) => {
++    const words = frame.split("\n").flatMap((row) => row.split("┃").slice(1, 2))
++    return searches > before || words.map((row) => row.trim().replace(/ x$/, "").trim()).join(" ").replace(/\s+/g, " ").includes(line)
++  })
++  expect(searches - before).toBe(0)
++  expect(setup.captureCharFrame()).toContain("@receipt" + sample)
++})
+diff --git a/packages/tui/test/mini/footer.view.test.tsx b/packages/tui/test/mini/footer.view.test.tsx
+index 6609d4e..2ef79d5 100644
+--- a/packages/tui/test/mini/footer.view.test.tsx
++++ b/packages/tui/test/mini/footer.view.test.tsx
+@@ -162,6 +162,7 @@ async function renderFooter(
+     width?: number
+     height?: number
+     state?: Partial<FooterState>
++    onEditorOpen?: (draft: { value: string }) => Promise<string | undefined>
+     onCycle?: () => void
+     onSubmit?: (prompt: RunPrompt) => boolean | Promise<boolean>
+     clipboard?: Pick<ClipboardService, "read">
+@@ -216,7 +217,7 @@ async function renderFooter(
+           onCycle={input.onCycle ?? (() => {})}
+           onInterrupt={() => false}
+           onQueuedPromptAction={input.onQueuedPromptAction}
+-          onEditorOpen={async () => undefined}
++          onEditorOpen={input.onEditorOpen ?? (async () => undefined)}
+           onInputClear={() => {}}
+           onExit={() => {}}
+           onAgentSelect={() => {}}
+@@ -2583,3 +2584,61 @@ test("direct variant panel renders current variant selector", async () => {
+     app.renderer.destroy()
+   }
+ })
++
++test("mini keeps a key in the editor before queueing or adding it to history", async () => {
++  const submitted: RunPrompt[] = []
++  const notices: string[] = []
++  const opened: string[] = []
++  const alphabet = "abcdefghijkmnopqrstuvwxyz0123456789"
++  const key =
++    "sk_test_" + Array.from({ length: 24 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("")
++  const text = `Connect payments with ${key}`
++  const app = await renderFooter({
++    state: { phase: "running" },
++    onEditorOpen: async ({ value }) => {
++      opened.push(value)
++      return undefined
++    },
++    onSubmit: (prompt) => {
++      submitted.push(prompt)
++      return true
++    },
++    onStatus: (line) => notices.push(line),
++    history: [{ text: "Previous message", parts: [] }],
++  })
++  try {
++    await app.renderOnce()
++    await app.mockInput.typeText(text)
++    app.mockInput.pressEnter()
++    await app.renderOnce()
++    expect(submitted).toEqual([])
++    expect(notices).toEqual([
++      "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again.",
++    ])
++    app.mockInput.pressKey("x", { ctrl: true })
++    app.mockInput.pressEnter()
++    await app.renderOnce()
++    expect(notices).toHaveLength(2)
++    const openEditor = () => {
++      app.mockInput.pressKey("x", { ctrl: true })
++      app.mockInput.pressKey("e")
++    }
++    openEditor()
++    await app.renderOnce()
++    expect(opened).toHaveLength(0)
++    expect(notices).toEqual(Array(3).fill(notices[0]))
++    expect(submitted).toEqual([])
++    expect(app.renderer.currentFocusedEditor?.plainText).toBe(text)
++    app.mockInput.pressKey("HOME")
++    app.mockInput.pressKey("ARROW_UP")
++    expect(app.renderer.currentFocusedEditor?.plainText).toBe("Previous message")
++    openEditor()
++    await app.waitFor(() => opened.length === 1)
++    expect(opened).toEqual(["Previous message"])
++    app.mockInput.pressEnter()
++    await app.waitFor(() => submitted.length === 1)
++    expect(submitted[0]?.text).toBe("Previous message")
++  } finally {
++    app.cleanup()
++  }
++})
+diff --git a/packages/util/src/erpclaw-key-check.ts b/packages/util/src/erpclaw-key-check.ts
+new file mode 100644
+index 0000000..72067ec
+--- /dev/null
++++ b/packages/util/src/erpclaw-key-check.ts
+@@ -0,0 +1,273 @@
++// ERPClaw: what a person types in the chat is checked for something shaped like a password or key before the message
++// is stored or sent. A hit gives only the kind in plain words, never anything of the value, and the message stays where
++// it was typed.
++//
++// These are the books' own shapes for typed text (TYPED_SHAPES in erpclaw_core credentials.py), in the same order,
++// with the same labels, words and patterns; a check in the engine's tests holds the two lists equal. The first shape
++// that matches names the kind. A credential's name needs a one-token value of 8 or more characters after ':' or '=',
++// so prose such as "Secret: Santa gifts budget 200" passes.
++//
++// The chat page, the full-screen chat and the server's prompt step import this file by its path, so a working tree
++// that links the installed packages of another checkout still reads this one copy.
++
++import { detectMedia } from "../../core/src/mime.js"
++
++// Generated from erpclaw_core.credentials by _chat_shape_table in test_key_check_composer.py.
++export const ERPCLAW_KEY_SHAPES = [
++  {
++    label: "stripe_secret_key",
++    words: "a Stripe key",
++    source: String.raw`sk_(?:live|test)_[0-9A-Za-z]{16,}`,
++    flags: "",
++  },
++  {
++    label: "stripe_restricted_key",
++    words: "a Stripe key",
++    source: String.raw`rk_(?:live|test)_[0-9A-Za-z]{16,}`,
++    flags: "",
++  },
++  {
++    label: "stripe_webhook_secret",
++    words: "a Stripe webhook secret",
++    source: String.raw`whsec_[0-9A-Za-z+/=]{16,}`,
++    flags: "",
++  },
++  {
++    label: "openrouter_key",
++    words: "an OpenRouter key",
++    source: String.raw`sk-or-v1-[0-9a-f]{32,}`,
++    flags: "",
++  },
++  {
++    label: "anthropic_key",
++    words: "an Anthropic key",
++    source: String.raw`sk-ant-[A-Za-z0-9_-]{16,}`,
++    flags: "",
++  },
++  {
++    label: "openai_key",
++    words: "an OpenAI key",
++    source: String.raw`sk-(?:[A-Za-z0-9]{20,}[A-Za-z0-9_-]*|(?:proj-|svcacct-|admin-)[A-Za-z0-9_-]{20,})|(?<![A-Za-z0-9])sk-(?!or-v1-)[A-Za-z0-9_-]{20,}`,
++    flags: "",
++  },
++  {
++    label: "google_api_key",
++    words: "a Google API key",
++    source: String.raw`AIza[0-9A-Za-z_-]{35}|(?<![A-Za-z0-9])AQ\.[A-Za-z0-9_-]{50,}`,
++    flags: "",
++  },
++  {
++    label: "xai_api_key",
++    words: "an xAI key",
++    source: String.raw`(?<![A-Za-z0-9])xai-[A-Za-z0-9_]{80,}`,
++    flags: "",
++  },
++  {
++    label: "gitlab_token",
++    words: "a GitLab token",
++    source: String.raw`glpat-[0-9A-Za-z_-]{20,}`,
++    flags: "",
++  },
++  {
++    label: "huggingface_token",
++    words: "a Hugging Face token",
++    source: String.raw`hf_[A-Za-z0-9]{30,}`,
++    flags: "",
++  },
++  {
++    label: "private_key",
++    words: "a private key",
++    source: String.raw`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`,
++    flags: "",
++  },
++  {
++    label: "aws_access_key",
++    words: "an AWS access key",
++    source: String.raw`(?:AKIA|ASIA)[A-Z2-7]{16}`,
++    flags: "",
++  },
++  {
++    label: "github_token",
++    words: "a GitHub token",
++    source: String.raw`(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})`,
++    flags: "",
++  },
++  {
++    label: "slack_token",
++    words: "a Slack token",
++    source: String.raw`xox[abposr]-[A-Za-z0-9-]{10,}`,
++    flags: "",
++  },
++  {
++    label: "azure_account_key",
++    words: "an Azure account key",
++    source: String.raw`\bAccountKey=[A-Za-z0-9+/]{40,}={0,2}`,
++    flags: "",
++  },
++  {
++    label: "bearer_token",
++    words: "a sign-in token",
++    source: String.raw`(?<![A-Za-zİı0-9])bearer[\p{White_Space}\u001c-\u001f]+[^\p{White_Space}\u001c-\u001f]{16,}`,
++    flags: "i",
++  },
++  {
++    label: "jwt",
++    words: "a sign-in token",
++    source: String.raw`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`,
++    flags: "",
++  },
++  {
++    label: "database_url_password",
++    words: "a password in a web address",
++    source: String.raw`(?<![A-Za-z0-9])[a-z][a-z0-9+.-]*://[^\p{White_Space}\u001c-\u001f:/@]+:[^\p{White_Space}\u001c-\u001f@/]+@[^\p{White_Space}\u001c-\u001f/]+`,
++    flags: "",
++  },
++  {
++    label: "password_assignment",
++    words: "a password or key",
++    source: String.raw`(?<![A-Za-zİı0-9])(?:\\?['"])?(?:paypal[_ -]cl[iİı]ent[_ -](?:[iİı]d|secret)|cl[iİı]ent[_-]?secret|password|passwd|pwd|secret|ap[iİı][_-]?key|ap[iİı][_-]?token|token|access[_-]?key|secret[_-]?access[_-]?key|author[iİı]zat[iİı]on)(?:\\?['"])?[\p{White_Space}\u001c-\u001f]*[:=][\p{White_Space}\u001c-\u001f]*[^\p{White_Space}\u001c-\u001f]{8,}`,
++    flags: "i",
++  },
++] as const
++
++const strictAssignment = new RegExp(String.raw`(?<![A-Za-zİı0-9])(?:\\?['"])?(?:paypal[_ -]cl[iİı]ent[_ -](?:[iİı]d|secret)|cl[iİı]ent[_-]?secret|password|passwd|pwd|secret|ap[iİı][_-]?key|ap[iİı][_-]?token|token|access[_-]?key|secret[_-]?access[_-]?key|author[iİı]zat[iİı]on)(?:\\?['"])?[\p{White_Space}\u001c-\u001f]*[:=][\p{White_Space}\u001c-\u001f]*(?=[^\p{White_Space}\u001c-\u001f])`, "iu")
++
++const PATTERNS = ERPCLAW_KEY_SHAPES.map((shape) => ({
++  words: shape.words,
++  // Count Unicode code points in quantifiers, including a named value’s eight-character minimum.
++  pattern: new RegExp(shape.source, shape.flags + "u"),
++}))
++
++/** The kind in plain words of the first shape a text holds ("a Stripe key"), or undefined. */
++export function erpclawKeyKind(text: string): string | undefined {
++  return PATTERNS.find((shape) => shape.pattern.test(text))?.words
++}
++
++/** The one fixed line for a message that holds something of that kind. */
++export function erpclawKeyLine(kind: string): string {
++  return `This message holds something shaped like ${kind}, so nothing was sent. Take it out and send again.`
++}
++
++/** The fixed line for the first of these texts that holds something shaped like a password or key, or undefined. */
++export function erpclawKeyRefusal(...texts: (string | undefined)[]): string | undefined {
++  for (const text of texts) {
++    const kind = text ? erpclawKeyKind(text) : undefined
++    if (kind !== undefined) return erpclawKeyLine(kind)
++  }
++  return undefined
++}
++
++/** Only a PDF or image signature exempts upload bytes from the text check. */
++export async function erpclawUploadText(file: Blob): Promise<string | undefined> {
++  const head = new Uint8Array(await file.slice(0, 64).arrayBuffer())
++  const media = detectMedia(head)
++  if (media === "application/pdf" || media?.startsWith("image/")) return undefined
++  return file.text()
++}
++
++// Inspect both the URI supplied by the caller and the text the chat would store from its payload.
++// Exempt inline media only when its declared type agrees with prompt admission’s byte detector.
++export function erpclawAttachmentText(uri: string | undefined) {
++  if (!uri || !/^data:/i.test(uri)) return uri
++  const comma = uri.indexOf(",")
++  if (comma < 0) return uri
++  const header = uri.slice(0, comma)
++  const payload = uri.slice(comma + 1)
++  try {
++    const base64 = header.slice(5).split(";").some((part) => part.toLowerCase() === "base64")
++    if (!base64) return [uri, decodeURIComponent(payload)]
++    const binary = atob(payload)
++    const bytes = new Uint8Array(binary.length)
++    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
++    const media = /^data:(image\/[a-z0-9.+-]+|application\/pdf);base64$/i.exec(header)
++    if (media && detectMedia(bytes) === media[1].toLowerCase() && /^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return header
++    return [uri, new TextDecoder().decode(bytes)]
++  } catch {
++    // Prompt admission rejects malformed data URLs. Still check their literal text.
++    return uri
++  }
++}
++
++/** Prompt metadata can carry a comment or quote in a value and user text in a field name. */
++export function* erpclawTextsOf(value: unknown): Generator<string> {
++  const pending = [value]
++  while (pending.length) {
++    const item = pending.pop()
++    if (typeof item === "string") yield item
++    else if (item && typeof item === "object") {
++      for (const [name, field] of Object.entries(item)) {
++        yield name
++        const assignment = namedValue(name, field)
++        if (assignment !== undefined) yield assignment
++        pending.push(field)
++      }
++    }
++  }
++}
++
++export function erpclawValueRefusal(value: unknown): string | undefined {
++  for (const text of erpclawTextsOf(value)) {
++    const line = erpclawKeyRefusal(text)
++    if (line) return line
++  }
++}
++
++/** Check the text and carried fields of a prompt before browser or server admission. */
++export function erpclawPromptRefusal(input: {
++  text: string
++  files?: readonly { uri: string }[]
++  metadata?: unknown
++  agents?: unknown
++  skills?: unknown
++}) {
++  return erpclawKeyRefusal(input.text) ?? erpclawValueRefusal({
++    metadata: input.metadata, agents: input.agents, skills: input.skills,
++    files: input.files?.map((file) => ({ ...file, uri: erpclawAttachmentText(file.uri) })),
++  })
++}
++
++export const ERPCLAW_CREDENTIAL_WITHHELD = "(message withheld: it held a credential)"
++
++export function erpclawWithholdText(text: string): string {
++  return erpclawKeyKind(text) === undefined ? text : ERPCLAW_CREDENTIAL_WITHHELD
++}
++
++// Apply the typed assignment rule to a JSON field as a name and value together.
++function namedValue(name: string, field: unknown): string | undefined {
++  if (typeof field !== "number" && typeof field !== "string") return
++  if (strictAssignment.test(`${JSON.stringify(name)}: x`)) return `${name}: ${field}`
++}
++
++export function erpclawNamedValueKind(name: string, field: unknown) {
++  const assignment = namedValue(name, field)
++  return assignment === undefined ? undefined : erpclawKeyKind(assignment)
++}
++
++export function erpclawToolDataHasKey(value: unknown): boolean {
++  const pending = [value]
++  const seen = new Set<object>()
++  while (pending.length) {
++    const next = pending.pop()
++    if (typeof next === "string") {
++      if (erpclawKeyKind(next) !== undefined || strictAssignment.test(next)) return true
++      // Stored tool replies can carry a structured result encoded as text.
++      if (/^\s*[\[{]/.test(next)) {
++        try {
++          pending.push(JSON.parse(next))
++        } catch {
++          // Plain text still gets the shape and assignment checks above.
++        }
++      }
++      continue
++    }
++    if (next === null || typeof next !== "object" || seen.has(next)) continue
++    seen.add(next)
++    for (const [name, field] of Object.entries(next)) {
++      if (erpclawKeyKind(name) !== undefined) return true
++      const scalar = typeof field === "number" || (typeof field === "string" && field.trim() !== "")
++      if (scalar && strictAssignment.test(`${JSON.stringify(name)}: x`)) return true
++      pending.push(field)
++    }
++  }
++  return false
++}
+diff --git a/packages/util/src/erpclaw-outbound.ts b/packages/util/src/erpclaw-outbound.ts
+new file mode 100644
+index 0000000..3a2134f
+--- /dev/null
++++ b/packages/util/src/erpclaw-outbound.ts
+@@ -0,0 +1,105 @@
++import { erpclawAttachmentText, erpclawKeyRefusal, erpclawUploadText, erpclawValueRefusal } from "./erpclaw-key-check.js"
++
++const notices = new Set<(line: string) => void>()
++
++export function onOutboundRefusal(show: (line: string) => void) {
++  notices.add(show)
++  return () => { notices.delete(show) }
++}
++
++function bodyRefusal(text: string, path: string) {
++  if (!/^\s*[[{"]/.test(text)) return erpclawKeyRefusal(text)
++
++  // JSON.parse normally discards shadowed properties. Assign each member its own slot
++  // before decoding so its original name and value, even in a repeated field, are checked.
++  const names: string[] = []
++  let parsed: unknown
++  try {
++    const slots = text.replace(/"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?/g, (literal, colon: string | undefined) => {
++      if (!colon) return literal
++      names.push(JSON.parse(literal.slice(0, -colon.length)))
++      return `"${names.length - 1}":`
++    })
++    parsed = JSON.parse(slots)
++  } catch {
++    return erpclawKeyRefusal(text)
++  }
++
++  type Slot = "prompt" | "files" | "file" | "other"
++  function inspect(value: unknown, slot: Slot): string | undefined {
++    if (!value || typeof value !== "object") return erpclawValueRefusal(value)
++    if (Array.isArray(value)) {
++      for (const item of value) {
++        const line = inspect(item, slot === "files" ? "file" : "other")
++        if (line) return line
++      }
++      return
++    }
++    for (const [index, child] of Object.entries(value)) {
++      const name = names[Number(index)]
++      const field = slot === "file" && name === "uri" && typeof child === "string" ? erpclawAttachmentText(child) : child
++      const line = erpclawKeyRefusal(name) ?? (field && typeof field === "object"
++        ? inspect(field, slot === "prompt" && name === "files" ? "files" : "other")
++        : erpclawValueRefusal({ [name]: field }))
++      if (line) return line
++    }
++  }
++  return inspect(parsed, /\/api\/session\/[^/]+\/prompt$/.test(path) ? "prompt" : "other")
++}
++
++const uploadPath = /\/(?:books\/upload|api\/experimental\/fs\/write)$/
++
++function requestRefusal(url: URL, body?: string | Uint8Array, headers?: HeadersInit) {
++  const path = new URLSearchParams("path=" + url.pathname.replaceAll("+", "%2B").replaceAll("&", "%26")).get("path")!
++  let line = erpclawKeyRefusal(url.href.split(/[?#]/, 1)[0], path)
++  for (const [name, value] of url.searchParams) {
++    line ??= erpclawValueRefusal({ [name]: value })
++  }
++  for (const [name, value] of new Headers(headers)) {
++    // Sign-in headers belong to the connection. Composer data can travel in custom headers.
++    if (name !== "authorization" && name !== "cookie") line ??= erpclawValueRefusal({ [name]: value })
++  }
++  if (line || body === undefined) return line
++  const text = typeof body === "string" ? body : new TextDecoder().decode(body)
++  if (uploadPath.test(url.pathname)) line = erpclawKeyRefusal(text)
++  if (new Headers(headers).get("content-type")?.startsWith("application/x-www-form-urlencoded")) {
++    for (const [name, value] of new URLSearchParams(text)) line ??= erpclawValueRefusal({ [name]: value })
++  }
++  return line ?? bodyRefusal(text, path)
++}
++
++/** Dispatch the inspected HTTP request, WebSocket handshake or frame. A refusal carries only the fixed line. */
++export function erpclawOutbound<T>(
++  address: string | URL, body: string | Uint8Array | undefined, send: () => T, headers?: HeadersInit,
++): T {
++  const url = new URL(address, "http://localhost")
++  const line = requestRefusal(url, body, headers)
++  if (line) {
++    if (notices.size === 0 && typeof document === "undefined") console.error(line)
++    for (const show of notices) show(line)
++    throw new Error(line)
++  }
++  return send()
++}
++
++type Transport = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
++
++export async function erpclawFetch(
++  input: RequestInfo | URL, init?: RequestInit, transport: Transport = globalThis.fetch,
++): Promise<Response> {
++  const request = typeof Request !== "undefined" && input instanceof Request ? input : undefined
++  const origin = globalThis.location?.origin
++  const url = new URL(request?.url ?? String(input), origin && origin !== "null" ? globalThis.location.href : "http://localhost")
++  const headers = new Headers(init?.headers ?? request?.headers)
++  const body = init?.body ?? request?.body
++  const send = () => transport(input, init)
++  if (body == null || typeof body === "string") return erpclawOutbound(url, body ?? undefined, send, headers)
++  if (body instanceof Blob && uploadPath.test(url.pathname)) {
++    return erpclawOutbound(url, await erpclawUploadText(body), send, headers)
++  }
++  // Materialize the wire representation once, including multipart boundaries. The transport
++  // receives the same bytes even when the caller supplied a mutable buffer or a stream.
++  const wire = new Request(request ?? url, init)
++  const bytes = new Uint8Array(await wire.arrayBuffer())
++  return erpclawOutbound(url, bytes, () => transport(input, { ...init, headers: wire.headers, body: bytes }), wire.headers)
++}
+diff --git a/packages/util/test/erpclaw-key-check.test.ts b/packages/util/test/erpclaw-key-check.test.ts
+new file mode 100644
+index 0000000..6dbba37
+--- /dev/null
++++ b/packages/util/test/erpclaw-key-check.test.ts
+@@ -0,0 +1,139 @@
++// ERPClaw: the chat's key check names the kind of each shape in plain words and nothing of the value; ordinary words
++// pass. Every sample is made at run time from its prefix and random characters, so no key-shaped value is in a file.
++import { describe, expect, test } from "bun:test"
++import {
++  ERPCLAW_KEY_SHAPES,
++  erpclawKeyKind,
++  erpclawKeyLine,
++  erpclawKeyRefusal,
++  erpclawTextsOf,
++} from "../src/erpclaw-key-check"
++
++const ALNUM = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789"
++const LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
++const HEX = "0123456789abcdef"
++const random = (alphabet: string, length: number) =>
++  Array.from({ length }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("")
++
++// label, the words the person reads, a sample made now
++const SAMPLES: [string, string, () => string][] = [
++  ["stripe_secret_key", "a Stripe key", () => "sk_live_" + random(ALNUM, 24)],
++  ["stripe_secret_key", "a Stripe key", () => "sk_test_" + random(ALNUM, 24)],
++  ["stripe_restricted_key", "a Stripe key", () => "rk_live_" + random(ALNUM, 24)],
++  ["stripe_restricted_key", "a Stripe key", () => "rk_test_" + random(ALNUM, 24)],
++  ["stripe_webhook_secret", "a Stripe webhook secret", () => "whsec_" + random(ALNUM, 32)],
++  ["openrouter_key", "an OpenRouter key", () => "sk-or-v1-" + random(HEX, 64)],
++  ["anthropic_key", "an Anthropic key", () => "sk-ant-api03-" + random(ALNUM, 40)],
++  ["anthropic_key", "an Anthropic key", () => "sk-ant-" + random(ALNUM, 16)],
++  ["openai_key", "an OpenAI key", () => "sk-proj-" + random(ALNUM, 40)],
++  ["google_api_key", "a Google API key", () => "AIza" + random(ALNUM, 35)],
++  ["xai_api_key", "an xAI key", () => "xai-" + random(ALNUM, 80)],
++  ["gitlab_token", "a GitLab token", () => "glpat-" + random(ALNUM, 20)],
++  ["huggingface_token", "a Hugging Face token", () => "hf_" + random(LETTERS, 34)],
++  ["private_key", "a private key", () => "-----BEGIN RSA " + "PRIVATE KEY-----\n" + random(ALNUM, 64)], // fake key, built at run time, for the detector test
++  ["aws_access_key", "an AWS access key", () => "AKIA" + random("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)],
++  ["github_token", "a GitHub token", () => "ghp_" + random(ALNUM, 36)],
++  ["slack_token", "a Slack token", () => "xoxb-" + random(ALNUM, 30)],
++  ["azure_account_key", "an Azure account key", () => "AccountKey=" + random(ALNUM + "+/", 44) + "=="],
++  ["bearer_token", "a sign-in token", () => "Bearer " + random(ALNUM, 32)],
++  ["jwt", "a sign-in token", () => `eyJ${random(ALNUM, 12)}.eyJ${random(ALNUM, 12)}.${random(ALNUM, 24)}`],
++  [
++    "database_url_password",
++    "a password in a web address",
++    () => `postgres://ana:${random(ALNUM, 12)}@db.example.com/books`,
++  ],
++  ["password_assignment", "a password or key", () => "password: " + random(ALNUM, 12)],
++  ["password_assignment", "a password or key", () => "PayPal client ID: " + random(ALNUM, 24)],
++  ["password_assignment", "a password or key", () => "paypal_client_secret: " + random(ALNUM, 24)],
++]
++
++describe("the chat's key check", () => {
++  test("each shape has its label and words, in the books' order", () => {
++    const labels = [...new Set(SAMPLES.map(([label]) => label))]
++    expect(ERPCLAW_KEY_SHAPES.map((shape) => shape.label)).toEqual(labels)
++  })
++
++  for (const [label, words, make] of SAMPLES)
++    test(`${label}: names ${words} and nothing of the value`, () => {
++      const sample = make()
++      const text = `Here it is ${sample} thanks`
++      expect(erpclawKeyKind(text)).toBe(words)
++      const line = erpclawKeyRefusal("Hello", text)!
++      expect(line).toBe(erpclawKeyLine(words))
++      expect(line).toBe(
++        `This message holds something shaped like ${words}, so nothing was sent. Take it out and send again.`,
++      )
++      expect(line).not.toContain(sample.slice(-8))
++    })
++
++  test("ordinary words pass: a credential's name needs a one-token value of 8 or more characters", () => {
++    expect(erpclawKeyKind("Invoice42sk-" + random(ALNUM, 48) + ".pdf")).toBe("an OpenAI key")
++    for (const text of [
++      "Secret: Santa gifts budget 200",
++      "Token: 4 bus tokens at 2.50",
++      "[x]".repeat(70),
++      "password: x",
++      "Token: " + "🚌".repeat(4),
++      "Token: " + "🚌".repeat(7),
++      "The bearer of this invoice pays",
++      "ask for the access key at the desk",
++    ])
++      expect(erpclawKeyRefusal(text)).toBeUndefined()
++  })
++
++  test("a named value with eight Unicode characters is refused", () => {
++    expect(erpclawKeyRefusal("Token: " + "🚌".repeat(8))).toBe(erpclawKeyLine("a password or key"))
++  })
++
++  test("prompt metadata includes comment values and nested field names", () => {
++    const sample = "sk_test_" + random(ALNUM, 24)
++    const texts = Array.from(erpclawTextsOf({ comments: [{ comment: `use ${sample}` }], model: { id: "m" } }))
++    expect(texts).toContain(`use ${sample}`)
++    expect(texts).toContain("m")
++    expect(texts).toContain("comment")
++    expect(erpclawKeyRefusal(...erpclawTextsOf({ comments: [{ comment: `use ${sample}` }] }))).toBe(
++      erpclawKeyLine("a Stripe key"),
++    )
++  })
++})
++
++test("outbound requests screen the serialized prompt, repeated query fields and socket frames", async () => {
++  const { erpclawFetch, erpclawOutbound, onOutboundRefusal } = await import("../src/erpclaw-outbound.js")
++  const key = "sk_live_" + crypto.randomUUID().replaceAll("-", "")
++  const line = "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again."
++  const notices: string[] = []
++  const stop = onOutboundRefusal((text) => notices.push(text))
++  const sent: string[] = []
++  const send = async (_url: RequestInfo | URL, init?: RequestInit) => {
++    sent.push(await new Response(init?.body).text())
++    return new Response()
++  }
++  try {
++    const prompt = "https://chat.local/api/session/books/prompt"
++    for (const request of [
++      { url: prompt, body: JSON.stringify({ text: "Review", metadata: { quote: key } }) },
++      { url: prompt, body: JSON.stringify({ files: [{ name: key + ".pdf" }] }) },
++      { url: prompt, body: JSON.stringify({ toJSON: () => ({ text: key }) }) },
++      { url: prompt, body: '{"text":' + JSON.stringify(key).replace("s", "\\u0073") + ',"text":"clean"}' },
++      { url: "https://chat.local/api/fs/find?query=" + key + "&query=receipt", body: undefined },
++      { url: "https://chat.local/api/session/" + key + "/message", body: undefined },
++    ]) {
++      await expect(erpclawFetch(request.url, { body: request.body }, send)).rejects.toThrow(line)
++    }
++    expect(() => erpclawOutbound("wss://chat.local/api", new TextEncoder().encode(key), () => sent.push("frame")))
++      .toThrow(line)
++    expect(sent).toEqual([])
++    expect(notices).toEqual(Array(7).fill(line))
++    const bytes = "AIza" + "A".repeat(36)
++    const clean = JSON.stringify({ text: "Secret: Santa gifts budget 200", files: [
++      { name: "receipt.pdf", uri: "data:application/pdf;base64," + btoa("%PDF-1.7\n") + bytes },
++    ] })
++    await erpclawFetch(prompt, { body: clean }, send)
++    expect(sent).toEqual([clean])
++    await expect(erpclawFetch(prompt, { body: JSON.stringify({ metadata: { uri: "data:image/png;base64," + bytes } }) }, send))
++      .rejects.toThrow("a Google API key")
++    expect(sent).toEqual([clean])
++  } finally {
++    stop()
++  }
++})

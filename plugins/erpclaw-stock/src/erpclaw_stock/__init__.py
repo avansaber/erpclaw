@@ -10,7 +10,8 @@ Later seams are additive: stock/2 (warehouse and stock-item setup) and stock/3 (
 and `receive_in`, the return-out pair `preview_return_out` and `return_out`, the `goods_receipts` read, the
 pass-through lot, serial, expiry, unit, bin, scan, first-serial, serial-count, use-expired-lot and reservation
 fields refused while not in ERPClaw yet, and the `card_rows` on the outputs that carry them back to the owner's
-card).
+card). Each line `receive_in` answers names its own `entry_ids` (a line of serials has one for each unit), so the
+owner pairs entries with its lines by them.
 """
 from __future__ import annotations
 
@@ -221,10 +222,21 @@ class Net(ServiceModel):
     currency: str
 
 
+class ReverseBin(ServiceModel):
+    """A bin a reversal's mirror puts goods back into (`in`) or takes them out of (`out`): its original's own bin."""
+    item: str
+    warehouse: str
+    bin: str
+    code: str
+    qty: str
+    direction: str
+
+
 class PreviewReverseOut(Omitting):
     mirror_entries: list[Mirror]
     contribution: list[Net]
     read_set: list[list[str]]
+    bins: list[ReverseBin] | None = None
     card_rows: list[CardRow] | None = None
 
 
@@ -491,6 +503,7 @@ _BASE_SERVICES = [
     goods_in.PREVIEW_RETURN_OUT,
     goods_in.RETURN_OUT,
     goods_receipts.GOODS_RECEIPTS,
+    goods_receipts.RECEIPT_OF_VOUCHER,
 ]
 
 _BASE_CONTRACTS = [OPENING_STOCK, WRITE_OFF, STOCK_COUNT, CANCEL_STOCK, REVERSE_GOODS_RECEIVED, GOODS_RECEIVED]
@@ -519,7 +532,8 @@ _BASE_POSTING_TYPES = {
 }
 _BASE_RIGHTS = {"cancel_stock_movement": "reverse", "reverse_goods_received": "reverse"}
 _BASE_USES: list[str] = []
-_BASE_APPROVAL_AMOUNTS: list[str] = []
+_BASE_APPROVAL_AMOUNTS: list[str] = ["record_goods_received", "reverse_goods_received", "record_opening_stock",
+                                     "record_stock_count", "write_off_stock", "cancel_stock_movement"]
 _BASE_DOCUMENTS: list = []
 
 
@@ -602,8 +616,10 @@ MANIFEST = Manifest(
     contracts={c.name: c.effect for c in _COLLECTED["contracts"]}, calls=[],
     slots={}, voucher_types=_COLLECTED["voucher_types"],
     capabilities=Capabilities(network=[], files=[]), metrics=["stock_on_hand"],
+    # landed_costs_of_bill gives the numbers of landed costs that name one bill.
+    # Reversed landed costs are left out of numbers.
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
-    plugin_contract="plugin/5", tier="default", series=_COLLECTED["series"],
+    plugin_contract="plugin/6", tier="default", series=_COLLECTED["series"],
     areas=_COLLECTED["areas"], tool_areas=_COLLECTED["tool_areas"],
     posting_types=_COLLECTED["posting_types"], rights=_COLLECTED["rights"],
     uses=_COLLECTED["uses"], approval_amounts=_COLLECTED["approval_amounts"],

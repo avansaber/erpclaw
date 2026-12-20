@@ -10,13 +10,21 @@ dependencies = [
   "erpclaw-email-folder",
   "erpclaw-stock",
   "erpclaw-manufacturing",
+  "erpclaw-budgets",
+  "erpclaw-maintenance",
+  "erpclaw-pos",
+  "erpclaw-shop-link",
+  "erpclaw-projects",
+  "erpclaw-fixed-assets",
   "erpclaw-email",
   "erpclaw-exchange-rates",
   "erpclaw-books-server",
   "erpclaw-plugin-kit",
   "erpclaw-sales-quotes",
+  "erpclaw-crm",
   "erpclaw-sales-documents",
   "erpclaw-purchases",
+  "erpclaw-quality",
   "erpclaw-expenses",
   "erpclaw-chart",
   "erpclaw-journal",
@@ -24,6 +32,7 @@ dependencies = [
   "erpclaw-transactions",
   "erpclaw-year-end",
   "erpclaw-export",
+  "erpclaw-ledger-link",
   "erpclaw-bank",
   "erpclaw-tax",
   "erpclaw-usa",
@@ -32,6 +41,7 @@ dependencies = [
   "erpclaw-payments",
   "erpclaw-bank-feeds",
   "erpclaw-move-in",
+  "erpclaw-payroll-import",
   "erpclaw-warehouse",
   "erpclaw-approvals",
   "fpdf2==2.9.0",
@@ -54,13 +64,21 @@ erpclaw-sales = { workspace = true }
 erpclaw-email-folder = { workspace = true }
 erpclaw-stock = { workspace = true }
 erpclaw-manufacturing = { workspace = true }
+erpclaw-budgets = { workspace = true }
+erpclaw-maintenance = { workspace = true }
+erpclaw-pos = { workspace = true }
+erpclaw-shop-link = { workspace = true }
+erpclaw-projects = { workspace = true }
+erpclaw-fixed-assets = { workspace = true }
 erpclaw-email = { workspace = true }
 erpclaw-exchange-rates = { workspace = true }
 erpclaw-books-server = { workspace = true }
 erpclaw-plugin-kit = { workspace = true }
 erpclaw-sales-quotes = { workspace = true }
+erpclaw-crm = { workspace = true }
 erpclaw-sales-documents = { workspace = true }
 erpclaw-purchases = { workspace = true }
+erpclaw-quality = { workspace = true }
 erpclaw-expenses = { workspace = true }
 erpclaw-chart = { workspace = true }
 erpclaw-journal = { workspace = true }
@@ -68,6 +86,7 @@ erpclaw-transfer = { workspace = true }
 erpclaw-transactions = { workspace = true }
 erpclaw-year-end = { workspace = true }
 erpclaw-export = { workspace = true }
+erpclaw-ledger-link = { workspace = true }
 erpclaw-bank = { workspace = true }
 erpclaw-tax = { workspace = true }
 erpclaw-usa = { workspace = true }
@@ -76,8 +95,12 @@ erpclaw-reports = { workspace = true }
 erpclaw-payments = { workspace = true }
 erpclaw-bank-feeds = { workspace = true }
 erpclaw-move-in = { workspace = true }
+erpclaw-payroll-import = { workspace = true }
 erpclaw-warehouse = { workspace = true }
 erpclaw-approvals = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+  "postgres_only(reason): the test needs PostgreSQL (roles, grants, catalogs, created databases, row locks, triggers or migration history); it skips on a file books run with this reason and runs on a PostgreSQL run",
+]

@@ -156,6 +156,7 @@ def test_opening_source_verification_uses_persisted_contributions(engine, field,
             payments._source(ctx, item, suppliers[0], {'id': payable}, set(), payments.MAX_HISTORY, {}, set())
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_unique_source_and_insert_only_linkage_are_preserved(engine):
     setup(engine)
     committed(engine, propose(engine))

@@ -35,7 +35,6 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel, Shown
-from erpclaw_core.db import metadata
 from erpclaw_core.documents import (Address, DocumentModel, Link, MoneyBlock, Party, PricedLine, TaxRow,
                                     branding, branding_from_dict, party_data, pdf_url)
 from erpclaw_core.documents import render_html as hub_render_html
@@ -53,13 +52,6 @@ ZERO = Decimal("0")
 # The sales plugin's no-tax notice, word for word (`NO_TAX_NOTICE` in sales'
 # `__init__.py`, read only): a plugin never imports another plugin's package.
 NO_TAX_NOTICE = "No tax calculated: no tax template is set. That is not a statement that no tax is owed."
-
-def _table(name: str):
-    """A sales table through core's shared metadata: a plugin never imports
-    another plugin's package. Looked up late, so the import order of the
-    plugins cannot matter."""
-    return metadata.tables[name]
-
 
 class InvoiceDocument(Input):
     invoice: str = Field(description="The invoice or credit note number.", max_length=30)
@@ -91,19 +83,12 @@ def _pay_link(ctx: Ctx, invoice_id: str | None) -> dict | None:
     return link_for(ctx, invoice_id)
 
 
-def _invoice_row_id(ctx: Ctx, number: str) -> str | None:
-    """The stored invoice's row id for the pay-link slot, by its number."""
-    inv = _table("sales_invoice")
-    return ctx.conn.execute(select(inv.c.id).where(
-        inv.c.company_id == ctx.company_id, inv.c.number == number)).scalar_one_or_none()
-
-
 def _confirmed_link(ctx: Ctx, stored: dict) -> dict | None:
     """The stored invoice's confirmed pay link, None for any other kind or
     when the slot gives none."""
     if stored.get("kind") != "invoice":
         return None
-    return _pay_link(ctx, _invoice_row_id(ctx, stored["number"]))
+    return _pay_link(ctx, stored.get("id"))
 
 
 def _model_link(ctx: Ctx, stored: dict) -> Link | None:
@@ -268,63 +253,6 @@ def render_estimate_html(*, title: str, company_name: str, customer_name: str, n
     return hub_render_html(model, branding_from_dict(company_name, {}))
 
 
-def _invoice_lines(ctx: Ctx, invoice_id: str) -> list[dict]:
-    line = _table("sales_invoice_line")
-    inv = _table("sales_invoice")
-    q = (select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"),
-                m.account.c.name.label("account_name"))
-         .outerjoin(m.item, (m.item.c.company_id == line.c.company_id)
-                    & (m.item.c.id == line.c.item_id))
-         .outerjoin(m.account, (m.account.c.company_id == line.c.company_id)
-                    & (m.account.c.id == line.c.account_id))
-         .where(line.c.company_id == ctx.company_id,
-                line.c.invoice_id == invoice_id)
-         .order_by(line.c.line_no.asc().nulls_last(), line.c.id))
-    head = ctx.conn.execute(select(inv).where(
-        inv.c.company_id == ctx.company_id, inv.c.id == invoice_id)).mappings().first()
-    out = []
-    for r in ctx.conn.execute(q).mappings():
-        if r["item_id"] is None:
-            text = r["note"] or r["account_name"]
-            if text is None and head is not None and head["opening"]:
-                text = (f"Opening balance, {head['old_number']} of "
-                        f"{head['original_date']:%d %b %Y}")
-            out.append({"quantity": to_decimal(r["quantity"]), "item": text, "unit": "unit",
-                        "rate": to_decimal(r["rate"]), "amount": to_decimal(r["amount"])})
-            continue
-        out.append({"quantity": to_decimal(r["quantity"]), "item": r["item_name"],
-                    "unit": r["item_unit"] or "unit",
-                    "rate": to_decimal(r["rate"]), "amount": to_decimal(r["amount"])})
-    return out
-
-
-def _credit_lines(ctx: Ctx, credit_id: str) -> list[dict]:
-    line = _table("sales_credit_note_line")
-    q = (select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"))
-         .join(m.item, (m.item.c.company_id == line.c.company_id)
-               & (m.item.c.id == line.c.item_id))
-         .where(line.c.company_id == ctx.company_id,
-                line.c.credit_note_id == credit_id)
-         .order_by(line.c.line_no, line.c.id))
-    out = []
-    for r in ctx.conn.execute(q).mappings():
-        out.append({"quantity": to_decimal(r["quantity"]), "item": r["item_name"],
-                    "unit": r["item_unit"] or "unit",
-                    "rate": to_decimal(r["rate"]), "amount": to_decimal(r["amount"])})
-    return out
-
-
-def _paid_to_date(ctx: Ctx, invoice_id: str) -> Decimal:
-    """Payments applied to the invoice and still standing."""
-    alloc, pay = _table("sales_payment_allocation"), _table("sales_payment")
-    rows = ctx.conn.execute(select(alloc.c.amount).join(
-        pay, (pay.c.company_id == alloc.c.company_id)
-        & (pay.c.id == alloc.c.payment_id)).where(
-        alloc.c.company_id == ctx.company_id, alloc.c.invoice_id == invoice_id,
-        pay.c.status == "submitted")).scalars().all()
-    return _q(ctx.currency, sum((to_decimal(x) for x in rows), ZERO))
-
-
 def _customer_name(ctx: Ctx, customer_id: str) -> str:
     return ctx.conn.execute(select(m.party.c.name).where(
         m.party.c.company_id == ctx.company_id, m.party.c.id == customer_id)).scalar_one()
@@ -347,21 +275,6 @@ def company_profile(ctx: Ctx) -> dict:
              "tax_number")}
 
 
-def billing_address(ctx: Ctx, customer_id: str) -> dict | None:
-    """The customer's billing address, None when none is set."""
-    table = metadata.tables.get("sales_customer_address")
-    if table is None:
-        return None
-    row = ctx.conn.execute(select(table).where(
-        table.c.company_id == ctx.company_id, table.c.customer_id == customer_id,
-        table.c.kind == "billing")).mappings().first()
-    if row is None:
-        return None
-    row = dict(row)
-    return {column: row[column] for column in
-            ("address_line1", "address_line2", "city", "postcode", "country")}
-
-
 def _stored_taxes(ctx: Ctx, voucher_type: str, voucher_id: str) -> tuple[list[dict], str]:
     """One row per stored tax rate through `sales.invoice_tax`, in the invoice
     currency and ordered by name: a plugin never imports another plugin's
@@ -376,30 +289,20 @@ def _stored_taxes(ctx: Ctx, voucher_type: str, voucher_id: str) -> tuple[list[di
     return taxes, out["currency"]
 
 
-def _undone_on(ctx: Ctx, note_id: str) -> dt.date | None:
-    """The date of the credit note's undo (its reversal posting), None while
-    the note stands."""
-    original, reversal = m.posting.alias("original"), m.posting.alias("reversal")
-    return ctx.conn.execute(select(reversal.c.posting_date).join(
-        original, (original.c.company_id == reversal.c.company_id)
-        & (original.c.id == reversal.c.reverses_posting_id)).where(
-        original.c.company_id == ctx.company_id, original.c.voucher_type == "sales_credit_note",
-        original.c.voucher_id == note_id)).scalar()
+def _address_dict(billing: dict | None) -> dict | None:
+    return dict(billing) if billing is not None else None
 
 
-def _order_of_invoice(ctx: Ctx, invoice_id: str) -> str | None:
-    """The number of the order whose deliveries the invoice's lines bill,
-    None for an invoice not made from an order."""
-    line, link = _table("sales_invoice_line"), _table("sales_invoice_delivery")
-    dline, oline, order = _table("sales_delivery_line"), _table("sales_order_line"), _table("sales_order")
-    return ctx.conn.execute(
-        select(order.c.number)
-        .join(oline, (oline.c.company_id == order.c.company_id) & (oline.c.order_id == order.c.id))
-        .join(dline, (dline.c.company_id == oline.c.company_id) & (dline.c.order_line_id == oline.c.id))
-        .join(link, (link.c.company_id == dline.c.company_id) & (link.c.delivery_line_id == dline.c.id))
-        .join(line, (line.c.company_id == link.c.company_id) & (line.c.id == link.c.invoice_line_id))
-        .where(line.c.company_id == ctx.company_id, line.c.invoice_id == invoice_id)
-        .order_by(order.c.number).limit(1)).scalar()
+def billing_address(ctx: Ctx, customer_id: str) -> dict | None:
+    """The customer's billing address through the sales read, None when none is set."""
+    out = call_service(ctx, "sales_documents", "sales.estimate_billing", {"customer_id": customer_id})
+    return _address_dict(out["billing"])
+
+
+def _lines_from(payload: dict) -> list[dict]:
+    return [{"quantity": to_decimal(ln["quantity"]), "item": ln["item"], "unit": ln["unit"],
+             "rate": to_decimal(ln["rate"]), "amount": to_decimal(ln["amount"])}
+            for ln in payload["lines"]]
 
 
 def get_invoice_model(ctx: Ctx, said: str) -> dict:
@@ -408,108 +311,91 @@ def get_invoice_model(ctx: Ctx, said: str) -> dict:
     number refuses `invoice_unknown` with the fitting documents as choices,
     or the ten newest by date then number, each labelled as an invoice or a
     credit note with its number, customer and total."""
-    number = said.strip().upper()
-    inv_t, note_t = _table("sales_invoice"), _table("sales_credit_note")
-    inv_rows = [dict(r) for r in ctx.conn.execute(select(inv_t).where(
-        inv_t.c.company_id == ctx.company_id)).mappings()]
-    note_rows = [dict(r) for r in ctx.conn.execute(select(note_t).where(
-        note_t.c.company_id == ctx.company_id)).mappings()]
-    inv = next((r for r in inv_rows if r["number"].upper() == number), None)
+    invoice = call_service(ctx, "sales_documents", "sales.invoice_document", {"number": said})
     note = None
-    if inv is None:
-        note = next((r for r in note_rows if r["number"].upper() == number), None)
-    if inv is None and note is None:
-        documents = [(r, "invoice") for r in inv_rows] + [(r, "credit_note") for r in note_rows]
-        stripped = said.strip()
-        tail = [(r, kind) for r, kind in documents
-                if stripped.isdigit() and r["number"].endswith(f"-{int(stripped):05d}")]
+    if not invoice["found"]:
+        note = call_service(ctx, "sales_documents", "sales.credit_note_document", {"number": said})
+    if not invoice["found"] and not note["found"]:
+        documents = ([{**row, "_kind": "invoice"} for row in invoice["choices"]]
+                     + [{**row, "_kind": "credit_note"} for row in note["choices"]])
+        tail = [row for row in documents
+                if row["number"] in (invoice["tail_numbers"] if row["_kind"] == "invoice"
+                                     else note["tail_numbers"])]
         if len(tail) == 1:
-            found, kind = tail[0]
-            if kind == "invoice":
-                inv = found
+            found = tail[0]
+            if found["_kind"] == "invoice":
+                invoice = call_service(ctx, "sales_documents", "sales.invoice_document",
+                                       {"number": found["number"]})
             else:
-                note = found
+                note = call_service(ctx, "sales_documents", "sales.credit_note_document",
+                                    {"number": found["number"]})
         else:
             if not documents:
                 raise Refusal(f"I can't find invoice '{said.strip()}'. "
                               "The books have no invoices or credit notes.",
                               "invoice_unknown", field="invoice")
             if tail:
-                chosen = sorted(tail, key=lambda item: (item[0]["posting_date"], item[0]["number"]),
-                                reverse=True)
+                chosen = sorted(tail, key=lambda row: (row["posting_date"], row["number"]), reverse=True)
             else:
-                chosen = sorted(documents,
-                                key=lambda item: (item[0]["posting_date"], item[0]["number"]),
+                chosen = sorted(documents, key=lambda row: (row["posting_date"], row["number"]),
                                 reverse=True)[:10]
             names = {r["id"]: r["name"] for r in ctx.conn.execute(select(
                 m.party.c.id, m.party.c.name).where(
                 m.party.c.company_id == ctx.company_id,
-                m.party.c.id.in_([r["customer_id"] for r, _ in chosen]))).mappings()}
+                m.party.c.id.in_([row["customer_id"] for row in chosen]))).mappings()}
             choices = []
-            for row, kind in chosen:
-                word = "Credit note" if kind == "credit_note" else "Invoice"
+            for row in chosen:
+                word = "Credit note" if row["_kind"] == "credit_note" else "Invoice"
                 label = (f"{word} {row['number']} ({names.get(row['customer_id'], '')}, "
                          f"{fmt(to_decimal(row['total']), row['currency'])} {row['currency']})")
                 choices.append({"label": label, "ref": {"invoice": row["number"]}})
             raise Refusal(f"I can't find invoice '{said.strip()}'.", "invoice_unknown",
-                          options=[r["number"] for r, _ in chosen], field="invoice",
-                          choices=choices)
-    if inv is not None:
-        currency = inv["currency"]
-        lines = _invoice_lines(ctx, inv["id"])
+                          options=[row["number"] for row in chosen], field="invoice", choices=choices)
+    if invoice["found"]:
+        currency = invoice["currency"]
+        lines = _lines_from(invoice)
         for line in lines:
             line["amount"] = _q(currency, line["amount"])
         subtotal = _q(currency, sum((ln["amount"] for ln in lines), ZERO))
-        discount = (_q(currency, inv["discount_amount"])
-                    if inv["discount_amount"] is not None else None)
-        total = _q(currency, inv["total"])
-        outstanding = _q(currency, inv["outstanding"])
-        alloc, pay = _table("sales_payment_allocation"), _table("sales_payment")
-        payments = ctx.conn.execute(select(alloc.c.amount).join(
-            pay, (pay.c.company_id == alloc.c.company_id)
-            & (pay.c.id == alloc.c.payment_id)).where(
-            alloc.c.company_id == ctx.company_id, alloc.c.invoice_id == inv["id"],
-            pay.c.status == "submitted")).scalars().all()
-        paid = _q(currency, sum((to_decimal(x) for x in payments), ZERO))
-        taxes, tax_currency = _stored_taxes(ctx, "sales_invoice", inv["id"])
-        if inv["status"] == "draft":
+        discount = (_q(currency, invoice["discount_amount"])
+                    if invoice["discount_amount"] is not None else None)
+        taxes, tax_currency = _stored_taxes(ctx, "sales_invoice", invoice["id"])
+        if invoice["status"] == "draft":
             title = "Draft Invoice"
-        elif inv["status"] == "cancelled":
+        elif invoice["status"] == "cancelled":
             title = "Cancelled Invoice"
         else:
             title = "Invoice"
         return {"kind": "invoice", "title": title, "company_name": ctx.company_name,
-                "profile": company_profile(ctx), "customer": _customer_row(ctx, inv["customer_id"]),
-                "customer_name": _customer_name(ctx, inv["customer_id"]),
-                "billing": billing_address(ctx, inv["customer_id"]),
-                "number": inv["number"], "posting_date": inv["posting_date"],
-                "due_date": inv["due_date"], "valid_till": None, "original_invoice": None,
-                "order": _order_of_invoice(ctx, inv["id"]),
-                "opening": bool(inv.get("opening", False)), "lines": lines, "subtotal": subtotal, "discount": discount, "taxes": taxes,
-                "tax_currency": tax_currency, "total": total, "paid": paid,
-                "outstanding": outstanding, "currency": currency}
+                "profile": company_profile(ctx), "customer": _customer_row(ctx, invoice["customer_id"]),
+                "customer_name": _customer_name(ctx, invoice["customer_id"]),
+                "billing": _address_dict(invoice["billing"]), "id": invoice["id"],
+                "number": invoice["number"],
+                "posting_date": dt.date.fromisoformat(invoice["posting_date"]),
+                "due_date": dt.date.fromisoformat(invoice["due_date"]) if invoice["due_date"] else None,
+                "valid_till": None, "original_invoice": None, "order": invoice["order"],
+                "opening": invoice["opening"], "lines": lines, "subtotal": subtotal,
+                "discount": discount, "taxes": taxes, "tax_currency": tax_currency,
+                "total": _q(currency, invoice["total"]), "paid": _q(currency, invoice["paid"]),
+                "outstanding": _q(currency, invoice["outstanding"]), "currency": currency}
     assert note is not None
     currency = note["currency"]
-    lines = _credit_lines(ctx, note["id"])
+    lines = _lines_from(note)
     for line in lines:
         line["amount"] = _q(currency, line["amount"])
     subtotal = _q(currency, sum((ln["amount"] for ln in lines), ZERO))
     total = _q(currency, note["total"])
-    outstanding = _q(currency, ZERO)
-    paid = total
     taxes, tax_currency = _stored_taxes(ctx, "sales_credit_note", note["id"])
-    original = ctx.conn.execute(select(inv_t.c.number).where(
-        inv_t.c.id == note["invoice_id"])).scalar_one()
     return {"kind": "credit_note", "title": "Credit Note", "company_name": ctx.company_name,
             "profile": company_profile(ctx), "customer": _customer_row(ctx, note["customer_id"]),
             "customer_name": _customer_name(ctx, note["customer_id"]),
-            "billing": billing_address(ctx, note["customer_id"]),
-            "number": note["number"], "posting_date": note["posting_date"],
-            "due_date": None, "valid_till": None, "original_invoice": original,
-            "undone_on": _undone_on(ctx, note["id"]),
+            "billing": _address_dict(note["billing"]), "id": note["id"],
+            "number": note["number"], "posting_date": dt.date.fromisoformat(note["posting_date"]),
+            "due_date": None, "valid_till": None, "original_invoice": note["original_invoice"],
+            "undone_on": dt.date.fromisoformat(note["undone_on"]) if note["undone_on"] else None,
             "lines": lines, "subtotal": subtotal, "discount": None, "taxes": taxes,
-            "tax_currency": tax_currency, "total": total,
-            "paid": paid, "outstanding": outstanding, "currency": currency}
+            "tax_currency": tax_currency, "total": total, "paid": total,
+            "outstanding": _q(currency, ZERO), "currency": currency}
 
 
 def get_estimate_model(ctx: Ctx, said: str) -> dict:
@@ -531,7 +417,8 @@ def get_estimate_model(ctx: Ctx, said: str) -> dict:
     return {"kind": "estimate", "title": "Quote", "company_name": ctx.company_name,
             "profile": company_profile(ctx), "customer": _customer_row(ctx, out["customer_id"]),
             "customer_name": out["customer"],
-            "billing": billing_address(ctx, out["customer_id"]),
+            "billing": _address_dict(call_service(ctx, "sales_documents", "sales.estimate_billing",
+                                               {"customer_id": out["customer_id"]})["billing"]),
             "number": out["number"], "posting_date": dt.date.fromisoformat(out["posting_date"]),
             "due_date": None, "valid_till": dt.date.fromisoformat(out["valid_till"]),
             "original_invoice": None, "lines": lines, "subtotal": subtotal, "discount": None,

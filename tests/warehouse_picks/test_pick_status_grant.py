@@ -27,6 +27,7 @@ def _refused(conn, statement) -> None:
             conn.execute(statement)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_changes_only_the_status(engine, rt):
     b = fresh(engine)
     pick(b, order(b, "Acme Corporation", ("Widget", "30")))
@@ -40,6 +41,7 @@ def test_the_runtime_login_changes_only_the_status(engine, rt):
         assert conn.execute(select(t.pick.c.status).where(target)).scalar_one() == "cancelled"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_cancel_card_runs_as_the_runtime_login(engine, rt):
     b = fresh(engine)
     pick(b, order(b, "Acme Corporation", ("Widget", "30")))

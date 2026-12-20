@@ -3,10 +3,19 @@
 Another plugin makes an invoice through two services: `preview_make_invoice`
 (a read: every check the write runs, writing nothing) and `make_invoice` (a
 write, inside the approved card's commit). One input model: the customer by
-id, 1 to 20 lines (an item line or an account line), the dates, and the
-opening block for an opening invoice. No currency (the books currency), no
-discount, no tax, no email, no draft, no order: every made invoice is
-submitted.
+id, 1 to 20 lines (an item line or an account line, each with its tax names,
+with room for one account line alongside 20 item lines),
+the dates, a creation discount (a percent or an amount), the id of the order
+another program took outside the books, and the opening block for an opening
+invoice. No currency (the books currency), no email, no draft, no order: every
+made invoice is submitted.
+
+The tax and the discount are the owner's own `create_invoice` math: the
+discount is split over the line nets, the tax is worked out on the discounted
+nets, and the invoice is stored through `create_invoice`, so the same lines
+give the same total, posting and tax rows on both paths. An outside order id
+is kept once per company: a second invoice for it is refused, in the preview
+and again under the chain lock of the write.
 
 An opening invoice posts on the books' start date against the temporary
 opening account and keeps its original date, due date and old number; its
@@ -28,9 +37,10 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.items import item_allows
 from erpclaw_core.makers import card_plugin
-from erpclaw_core.money import quantize, to_decimal
+from erpclaw_core.money import fmt, fmt_qty, quantize, to_decimal
 from erpclaw_core.previews import CardRow, PostingLine, PreviewBase
 
+from . import discounts as d
 from . import service as s
 from . import stock_sales as ss
 from .report_reads import _payments, _stood_against
@@ -48,6 +58,20 @@ class MakeLineIn(ServiceModel):
     amount: Decimal | None = None
     note: str | None = Field(default=None, max_length=500)
     dimensions: dict[str, str] | None = None
+    taxes: list[str] | None = Field(default=None, max_length=5)  # the line's tax names, as the tool takes them
+
+    warehouse_id: str | None = None
+    lot: str | None = None
+    serial: str | None = None
+
+    @field_validator("taxes", mode="before")
+    @classmethod
+    def _clean_taxes(cls, value):
+        """Each name stripped, blanks dropped, and none at all when nothing is left, as the tool cleans them."""
+        if not isinstance(value, list):
+            return value
+        kept = [n.strip() for n in value if isinstance(n, str) and n.strip()]
+        return kept or None
 
 
 class OpeningIn(ServiceModel):
@@ -62,10 +86,28 @@ class OpeningIn(ServiceModel):
 
 class MakeInvoiceIn(ServiceModel):
     customer_id: str
-    lines: list[MakeLineIn] = Field(min_length=1, max_length=20)
+    lines: list[MakeLineIn] = Field(min_length=1, max_length=21)
     posting_date: dt.date | None = None
     due_date: dt.date | None = None
     opening: OpeningIn | None = None
+    discount_percent: d.Percent | None = None  # a creation discount: a percent or an amount, never both
+    discount_amount: d.DiscountText | None = None
+    outside_order_id: str | None = Field(default=None, min_length=1, max_length=60)
+
+    @model_validator(mode="after")
+    def _line_limit(self):
+        if len(self.lines) == 21 and (
+            self.opening is not None
+            or sum(line.item_id is not None for line in self.lines) != 20
+            or sum(line.account_id is not None for line in self.lines) != 1
+        ):
+            raise ValueError("An invoice takes up to 20 lines, or 20 item lines and one account line.")
+        return self
+
+    @field_validator("outside_order_id", mode="before")
+    @classmethod
+    def _strip_outside(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class MakeInvoiceOut(PreviewBase):
@@ -96,9 +138,14 @@ class _Resolved:
     old: str | None
     lines: list[_ResolvedLine]
     priced: list
-    total: Decimal
+    total: Decimal  # what the customer owes: the net less the discount, plus the tax added on top
     clearing: dict | None  # the opening account in the opening mode
     wanted: list  # the stock lines to issue, in line order
+    names: list[list[str]]  # each line's tax names, in line order
+    discount_percent: Decimal | None  # the creation discount as stored: the percent, or none
+    discount_amount: Decimal | None  # the money off, or none
+    discounted: list[Decimal]  # each line's net less its share of the discount
+    tax: s.InvoiceTax  # the lines' tax (an empty plan when no line names one)
 
 
 def _authorize(ctx: Ctx, write: str) -> str:
@@ -155,15 +202,29 @@ def _line_tags(ctx: Ctx, n: int, mapping: dict | None) -> tuple[dict | None, lis
     return {kind: row["name"] for kind, row in resolved.items()}, [row["id"] for row in resolved.values()]
 
 
+OPENING_FIELDS = ("An opening invoice names no item, no account and no date; it posts against the temporary "
+                  "opening account on the books' start.")
+
+
+def _refuse_used_outside(ctx: Ctx, outside: str) -> None:
+    """A second invoice for one outside order is refused, naming the invoice that billed it."""
+    taken = ctx.conn.execute(select(t.invoice.c.number).where(
+        t.invoice.c.company_id == ctx.company_id, t.invoice.c.outside_order_id == outside)).scalar_one_or_none()
+    if taken is not None:
+        raise Refusal(f"Outside order {outside} is already invoiced as {taken}.", "outside_order_used")
+
+
 def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
-    """Everything both services need: the customer, the dates, each line resolved and priced."""
+    """Everything both services need: the customer, the dates, each line resolved and priced, the creation
+    discount split over the line nets and the tax worked out on the discounted nets, as `create_invoice`
+    works them out when it stores the invoice."""
     customer = _customer(ctx, inp.customer_id)
     opening = inp.opening is not None
     clearing, original, old = None, None, None
     if opening:
-        if inp.posting_date is not None:
-            raise Refusal("An opening invoice names no item, no account and no date; it posts against the "
-                          "temporary opening account on the books' start.", "opening_fields")
+        if inp.posting_date is not None or inp.discount_percent is not None or inp.discount_amount is not None \
+                or inp.outside_order_id is not None:
+            raise Refusal(OPENING_FIELDS, "opening_fields")
         original = inp.opening.original_date
         if original > ctx.today:
             raise Refusal("The original date can't be in the future.", "future_date")
@@ -178,6 +239,8 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
         due = inp.due_date or (original + dt.timedelta(days=s.PAYMENT_TERMS_DAYS if days is None else days))
         clearing = ledger.account_by_type(ctx, "opening_clearing")
     else:
+        if inp.outside_order_id is not None:
+            _refuse_used_outside(ctx, inp.outside_order_id)
         posting = inp.posting_date or ctx.today
         if posting > ctx.today:
             raise Refusal("An invoice can't be dated in the future.", "future_date")
@@ -188,13 +251,15 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
         else:
             due = s.invoice_due_date(customer, posting)
     resolved: list[_ResolvedLine] = []
+    stock_fields = []
     for n, line in enumerate(inp.lines, 1):
         tags, value_ids = _line_tags(ctx, n, line.dimensions)
+        stock = {name: getattr(line, name) for name in ("warehouse_id", "lot", "serial")
+                 if getattr(line, name) is not None}
         if opening:
-            if line.item_id is not None or line.account_id is not None or line.quantity is not None \
-                    or line.rate is not None:
-                raise Refusal("An opening invoice names no item, no account and no date; it posts against the "
-                              "temporary opening account on the books' start.", "opening_fields")
+            if stock or line.item_id is not None or line.account_id is not None or line.quantity is not None \
+                    or line.rate is not None or line.taxes is not None:
+                raise Refusal(OPENING_FIELDS, "opening_fields")
             note = line.note or f"Opening balance, {old} of {original:%d %b %Y}"
             amount = to_decimal(line.amount) if line.amount is not None else Decimal(0)
             resolved.append(_ResolvedLine(None, amount, None, {"account": clearing, "note": note}, tags,
@@ -205,27 +270,46 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
         if line.item_id is not None:
             item = _item(ctx, line.item_id)
             item_allows(ctx, item, "sell", field=f"lines.{n}.item_id")
+            if stock and not ss.is_stock(item):
+                raise Refusal(f"Line {n} needs a stock item to name a warehouse, lot or serial.", "line_kind")
+            if ss.is_stock(item):
+                stock_fields.append((n, stock))
             qty = to_decimal(line.quantity) if line.quantity is not None else Decimal(0)
             rate = to_decimal(line.rate) if line.rate is not None else to_decimal(item["standard_rate"])
             resolved.append(_ResolvedLine(item, qty, rate, None, tags, value_ids))
         else:
+            if stock:
+                raise Refusal(f"Line {n} needs a stock item to name a warehouse, lot or serial.", "line_kind")
             account = _income_account(ctx, line.account_id)
             amount = to_decimal(line.amount) if line.amount is not None else Decimal(0)
             resolved.append(_ResolvedLine(None, amount, None, {"account": account, "note": line.note}, tags,
                                           value_ids))
     tuples = [(r.item, r.qty) for r in resolved]
     rates = [r.rate for r in resolved]
-    priced, total = s.price_lines(ctx, tuples, rates, ctx.currency,
-                                  line_accounts=[r.entry for r in resolved])
-    wanted = [ss.Issued(n, r.item, r.qty, ss.source(ctx, r.item, r.qty), ss.ZERO)
-              for n, r in enumerate(resolved, 1) if r.item is not None and ss.is_stock(r.item)]
-    return _Resolved(customer, posting, due, opening, original, old, resolved, priced, total, clearing, wanted)
+    priced, net = s.price_lines(ctx, tuples, rates, ctx.currency,
+                                line_accounts=[r.entry for r in resolved])
+    percent, money, total = d.creation_discount(ctx, net, inp.discount_percent, inp.discount_amount)
+    discounted = [p.amount - share for p, share in zip(
+        priced, s.split_discount(ctx, [p.amount for p in priced], money or Decimal(0)))]
+    names = [list(line.taxes or []) for line in inp.lines]
+    tax = s.plan_invoice_tax(ctx, customer["id"], priced, posting, discounted, names)
+    if tax.by_tax:
+        total = tax.total
+    wanted = []
+    for n, stock in stock_fields:
+        line = resolved[n - 1]
+        lot, serial = stock.get("lot"), stock.get("serial")
+        source = ss.source(ctx, line.item, line.qty, warehouse_id=stock.get("warehouse_id"), lot=lot, serial=serial)
+        wanted.append(ss.Issued(n, line.item, line.qty, source, ss.ZERO, lot=lot, serial=serial))
+    return _Resolved(customer, posting, due, opening, original, old, resolved, priced, total, clearing, wanted,
+                     names, percent, money, discounted, tax)
 
 
-def _read_set(ctx: Ctx, plan: _Resolved, stock_rows=()) -> list[list[str]]:
+def _read_set(ctx: Ctx, plan: _Resolved, stock_rows=(), tax_lines=()) -> list[list[str]]:
     """The rows the caller's card binds: the company, the period, the customer, each item, each account, each
-    tag value, and the stock rows a stock line read (the stock backstop refuses a commit whose card left them
-    out)."""
+    tag value, the stock rows a stock line read (the stock backstop refuses a commit whose card left them
+    out), and the tax rows, as the invoice tool binds them: each tax rate worked out, the customer's exemption
+    row when a line names a tax, and on the write path the stored tax lines."""
     rows: list[tuple[str, str]] = [("company", ctx.company_id),
                                    ("fiscal_period", ledger.find_period(ctx, plan.posting)["id"]),
                                    ("party", plan.customer["id"])]
@@ -238,6 +322,12 @@ def _read_set(ctx: Ctx, plan: _Resolved, stock_rows=()) -> list[list[str]]:
     for r in plan.lines:
         rows.extend(("dimension_value", vid) for vid in r.value_ids)
     rows.extend(tuple(r) for r in stock_rows)
+    rows.extend(("tax_line", i) for i in tax_lines)
+    rows.extend(("tax_rate", i) for i in plan.tax.rate_ids)
+    if any(plan.names):
+        exempt = s.exempt_row_id(ctx, plan.customer["id"])
+        if exempt is not None:
+            rows.append(("tax_exempt_party", exempt))
     seen, out = set(), []
     for row in rows:
         if row not in seen:
@@ -246,7 +336,17 @@ def _read_set(ctx: Ctx, plan: _Resolved, stock_rows=()) -> list[list[str]]:
     return out
 
 
-def _output_lines(ctx: Ctx, plan: _Resolved, posted: list) -> list[dict]:
+def posted_lines(ctx: Ctx, voucher_type: str, voucher_id: str) -> list:
+    """A voucher's posting as it was written, line by line in its order."""
+    posting = ledger.posting_for_voucher(ctx, voucher_type, voucher_id)
+    rows = ctx.conn.execute(select(m.ledger_entry).where(
+        m.ledger_entry.c.company_id == ctx.company_id,
+        m.ledger_entry.c.posting_id == posting["id"]).order_by(m.ledger_entry.c.line_no)).mappings().all()
+    return [ledger.Line(r["account_id"], debit=to_decimal(r["debit"]), credit=to_decimal(r["credit"]),
+                        party_id=r["party_id"]) for r in rows]
+
+
+def output_lines(ctx: Ctx, posted: list) -> list[dict]:
     """Each posting line for the output: the account number and name, debit, credit, party name."""
     accounts = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id,
@@ -265,40 +365,58 @@ def _output_lines(ctx: Ctx, plan: _Resolved, posted: list) -> list[dict]:
 
 def _card_rows(ctx: Ctx, plan: _Resolved) -> list[dict]:
     """The rows the caller's card shows: the customer, the dates, the old references of an opening invoice,
-    and the total."""
+    the discount and each tax when there are any, in the tool's words, and the total."""
     rows = [("Customer", plan.customer["name"]), ("Posting date", plan.posting.isoformat()),
             ("Due", plan.due.isoformat())]
     if plan.opening:
         rows += [("Old number", plan.old or ""), ("Original date", plan.original.isoformat())]
+    if plan.discount_amount:
+        money = f"{fmt(plan.discount_amount, ctx.currency)} {ctx.currency}"
+        rows.append(("Discount", money if plan.discount_percent is None
+                     else f"{money} ({fmt_qty(plan.discount_percent)}%)"))
+    for item in plan.tax.by_tax:
+        rows.append(("Tax", f"{item['name']} on {fmt(item['base'], ctx.currency)} = "
+                            f"{fmt(item['amount'], ctx.currency)}"))
     rows.append(("Total", f"{format(plan.total, 'f')} {ctx.currency}"))
     return [CardRow(label=label, value=value).model_dump() for label, value in rows]
+
+
+def _posting_legs(ctx: Ctx, plan: _Resolved) -> list:
+    """The invoice's own posting lines, as its submission writes them: the receivable for the total, each
+    line's credit at its tax base (its discounted net when untaxed), and one output-tax credit per tax."""
+    taxed = plan.tax.by_tax
+    bases = s.sale_leg_bases(plan.discounted, plan.tax.by_no if taxed else None,
+                             list(range(1, len(plan.lines) + 1))) or plan.discounted
+    return s.invoice_posting_lines(ctx, plan.customer["id"], plan.total, plan.tax.untaxed if taxed else None,
+                                   taxed or None,
+                                   line_accounts=[r.entry["account"]["id"] if r.entry is not None else None
+                                                  for r in plan.lines],
+                                   line_tags=[r.tags for r in plan.lines], line_bases=bases)
 
 
 def preview_make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
     """Every check the write runs, writing nothing: the figures, the posting lines and the rows to bind."""
     plan = _resolve(ctx, inp)
     stock = ss.preview_issue(ctx, "sales_invoice", plan.posting, plan.wanted)
-    legs = s.invoice_posting_lines(ctx, plan.customer["id"], plan.total, None, None,
-                                  line_accounts=[r.entry["account"]["id"] if r.entry is not None else None
-                                                 for r in plan.lines],
-                                  line_tags=[r.tags for r in plan.lines],
-                                  line_bases=[p.amount for p in plan.priced])
-    clean = ledger.check_post(ctx, plan.posting, "sales_invoice", None, legs + stock.lines)
+    clean = ledger.check_post(ctx, plan.posting, "sales_invoice", None, _posting_legs(ctx, plan) + stock.lines)
     return {"invoice_id": None, "number": None, "total": format(plan.total, "f"),
             "posting_date": plan.posting.isoformat(), "due_date": plan.due.isoformat(),
-            "lines": _output_lines(ctx, plan, clean), "read_set": _read_set(ctx, plan, stock.read_set),
+            "lines": output_lines(ctx, clean), "read_set": _read_set(ctx, plan, stock.read_set),
             "card_rows": _card_rows(ctx, plan)}
 
 
 def make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
     """Make the invoice, submitted at once: resolve, check and price, then create it with the approved card's
-    plugin as its maker. The chain head is taken first, so an old number is checked under the lock that every
-    posting of these books takes."""
+    plugin as its maker, its discount, its lines' taxes and its outside order id. The chain head is taken
+    first, so an old number and an outside order id are checked under the lock that every posting of these
+    books takes."""
     maker = _authorize(ctx, "make_invoice")
     ledger.lock_chain(ctx)
     plan = _resolve(ctx, inp)
     stock = ss.preview_issue(ctx, "sales_invoice", plan.posting, plan.wanted)
     by_key = {i.key: i for i in plan.wanted}
+    stock_fields = [ss.named_fields(lot=by_key[n].lot, serial=by_key[n].serial) if n in by_key else {}
+                    for n in range(1, len(plan.lines) + 1)]
     created = s.create_invoice(
         ctx, plan.customer, [(r.item, r.qty) for r in plan.lines], plan.posting, submit=True,
         operation_key=None,
@@ -306,16 +424,13 @@ def make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
         rates=[r.rate for r in plan.lines], line_accounts=[r.entry for r in plan.lines],
         tags=[r.tags for r in plan.lines], due=plan.due,
         opening={"original_date": plan.original, "old_number": plan.old} if plan.opening else None,
-        made_by=maker)
-    posting = ledger.posting_for_voucher(ctx, "sales_invoice", created["id"])
-    rows = ctx.conn.execute(select(m.ledger_entry).where(
-        m.ledger_entry.c.company_id == ctx.company_id,
-        m.ledger_entry.c.posting_id == posting["id"]).order_by(m.ledger_entry.c.line_no)).mappings().all()
-    posted = [ledger.Line(r["account_id"], debit=to_decimal(r["debit"]), credit=to_decimal(r["credit"]),
-                          party_id=r["party_id"]) for r in rows]
+        made_by=maker, discount_percent=inp.discount_percent, discount_amount=inp.discount_amount,
+        line_taxes=plan.names, outside_order_id=inp.outside_order_id, stock_fields=stock_fields)
+    stored = s.read_stored_tax(ctx, "sales_invoice", created["id"], to_decimal(created["total"]))
     return {"invoice_id": created["id"], "number": created["number"], "total": format(plan.total, "f"),
             "posting_date": plan.posting.isoformat(), "due_date": plan.due.isoformat(),
-            "lines": _output_lines(ctx, plan, posted), "read_set": _read_set(ctx, plan, stock.read_set),
+            "lines": output_lines(ctx, posted_lines(ctx, "sales_invoice", created["id"])),
+            "read_set": _read_set(ctx, plan, stock.read_set, stored.stored_ids if stored is not None else ()),
             "card_rows": _card_rows(ctx, plan)}
 
 

@@ -6,13 +6,22 @@ import pytest
 from erpclaw_stock import serials
 
 import serial_books as b
+from conftest import file_books
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 
 @pytest.fixture(params=["JPY", "KWD"])
 def books(engine, monkeypatch, request):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name=f"serial money {request.param}", currency=request.param,
+                                       method="moving_average")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    return b.make_books(engine, b.case(name=f"serial money {request.param}", currency=request.param,
-                                       method="moving_average"))
+    return b.make_books(engine, _case)
 
 
 def money(value: str, currency: str) -> Decimal:

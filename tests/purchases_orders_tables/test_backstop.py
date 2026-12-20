@@ -50,6 +50,7 @@ def test_credit_posting_passes_the_backstop(engine):
     assert found == entry["id"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_journal_posting_is_still_refused(engine):
     pid = _posting(engine, "journal")
     entry = _entry(engine, pid)

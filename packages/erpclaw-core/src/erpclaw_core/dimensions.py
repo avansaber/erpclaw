@@ -10,9 +10,8 @@ from __future__ import annotations
 import json
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from . import ledger, models as m
+from . import dialect, ledger, models as m
 from .common import Ctx, Refusal, new_id, now
 from .masters import normalise_name
 
@@ -103,8 +102,8 @@ def set_for(ctx: Ctx, mapping: dict[str, str] | None) -> str | None:
         ds.c.company_id == ctx.company_id, ds.c.digest == digest)).scalar_one_or_none()
     if found is not None:
         return found
-    ctx.conn.execute(pg_insert(ds).values(id=new_id(), company_id=ctx.company_id, content=content,
-                                         digest=digest, created_at=now()).on_conflict_do_nothing())
+    ctx.conn.execute(dialect.insert_on_conflict_do_nothing(ctx, ds).values(
+        id=new_id(), company_id=ctx.company_id, content=content, digest=digest, created_at=now()))
     return ctx.conn.execute(select(ds.c.id).where(
         ds.c.company_id == ctx.company_id, ds.c.digest == digest)).scalar_one()
 

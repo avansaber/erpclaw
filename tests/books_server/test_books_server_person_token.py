@@ -54,6 +54,7 @@ def _sign_in_row(conn, code: str):
         m.principal_sign_in.c.code_sha256 == principals.code_digest(code))).mappings().one()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_both_secrets(engine, ana, capsys):
     assert main(["--name", "Ana"]) == 0
     captured = capsys.readouterr()
@@ -75,6 +76,7 @@ def test_both_secrets(engine, ana, capsys):
         assert expires > now()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_second_run_replaces_the_token(engine, ana, capsys):
     assert main(["--name", "Ana"]) == 0
     first = _secret(capsys.readouterr().out.splitlines()[0], TOKEN_PREFIX, 43)
@@ -90,6 +92,7 @@ def test_second_run_replaces_the_token(engine, ana, capsys):
         assert principals.authenticate(conn, second)["name"] == "Ana"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_code_only_keeps_the_token(engine, ana, capsys):
     assert main(["--name", "Ana", "--code-only"]) == 0
     captured = capsys.readouterr()
@@ -103,6 +106,7 @@ def test_code_only_keeps_the_token(engine, ana, capsys):
         assert _sign_in_row(conn, code)["name"] == "Ana"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_token_only_mints_no_code(engine, ana, capsys):
     assert main(["--name", "Ana", "--token-only"]) == 0
     captured = capsys.readouterr()
@@ -116,6 +120,7 @@ def test_token_only_mints_no_code(engine, ana, capsys):
         assert principals.authenticate(conn, token)["name"] == "Ana"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_unknown_person(engine, capsys):
     assert main(["--name", "Zed"]) == 1
     captured = capsys.readouterr()
@@ -128,6 +133,7 @@ def test_unknown_person(engine, capsys):
         assert conn.execute(select(m.principal_sign_in.c.code_sha256)).scalars().all() == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_disabled_person(engine, ana, capsys):
     with engine.begin() as conn:
         administration.disable(conn, "Ana")
@@ -139,6 +145,7 @@ def test_disabled_person(engine, ana, capsys):
         assert conn.execute(select(m.principal_sign_in.c.code_sha256)).scalars().all() == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_missing_owner_url_is_never_a_fallback(engine, monkeypatch, capsys):
     monkeypatch.delenv("ERPCLAW_OWNER_DATABASE_URL")
     monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
@@ -148,6 +155,7 @@ def test_missing_owner_url_is_never_a_fallback(engine, monkeypatch, capsys):
     assert captured.err == f"{MISSING_OWNER_URL}\n"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_url_is_never_read(engine, ana, monkeypatch, capsys):
     monkeypatch.setenv("ERPCLAW_DATABASE_URL", "postgresql://127.0.0.1:1/unused")
     assert main(["--name", "Ana"]) == 0
@@ -167,6 +175,7 @@ def test_both_flags_and_missing_name_are_usage_errors(capsys):
     assert captured.out == ""
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_module_form(engine, ana):
     env = dict(os.environ, ERPCLAW_DATABASE_URL="postgresql://127.0.0.1:1/unused")
     proc = subprocess.run([sys.executable, "-m", "erpclaw_books_server.users", "--name", "Ana"],

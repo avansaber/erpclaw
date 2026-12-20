@@ -11,9 +11,10 @@ from sqlalchemy.engine import make_url
 
 
 from tests.support.books import picture  # noqa: E402
+from tests.support.own_books import engine  # noqa: E402,F401  (updates run on a copy of file books)
 
 from conftest import cli_urls  # noqa: E402
-from erpclaw_core import books_update, migrate  # noqa: E402
+from erpclaw_core import books_update, dialect, migrate  # noqa: E402
 from erpclaw_core import models as m  # noqa: E402
 from erpclaw_core.db import READ, metadata  # noqa: E402
 from erpclaw_core.plugins import (  # noqa: E402
@@ -148,6 +149,8 @@ def test_code_only_change_refreshes_the_record(engine, runtime_login):
     assert result["updated"] is True
     assert result["core"] == [head, head]
     check_installed(engine)
+    if dialect.is_sqlite(engine):
+        assert dialect.previous_books_path(Path(engine.url.database)).exists()
     rows = _installs(engine)
     sales = REGISTRY.plugins["sales"]
     assert (rows["sales"]["version"], rows["sales"]["manifest_digest"],
@@ -163,6 +166,7 @@ def test_code_only_change_refreshes_the_record(engine, runtime_login):
     assert found[0]["document_type"] == "books"
 
 
+@pytest.mark.postgres_only("migration history")
 def test_new_migration_plus_new_code(engine, runtime_login, monkeypatch, capsys, extra_installed):
     branch = extra_installed.migrations
     (branch / "extra_0002.py").write_text(EXTRA_0002)
@@ -192,6 +196,7 @@ def test_new_migration_plus_new_code(engine, runtime_login, monkeypatch, capsys,
     assert detail["plugins"]["extra"] == ["extra_0001", "extra_0002"]
 
 
+@pytest.mark.postgres_only("migration history")
 def test_failing_migration_rolls_everything_back(engine, runtime_login, monkeypatch, capsys,
                                                  extra_installed):
     (extra_installed.migrations / "extra_0002.py").write_text(EXTRA_0002_FAIL)
@@ -223,7 +228,7 @@ def test_missing_plugin_refuses_before_any_write(engine, runtime_login, monkeypa
     assert books_update.main([]) == 1
     out, err = capsys.readouterr()
     assert out == ""
-    assert err == ("These books use the plugin ghost 1.0.0, which this engine does not have. "
+    assert err == ("These books use the app ghost 1.0.0, which this engine does not have. "
                    "Nothing was changed.\n")
     assert picture(engine) == before_picture
     assert _installs(engine) == before_installs
@@ -241,8 +246,8 @@ def test_missing_history_refuses_before_any_write(engine, runtime_login, monkeyp
     assert books_update.main([]) == 1
     out, err = capsys.readouterr()
     assert out == ""
-    assert err == ("These books have tables for plugin sales, but their migration history for that "
-                   "plugin is missing, so the engine cannot update them. "
+    assert err == ("These books have tables for app sales, but their migration history for that "
+                   "app is missing, so the engine cannot update them. "
                    "Nothing was changed.\n")
     assert picture(engine) == before_picture
 
@@ -285,6 +290,7 @@ def test_books_with_no_core_history_refuse(engine, runtime_login, monkeypatch, c
     assert picture(engine) == before_picture
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_role_at_the_url_gate_refuses(engine, runtime_login, monkeypatch, capsys):
     monkeypatch.setenv("ERPCLAW_DATABASE_URL", runtime_login)
     monkeypatch.setenv("ERPCLAW_MIGRATION_URL", runtime_login)

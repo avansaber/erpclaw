@@ -1,7 +1,9 @@
 """The outside door: a plugin may fetch a figure from the internet, but only from a host it named.
 
 Every such call goes through `get_json`. The plugin names its hosts in its manifest
-(`capabilities.network`); any other host is refused and nothing is sent. Every result
+(`capabilities.network`); any other host is refused and nothing is sent. A connector whose
+manifest allows a person host also reaches the one host the person named on its switch-on
+card, in the books that store it, while those books' block (`for_books`) runs. Every result
 carries its source: the host that answered and when. Recorded replies let tests play a
 fixed answer without touching the network.
 """
@@ -20,9 +22,10 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import select, text
+from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import NoSuchTableError
 
-from . import common, outside_runs, plugins
+from . import common, dialect, outside_runs, plugins
 from .db import DEMO_MARK, EVAL_MARK, owner
 
 _SIZE_LIMIT = 1_000_000
@@ -39,7 +42,25 @@ class Fetched:
 
 
 _books_marked: ContextVar[bool | None] = ContextVar("erpclaw_outside_books_marked", default=None)
-_books_db_id: ContextVar[int | None] = ContextVar("erpclaw_outside_books_db_id", default=None)
+_books_db_id: ContextVar[int | str | None] = ContextVar("erpclaw_outside_books_db_id", default=None)
+# The host each switched-on app of these books stores as named by the person, by app; empty outside `for_books`.
+_person_hosts: ContextVar[dict[str, str] | None] = ContextVar("erpclaw_outside_person_hosts", default=None)
+
+
+def _stored_person_hosts(conn) -> dict[str, str]:
+    """The person-named host of each switched-on app of these books that stores one; empty for books without them."""
+    from . import models as m
+
+    try:
+        columns = {column["name"] for column in inspect(conn).get_columns("plugin_install")}
+    except NoSuchTableError:
+        return {}
+    if "person_host" not in columns:
+        return {}
+    install = m.plugin_install
+    rows = conn.execute(select(install.c.name, install.c.person_host).where(
+        install.c.status == "installed", install.c.person_host.is_not(None))).all()
+    return {name: host for name, host in rows}
 
 
 @contextlib.contextmanager
@@ -50,16 +71,20 @@ def for_books(conn):
     replay directory is set, the mark decides whether a recorded reply is read (marked
     books) or the network is used (unmarked books). With the directory set, the books'
     database id is read too, so the keyed call can count its recorded replies per books.
+    The host each switched-on app of these books stores as named by the person is read
+    too: the host rule reaches it only inside this block.
     """
     marked = bool(conn.execute(select(owner.c.mark).where(owner.c.mark.in_((DEMO_MARK, EVAL_MARK)))).first())
     token = _books_marked.set(marked)
     db_id = None
     if os.environ.get(_REPLAY_ENV):
-        db_id = conn.execute(text("SELECT oid FROM pg_database WHERE datname = current_database()")).scalar()
+        db_id = dialect.books_identity(conn)
     id_token = _books_db_id.set(db_id)
+    hosts_token = _person_hosts.set(_stored_person_hosts(conn))
     try:
         yield
     finally:
+        _person_hosts.reset(hosts_token)
         _books_db_id.reset(id_token)
         _books_marked.reset(token)
 
@@ -89,7 +114,7 @@ def _send(url: str, timeout_s: float) -> bytes:
 
 
 def _deny(plugin: str, host: str) -> common.Refusal:
-    return common.Refusal(f"Host '{host}' is not allowed for plugin '{plugin}'.", "host_not_allowed")
+    return common.Refusal(f"Host '{host}' is not allowed for app '{plugin}'.", "host_not_allowed")
 
 
 def _unavailable(host: str) -> common.Refusal:
@@ -160,25 +185,38 @@ def _parse(host: str, raw: bytes) -> object:
         raise _unavailable(host) from None
 
 
+def _allowed_hosts(plugin: str) -> list[str] | None:
+    """The hosts the plugin may reach now, in lower case: its `capabilities.network`, then the
+    host the person named for it in the books of the current `for_books` block, when its
+    manifest allows a person host. The flag is read at each call, so a stored host of a
+    manifest that no longer allows one is never reached. None for a plugin not loaded here.
+    """
+    plugins.load_plugins()
+    owned = plugins.REGISTRY.plugins.get(plugin)
+    if owned is None:
+        return None
+    names = [str(entry).lower() for entry in owned.manifest.capabilities.network]
+    stored = (_person_hosts.get() or {}).get(plugin) if owned.manifest.person_host else None
+    if stored and stored.lower() not in names:
+        names.append(stored.lower())
+    return names
+
+
 def _allowed_host(plugin: str, url: str) -> str:
     """The address's host when it passes the door's rule; else `host_not_allowed`.
 
     The address must be `https`, with no user name or password in it and with port 443 or
-    no port, and its host must equal one entry of the plugin's `capabilities.network`.
-    Anything else is refused and nothing is sent. `get_json` and the keyed call share it.
+    no port, and its host must equal an entry of the plugin's `capabilities.network`, or
+    the one host the person named for it in these books (`_allowed_hosts`). Anything
+    else is refused and nothing is sent. `get_json` and the keyed call share it.
     """
-    plugins.load_plugins()
-    try:
-        allowed = plugins.REGISTRY.plugins[plugin].manifest.capabilities.network
-    except KeyError:
-        allowed = None
+    names = _allowed_hosts(plugin)
     host = _host_of(url)
     parts = _split(url)
     try:
         port = parts.port if parts is not None else None
     except ValueError:
         port = "bad"
-    names = [str(entry).lower() for entry in allowed] if allowed is not None else None
     if (
         names is None
         or parts is None
@@ -197,7 +235,8 @@ def get_json(plugin: str, url: str, params: dict | None = None, *, replay_key: s
     """Fetch JSON from one of the plugin's named hosts.
 
     The address must be `https`, with no user name or password in it and with port 443 or
-    no port, and its host must equal one entry of the plugin's `capabilities.network`.
+    no port, and its host must equal an entry of the plugin's `capabilities.network`, or
+    the host the person named for it in these books.
     Anything else is refused with `host_not_allowed` and nothing is sent. A call past the
     current run's budget is refused, before anything is sent or read back. A failed call is
     refused with `outside_unavailable`. Every number in the reply is a `Decimal`.

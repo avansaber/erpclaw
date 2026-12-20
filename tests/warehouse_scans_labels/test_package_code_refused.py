@@ -13,6 +13,7 @@ from erpclaw_core import approvals
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import metadata
 from erpclaw_core.plugins import call_service, disable_plugin
+import pytest
 
 WORDS = "BOX-1 is already the barcode of package PKG-2026-00001."
 
@@ -77,6 +78,7 @@ def test_a_barcode_card_made_before_the_pack_is_superseded(engine):
                                                                     ("PKG-2026-00002", "BOX-9")]
 
 
+@pytest.mark.postgres_only("row locks")
 def test_an_add_card_and_a_pack_card_for_one_code_give_it_once(engine):
     b = binned(engine)
     number = picked(b, "Acme Corporation", ("Widget", "10"))

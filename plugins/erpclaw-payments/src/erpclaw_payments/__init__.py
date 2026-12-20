@@ -40,7 +40,8 @@ _kwargs: dict = dict(
     events=Events(emits=[], consumes=[]), slots={}, voucher_types=[],
     capabilities=Capabilities(network=list(NETWORK_HOSTS), files=[]), metrics=[],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES], uses=[],
-    plugin_contract="plugin/5", tier="optional", areas=list(AREAS),
+    planned_areas=["planned.connector.stripe"],
+    plugin_contract="plugin/6", tier="optional", areas=list(AREAS),
 )
 # The key names and the state tables are manifest fields of the connector contract; they are declared once the
 # core's manifest has them.
@@ -49,6 +50,7 @@ if "key_names" in Manifest.model_fields:
 if "state_tables" in Manifest.model_fields:
     _kwargs["state_tables"] = list(STATE_TABLES)
 _kwargs.update(JOINED)
+_kwargs["uses"] = [*_kwargs["uses"], "budgets.spend_left?", "budgets.check_spend?"]
 
 MANIFEST = Manifest(**_kwargs)
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector", contracts=list(CONTRACTS), services=list(SERVICES),

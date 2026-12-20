@@ -1,5 +1,4 @@
 """Document amounts use the currency stored on the document."""
-from dataclasses import replace
 from decimal import Decimal
 
 from erpclaw_core import door
@@ -57,28 +56,33 @@ def test_foreign_credit_note(engine, monkeypatch):
     _, posted = _play(engine, owner, "create_credit_note", {"invoice": invoice["data"]["number"], "everything": True})
     number = posted["data"]["number"]
     # Foreign credit creation is currently refused; emulate its stored row at the read boundary.
-    class Connection:
-        def __init__(self, conn):
-            self.conn = conn
-        def execute(self, query, *args, **kwargs):
-            result = self.conn.execute(query, *args, **kwargs)
+    with read_only(engine) as conn:
+        real_execute = conn.execute
+
+        def foreign_row(query, *args, **kwargs):
+            result = real_execute(query, *args, **kwargs)
             if str(query).startswith("SELECT sales_credit_note."):
                 rows = [dict(row, currency="EUR") for row in result.mappings().all()]
+
                 class Rows:
                     def mappings(self):
                         return self
+
                     def all(self):
                         return rows
+
+                    def first(self):
+                        return rows[0] if rows else None
+
                     def __iter__(self):
                         return iter(rows)
+
                 return Rows()
             return result
-    with read_only(engine) as conn:
-        ctx = company_ctx(conn)
-        stored_taxes = documents._stored_taxes
-        monkeypatch.setattr(documents, "_stored_taxes",
-                            lambda _ctx, kind, ident: stored_taxes(ctx, kind, ident))
-        model = documents.get_invoice_model(replace(ctx, conn=Connection(conn)), number)
+
+        # The stored row is read behind the sales read, so it is changed on the books' own connection.
+        monkeypatch.setattr(conn, "execute", foreign_row)
+        model = documents.get_invoice_model(company_ctx(conn), number)
     assert model["currency"] == "EUR"
     text, html = _render(model)
     for value in ("56.00", "45.00", "101.00", "0.00"):

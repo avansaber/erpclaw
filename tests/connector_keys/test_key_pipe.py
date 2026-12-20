@@ -59,15 +59,15 @@ def test_prepare_reads_the_keys_and_closes_the_descriptor(engine, monkeypatch):
     fd = pipe_document(keys_document(STRIPE, PAYPAL_ID, PAYPAL_SECRET, SIMPLEFIN))
     app_mod.prepare(for_start=True, connector_keys_fd=fd)
     _assert_closed(fd)
-    assert connector_keys.get("payments", "stripe_restricted_key")._value == "sk-live-restricted-key"
-    assert connector_keys.get("payments", "paypal_client_id")._value == "paypal-client-id"
-    assert connector_keys.get("payments", "paypal_client_secret")._value == "paypal-client-secret"
-    assert connector_keys.get("bank_feeds", "simplefin_access_url")._value == \
+    assert connector_keys._get("payments", "stripe_restricted_key")._value == "sk-live-restricted-key"
+    assert connector_keys._get("payments", "paypal_client_id")._value == "paypal-client-id"
+    assert connector_keys._get("payments", "paypal_client_secret")._value == "paypal-client-secret"
+    assert connector_keys._get("bank_feeds", "simplefin_access_url")._value == \
         "https://bridge.simplefin.org/access/abc"
     assert connector_keys.given("payments") == {"stripe_restricted_key", "paypal_client_id",
                                                 "paypal_client_secret"}
     assert connector_keys.given("bank_feeds") == {"simplefin_access_url"}
-    assert connector_keys.get("payments", "missing_key") is None
+    assert connector_keys._get("payments", "missing_key") is None
     assert connector_keys.given("exchange_rates") == set()
 
 
@@ -77,7 +77,7 @@ def test_prepare_with_an_empty_keys_list_is_valid(engine, monkeypatch):
     app_mod.prepare(for_start=True, connector_keys_fd=fd)
     _assert_closed(fd)
     assert connector_keys.given("payments") == set()
-    assert connector_keys.get("payments", "stripe_restricted_key") is None
+    assert connector_keys._get("payments", "stripe_restricted_key") is None
 
 
 def test_prepare_replaces_the_whole_set(engine, monkeypatch):
@@ -87,8 +87,8 @@ def test_prepare_replaces_the_whole_set(engine, monkeypatch):
     connector_keys.install({("payments", "stripe_restricted_key"): SecretValue("old")})
     fd = pipe_document(keys_document(SIMPLEFIN))
     app_mod.prepare(for_start=True, connector_keys_fd=fd)
-    assert connector_keys.get("payments", "stripe_restricted_key") is None
-    assert connector_keys.get("bank_feeds", "simplefin_access_url")._value == \
+    assert connector_keys._get("payments", "stripe_restricted_key") is None
+    assert connector_keys._get("bank_feeds", "simplefin_access_url")._value == \
         "https://bridge.simplefin.org/access/abc"
 
 
@@ -219,9 +219,9 @@ def test_undeclared_pairs_are_dropped_with_a_warning(engine, monkeypatch, caplog
     fd = pipe_document(payload)
     with caplog.at_level(logging.WARNING, logger="erpclaw_core.connector_keys"):
         app_mod.prepare(for_start=True, connector_keys_fd=fd)
-    assert connector_keys.get("payments", "stripe_restricted_key")._value == "sk-live-restricted-key"
-    assert connector_keys.get("payments", "future_key") is None
-    assert connector_keys.get("unknown_connector", "some_key") is None
+    assert connector_keys._get("payments", "stripe_restricted_key")._value == "sk-live-restricted-key"
+    assert connector_keys._get("payments", "future_key") is None
+    assert connector_keys._get("unknown_connector", "some_key") is None
     warnings = [r for r in caplog.records if r.name == "erpclaw_core.connector_keys"
                 and r.levelno == logging.WARNING]
     assert len(warnings) == 2
@@ -236,7 +236,7 @@ def test_main_starts_with_keys(engine, monkeypatch):
     fd = pipe_document(keys_document(STRIPE))
     assert app_mod.main(["--connector-keys-fd", str(fd)]) == 0
     _assert_closed(fd)
-    assert connector_keys.get("payments", "stripe_restricted_key")._value == "sk-live-restricted-key"
+    assert connector_keys._get("payments", "stripe_restricted_key")._value == "sk-live-restricted-key"
 
 
 def test_main_check_with_keys_refuses_and_keeps_the_pipe(monkeypatch, capsys):
@@ -266,4 +266,5 @@ def test_main_usage_errors_print_the_usage_line(argv, capsys):
     assert app_mod.main(argv) == 2
     out = capsys.readouterr()
     assert out.out == ""
-    assert out.err == "usage: erpclaw-books-server [--check] [--connector-keys-fd N] | --print-connectors\n"
+    assert out.err == ("usage: erpclaw-books-server [--check] [--apps-dir DIR] [--connector-keys-fd N] "
+                       "| --print-connectors | --check-app WHEEL --backup DIR\n")

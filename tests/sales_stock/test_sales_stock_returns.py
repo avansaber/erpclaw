@@ -13,6 +13,8 @@ from erpclaw_core.common import Refusal
 from erpclaw_sales import tables as sales_t
 
 from sales_books import Books
+from conftest import file_books
+
 
 D = Decimal
 
@@ -20,6 +22,7 @@ D = Decimal
 @pytest.fixture
 def delivered(engine):
     """sales_order_delivered_in_two_parts.md through its invoice: 50 delivered at 312.50, then 30 at 196.50."""
+    engine = file_books(engine)
     b = Books(engine, "Oscorp Supplier")
     b.warehouse("Main Warehouse", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Oscorp Industries")
@@ -85,6 +88,7 @@ def test_the_split_is_inside_the_cards_digest(delivered):
 
 @pytest.fixture
 def two_lines(engine):
+    engine = file_books(engine)
     b = Books(engine, "Two Lines Co")
     raw = b.stock_account("1131", "Raw Materials")
     b.warehouse("Raw Materials Store", raw, default=True)

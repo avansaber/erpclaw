@@ -73,7 +73,7 @@ def test_ten_reports_with_purchases_off(books):
             continue
         assert off[name]["data"] == on[name]["data"], name
         assert off[name]["text"] == on[name]["text"], name
-    note = "Document numbers are not shown: the purchases plugin is switched off."
+    note = "Document numbers are not shown: the purchases app is switched off."
     assert note not in on["general_ledger"]["text"]
     assert note in off["general_ledger"]["text"], off["general_ledger"]["text"]
     assert off["general_ledger"]["amounts"] == on["general_ledger"]["amounts"]

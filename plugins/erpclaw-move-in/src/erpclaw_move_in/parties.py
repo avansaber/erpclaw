@@ -6,7 +6,6 @@ links to its new party.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Literal
@@ -16,10 +15,10 @@ from pydantic import field_validator as pydantic_validator
 
 from erpclaw_core.codes import next_code, peek_code
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.ledger import lock_chain
-from erpclaw_core.masters import _near, _norm, _same_name, customers, suppliers
+from erpclaw_core.masters import customers, near, normalise_name, same_name, suppliers
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.party_contracts import AddCustomer, AddSupplier, party_plan
 
@@ -92,10 +91,6 @@ class ImportSuppliers(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Importing suppliers posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _model_error(row_no: int, exc: Exception) -> Refusal:
@@ -197,8 +192,8 @@ def _plan(ctx: Ctx, kind: str, source: str, column_map: dict[str, str], held) ->
         except Refusal as exc:
             raise Refusal(f"Row {row_no}: {exc.message}", "import_row", field="file") from None
         name = checked.name
-        if any(_same_name(name, earlier, False) for earlier in seen_names):
-            raise Refusal(f"Row {row_no}: {_norm(name)} appears twice in this file.", "party_twice")
+        if any(same_name(name, earlier, False) for earlier in seen_names):
+            raise Refusal(f"Row {row_no}: {normalise_name(name)} appears twice in this file.", "party_twice")
         old_id = _text(values, "old_id")
         if old_id is not None:
             check_old_id_and_link(
@@ -215,7 +210,7 @@ def _plan(ctx: Ctx, kind: str, source: str, column_map: dict[str, str], held) ->
             seen_codes.add(folded)
         near_name = near_book["name"] if near_book is not None else None
         if near_name is None and seen_names:
-            earlier = _near([{"name": item} for item in seen_names], name)
+            earlier = near([{"name": item} for item in seen_names], name)
             near_name = earlier[0]["name"] if earlier else None
         if near_name is not None:
             plan.warnings.append(
@@ -295,10 +290,11 @@ def _preview(ctx: Ctx, kind: str, inp: ImportCustomers | ImportSuppliers) -> Pre
     for warning in plan.warnings:
         sh.warning(warning)
     nothing_posted(sh)
-    return Preview(sh.card(), _token(inp.file, inp.source, json.dumps(inp.column_map, sort_keys=True),
-                                     plan.sha, json.dumps([item.__dict__ for item in plan.rows], sort_keys=True,
-                                                          default=str),
-                                     json.dumps(plan.warnings), json.dumps(plan.codes)))
+    token = state_token(inp.file, inp.source, json.dumps(inp.column_map, sort_keys=True),
+                        plan.sha, json.dumps([item.__dict__ for item in plan.rows], sort_keys=True,
+                                             default=str),
+                        json.dumps(plan.warnings), json.dumps(plan.codes))
+    return Preview(sh.card(), token)
 
 
 def _commit(ctx: Ctx, kind: str, inp: ImportCustomers | ImportSuppliers, key: str) -> Result:
@@ -384,7 +380,7 @@ IMPORT_CUSTOMERS = WriteContract(
     "to its new customer.",
     ImportCustomers, preview=preview_import_customers, commit=commit_import_customers,
     find_by_operation_key=found_import_customers, read_set=read_set_import_customers,
-    moves_money=False, no_date_reason={"en": "Importing customers posts nothing."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Importing customers posts nothing."})
 
 IMPORT_SUPPLIERS = WriteContract(
     "import_movein_suppliers", "move_in", "write",
@@ -395,7 +391,7 @@ IMPORT_SUPPLIERS = WriteContract(
     "links to its new supplier.",
     ImportSuppliers, preview=preview_import_suppliers, commit=commit_import_suppliers,
     find_by_operation_key=found_import_suppliers, read_set=read_set_import_suppliers,
-    moves_money=False, no_date_reason={"en": "Importing suppliers posts nothing."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Importing suppliers posts nothing."})
 
 CONTRACTS = [IMPORT_CUSTOMERS, IMPORT_SUPPLIERS]
 

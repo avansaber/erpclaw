@@ -24,7 +24,7 @@ from pydantic import BeforeValidator, Field, WithJsonSchema
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
-from erpclaw_core.item_contracts import _no_float
+from erpclaw_core.item_contracts import no_float
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.money import fmt_qty, to_decimal
 from erpclaw_core.outcomes import committed_result
@@ -36,9 +36,9 @@ NAME = "import_movein_open_order"
 PREVIEW_SERVICE = "sales.preview_import_sales_order"
 IMPORT_SERVICE = "sales.import_sales_order"
 
-Quantity = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
+Quantity = Annotated[Decimal, BeforeValidator(no_float), Field(gt=0, max_digits=18, decimal_places=4),
                      WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
-Delivered = Annotated[Decimal, BeforeValidator(_no_float), Field(ge=0, max_digits=18, decimal_places=4),
+Delivered = Annotated[Decimal, BeforeValidator(no_float), Field(ge=0, max_digits=18, decimal_places=4),
                       WithJsonSchema({"type": "number", "minimum": 0})]
 
 
@@ -154,7 +154,7 @@ CONTRACT = WriteContract(
     "each order; nothing posts.",
     ImportOpenOrder, preview=preview_open_order, commit=commit_open_order,
     find_by_operation_key=open_order_by_key, read_set=read_set_open_order, amounts=("total",),
-    moves_money=False)
+    moves_money=False, policy_class="ask")
 
 CONTRACTS = [CONTRACT]
 

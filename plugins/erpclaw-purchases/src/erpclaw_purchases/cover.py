@@ -312,7 +312,7 @@ COVER_BILL_WITH_ORDER = WriteContract(
     "Attach the lines of a posted service bill to a service order's lines by item, "
     "so the order counts them as billed; the bill already posted.",
     CoverBillWithOrder, preview=preview, commit=commit, read_set=read_set,
-    find_by_operation_key=_by_key, amounts=(), moves_money=False,
+    find_by_operation_key=_by_key, amounts=(), moves_money=False, policy_class="routine",
     no_date_reason={"en": "covering a bill posts nothing; the bill already posted."})
 
 CONTRACTS = [COVER_BILL_WITH_ORDER]

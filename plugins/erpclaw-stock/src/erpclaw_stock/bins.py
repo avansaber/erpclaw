@@ -4,7 +4,9 @@ The head of an item in a warehouse stays the one row with a value. A bin holds a
 pro rata from the head's value by quantity and never stored. What no bin holds is the unassigned rest, the head
 less the bins, computed on read and shown on its own line so nothing hides; it stays pickable by warehouse until
 every unit sits in a bin. A move between two places of one warehouse posts nothing and changes neither the head
-nor the warehouse total; a move out, with no target, lowers a bin for goods a delivery issued from it.
+nor the warehouse total; a move out, with no target, lowers a bin for goods a delivery issued from it. A move that
+names the stock entry whose goods it puts away or takes out records that entry's bin (the entry-bin rows), so a
+reversal can undo the entry's own move in its own bin.
 
 Other plugins reach all of it through the declared services at the end; every check lives here once.
 """
@@ -214,14 +216,51 @@ def _where(place: dict) -> str:
 
 
 def move_bin_stock(ctx: Ctx, item_id: str, warehouse_id: str, from_bin: str | None, to_bin: str | None,
-                   quantity: object, *, out: bool = False) -> dict:
+                   quantity: object, *, out: bool = False, entry: str | None = None) -> dict:
     """Make the move the preview checked, inside the commit of an approved card that declares it, the head locked
     first and every row it read compared with the card's. Only the bin rows change: no ledger line, no entry, no
     change of the head. A bin row this commit changes counts as moved, so a second move in the same commit reads
-    it as it now is. The commit's bins guard checks the pair before the commit ends."""
+    it as it now is. The commit's bins guard checks the pair before the commit ends. With `entry`, the stock entry
+    of this commit whose goods the move puts into the bin or takes out of it: the move writes that entry's row for
+    the bin (`bin_move`)."""
     s.authorize(ctx, None, "move_bin_stock")
+    return bin_move(ctx, item_id, warehouse_id, from_bin, to_bin, quantity, out=out, entry=entry)
+
+
+def _entry_fits(ctx: Ctx, item_id: str, warehouse_id: str, entry: str, plan: dict, out: bool) -> str:
+    """The bin a named entry's row is for, once the entry is checked: written in this commit, of the move's item and
+    warehouse, an `in` entry's goods going from the stock outside bins into a bin and an `out` entry's leaving a bin
+    with no target, and its rows within its quantity. A caller that breaks one of these has a fault, so it is an
+    error, not a refusal."""
+    written = ctx.extra.get("stock_entries_written", {}).get(entry)
+    if written is None:
+        raise ValueError("a bin move names only an entry its own commit wrote")
+    if (written["item"], written["warehouse"]) != (item_id, warehouse_id):
+        raise ValueError("a bin move names an entry of its own item and warehouse")
+    if written["direction"] == "in" and not out and plan["from"]["bin"] is None and plan["to"]["bin"] is not None:
+        bin_id = plan["to"]["bin"]
+    elif written["direction"] == "out" and out:
+        bin_id = plan["from"]["bin"]
+    else:
+        raise ValueError("an in entry's goods go into a bin, and an out entry's leave one")
+    eb = t.entry_bin
+    rows = [(r["bin_id"], Decimal(r["qty"])) for r in ctx.conn.execute(select(eb.c.bin_id, eb.c.qty).where(
+        eb.c.company_id == ctx.company_id, eb.c.entry_id == entry)).mappings()]
+    if any(b == bin_id for b, _ in rows):
+        raise ValueError("an entry has one row for each bin")
+    if sum((q for _, q in rows), ZERO) + plan["quantity"] > written["qty"]:
+        raise ValueError("an entry's rows stay within its quantity")
+    return bin_id
+
+
+def bin_move(ctx: Ctx, item_id: str, warehouse_id: str, from_bin: str | None, to_bin: str | None,
+             quantity: object, *, out: bool = False, entry: str | None = None, trusted=None) -> dict:
+    """The bin move itself, for a stock write that is already authorized: `move_bin_stock` after its own check, and
+    a reversal that follows its entries' bins (with `trusted` where the reversal is a trusted write). With `entry`,
+    the entry's row for the bin is written after the bin row, in the same commit."""
     plan = preview_bin_move(ctx, item_id, warehouse_id, from_bin, to_bin, quantity, out=out, lock=True)
-    s.check_fresh(ctx, [], plan["read_set"])
+    s.check_fresh(ctx, [], plan["read_set"], trusted=trusted)
+    bin_id = _entry_fits(ctx, item_id, warehouse_id, entry, plan, out) if entry is not None else None
     moved = ctx.extra.setdefault("stock_heads_moved", set())
     for place in (plan["from"], plan["to"]):
         if place is None or place["bin"] is None:
@@ -239,6 +278,9 @@ def move_bin_stock(ctx: Ctx, item_id: str, warehouse_id: str, from_bin: str | No
     into_bins = (plan["quantity"] if plan["to"] is not None and plan["to"]["bin"] is not None else ZERO) \
         - (plan["quantity"] if plan["from"]["bin"] is not None else ZERO)
     s.note_bin_move(ctx, item_id, warehouse_id, plan["on_hand"], into_bins)  # for the commit's bins guard
+    if bin_id is not None:
+        ctx.conn.execute(t.entry_bin.insert().values(id=new_id(), company_id=ctx.company_id, entry_id=entry,
+                                                     bin_id=bin_id, qty=s.qty_text(plan["quantity"])))
     return plan
 
 
@@ -395,6 +437,7 @@ class BinMoveIn(ServiceModel):
     to_bin: str | None = None
     quantity: str
     out: bool = False
+    entry: str | None = None  # the stock entry of this commit whose goods the move puts away or takes out
 
 
 class MovePlace(ServiceModel):
@@ -443,7 +486,7 @@ def preview_bin_move_fn(ctx: Ctx, inp: BinMoveIn) -> dict:
 
 def move_bin_stock_fn(ctx: Ctx, inp: BinMoveIn) -> dict:
     return _move_out(ctx, move_bin_stock(ctx, inp.item, inp.warehouse, inp.from_bin, inp.to_bin, inp.quantity,
-                                         out=inp.out))
+                                         out=inp.out, entry=inp.entry))
 
 
 class MakeBinIn(ServiceModel):

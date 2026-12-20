@@ -155,6 +155,7 @@ def test_the_export_tools_are_in_the_year_end_index_line_for_the_owner(engine, a
     assert {"export_books", "export_chart"} <= listed
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_bookkeeper_is_offered_export_chart_and_not_export_books(engine, as_shipped):
     """Offered by rights: the bookkeeper holds no ``export``, so the door
     leaves ``export_books`` out of that list and out of the index; a call

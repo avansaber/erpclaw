@@ -77,7 +77,11 @@ def expected(policy: Runtime, column: str, privilege: str) -> bool:
 CONSENT_FUNCTIONS = (
     ("erpclaw_hosted_consent_commit", "text, text, text"),
     ("erpclaw_hosted_consent_restore_withdraw", ""),
+    ("erpclaw_hosted_consent_withdraw", "text"),
 )
+#: The consent functions the runtime role may execute, by name: the commit of an approved consent card and the
+#: withdrawal of an approved withdrawal card. Only the owner executes the others (the restore's withdrawal).
+RUNTIME_CONSENT_FUNCTIONS = frozenset({"erpclaw_hosted_consent_commit", "erpclaw_hosted_consent_withdraw"})
 
 
 def _consent_functions(conn: Connection):
@@ -115,7 +119,7 @@ def _consent_differences(conn: Connection, role: str) -> list[str]:
             "CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a "
             "WHERE p.oid = %(oid)s AND a.privilege_type = 'EXECUTE'", {"oid": oid}).scalars())
         grantees.add(owner)
-        allowed = {owner, runtime} if name == CONSENT_FUNCTIONS[0][0] else {owner}
+        allowed = {owner, runtime} if name in RUNTIME_CONSENT_FUNCTIONS else {owner}
         if grantees != allowed:
             diffs.append(f"{name}: EXECUTE grantees differ from policy")
     return diffs
@@ -139,7 +143,7 @@ def apply_grants(conn: Connection, role: str) -> None:
     conn.exec_driver_sql(f"GRANT USAGE ON SCHEMA {s} TO {rq}")
     revoke_consent_executors(conn)
     for name, signature, _ in _consent_functions(conn):
-        if name == CONSENT_FUNCTIONS[0][0]:
+        if name in RUNTIME_CONSENT_FUNCTIONS:
             conn.exec_driver_sql(f"GRANT EXECUTE ON FUNCTION {signature} TO {rq}")
     verify_grants(conn, role)
 

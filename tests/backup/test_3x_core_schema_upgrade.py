@@ -13,11 +13,11 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
-from backup_support import open_target, pg_new, snapshot, upgradeable_books  # noqa: F401 (a fixture)
+from backup_support import assert_currency_rows_upgraded, open_target, pg_new, snapshot, upgradeable_books  # noqa: F401 (a fixture)
 from erpclaw_core import backup_reflect as br, ledger, restore_upgrade as ru
 from erpclaw_core import models as m
 from erpclaw_core.migrate import CORE_VERSIONS, applied_revisions, config, core_head, upgrade
-from erpclaw_core.plugins import check_installed
+from erpclaw_core.plugins import REGISTRY, check_installed
 
 from conftest import drop_everything
 
@@ -33,6 +33,13 @@ ROLES = {
     "rounding": (None, None), "retained_earnings": (None, None), "income": (None, None),
     **{role: (root, side) for role, (root, side) in m.ROLE_SIDES.items()},
 }
+
+
+def app_roles() -> dict:
+    """Every role an app declares, with the app that holds it and its root and side."""
+    return {role.name: (plugin.name, role.root, role.side)
+            for plugin in REGISTRY.plugins.values() if plugin.name != "core"
+            for role in plugin.manifest.account_roles}
 
 
 def _revisions() -> tuple[str, str]:
@@ -97,7 +104,9 @@ def test_upgrade_on_empty_books_seeds_roles_and_adds_tables_columns_and_checks(e
             "code", "phone", "tax_number", "currency", "payment_days", "on_hold", "hold_until"}
         assert {"logo_sha256", "logo_media_type"} <= {c["name"] for c in inspect(conn).get_columns("company")}
         assert "on_hold" in {c["name"] for c in inspect(conn).get_columns("supplier_payable")}
-        assert {r["name"] for r in conn.execute(select(m.account_role)).mappings()} == set(ROLES)
+        assert {r["name"]: (r["root_type"], r["normal_side"], r["owner"])
+                for r in conn.execute(select(m.account_role)).mappings()} == {
+            name: (root, side, "core") for name, (root, side) in ROLES.items()}
         assert conn.execute(select(m.uom)).all() == []
         assert conn.execute(select(m.account.c.id)).all() == []  # columns a later revision adds are not there yet
         assert "ck_attachment_voucher" not in {
@@ -230,6 +239,10 @@ def test_a_backup_at_the_parent_revision_restores_and_upgrades(engine, tmp_path,
         for name, rows in before.items():
             if name in ("alembic_version", "plugin_install"):
                 continue
+            if name == "currency":
+                # On the way to head the currency rows become ISO 4217's: every old code keeps its places.
+                assert_currency_rows_upgraded(after[name], rows)
+                continue
             if name == "account":
                 assert len(after[name]) == len(rows) + len(CHART_2A), name
                 continue
@@ -240,7 +253,12 @@ def test_a_backup_at_the_parent_revision_restores_and_upgrades(engine, tmp_path,
             assert (by_number[number]["name"], by_number[number]["account_type"]) == (name, role)
         units = {r["unit"] for r in before["item"]}
         assert {r["name"] for r in after["uom"]} == units
-        assert {r["name"] for r in after["account_role"]} == set(ROLES)
+        roles = {r["name"]: dict(r) for r in after["account_role"]}
+        core = {name for name, r in roles.items() if r["owner"] == "core"}
+        assert core == set(ROLES)
+        # every other role is one that an app declares, held by that app with its root and side
+        assert {name: (r["owner"], r["root_type"], r["normal_side"])
+                for name, r in roles.items() if name not in core} == app_roles()
     finally:
         restored.dispose()
     assert snapshot(engine) == before

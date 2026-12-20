@@ -11,13 +11,12 @@ link and a link not confirmed yet are refused with words. Posts nothing.
 """
 from __future__ import annotations
 
-import hashlib
 
 from pydantic import Field
 from sqlalchemy import select
 
 from erpclaw_core.common import Ctx, Refusal, audit, now
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import fmt, to_decimal
 
@@ -98,11 +97,6 @@ def _named(row: dict) -> str:
     return f"Stripe {row['provider_link_id']} for {row['invoice_number']}"
 
 
-def _token(row: dict) -> str:
-    parts = (row["id"], row["state"], row["provider_link_id"], row["amount"], row["currency"], row["created_at"])
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
-
 def preview_close_pay_link(ctx: Ctx, inp: ClosePayLink) -> Preview:
     row = _the_link(ctx, inp)
     old = old_links.waiting(ctx, row["invoice_number"])
@@ -119,7 +113,8 @@ def preview_close_pay_link(ctx: Ctx, inp: ClosePayLink) -> Preview:
                       "takes through it waits for your check and is never posted by itself.")
     sh.book("Nothing is posted.")
     sh.footer(f"Send a new link with {MAKE_TOOL} once it is closed. Nothing posts.")
-    return Preview(sh.card(), _token(row))
+    return Preview(sh.card(), state_token(row["id"], row["state"], row["provider_link_id"],
+                                          row["amount"], row["currency"], row["created_at"]))
 
 
 def read_set_close_pay_link(ctx: Ctx, inp: ClosePayLink) -> list[tuple[str, str]]:
@@ -145,7 +140,7 @@ CONTRACT = WriteContract(
      "make no more use of it. For a link that asks for the wrong amount; send a new one with make_pay_link. Posts "
      "nothing."),
     ClosePayLink, preview=preview_close_pay_link, commit=commit_close_pay_link, read_set=read_set_close_pay_link,
-    find_by_operation_key=results_by_key, moves_money=False, amounts=(),
+    find_by_operation_key=results_by_key, moves_money=False, policy_class="ask", amounts=(),
     no_date_reason={"en": "Closing a pay link posts nothing."})
 
 CONTRACTS = [CONTRACT]

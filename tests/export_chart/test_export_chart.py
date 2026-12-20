@@ -5,6 +5,8 @@ import zipfile
 
 from sqlalchemy import func, select
 
+from conftest import file_books
+
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -13,6 +15,7 @@ from erpclaw_core.plugins import REGISTRY
 from erpclaw_core.setup import create_company
 
 from erpclaw_export.areas import CHART_HEADER
+import pytest
 
 
 def _chart_csv(engine, cid):
@@ -39,6 +42,7 @@ def _count(engine, cid):
 
 
 def test_chart_text_equals_the_export_file_on_new_books(engine):
+    engine = file_books(engine)
     cid = create_company(engine, f"Export chart co {new_id()[:8]}")
     got = _read_chart(engine, cid)
     assert got.data["header"] == list(CHART_HEADER)
@@ -52,6 +56,7 @@ def test_chart_text_equals_the_export_file_on_new_books(engine):
 def test_chart_text_equals_the_export_file_after_an_add(engine):
     from erpclaw_core import approvals
 
+    engine = file_books(engine)
     cid = create_company(engine, f"Export chart add co {new_id()[:8]}")
     proposed = approvals.propose(engine, REGISTRY.contracts["add_account"],
                                  {"name": "Lathe", "parent": "1000", "number": "1520"},
@@ -64,6 +69,7 @@ def test_chart_text_equals_the_export_file_after_an_add(engine):
     assert got.data["count"] == _count(engine, cid)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_viewer_without_export_reads_the_chart(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()

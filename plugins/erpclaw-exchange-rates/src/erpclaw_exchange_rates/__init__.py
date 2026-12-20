@@ -14,7 +14,7 @@ MANIFEST = Manifest(
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=["api.frankfurter.dev"], files=[]), metrics=[],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
-    plugin_contract="plugin/5",
+    plugin_contract="plugin/6",
     tool_areas={"get_exchange_rate": ToolPlace(area="ledger", place=70)},
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector", contracts=[CONTRACT], services=SERVICES, title="Exchange rates",

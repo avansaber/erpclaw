@@ -14,7 +14,9 @@ from sqlalchemy import select, update
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
 from erpclaw_core import plugins
-from erpclaw_core.common import now
+from erpclaw_core.common import new_id, now
+from conftest import IS_SQLITE_RUN
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 ARGS = dict(from_address="books@example.test", display_name="Company Books",
@@ -33,7 +35,16 @@ def _email_on(engine):
 def _add(engine, name, rights):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, list(rights), [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in rights:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, list(rights), [cid])
     return door.person(engine, name)
 
 
@@ -77,7 +88,10 @@ def test_own_card_needing_another_approver_lists_for_preparer_and_approver(engin
     assert seen[0]["approvable"] is False
     # A listed card never becomes an approvable one.
     refused = door.approve(engine, card["card_id"], card["digest"], clerk)
-    assert (refused["kind"], refused["code"]) == ("refusal", "forbidden")
+    if IS_SQLITE_RUN:  # the door refuses a second person before the card's own guard
+        assert (refused["kind"], refused["code"]) == ("refusal", "single_person")
+    else:
+        assert (refused["kind"], refused["code"]) == ("refusal", "forbidden")
     # Another person who may approve it still sees it in "others".
     others = door.waiting(engine, owner)
     assert [c["card_id"] for c in others] == [card["card_id"]]

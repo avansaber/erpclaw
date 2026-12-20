@@ -193,6 +193,7 @@ def test_delete_draft_bill_refuses_submitted_naming_cancel(books):
     assert _bill(eng, number)["status"] == "submitted"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_guards_refuse_raw_cancel_without_mirror(books):
     eng, owner = books
     bill = _bill(eng, _record(eng, owner))

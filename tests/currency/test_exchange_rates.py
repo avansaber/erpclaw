@@ -87,7 +87,9 @@ def test_set_rate_with_reference_then_lookup(engine, tmp_path, monkeypatch):
     assert done["amounts"] == []
     assert done["ledger"] == []
     found = _lookup(engine, monkeypatch, "EUR", "2026-11-06")
-    assert found == {"rate": "1.085", "rate_date": "2026-11-05"}
+    with engine.connect() as conn:
+        row_id = conn.execute(select(t.currency_rate.c.id)).scalar_one()
+    assert found == {"id": row_id, "rate": "1.085", "rate_date": "2026-11-05"}
 
 
 def test_second_card_for_same_day_replaces(engine, tmp_path, monkeypatch):
@@ -107,7 +109,8 @@ def test_second_card_for_same_day_replaces(engine, tmp_path, monkeypatch):
         assert len(rows) == 1
         assert format(rows[0]["rate"], "f") == "1.09"
         assert rows[0]["rate_date"].isoformat() == "2026-11-05"
-    assert _lookup(engine, monkeypatch, "EUR", "2026-11-06") == {"rate": "1.09", "rate_date": "2026-11-05"}
+    assert _lookup(engine, monkeypatch, "EUR", "2026-11-06") == {
+        "id": rows[0]["id"], "rate": "1.09", "rate_date": "2026-11-05"}
 
 
 def test_lookup_before_any_row_refuses(engine, monkeypatch):
@@ -166,7 +169,10 @@ def test_no_reference_reply_still_stores(engine, tmp_path, monkeypatch):
     done = door.approve(engine, out["card_id"], out["digest"], owner)
     assert done["kind"] == "posted", done
     assert done["data"] == {"currency": "EUR", "rate": "1.085", "date": "2026-11-05"}
-    assert _lookup(engine, monkeypatch, "EUR", "2026-11-06") == {"rate": "1.085", "rate_date": "2026-11-05"}
+    with engine.connect() as conn:
+        row_id = conn.execute(select(t.currency_rate.c.id)).scalar_one()
+    assert _lookup(engine, monkeypatch, "EUR", "2026-11-06") == {
+        "id": row_id, "rate": "1.085", "rate_date": "2026-11-05"}
 
 
 def test_trailing_zeros_normalize_and_eight_places_hold(engine, tmp_path, monkeypatch):

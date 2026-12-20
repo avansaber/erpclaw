@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shutil
+import sqlite3
 import time
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -33,11 +35,34 @@ TEMPLATE_RETRY_SLEEP = 0.2
 
 def server_url() -> str:
     """The database server the runner makes its books on: the eval server,
-    else the test server."""
-    url = os.environ.get("ERPCLAW_EVAL_PG_URL") or os.environ.get("ERPCLAW_PG_TEST_URL")
+    else the test server. On a file books run (ERPCLAW_SQLITE_TEST_URL set)
+    the one local test file URL names the place instead; it comes first."""
+    url = os.environ.get("ERPCLAW_SQLITE_TEST_URL") or os.environ.get("ERPCLAW_EVAL_PG_URL") \
+        or os.environ.get("ERPCLAW_PG_TEST_URL")
     if not url:
-        raise RuntimeError("set ERPCLAW_EVAL_PG_URL or ERPCLAW_PG_TEST_URL")
+        raise RuntimeError("set ERPCLAW_SQLITE_TEST_URL, ERPCLAW_EVAL_PG_URL or ERPCLAW_PG_TEST_URL")
     return url
+
+
+def checkpoint_sqlite_file(path) -> None:
+    """Fold the WAL of one file into its main file (trial copies use it)."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        conn.close()
+
+
+def copy_sqlite_file(src, dst) -> None:
+    """A WAL-safe copy of one books file: checkpoint the source, copy the
+    main file only, drop side files on the copy. Engines on the source
+    must be disposed first. Same rule as tests/conftest.py."""
+    src, dst = Path(src), Path(dst)
+    checkpoint_sqlite_file(src)
+    if os.path.realpath(str(src)) != os.path.realpath(str(dst)):
+        shutil.copyfile(str(src), str(dst))
+    for suffix in ("-wal", "-shm"):
+        Path(str(dst) + suffix).unlink(missing_ok=True)
 
 
 def default_tests_dir() -> str | None:
@@ -77,30 +102,55 @@ class Books:
     """One run's throwaway books on the server of ``server_url``: each seed
     built once in its own database, each test's books a copy of it opened
     with the runtime login. ``close`` drops every database this run made,
-    then the login."""
+    then the login.
+
+    A SQLite file URL picks the file edition of the same API: each seed is
+    one .db file beside the test file, each trial a WAL-safe copy of it,
+    opened through the one file URL. There is no role and no admin engine;
+    ``close`` unlinks every file this run made. PostgreSQL is unchanged."""
 
     def __init__(self, server_url: str):
+        from erpclaw_core import dialect
         from erpclaw_core.db import require_postgresql
 
-        self.server = make_url(require_postgresql(server_url))
+        self.sqlite = dialect.is_sqlite_url(server_url)
         self.prefix = f"erpclaw_ot_{secrets.token_hex(4)}"
         self.role = f"{self.prefix}_rt"
         self.password = secrets.token_hex(16)
-        self.admin = create_engine(self.server.render_as_string(hide_password=False),
-                                   isolation_level="AUTOCOMMIT", poolclass=NullPool)
         self.made: list[str] = []
         self.engines: list[Engine] = []
         self.role_made = False
         self.trials = 0
+        if self.sqlite:
+            dialect.require_sqlite_url(server_url)
+            parsed = make_url(server_url)
+            if "_test" not in (parsed.database or ""):
+                raise RuntimeError("a SQLite trial URL must name a *_test file")
+            self.server = parsed
+            self._sqlite_dir = Path(parsed.database).parent
+            self.admin = None
+            return
+        self.server = make_url(require_postgresql(server_url))
+        self.admin = create_engine(self.server.render_as_string(hide_password=False),
+                                   isolation_level="AUTOCOMMIT", poolclass=NullPool)
+
+    def _sqlite_path(self, name: str) -> Path:
+        """The file for one seed or trial name, beside the test file."""
+        return self._sqlite_dir / f"{name}{Path(self.server.database or 'books.db').suffix or '.db'}"
+
+    def _sqlite_url(self, name: str) -> str:
+        return "sqlite:///" + str(self._sqlite_path(name))
 
     def _db_url(self, database: str, runtime: bool = False) -> str:
+        if self.sqlite:
+            return self._sqlite_url(database)
         url = self.server.set(database=database)
         if runtime:
             url = url.set(username=self.role, password=self.password)
         return url.render_as_string(hide_password=False)
 
     def ensure_role(self) -> None:
-        if self.role_made:
+        if self.sqlite or self.role_made:
             return
         with self.admin.connect() as conn:
             conn.exec_driver_sql(f'CREATE ROLE "{self.role}" LOGIN PASSWORD \'{self.password}\'')
@@ -108,6 +158,16 @@ class Books:
 
     def create_database(self, name: str, template: str = "template0") -> str:
         _check_name(name)
+        if self.sqlite:
+            path = self._sqlite_path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if template == "template0":
+                path.touch()
+            else:
+                copy_sqlite_file(self._sqlite_path(template), path)
+            if name not in self.made:
+                self.made.append(name)
+            return name
         self.ensure_role()
         deadline = time.monotonic() + TEMPLATE_WAIT_SECONDS
         while True:
@@ -129,6 +189,14 @@ class Books:
         session open on them."""
         from erpclaw_core.db import make_engine
 
+        if self.sqlite:
+            engine = make_engine(self._sqlite_url(database))
+            got = engine.url.database or ""
+            if os.path.realpath(got) != os.path.realpath(str(self._sqlite_path(database))):
+                engine.dispose()
+                raise RuntimeError(f"connected to {got}, not {self._sqlite_path(database)}")
+            self.engines.append(engine)
+            return engine
         self.ensure_role()
         engine = make_engine(self._db_url(database, runtime=runtime))
         with engine.connect() as conn:
@@ -149,6 +217,16 @@ class Books:
 
     def trial(self, seed_db: str) -> Trial:
         """A new copy of the seed database, opened with the runtime login."""
+        if self.sqlite:
+            wanted = str(self._sqlite_path(seed_db))
+            for engine in [e for e in self.engines
+                           if os.path.realpath(e.url.database or "") == os.path.realpath(wanted)]:
+                self._close_engine(engine)
+            self.trials += 1
+            name = f"{self.prefix}_t{self.trials}"
+            self.create_database(name, template=seed_db)
+            engine = self.open(name, runtime=True)
+            return Trial(engine=engine, url=self._sqlite_url(name), name=name)
         for engine in [e for e in self.engines if e.url.database == seed_db]:
             self._close_engine(engine)
         self.trials += 1
@@ -160,12 +238,24 @@ class Books:
     def finish(self, trial: Trial) -> None:
         """Close a trial's books and drop its database."""
         self._close_engine(trial.engine)
+        if self.sqlite:
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(self._sqlite_path(trial.name)) + suffix).unlink(missing_ok=True)
+            if trial.name in self.made:
+                self.made.remove(trial.name)
+            return
         with self.admin.connect() as conn:
             conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{trial.name}" WITH (FORCE)')
         if trial.name in self.made:
             self.made.remove(trial.name)
 
     def _drop_database(self, name: str) -> None:
+        if self.sqlite:
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(self._sqlite_path(name)) + suffix).unlink(missing_ok=True)
+            if name in self.made:
+                self.made.remove(name)
+            return
         with self.admin.connect() as conn:
             conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
         if name in self.made:
@@ -184,7 +274,8 @@ class Books:
                     conn.exec_driver_sql(f'DROP ROLE IF EXISTS "{self.role}"')
                 self.role_made = False
         finally:
-            self.admin.dispose()
+            if self.admin is not None:
+                self.admin.dispose()
 
 
 def picture(engine: Engine) -> dict:

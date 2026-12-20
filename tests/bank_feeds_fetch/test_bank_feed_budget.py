@@ -152,6 +152,7 @@ def test_tick_quiet_without_connection(books, replay_dir):
     assert fr.staged_rows(engine) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_tick_skips_when_person_already_fetched(books, replay_dir):
     engine, owner = books
     write_reply(replay_dir, fr.BRIDGE, "GET", "accounts", _one_line(1, "2026-11-05", "10.00"),

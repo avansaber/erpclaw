@@ -8,19 +8,17 @@ A scan matches the stored text exactly after trimming, nothing else.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import Field
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from erpclaw_core import masters, units
+from erpclaw_core import dialect, masters, units
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.plugins import call_service
 from erpclaw_core.text import same_text
@@ -120,7 +118,7 @@ def _unit_plan(ctx: Ctx, item: dict, said: str | None) -> tuple[str | None, str 
         raise Refusal(f"{name} cannot be a barcode unit: it holds a control character.",
                       "barcode_bad_chars", field="unit")
     converted = units.stock_quantity(ctx, item, Decimal(1), name)
-    stored = masters._match(units._company_units(ctx), name, "unit", plural=True)["name"]
+    stored = masters.match(units.company_units(ctx), name, "unit", plural=True)["name"]
     factor = format(converted.factor.normalize(), "f")
     return stored, f"1 {stored} = {factor} {converted.stock_unit}"
 
@@ -180,7 +178,7 @@ def _same_unit(ctx: Ctx, said: str, name: str) -> bool:
     if said == name:
         return True
     try:
-        return masters._match(units._company_units(ctx), said, "unit", plural=True)["name"] == name
+        return masters.match(units.company_units(ctx), said, "unit", plural=True)["name"] == name
     except Refusal:
         return False
 
@@ -204,10 +202,6 @@ def scan_line(ctx: Ctx, scan: str, item_row: dict | None, unit: str | None, fiel
         unit_of_scan = expected
     return {"item": item_row if item_row is not None else item, "unit": unit_of_scan,
             "code": code, "kind": found["kind"]}
-
-
-def _token(card_dict: dict, rows: list) -> str:
-    return hashlib.sha256(json.dumps({"card": card_dict, "rows": rows}, sort_keys=True).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str, name: str) -> Result | None:
@@ -265,7 +259,7 @@ def _plan_bin(ctx: Ctx, inp: AddBarcode, code: str) -> dict:
     """The bin a bin's code names, found as every bin field finds it, with its words "bin B1 in Main Warehouse". A
     code that is the code of another bin of that warehouse is refused, naming that bin: a bin field reads bin codes
     before bin barcodes, so the barcode would name that bin."""
-    wh = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    wh = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")
     found = find_bin(ctx, wh["id"], inp.bin)
     for other in _bins(ctx, wh["id"]):
         if other["id"] != found["id"] and same_text(other["code"], code):
@@ -338,7 +332,7 @@ def preview_add_barcode(ctx: Ctx, inp: AddBarcode) -> Preview:
     if plan["filled"]:
         sh.filled("type", kind, "read_from_code", f"{kind}: read from the code.")
     card = sh.card()
-    return Preview(card, _token(card.as_dict(), _add_rows(ctx, plan)))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": _add_rows(ctx, plan)}, sort_keys=True)))
 
 
 def read_set_add_barcode(ctx: Ctx, inp: AddBarcode) -> list[tuple[str, str]]:
@@ -350,9 +344,10 @@ def commit_add_barcode(ctx: Ctx, inp: AddBarcode, key: str) -> Result:
     code, kind, place, item = plan["code"], plan["kind"], plan["bin"], plan["item"]
     bid = new_id()
     target = {"bin_id": place["id"]} if place is not None else {"item_id": item["id"], "unit": plan["unit"]}
-    inserted = ctx.conn.execute(pg_insert(barcode).values(
+    inserted = ctx.conn.execute(dialect.insert_on_conflict_do_nothing(
+        ctx, barcode, constraint="uq_stock_barcode_code").values(
         id=bid, company_id=ctx.company_id, code=code, kind=kind, created_at=now(), **target,
-    ).on_conflict_do_nothing(constraint="uq_stock_barcode_code").returning(barcode.c.id)).first()
+    ).returning(barcode.c.id)).first()
     name = place["name"] if place is not None else item["name"]
     if inserted is None:  # another approval took the code since the preview
         owner_row = _barcode_row(ctx, code)
@@ -376,7 +371,7 @@ ADD_BARCODE = WriteContract(
     "It posts nothing.",
     AddBarcode, preview=preview_add_barcode, commit=commit_add_barcode,
     find_by_operation_key=find_add_barcode, read_set=read_set_add_barcode,
-    moves_money=False, no_date_reason={"en": "adding a barcode posts nothing."})
+    moves_money=False, policy_class="routine", no_date_reason={"en": "adding a barcode posts nothing."})
 
 
 class RemoveBarcode(Input):
@@ -416,7 +411,7 @@ def preview_remove_barcode(ctx: Ctx, inp: RemoveBarcode) -> Preview:
     sh.line("Item" if owner["kind"] == "item" else "Bin", owner["name"])
     sh.book(NOTHING_POSTED)
     card = sh.card()
-    return Preview(card, _token(card.as_dict(), _remove_rows(ctx, row, owner)))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": _remove_rows(ctx, row, owner)}, sort_keys=True)))
 
 
 def read_set_remove_barcode(ctx: Ctx, inp: RemoveBarcode) -> list[tuple[str, str]]:
@@ -443,7 +438,7 @@ REMOVE_BARCODE = WriteContract(
     "Remove a barcode from its item or bin. It posts nothing.",
     RemoveBarcode, preview=preview_remove_barcode, commit=commit_remove_barcode,
     find_by_operation_key=find_remove_barcode, read_set=read_set_remove_barcode,
-    moves_money=False, no_date_reason={"en": "removing a barcode posts nothing."})
+    moves_money=False, policy_class="deletion", no_date_reason={"en": "removing a barcode posts nothing."})
 
 
 CONTRACTS = [ADD_BARCODE, REMOVE_BARCODE]

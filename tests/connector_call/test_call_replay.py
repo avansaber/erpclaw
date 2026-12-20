@@ -11,7 +11,7 @@ from sqlalchemy import create_engine, delete, text
 
 import call_helpers as th
 
-from erpclaw_core import db, outside
+from erpclaw_core import db, dialect, outside
 from erpclaw_core.common import Refusal
 from erpclaw_core.connector_call import call
 from erpclaw_core.db import DEMO_MARK, EVAL_MARK, data_root, owner
@@ -312,7 +312,7 @@ def test_old_count_files_are_removed(stripe, engine, replay_dir, monkeypatch):
     old = time.time() - 90000
     os.utime(stale, (old, old))
     with engine.connect() as conn:
-        oid = conn.execute(text("SELECT oid FROM pg_database WHERE datname = current_database()")).scalar()
+        oid = dialect.books_identity(conn)
     _marked_call(engine, lambda: call(stripe, "stripe_key", "GET", f"https://{STRIPE}/v1/balance"))
     assert not stale.exists()
     assert (folder / f"{oid}.json").exists()

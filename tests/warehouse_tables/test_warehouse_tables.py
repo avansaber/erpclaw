@@ -16,6 +16,8 @@ from erpclaw_core.common import new_id
 from erpclaw_core.db import Money, MoneyText
 from erpclaw_core.setup import create_company
 from erpclaw_warehouse import tables as t
+from conftest import IS_SQLITE_RUN, file_books
+
 
 AT = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -34,10 +36,15 @@ class Books:
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return Books(engine)
 
 
 def refused(conn, statement, match: str) -> None:
+    if match.startswith("uq_"):
+        match = f"(?:{match}|UNIQUE constraint failed)"
+    elif match.startswith("fk_"):
+        match = f"(?:{match}|FOREIGN KEY constraint failed)"
     with pytest.raises(DBAPIError, match=match):
         with conn.begin_nested():
             conn.execute(statement)
@@ -66,7 +73,9 @@ def package_row(books, pick, number="PKG-2026-00001", **over):
 
 
 def test_pick_number_status_and_operation_key(books):
-    other = create_company(books.engine, f"Second books {new_id()[:8]}", "USD")
+    other = None
+    if not IS_SQLITE_RUN:  # file books hold one company
+        other = create_company(books.engine, f"Second books {new_id()[:8]}", "USD")
     with books.engine.begin() as conn:
         conn.execute(t.pick.insert().values(**pick_row(books)))
         refused(conn, t.pick.insert().values(**pick_row(books)), "uq_warehouse_pick_number")
@@ -78,8 +87,9 @@ def test_pick_number_status_and_operation_key(books):
         conn.execute(t.pick.insert().values(**keyed))
         refused(conn, t.pick.insert().values(**{**keyed, "id": new_id(), "number": "PK-2026-00010"}),
                 "uq_warehouse_pick_operation_key")
-        conn.execute(t.pick.insert().values(**{**pick_row(books, operation_key=new_id()), "company_id": other,
-                                               "id": new_id()}))  # the same number in another company
+        if other is not None:  # the same number in another company
+            conn.execute(t.pick.insert().values(
+                **{**pick_row(books, operation_key=new_id()), "company_id": other, "id": new_id()}))
         conn.execute(t.pick.insert().values(**pick_row(books, number="PK-2026-00011")))  # a second null key
 
 

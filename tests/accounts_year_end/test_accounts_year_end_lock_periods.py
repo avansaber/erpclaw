@@ -255,6 +255,7 @@ def test_a_card_whose_periods_were_all_locked_meanwhile_ends(books, owner):
     assert (ended["kind"], ended["code"]) == ("refusal", "nothing_to_lock"), ended
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_approval_needs_close_period(books, owner):
     with books.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()

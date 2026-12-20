@@ -18,9 +18,8 @@ AT = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
 
 
 def _listed(b: Books):
-    with b.engine.begin() as conn:
-        cust = b.customer("Acme Corporation") if "Acme Corporation" not in b.ids else b.ids["Acme Corporation"]
-        item = b.item("Copper Wire", "28.00") if "Copper Wire" not in b.ids else b.ids["Copper Wire"]
+    cust = b.customer("Acme Corporation") if "Acme Corporation" not in b.ids else b.ids["Acme Corporation"]
+    item = b.item("Copper Wire", "28.00") if "Copper Wire" not in b.ids else b.ids["Copper Wire"]
     with b.engine.begin() as conn:
         lid = new_id()
         conn.execute(sales_t.price_list.insert().values(
@@ -34,7 +33,7 @@ def test_a_second_list_with_the_same_name_refuses(engine):
     with b.engine.begin() as conn:
         conn.execute(sales_t.price_list.insert().values(
             id=new_id(), company_id=b.company, name="Wholesale", currency="USD", created_at=AT))
-        with pytest.raises(DBAPIError, match="uq_sales_price_list_name"):
+        with pytest.raises(DBAPIError, match="(?:uq_sales_price_list_name|UNIQUE constraint failed)"):
             conn.execute(sales_t.price_list.insert().values(
                 id=new_id(), company_id=b.company, name="Wholesale", currency="USD", created_at=AT))
 
@@ -55,7 +54,7 @@ def test_a_second_price_for_one_list_and_item_refuses(engine):
         conn.execute(sales_t.item_price.insert().values(
             id=new_id(), company_id=b.company, price_list_id=lid, item_id=item,
             rate=D("25.00"), updated_at=AT))
-        with pytest.raises(DBAPIError, match="uq_sales_item_price_pair"):
+        with pytest.raises(DBAPIError, match="(?:uq_sales_item_price_pair|UNIQUE constraint failed)"):
             conn.execute(sales_t.item_price.insert().values(
                 id=new_id(), company_id=b.company, price_list_id=lid, item_id=item,
                 rate=D("26.00"), updated_at=AT))
@@ -85,7 +84,7 @@ def test_a_second_link_for_one_customer_refuses(engine):
             id=other, company_id=b.company, name="Retail", currency="USD", created_at=AT))
         conn.execute(sales_t.customer_price.insert().values(
             id=new_id(), company_id=b.company, customer_id=cust, price_list_id=lid))
-        with pytest.raises(DBAPIError, match="uq_sales_customer_price_customer"):
+        with pytest.raises(DBAPIError, match="(?:uq_sales_customer_price_customer|UNIQUE constraint failed)"):
             conn.execute(sales_t.customer_price.insert().values(
                 id=new_id(), company_id=b.company, customer_id=cust, price_list_id=other))
 
@@ -114,7 +113,7 @@ def test_a_second_return_with_the_same_number_refuses(engine):
             id=new_id(), company_id=b.company, number="SR-2026-00001", delivery_id=delivery["id"],
             posting_date=date(2026, 11, 15), currency="USD", total_cost=D("36.00"),
             operation_key=new_id(), created_by="owner", created_at=AT))
-        with pytest.raises(DBAPIError, match="uq_sales_return_number"):
+        with pytest.raises(DBAPIError, match="(?:uq_sales_return_number|UNIQUE constraint failed)"):
             conn.execute(sales_t.return_.insert().values(
                 id=new_id(), company_id=b.company, number="SR-2026-00001", delivery_id=delivery["id"],
                 posting_date=date(2026, 11, 15), currency="USD", total_cost=D("36.00"),
@@ -142,7 +141,7 @@ def test_a_return_line_of_zero_refuses_and_a_second_line_number_refuses(engine):
             id=new_id(), company_id=b.company, return_id=rid, line_no=1,
             delivery_line_id=line["id"], qty=D("2"), cost=D("36.00"), entry_id=new_id()))
     with b.engine.begin() as conn:
-        with pytest.raises(DBAPIError, match="uq_sales_return_line_no"):
+        with pytest.raises(DBAPIError, match="(?:uq_sales_return_line_no|UNIQUE constraint failed)"):
             conn.execute(sales_t.return_line.insert().values(
                 id=new_id(), company_id=b.company, return_id=rid, line_no=1,
                 delivery_line_id=line["id"], qty=D("1"), cost=D("18.00"), entry_id=new_id()))

@@ -38,7 +38,16 @@ def test_offer_lists_both_connectors_when_neither_is_on_then_hides_the_second():
         posted = door.approve(eng, card["card_id"], card["digest"], owner)
         assert posted["kind"] == "posted", posted
         tools = _by_name(eng, owner)
+        assert tools["list_plugins"]["function"]["description"] == (
+            "List the apps in ERPClaw, on and off in these books, including added apps, "
+            "with what each adds and where it connects. The list also names shipped apps that are not set up in these books. "
+            "Use the current choices in switch_on_plugin to see which apps to offer.")
+        listed = door.act(eng, "list_plugins", {}, owner)
+        statuses = {row["name"]: row["status"] for row in listed["data"]["rows"]}
+        assert statuses["email_folder"] == "on"
+        assert statuses["email"] == "off"
         prop = tools["switch_on_plugin"]["function"]["parameters"]["properties"]["plugin"]
+        assert "email_folder" not in prop["enum"]
         assert "email" not in prop["enum"], prop["enum"]
         assert "email:" not in prop["description"]
         refused = door.act(eng, "switch_on_plugin", {"plugin": "email"}, owner)

@@ -57,6 +57,7 @@ def _books(engine, name: str = "Back Cases Co") -> Books:
     return b
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_step_back_without_a_return_refuses(engine):
     b = _books(engine)
     _, so = b.run("create_sales_order", customer="Acme Corporation",
@@ -116,6 +117,7 @@ def test_a_full_return_steps_back_to_submitted_and_then_cancels(engine):
     assert _order(b, number)["status"] == "cancelled"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_part_return_leaves_cancel_refused(engine):
     b = _books(engine)
     _, so = b.run("create_sales_order", customer="Acme Corporation",
@@ -136,6 +138,7 @@ def test_a_part_return_leaves_cancel_refused(engine):
                          {"d": date(2026, 11, 16), "i": order["id"]})
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_return_of_another_order_does_not_open_the_step_back(engine):
     b = _books(engine)
     b.customer("Other Corp")

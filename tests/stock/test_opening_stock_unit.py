@@ -132,7 +132,7 @@ def world(monkeypatch):
         return lines
     monkeypatch.setattr(ledger, "check_post", check)
     monkeypatch.setattr(REGISTRY, "contract_plugin", {o.NAME: "stock"})
-    monkeypatch.setattr(approvals, "_row_digest", lambda *a: "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda *a: "digest")
     authority = RecordedApproval(ctx, lambda: SimpleNamespace(status=conn.card_status, contract=conn.card_contract, company_id="co"), lambda: conn.existing_outcome)
     authority.wrap(monkeypatch, o, "commit_opening")
     return SimpleNamespace(ctx=ctx,authority=authority, conn=conn, item=item, wh=wh, stock=stock, year=year, period=period,
@@ -279,7 +279,7 @@ def test_actual_authority_refuses_without_effects(world, monkeypatch, invalid):
 
 def test_actual_freshness_refuses_changed_account_before_first_effect(world, monkeypatch):
     prepare_commit(world, monkeypatch)
-    monkeypatch.setattr(approvals, "_row_digest", lambda conn, table, key: "changed" if (table, key) == ("account", "inventory") else "digest")
+    monkeypatch.setattr(approvals, "row_digest", lambda conn, table, key: "changed" if (table, key) == ("account", "inventory") else "digest")
     with pytest.raises(Refusal) as exc: o.commit_opening(world.ctx, inputs(), "key")
     assert exc.value.code == "stale" and world.conn.events == ["preflight"]
 
@@ -372,7 +372,7 @@ def test_frozen_migration_matches_declared_tables_without_database():
     assert frozen_lines[11] == ("\tCONSTRAINT ck_stock_voucher_kind CHECK (kind in "
                                 "('opening','count','write_off','goods_received')),")
     SCALE = "ck_stock_voucher_line_value_scale"
-    # stock_0005 and stock_0007: each differing voucher line with its reason.
+    # stock_0005, stock_0007 and stock_0009: each differing voucher line with its reason.
     PAIR = "uq_stock_voucher_line_pair"
     STOCK_0005_LINE = [
         "\tlot_id VARCHAR(36),",  # the lot this line counts, if any
@@ -384,7 +384,7 @@ def test_frozen_migration_matches_declared_tables_without_database():
         "\tCONSTRAINT fk_stock_voucher_line_bin FOREIGN KEY(company_id, bin_id) "
         "REFERENCES stock_bin (company_id, id),",  # its company key
         "\tCONSTRAINT uq_stock_voucher_line_pair UNIQUE NULLS NOT DISTINCT "
-        "(voucher_id, item_id, warehouse_id, lot_id),",  # one line for each lot
+        "(voucher_id, item_id, warehouse_id, lot_id, bin_id),",  # one line for each lot, or each bin of an item
     ]
     frozen_lines, declared_lines = frozen[1].splitlines(), declared[1].splitlines()
     assert [line for line in declared_lines if line not in STOCK_0005_LINE and SCALE not in line] == [

@@ -29,6 +29,7 @@ def _base(engine):
     return cid, sid, iid
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_order_insert_and_named_update(engine, rt):
     cid, sid, _ = _base(engine)
     order = helpers.order_row(cid, sid)
@@ -42,6 +43,7 @@ def test_order_insert_and_named_update(engine, rt):
                 ot.purchase_order.c.id == order["id"]).values(number="PO-2026-00002"))
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_order_line_update_and_clean_delete(engine, rt):
     cid, sid, iid = _base(engine)
     order = helpers.order_row(cid, sid)
@@ -61,6 +63,7 @@ def test_order_line_update_and_clean_delete(engine, rt):
             ot.purchase_order_line.c.id == line["id"]))
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_receipt_cancel_update(engine, rt):
     cid, sid, iid = _base(engine)
     order = helpers.order_row(cid, sid)
@@ -90,6 +93,7 @@ def test_match_settings_update(engine, rt):
             ot.purchase_match_settings.c.company_id == cid).values(quantity_percent="5"))
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_insert_only_table_refuses_runtime_update_and_delete(engine, rt):
     cid, sid, iid = _base(engine)
     order = helpers.order_row(cid, sid)

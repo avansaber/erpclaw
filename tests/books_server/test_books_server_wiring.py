@@ -12,6 +12,7 @@ from sqlalchemy import select
 from erpclaw_books_server.cards import utcnow
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
+from conftest import IS_SQLITE_RUN
 from test_books_server_helpers import (
     build_open,
     changed,
@@ -21,6 +22,7 @@ from test_books_server_helpers import (
     pictures,
     tool_payload,
 )
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 ANA_RIGHTS = ("view", "draft", "approve", "post", "reverse", "close_period", "export")
@@ -31,12 +33,24 @@ PRIYA_RIGHTS = ("view", "draft")
 def _make_persons(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "Ana", ["view"], [cid])
-        administration.grant(conn, "Ana", list(ANA_RIGHTS), cid)
-        administration.add_principal(conn, "Bo", ["view"], [cid])
-        administration.grant(conn, "Bo", list(BO_RIGHTS), cid)
-        administration.add_principal(conn, "Priya", ["view"], [cid])
-        administration.grant(conn, "Priya", list(PRIYA_RIGHTS), cid)
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the rows as setup
+            from erpclaw_core.common import new_id, now
+
+            for name, rights in (("Ana", ANA_RIGHTS), ("Bo", BO_RIGHTS), ("Priya", PRIYA_RIGHTS)):
+                pid = new_id()
+                conn.execute(m.principal.insert().values(
+                    id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                    token_sha256=None, created_at=now()))
+                for perm in rights:
+                    conn.execute(m.principal_grant.insert().values(
+                        principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, "Ana", ["view"], [cid])
+            administration.grant(conn, "Ana", list(ANA_RIGHTS), cid)
+            administration.add_principal(conn, "Bo", ["view"], [cid])
+            administration.grant(conn, "Bo", list(BO_RIGHTS), cid)
+            administration.add_principal(conn, "Priya", ["view"], [cid])
+            administration.grant(conn, "Priya", list(PRIYA_RIGHTS), cid)
     return {
         "owner": door.person(engine),
         "Ana": door.person(engine, "Ana"),
@@ -121,6 +135,7 @@ async def _sign_in(app, engine, name):
     return cookies, code
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_1_sign_in_sets_cookies_and_me(engine):
     async def scenario():
         _make_persons(engine)
@@ -158,6 +173,7 @@ def test_1_sign_in_sets_cookies_and_me(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_2_invoice_card_needs_sign_in_and_csrf(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -215,6 +231,7 @@ def test_2_invoice_card_needs_sign_in_and_csrf(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_3_bo_cannot_approve_ana_card(engine):
     async def scenario():
         from erpclaw_books_server.cards import utcnow
@@ -260,6 +277,7 @@ def test_3_bo_cannot_approve_ana_card(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_4_waiting_mine_and_others(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -294,6 +312,7 @@ def test_4_waiting_mine_and_others(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_5_sign_out_clears_and_me_401(engine):
     async def scenario():
         _make_persons(engine)
@@ -491,6 +510,7 @@ def test_9_priya_invoice_via_waiting_page(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_10_no_secret_leaks_on_wire(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -529,5 +549,32 @@ def test_10_no_secret_leaks_on_wire(engine):
             assert digest not in blob
             assert secret not in blob
             assert code not in blob
+
+    asyncio.run(scenario())
+
+
+def test_sign_in_cookies_are_secure_on_https(engine):
+    """On an https public address both the session and the CSRF cookie carry Secure,
+    on sign-in and on sign-out."""
+    async def scenario():
+        _make_persons(engine)
+        owner = door.person(engine)
+        built = build_open(engine, owner, open_page=False,
+                           settings_kwargs={"public_url": "https://127.0.0.1:8001"})
+        code = _mint(engine, "Ana")
+        status, _, set_cookies, payload = await _call(
+            built.app, "POST", "/api/sign-in", {"name": "Ana", "code": code})
+        assert status == 200, payload.decode()
+        for name in ("erpclaw_session=", "erpclaw_csrf="):
+            line = next(item for item in set_cookies if item.startswith(name))
+            assert "Secure" in line, line
+        cookies = _cookies(set_cookies)
+        status, _, cleared, payload = await _call(
+            built.app, "POST", "/api/sign-out", {}, cookies,
+            headers={"x-csrf": cookies["erpclaw_csrf"]})
+        assert status == 200, payload.decode()
+        for name in ("erpclaw_session=", "erpclaw_csrf="):
+            line = next(item for item in cleared if item.startswith(name))
+            assert "Secure" in line, line
 
     asyncio.run(scenario())

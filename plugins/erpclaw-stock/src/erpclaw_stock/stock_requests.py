@@ -256,7 +256,7 @@ REQUEST_STOCK = WriteContract(
     RequestStock, preview=preview_request, commit=commit_request,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
     read_set=request_read_set,
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="routine",
     no_date_reason={"en": "asking for stock posts nothing."})
 
 GET_STOCK_REQUEST = Contract(

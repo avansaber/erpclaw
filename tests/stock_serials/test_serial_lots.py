@@ -9,12 +9,21 @@ from erpclaw_stock import serials
 from erpclaw_stock import service as stock
 
 import serial_books as b
+from conftest import file_books
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 
 @pytest.fixture(params=["fifo", "moving_average"])
 def books(engine, monkeypatch, request):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name=f"serial lots {request.param}", method=request.param)
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    books = b.make_books(engine, b.case(name=f"serial lots {request.param}", method=request.param), marked=False)
+    books = b.make_books(engine, _case, marked=False)
     b.mark_tracked(books, lot_tracked=True)
     return books
 
@@ -64,8 +73,12 @@ def test_a_serial_named_with_another_lot_is_refused(books):
 
 
 def test_a_document_no_lookup_answers_is_named_by_its_kind(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial words")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine, numbers=False)
-    books = b.make_books(engine, b.case(name="serial words"))
+    books = b.make_books(engine, _case)
     b.receive(books, "GR-2026-00001", [{"item": "@item:pump", "warehouse": "@wh:main", "qty": "2",
                                         "rate": "180.00", "first_serial": "P-101", "serial_count": "2"}])
     b.sell(books, "INV-2026-00007", [{"item": "@item:pump", "warehouse": "@wh:main", "qty": "1",
@@ -78,9 +91,13 @@ def test_a_document_no_lookup_answers_is_named_by_its_kind(engine, monkeypatch):
 
 
 def test_a_number_of_two_items_is_asked_about(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial two items", items={
+        "@item:pump": {"method": "fifo"}, "@item:valve": {"method": "fifo"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    books = b.make_books(engine, b.case(name="serial two items", items={
-        "@item:pump": {"method": "fifo"}, "@item:valve": {"method": "fifo"}}))
+    books = b.make_books(engine, _case)
     b.mark_tracked(books, "@item:valve")
     b.receive(books, "GR-2026-00001", [
         {"item": "@item:pump", "warehouse": "@wh:main", "qty": "1", "rate": "180.00", "serial": "V-7"},

@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 NUMBER = 2
-TITLE = "The plugin loads with the core and its declared plugins only"
+TITLE = "The app loads with the core and its declared apps only"
 
 
 def run(target, engine) -> list[str]:
@@ -15,7 +15,7 @@ def run(target, engine) -> list[str]:
         return [target.load_error]
     if not target.loaded_alone:
         name = target.plugin.name if target.plugin is not None else "unknown"
-        return [f"plugin {name} was not loaded alone"]
+        return [f"app {name} was not loaded alone"]
     from erpclaw_core.plugins import BooksRefused, check_books
 
     try:

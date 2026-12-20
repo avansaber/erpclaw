@@ -24,7 +24,7 @@ from sqlalchemy import (
     text,
 )
 
-from .db import APPEND, READ, Money, MoneyText, Runtime, metadata, rate_check, scale_check
+from .db import APPEND, READ, Money, MoneyText, Runtime, metadata, rate_check, scale_check, sign_check
 
 currency = Table(
     "currency",
@@ -166,7 +166,7 @@ account = Table(
     Column("number", String(20), nullable=False),
     Column("name", String(200), nullable=False),
     Column("root_type", String(10), nullable=False),
-    Column("account_type", String(40), nullable=True),
+    Column("account_type", String(40), ForeignKey("account_role.name", name="ck_account_type_declared"), nullable=True),
     Column("is_group", Boolean, nullable=False, default=False),
     Column("parent_id", String(36), nullable=True),
     Column("frozen", Boolean, nullable=False, default=False),
@@ -177,7 +177,7 @@ account = Table(
     UniqueConstraint("company_id", "id", name="uq_account_company_id"),
     UniqueConstraint("company_id", "number", name="uq_account_number"),
     CheckConstraint("root_type in ('asset','liability','equity','income','expense')", name="ck_root_type"),
-    CheckConstraint(f"account_type is null or account_type in ({_quoted(ACCOUNT_TYPES)})", name="ck_account_type"),
+    CheckConstraint("account_type is null or account_type ~ '^[a-z][a-z0-9_]{1,39}$'", name="ck_account_type"),
     CheckConstraint("normal_side in ('debit','credit')", name="ck_account_normal_side"),
     CheckConstraint(f"account_type is null or account_type not in ({_quoted(ROLE_SIDES)}) or "
                     + " or ".join(f"(account_type = '{role}' and root_type = '{root}' and normal_side = '{side}')"
@@ -516,6 +516,19 @@ audit_log = Table(
     Column("detail", Text, nullable=True),
 )
 
+policy_limit = Table(  # the owner's posting limit: one routine limit per company, in the books' currency
+    "policy_limit",
+    metadata,
+    Column("company_id", String(36), ForeignKey("company.id"), primary_key=True),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("routine_limit", MoneyText, nullable=False),
+    Column("set_by", String(100), nullable=False),
+    Column("set_at", DateTime(timezone=True), nullable=False),
+    Column("operation_key", String(36), nullable=False),
+    CheckConstraint(scale_check("routine_limit", "currency"), name="ck_policy_limit_routine_limit_scale"),
+    CheckConstraint(sign_check("routine_limit", "not_negative"), name="ck_policy_limit_routine_limit_sign"),
+)
+
 PERMISSIONS = ("view", "draft", "approve", "post", "reverse", "close_period", "export", "administer_users",
                "install_plugins", "manage_secrets")  # the engine's named operations
 CARD_STATUS = ("pending", "approved", "consumed", "declined", "expired", "superseded", "invalidated")
@@ -705,7 +718,9 @@ file_object = Table(  # a stored file of a document: immutable, content-addresse
     Column("render_inputs", Text, nullable=True),  # canonical JSON, the exact bytes
     CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'", name="ck_file_object_sha256"),
     CheckConstraint("size > 0 AND size <= 10485760", name="ck_file_object_size"),
-    CheckConstraint("media_type in ('application/pdf','image/png','image/jpeg')",
+    # the feedback file's JSON text only for the feedback voucher (files.FEEDBACK_TYPE, files.FEEDBACK_VOUCHER)
+    CheckConstraint("media_type in ('application/pdf','image/png','image/jpeg') "
+                    "OR (media_type = 'application/json' AND voucher_type = 'feedback')",
                     name="ck_file_object_media_type"),
     CheckConstraint("render_inputs IS NULL OR render_inputs::json IS NOT NULL", name="ck_file_object_render_inputs"),
     UniqueConstraint("company_id", "voucher_type", "voucher_id", "sha256", name="uq_file_object_document"),
@@ -785,7 +800,35 @@ plugin_install = Table(
     Column("artifact_digest", String(64), nullable=False),
     Column("after_core_revision", String(40), nullable=False),
     Column("status", String(12), nullable=False),
+    # the one host the person named on the switch-on card of a connector that allows it; null for every other
+    Column("person_host", String(253), nullable=True),
     CheckConstraint("status in ('installed','disabled')", name="ck_plugin_install_status"),
+)
+
+# One person's approval of one outside app's exact files in these books: the
+# distribution, name and version approved, the manifest and files digests the
+# approval binds, the signing statement's signature id (empty when the app
+# carries no signature), who approved, when, and the card that approved it.
+# Read before any outside import; never updated or deleted. A fresh approval
+# for changed files under the same version appends beside the first, so the
+# bound digests and signature are part of the key.
+app_approval = Table(
+    "app_approval",
+    metadata,
+    Column("distribution", String(120), nullable=False),
+    Column("name", String(60), nullable=False),
+    Column("version", String(40), nullable=False),
+    Column("manifest_digest", String(64), nullable=False),
+    Column("files_digest", String(64), nullable=False),
+    Column("signature_id", String(64), nullable=False),
+    Column("approver", String(100), nullable=False),
+    Column("approved_at", DateTime(timezone=True), nullable=False),
+    Column("card_key", String(36), nullable=False),
+    PrimaryKeyConstraint("distribution", "name", "version", "manifest_digest", "files_digest",
+                         "signature_id", name="pk_app_approval"),
+    CheckConstraint("manifest_digest ~ '^[0-9a-f]{64}$'", name="ck_app_approval_manifest_digest"),
+    CheckConstraint("files_digest ~ '^[0-9a-f]{64}$'", name="ck_app_approval_files_digest"),
+    CheckConstraint("char_length(signature_id) in (0, 64)", name="ck_app_approval_signature_id"),
 )
 
 hosted_books_consent = Table(
@@ -811,18 +854,53 @@ hosted_books_consent = Table(
     Index("uq_hosted_books_consent_live", "company_id", "profile_name", "provider", "model_id", "endpoint_host", unique=True, postgresql_where=text("status = 'live'")),
 )
 
+# The feedback switch of one company (feedback.py): written by the approved consent card in its own commit, flipped to
+# withdrawn by the withdraw card, never deleted. At most one live record per company; none means feedback is off.
+feedback_consent = Table(
+    "feedback_consent",
+    metadata,
+    Column("id", String(36), primary_key=True),  # the consent card's operation key
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("wording_version", String(40), nullable=False),
+    Column("status", String(10), nullable=False),
+    Column("consented_at", DateTime(timezone=True), nullable=False),
+    Column("consented_by", String(100), nullable=False),  # the approving person's name
+    Column("approval_id", String(36), ForeignKey("approval.id", name="fk_feedback_consent_approval"), nullable=False),
+    Column("withdrawn_at", DateTime(timezone=True), nullable=True),
+    Column("withdrawn_by", String(100), nullable=True),
+    Column("withdrawn_key", String(36), nullable=True),  # the withdraw card's operation key
+    CheckConstraint("status in ('live','withdrawn')", name="ck_feedback_consent_status"),
+    CheckConstraint("(status = 'withdrawn') = (withdrawn_at is not null AND withdrawn_by is not null "
+                    "AND withdrawn_key is not null)", name="ck_feedback_consent_withdrawn"),
+    Index("uq_feedback_consent_live", "company_id", unique=True, postgresql_where=text("status = 'live'")),
+)
+
+# One piece of feedback a person gave, with its date, under the consent live when it was saved. Kept after a withdraw.
+feedback_answer = Table(
+    "feedback_answer",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("consent_id", String(36), ForeignKey("feedback_consent.id", name="fk_feedback_answer_consent"),
+           nullable=False),
+    Column("answered_on", Date, nullable=False),  # the company's business date when it was saved
+    Column("answer", Text, nullable=False),  # the person's own words, as given
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Index("ix_feedback_answer_consent", "company_id", "consent_id"),
+)
+
 # Core's tables, a fixed set: the loader checks marks against it, so neither a
 # table registered early nor a changed mark can make a table core's or take
 # one away (plugin interface: ownership is a mark, not import order).
 CORE_TABLES = frozenset({"currency", "company", "fiscal_year", "fiscal_period", "account", "account_role",
                          "party", "item", "uom",
                          "posting_chain_head", "posting", "ledger_entry", "dimension_set", "dimension_type",
-                         "dimension_value", "number_series", "audit_log", "approval",
+                         "dimension_value", "number_series", "audit_log", "approval", "policy_limit",
                          "principal", "principal_grant", "principal_sign_in", "principal_session",
-                         "hosted_books_consent",
+                         "hosted_books_consent", "feedback_consent", "feedback_answer",
                          "operation_outcome", "conversation_fence", "outbox",
                          "outbox_attempt", "outbox_attachment", "file_object", "upload", "attachment",
-                         "plugin_install", "erpclaw_books", "books_identity", "fiscal_year_close",
+                         "plugin_install", "app_approval", "erpclaw_books", "books_identity", "fiscal_year_close",
                          "system_of_record", "external_ref", "account_map", "sync_payload", "sync_journal"})
 from .payable_tables import PAYABLE_TABLES  # noqa: E402  (core's supplier payables tables)
 from .receivable_tables import customer_opening_receivable
@@ -838,6 +916,10 @@ for _name in CORE_TABLES:
 RUNTIME = {
     "currency": READ, "erpclaw_books": READ, "books_identity": READ,
     "hosted_books_consent": READ,
+    # the consent card inserts the record; the withdraw card sets these four; a capture and a withdraw lock the record
+    # through their read set
+    "feedback_consent": Runtime(insert=True, update=("status", "withdrawn_at", "withdrawn_by", "withdrawn_key")),
+    "feedback_answer": APPEND,  # the capture card inserts one answer; never updated or deleted
     # the setup card sets a pending company's choices; a trigger refuses the runtime role's change once it is ready
     "company": Runtime(insert=True, update=("name", "functional_currency", "fiscal_year_start_month", "date_order",
                                             "status", "time_zone", "address_line1", "address_line2", "city",
@@ -868,9 +950,14 @@ RUNTIME = {
                                              "decision_json")),
     "conversation_fence": Runtime(insert=True, update=("generation", "live_token", "updated_at")),
     "operation_outcome": APPEND,
-    # inserted by the add_person card and locked FOR SHARE at commit; the runtime gains INSERT on both
-    # tables and no UPDATE and no DELETE on either
-    "principal": Runtime(insert=True, lock=("grants_version",)), "principal_grant": APPEND,
+    # the owner's limit card inserts the company's row, or sets its limit, who set it, when and by which card; the
+    # row is locked as the card's read set at approval
+    "policy_limit": Runtime(insert=True, update=("routine_limit", "set_by", "set_at", "operation_key")),
+    # inserted by the add_person card and locked FOR SHARE at commit; the change_person and remove_person cards
+    # (people.py) set a person's disabled flag and grants version, and delete grant rows; never a person's
+    # other columns, and never a DELETE of a person
+    "principal": Runtime(insert=True, update=("disabled", "grants_version")),
+    "principal_grant": Runtime(insert=True, delete=True),
     "principal_sign_in": Runtime(update=("used_at",)),
     "principal_session": Runtime(insert=True, update=("last_seen_at", "idle_expires_at", "ended_at", "ended_why")),
     "outbox": Runtime(insert=True, update=("status", "detail", "current_attempt_id", "next_try_at", "tries",
@@ -882,7 +969,10 @@ RUNTIME = {
     "upload": Runtime(insert=True, delete=True),
     # an attachment is added by an attach card and hidden by a remove card; never deleted
     "attachment": Runtime(insert=True, update=("removed_at", "removed_by", "removed_operation_key")),
-    "plugin_install": Runtime(update=("status",), delete=True),  # installing is an owner command
+    # installing is an owner command; the switch-on card sets the status and the person's host
+    "plugin_install": Runtime(update=("status", "person_host"), delete=True),
+    # an approval is inserted by its card and never changed or removed
+    "app_approval": APPEND,
     "system_of_record": Runtime(insert=True, delete=True),
 }
 for _name, _policy in RUNTIME.items():

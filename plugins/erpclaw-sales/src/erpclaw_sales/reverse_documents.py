@@ -15,7 +15,6 @@ and a reconciled statement reopens.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import date
@@ -27,9 +26,9 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import fmt, fmt_qty, to_decimal
-from erpclaw_core.plugins import REGISTRY, call_service
+from erpclaw_core.plugins import call_service, manifest_of
 
 from . import service as s
 from . import tables as t
@@ -38,10 +37,6 @@ KINDS = {"credit_note": ("sales_credit_note", "credit note"), "discount": ("sale
          "write_off": ("sales_write_off", "write-off"), "refund": ("sales_refund", "refund")}
 BANK_WORDS = ("If a bank statement line is matched to it, that line goes back to unmatched, and a reconciled "
               "statement reopens.")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -223,7 +218,7 @@ def _unlink_bank_line(ctx: Ctx, voucher_type: str, plan: UndoPlan) -> None:
     no number of its own: the audit rows name its invoice."""
     from erpclaw_core.approvals import committing
 
-    if "bank" not in REGISTRY.plugins or committing(ctx) is None:
+    if manifest_of("bank") is None or committing(ctx) is None:
         return
     number = plan.document.get("number") or plan.invoice["number"]
     try:
@@ -294,7 +289,7 @@ def _card(ctx: Ctx, plan: UndoPlan, said_date: date | None, title: str) -> Previ
         sh.line("Status after", plan.status)
     for pay, back in plan.payments:
         sh.line(pay["number"], f"credit back {_money(sh, back)}")
-    if "bank" in REGISTRY.plugins:
+    if manifest_of("bank") is not None:
         sh.line("Bank line", BANK_WORDS)
     _books(sh, ctx, plan.mirror)
     for mv in (plan.stock or {}).get("mirror_entries", []):
@@ -311,8 +306,12 @@ def _card(ctx: Ctx, plan: UndoPlan, said_date: date | None, title: str) -> Previ
     sh.title(title)
     figures = [(p["id"], p["unallocated"]) for p, _ in plan.payments]
     inv = plan.invoice or {}
-    return Preview(sh.card(), _token(plan.kind, plan.document["id"], plan.when, inv.get("outstanding"),
-                                     inv.get("status"), json.dumps(figures, default=str)))
+    # the approval amount: the reversed document's total in the books currency
+    books = sum((ln.functional_debit if ln.functional_debit is not None else ln.debit
+                 for ln in plan.mirror), Decimal(0))
+    return Preview(sh.card(), state_token(plan.kind, plan.document["id"], plan.when, inv.get("outstanding"),
+                                     inv.get("status"), json.dumps(figures, default=str)),
+                   needs=ApprovalNeeds(amount=books))
 
 
 def _read_set(ctx: Ctx, plan: UndoPlan) -> list[tuple[str, str]]:
@@ -403,7 +402,7 @@ def _contract(name: str, model, words: str, title: str) -> WriteContract:
         preview=lambda ctx, inp: _card(ctx, plan(ctx, inp), inp.date, title),
         commit=lambda ctx, inp, key: _commit(ctx, plan(ctx, inp), key),
         find_by_operation_key=_by_key, read_set=lambda ctx, inp: _read_set(ctx, plan(ctx, inp)),
-        amounts=("amount",), moves_money=True)
+        amounts=("amount",), moves_money=True, policy_class="ask")
 
 
 CONTRACTS = [

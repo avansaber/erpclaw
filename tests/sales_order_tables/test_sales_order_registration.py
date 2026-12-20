@@ -20,7 +20,7 @@ from erpclaw_core.plugins import REGISTRY, Registry, load_plugins
 PLANTED = "erpclaw_sales.zz_planted_probe"
 CONTRACT = "list_planted_probe"
 SERVICE = "planted_probe_count"
-USE = "stock.list_warehouses?"
+USE = "stock.lots_on_hand?"
 PLACE = ToolPlace(area="quotes_orders", place=900)
 BODY = '''"""A module planted beside the sales modules."""
 from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel
@@ -51,7 +51,7 @@ CONTRACTS = [Contract("list_planted_probe", "sales", "read", "A planted read.", 
                       amounts=())]
 SERVICES = [Service("planted_probe_count", "read", CountIn, CountOut, count)]
 DECLARES = {"tool_areas": {"list_planted_probe": ToolPlace(area="quotes_orders", place=900)},
-            "uses": ["stock.list_warehouses?"]}
+            "uses": ["stock.lots_on_hand?"]}
 '''
 
 

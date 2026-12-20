@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
-import hashlib
 import json
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -40,10 +39,11 @@ from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core import attachments as core_attachments
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Service, ServiceModel, Shown,
+                                    WriteContract, state_token)
 from erpclaw_core.db import APPEND, Money, MoneyText, Qty, Runtime, metadata, rate_check, scale_check, sign_check
 from erpclaw_core.masters import customer_label, find_customer, find_item
-from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.money import upper_code, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service
 
@@ -56,17 +56,6 @@ UNIT_VALUES = ("day", "week", "month", "year")
 STATE_VALUES = ("active", "paused", "ended")
 RUN_STATE_VALUES = ("made", "skipped")
 BATCH_LIMIT = 20
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _display(day) -> str:
-    day = dt.date.fromisoformat(day) if isinstance(day, str) else day
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -356,10 +345,6 @@ def _no_float(v):
     return v
 
 
-def _upper(value):
-    return value.strip().upper() if isinstance(value, str) else value
-
-
 Number = Annotated[Decimal, BeforeValidator(_no_float),
                         Field(gt=0, max_digits=18, decimal_places=4),
                         WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
@@ -399,7 +384,7 @@ class CreateRecurring(Input):
         default=None, max_length=30,
         description="An invoice number whose lines to copy, e.g. INV-2026-00007. "
         "Leave out when the owner named the lines.")
-    currency: Annotated[str | None, BeforeValidator(_upper)] = Field(
+    currency: Annotated[str | None, BeforeValidator(upper_code)] = Field(
         default=None, min_length=3, max_length=3,
         description="The schedule currency, e.g. EUR. Leave empty for books currency.")
     discount_percent: d.Percent | None = Field(default=None, description="Percent off the invoice total, e.g. 10.")
@@ -663,7 +648,7 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
         sh.filled("start_date", iso, "today", f"{iso}: you did not send start_date, so today is used.")
     sh.book("Nothing is posted: a schedule posts nothing until its runs are made.")
     sh.title("Create a recurring invoice")
-    token = _token(cust["id"], cust["email"], plan.currency, plan.net, plan.discount_percent,
+    token = state_token(cust["id"], cust["email"], plan.currency, plan.net, plan.discount_percent,
                    plan.discount_amount, plan.tax.on, inp.unit, inp.interval, start, inp.end_date,
                    inp.max_count, inp.month_end, inp.submit, inp.email, inp.attach_files,
                    *[(p.item["id"], p.rate, p.quantity) for p in priced],
@@ -954,7 +939,7 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
     sh.line("Runs made", "Runs already made do not change.")
     sh.book("Nothing is posted: changing a schedule posts nothing.")
     sh.title("Change a recurring invoice")
-    return Preview(sh.card(), _token(sched["id"], sched["state"], plan.currency, plan.net, plan.discount_percent,
+    return Preview(sh.card(), state_token(sched["id"], sched["state"], plan.currency, plan.net, plan.discount_percent,
                                      plan.discount_amount, plan.end_date, plan.max_count, plan.submit, plan.email,
                                      plan.attach_files, *[(p.item["id"], p.rate, p.quantity) for p in priced]))
 
@@ -1059,7 +1044,7 @@ def preview_pause(ctx: Ctx, inp: OneSchedule) -> Preview:
     sh.line("Paused", "No runs are due while paused.")
     sh.book("Nothing is posted.")
     sh.title("Pause a recurring invoice")
-    return Preview(sh.card(), _token(sched["id"], sched["state"]))
+    return Preview(sh.card(), state_token(sched["id"], sched["state"]))
 
 
 def read_set_one(ctx: Ctx, inp: OneSchedule) -> list[tuple[str, str]]:
@@ -1127,7 +1112,7 @@ def preview_resume(ctx: Ctx, inp: OneSchedule) -> Preview:
     sh.line("Next run", f"{nxt[1]:%d %b %Y}" if nxt else "None: the schedule ends.")
     sh.book("Nothing is posted.")
     sh.title("Resume a recurring invoice")
-    return Preview(sh.card(), _token(sched["id"], sched["state"], ctx.today,
+    return Preview(sh.card(), state_token(sched["id"], sched["state"], ctx.today,
                                      *sorted(records), *[k for k, _ in before], nxt))
 
 
@@ -1181,7 +1166,7 @@ def preview_end(ctx: Ctx, inp: OneSchedule) -> Preview:
     sh.line("End", "No more invoices from this schedule.")
     sh.book("Nothing is posted.")
     sh.title("End a recurring invoice")
-    return Preview(sh.card(), _token(sched["id"], sched["state"]))
+    return Preview(sh.card(), state_token(sched["id"], sched["state"]))
 
 
 def commit_end(ctx: Ctx, inp: OneSchedule, key: str) -> Result:
@@ -1254,7 +1239,7 @@ def preview_skip(ctx: Ctx, inp: SkipRun) -> Preview:
     sh.book("Nothing is posted.")
     sh.title("Skip a recurring run")
     records = run_records(ctx, sched["id"])
-    return Preview(sh.card(), _token(sched["id"], sched["state"], run_no, inp.run_date, *sorted(records)))
+    return Preview(sh.card(), state_token(sched["id"], sched["state"], run_no, inp.run_date, *sorted(records)))
 
 
 def read_set_skip(ctx: Ctx, inp: SkipRun) -> list[tuple[str, str]]:
@@ -1747,21 +1732,18 @@ def preview_make(ctx: Ctx, inp: MakeDue) -> Preview:
                        "so nothing is emailed.")
     sh.title("Make due recurring invoices")
     smtp_ok, sender, folder_ok = email_state
-    token = _token(as_of, smtp_ok, sender and (
+    token = state_token(as_of, smtp_ok, sender and (
         sender.from_address, sender.from_name, sender.reply_to), folder_ok,
         *[(p.due.sched["id"], p.due.run_no, p.due.run_day, p.due.post_day, p.total, p.cannot,
            p.email_to, p.email_note) for p in chosen], left,
         *[(f["id"], f["file_id"], f["sha256"]) for p in chosen for f in (p.files or [])])
-    return Preview(sh.card(), token)
-
-
-def _rate_row_id(ctx: Ctx, currency: str, rate_date) -> str | None:
-    table = metadata.tables.get("currency_rate")
-    if table is None:
-        return None
-    return ctx.conn.execute(select(table.c.id).where(
-        table.c.company_id == ctx.company_id, table.c.currency == currency,
-        table.c.rate_date == rate_date)).scalar_one_or_none()
+    # the approval amount: every invoice this card makes, at its books total; a draft at the total it would post
+    books_total = Decimal(0)
+    for plan in made:
+        inv_ccy = plan.due.sched["currency"]
+        books_total += plan.total if inv_ccy == ctx.currency else s.convert_to_books(
+            ctx, plan.total, inv_ccy, plan.rate_spelling or "")
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=books_total))
 
 
 def read_set_make(ctx: Ctx, inp: MakeDue) -> list[tuple[str, str]]:
@@ -1808,7 +1790,7 @@ def read_set_make(ctx: Ctx, inp: MakeDue) -> list[tuple[str, str]]:
             try:
                 found = call_service(ctx, "sales", "currency.lookup_rate",
                                      {"currency": r.sched["currency"], "date": r.post_day.isoformat()})
-                rid = _rate_row_id(ctx, r.sched["currency"], dt.date.fromisoformat(found["rate_date"]))
+                rid = found.get("id")
                 if rid is not None:
                     rows.append(("currency_rate", rid))
             except Refusal:
@@ -1837,8 +1819,8 @@ def commit_make(ctx: Ctx, inp: MakeDue, key: str) -> Result:
 
     def check_email() -> None:
         if _email_state(ctx) != approved:
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_email()
     plans = [_plan_run(ctx, r, approved) for r in due]
@@ -2017,7 +1999,7 @@ CREATE_CONTRACT = WriteContract(
     CreateRecurring, preview=preview_create, commit=commit_create,
     find_by_operation_key=create_by_key, read_set=read_set_create, amounts=("total",),
     # Like a quote, the schedule stores rates and amounts and posts nothing.
-    moves_money=False, no_date_reason={"en": "A schedule posts nothing until its runs are made."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "A schedule posts nothing until its runs are made."})
 
 CHANGE_CONTRACT = WriteContract(
     "change_recurring_invoice", "sales", "write",
@@ -2025,35 +2007,35 @@ CHANGE_CONTRACT = WriteContract(
     ChangeRecurring, preview=preview_change, commit=commit_change,
     find_by_operation_key=change_by_key, read_set=read_set_change, amounts=("total",),
     # Like a quote change, the schedule stores rates and amounts and posts nothing.
-    moves_money=False, no_date_reason={"en": "Changing a schedule posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Changing a schedule posts nothing to the books."})
 
 PAUSE_CONTRACT = WriteContract(
     "pause_recurring_invoice", "sales", "write",
     "Pause a recurring invoice: no runs are due while paused.",
     OneSchedule, preview=preview_pause, commit=commit_pause,
     find_by_operation_key=pause_by_key, read_set=read_set_one, amounts=(),
-    moves_money=False, no_date_reason={"en": "Pausing a schedule posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Pausing a schedule posts nothing to the books."})
 
 RESUME_CONTRACT = WriteContract(
     "resume_recurring_invoice", "sales", "write",
     "Resume a paused recurring invoice. Runs before today are skipped, not billed.",
     OneSchedule, preview=preview_resume, commit=commit_resume,
     find_by_operation_key=resume_by_key, read_set=read_set_one, amounts=(),
-    moves_money=False, no_date_reason={"en": "Resuming a schedule posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Resuming a schedule posts nothing to the books."})
 
 END_CONTRACT = WriteContract(
     "end_recurring_invoice", "sales", "write",
     "End a recurring invoice: no more invoices from it.",
     OneSchedule, preview=preview_end, commit=commit_end,
     find_by_operation_key=end_by_key, read_set=read_set_one, amounts=(),
-    moves_money=False, no_date_reason={"en": "Ending a schedule posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Ending a schedule posts nothing to the books."})
 
 SKIP_CONTRACT = WriteContract(
     "skip_recurring_run", "sales", "write",
     "Skip one run of a recurring invoice: no invoice for that date.",
     SkipRun, preview=preview_skip, commit=commit_skip,
     find_by_operation_key=skip_by_key, read_set=read_set_skip, amounts=(),
-    moves_money=False, no_date_reason={"en": "Skipping a run posts nothing to the books."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Skipping a run posts nothing to the books."})
 
 LIST_CONTRACT = Contract(
     "list_recurring_invoices", "sales", "read",
@@ -2070,7 +2052,7 @@ MAKE_CONTRACT = WriteContract(
     "Make the due recurring invoices: one card lists each invoice to make.",
     MakeDue, preview=preview_make, commit=commit_make,
     find_by_operation_key=make_by_key, read_set=read_set_make, amounts=("total",),
-    moves_money=True)
+    moves_money=True, policy_class="ask")
 
 CONTRACTS = [CREATE_CONTRACT, CHANGE_CONTRACT, PAUSE_CONTRACT, RESUME_CONTRACT, END_CONTRACT,
              SKIP_CONTRACT, LIST_CONTRACT, DUE_CONTRACT, MAKE_CONTRACT]

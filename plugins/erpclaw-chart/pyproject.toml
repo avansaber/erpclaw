@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-chart"
 version = "0.0.1"
-description = "ERPClaw chart plugin"
+description = "ERPClaw chart app"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core"]

@@ -23,7 +23,7 @@ from erpclaw_core import document_numbers
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.money import fmt_qty, share_of
-from erpclaw_core.plugins import REGISTRY
+from erpclaw_core.plugins import manifest_of
 
 from . import numbers as stock_numbers
 from . import service
@@ -173,7 +173,7 @@ def document(ctx: Ctx, voucher_type: str, voucher_id: str) -> str:
     found = {(n["voucher_type"], n["voucher_id"]): n["number"] for n in stock_numbers.voucher_numbers_fn(
         ctx, stock_numbers.VoucherNumbersIn(pairs=[{"voucher_type": voucher_type, "voucher_id": voucher_id}])
     )["numbers"]}
-    if pair not in found and "stock" in REGISTRY.plugins:
+    if pair not in found and manifest_of("stock") is not None:
         found.update(document_numbers.numbers_for(ctx, "stock", {pair}))
     return found.get(pair) or f"a {voucher_type.replace('_', ' ')}"
 

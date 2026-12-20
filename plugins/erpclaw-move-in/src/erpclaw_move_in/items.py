@@ -9,7 +9,6 @@ and records the file as one batch.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -21,10 +20,10 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
-from erpclaw_core.item_contracts import AddItem, _committed, _item_kind_unit, item_plan, item_stock_plan
-from erpclaw_core.masters import _near, _same_name, create_item
+from erpclaw_core.item_contracts import AddItem, committed, item_kind_unit, item_plan, item_stock_plan
+from erpclaw_core.masters import create_item, near, same_name
 from erpclaw_core.plugins import call_service
 
 from . import card
@@ -61,10 +60,6 @@ class ImportMoveinItems(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Importing items posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _row_books_check(ctx: Ctx, built: AddItem, row_no: int):
@@ -168,17 +163,17 @@ def _plan(ctx: Ctx, inp: ImportMoveinItems) -> _Plan:
             place = first["loc"][0] if first["loc"] else ""
             raise Refusal(f"Row {row_no}: {place}: {first['msg']}" if place else f"Row {row_no}: {first['msg']}",
                           "import_row") from None
-        kind, unit = _item_kind_unit(built)
+        kind, unit = item_kind_unit(built)
         near_books = _row_books_check(ctx, built, row_no)
-        twice = next((old for old in earlier if _same_name(built.name, old, True)), None)
+        twice = next((old for old in earlier if same_name(built.name, old, True)), None)
         if twice is not None:
             raise Refusal(f"Row {row_no}: {built.name} appears twice in this file.", "import_row")
         near_file = None
         if earlier:
-            near_file = (_near([{"name": old} for old in earlier], built.name, plural=True) or [None])[0]
-        near = near_books if near_books is not None else near_file
-        if near is not None:
-            plan.warnings.append(f"Row {row_no}: {near['name']} is already an item; "
+            near_file = (near([{"name": old} for old in earlier], built.name, plural=True) or [None])[0]
+        similar = near_books if near_books is not None else near_file
+        if similar is not None:
+            plan.warnings.append(f"Row {row_no}: {similar['name']} is already an item; "
                                  f"this adds {built.name} as another one.")
         method, warehouse_id, warehouse_name, warehouse_new = None, None, None, False
         if kind == "stock":
@@ -228,11 +223,12 @@ def preview_import_movein_items(ctx: Ctx, inp: ImportMoveinItems) -> Preview:
     else:
         card.nothing_posted(sh)
     sh.title("Import items from a file")
-    return Preview(sh.card(), _token(plan.held.sha256, plan.source, json.dumps(plan.column_map, sort_keys=True),
-                                     json.dumps([[r.number, r.name, str(r.price), r.unit, r.kind, r.method,
-                                                  r.warehouse_id, r.warehouse_name, r.warehouse_new, r.code,
-                                                  r.old_id] for r in plan.rows]),
-                                     json.dumps(plan.warnings), json.dumps(plan.created, sort_keys=True)))
+    token = state_token(plan.held.sha256, plan.source, json.dumps(plan.column_map, sort_keys=True),
+                        json.dumps([[r.number, r.name, str(r.price), r.unit, r.kind, r.method,
+                                     r.warehouse_id, r.warehouse_name, r.warehouse_new, r.code,
+                                     r.old_id] for r in plan.rows]),
+                        json.dumps(plan.warnings), json.dumps(plan.created, sort_keys=True))
+    return Preview(sh.card(), token)
 
 
 def read_set_import_movein_items(ctx: Ctx, inp: ImportMoveinItems) -> list[tuple[str, str]]:
@@ -277,8 +273,8 @@ IMPORT_MOVEIN_ITEMS = WriteContract(
     "Import items from a held spreadsheet file, one card per file. The model names only the column map; code reads "
     "the file by its name, checks each row as adding an item by hand would, and approving adds the items.",
     ImportMoveinItems, preview=preview_import_movein_items, commit=commit_import_movein_items,
-    find_by_operation_key=_committed, read_set=read_set_import_movein_items,
-    moves_money=False, amounts=("rate",),
+    find_by_operation_key=committed, read_set=read_set_import_movein_items,
+    moves_money=False, policy_class="ask", amounts=("rate",),
     no_date_reason={"en": "Importing items posts nothing."})
 
 CONTRACTS = [IMPORT_MOVEIN_ITEMS]

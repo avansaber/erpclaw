@@ -21,10 +21,10 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.accounts import merged_ids
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.db import metadata
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
-from erpclaw_core.money import fmt, quantize, to_decimal
+from erpclaw_core.money import books_amount, fmt, quantize, to_decimal
 from erpclaw_core.periods import Period
+from erpclaw_core.plugins import call_service
 
 from . import tables_lines as lt
 from .rates import _company_rates, _latest_versions
@@ -34,9 +34,10 @@ BASIS = ("posted lines dated in the period, accrual; a cancelled invoice or bill
 
 PAYMENT_VOUCHERS = ("tax_payment", "tax_payment:reversal")
 REVERSAL = ":reversal"
-# the documents whose tax rows the report reads, by voucher type: the table that numbers them
-VOUCHER_TABLES = {"sales_invoice": "sales_invoice", "sales_credit_note": "sales_credit_note",
-                  "supplier_bill": "purchase_bill"}
+_NUMBER_SERVICES = {
+    "sales.voucher_numbers": {"sales_invoice", "sales_credit_note"},
+    "purchases.voucher_numbers": {"supplier_bill"},
+}
 
 
 @dataclass(frozen=True)
@@ -76,20 +77,21 @@ def _voucher_rates(ctx: Ctx) -> dict[tuple[str, str], Decimal]:
     return out
 
 
-def _to_books(ctx: Ctx, foreign: Decimal, rate: Decimal) -> Decimal:
-    """A foreign figure in books money: round_half_up(foreign x rate) at the books scale, the math of
-    `currency.convert` that the postings use (the tax plugin declares no call to the currency plugin)."""
-    return quantize(foreign * rate, ctx.currency)
-
-
-def _voucher_number(ctx: Ctx, voucher_type: str, voucher_id: str) -> str:
-    """The number the owner knows a voucher by, read through core's table registry."""
-    table = metadata.tables.get(VOUCHER_TABLES.get(voucher_type, ""))
-    if table is None:
-        return voucher_id
-    number = ctx.conn.execute(select(table.c.number).where(
-        table.c.company_id == ctx.company_id, table.c.id == voucher_id)).scalar_one_or_none()
-    return number or voucher_id
+def _voucher_labels(ctx: Ctx, keys: set[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    """Ask the owning apps for the numbers printed in tax checks."""
+    labels: dict[tuple[str, str], str] = {}
+    for service, types in _NUMBER_SERVICES.items():
+        pairs = [{"voucher_type": vtype, "voucher_id": vid} for vtype, vid in sorted(keys) if vtype in types]
+        if not pairs:
+            continue
+        try:
+            result = call_service(ctx, "tax", service, {"pairs": pairs})
+        except Refusal as exc:
+            if exc.code != "plugin_not_enabled":
+                raise
+            continue
+        labels.update({(row["voucher_type"], row["voucher_id"]): row["number"] for row in result["numbers"]})
+    return labels
 
 
 def _counted_on(ctx: Ctx, accounts: set[str]) -> dict[str, str]:
@@ -171,7 +173,7 @@ def owed_by_tax(ctx: Ctx, start: date | None = None, end: date | None = None) ->
             if rate is None:
                 raise Refusal(f"The tax report can't value {name} without its document rate.",
                               "tax_rate_missing")
-            figure = _to_books(ctx, amount, rate)
+            figure = books_amount(amount, rate, ctx.currency)
             if kind == "tax":
                 held = foreign_tax.setdefault((vtype, vid, liability_of.get(name)), [Decimal(0), direction, day])
                 held[0] += figure
@@ -194,12 +196,16 @@ def owed_by_tax(ctx: Ctx, start: date | None = None, end: date | None = None) ->
     if shown:
         account_name = {aid: name for name, aid in liability_of.items()}
         ledger_tax = _posted_tax(ctx, {(vt, vid) for vt, vid, _ in shown}, {aid for _, _, aid in shown})
+        differences = []
         for (vtype, vid, aid), (rows, direction, _) in sorted(shown.items()):
             held = ledger_tax.get((vtype, vid, aid), Decimal(0))
             held = quantize(-held if direction == "in" else held, ctx.currency)  # input tax is a debit
             if held != rows:
-                checks.setdefault(account_name[aid], []).append(
-                    TaxCheck(_voucher_number(ctx, vtype, vid), rows, held))
+                differences.append((vtype, vid, aid, rows, held))
+        labels = _voucher_labels(ctx, {(vtype, vid) for vtype, vid, *_ in differences})
+        for vtype, vid, aid, rows, held in differences:
+            checks.setdefault(account_name[aid], []).append(
+                TaxCheck(labels.get((vtype, vid)) or vid, rows, held))
     want = _counted_on(ctx, set(liability_of.values()))
     q = (select(m.ledger_entry.c.account_id, m.ledger_entry.c.debit,
                 m.ledger_entry.c.credit)

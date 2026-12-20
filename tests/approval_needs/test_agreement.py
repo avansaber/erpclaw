@@ -14,6 +14,7 @@ from bookdiff import snapshot
 from service_plugins import install
 from standin import NEXT, PLANTED, reset
 from test_plugins import plug
+import pytest
 
 
 def _persons(engine):
@@ -103,9 +104,11 @@ def _run_case(engine, monkeypatch, preparer_name: str):
     assert done["kind"] == "posted"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_agreement_with_preparer_in_group(engine, monkeypatch):
     _run_case(engine, monkeypatch, "Ava")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_agreement_with_preparer_out_of_group(engine, monkeypatch):
     _run_case(engine, monkeypatch, "Ben")

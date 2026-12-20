@@ -321,6 +321,28 @@ def test_token_file_is_0600_and_roundtrips(tmp_path, monkeypatch):
     assert read_open_token(tmp_path / "missing") is None
 
 
+def test_token_file_replaces_a_wide_file_and_a_link(tmp_path, monkeypatch):
+    monkeypatch.setenv("ERPCLAW_BOOKS_STATE_DIR", str(tmp_path))
+    path = open_token_file(8001)
+    path.write_text("stale\n")
+    path.chmod(0o644)
+    token = mint_open_token()
+    write_open_token(path, token)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert read_open_token(path) == token
+
+    target = tmp_path / "keep-me.txt"
+    target.write_text("keep me\n")
+    path.unlink()
+    path.symlink_to(target)
+    write_open_token(path, token)
+    assert target.read_text() == "keep me\n"
+    assert not path.is_symlink()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert read_open_token(path) == token
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
 def test_new_token_refuses_the_old_one(engine):
     """A new start makes a new token: the server answers the new cookie
     and refuses the old one."""

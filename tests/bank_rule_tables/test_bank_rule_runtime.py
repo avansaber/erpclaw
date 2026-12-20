@@ -63,6 +63,7 @@ def test_the_runtime_login_inserts_a_rule_and_reads_its_defaults(engine, rt):
 @pytest.mark.parametrize("column,value", [("name", "'Renamed'"), ("priority", "9"),
                                           ("company_id", "'00000000-0000-0000-0000-000000000000'"),
                                           ("id", "'00000000-0000-0000-0000-000000000001'")])
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_changes_no_fixed_rule_column(engine, rt, column, value):
     company, _leaf = _ids(engine)
     rid = new_id()
@@ -97,6 +98,7 @@ def test_the_runtime_login_changes_the_rule_conditions(engine, rt):
         (False, "regex", "Seen", "1.00", "2.00", "out", "transfer", leaf, party, "x", "Office", 1)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_deletes_no_rule(engine, rt):
     company, _leaf = _ids(engine)
     rid = new_id()
@@ -120,6 +122,7 @@ def test_the_runtime_login_changes_a_statement_status(engine, rt):
 
 
 @pytest.mark.parametrize("column,value", [("format", "'csv'"), ("file_sha256", "'6'")])
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_changes_no_fixed_statement_column(engine, rt, column, value):
     company, leaf = _ids(engine)
     sid = _statement(engine, company, leaf)

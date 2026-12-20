@@ -7,7 +7,6 @@ sign-off is a warning on the card, never a refusal.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from datetime import date
@@ -17,7 +16,7 @@ from sqlalchemy import select
 
 from erpclaw_core import ledger
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.plugins import call_service
 from erpclaw_core.setup import books_start
@@ -159,13 +158,13 @@ def _warnings(ctx: Ctx, sh: Shown, plan: Plan, proof: Proof):
                    f"from the source: source {shown_source}, books {shown_books}.")
 
 
-def _token(plan: Plan) -> str:
+def _sign_off_token(plan: Plan) -> str:
     parts = [plan.start.isoformat(), format(plan.clearing, "f"), plan.clearing_account["id"],
              plan.equity_account["id"]]
     parts += [str(b["number"]) for b in plan.batches]
     if plan.preview is not None:
         parts.append(json.dumps(plan.preview["lines"], sort_keys=True, default=str))
-    return hashlib.sha256("|".join(parts).encode()).hexdigest()
+    return state_token(*parts)
 
 
 def preview_sign_off(ctx: Ctx, inp: MoveinSignOff) -> Preview:
@@ -184,7 +183,7 @@ def preview_sign_off(ctx: Ctx, inp: MoveinSignOff) -> Preview:
             sh.book(text)
     for warning in _warnings(ctx, sh, plan, proof):
         sh.warning(warning)
-    preview = Preview(sh.card(), _token(plan))
+    preview = Preview(sh.card(), _sign_off_token(plan))
     preview.needs = ApprovalNeeds(amount=quantize(abs(plan.clearing), ctx.currency))
     return preview
 
@@ -248,7 +247,7 @@ CONTRACT = WriteContract(
     "and record the sign-off.",
     MoveinSignOff, preview=preview_sign_off, commit=commit_sign_off,
     find_by_operation_key=sign_off_by_key, read_set=read_set_sign_off,
-    moves_money=True, amounts=("total",),
+    moves_money=True, policy_class="ask", amounts=("total",),
     no_date_reason={"en": "The sign-off journal posts on the books' start."})
 CONTRACTS = [CONTRACT]
 DECLARES = {

@@ -12,7 +12,6 @@ service is Python only, never offered to the model.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -20,16 +19,12 @@ from fractions import Fraction
 
 from pydantic import Field
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from . import models as m
+from . import dialect, models as m
 from .common import Ctx, Refusal, audit, new_id
-from .contracts import Input, Preview, Result, Shown, WriteContract
+from .contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from .masters import _match, _same_name, find_item
 
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -114,9 +109,10 @@ def _backfill(ctx: Ctx, units: list[dict]) -> None:
     for unit in units:
         if not unit["virtual"]:
             continue
-        ctx.conn.execute(pg_insert(m.uom).values(
+        ctx.conn.execute(dialect.insert_on_conflict_do_nothing(
+            ctx, m.uom, constraint="uq_uom_name").values(
             id=new_id(), company_id=ctx.company_id, name=unit["name"], category=unit["category"],
-            factor="1", rounding=2).on_conflict_do_nothing(constraint="uq_uom_name"))
+            factor="1", rounding=2))
 
 
 def _quantize_half_up(exact: Fraction, places: int) -> Decimal:
@@ -286,7 +282,7 @@ def preview_add_unit(ctx: Ctx, inp: AddUnit) -> Preview:
         sh.filled("rounding", "2", "standard",
                   "2: you did not send rounding, and the standard value is 2.")
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(inp.name, category, conversion, rounding))
+    return Preview(sh.card(), state_token(inp.name, category, conversion, rounding))
 
 
 def commit_add_unit(ctx: Ctx, inp: AddUnit, key: str) -> Result:
@@ -315,7 +311,7 @@ ADD_UNIT = WriteContract(
     AddUnit, preview=preview_add_unit, commit=commit_add_unit,
     find_by_operation_key=_committed, read_set=read_set_add_unit,
     plain="add units", planned_name="adding a unit", moves_money=False,
-    no_date_reason={"en": "adding a unit posts nothing."})
+    no_date_reason={"en": "adding a unit posts nothing."}, policy_class="routine")
 
 
 # --- set_item_units ------------------------------------------------------------------------------------------
@@ -430,7 +426,7 @@ def preview_set_item_units(ctx: Ctx, inp: SetItemUnits) -> Preview:
         sh.line(label, f"{old} → {new} ({conversion})")
         token_parts.extend((label, old, new, conversion))
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(*token_parts))
+    return Preview(sh.card(), state_token(*token_parts))
 
 
 def commit_set_item_units(ctx: Ctx, inp: SetItemUnits, key: str) -> Result:
@@ -457,4 +453,7 @@ SET_ITEM_UNITS = WriteContract(
     SetItemUnits, preview=preview_set_item_units, commit=commit_set_item_units,
     find_by_operation_key=_committed, read_set=read_set_set_item_units,
     plain="set item units", planned_name="setting the units of an item", moves_money=False,
-    no_date_reason={"en": "setting the units of an item posts nothing."})
+    no_date_reason={"en": "setting the units of an item posts nothing."}, policy_class="routine")
+
+
+company_units = _company_units

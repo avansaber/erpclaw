@@ -18,6 +18,7 @@ def owner_row(engine) -> dict:
         return pr.owner(conn)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_add_person_commits_as_runtime_login_and_session_still_validates(engine, runtime_login):
     rt = make_engine(runtime_login)
     try:
@@ -46,18 +47,27 @@ def test_add_person_commits_as_runtime_login_and_session_still_validates(engine,
         rt.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_plain_sql_cannot_change_people_or_grant_admin(engine, runtime_login):
     rt = make_engine(runtime_login)
     try:
         with engine.connect() as conn:
             pid = conn.execute(select(m.principal.c.id).limit(1)).scalar_one()
             cid = conn.execute(select(m.company.c.id).limit(1)).scalar_one()
-        with pytest.raises(DBAPIError, match="permission denied"):
-            with rt.begin() as conn:
-                conn.exec_driver_sql("UPDATE principal SET disabled = true")
-        with pytest.raises(DBAPIError, match="permission denied"):
-            with rt.begin() as conn:
-                conn.exec_driver_sql("DELETE FROM principal_grant")
+        # the person cards may set a person's disabled flag and grants version and delete grant rows (rolled back
+        # here, so nothing changes); every other column of a person, and deleting a person, stay refused
+        with rt.connect() as conn:
+            with conn.begin() as tx:
+                conn.exec_driver_sql("UPDATE principal SET disabled = disabled, grants_version = grants_version")
+                conn.exec_driver_sql("DELETE FROM principal_grant WHERE permission = 'none'")
+                tx.rollback()
+        for statement in ("UPDATE principal SET id = id", "UPDATE principal SET name = name",
+                          "UPDATE principal SET token_sha256 = NULL",
+                          "UPDATE principal SET kind = kind", "UPDATE principal SET created_at = created_at",
+                          "DELETE FROM principal"):
+            with pytest.raises(DBAPIError, match="permission denied"):
+                with rt.begin() as conn:
+                    conn.exec_driver_sql(statement)
         with pytest.raises(DBAPIError, match="only grant view, draft, approve, post, reverse"):
             with rt.begin() as conn:
                 conn.exec_driver_sql(

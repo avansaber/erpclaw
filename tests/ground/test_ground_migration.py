@@ -102,8 +102,11 @@ def test_migration_0026_keeps_a_companys_own_account_and_accepts_the_new_types()
                             account_type=atype, is_group=False, parent_id=parent["id"], frozen=False,
                             normal_side="credit"))
                         continue
-                    row = accounts.create_account(ctx, number=f"80{i}0", name=atype, root=root, parent="1000"
-                                                  if root == "asset" else "6000", account_type=atype)
+                    parent, aid = accounts.find_account(ctx, "1000" if root == "asset" else "6000"), new_id()
+                    conn.execute(m.account.insert().values(  # the side left out: the table default applies
+                        id=aid, company_id=cid, number=f"80{i}0", name=atype, root_type=root, account_type=atype,
+                        is_group=False, parent_id=parent["id"], frozen=False))
+                    row = conn.execute(select(m.account).where(m.account.c.id == aid)).mappings().one()
                     assert (row["account_type"], row["normal_side"]) == (atype, side)
                 assert ledger.verify_chain(conn, cid) is None
     finally:

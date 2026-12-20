@@ -12,16 +12,17 @@ import pytest
 
 from erpclaw_core.plugins import REGISTRY, load_plugins
 
-TITLE_1 = "The manifest is valid; names carry the plugin's prefix; the contract version is one that the engine has"
-TITLE_2 = "The plugin loads with the core and its declared plugins only"
+TITLE_1 = "The manifest is valid; names carry the app's prefix; the contract version is one that the engine has"
+TITLE_2 = "The app loads with the core and its declared apps only"
 TITLE_3 = ("Its migrations run from nothing to the head, touch only its own tables, and upgrade the books of each "
            "released version with their data")
 TITLE_4 = "Each write action has one scenario"
 TITLE_5 = ("For each scenario, through the card: the posting balances, the chain is whole, the trial balance is zero, "
-           "and only the plugin's tables and its declared services changed")
+           "and only the app's tables and its declared services changed")
 TITLE_6 = 'A write that says "no money" changes no money table'
 TITLE_7 = "A refused card changes nothing; the same card approved two times posts one time"
 TITLE_8 = "Switch off and on with data: the books open, the tools go and come back, no table is dropped"
+TITLE_9 = "The app uses published core helpers and names only core tables and its own tables"
 
 
 def run_kit(*args: str, url: str | None = None) -> subprocess.CompletedProcess:
@@ -40,7 +41,7 @@ def chart_writes() -> list[str]:
 def test_exit_1_and_the_line_format(other_database):
     writes = chart_writes()
     assert writes
-    proc = run_kit("--plugin", "chart", url=other_database)
+    proc = run_kit("--plugin", "chart", "--only", "1,2,3,4,5,6,7,8", url=other_database)
     assert proc.returncode == 1
     assert proc.stderr == ""
     assert proc.stdout.splitlines() == [
@@ -52,6 +53,7 @@ def test_exit_1_and_the_line_format(other_database):
         f"check 6, {TITLE_6}: passed",
         f"check 7, {TITLE_7}: passed",
         f"check 8, {TITLE_8}: passed",
+        f"check 9, {TITLE_9}: not run: not selected by --only",
     ]
 
 
@@ -68,6 +70,7 @@ def test_only_runs_its_checks_and_marks_the_rest_not_run(other_database):
         f"check 6, {TITLE_6}: not run: not selected by --only",
         f"check 7, {TITLE_7}: not run: not selected by --only",
         f"check 8, {TITLE_8}: not run: not selected by --only",
+        f"check 9, {TITLE_9}: not run: not selected by --only",
     ]
 
 
@@ -87,6 +90,7 @@ def test_a_scenarios_file_covers_the_writes(other_database, tmp_path):
         f"check 6, {TITLE_6}: not run: not selected by --only",
         f"check 7, {TITLE_7}: not run: not selected by --only",
         f"check 8, {TITLE_8}: not run: not selected by --only",
+        f"check 9, {TITLE_9}: not run: not selected by --only",
     ]
 
 
@@ -102,10 +106,10 @@ def test_exit_2_for_usage_errors(other_database):
     assert _usage(run_kit(url=other_database)).startswith("erpclaw-plugin-kit: ")
     assert "--path and --object go together" in _usage(
         run_kit("--path", "/tmp", url=other_database))
-    assert "unknown check" in _usage(run_kit("--plugin", "chart", "--only", "9", url=other_database))
+    assert "unknown check" in _usage(run_kit("--plugin", "chart", "--only", "10", url=other_database))
     assert "--only takes check numbers" in _usage(
         run_kit("--plugin", "chart", "--only", "x", url=other_database))
-    assert "no installed plugin called nosuch" in _usage(
+    assert "no installed app called nosuch" in _usage(
         run_kit("--plugin", "nosuch", url=other_database))
 
 
@@ -117,6 +121,7 @@ def test_exit_2_for_a_database_whose_name_does_not_end_in_test(other_database):
     assert "must end in _test" in line
 
 
+@pytest.mark.postgres_only("created databases")
 def test_a_refused_database_is_not_dropped():
     from sqlalchemy import create_engine
     from sqlalchemy.pool import NullPool
@@ -173,7 +178,8 @@ PLUGIN = Plugin(manifest=MANIFEST, kind="business-module",
 
 
 def test_a_plugin_from_a_folder_passes_alone(other_database, tmp_path):
-    (tmp_path / "tinypkg.py").write_text(TINY_PKG, encoding="utf-8")
+    source = tmp_path / "tinypkg.py"
+    source.write_text(TINY_PKG, encoding="utf-8")
     proc = run_kit("--path", str(tmp_path), "--object", "tinypkg:PLUGIN", url=other_database)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.splitlines() == [
@@ -185,6 +191,7 @@ def test_a_plugin_from_a_folder_passes_alone(other_database, tmp_path):
         f"check 6, {TITLE_6}: passed",
         f"check 7, {TITLE_7}: passed",
         f"check 8, {TITLE_8}: passed",
+        f"check 9, {TITLE_9}: passed",
     ]
     from sqlalchemy import create_engine
     from sqlalchemy.pool import NullPool
@@ -198,15 +205,59 @@ def test_a_plugin_from_a_folder_passes_alone(other_database, tmp_path):
         eng.dispose()
     assert rows == {"tiny": "installed"}
 
+    source.write_text(TINY_PKG + """
+from erpclaw_core.contracts import _inline_refs
+from erpclaw_core.db import metadata
+
+def read():
+    return metadata.tables.get("tax_rate")
+""", encoding="utf-8")
+    proc = run_kit("--path", str(tmp_path), "--object", "tinypkg:PLUGIN", "--only", "9", url=other_database)
+    assert proc.returncode == 1, proc.stderr
+    findings = proc.stdout.splitlines()[8:]
+    assert len(findings) == 2
+    assert all(line.startswith(f"check 9, {TITLE_9}: failed: tinypkg.py:") for line in findings)
+    assert "erpclaw_core.contracts._inline_refs" in findings[0]
+    assert "tax_rate" in findings[1]
+
+
+def test_a_folder_plugin_loads_with_its_declared_dependency(other_database, tmp_path):
+    source = tmp_path / "tinypkg.py"
+    source.write_text(TINY_PKG.replace("depends={}", "depends={'chart': '>=0.0.1'}"), encoding="utf-8")
+    proc = run_kit("--path", str(tmp_path), "--object", "tinypkg:PLUGIN", url=other_database)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert proc.stdout.splitlines() == [
+        f"check 1, {TITLE_1}: passed",
+        f"check 2, {TITLE_2}: passed",
+        f"check 3, {TITLE_3}: passed",
+        f"check 4, {TITLE_4}: passed",
+        f"check 5, {TITLE_5}: passed",
+        f"check 6, {TITLE_6}: passed",
+        f"check 7, {TITLE_7}: passed",
+        f"check 8, {TITLE_8}: passed",
+        f"check 9, {TITLE_9}: passed",
+    ]
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+
+    eng = create_engine(other_database, poolclass=NullPool)
+    try:
+        with eng.connect() as conn:
+            rows = {r[0]: r[1] for r in
+                    conn.exec_driver_sql("SELECT name, status FROM plugin_install")}
+    finally:
+        eng.dispose()
+    assert rows == {"chart": "installed", "tiny": "installed"}
+
 
 def test_load_alone_usage_errors(tmp_path):
     from erpclaw_plugin_kit.target import load_alone
 
     with pytest.raises(ValueError, match="not both"):
         load_alone(name="chart", path=str(tmp_path), obj="m:P")
-    with pytest.raises(ValueError, match="a plugin name or a folder"):
+    with pytest.raises(ValueError, match="an app name or a folder"):
         load_alone()
-    with pytest.raises(ValueError, match="a plugin name or a folder"):
+    with pytest.raises(ValueError, match="an app name or a folder"):
         load_alone(path=str(tmp_path))
     with pytest.raises(ValueError, match="MODULE:ATTR"):
         load_alone(path=str(tmp_path), obj="nocolon")
@@ -273,7 +324,7 @@ def test_a_scenarios_module_that_does_not_load_is_one_line(tiny_package, tmp_pat
 @pytest.mark.parametrize("obj, problem", [
     ("tinypkg:NOTHING", "tinypkg:NOTHING from {path} failed to load: AttributeError"),
     ("tiny_nowhere:PLUGIN", "tiny_nowhere:PLUGIN from {path} failed to load: ModuleNotFoundError"),
-    ("tinypkg:MANIFEST", "tinypkg:MANIFEST from {path} is not a Plugin with a manifest"),
+    ("tinypkg:MANIFEST", "tinypkg:MANIFEST from {path} is not a Plugin object with a manifest"),
 ])
 def test_a_folder_object_that_is_no_plugin_is_a_refused_load(tiny_package, tmp_path, obj, problem):
     from erpclaw_plugin_kit.target import load_alone
@@ -300,13 +351,13 @@ def test_a_broken_scenarios_module_fails_check_4_on_the_command(other_database, 
     for line, (number, title) in zip(lines[4:], [(5, TITLE_5), (6, TITLE_6), (7, TITLE_7), (8, TITLE_8)]):
         assert line.startswith(
             f"check {number}, {title}: failed: tinypkg.kit_scenarios does not load: ImportError: ")
-    assert len(lines) == 8
+    assert lines[8:] == [f"check 9, {TITLE_9}: passed"]
 
 
 def test_a_folder_object_that_is_no_plugin_exits_2(other_database, tmp_path):
     (tmp_path / "tinypkg.py").write_text(TINY_PKG, encoding="utf-8")
     line = _usage(run_kit("--path", str(tmp_path), "--object", "tinypkg:MANIFEST", url=other_database))
-    assert line == f"erpclaw-plugin-kit: tinypkg:MANIFEST from {tmp_path} is not a Plugin with a manifest"
+    assert line == f"erpclaw-plugin-kit: tinypkg:MANIFEST from {tmp_path} is not a Plugin object with a manifest"
 
 
 def test_a_malformed_scenarios_file_raises(tmp_path):

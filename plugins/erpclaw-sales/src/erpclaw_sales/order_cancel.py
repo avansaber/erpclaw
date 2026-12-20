@@ -10,7 +10,6 @@ cancelled order is never delivered or invoiced again.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 
 from pydantic import Field
@@ -18,7 +17,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import to_decimal
@@ -29,10 +28,6 @@ from . import tables as t
 
 NAME = "cancel_sales_order"
 BOOK_LINE = "Nothing posts to the books: the order stays in the list, marked cancelled."
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v, what: str | None = None, of: str | None = None) -> str:
@@ -77,7 +72,7 @@ def preview_cancel_order(ctx: Ctx, inp: CancelSalesOrder) -> Preview:
     sh.line("Delivery date", f"{order['delivery_date']:%d %b %Y}")
     sh.book(BOOK_LINE)
     sh.title("Cancel a sales order")
-    return Preview(sh.card(), _token(order["id"], order["status"], order["revision"], order["total"],
+    return Preview(sh.card(), state_token(order["id"], order["status"], order["revision"], order["total"],
                                      order["delivery_date"], plan.customer["id"]),
                    needs=ApprovalNeeds(amount=total))
 
@@ -120,7 +115,7 @@ CANCEL_SALES_ORDER = WriteContract(
     "Cancel a sales order that has nothing delivered.",
     CancelSalesOrder, preview=preview_cancel_order, commit=commit_cancel_order,
     find_by_operation_key=cancel_by_key, read_set=read_set_cancel_order, amounts=("total",),
-    moves_money=False)
+    moves_money=False, policy_class="ask")
 
 CONTRACTS = [CANCEL_SALES_ORDER]
 

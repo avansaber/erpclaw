@@ -174,6 +174,7 @@ def _key_revision() -> tuple[str, str]:
     return rev.revision, rev.down_revision
 
 
+@pytest.mark.postgres_only("migration history")
 def test_older_books_get_each_citys_key_and_nothing_else_changes(engine):
     from conftest import drop_everything
     from test_revision_0006 import _rows

@@ -26,6 +26,8 @@ from erpclaw_core.db import Money, MoneyText
 from erpclaw_core.plugins import REGISTRY
 from service_plugins import install  # tests/ is on the path
 from test_plugins import plug
+from conftest import empty_books
+
 
 TESTS = Path(__file__).resolve().parent
 # the ledger tables that hold no money column of their own, named, never inferred: a posting's header (its amounts are in
@@ -216,6 +218,8 @@ def test_every_write_that_moves_money_posts_a_ledger_line(request, engine, name)
 
 @pytest.mark.parametrize("name", NO_MONEY)
 def test_a_write_that_says_it_moves_no_money_leaves_the_money_unchanged(request, engine, name):
+    if name in ("add_person", "change_person", "remove_person") and engine.dialect.name == "sqlite":
+        pytest.skip("a second person; SQLite books are single-person")
     if name == "set_up_company":
         return approve_setup_leaves_global_money(request, engine)
     args, words = _scenarios()[name](request, engine)
@@ -401,11 +405,13 @@ def test_a_write_that_says_it_moves_no_money_and_issues_stock_fails(engine, monk
     monkeypatch.setitem(REGISTRY.contracts, real.name, dressed)
     case = sf.load(sf.FIXTURES / "demo_books_issue_copper_wire_issue.json")
     books = sf.Books(engine, case)
-    with engine.connect() as conn:
+    if books.engine is not engine:
+        install(monkeypatch, books.engine, sf.consumer())
+    with books.engine.connect() as conn:
         assert {"stock_ledger_entry", "stock_head"} <= {t.name for t in bk.books_tables(conn)}
-    before = money_snapshot(engine)
+    before = money_snapshot(books.engine)
     books.call(case["service"], case["input"], write=True)
-    after = money_snapshot(engine)
+    after = money_snapshot(books.engine)
     assert before["stock_ledger_entry"] != after["stock_ledger_entry"]
     assert "stock_head" in after
 

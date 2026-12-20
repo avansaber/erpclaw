@@ -15,6 +15,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
+from conftest import file_books
+
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "stock"))
@@ -39,6 +41,7 @@ CASE = {"name": "stock runtime", "books": {
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return sf.Books(engine, CASE)
 
 
@@ -68,6 +71,7 @@ def test_runtime_may_rename_a_warehouse_and_move_its_default_flag(books, rt):
         assert rows == {main: ("Renamed Store", False), back: ("Back Store", True)}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_not_change_anything_else_about_a_warehouse(books, rt):
     main = books.sym("@wh:main")
     with rt.begin() as conn:
@@ -80,6 +84,7 @@ def test_runtime_may_not_change_anything_else_about_a_warehouse(books, rt):
         refused(conn, t.warehouse.delete().where(t.warehouse.c.id == main), "permission denied")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_trigger_permits_the_rename_and_refuses_the_rest(books):
     main, back = books.sym("@wh:main"), books.sym("@wh:back")
     with books.engine.begin() as conn:
@@ -104,6 +109,7 @@ def barcode_row(books, code="code-1"):
             "item_id": books.sym("@item:wire"), "created_at": AT}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_delete_but_not_change_a_barcode(books, rt):
     with books.engine.begin() as conn:
         conn.execute(t.barcode.insert().values(**barcode_row(books)))
@@ -120,6 +126,7 @@ def test_runtime_may_delete_but_not_change_a_barcode(books, rt):
         assert conn.execute(select(t.barcode.c.id).where(t.barcode.c.code == "code-1")).first() is None
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_insert_a_new_row_but_not_change_or_remove_one(books, rt):
     row = {"id": new_id(), "company_id": books.company, "item_id": books.sym("@item:wire"), "number": "LOT-1",
            "created_at": AT}
@@ -170,6 +177,7 @@ def _seeded(books):
                 "plan": plan["id"], "category": category["id"]}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_not_update_any_other_new_row(books, rt):
     ids = _seeded(books)
     changes = [(t.serial, ids["serial"], {"number": "S-2"}), (t.request, ids["request"], {"number": "REQ-2"}),
@@ -187,6 +195,7 @@ def test_runtime_may_not_update_any_other_new_row(books, rt):
             refused(conn, table.update().where(where).values(**values), "permission denied")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_changed_tables_keep_their_guards(books):
     with books.engine.begin() as conn:
         made = {"id": new_id(), "company_id": books.company, "item_id": books.sym("@item:wire"),
@@ -218,6 +227,7 @@ def test_changed_tables_keep_their_guards(books):
         refused(conn, t.entry.delete().where(t.entry.c.id == made["id"]), "stock_ledger_entry: DELETE refused")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_holds_exactly_the_policy(books, rt, runtime_login):
     role = make_url(runtime_login).username
     with books.engine.connect() as conn:

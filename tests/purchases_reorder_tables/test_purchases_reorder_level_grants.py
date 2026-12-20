@@ -20,6 +20,7 @@ def rt(engine, runtime_login):
         eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_insert_and_no_update_or_delete(engine, rt):
     cid = setup.company(engine)["id"]
     iid = setup.item(engine)["id"]

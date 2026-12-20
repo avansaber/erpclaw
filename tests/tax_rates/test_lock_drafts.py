@@ -121,6 +121,7 @@ def _run_delete(eng, sql, params, box, key):
     return th
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_tax_line_delete_waits_for_bill_lock_and_is_refused(books):
     eng, owner = books
     number = _record(eng, owner, submit=False, taxes=["INPUT6"])
@@ -153,6 +154,7 @@ def test_tax_line_delete_waits_for_bill_lock_and_is_refused(books):
         holder.close()
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_tax_line_tax_delete_waits_for_bill_lock_and_is_refused(books):
     eng, owner = books
     number = _record(eng, owner, submit=False, taxes=["INPUT6"])
@@ -180,6 +182,7 @@ def test_tax_line_tax_delete_waits_for_bill_lock_and_is_refused(books):
         holder.close()
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_delete_after_aborted_submit_still_goes_through(books):
     eng, owner = books
     number = _record(eng, owner, submit=False, taxes=["INPUT6"])

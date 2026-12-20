@@ -12,7 +12,6 @@ so the card posts nothing.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated
@@ -22,7 +21,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.db import Runtime
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.items import item_allows
@@ -60,10 +59,6 @@ def _no_float(v):
 
 Number = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
                    WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -247,7 +242,7 @@ def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
     sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX)
     sh.book(BOOK_LINE)
     sh.title("Change a sales order")
-    token = _token(plan.order["id"], plan.revision, plan.when, plan.total, plan.percent, plan.money,
+    token = state_token(plan.order["id"], plan.revision, plan.when, plan.total, plan.percent, plan.money,
                    plan.ship_id, *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
     return Preview(sh.card(), token, needs=ApprovalNeeds(amount=plan.total))
 
@@ -312,7 +307,7 @@ CHANGE_SALES_ORDER = WriteContract(
     "Change a sales order before anything is delivered: its lines, date or discount.",
     ChangeSalesOrder, preview=preview_change, commit=commit_change,
     find_by_operation_key=change_by_key, read_set=read_set_change, amounts=("total",),
-    moves_money=False)
+    moves_money=False, policy_class="routine")
 
 CONTRACTS = [CHANGE_SALES_ORDER]
 

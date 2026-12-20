@@ -9,7 +9,7 @@ it. A row whose cells are all blank is skipped. The header cells come back
 stripped; each data row keeps its raw cell text keyed by the header cell
 exactly as written, and the typed-cell step strips them.
 
-Check order: size, decoding, rows, header.
+Check order: size, decoding, rows, the key check of every cell, header.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from io import StringIO
 
 from erpclaw_core.common import Refusal
+from erpclaw_core.credentials import refuse_cells
 from erpclaw_core.files import csv_text
 
 from .held import FORMAT_TEXT, HeldFile
@@ -100,8 +101,8 @@ def _decoded(data: bytes) -> tuple[str, str]:
         raise Refusal(FORMAT_TEXT, "import_format_unknown", field="file") from None
 
 
-def _parse_bytes(data: bytes) -> tuple[tuple[str, ...], list[tuple[int, list[str]]], str]:
-    """The held bytes parsed for an import: size, decoding, rows, header."""
+def _parse_bytes(data: bytes, name: str) -> tuple[tuple[str, ...], list[tuple[int, list[str]]], str]:
+    """The held bytes parsed for an import: size, decoding, rows, keys, header."""
     if len(bytes(data)) > MAX_BYTES:
         raise Refusal(TOO_LARGE_TEXT, "import_too_large", field="file")
     text, delimiter = _decoded(data)
@@ -114,21 +115,24 @@ def _parse_bytes(data: bytes) -> tuple[tuple[str, ...], list[tuple[int, list[str
     if len(kept) > MAX_ROWS:
         raise Refusal(f"That file holds {len(kept)} rows. Split it into parts of at most 500 rows.",
                       "import_too_many", field="file")
+    # Every cell, not only the rows a card shows. Before the header check, whose refusal repeats a column's name.
+    refuse_cells(name, header, kept)
     return _checked_header(header), kept, delimiter
 
 
 def parse_csv(held: HeldFile) -> CsvFile:
-    """The held file parsed for an import: size, decoding, rows, header."""
-    header, kept, delimiter = _parse_bytes(held.data)
+    """The held file parsed for an import: size, decoding, rows, keys, header."""
+    header, kept, delimiter = _parse_bytes(held.data, held.name)
     rows = tuple(CsvRow(number, {name: (cells[index] if index < len(cells) else "")
                                 for index, name in enumerate(header)})
                  for number, cells in kept)
     return CsvFile(header, rows, delimiter)
 
 
-def parse(data: bytes) -> ParsedFile:
-    """The held bytes parsed for an import: size, decoding, rows, header."""
-    header, kept, delimiter = _parse_bytes(data)
+def parse(data: bytes, name: str = "The file") -> ParsedFile:
+    """The held bytes parsed for an import: size, decoding, rows, keys, header. `name` is the file's name, for the
+    key check's refusal."""
+    header, kept, delimiter = _parse_bytes(data, name)
     rows = tuple(Row(number, tuple(cell.strip() for cell in cells)) for number, cells in kept)
     return ParsedFile(header, rows, delimiter)
 

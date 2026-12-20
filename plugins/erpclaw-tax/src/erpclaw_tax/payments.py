@@ -10,7 +10,6 @@ table, so the voucher id is the payment number itself.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -22,8 +21,8 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.masters import _match
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.masters import match, normalise_name
 from erpclaw_core.money import MoneyError, quantize, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
 
@@ -45,10 +44,6 @@ def _no_float(v):
 Exact = Annotated[Decimal, BeforeValidator(_no_float)]
 
 
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
-
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
     return f"{sh.amount(v, what, of)} {sh.currency}"
 
@@ -56,7 +51,7 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
 def _match_tax(ctx: Ctx, said: str) -> tuple[dict, list[dict]]:
     """The latest-start version of the named tax, with every version of it."""
     rows = _company_rates(ctx)
-    matched = _match(_latest_versions(rows), said, "tax")
+    matched = match(_latest_versions(rows), said, "tax")
     versions = [r for r in rows if r["name"].casefold() == matched["name"].casefold()]
     return matched, versions
 
@@ -66,16 +61,15 @@ def _bank(ctx: Ctx, said: str | None) -> dict:
     of bank accounts; otherwise the one bank account. The sales bank-account
     rule, copied (a plugin never imports another plugin's package): every one
     of its refusals is ``tax_account_unknown`` with the same text."""
-    from erpclaw_core.masters import _norm
-
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id)).mappings()]
     eligible = sorted((a for a in rows if a["account_type"] == "bank" and not a["is_group"] and not a["frozen"]),
                       key=lambda a: a["number"])
     label = [f"{a['number']} {a['name']}" for a in eligible]
     if said:
-        hit = [a for a in rows if a["number"] == said.strip() or _norm(a["name"]) == _norm(said)
-               or _norm(f"{a['number']} {a['name']}") == _norm(said)]
+        wanted = normalise_name(said)
+        hit = [a for a in rows if a["number"] == said.strip() or normalise_name(a["name"]) == wanted
+               or normalise_name(f"{a['number']} {a['name']}") == wanted]
         if len(hit) == 1:
             a = hit[0]
             if a["is_group"]:
@@ -226,8 +220,9 @@ def _preview_record(ctx: Ctx, inp: RecordTaxPayment | RecordTaxRefund, kind: Kin
     if plan.owed_after < 0:
         sh.warning(f"This leaves a credit of {sh.amount(-plan.owed_after)} with the office.")
     sh.title("Record a tax payment" if kind == "payment" else "Record a tax refund")
-    return Preview(sh.card(), _token(kind, plan.tax["id"], plan.amount, plan.when, plan.bank["id"],
-                                     plan.owed_before, plan.reference, plan.agency))
+    return Preview(sh.card(), state_token(kind, plan.tax["id"], plan.amount, plan.when, plan.bank["id"],
+                                          plan.owed_before, plan.reference, plan.agency),
+                   needs=ApprovalNeeds(amount=plan.amount))
 
 
 def preview_record_tax_payment(ctx: Ctx, inp: RecordTaxPayment) -> Preview:
@@ -405,7 +400,8 @@ def preview_reverse_tax_payment(ctx: Ctx, inp: ReverseTaxPayment) -> Preview:
         sh.book(f"{ACCOUNT_PREFIX}{plan.tax_name} \u2212{sh.amount(plan.amount)}")
         sh.book(f"{plan.bank['name']} \u2212{sh.amount(plan.amount)}")
     sh.title("Reverse a tax payment")
-    return Preview(sh.card(), _token("reverse", plan.posting["id"], plan.when, plan.reason))
+    return Preview(sh.card(), state_token("reverse", plan.posting["id"], plan.when, plan.reason),
+                   needs=ApprovalNeeds(amount=plan.amount))
 
 
 def read_set_reverse_tax_payment(ctx: Ctx, inp: ReverseTaxPayment) -> list[tuple[str, str]]:
@@ -428,12 +424,11 @@ def commit_reverse_tax_payment(ctx: Ctx, inp: ReverseTaxPayment, key: str) -> Re
     plan = _plan_reverse(ctx, inp.payment, inp.date or ctx.today, inp.reason)
     ledger.lock_chain(ctx)
     ledger.reverse(ctx, plan.posting["id"], plan.when)
-    # The reversed voucher leaves every bank line link: its lines can be matched again. A host without the bank
-    # plugin skips this (no bank code, no bank links); books with the bank plugin off refuse plugin_not_enabled.
-    # Deletes happen only inside an approved reversal: a direct call outside a commit unlinks nothing.
+    # Inside an approved reversal, unlink the voucher so its bank lines can be matched again.
+    # With the bank app off, the reversal continues and skips unlinking.
     from erpclaw_core.approvals import committing
-    from erpclaw_core.plugins import REGISTRY, call_service
-    if "bank" in REGISTRY.plugins and committing(ctx) is not None:
+    from erpclaw_core.plugins import call_service, is_enabled
+    if is_enabled(ctx.conn, "bank") and committing(ctx) is not None:
         try:
             call_service(ctx, "tax", "bank.unlink_voucher", {
                 "voucher_type": VOUCHER, "voucher_id": plan.number, "number": plan.number})
@@ -459,17 +454,17 @@ CONTRACTS = [
         "Record a payment to the tax office for a tax.",
         RecordTaxPayment, preview=preview_record_tax_payment, commit=commit_record_tax_payment,
         find_by_operation_key=record_by_key, read_set=read_set_record_tax_payment,
-        amounts=("amount", "outstanding"), moves_money=True),
+        amounts=("amount", "outstanding"), moves_money=True, policy_class="money_out"),
     WriteContract(
         "record_tax_refund", "tax", "write",
         "Record a refund from the tax office for a tax.",
         RecordTaxRefund, preview=preview_record_tax_refund, commit=commit_record_tax_refund,
         find_by_operation_key=record_by_key, read_set=read_set_record_tax_refund,
-        amounts=("amount", "outstanding"), moves_money=True),
+        amounts=("amount", "outstanding"), moves_money=True, policy_class="routine"),
     WriteContract(
         "reverse_tax_payment", "tax", "write",
         "Reverse a tax payment or refund that was recorded by mistake.",
         ReverseTaxPayment, preview=preview_reverse_tax_payment, commit=commit_reverse_tax_payment,
         find_by_operation_key=reverse_by_key, read_set=read_set_reverse_tax_payment,
-        amounts=("amount",), moves_money=True),
+        amounts=("amount",), moves_money=True, policy_class="ask"),
 ]

@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-warehouse"
 version = "0.0.1"
-description = "ERPClaw warehouse plugin"
+description = "ERPClaw warehouse app"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core"]

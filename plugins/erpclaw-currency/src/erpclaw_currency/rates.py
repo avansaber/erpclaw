@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 from decimal import Decimal, InvalidOperation
@@ -13,31 +12,16 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.plugins import call_service, enabled_plugins
-from erpclaw_core.contracts import (Amount, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract,
+from erpclaw_core.plugins import call_service, is_enabled
+from erpclaw_core.contracts import (Amount, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract, state_token,
                                     Money as ServiceMoney)
-from erpclaw_core.money import MAX_INTEGER_DIGITS, quantize
+from erpclaw_core.dates import display_day
+from erpclaw_core.money import MAX_INTEGER_DIGITS, quantize, upper_code
 
 from . import tables as t
 
 
-def _upper(value):
-    return value.upper() if isinstance(value, str) else value
-
-
-Code = Annotated[str, BeforeValidator(_upper)]
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _display(iso: str) -> str:
-    day = dt.date.fromisoformat(iso)
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
+Code = Annotated[str, BeforeValidator(upper_code)]
 
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
 RATE_TOO_LARGE = f"A rate has at most {MAX_INTEGER_DIGITS} digits before the decimal point."
@@ -94,7 +78,7 @@ def _reference(ctx: Ctx, base: str) -> tuple[str, str, str] | None:
         found = call_service(ctx, "currency", "exchange_rates.reference_rate", {"base": base, "quote": quote})
         value = Decimal(found["rate"])
         as_of = found["date"]
-        _display(as_of)
+        display_day(as_of)
     except (Refusal, InvalidOperation, ValueError, KeyError, TypeError):
         cached[map_key] = None
         return None
@@ -108,18 +92,18 @@ def _reference(ctx: Ctx, base: str) -> tuple[str, str, str] | None:
 
 def _resolve(ctx: Ctx, inp: SetExchangeRate) -> tuple[str, str, dt.date]:
     """The three fields in order: a known code, not the books currency, a good rate, no future date."""
-    code = inp.currency.upper() if isinstance(inp.currency, str) else inp.currency
+    code = inp.currency
     known = ctx.conn.execute(select(m.currency.c.code).where(m.currency.c.code == code)).first()
     if known is None:
         raise Refusal(f"ERPClaw knows no currency {code}.", "unknown_currency", field="currency")
     books = ctx.currency
-    if code == (books.upper() if isinstance(books, str) else books):
+    if code == upper_code(books):
         raise Refusal(f"The books already keep {books}; no rate is needed.", "same_currency", field="currency")
     if inp.rate is None:
-        if "exchange_rates" not in enabled_plugins(ctx.conn):
+        if not is_enabled(ctx.conn, "exchange_rates"):
             raise Refusal(
-                "No rate was sent and the exchange rates plugin is off. "
-                "Ask the owner for the rate, or switch on the exchange rates plugin for its reference rate.",
+                "No rate was sent and the exchange rates app is off. "
+                "Ask the owner for the rate, or switch on the exchange rates app for its reference rate.",
                 "no_reference_rate", field="rate",
                 next_action="switch_on_plugin", next_fields={"plugin": "exchange_rates"})
         ref = _reference(ctx, code)
@@ -150,18 +134,37 @@ def _existing(ctx: Ctx, code: str, day: dt.date) -> dict | None:
     return None if row is None else dict(row)
 
 
+_REFERENCE_LABEL = "Reference"
+
+
+def _shown_reference(ctx: Ctx) -> str | None:
+    """At the approval's recheck, the Reference line the card showed (approvals hands over the shown lines), or None
+    outside the recheck or when the card showed none."""
+    if not ctx.extra.get("approval_recheck"):
+        return None
+    for line in ctx.extra.get("shown_lines") or []:
+        if len(line) == 2 and line[0] == _REFERENCE_LABEL and isinstance(line[1], str):
+            return line[1]
+    return None
+
+
 def _reference_line(ctx: Ctx, base: str) -> str:
     """The Frankfurter reference for display only; any failure is the fallback line, never a refusal.
 
+    The line is advice, not part of what posts: at the approval's recheck it is the line the card showed, never
+    fetched again, so a slow, failed or new outside answer between the card and the Yes never brings a card back.
     With the exchange_rates plugin off no fetch is attempted: the card says so in one line."""
-    if "exchange_rates" not in enabled_plugins(ctx.conn):
-        return "No reference rate is fetched while the exchange rates plugin is off."
+    shown = _shown_reference(ctx)
+    if shown is not None:
+        return shown
+    if not is_enabled(ctx.conn, "exchange_rates"):
+        return "No reference rate is fetched while the exchange rates app is off."
     ref = _reference(ctx, base)
     if ref is None:
         return "No reference rate today."
     raw, suggested, as_of = ref
     quote = ctx.currency
-    shown = _display(as_of)
+    shown = display_day(as_of)
     return f"Reference: 1 {base} = {raw} {quote} on {shown} (Frankfurter). Suggested rate: {suggested}."
 
 
@@ -171,13 +174,13 @@ def preview_set_rate(ctx: Ctx, inp: SetExchangeRate) -> Preview:
     sh = Shown(ctx.currency)
     sh.line("Currency", code)
     sh.line("Rate", f"1 {code} = {spelling} {ctx.currency}")
-    sh.line("From date", _display(day.isoformat()))
-    sh.line("Reference", _reference_line(ctx, code))
+    sh.line("From date", display_day(day))
+    sh.line(_REFERENCE_LABEL, _reference_line(ctx, code))
     if inp.rate is None:
         ref = _reference(ctx, code)
         as_of = ref[2] if ref is not None else day.isoformat()
         try:
-            shown = _display(as_of)
+            shown = display_day(as_of)
         except ValueError:
             shown = as_of
         sh.filled("rate", spelling, "reference",
@@ -187,7 +190,7 @@ def preview_set_rate(ctx: Ctx, inp: SetExchangeRate) -> Preview:
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     sh.book("Nothing is posted. New documents use this rate.")
     sh.title("Set an exchange rate")
-    return Preview(sh.card(), _token(code, spelling, day.isoformat(), ctx.currency, row["rate"] if row else ""))
+    return Preview(sh.card(), state_token(code, spelling, day.isoformat(), ctx.currency, row["rate"] if row else ""))
 
 
 def read_set_rate(ctx: Ctx, inp: SetExchangeRate) -> list[tuple[str, str]]:
@@ -208,7 +211,7 @@ def commit_set_rate(ctx: Ctx, inp: SetExchangeRate, key: str) -> Result:
         ctx.conn.execute(t.currency_rate.update().where(t.currency_rate.c.id == row_id).values(rate=Decimal(spelling)))
     audit(ctx, "set_exchange_rate", "currency_rate", row_id,
           detail={"currency": code, "rate": spelling, "date": day.isoformat()})
-    text = f"Stored 1 {code} = {spelling} {ctx.currency} from {_display(day.isoformat())}."
+    text = f"Stored 1 {code} = {spelling} {ctx.currency} from {display_day(day)}."
     return Result(text, {"currency": code, "rate": spelling, "date": day.isoformat()})
 
 
@@ -229,7 +232,7 @@ CONTRACT = WriteContract(
     "set_exchange_rate", "currency", "write",
     "Set the exchange rate for a currency from a date.",
     SetExchangeRate, preview=preview_set_rate, commit=commit_set_rate,
-    find_by_operation_key=find_set_rate, read_set=read_set_rate, moves_money=False)
+    find_by_operation_key=find_set_rate, read_set=read_set_rate, moves_money=False, policy_class="ask")
 
 
 # ---------------------------------------------------------------- services
@@ -241,6 +244,7 @@ class LookupRateIn(ServiceModel):
 
 
 class LookupRateOut(ServiceModel):
+    id: str
     rate: str = Field(min_length=1, max_length=40)
     rate_date: dt.date
 
@@ -256,24 +260,24 @@ class ConvertOut(ServiceModel):
 
 
 def lookup_rate_fn(ctx: Ctx, inp: LookupRateIn) -> dict:
-    code = inp.currency.upper() if isinstance(inp.currency, str) else inp.currency
+    code = inp.currency
     known = ctx.conn.execute(select(m.currency.c.code).where(m.currency.c.code == code)).first()
     if known is None:
         raise Refusal(f"ERPClaw knows no currency {code}.", "unknown_currency", field="currency")
-    row = ctx.conn.execute(select(t.currency_rate.c.rate, t.currency_rate.c.rate_date).where(
+    row = ctx.conn.execute(select(t.currency_rate.c.id, t.currency_rate.c.rate, t.currency_rate.c.rate_date).where(
         t.currency_rate.c.company_id == ctx.company_id, t.currency_rate.c.currency == code,
         t.currency_rate.c.rate_date <= inp.date).order_by(t.currency_rate.c.rate_date.desc()).limit(1)).mappings().first()
     if row is None:
-        raise Refusal(f"No rate for {code} on {_display(inp.date.isoformat())}.", "no_rate")
+        raise Refusal(f"No rate for {code} on {display_day(inp.date)}.", "no_rate")
     rate = Decimal(str(row["rate"]))
     if _too_large(rate):  # stored before the bound: refused here, never handed on to a document
-        raise Refusal(f"The rate stored for {code} from {_display(row['rate_date'].isoformat())} has more than "
+        raise Refusal(f"The rate stored for {code} from {display_day(row['rate_date'])} has more than "
                       f"{MAX_INTEGER_DIGITS} digits before the decimal point. Set a new rate.", "rate_too_large")
-    return {"rate": format(rate, "f"), "rate_date": row["rate_date"].isoformat()}
+    return {"id": row["id"], "rate": format(rate, "f"), "rate_date": row["rate_date"].isoformat()}
 
 
 def convert_fn(ctx: Ctx, inp: ConvertIn) -> dict:
-    target = inp.currency.upper() if isinstance(inp.currency, str) else inp.currency
+    target = inp.currency
     known = ctx.conn.execute(select(m.currency.c.code).where(m.currency.c.code == target)).first()
     if known is None:
         raise Refusal(f"ERPClaw knows no currency {target}.", "unknown_currency", field="currency")

@@ -34,6 +34,7 @@ sys.path.insert(0, str(REPO))
 
 from chatside import mock_model  # noqa: E402
 from chatside import settings as S  # noqa: E402
+import consent_stand_in  # noqa: E402
 
 CUSTOMER = REPO / "chatside" / "customer-opencode.json"
 BOOKS = "http://127.0.0.1:8001"
@@ -151,6 +152,8 @@ class _StandInBooks:
                               "required": ["metric"]})])
 
         async def on_call_tool(ctx, params):
+            if consent_stand_in.is_check(params):
+                return consent_stand_in.live_result()
             with lock:
                 self.calls.append((params.name, dict(params.arguments or {})))
             text = json.dumps({"kind": "answer", "sentence": ANSWER})

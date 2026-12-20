@@ -87,7 +87,8 @@ def test_books_that_already_hold_an_excess_are_not_locked(b):
 
 def test_an_approved_commit_that_would_leave_bins_above_the_warehouse_is_refused(engine, monkeypatch):
     b = books(engine, ("A-01", "100"))
-    number = received(b, "10", bin="A-01")
+    number = received(b, "10")  # no bin of its own, so a return with no bin takes the stock outside bins
+    put(b, "Widget", "10", "A-01")
     monkeypatch.setattr(goods_in, "check_outside", lambda *args, **kwargs: [])  # only the guard is left
     shown = card(b, "return_to_supplier", **returning(number, {"item": "Widget", "quantity": "3"}))
     out = not_committed(b, shown)

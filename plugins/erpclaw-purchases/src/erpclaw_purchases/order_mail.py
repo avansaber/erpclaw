@@ -22,6 +22,7 @@ from erpclaw_core import outbox
 from erpclaw_core import files as core_files
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import state_token as _token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.documents import DocumentModel, branding, pdf_name, render_pdf
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate
@@ -29,10 +30,6 @@ from erpclaw_core.money import fmt, fmt_qty, fmt_rate
 from . import order_document as od
 from . import order_tables
 from . import progress as pg
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 # Mail goes out through the SMTP app `email` or the folder app `email_folder`.
@@ -228,8 +225,8 @@ def commit_email_order(ctx: Ctx, inp: EmailPurchaseOrder, key: str) -> Result:
         if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_mail()
     smtp_ok, sender, _ = approved
@@ -267,7 +264,7 @@ CONTRACT = WriteContract(
     "Email a purchase order to the supplier on file.",
     EmailPurchaseOrder, preview=preview_email_order, commit=commit_email_order,
     find_by_operation_key=email_order_by_key, read_set=read_set_email_order,
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="mails",
     no_date_reason={"en": "Sending a purchase order posts nothing to the books."})
 
 DECLARES = {

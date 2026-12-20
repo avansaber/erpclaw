@@ -15,16 +15,16 @@ from __future__ import annotations
 import json
 import os
 
-from erpclaw_core import migrate, models as m
+from erpclaw_core import dialect, migrate, models as m
 from erpclaw_core.administration import ensure_owner
 from erpclaw_core.backup import VERSION_TABLE
 from erpclaw_core.common import new_id, now
 from erpclaw_core.db import create_all, mark_demo, owner as book_marks
 from erpclaw_core.migrate import branch_scripts, config
 from erpclaw_core.plugins import REGISTRY, install_into
-from erpclaw_core.setup import _chart, create_company, open_year
+from erpclaw_core.setup import _chart, open_year
 
-from .books import _drop_everything
+from .books import _drop_everything, make_company
 from .pictures import changed
 from .target import Target
 
@@ -89,8 +89,7 @@ def _alembic_config(conn, target: Target):
 def table_names(engine) -> set[str]:
     """Every table the books hold, by name."""
     with engine.connect() as conn:
-        return set(conn.exec_driver_sql(
-            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()").scalars().all())
+        return dialect.user_table_names(conn)
 
 
 def schema_picture(engine, skip: set[str]) -> dict:
@@ -208,7 +207,7 @@ def nothing(engine, target: Target) -> None:
 def fresh_again(engine, kept_marks: set[str]) -> None:
     """Fresh books again, as the kit's run makes them, with the marks the books had."""
     _drop_everything(engine)
-    create_company(engine, KIT_COMPANY)
+    make_company(engine, KIT_COMPANY)
     for mark in sorted(kept_marks):
         mark_demo(engine, mark)
 

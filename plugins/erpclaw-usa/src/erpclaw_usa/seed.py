@@ -13,21 +13,18 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from erpclaw_core import accounts
+from erpclaw_core import accounts, approval_scope
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id
 from erpclaw_core.db import metadata
+from erpclaw_core.plugin_text import say
+from erpclaw_core.plugins import call_service
 
 OWNER_ONLY = True  # the runtime-policy scanner skips this module: the replace deletes account rows
 
 DATA = Path(__file__).parent / "data"
 ACCOUNT_PREFIX = "Tax payable \u2014 "  # matches the tax plugin's rate accounts
 ACCOUNT_LOW, ACCOUNT_HIGH = 2210, 2299
-
-
-def _tax_rate_table():
-    """The tax plugin's rate table from core's registry (never an import of its package)."""
-    return metadata.tables["tax_rate"]
 
 
 def _chart_rows() -> list[dict]:
@@ -61,7 +58,7 @@ def insert_usa_chart(ctx: Ctx) -> dict:
     rows = _chart_rows()
     for row in rows:
         accounts.create_account(ctx, number=row["number"], name=row["name"], root=row["root"],
-                                parent=row["parent"], account_type=row["role"])
+                                parent=row["parent"], account_type=row["role"], normal_side=row.get("side"))
     return {"accounts": len(rows)}
 
 
@@ -76,9 +73,8 @@ def apply_usa_chart(ctx: Ctx) -> dict:
     """
     if _has_postings(ctx):
         raise Refusal("The chart cannot be replaced once postings exist.", "postings_exist")
-    rate_table = _tax_rate_table()
-    keep = {r[0] for r in ctx.conn.execute(select(rate_table.c.liability_account_id).where(
-        rate_table.c.company_id == ctx.company_id)).all()}
+    facts = call_service(ctx, "usa", "tax.seed_rate_facts", {})
+    keep = {row["liability_account_id"] for row in facts["rows"]}
     stmt = m.account.delete().where(m.account.c.company_id == ctx.company_id,
                                     m.account.c.is_group.is_(False))
     if keep:
@@ -87,7 +83,7 @@ def apply_usa_chart(ctx: Ctx) -> dict:
     rows = _chart_rows()
     for row in rows:
         accounts.create_account(ctx, number=row["number"], name=row["name"], root=row["root"],
-                                parent=row["parent"], account_type=row["role"])
+                                parent=row["parent"], account_type=row["role"], normal_side=row.get("side"))
     return {"accounts": len(rows)}
 
 
@@ -101,37 +97,50 @@ def _rate_text(value) -> str:
     return text
 
 
-def seed_usa_rates(ctx: Ctx, checked_only: bool = False) -> dict:
-    """Seed the named US state rates with their liability accounts.
-
-    Each rates row becomes one ``tax_rate`` row (kind sale, percent, price
-    excluded) plus its liability account 2210+ taken with the number
-    allocator. Names that already exist (case-insensitive) are skipped, so a
-    second run changes nothing. With ``checked_only``, rows whose source is
-    null ("not checked") are skipped; when none are checked the result holds
-    no names. Returns the names seeded by this call, in file order.
-    """
-    if _has_postings(ctx):
-        raise Refusal("Rates cannot be seeded once postings exist.", "postings_exist")
-    rate_table = _tax_rate_table()
-    have = {r.casefold() for r in ctx.conn.execute(select(rate_table.c.name).where(
-        rate_table.c.company_id == ctx.company_id)).scalars().all()}
-    seeded: list[str] = []
+def _new_rates(ctx: Ctx, existing_names, *, checked_only: bool) -> list[dict]:
+    """Allocate one liability account per new, selected name, in file order."""
+    have = {name.casefold() for name in existing_names}
+    rates = []
     for row in _rates_rows():
         name = row["name"]
-        if checked_only and not row.get("source"):
-            continue
-        if name.casefold() in have:
+        if (checked_only and not row.get("source")) or name.casefold() in have:
             continue
         number = accounts.next_account_number(ctx, ACCOUNT_LOW, ACCOUNT_HIGH, step=1)
         acct = accounts.create_account(ctx, number=number, name=f"{ACCOUNT_PREFIX}{name}",
                                        root="liability", parent="2000", account_type=None)
-        checked_on = row.get("checked_on")
-        ctx.conn.execute(rate_table.insert().values(
-            id=new_id(), company_id=ctx.company_id, name=name, kind="sale", type="percent",
-            rate=_rate_text(row["rate"]), fixed_amount=None, price_included=False,
-            start_date=None, end_date=None, active=True, liability_account_id=acct["id"],
-            source=row.get("source"), checked_on=date.fromisoformat(checked_on) if checked_on else None))
-        seeded.append(name)
+        rates.append({"name": name, "rate": _rate_text(row["rate"]), "liability_account_id": acct["id"],
+                      "source": row.get("source"), "checked_on": row.get("checked_on") or None})
         have.add(name.casefold())
-    return {"rates": seeded}
+    return rates
+
+
+def seed_usa_rates(ctx: Ctx, checked_only: bool = False) -> dict:
+    """Seed rates and their accounts together in a US app commit."""
+    if _has_postings(ctx):
+        raise Refusal("Rates cannot be seeded once postings exist.", "postings_exist")
+    if approval_scope.committing(ctx) is None:
+        raise Refusal(say("plugin_boundary_failed"), "service_outside_commit")
+    facts = call_service(ctx, "usa", "tax.seed_rate_facts", {})
+    rates = _new_rates(ctx, (row["name"] for row in facts["rows"]), checked_only=checked_only)
+    if not rates:
+        return {"rates": []}
+    return call_service(ctx, "usa", "tax.add_rates", {"rates": rates})
+
+
+def seed_country_setup(ctx: Ctx) -> dict:
+    """The country slot runs in core's approved setup, which owns the service caller identity."""
+    if approval_scope.committing(ctx) is None:
+        raise Refusal(say("plugin_boundary_failed"), "service_outside_commit")
+    chart = insert_usa_chart(ctx)
+    rate_table = metadata.tables["tax_rate"]
+    names = ctx.conn.execute(select(rate_table.c.name).where(
+        rate_table.c.company_id == ctx.company_id)).scalars()
+    rates = _new_rates(ctx, names, checked_only=True)
+    for row in rates:
+        checked_on = row["checked_on"]
+        ctx.conn.execute(rate_table.insert().values(
+            name=row["name"], rate=row["rate"], liability_account_id=row["liability_account_id"],
+            source=row["source"], checked_on=date.fromisoformat(checked_on) if checked_on else None,
+            id=new_id(), company_id=ctx.company_id, kind="sale", type="percent", fixed_amount=None,
+            price_included=False, start_date=None, end_date=None, active=True))
+    return {"accounts": chart["accounts"], "rates": [row["name"] for row in rates]}

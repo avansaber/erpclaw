@@ -20,6 +20,12 @@ import goods_in_consumer as receiver
 from service_plugins import install  # tests/ is on the path
 from stock_fixtures import Books, consumer as stockuser
 from test_goods_in_pair import DAY, case
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 FIRST = date(2026, 10, 1)
 WORDS = {field: words for field, (_, words) in FIELDS.items()}
@@ -27,8 +33,12 @@ WORDS = {field: words for field, (_, words) in FIELDS.items()}
 
 @pytest.fixture
 def books(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="pass-through")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin(), stockuser())
-    books = Books(engine, case(name="pass-through"))
+    books = Books(engine, _case)
     books.apply([{"op": "receive", "voucher": "@v:r", "item": "@item:wire", "warehouse": "@wh:main",
                   "qty": "10", "rate": "2.00", "date": FIRST.isoformat()}])
     books.apply([{"op": "issue", "voucher": "@v:s", "item": "@item:wire", "warehouse": "@wh:main",

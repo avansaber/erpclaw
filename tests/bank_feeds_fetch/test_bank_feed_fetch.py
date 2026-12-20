@@ -119,6 +119,7 @@ def test_fetch_through_door_changes_only_state_tables(books, replay_dir):
                                                      "feed_staged_line"}
 
 
+@pytest.mark.postgres_only("independent transactions")
 def test_401_refuses_key_without_address(books, monkeypatch):
     engine, owner = books
     fr.plant_key(monkeypatch, user="harbor-user", code="harbor-code-7")
@@ -154,6 +155,7 @@ def test_fetch_sends_window_start(books, monkeypatch):
     (200, b'{"accounts": "nope"}', "provider_answer_bad"),
     (422, b'{"error": "nope"}', "provider_refused"),
 ])
+@pytest.mark.postgres_only("independent transactions")
 def test_failed_call_refuses_and_keeps_count(books, monkeypatch, status, body, code):
     engine, owner = books
     fr.plant_key(monkeypatch)

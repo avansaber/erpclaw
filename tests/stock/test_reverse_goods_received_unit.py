@@ -130,6 +130,9 @@ class Recording:
         elif table == "stock_bin":  # the warehouse has no bins, so the reversal's bin check finds none
             assert q["company_id_1"] == "co" and q["warehouse_id_1"] == "wh"
             return Rows([])
+        elif table == "stock_entry_bin":  # no receipt entry went into a bin, so no mirror follows one
+            assert q["company_id_1"] == "co"
+            return Rows([])
         else: raise AssertionError((table,q))
         assert q.get("company_id_1") == "co", (table,q)
         return Rows([row] if row is not None and row["company_id"] == q["company_id_1"] else [])
@@ -151,7 +154,7 @@ def world(monkeypatch):
         return lines
     monkeypatch.setattr(ledger,"check_post",check)
     monkeypatch.setattr(r.integration,"system_of_record",lambda *a:("native",None))
-    monkeypatch.setattr(approvals,"_row_digest",lambda *a:"same")
+    monkeypatch.setattr(approvals,"row_digest",lambda *a:"same")
     monkeypatch.setattr(s,"fifo_groups",lambda *a:[Group("layer",D(c.head["qty"]),c.head["value"])])
     authority = RecordedApproval(ctx, lambda: c.card, lambda: c.outcome)
     authority.wrap(monkeypatch, r, "commit_reverse_goods_received")

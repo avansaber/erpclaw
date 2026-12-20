@@ -154,18 +154,20 @@ def test_original_fixture_coverage_and_success_shapes_are_exact():
     assert len(cases) == 22
     assert {case["service"] for case in cases} == SERVICES
     definitions = {s.name: s for s in stock.SERVICES}
-    assert len(definitions) == 44
+    assert len(definitions) == 52
     assert set(definitions) == {
         "stock_on_hand", "stock_items", "choose_warehouse", "preview_issue", "issue", "preview_return", "return_in",
         "preview_reverse", "reverse_movements", "list_warehouses", "preview_create_warehouse",
         "create_warehouse", "preview_make_stock_item", "make_stock_item", "plan_position_stock",
         "write_position_stock", "preview_opening_stock", "make_opening_stock", "voucher_numbers",
-        "preview_receive", "receive_in", "preview_return_out", "return_out", "goods_receipts",
-        "count_sheet_model", "move_note_model", "due_work", "free_quantity", "receipt_warehouse",
+        "preview_receive", "receive_in", "preview_return_out", "return_out", "goods_receipts", "receipt_of_voucher",
+        "count_sheet_model", "move_note_model", "due_work", "free_quantity", "open_reservations", "receipt_warehouse",
         "stock_outflow", "resolve_barcode",
         "item_barcodes", "landed_costs_of_bill",
         "find_bin", "bin_quantities", "preview_bin_move", "move_bin_stock", "preview_make_bin", "make_bin",
         "preview_change_bin", "change_bin", "warehouse_bins", "lots_on_hand", "serials_on_hand",
+        "consume", "preview_consume", "receive_at_value", "preview_receive_at_value", "reverse_consumed",
+        "preview_reverse_consumed",
     }
     for name, output in {
         "plan_position_stock": {"currency": "USD", "lines": [{"account": "inv", "debit": "2.00"}],

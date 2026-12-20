@@ -48,11 +48,11 @@ def _company_rows(engine, company_id):
             m.account.c.company_id == company_id, m.account.c.number == "1200")).scalar_one()
         party = conn.execute(select(m.party.c.id).where(
             m.party.c.company_id == company_id)).scalar_one_or_none()
-        if party is None:
-            with engine.begin() as writable:
-                party = "party-checked-1"
-                writable.execute(m.party.insert().values(
-                    id=party, company_id=company_id, kind="customer", name="Checked Customer"))
+    if party is None:
+        party = "party-checked-1"
+        with engine.begin() as writable:
+            writable.execute(m.party.insert().values(
+                id=party, company_id=company_id, kind="customer", name="Checked Customer"))
     return account, payout, party
 
 

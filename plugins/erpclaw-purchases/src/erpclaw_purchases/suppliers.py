@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-import hashlib
 import json
 
 from pydantic import Field
@@ -17,7 +16,8 @@ from sqlalchemy import select
 from stdnum import bic, iban
 
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.dates import display_day
 from erpclaw_core.masters import find_supplier
 
 from . import tables as t
@@ -25,16 +25,6 @@ from . import tables as t
 SET_NAME = "set_supplier_bank"
 GET_NAME = "get_supplier"
 MAX_BANKS = 5
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
-
-
-def _display(day) -> str:
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
 
 
 def _grouped(compact: str) -> str:
@@ -59,7 +49,7 @@ def refuse_if_blocked(supplier: dict, today: date, cannot: str) -> None:
     if not is_supplier_blocked(supplier, today):
         return
     release = supplier.get("hold_until")
-    until = f" until {_display(release)}" if release is not None else ""
+    until = f" until {display_day(release)}" if release is not None else ""
     raise Refusal(f"{supplier['name']} is on hold{until}, so {cannot}.", "supplier_blocked", field="supplier")
 
 
@@ -166,12 +156,11 @@ def preview_set_bank(ctx: Ctx, inp: SetSupplierBank) -> Preview:
     _bank_lines(sh, plan)
     sh.book("Nothing is posted.")
     old = plan.existing
-    return Preview(sh.card(), _token(plan.supplier["id"], plan.label, plan.account_name, plan.account_number,
-                                     plan.iban_compact, plan.bic,
-                                     old["id"] if old else None,
-                                     old["account_name"] if old else None,
-                                     old["number"] if old else None,
-                                     old["iban"] if old else None, old["bic"] if old else None))
+    token = state_token(plan.supplier["id"], plan.label, plan.account_name, plan.account_number,
+                        plan.iban_compact, plan.bic, old["id"] if old else None,
+                        old["account_name"] if old else None, old["number"] if old else None,
+                        old["iban"] if old else None, old["bic"] if old else None)
+    return Preview(sh.card(), token)
 
 
 def read_set_set_bank(ctx: Ctx, inp: SetSupplierBank) -> list[tuple[str, str]]:
@@ -225,7 +214,7 @@ SET_BANK_CONTRACT = WriteContract(
     "Set a supplier's bank account under a label; a label that exists gets new details.",
     SetSupplierBank, preview=preview_set_bank, commit=commit_set_bank,
     read_set=read_set_set_bank, find_by_operation_key=_committed,
-    moves_money=False, no_date_reason={"en": "setting a supplier's bank account posts nothing."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "setting a supplier's bank account posts nothing."})
 
 
 class GetSupplier(Input):
@@ -239,7 +228,7 @@ def get_supplier(ctx: Ctx, inp: GetSupplier) -> Result:
     hold = "no"
     if row.get("on_hold"):
         release = row.get("hold_until")
-        hold = f"yes, until {_display(release)}" if release is not None else "yes"
+        hold = f"yes, until {display_day(release)}" if release is not None else "yes"
     profile = _profile_of(ctx, row["id"])
     lines = [head, f"Email: {row.get('email') or 'none'}", f"Phone: {row.get('phone') or 'none'}",
              f"City: {row.get('city') or 'none'}", f"Tax number: {row.get('tax_number') or 'none'}",

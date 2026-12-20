@@ -1,4 +1,5 @@
 """Payment result status is measured at its posting sequence."""
+import pytest
 from sqlalchemy import select
 from erpclaw_core import approvals, models as m
 from erpclaw_sales import tables as t
@@ -6,6 +7,7 @@ from erpclaw_core.common import company_ctx
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_sales import _payment_text
 from test_reversal import invoice, pay
+from conftest import IS_SQLITE_RUN
 
 
 def books_snapshot(engine):
@@ -82,7 +84,12 @@ def test_negative_allocation_is_rejected_by_books(engine):
         with engine.begin() as conn:
             conn.execute(t.allocation.insert().values(id=new_id(), company_id=inv['company_id'],
                          payment_id=payment['id'], invoice_id=other['id'], currency=other['currency'], amount=Decimal('-0.01')))
-    assert refused.value.orig.diag.constraint_name == 'ck_sales_payment_allocation_amount_sign'
+    if IS_SQLITE_RUN:  # SQLite names the check in its message, not in a diag object.
+        assert any(name in str(refused.value) for name in
+                   ('ck_sales_payment_allocation_amount_sign',
+                    'ck_sales_payment_allocation_functional_amount_sign'))
+    else:
+        assert refused.value.orig.diag.constraint_name == 'ck_sales_payment_allocation_amount_sign'
     assert books_snapshot(engine) == before
 
 

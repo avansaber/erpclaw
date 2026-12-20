@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
+from .approval_scope import _running_as, slot_call
 from .common import Ctx
 from .manifest import NAME
 from .plugins import EmptySlot, REGISTRY, enabled_plugins
@@ -28,10 +29,11 @@ def link_for(ctx: Ctx, invoice_id: str) -> dict | None:
     enabled plugin fills the slot or the filler has no link for it. Any other
     answer from the filler is a fault (ValueError)."""
     try:
-        _, fn = REGISTRY.slot_filler("payment_link", enabled_plugins(ctx.conn))
+        owner, fn = REGISTRY.slot_filler("payment_link", enabled_plugins(ctx.conn))
     except EmptySlot:
         return None
-    found = fn(ctx, invoice_id)
+    with _running_as(owner, company_id=ctx.company_id, slot_ctx=ctx), slot_call(ctx, owner):
+        found = fn(ctx, invoice_id)
     if found is None:
         return None
     if not isinstance(found, dict) or set(found) != set(_KEYS):

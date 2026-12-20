@@ -115,6 +115,7 @@ def test_status_change_before_approval_is_refused_by_fixed_code(engine, status):
     assert row(engine, oid)["status"] == status
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_missing_and_other_company_message_are_the_same_refusal(engine):
     oid = seed_message(engine)
     company = row(engine, oid)["company_id"]
@@ -128,6 +129,7 @@ def test_missing_and_other_company_message_are_the_same_refusal(engine):
 
 
 @pytest.mark.parametrize("grants", [["view", "draft"], list(m.PERMISSIONS)])
+@pytest.mark.postgres_only("roles and grants")
 def test_non_owner_cannot_resend_even_with_all_grants_or_forged_actor(engine, grants):
     oid = seed_message(engine)
     with engine.begin() as conn:

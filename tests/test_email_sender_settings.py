@@ -214,6 +214,7 @@ def test_stale_sender_or_absence_supersedes(configured, initial):
     assert sender_rows(configured)[0]["display_name"] == "Current"
 
 
+@pytest.mark.postgres_only(reason="needs a second company in the same books; SQLite books hold one company")
 def test_company_scoping_and_readctx(configured, monkeypatch):
     assert approve(configured, propose(configured)).status == "committed"
     create_company(configured, "Other Books")
@@ -231,6 +232,7 @@ def test_company_scoping_and_readctx(configured, monkeypatch):
     assert seen == [(ctx.company_id, "email_sender")]
 
 
+@pytest.mark.postgres_only(reason="roles and grants")
 def test_owner_only_even_with_all_existing_grants_and_forged_actor(configured):
     with configured.begin() as conn:
         ctx = company_ctx(conn)

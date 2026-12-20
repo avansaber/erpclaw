@@ -11,15 +11,17 @@ from __future__ import annotations
 
 import re
 import sys
+from pathlib import Path
 
 OWNER_ONLY = True
 
-USAGE = """usage: erpclaw-books-create [--help]
+USAGE = """usage: erpclaw-books-create [--apps-dir DIR] [--help]
 
-Make your empty books in this database: the schema, the first-party plugins,
+Make your empty books in this database: the schema, the first-party apps,
 one empty company waiting for its set-up card, and the runtime role's rights,
 all in one transaction. It runs once; on books that already hold a company it
-refuses and changes nothing."""
+refuses and changes nothing. --apps-dir DIR names the approved apps folder;
+new books hold no approvals, so the folder alone loads no outside app."""
 
 
 def _sanitize(value: object) -> str:
@@ -44,12 +46,22 @@ def main(argv: list[str] | None = None) -> int:
     if args == ["--help"]:
         print(USAGE)
         return 0
-    if args:
+    apps_dir = None
+    if len(args) == 2 and args[0] == "--apps-dir" and args[1] and not args[1].startswith("-"):
+        apps_dir = args[1]
+    elif args:
         print(USAGE, file=sys.stderr)
         return 1
-    from . import db as db_mod
+    from . import admission, db as db_mod
     from . import plugins as plugins_mod
     from . import setup as setup_mod
+
+    if apps_dir is not None:
+        refusal = admission.outside_apps_refusal()
+        if refusal is not None:
+            print(_fail(refusal), file=sys.stderr)
+            return 1
+        admission.set_approved_root(Path(apps_dir))
 
     try:
         plugins_mod.load_plugins()
@@ -63,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_fail(str(exc) or "The books cannot be made."), file=sys.stderr)
         return 1
     try:
-        engine = db_mod.make_engine(owner_address)
+        engine = db_mod.make_engine(owner_address, create=True)
     except Exception as exc:  # noqa: BLE001
         print(_fail(str(exc) or "The books cannot be made."), file=sys.stderr)
         try:

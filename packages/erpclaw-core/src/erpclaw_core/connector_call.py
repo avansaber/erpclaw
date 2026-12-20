@@ -1,11 +1,13 @@
 """The keyed outside call: a connector's GET and POST with the key in a header.
 
 Each connector declares the names of its keys in its manifest; the values live only in
-memory, handed to the server when it starts. `call` sends at most one request for the
-data (plus one token request for `auth="token"`): the key, or a token drawn with it,
-travels in the `Authorization` header, never in the address. The address passes the
-outside door's host rule first: `https`, no user name or password in it, port 443 or
-none, and the host one of the plugin's named network hosts.
+memory, handed to the server when it starts. Only the app whose code is running reads its
+own keys, and only through `call`. `call` sends at most one request for the data (plus one
+token request for `auth="token"`): the key, or a token drawn with it, travels in a header,
+never in the address: `Authorization` unless the connector names another in its manifest's
+`key_header`. The address passes the outside door's host rule first: `https`, no user name
+or password in it, port 443 or none, and the host one of the plugin's named network hosts
+or the one host the person named for it in these books.
 
 Answers come back as `Answer`: a 2xx with its JSON, or a 4xx for the caller to read (a
 refused key, a rate limit). Anything without an answer (a timeout, a connection fault, a
@@ -36,7 +38,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from . import common, connector_keys, outside, outside_runs, plugins
+from . import approval_scope, common, connector_keys, outside, outside_runs, plugins
 from .common import Refusal
 from .db import data_root
 from .secrets import SecretValue
@@ -111,7 +113,7 @@ def _no_key(owned: plugins.Plugin, key_name: str) -> Refusal:
 
 def _key_value(plugin: str, key_name: str) -> str | None:
     """The stored key, or None when it is not set."""
-    found = connector_keys.get(plugin, key_name)
+    found = connector_keys._get(plugin, key_name)
     return None if found is None else found._value
 
 
@@ -342,19 +344,20 @@ def _next_count(db_id: int, key: str) -> int:
 
 
 def _replay_folder_host(owned: plugins.Plugin, replay_dir: str) -> tuple[str, str]:
-    """The (host, folder) for an `auth="address"` call with no key: the one named host with a folder."""
+    """The (host, folder) for an `auth="address"` call with no key: the one host it may reach with a folder,
+    a named network host or the host the person named for it in these books."""
     try:
         folders = {entry.name.lower(): entry.name for entry in os.scandir(replay_dir) if entry.is_dir()}
     except OSError:
         folders = {}
     hits = []
-    for entry in owned.manifest.capabilities.network:
-        folder = folders.get(str(entry).lower())
+    for entry in outside._allowed_hosts(owned.name) or []:
+        folder = folders.get(entry)
         if folder is not None and folder not in [found for _, found in hits]:
-            hits.append((str(entry).lower(), folder))
+            hits.append((entry, folder))
     if len(hits) > 1:
         raise ValueError(
-            f"more than one recorded folder matches plugin {owned.name!r}: "
+            f"more than one recorded folder matches app {owned.name!r}: "
             f"{', '.join(sorted(found for _, found in hits))}")
     if not hits:
         network = [str(entry).lower() for entry in owned.manifest.capabilities.network]
@@ -394,7 +397,14 @@ def _replay(plugin: str, owned: plugins.Plugin, auth: str, method: str, url: str
 def _send_live(plugin: str, owned: plugins.Plugin, key_name: str, secret_name: str | None, auth: str, method: str,
                url: str, params: dict | None, form, json_body, idempotency: tuple[str, str] | None,
                token_path: str | None, host: str | None, address_key: str | None) -> Answer:
-    """The live request: the key from the store, one send. The host rule passed already."""
+    """The live request: the key from the store, one send. The host rule passed already.
+
+    The key goes in the connector's `key_header`. In `Authorization` it carries its scheme
+    (`Bearer`, `Basic`); in any other header it is sent as it is, or the drawn token for
+    `auth="token"`. An access address always sends its user and password in `Authorization`.
+    """
+    header = "Authorization" if auth == "address" else owned.manifest.key_header
+    schemed = header.lower() == "authorization"
     if auth == "address":
         if address_key is None:
             raise _no_key(owned, key_name)
@@ -411,13 +421,16 @@ def _send_live(plugin: str, owned: plugins.Plugin, key_name: str, secret_name: s
             bearer = _token_bearer(plugin, host, token_path or "", id_text, secret_text, method)
             if isinstance(bearer, Answer):
                 return bearer
-            credential = f"Bearer {bearer}"
+            credential = f"Bearer {bearer}" if schemed else bearer
         else:
             key_text = _key_value(plugin, key_name)
             if key_text is None:
                 raise _no_key(owned, key_name)
-            credential = f"Bearer {key_text}" if auth == "bearer" else "Basic " + _b64(key_text)
-    headers = [("Authorization", credential), ("Accept", "application/json")]
+            if not schemed:
+                credential = key_text
+            else:
+                credential = f"Bearer {key_text}" if auth == "bearer" else "Basic " + _b64(key_text)
+    headers = [(header, credential), ("Accept", "application/json")]
     body, content_type = _body_bytes(form, json_body)
     if content_type is not None:
         headers.append(("Content-Type", content_type))
@@ -431,21 +444,29 @@ def _send_live(plugin: str, owned: plugins.Plugin, key_name: str, secret_name: s
 def call(plugin: str, key_name: str, method: str, url: str, *, auth: str = "bearer", params: dict | None = None,
          form=None, json_body=None, idempotency: tuple[str, str] | None = None, token_path: str | None = None,
          replay_tag: str | None = None) -> Answer:
-    """Send one keyed GET or POST to one of the plugin's named hosts, and read its answer.
+    """Send one keyed GET or POST to one of the plugin's hosts, and read its answer.
 
     `key_name` is one of the plugin's declared key names. `auth` is `"bearer"`
     (`Authorization: Bearer`), `"basic"` (the key as `Authorization: Basic`), `"address"`
     (the key is an access address holding a user and a password, `url` a path relative to
     it, the user and password sent as `Authorization: Basic`), or `"token"` (the key names
     the client id beside a client secret; one POST draws a bearer token first, kept in
-    memory). A POST carries `form` pairs or a `json_body`, never both; `params` go into
-    the query; `idempotency` is one `(name, value)` header; `replay_tag` names the
-    recorded reply beside the call order.
+    memory). A connector whose manifest names another `key_header` gets the key, or the
+    drawn token, as it is in that header instead. A POST carries `form` pairs or a
+    `json_body`, never both; `params` go into the query; `idempotency` is one
+    `(name, value)` header; `replay_tag` names the recorded reply beside the call order.
 
     A 2xx answers with its JSON, a 4xx as it is for the caller to read. Without an answer
     a GET refuses `outside_unavailable` and a POST refuses `outside_no_answer`. Anything
     else about the call is a fault in the caller and raises `ValueError`.
+
+    Only the running app reads its own keys: inside another app's contract, metric or
+    service the call raises `ValueError` before the host rule, the replay or any key read.
+    With no app running (a start, a key check outside the books) it passes.
     """
+    running = approval_scope.running_app()
+    if running is not None and running != plugin:
+        raise ValueError(f"app {running!r} asked for the key {key_name!r} of app {plugin!r}")
     if method not in _METHODS:
         raise ValueError(f"method must be GET or POST, not {method!r}")
     if auth not in _AUTH_MODES:
@@ -463,12 +484,12 @@ def call(plugin: str, key_name: str, method: str, url: str, *, auth: str = "bear
     owned = plugins.REGISTRY.plugins.get(plugin)
     declared = tuple(getattr(owned.manifest, "key_names", ()) or ()) if owned is not None else ()
     if owned is None or key_name not in declared:
-        raise ValueError(f"{key_name!r} is not a declared key of plugin {plugin!r}")
+        raise ValueError(f"{key_name!r} is not a declared key of app {plugin!r}")
     secret_name = None
     if auth == "token":
         secret_name = _secret_name(key_name)
         if secret_name not in declared:
-            raise ValueError(f"{secret_name!r} is not a declared key of plugin {plugin!r}")
+            raise ValueError(f"{secret_name!r} is not a declared key of app {plugin!r}")
     # The host rule first, one check for the live send and the replay alike. For `auth="address"`
     # the host comes from the key's address; without a key it stays unknown here (a live call then
     # refuses `no_key`; a replayed one takes it from the one matching folder).

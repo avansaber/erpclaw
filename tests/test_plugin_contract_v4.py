@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from erpclaw_core.contracts import Contract, WriteContract, moves_money
+from erpclaw_core.contracts import Contract, WriteContract, moves_money, policy_class
 from erpclaw_core.plugins import PluginRefused
 from test_write_contract import _Dated, _Dateless, _line, _load, _write
 
@@ -35,8 +35,17 @@ def run_contract(fx, engine):
     exp = fx["expect"]
     assert [f.name for f in dataclasses.fields(Contract)] == V1_CONTRACT_FIELDS
     added = [f for f in dataclasses.fields(WriteContract) if f.name not in V1_CONTRACT_FIELDS]
-    assert [f.name for f in added] == exp["write_contract_adds"] and all(f.kw_only for f in added)
+    frozen = exp["write_contract_adds"]
+    # plugin/4 froze these additions, in this order; the code may hold more after them (the rule plugin/5 states:
+    # each name must stay in the code, the code may hold more), each with a default, all keyword-only
+    assert [f.name for f in added][:len(frozen)] == frozen and all(f.kw_only for f in added)
+    assert all(f.default is not dataclasses.MISSING or f.default_factory is not dataclasses.MISSING
+               for f in added[len(frozen):])
     assert dataclasses.fields(WriteContract)[len(V1_CONTRACT_FIELDS)].default is dataclasses.MISSING
+    # so a plugin/4 write that names none of the later fields still loads, and the posting limit reads it as ask
+    old = _write(money=False, inp=_Dated)
+    _load(old)
+    assert policy_class(old) == "ask"
 
 
 def run_loader(fx, engine):

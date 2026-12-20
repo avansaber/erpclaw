@@ -193,7 +193,7 @@ SET_MATCH_TOLERANCES = WriteContract(
     "Set how far a supplier bill may stand above its order: the quantity and price percents, "
     "and whether a bill needs an order and a receipt.",
     SetMatchTolerances, preview=preview, commit=commit, read_set=read_set,
-    find_by_operation_key=_by_key, amounts=(), moves_money=False,
+    find_by_operation_key=_by_key, amounts=(), moves_money=False, policy_class="ask",
     no_date_reason={"en": "setting match tolerances posts nothing; it only widens or narrows later checks."})
 
 CONTRACTS = [SET_MATCH_TOLERANCES]

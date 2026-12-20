@@ -28,7 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from erpclaw_core import db, door, outside, outside_runs, plugins
+from erpclaw_core import approval_scope, credentials, db, door, outside, outside_runs, plugins
 from erpclaw_core.common import Refusal, company_ctx, company_now, company_today
 from erpclaw_core.plugins import REGISTRY
 
@@ -109,27 +109,27 @@ def collect(engine, as_of: date | None = None) -> dict:
     service that fails is left out, so the others' line stays; a missing
     company still ends the run.
     """
-    with db.read_only(engine) as conn:
+    with credentials.checked_logs(), db.read_only(engine) as conn:
         ctx = company_ctx(conn)
         day = as_of or ctx.today
         parts = []
         for full, svc in due_work_services():
+            owner = full.partition(".")[0]
             try:
-                plugins.ensure_enabled(conn, full.partition(".")[0])
+                plugins.ensure_enabled(conn, owner)
             except Refusal:
                 continue
             try:
-                with outside_runs.closed():
+                with approval_scope._running_as(owner, company_id=ctx.company_id), outside_runs.closed():
                     inp = svc.input_model.model_validate({"date": day})
                     out = svc.output_model.model_validate(svc.fn(ctx, inp))
+                    parts.append({"service": full, "count": out.count, "summary": out.summary})
             except Refusal as exc:
                 if exc.code == "no_company":
                     raise
                 log.warning("due-work read %s failed (%s)", full, exc.code)
                 continue
-            parts.append({"service": full, "count": out.count,
-                          "summary": out.summary})
-    return {"total": sum(part["count"] for part in parts), "services": parts}
+    return door.serialize_reply({"total": sum(part["count"] for part in parts), "services": parts})
 
 
 def today_sentence(summary: str) -> str:
@@ -146,7 +146,7 @@ def page_line(collected: dict) -> str | None:
              if item["count"] > 0 and (item["summary"] or "").strip()]
     if not parts:
         return None
-    return " ".join(parts)
+    return door.serialize_reply(" ".join(parts))
 
 
 def chat_line(collected: dict) -> str | None:
@@ -154,7 +154,7 @@ def chat_line(collected: dict) -> str | None:
     line = page_line(collected)
     if line is None:
         return None
-    return f"{line}{CHAT_SUFFIX}"
+    return door.serialize_reply(f"{line}{CHAT_SUFFIX}")
 
 
 def waiting_url(settings) -> str:
@@ -229,7 +229,7 @@ def prepare(engine, person: dict, *, conversation_id: str | None = None) -> dict
                 continue
             conv = conversation_for(conversation_id, batch.action) if conversation_id else None
             results[batch.action] = door.act(engine, batch.action, {}, person, conv)
-    return results
+    return door.serialize_reply(results)
 
 
 @dataclass
@@ -251,11 +251,10 @@ class DueWorkState:
 async def log_chat_sender(message: str, url: str) -> None:
     """The shipped chat sender: the chat line to the server log.
 
-    The line carries counts only, never names or amounts, so it is safe
-    to log. A surface that can reach the owner's live chat (a session tap
-    in the tool server, or the browser chat) sends ``last_chat`` instead.
+    A surface that can reach the owner's live chat can send ``last_chat``.
     """
-    log.info("due work for the owner's chat: %s (%s)", message, url)
+    with credentials.checked_logs():
+        log.info("due work for the owner's chat: %s (%s)", message, url)
 
 
 def _run_poll(engine, plugin_name: str, poll) -> None:
@@ -265,9 +264,9 @@ def _run_poll(engine, plugin_name: str, poll) -> None:
     with engine.begin() as conn:
         baseline = outside_runs.poll_baseline(conn)
         ctx = company_ctx(conn)
-        inp = contract.input_model.model_validate({})
-        with outside_runs.budget(plugin_name, "tick", poll.calls, poll.seconds):
-            with outside.for_books(conn):
+        with approval_scope._running_as(plugin_name, company_id=ctx.company_id):
+            inp = contract.input_model.model_validate({})
+            with outside_runs.budget(plugin_name, "tick", poll.calls, poll.seconds), outside.for_books(conn):
                 contract.run(ctx, inp)
         outside_runs.state_only(conn, plugin_name, baseline)
 
@@ -308,8 +307,9 @@ async def run_tick(engine, settings, state: DueWorkState, *,
     else:
         day = await asyncio.to_thread(company_day, engine)
     try:
-        await asyncio.to_thread(_run_polls, engine)
-        collected = await asyncio.to_thread(collect, engine, day)
+        with credentials.checked_logs():
+            await asyncio.to_thread(_run_polls, engine)
+            collected = await asyncio.to_thread(collect, engine, day)
     except Refusal as exc:
         if exc.code == "no_company":
             return None
@@ -319,13 +319,13 @@ async def run_tick(engine, settings, state: DueWorkState, *,
     line, chat = page_line(collected), chat_line(collected)
     if line is None or chat is None:
         return None
-    notice = {"date": day.isoformat(), "line": line, "chat": chat,
-              "total": collected["total"], "url": waiting_url(settings)}
+    notice = door.serialize_reply({"date": day.isoformat(), "line": line, "chat": chat,
+                                   "total": collected["total"], "url": waiting_url(settings)})
     if notify is not None:
         with state.lock:
             already = state.notified_date == day
         if not already:
-            await notify(chat, notice["url"])
+            await notify(notice["chat"], notice["url"])
             with state.lock:
                 state.notified_date = day
                 state.last_chat = dict(notice)

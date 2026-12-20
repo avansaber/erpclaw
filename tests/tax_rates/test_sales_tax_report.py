@@ -293,6 +293,7 @@ def _upgrade_tax_rows(eng):
         migrate.upgrade_plugin(conn, "tax")
 
 
+@pytest.mark.postgres_only(reason="migration history")
 def test_the_check_lines_show(foreign_books, monkeypatch):
     eng, owner = foreign_books
     old = pytest.MonkeyPatch()
@@ -325,8 +326,16 @@ def test_tax_declares_one_report(books):
     assert REGISTRY.plugins["tax"].manifest.reports == ["sales_tax"]
     enum = REGISTRY.contracts["get_report"].tool_schema()["function"]["parameters"]["properties"][
         "report"]["enum"]
-    assert "sales_tax" in enum
+    assert enum.count("sales_tax") == 1
+    assert REGISTRY.report_plugin["sales_tax"] == "tax"
     assert len(REGISTRY.plugins["reports"].reports) == 11
     without_tax = sum(len(getattr(p, "reports", []) or [])
                       for name, p in REGISTRY.plugins.items() if name != "tax")
-    assert without_tax == 16  # reports 11, purchases 4, currency 1 (exchange_revaluation)
+    assert [r.name for r in REGISTRY.plugins["maintenance"].reports] == ["maintenance_open_work"]
+    assert [r.name for r in REGISTRY.plugins["quality"].reports] == ["quality_open_inspections",
+                                                                    "quality_open_non_conformances"]
+    assert [r.name for r in REGISTRY.plugins["pos"].reports] == ["pos_session_report"]
+    assert [r.name for r in REGISTRY.plugins["budgets"].reports] == ["budget_against_actual"]
+    # Reports 11, Purchases 4, Assets 2, Quality 2, Budgets 1, Currency 1, Manufacturing 1, Projects 1, Maintenance 1,
+    # Point of sale 1
+    assert without_tax == 25

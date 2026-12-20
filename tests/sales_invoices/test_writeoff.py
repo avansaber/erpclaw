@@ -18,7 +18,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
 from erpclaw_sales import tables as t
 
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 
 
 def _play(eng, owner, action, fields, monkeypatch, day="2026-11-15"):
@@ -262,8 +262,21 @@ def test_writeoff_approval_without_reverse_is_refused(books, monkeypatch):
     number = _make_300(eng, owner, monkeypatch)
     with eng.begin() as conn:
         cid = company_ctx(conn).company_id
-        token = admin.add_principal(conn, "NoReverse", ["view", "draft", "approve", "post"], [cid])
-        norev = pr.authenticate(conn, token)
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            conn.execute(m.principal.insert().values(
+                id=new_id(), name="NoReverse", kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in ("view", "draft", "approve", "post"):
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=conn.execute(select(m.principal.c.id).where(
+                        m.principal.c.name == "NoReverse")).scalar_one(),
+                    company_id=cid, permission=perm))
+            norev = None  # read back below, once the row is committed
+        else:
+            token = admin.add_principal(conn, "NoReverse", ["view", "draft", "approve", "post"], [cid])
+            norev = pr.authenticate(conn, token)
     norev = door.person(eng, "NoReverse")
     assert pr.rights_to_approve("write_off_invoice") == ("approve", "post", "reverse")
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
@@ -271,7 +284,8 @@ def test_writeoff_approval_without_reverse_is_refused(books, monkeypatch):
     assert card["kind"] == "card", card
     refused = door.approve(eng, card["card_id"], card["digest"], norev)
     assert refused["kind"] == "refusal", refused
-    assert refused["code"] == "forbidden"
+    # File books: the door refuses a second person before the card's own guard.
+    assert refused["code"] == ("single_person" if IS_SQLITE_RUN else "forbidden")
     assert _invoice(eng, number)["status"] == "submitted"
     posted = door.approve(eng, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted

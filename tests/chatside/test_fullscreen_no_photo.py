@@ -31,6 +31,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,9 @@ MODULE = "packages/tui/src/component/prompt/erpclaw-no-photo.ts"
 COMPOSER = "packages/tui/src/component/prompt/index.tsx"
 SUITE = "test/erpclaw-no-photo.test.tsx"
 WORDS = "Photos are sent only from the chat page, where ERPClaw asks you first."
+# How long the live cases watch every redraw for the words after a paste: a loaded machine has taken more than 30 s
+# to draw them, while the chat behaved right.
+WORDS_WAIT_S = 60
 
 # A phone's HEIC, as a file on this computer (the chat reads no HEIC as an image: before, its path went as text).
 HEIC = bytes.fromhex("000000186674797068656963") + b"heic receipt pixels from a phone"
@@ -320,12 +324,16 @@ def _pdf_leaks(requests: list, folder: Path) -> list[str]:
     return found
 
 
-def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path):
+def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path, capsys):
     """The built full-screen chat: a pasted photo path shows the words and the message goes with its text alone;
     then a dragged HEIC (its ``file://`` address) shows the words again and the next message goes alone too. The
     model's requests hold both texts and nothing of either photo: no image, no bytes, no path. Then a dragged PDF (a
     scanned receipt; its quoted path with a space) shows the words once more and its message goes alone: the requests
-    hold its text and nothing of the PDF (no bytes, no ``data:`` address, no path, no name)."""
+    hold its text and nothing of the PDF (no bytes, no ``data:`` address, no path, no name).
+
+    Each case watches every redraw since its paste for the words, up to ``WORDS_WAIT_S`` (60 s), and writes in the
+    test's output how many seconds they took to appear (shown in the run's log, passed or failed); each case ends with
+    the check that nothing of a photo or of the PDF reached the model."""
     import test_run_and_fullscreen_with_books as fullscreen
 
     chat_path = fullscreen._resolve_chat_binary()
@@ -363,10 +371,30 @@ def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path):
             lines()
             return terminal.seen
 
+        pasted_at = [0.0]
+
         def watch_words() -> None:
             terminal.update(screen.text())
             terminal.seen = False
             terminal.watch = _shows_words
+            pasted_at[0] = time.monotonic()
+
+        def words_shown(case: str) -> bool:
+            """Wait on the redraw watch for the words, up to ``WORDS_WAIT_S``, and write in the test's output how long
+            they took to appear since the paste (outside pytest's capture, so a passed run's log shows it too)."""
+            seen = fullscreen._wait_for(shown_since, WORDS_WAIT_S)
+            took = time.monotonic() - pasted_at[0]
+            if seen:
+                line = f"the words took {took:.1f} s to appear (window {WORDS_WAIT_S} s)"
+            else:
+                line = f"the words did not appear in {took:.1f} s (window {WORDS_WAIT_S} s)"
+            with capsys.disabled():
+                print(f"\nfull-screen chat, {case}: {line}", flush=True)
+            return bool(seen)
+
+        def nothing_sent() -> list[str]:
+            """Everything of the photos and of the PDF that reached the model so far: none may."""
+            return _leaks(mock_server.requests, photos, jpeg.read_bytes()) + _pdf_leaks(mock_server.requests, photos)
 
         def composer_holds(text: str) -> bool:
             return any(text in line for line in lines())
@@ -376,12 +404,13 @@ def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path):
         assert fullscreen._wait_for(lambda: composer_holds("Taxi to the airport"), 15), "\n".join(lines())
         watch_words()
         screen.send(_paste(str(jpeg)))
-        assert fullscreen._wait_for(shown_since, 30), "\n".join(lines())
+        assert words_shown("a pasted photo path"), "\n".join(lines())
         assert not composer_holds("[Image") and not composer_holds("receipt.jpg"), "\n".join(lines())
         screen.send("\r")
         assert fullscreen._wait_for(lambda: fullscreen._model_saw(mock_server, "Taxi to the airport"), 120), \
             (len(mock_server.requests), "\n".join(lines()))
         assert fullscreen._wait_for(lambda: composer_holds("Noted."), 60), "\n".join(lines())
+        assert nothing_sent() == [], mock_server.requests[-1:]
 
         # The words leave after their time; a dragged HEIC (its address) brings them back.
         assert fullscreen._wait_for(lambda: not shows(), 15), "\n".join(lines())
@@ -389,13 +418,14 @@ def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path):
         assert fullscreen._wait_for(lambda: composer_holds("Hotel for two nights"), 15), "\n".join(lines())
         watch_words()
         screen.send(_paste(heic.as_uri()))
-        assert fullscreen._wait_for(shown_since, 30), "\n".join(lines())
+        assert words_shown("a dragged HEIC"), "\n".join(lines())
         assert not composer_holds("[Image") and not composer_holds("IMG_0042"), "\n".join(lines())
         screen.send("\r")
         assert fullscreen._wait_for(lambda: fullscreen._model_saw(mock_server, "Hotel for two nights"), 120), \
             (len(mock_server.requests), "\n".join(lines()))
 
         assert _leaks(mock_server.requests, photos, jpeg.read_bytes()) == [], mock_server.requests[-1:]
+        assert nothing_sent() == [], mock_server.requests[-1:]
 
         # A PDF is a photo here: a dragged PDF (its quoted path with a space) brings the words back, and its message
         # goes with its text alone.
@@ -404,7 +434,7 @@ def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path):
         assert fullscreen._wait_for(lambda: composer_holds("Paint and brushes"), 15), "\n".join(lines())
         watch_words()
         screen.send(_paste(f"'{pdf}'"))
-        assert fullscreen._wait_for(shown_since, 30), "\n".join(lines())
+        assert words_shown("a dragged PDF"), "\n".join(lines())
         assert not composer_holds("[PDF") and not composer_holds("hardware scan"), "\n".join(lines())
         screen.send("\r")
         assert fullscreen._wait_for(lambda: fullscreen._model_saw(mock_server, "Paint and brushes"), 120), \
@@ -416,5 +446,228 @@ def test_live_the_full_screen_chat_sends_no_pasted_photo(tmp_path):
     finally:
         if screen is not None:
             screen.stop()
+        mock_server.shutdown()
+        mock_server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# An editor's mention of a file, with its lines
+# ---------------------------------------------------------------------------
+#
+# The full-screen chat beside an editor gets the file that the person names there with the lines they chose (the
+# editor's `at_mentioned` message on its websocket), and writes it into the composer as `@` and the file's path with
+# the lines (`#12`, `#3-7`) and its address with `?start=` and `&end=` after the name. An image or a PDF named that way
+# is refused like the others: the words show, the typed text goes alone, and nothing of the file goes (not its bytes,
+# not a ``data:`` address, not its path, its name or its lines).
+
+MENTIONS_ENV = "ERPCLAW_NO_PHOTO_MENTIONS"
+
+
+def test_the_ending_check_reads_a_photo_or_a_pdf_before_its_lines():
+    """The patch knows a photo or a PDF by the 20 name endings the release notes name, reads a name's ending without
+    the lines after it (``#12``, ``#3-7``, ``#L12``, ``?start=``, ``:12``), takes a photo or a PDF that a mention
+    names out of the composer with its label before the message is read (the words show; a message of the mention
+    alone sends nothing), and holds the editor's mentions in its suite as their own part; its README line says so,
+    with the words."""
+    patch = _patch()
+    module = _added(patch, MODULE)
+    # the endings the release notes name, exactly
+    listed = re.search(r"const PHOTO_ENDINGS = new Set\(\[(.*?)\]\)", module, re.S).group(1)
+    assert re.findall(r'"(\.[a-z0-9]+)"', listed) == [
+        ".apng", ".avif", ".bmp", ".dng", ".gif", ".heic", ".heif", ".ico", ".jfif", ".jpe", ".jpeg", ".jpg", ".jxl",
+        ".pdf", ".png", ".svg", ".svgz", ".tif", ".tiff", ".webp"]
+    assert "const AFTER_NAME = /[?#:][^/\\\\]*$/" in module, module
+    assert 'name.replace(AFTER_NAME, "")' in module, module
+    assert "export function erpclawWithoutPhotoMentions<" in module, module
+    assert 'file?.mention?.text.startsWith("@") === true && erpclawIsPhoto(file)' in module, module
+
+    composer = _added(patch, COMPOSER)
+    assert "erpclawWithoutPhotoMentions(store.prompt," in composer, composer
+    assert "refusePhoto()\n        if (!left.prompt.text.trim()) return false" in composer, composer
+    assert WORDS not in composer
+
+    suite = _added(patch, "packages/tui/" + SUITE)
+    assert f'process.env.{MENTIONS_ENV} === "1" ? test : test.skip' in suite, suite
+    assert '"at_mentioned"' in suite and "an editor's mention of %s is refused with the words" in suite, suite
+
+    line = next(one for one in README.read_text(encoding="utf-8").splitlines() if one.startswith(f"- {patch.name}:"))
+    assert "an editor's mention of a file names it with its lines" in line, line
+    assert "`#3-7`" in line and "`?start=3&end=7`" in line and "a message of that mention alone sends nothing" in line
+    assert f'"{WORDS}"' in line, line
+
+
+def test_an_editor_mention_with_its_lines_gets_the_words_and_the_typed_text_goes(tree, tmp_path):
+    """The suite with its mention part (``ERPCLAW_NO_PHOTO_MENTIONS=1``): a file name with its lines names a photo by
+    the ending before the lines (``scan.pdf#3-7``, ``receipt.jpg#12``, ``#12-``, ``#L3``, ``#L3-L9``,
+    ``file://...receipt.jpg?start=12``, ``...scan.PDF?start=3&end=7``, ``#page=2``, ``:12``, ``:12:4``), and a text
+    file with its lines does not. Then the full-screen chat beside an editor stand-in (its websocket): the editor
+    mentions a PDF with a line range (``#3-7``), an image with one line (``#12``), a PDF with a space and a capital
+    ending in its name (``#1-40``) and a HEIC photo (``#2-9``) between the typed words; each time the words show, the
+    message goes with the typed text alone ("Fuel for the van 40.00") and no file, and no request holds the file's name,
+    folder, address or lines, its bytes (as base64 or as text) or a ``data:`` address. A message of the mention alone
+    sends nothing (the words show and the composer empties), and the next message goes with its text. The suite's
+    other cases run with it and pass again."""
+    temp = tmp_path / "bun-temp"
+    temp.mkdir()
+    env = dict(os.environ, TMPDIR=str(temp), **{MENTIONS_ENV: "1"})
+    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    r = subprocess.run([_bun(), "test", "--timeout", "30000", f"./{SUITE}"], cwd=tree / "packages" / "tui",
+                       env=env, capture_output=True, text=True, timeout=600)
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out[-6000:]
+    assert re.search(r"\b43 pass\b", out) and re.search(r"\b0 fail\b", out), out[-4000:]
+    assert not re.search(r"\b[1-9][0-9]* skip\b", out), out[-4000:]
+
+
+class _EditorBeside:
+    """An editor beside the chat: the websocket its extension serves on loopback (the full-screen chat connects to
+    the port in ``OPENCODE_EDITOR_SSE_PORT``), which sends the chat the editor's mention of a file with its lines."""
+
+    def __init__(self):
+        import socket
+        import threading
+
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.conn = None
+        self.connected = threading.Event()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        import hashlib
+
+        try:
+            conn, _ = self.listener.accept()
+        except OSError:
+            return
+        request = b""
+        while b"\r\n\r\n" not in request:
+            data = conn.recv(4096)
+            if not data:
+                return
+            request += data
+        key = re.search(rb"(?im)^sec-websocket-key:\s*(\S+)", request).group(1)
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        self.conn = conn
+        self.connected.set()
+        while True:  # the chat's own messages (its hello) are read and left unanswered
+            try:
+                if not conn.recv(4096):
+                    return
+            except OSError:
+                return
+
+    def mention(self, file_path: Path, line_start: int, line_end: int) -> None:
+        payload = json.dumps({"jsonrpc": "2.0", "method": "at_mentioned",
+                              "params": {"filePath": str(file_path), "lineStart": line_start,
+                                         "lineEnd": line_end}}).encode()
+        assert len(payload) < 65536
+        size = bytes([len(payload)]) if len(payload) < 126 else bytes([126]) + len(payload).to_bytes(2, "big")
+        self.conn.sendall(bytes([0x81]) + size + payload)
+
+    def close(self) -> None:
+        for one in (self.conn, self.listener):
+            if one is not None:
+                try:
+                    one.close()
+                except OSError:
+                    pass
+
+
+def _names(requests: list, file: Path) -> list[str]:
+    """Anything that names a mentioned file: its name, its folder, its address and the lines the mention carried."""
+    body = json.dumps(requests, default=str).lower()
+    return [text for text in (file.name, file.stem, f"{file.parent.name}/", str(file.parent), "file://",
+                              "?start=", "&end=") if text.lower() in body]
+
+
+def test_live_an_editor_mention_with_its_lines_gets_the_words(tmp_path):
+    """The built full-screen chat beside an editor stand-in: the editor mentions a scanned receipt PDF with a line
+    range (``#3-7``) between the typed words, and the words show; the message goes with the typed text alone and the
+    model's requests hold nothing of the PDF (no bytes, no ``data:`` address, no path, no name, no lines). Then the
+    editor mentions a photo with one line (``#12``): the words show again, the next message goes with its text alone,
+    and nothing of the photo reaches the model."""
+    import test_run_and_fullscreen_with_books as fullscreen
+
+    chat_path = fullscreen._resolve_chat_binary()
+    mock_server, mock_url = mock_model_mod.start([{"text": "Noted."}] * 8)
+    editor = _EditorBeside()
+    screen = None
+    try:
+        books_url = __import__("tests.books_standin", fromlist=["url"]).url()
+        cfg = S.render(books_url=books_url, model="mock/mock-small", mock_url=mock_url)
+        env, work = fullscreen._run_env(tmp_path / "trial", "made-up")
+        env.pop("OPENCODE_PRINT_LOGS", None)
+        env.pop("CLAUDE_CODE_SSE_PORT", None)
+        env["OPENCODE_EDITOR_SSE_PORT"] = str(editor.port)
+        (work / "opencode.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        # The files sit in the chat's folder, as the editor's own files do: the mention names them by that path.
+        receipts = work / "receipts"
+        receipts.mkdir()
+        pdf = receipts / "Acme hardware scan.pdf"
+        pdf.write_bytes(PDF)
+        jpeg = receipts / "receipt.jpg"
+        jpeg.write_bytes(_camera_jpeg())
+        screen = fullscreen._Screen([chat_path, "--standalone"], env, work)
+        assert fullscreen._wait_for(lambda: "mock-small" in screen.plain(), 90), screen.plain()[-3000:]
+        assert editor.connected.wait(30), screen.plain()[-3000:]
+
+        terminal = _Terminal()
+
+        def lines() -> list[str]:
+            return terminal.update(screen.text())
+
+        def shown_since() -> bool:
+            lines()
+            return terminal.seen
+
+        def watch_words() -> None:
+            terminal.update(screen.text())
+            terminal.seen = False
+            terminal.watch = _shows_words
+
+        def composer_holds(text: str) -> bool:
+            return any(text in line for line in lines())
+
+        # A PDF with a line range between the typed words.
+        screen.send("Fuel for the van ")
+        assert fullscreen._wait_for(lambda: composer_holds("Fuel for the van"), 15), "\n".join(lines())
+        editor.mention(pdf, 3, 7)
+        assert fullscreen._wait_for(lambda: composer_holds("scan.pdf#3-7"), 30), "\n".join(lines())
+        screen.send("40.00")
+        assert fullscreen._wait_for(lambda: composer_holds("40.00"), 15), "\n".join(lines())
+        watch_words()
+        screen.send("\r")
+        assert fullscreen._wait_for(shown_since, 30), "\n".join(lines())
+        assert fullscreen._wait_for(lambda: fullscreen._model_saw(mock_server, "Fuel for the van 40.00"), 120), \
+            (len(mock_server.requests), "\n".join(lines()))
+        assert fullscreen._wait_for(lambda: composer_holds("Noted."), 60), "\n".join(lines())
+        assert _pdf_leaks(mock_server.requests, receipts) == [], mock_server.requests[-1:]
+        assert _names(mock_server.requests, pdf) == [], mock_server.requests[-1:]
+
+        # A photo with one line: the words come back, and the next message goes alone too.
+        assert fullscreen._wait_for(lambda: not _shows_words(lines()), 15), "\n".join(lines())
+        screen.send("Taxi to the airport ")
+        assert fullscreen._wait_for(lambda: composer_holds("Taxi to the airport"), 15), "\n".join(lines())
+        editor.mention(jpeg, 12, 12)
+        assert fullscreen._wait_for(lambda: composer_holds("receipt.jpg#12"), 30), "\n".join(lines())
+        screen.send("12.50")
+        assert fullscreen._wait_for(lambda: composer_holds("12.50"), 15), "\n".join(lines())
+        watch_words()
+        screen.send("\r")
+        assert fullscreen._wait_for(shown_since, 30), "\n".join(lines())
+        assert fullscreen._wait_for(lambda: fullscreen._model_saw(mock_server, "Taxi to the airport 12.50"), 120), \
+            (len(mock_server.requests), "\n".join(lines()))
+
+        assert _leaks(mock_server.requests, receipts, jpeg.read_bytes()) == [], mock_server.requests[-1:]
+        assert _names(mock_server.requests, jpeg) == [], mock_server.requests[-1:]
+        assert _pdf_leaks(mock_server.requests, receipts) == [], mock_server.requests[-1:]
+        assert screen.proc.poll() is None, screen.plain()[-3000:]
+    finally:
+        if screen is not None:
+            screen.stop()
+        editor.close()
         mock_server.shutdown()
         mock_server.server_close()

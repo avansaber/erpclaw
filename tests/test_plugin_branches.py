@@ -73,6 +73,7 @@ def test_empty_books_get_core_and_sales_by_migration_and_create_all_makes_no_plu
     assert _versions(engine) == sorted([core_head(), *plugin_heads(engine)])  # one version row per head
 
 
+@pytest.mark.postgres_only("migration history")
 def test_every_table_on_the_metadata_is_created_by_exactly_one_revision(engine):
     drop_everything(engine)
     with engine.begin() as conn:
@@ -149,22 +150,27 @@ def test_uninstall_keeps_the_sales_tables_and_version_row_and_a_reinstall_change
         rows = {t: conn.execute(text(f"SELECT count(*) FROM {t}")).scalar_one()
                 for t in REGISTRY.plugins["sales"].manifest.owned_tables}
     with engine.begin() as conn:
+        uninstall_plugin(conn, "shop_link")
         uninstall_plugin(conn, "warehouse")
         uninstall_plugin(conn, "reports")
         uninstall_plugin(conn, "sales_documents")
         uninstall_plugin(conn, "year_end")
         uninstall_plugin(conn, "payments")
+        uninstall_plugin(conn, "pos")
         uninstall_plugin(conn, "sales")
     assert set(REGISTRY.plugins["sales"].manifest.owned_tables) <= _tables(engine)
     assert sales_head() in _versions(engine) and _installed(engine, "sales") == 0
     install_plugin(engine, "sales")
     install_plugin(engine, "warehouse")
     install_plugin(engine, "payments")
+    install_plugin(engine, "pos")
+    install_plugin(engine, "shop_link")
     assert _versions(engine) == sorted([core_head(), *plugin_heads(engine)]) and _installed(engine, "sales") == 1
     with engine.connect() as conn:
         assert rows == {t: conn.execute(text(f"SELECT count(*) FROM {t}")).scalar_one() for t in rows}
 
 
+@pytest.mark.postgres_only("migration history")
 def test_an_install_into_books_before_the_plugins_core_revision_is_refused(engine):
     drop_everything(engine)
     with engine.begin() as conn:
@@ -218,6 +224,6 @@ def test_missing_sales_history_refusal_does_not_invent_cause_or_unknown_version(
         conn.exec_driver_sql("DELETE FROM alembic_version WHERE version_num = '"+sales_head()+"'")
     with pytest.raises(BooksRefused) as caught:
         check_installed(engine)
-    assert str(caught.value) == ("These books have tables for plugin sales, but their migration history for that "
-                                 "plugin is missing, so the engine cannot update them. "
+    assert str(caught.value) == ("These books have tables for app sales, but their migration history for that "
+                                 "app is missing, so the engine cannot update them. "
                                  "Nothing was changed.")

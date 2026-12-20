@@ -27,7 +27,7 @@ from unittest.mock import Mock
 import pytest
 from sqlalchemy import select
 
-from erpclaw_core import approvals, models as m, plugins, principals
+from erpclaw_core import approval_scope, approvals, models as m, plugins, principals
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.db import data_root
 from erpclaw_core.outbox import OutboundMessage, ReadCtx
@@ -120,6 +120,12 @@ def _save(engine, **over):
     return out
 
 
+def _deliver(settings, msg):
+    """Send as delivery does: inside the email app's callback for the message's company."""
+    with approval_scope._running_as("email", company_id=msg.company_id):
+        return smtp.send_message(settings, msg, lambda: True)
+
+
 def _send(engine, cid):
     msg = OutboundMessage(id="6d1f3c2e-0000-4000-8000-000000000159", company_id=cid,
                           message_id="<msg@example.test>", recipient="to@example.test",
@@ -127,7 +133,7 @@ def _send(engine, cid):
                           reply_to=None, subject="Subject", body="Body")
     settings = ReadCtx(engine, cid, "email")
     try:
-        return smtp.send_message(settings, msg, lambda: True)
+        return _deliver(settings, msg)
     finally:
         settings.close()
 
@@ -166,6 +172,7 @@ def test_default_folder_follows_xdg_and_stays_outside_data(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("inside", ["secrets", "secrets/nested", "."])
+@pytest.mark.postgres_only("roles and grants")
 def test_a_configured_folder_inside_the_data_folder_is_refused(email_on, monkeypatch, inside):
     from erpclaw_core import secrets as secrets_mod
 
@@ -342,7 +349,7 @@ def test_first_use_still_binds_without_any_mark(wire, monkeypatch, tmp_path):
                           message_id="<msg-first@example.test>", recipient="to@example.test",
                           from_address="books@example.test", from_name=None, reply_to=None,
                           subject="Subject", body="Body")
-    assert smtp.send_message(Settings(), msg, lambda: True).kind == "accepted"
+    assert _deliver(Settings(), msg).kind == "accepted"
 
 
 # --- rule 4: env first; saved passwords are 0600 files -------------------------------
@@ -445,6 +452,6 @@ def test_a_store_that_cannot_be_written_refuses_first_use(wire, monkeypatch, tmp
                           message_id="<msg-nowrite@example.test>", recipient="to@example.test",
                           from_address="books@example.test", from_name=None, reply_to=None,
                           subject="Subject", body="Body")
-    out = smtp.send_message(Settings(), msg, lambda: True)
+    out = _deliver(Settings(), msg)
     assert (out.stage, out.kind, out.reason) == ("before_data", "permanent", SAVE_AGAIN)
     assert not _authenticated(wire)

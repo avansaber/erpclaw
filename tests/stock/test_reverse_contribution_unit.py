@@ -24,7 +24,7 @@ def context(monkeypatch):
 def move(direction, value, *, original_direction, against=None, account="inv"):
     pair = SimpleNamespace(account=account, item={"item_id": "item"}, wh={"id": "wh"}, head={"id": "head"})
     return SimpleNamespace(pair=pair, direction=direction, value=Decimal(value), qty=Decimal(30),
-                           qty_after=Decimal(0), value_after=Decimal(0),
+                           qty_after=Decimal(0), value_after=Decimal(0), bins=[],  # its original had no bin
                            original={"direction": original_direction, "against_entry_id": against})
 
 

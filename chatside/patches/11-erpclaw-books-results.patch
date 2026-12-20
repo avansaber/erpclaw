@@ -111,7 +111,7 @@ index 0000000000..ab5113f2ed
 +      <For each={props.rows}>
 +        {(row) => (
 +          <div style={{ display: "flex", gap: "12px", "padding-block": "2px", "font-size": "13px" }}>
-+            <span style={{ color: "#6b675c", "min-width": "88px", "flex-shrink": 0 }}>{row.key}</span>
++            <span style={{ color: "#6b675c", "min-width": "88px", "flex-shrink": 0 }}>{row.key === "plugin" ? "App" : row.key}</span>
 +            <span style={{ color: "#1a1814", "white-space": "pre-wrap" }}>{row.value}</span>
 +          </div>
 +        )}
@@ -581,7 +581,7 @@ index 0000000000..570fa583ba
 +// The action name with spaces and a first capital letter, as the books
 +// server titles its tools (tools.py:51-54).
 +export function booksActionTitle(action: string): string {
-+  const words = action.replaceAll("_", " ")
++  const words = action.replace(/(^|_)plugin(s?)(?=_|$)/g, "$1app$2").replaceAll("_", " ")
 +
 +  return words.slice(0, 1).toUpperCase() + words.slice(1)
 +}

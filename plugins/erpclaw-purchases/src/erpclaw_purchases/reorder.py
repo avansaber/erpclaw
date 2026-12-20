@@ -21,7 +21,7 @@ import re
 from typing import Annotated
 
 from pydantic import BeforeValidator, Field, WithJsonSchema
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
 from sqlalchemy.exc import IntegrityError
 
 from erpclaw_core import masters
@@ -34,6 +34,7 @@ from erpclaw_core.money import fmt_qty, to_decimal
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 
+from . import order_tables as ot
 from . import reorder_tables as rt
 from .follow import open_lines
 
@@ -315,9 +316,9 @@ def _moved_out(ctx: Ctx, item_id: str, since: date) -> Decimal:
 def _round_up(need: Decimal, multiple: Decimal) -> Decimal:
     """The need rounded up to the multiple."""
     with localcontext() as context:
-        context.prec = 60
+        context.prec = max(60, len(need.as_tuple().digits) + abs(need.as_tuple().exponent) + 40)
         units = (need / multiple).to_integral_value(rounding=ROUND_CEILING)
-    return units * multiple
+        return units * multiple
 
 
 def _receipt_warehouse_of(ctx: Ctx, item_id: str, cache: dict[str, str | None]) -> str | None:
@@ -329,100 +330,173 @@ def _receipt_warehouse_of(ctx: Ctx, item_id: str, cache: dict[str, str | None]) 
     return cache[item_id]
 
 
-def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
-    """The levels at or under their point, by item then warehouse: each with its names, its available (the
-    free figure plus the open inflow of its open order lines), the suggested order, and the demand figures
-    when a window is set. Without a maximum the suggestion is the reorder quantity, topped up past the
-    point when even that would leave the shelf at or under it; with one it fills to the maximum, rounded
-    up to the multiple. The read, the daily line and the order card all read from here."""
-    levels = [dict(r) for r in ctx.conn.execute(select(rt.purchase_reorder_level).where(
-        rt.purchase_reorder_level.c.company_id == ctx.company_id)).mappings()]
-    if not levels:
+def _inflow_rows(ctx: Ctx, lines: list[dict]) -> list[tuple[str, str]]:
+    """The order, receipt and return rows behind the counted open quantities."""
+    if not lines:
         return []
-    item_ids = {lv["item_id"] for lv in levels}
-    items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
-        m.item.c.company_id == ctx.company_id, m.item.c.id.in_(sorted(item_ids)))).mappings()}
-    warehouses = {w["warehouse"]: w for w in _lookup_warehouses(ctx)}
-    supplier_ids = {lv["supplier_id"] for lv in levels if lv["supplier_id"] is not None}
-    suppliers = {}
-    if supplier_ids:
-        suppliers = {r["id"]: r["name"] for r in ctx.conn.execute(select(
-            m.party.c.id, m.party.c.name).where(
-            m.party.c.company_id == ctx.company_id, m.party.c.id.in_(sorted(supplier_ids)))).mappings()}
+    order, line = ot.purchase_order, ot.purchase_order_line
+    refs = [(row["order"], row["line"]) for row in lines]
+    inputs = ctx.conn.execute(select(order.c.id, line.c.id).join(
+        line, (line.c.company_id == order.c.company_id) & (line.c.order_id == order.c.id)).where(
+        order.c.company_id == ctx.company_id, tuple_(order.c.number, line.c.line_no).in_(refs))).all()
+    read = [(order.name, number) for number, _ in inputs] + [(line.name, key) for _, key in inputs]
+    receipt, part, returned = ot.purchase_receipt, ot.purchase_receipt_line, ot.purchase_return_line
+    receipts = ctx.conn.execute(select(part.c.receipt_id, part.c.id).where(
+        part.c.company_id == ctx.company_id, part.c.order_line_id.in_([key for _, key in inputs]))).all()
+    read.extend((receipt.name, key) for key, _ in receipts)
+    read.extend((part.name, key) for _, key in receipts)
+    if receipts:
+        read.extend((returned.name, key) for key in ctx.conn.execute(select(returned.c.id).where(
+            returned.c.company_id == ctx.company_id,
+            returned.c.receipt_line_id.in_([key for _, key in receipts]))).scalars())
+    return read
+
+
+def _quarantine(ctx: Ctx, item: str, warehouse: str, bins_by_warehouse: dict) -> tuple[Decimal, list]:
+    if warehouse not in bins_by_warehouse:
+        found = call_service(ctx, "purchases", "stock.warehouse_bins", {"warehouse": warehouse})
+        bins_by_warehouse[warehouse] = {row["bin"] for row in found["bins"] if row["kind"] == "quarantine"}
+    stock = call_service(ctx, "purchases", "stock.bin_quantities", {"item": item, "warehouse": warehouse})
+    bins = bins_by_warehouse[warehouse]
+    return (sum((to_decimal(row["qty"]) for row in stock["bins"] if row["bin"] in bins), ZERO),
+            [tuple(row) for row in stock["read_set"]])
+
+
+def _component_demand(ctx: Ctx, as_of: date) -> tuple[dict, list]:
+    try:
+        found = call_service(ctx, "purchases", "manufacturing.component_demand", {"as_of": as_of.isoformat()})
+    except Refusal as exc:
+        if exc.code == "plugin_not_enabled" and exc.data.get("plugin") == "manufacturing":
+            return {}, []
+        raise
+    return {(row["item_id"], row["warehouse_id"]): to_decimal(row["quantity"]) for row in found["demand"]}, [
+        tuple(row) for row in found["read_set"]]
+
+
+def _suggested(level_row: dict, level: Decimal | None, available: Decimal, demand: Decimal) -> Decimal:
+    replenishment = ZERO
+    if level is not None and available <= level:
+        qty = to_decimal(level_row["reorder_qty"])
+        if level_row["max_qty"] is not None:
+            replenishment = to_decimal(level_row["max_qty"]) - available
+        else:
+            replenishment = qty + (level - available if available + qty <= level else ZERO)
+    with localcontext() as context:
+        context.prec = max(60, len(demand.as_tuple().digits) + abs(demand.as_tuple().exponent) + 40)
+        suggested = max(replenishment, demand - available)
+        multiple = level_row.get("multiple")
+        return _round_up(suggested, to_decimal(multiple)) if multiple is not None else suggested
+
+
+def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
+    """One proposal per item and warehouse, combining the reorder level and gross component demand."""
+    demand, demand_read = _component_demand(ctx, as_of)
+    levels = {(r["item_id"], r["warehouse_id"]): r for r in ctx.conn.execute(select(rt.purchase_reorder_level).where(
+        rt.purchase_reorder_level.c.company_id == ctx.company_id)).mappings()}
+    keys = levels.keys() | demand.keys()
+    if not keys:
+        return []
+    items = {r["id"]: r for r in ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id, m.item.c.id.in_({item for item, _ in keys}))).mappings()}
+    warehouses = {w["warehouse"]: w["name"] for w in _lookup_warehouses(ctx)}
+    supplier_ids = {lv["supplier_id"] for lv in levels.values() if lv["supplier_id"] is not None}
+    suppliers = dict(ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id.in_(supplier_ids))).all()) if supplier_ids else {}
     out = []
     lines_by_item: dict[str, list[dict]] = {}
     fallback: dict[str, str | None] = {}
-    for lv in sorted(levels, key=lambda r: (items[r["item_id"]]["name"], warehouses[r["warehouse_id"]]["name"])):
-        free, free_rows = _free_of(ctx, lv["item_id"], lv["warehouse_id"])
-        if lv["item_id"] not in lines_by_item:
-            lines_by_item[lv["item_id"]] = open_lines(ctx, item_id=lv["item_id"])
-        inflow = ZERO
-        for ln in lines_by_item[lv["item_id"]]:
-            if ln["warehouse"] is not None:
-                if ln["warehouse"] == lv["warehouse_id"]:
-                    inflow += ln["open"]
-            elif _receipt_warehouse_of(ctx, lv["item_id"], fallback) == lv["warehouse_id"]:
-                inflow += ln["open"]
-        available = free + inflow
-        level = to_decimal(lv["level"])
-        if available > level:
-            continue
-        qty = to_decimal(lv["reorder_qty"])
-        if lv["max_qty"] is not None:
-            need = to_decimal(lv["max_qty"]) - available
-            suggested = need if lv["multiple"] is None else _round_up(need, to_decimal(lv["multiple"]))
-        elif available + qty <= level:
-            suggested = qty + (level - available)
-        else:
-            suggested = qty
-        if suggested <= 0:
+    bins_by_warehouse: dict[str, set[str]] = {}
+    for item_id, wid in sorted(keys, key=lambda key: (items[key[0]]["name"], warehouses[key[1]], key)):
+        lv = levels.get((item_id, wid), {})
+        needed = demand.get((item_id, wid), ZERO)
+        free, free_rows = _free_of(ctx, item_id, wid)
+        quarantined, bin_rows = _quarantine(ctx, item_id, wid, bins_by_warehouse)
+        if item_id not in lines_by_item:
+            lines_by_item[item_id] = open_lines(ctx, item_id=item_id)
+        inflow_lines = []
+        for line in lines_by_item[item_id]:
+            destination = line["warehouse"] or _receipt_warehouse_of(ctx, item_id, fallback)
+            if destination == wid:
+                inflow_lines.append(line)
+        available = max(ZERO, free - quarantined) + sum((line["open"] for line in inflow_lines), ZERO)
+        level = to_decimal(lv["level"]) if lv else None
+        suggested = _suggested(lv, level, available, needed)
+        if suggested <= ZERO:
             continue
         daily, cover = None, None
-        if lv["demand_days"] is not None:
+        if lv.get("demand_days") is not None:
             # The window is its whole days ending on the day asked: a 30-day window counts that day and
             # the 29 before it, so the outflow and the divisor cover the same days.
-            moved = _moved_out(ctx, lv["item_id"], as_of - timedelta(days=lv["demand_days"] - 1))
+            moved = _moved_out(ctx, item_id, as_of - timedelta(days=lv["demand_days"] - 1))
             with localcontext() as context:
                 context.prec = 60
                 daily = (moved * lv["demand_factor"] / 100 / lv["demand_days"]).quantize(
                     Decimal("0.0001"), rounding=ROUND_HALF_UP)
                 cover = 0 if daily == 0 else int(
                     (available / daily).to_integral_value(rounding=ROUND_FLOOR))
-        item, warehouse = items[lv["item_id"]], warehouses[lv["warehouse_id"]]
-        out.append({"level_id": lv["id"], "item_id": lv["item_id"], "item": item["name"],
-                    "unit": item["unit"], "warehouse_id": lv["warehouse_id"],
-                    "warehouse": warehouse["name"], "level": level, "available": available,
-                    "suggested": suggested, "daily_demand": daily, "days_cover": cover,
-                    "supplier_id": lv["supplier_id"], "supplier": suppliers.get(lv["supplier_id"]),
-                    "read_set": [("purchase_reorder_level", lv["id"]), *free_rows]})
+        item = items[item_id]
+        read_set = [("item", item_id), ("stock_warehouse", wid), *free_rows, *bin_rows,
+                    *_inflow_rows(ctx, inflow_lines), *demand_read]
+        if lv:
+            read_set.append(("purchase_reorder_level", lv["id"]))
+        if item_id in fallback:
+            stock = call_service(ctx, "purchases", "stock.stock_on_hand", {"item": item_id, "warehouse": wid})
+            read_set.extend((table, key) for table, key in stock["read_set"] if table == "stock_item")
+            read_set.extend(("stock_warehouse", key) for key in warehouses)
+        out.append({"level_id": lv.get("id"), "item_id": item_id, "item": item["name"],
+                    "unit": item["unit"], "warehouse_id": wid, "warehouse": warehouses[wid], "level": level,
+                    "available": available, "demand": needed, "quarantined": quarantined, "suggested": suggested,
+                    "daily_demand": daily, "days_cover": cover, "supplier_id": lv.get("supplier_id"),
+                    "supplier": suppliers.get(lv.get("supplier_id")), "read_set": sorted(set(read_set))})
     return out
 
 
+def _ordering_summary(count: int) -> str:
+    return "1 item needs ordering" if count == 1 else f"{count} items need ordering"
+
+
+def _exact_qty_text(qty: Decimal) -> str:
+    return format(qty, "f").rstrip("0").rstrip(".") if qty.as_tuple().exponent < 0 else format(qty, "f")
+
+
 def list_reorder_proposals(ctx: Ctx, inp: ListReorderProposals) -> Result:
-    """The levels at or under their point, with what is available and what to order. A read: it answers at
-    once and writes nothing."""
+    """Answer with what is available and what to order."""
     rows = reorder_proposals(ctx, as_of=ctx.today)
     if not rows:
         return Result("No items sit at or under their reorder level.", {"count": 0})
-    head = "1 item sits at or under its reorder level:" if len(rows) == 1 else \
-        f"{len(rows)} items sit at or under their reorder level:"
+    if any(row["demand"] for row in rows):
+        head = _ordering_summary(len(rows)) + ":"
+    else:
+        head = "1 item sits at or under its reorder level:" if len(rows) == 1 else \
+            f"{len(rows)} items sit at or under their reorder level:"
     sh = Shown(ctx.currency)
     lines, figures = [head], []
     for row in rows:
         where = f"{row['item']} @ {row['warehouse']}"
+        if row["level"] is None:
+            demand = sh.quantity(_exact_qty_text(row["demand"]), "demand", where)
+            available = sh.quantity(fmt_qty(row["available"]), "available", where)
+            suggested = sh.quantity(_exact_qty_text(row["suggested"]), "suggested", where)
+            lines.append(f"  Demand {demand} for {row['item']} at {row['warehouse']}: "
+                         f"no reorder level is set, so the shortfall is suggested. "
+                         f"{available} available, suggested {suggested}.")
+            figures.extend((demand, available, suggested))
+            continue
         available = sh.quantity(fmt_qty(row["available"]), "available", where)
         level = sh.quantity(fmt_qty(row["level"]), "level", where)
-        suggested = sh.quantity(fmt_qty(row["suggested"]), "suggested", where)
-        text = f"  {where}: {available} available of level {level}, suggested {suggested}."
-        extra = []
+        suggested = sh.quantity(_exact_qty_text(row["suggested"]), "suggested", where)
+        text = f"  {where}: {available} available of level {level}, suggested {suggested}"
+        figures.extend((available, level, suggested))
         if row["daily_demand"] is not None:
             daily = sh.quantity(fmt_qty(row["daily_demand"]), "daily_demand", where)
             cover = sh.quantity(row["days_cover"], "days_cover", where)
-            text = (f"  {where}: {available} available of level {level}, suggested {suggested}, "
-                    f"daily demand {daily}, cover {cover} days.")
-            extra = [daily, cover]
-        lines.append(text)
-        figures += [available, level, suggested, *extra]
+            text += f", daily demand {daily}, cover {cover} days"
+            figures.extend((daily, cover))
+        if row["demand"]:
+            demand = sh.quantity(_exact_qty_text(row["demand"]), "demand", where)
+            text += f", demand {demand}"
+            figures.append(demand)
+        lines.append(text + ".")
     return Result("\n".join(lines), {"count": len(rows)}, figures, sh.amounts)
 
 
@@ -438,7 +512,10 @@ class ReorderDueWorkOut(ServiceModel):
 def reorder_due_work_fn(ctx: Ctx, inp: ReorderDueWorkIn) -> dict:
     """The reorder levels at or under their point: a count and one line. A read: it writes nothing and
     prepares no card."""
-    count = len(reorder_proposals(ctx, as_of=inp.date or ctx.today))
+    rows = reorder_proposals(ctx, as_of=inp.date or ctx.today)
+    count = len(rows)
+    if any(row["demand"] for row in rows):
+        return {"count": count, "summary": _ordering_summary(count) + "."}
     if count == 0:
         return {"count": 0, "summary": "No items sit at or under their reorder level."}
     if count == 1:
@@ -470,14 +547,14 @@ SET_REORDER_LEVEL = WriteContract(
     "Set the point at which an item in a warehouse needs reordering, and how much to order then.",
     SetReorderLevel, preview=preview_level, commit=commit, read_set=read_set,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
-    moves_money=False, amounts=(),
+    moves_money=False, policy_class="ask", amounts=(),
     no_date_reason={"en": "setting a reorder level posts nothing."})
 
 LIST_REORDER_PROPOSALS = Contract(
     READ_NAME, "purchases", "read",
     "List the items at or under their reorder level, with what is available and what to order.",
     ListReorderProposals, run=run_proposals,
-    amounts=("available", "level", "suggested", "daily_demand", "days_cover"))
+    amounts=("available", "level", "suggested", "daily_demand", "days_cover", "demand"))
 
 CONTRACTS = [SET_REORDER_LEVEL, LIST_REORDER_PROPOSALS]
 
@@ -489,7 +566,8 @@ DECLARES = {
                        place=67)],
     "tool_areas": {NAME: ToolPlace(area="reorder", place=10),
                    READ_NAME: ToolPlace(area="reorder", place=20)},
-    # stock.list_warehouses is declared once for the plugin, by the receipt module.
-    "uses": ["stock.free_quantity?", "stock.stock_outflow?"],
+    # The receipt module declares the warehouse list, and returns declares stock.bin_quantities.
+    "uses": ["stock.free_quantity?", "stock.stock_outflow?", "stock.warehouse_bins?",
+             "manufacturing.component_demand?"],
     "due_work": [DueWork(service="reorder_due_work", batches=[])],
 }

@@ -45,6 +45,10 @@ def _rule(company: str, name: str = "Office", priority: int = 1, **over) -> dict
 
 
 def _refuses(engine, values: dict, match: str) -> None:
+    if match.startswith("uq_"):
+        match = f"(?:{match}|UNIQUE constraint failed)"
+    elif match.startswith("fk_"):
+        match = f"(?:{match}|FOREIGN KEY constraint failed)"
     with engine.begin() as conn:
         with pytest.raises(DBAPIError, match=match):
             conn.execute(t.rule.insert().values(**values))
@@ -122,6 +126,7 @@ def test_a_second_rule_of_one_name_or_one_priority_refuses(engine):
     _refuses(engine, _rule(company, name="Second", priority=1), "uq_bank_rule_priority")
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_rule_for_another_company_may_reuse_a_name_and_a_priority(engine):
     from erpclaw_core.setup import create_company
 

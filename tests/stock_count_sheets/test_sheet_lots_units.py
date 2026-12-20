@@ -11,6 +11,7 @@ from erpclaw_core.common import Refusal
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import service as s
 from erpclaw_stock import count_sheets as o
+from erpclaw_stock import count_stock as c
 from erpclaw_stock.lots import LotHand
 from erpclaw_stock.valuation import Group
 
@@ -23,7 +24,7 @@ def lot_world(monkeypatch):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda stmt: None),
                           company_id="co", company_name="Test Books",
                           currency="USD", today=TODAY, extra={})
-    monkeypatch.setattr(o, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
+    monkeypatch.setattr(c, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
     item = dict(id="jar", name="Glass Jar", unit="each", kind="stock",
                 lot_tracked=True)
     wh = dict(id="wh", name="Main Warehouse", account_id="inv", is_default=True)
@@ -33,7 +34,7 @@ def lot_world(monkeypatch):
     head = dict(id="head-jar", qty=qty, value=value, last_date=dt.date(2026, 1, 1),
                 last_seq=3)
     # lot A-77 holds the whole 100 in the warehouse, as its one FIFO group below does
-    monkeypatch.setattr(o, "lots_on_hand",
+    monkeypatch.setattr(c, "lots_on_hand",
                         lambda ctx, iid, wid: [LotHand("lot-a77", "A-77", None, qty, value, 3)])
     issue = s._issue_moves
 
@@ -47,7 +48,7 @@ def lot_world(monkeypatch):
                     plan_date=TODAY)
     planned = [dict(id="pl-1", plan_id="plan-1", line_no=1, item_id="jar",
                     lot_id="lot-a77", expected_qty=qty, expected_value=value,
-                    head_seq=3)]
+                    head_seq=3, label="Glass Jar lot A-77")]
     monkeypatch.setattr(masters, "find_item", lambda ctx, said: dict(item))
     monkeypatch.setattr(s, "stock_item", lambda ctx, iid: dict(stock))
 
@@ -74,8 +75,8 @@ def lot_world(monkeypatch):
                                                               [dict(r) for r in planned],
                                                               dict(wh), None))
     monkeypatch.setattr(o, "_find_plan_tables", lambda: (None, None))
-    monkeypatch.setattr(o, "_resolve_lot", lambda ctx, it, said, idx: ("lot-a77", "A-77"))
-    monkeypatch.setattr(o, "_check_lot_tracked", lambda ctx, it, lid, num, idx: None)
+    monkeypatch.setattr(o, "_resolve_lot", lambda ctx, it, said, idx: {"id": "lot-a77", "number": "A-77"})
+    monkeypatch.setattr(o, "_check_lot_tracked", lambda ctx, it, lot, idx: None)
     return SimpleNamespace(ctx=ctx, item=item, wh=wh, qty=qty, value=value)
 
 
@@ -85,7 +86,7 @@ def test_lot_line_counts_by_lot(lot_world):
         dict(item="Glass Jar", lot="A-77", quantity="90")]))
     plan = o.plan_sheet(ctx, inp)
     row = plan.observations[0]
-    assert row.lot_id == "lot-a77" and row.lot_number == "A-77"
+    assert row.lot["id"] == "lot-a77" and row.lot["number"] == "A-77"
     assert (row.books_qty, row.counted, row.difference) == (D(100), D(90), D(-10))
     assert plan.moves[0].value == D("50.00")
     card = o.preview_sheet(ctx, inp).card
@@ -115,7 +116,7 @@ def test_lot_on_plain_item_is_refused(monkeypatch):
     monkeypatch.setattr(masters, "find_item", lambda c, said: dict(item))
     monkeypatch.setattr(o, "_lot_table", lambda: None)
     with pytest.raises(Refusal) as exc:
-        o._check_lot_tracked(ctx, item, "lot-1", "A-1", 0)
+        o._check_lot_tracked(ctx, item, {"id": "lot-1", "number": "A-1"}, 0)
     assert exc.value.code == "lot_not_tracked"
 
 
@@ -123,7 +124,7 @@ def test_unit_line_converts_before_difference(monkeypatch):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda stmt: None),
                           company_id="co", company_name="Test Books",
                           currency="USD", today=TODAY, extra={})
-    monkeypatch.setattr(o, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
+    monkeypatch.setattr(c, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
     item = dict(id="nail", name="Nail", unit="each", kind="stock")
     wh = dict(id="wh", name="Main Warehouse", account_id="inv", is_default=True)
     stock = dict(id="stock-nail", item_id="nail", method="fifo",
@@ -134,7 +135,7 @@ def test_unit_line_converts_before_difference(monkeypatch):
     plan_row = dict(id="plan-1", number="CP-2026-00001", warehouse_id="wh",
                     plan_date=TODAY)
     planned = [dict(id="pl-1", plan_id="plan-1", line_no=1, item_id="nail",
-                    lot_id=None, expected_qty=qty, expected_value=value, head_seq=3)]
+                    lot_id=None, expected_qty=qty, expected_value=value, head_seq=3, label="Nail")]
     monkeypatch.setattr(masters, "find_item", lambda c, said: dict(item))
     monkeypatch.setattr(s, "stock_item", lambda c, iid: dict(stock))
 

@@ -16,6 +16,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from erpclaw_core import backup as bk, ledger, models as m
+from conftest import IS_SQLITE_RUN
 from erpclaw_core.common import company_ctx, new_id, now
 
 D = date(2026, 10, 1)
@@ -246,6 +247,18 @@ v31 = "ck_entry_functional_v31"
     ({"functional_credit": Decimal("0.0")}, "ck_entry_functional_credit_scale", ()),
 ])
 def test_the_line_checks_refuse_every_other_shape(engine, over, constraint, without):
+    if without and IS_SQLITE_RUN:
+        # Dropping the release check to isolate the next one is PostgreSQL setup;
+        # file books keep every check, so the first refusal stands there.
+        pytest.skip("past-check tamper setup on file books")
+    if IS_SQLITE_RUN and constraint and constraint.startswith("fk_"):
+        constraint = f"(?:{constraint}|FOREIGN KEY constraint failed)"
+    if IS_SQLITE_RUN and constraint == "ck_entry_functional_v31":
+        # File books meet the rate-shape check before the consistency check; both refuse the row.
+        constraint = "(?:ck_entry_functional_v31|ck_entry_rate)"
+    if IS_SQLITE_RUN and constraint in ("ck_entry_functional_debit_scale", "ck_entry_functional_credit_scale"):
+        # File books meet the same-currency consistency check first; both refuse the row.
+        constraint = f"(?:{constraint}|ck_entry_functional_v31)"
     with engine.connect() as conn:
         ctx = company_ctx(conn)
         post_id = conn.execute(select(m.posting.c.id).where(m.posting.c.company_id == ctx.company_id)).scalars().first()
@@ -270,6 +283,7 @@ def test_the_line_checks_refuse_every_other_shape(engine, over, constraint, with
 
 
 @shape
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_each_new_check_in_the_books_is_the_one_the_models_declare(engine):
     """The books are made by the revisions; each new check, as PostgreSQL normalises it, equals the models' own
     check put on a scratch copy of the table's columns."""
@@ -294,6 +308,8 @@ def test_each_new_check_in_the_books_is_the_one_the_models_declare(engine):
 
 def _tamperable(conn):
     """Triggers off and the shape checks dropped, inside the caller's transaction (rolled back)."""
+    if IS_SQLITE_RUN:  # file books carry no trigger to disable and no droppable constraint
+        return
     for table in ("posting", "ledger_entry", "dimension_set"):
         conn.execute(text(f"ALTER TABLE {table} DISABLE TRIGGER USER"))
     for name in ("ck_entry_functional_v31", "ck_entry_one_side"):
@@ -314,6 +330,10 @@ def _three_journals(engine):
     ("functional_credit", "1.00"), ("kind", "clearing"), ("dimension_set_id", "SET"),
 ])
 def test_changing_any_stored_line_field_breaks_the_chain(engine, column, value):
+    if IS_SQLITE_RUN and column not in ("line_no", "account_id", "party_id", "dimension_set_id"):
+        # The copied checks refuse these tampers before the chain can see them;
+        # past-guard tampering is PostgreSQL setup (see _tamperable).
+        pytest.skip(f"guard-kept field on file books: {column}")
     cid, target = _three_journals(engine)
     with engine.connect() as conn:
         trans = conn.begin()
@@ -346,6 +366,8 @@ def test_changing_any_stored_header_field_or_the_format_breaks_the_chain(engine,
                 with conn.begin_nested():
                     conn.execute(text("UPDATE posting SET hash_format = :v WHERE id = :p"),
                                  {"v": value, "p": target.posting_id})
+            if IS_SQLITE_RUN:  # the guard stands on file books; there is no past-guard state to build
+                pytest.skip("hash_format guard-kept on file books")
             conn.execute(text("ALTER TABLE posting DROP CONSTRAINT ck_posting_hash_format"))
         conn.execute(text(f"UPDATE posting SET {column} = :v WHERE id = :p"), {"v": value, "p": target.posting_id})
         assert ledger.verify_chain(conn, cid) == target.seq
@@ -386,6 +408,7 @@ def test_a_sets_content_edited_with_its_digest_and_the_chain_kept_is_refused_by_
 
 
 @shape
+@pytest.mark.postgres_only("database triggers")
 def test_restore_integrity_refuses_foreign_currency_even_if_the_row_guard_is_bypassed(engine):
     cid, target = _three_journals(engine)
     with engine.connect() as conn:
@@ -399,6 +422,7 @@ def test_restore_integrity_refuses_foreign_currency_even_if_the_row_guard_is_byp
 
 
 @shape
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_line_cannot_name_a_set_of_another_company(engine):
     """The reference is company-scoped: the foreign key refuses it (and the chain does not trust a set it cannot
     find in the line's own company, below)."""
@@ -419,6 +443,7 @@ def test_a_line_cannot_name_a_set_of_another_company(engine):
 
 
 @shape
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_a_chain_rebuilt_over_a_set_of_another_company_does_not_verify(engine):
     """With the foreign key out of the way and the chain rebuilt around another company's (valid) set, verification
     still refuses: it looks a set up only in the line's own company."""
@@ -460,6 +485,7 @@ def restores():
 
 
 @shape
+@pytest.mark.postgres_only("roles and grants")
 def test_backup_and_restore_round_trip_the_empty_dimension_set_table(engine, tmp_path, restores):
     manifest = bk.backup(engine, tmp_path / "b")
     assert manifest["tables"]["dimension_set"]["rows"] == 0
@@ -475,6 +501,7 @@ def test_backup_and_restore_round_trip_the_empty_dimension_set_table(engine, tmp
 @shape
 @pytest.mark.parametrize("sql", ["UPDATE dimension_set SET content = content", "DELETE FROM dimension_set",
                                  "TRUNCATE dimension_set CASCADE"])  # CASCADE: no foreign key refuses it first
+@pytest.mark.postgres_only("roles and grants")
 def test_no_role_changes_or_removes_a_dimension_set(engine, sql):
     with engine.begin() as conn:
         _a_set(conn, company_ctx(conn).company_id)
@@ -486,6 +513,7 @@ def test_no_role_changes_or_removes_a_dimension_set(engine, sql):
 
 
 @shape
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_role_inserts_a_dimension_set_and_cannot_update_or_delete_one(engine, runtime_login):
     from erpclaw_core.db import make_engine
 
@@ -510,11 +538,12 @@ def test_the_runtime_role_inserts_a_dimension_set_and_cannot_update_or_delete_on
 
 @shape
 @pytest.mark.parametrize("case", ["marked_empty", "owner_only", "identity_only", "company_only", "with_posting"])
+@pytest.mark.postgres_only("migration history")
 def test_the_revision_refuses_books_that_already_hold_postings(engine, case):
     """Books from before the line's full shape are disposable: the revision says so and changes nothing."""
     from alembic.script import ScriptDirectory
 
-    from conftest import drop_everything
+    from conftest import IS_SQLITE_RUN, drop_everything
     from erpclaw_core.migrate import CORE_VERSIONS, config, upgrade
 
     scripts = [s for s in ScriptDirectory.from_config(config(locations=[CORE_VERSIONS])).walk_revisions()

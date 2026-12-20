@@ -19,6 +19,8 @@ from erpclaw_core.common import new_id
 from erpclaw_core.db import make_engine
 from erpclaw_core.setup import create_company
 from erpclaw_warehouse import tables as t
+from conftest import file_books
+
 
 AT = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -37,6 +39,7 @@ class Books:
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return Books(engine)
 
 
@@ -92,6 +95,7 @@ def test_runtime_may_insert_in_every_table(books, rt):
             "PK-2026-00001"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_not_move_a_pick(books, rt):
     ids = _seeded(books)
     with rt.begin() as conn:
@@ -105,6 +109,7 @@ def test_runtime_may_not_move_a_pick(books, rt):
         assert tuple(row) == ("open", None, None)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_may_not_move_a_line_a_package_or_a_packed_line(books, rt):
     ids = _seeded(books)
     with rt.begin() as conn:
@@ -119,6 +124,7 @@ def test_runtime_may_not_move_a_line_a_package_or_a_packed_line(books, rt):
         refused(conn, t.package_line.delete().where(t.package_line.c.id == ids["packed"]), "permission denied")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_owner_triggers_permit_the_named_updates_and_refuse_the_rest(books):
     ids = _seeded(books)
     with books.engine.begin() as conn:
@@ -143,6 +149,7 @@ def test_owner_triggers_permit_the_named_updates_and_refuse_the_rest(books):
                 "warehouse_package_line: DELETE refused")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_holds_exactly_the_policy(books, rt, runtime_login):
     role = make_url(runtime_login).username
     with books.engine.connect() as conn:

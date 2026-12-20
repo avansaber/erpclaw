@@ -11,7 +11,6 @@ deposit a standing final invoice takes off is not cancelled before that final is
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -21,8 +20,8 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.db import metadata
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.plugins import call_service
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import MoneyError, fmt, fmt_qty, quantize, to_amount, to_decimal
@@ -33,10 +32,6 @@ from . import tables as t
 from .discounts import DiscountText, Percent
 
 STAYS_OPEN = "{estimate} stays open; converting it takes this deposit off."
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -66,14 +61,16 @@ def deposit_row(ctx: Ctx, invoice_id: str) -> dict | None:
 
 
 def estimate_number(ctx: Ctx, estimate_id: str) -> str:
-    """A quote's number by its id, read from the quotes plugin's table through core's table registry (never an
-    import of its package); the id itself when the table is not there."""
-    table = metadata.tables.get("sales_estimate")
-    if table is None:
+    """A quote's number by its id, through the quotes plugin's declared read; the id itself when the quote
+    cannot be read there."""
+    try:
+        found = call_service(ctx, "sales", "sales_quotes.get_estimate",
+                             {"estimate_id": estimate_id, "by_row_id": True})
+    except Refusal as exc:
+        if exc.code not in ("estimate_unknown", "plugin_not_enabled"):
+            raise
         return estimate_id
-    number = ctx.conn.execute(select(table.c.number).where(
-        table.c.company_id == ctx.company_id, table.c.id == estimate_id)).scalar()
-    return number or estimate_id
+    return found.get("number") or estimate_id
 
 
 def refuse_deposit(ctx: Ctx, inv: dict) -> None:
@@ -146,7 +143,7 @@ def _label(a: dict) -> str:
 def deposit_account(ctx: Ctx, said: str | None) -> dict:
     """The liability account the deposit is held in: a live leaf (not a group, not frozen) of root liability with
     no role, found by number or name. Left out, it is asked for, with those accounts as choices."""
-    from erpclaw_core.masters import _norm
+    from erpclaw_core.masters import normalise_name
 
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id)).mappings()]
@@ -159,8 +156,8 @@ def deposit_account(ctx: Ctx, said: str | None) -> dict:
             " There is none yet: add one under liabilities first, e.g. Customer Deposits.")
         raise Refusal("Which liability account holds the deposit?" + listed, "deposit_account_needed",
                       options=labels, field="account", choices=choices)
-    hit = [a for a in rows if a["number"] == said.strip() or _norm(a["name"]) == _norm(said)
-           or _norm(_label(a)) == _norm(said)]
+    hit = [a for a in rows if a["number"] == said.strip() or normalise_name(a["name"]) == normalise_name(said)
+           or normalise_name(_label(a)) == normalise_name(said)]
     if len(hit) == 1:
         a = hit[0]
         if a not in eligible:
@@ -290,12 +287,13 @@ def preview_deposit(ctx: Ctx, inp: RequestDeposit) -> Preview:
     ledger.check_post(ctx, ctx.today, "sales_invoice", None, posting)
     posting_books(sh, ctx, posting, cust)
     sh.title("Request a deposit on a quote")
-    token = _token(quote["id"], quote["status"], quote["total"], quote["valid_till"], quote["converted_invoice_id"],
+    token = state_token(quote["id"], quote["status"], quote["total"], quote["valid_till"], quote["converted_invoice_id"],
                    cust["id"], ctx.today, plan.percent, plan.amount, plan.total, plan.account["id"],
                    plan.account["frozen"], *plan.tax.rate_ids,
                    *[(item["tax_id"], item["base"], item["amount"]) for item in plan.tax.by_tax],
                    *[(d["id"], d["status"], d["total"]) for d in plan.standing])
-    return Preview(sh.card(), token)
+    # the approval amount: the deposit invoice's total, in the books currency (a deposit is always in it)
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=plan.total))
 
 
 def read_set_deposit(ctx: Ctx, inp: RequestDeposit) -> list[tuple[str, str]]:
@@ -343,7 +341,7 @@ REQUEST_DEPOSIT = WriteContract(
     "takes it off the final invoice.",
     RequestDeposit, preview=preview_deposit, commit=commit_deposit,
     find_by_operation_key=deposit_by_key, read_set=read_set_deposit,
-    amounts=("total",), moves_money=True,
+    amounts=("total",), moves_money=True, policy_class="ask",
     no_date_reason={"en": "A deposit is dated today."})
 
 CONTRACTS = [REQUEST_DEPOSIT]

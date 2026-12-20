@@ -18,7 +18,9 @@ from sqlalchemy import select, update
 
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
-from erpclaw_core.common import now
+from erpclaw_core.common import new_id, now
+from conftest import IS_SQLITE_RUN
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 
@@ -26,7 +28,16 @@ INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "qu
 def _person(engine, name: str, rights: tuple[str, ...]) -> dict:
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, list(rights), [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in rights:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, list(rights), [cid])
     return door.person(engine, name)
 
 

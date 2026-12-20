@@ -96,6 +96,7 @@ def test_delete_taxed_draft_removes_tax_rows_and_frees_tax(books):
     assert posted["kind"] == "posted", posted
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_raw_delete_of_posted_tax_rows_is_refused(books):
     from erpclaw_core.db import metadata
 
@@ -133,7 +134,10 @@ def test_remove_unposted_refuses_posted_voucher(books):
         ctx = company_ctx(conn)
         with pytest.raises(Refusal) as exc:
             remove_unposted_fn(ctx, RemoveUnpostedIn(
-                voucher_type="supplier_bill", voucher_id=voucher_id))
+                voucher_type="supplier_bill", voucher_id=voucher_id,
+                voucher_line_ids=list(conn.execute(select(t.purchase_bill_line.c.id).where(
+                    t.purchase_bill_line.c.company_id == ctx.company_id,
+                    t.purchase_bill_line.c.bill_id == voucher_id)).scalars())))
         assert exc.value.code == "voucher_posted", exc.value.code
     lines, links = _tax_counts(eng, voucher_id)
     assert len(lines) == 2 and len(links) == 1

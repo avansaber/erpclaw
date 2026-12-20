@@ -3,8 +3,15 @@
 A plan lists every item the warehouse holds above zero, with the
 quantity and value the books show now, and stores them with the
 pair's head sequence, so the later count entry can see pairs that
-moved since. A plan posts nothing. One warehouse holds at most one
-plan that no count has entered.
+moved since. Each line counts one place. Where bins of the warehouse
+hold an item, it has one line for each such bin and one for the stock
+outside bins, each with the bin figures (a place's value is its pro
+rata share of the item's value there). Where none does, one line holds
+the whole warehouse. An item tracked by lot has one line for each lot
+it holds and one for the stock outside lots, each for the whole
+warehouse: bins hold items, not lots. A line stored before plans knew
+bins holds the whole warehouse. A plan posts nothing. One warehouse
+holds at most one plan that no count has entered.
 """
 from __future__ import annotations
 
@@ -27,6 +34,7 @@ from erpclaw_core.money import fmt_qty, quantize
 from erpclaw_core.numbering import next_number
 
 from . import service as s, tables as t
+from .bins import UNASSIGNED, bin_quantities
 
 NAME = "plan_stock_count"
 SERIES = "CP"
@@ -38,6 +46,8 @@ COUNT_PLAN_UNKNOWN = "count_plan_unknown"
 FOLD_AFTER = 60
 FOLD_SHOW = 50
 ZERO = Decimal(0)
+WHOLE = "whole warehouse"  # the place of a plan line that holds the whole warehouse
+OUTSIDE = UNASSIGNED  # the place of a plan line that holds the stock outside bins
 
 #: The counts area, which this module opens for the count tools that join it later.
 DECLARES = {
@@ -55,7 +65,8 @@ class PlanStockCount(Input):
 
 @dataclass
 class PlanLine:
-    """One frozen line: an item, one of its lots, or its stock held outside any lot."""
+    """One frozen line: an item, one of its lots, or its stock held outside any lot; in one bin, in the stock outside
+    bins (`outside_bins`), or else in the whole warehouse."""
 
     number: int
     item: dict
@@ -64,6 +75,8 @@ class PlanLine:
     value: Decimal
     head_seq: int
     label: str
+    bin: dict | None = None  # the bin's id and code, for a line of one bin
+    outside_bins: bool = False
 
 
 @dataclass
@@ -86,7 +99,8 @@ class LotOnHand:
 @dataclass
 class FoundPlan:
     """A plan by its number, for the count entry: the plan, its warehouse, its
-    lines (each with its item and lot rows), and the entered count's number."""
+    lines (each with its item and lot rows, its bin's code and its label),
+    and the entered count's number."""
 
     plan: dict
     warehouse: dict
@@ -141,12 +155,51 @@ def _refuse_open_plan(ctx: Ctx, warehouse: dict) -> None:
                           f"enter its count first.", COUNT_OPEN)
 
 
-def _line_label(item: dict, lot: dict | None) -> str:
-    return item["name"] if lot is None else f"{item['name']} lot {lot['number']}"
+def line_label(item: dict, lot: dict | None, bin_code: str | None = None, outside_bins: bool = False) -> str:
+    """A plan line's label: the item, its lot, and its place ("Gizmo @ B-01", "Gizmo @ unassigned"); a line for
+    the whole warehouse names no place."""
+    label = item["name"] if lot is None else f"{item['name']} lot {lot['number']}"
+    if bin_code is not None:
+        return f"{label} @ {bin_code}"
+    return f"{label} @ {UNASSIGNED}" if outside_bins else label
+
+
+def plan_place(line: dict) -> str:
+    """Where a stored plan line counts: its bin's id, the stock outside bins (the word for it), or the whole
+    warehouse. A line with no bin and no outside mark, as every line stored before plans knew bins, holds the whole
+    warehouse."""
+    if line.get("bin_id") is not None:
+        return line["bin_id"]
+    return OUTSIDE if line.get("outside_bins") else WHOLE
+
+
+def _has_bins(ctx: Ctx, warehouse_id: str) -> bool:
+    return ctx.conn.execute(select(t.bin.c.id).where(
+        t.bin.c.company_id == ctx.company_id, t.bin.c.warehouse_id == warehouse_id).limit(1)).first() is not None
+
+
+def _place_lines(ctx: Ctx, item: dict, warehouse: dict, head: dict, number: int,
+                 rows: set[tuple[str, str]]) -> list[PlanLine]:
+    """An item's lines where bins of the warehouse hold it: one for each such bin, in code order, and one for the
+    stock outside bins when that is above zero, each with its bin figures; none where no bin holds it. Adds the
+    rows the figures came from to `rows`."""
+    found = bin_quantities(ctx, item["id"], warehouse["id"])
+    rows.update(tuple(row) for row in found["read_set"])
+    held = [place for place in found["bins"] if place["qty"] > 0]
+    if not held:
+        return []
+    lines = [PlanLine(number + n, item, None, place["qty"], place["value"], head["last_seq"],
+                      line_label(item, None, place["code"]), {"id": place["bin"], "code": place["code"]})
+             for n, place in enumerate(held)]
+    rest = found["unassigned"]
+    if rest["qty"] > 0:
+        lines.append(PlanLine(number + len(lines), item, None, rest["qty"], rest["value"], head["last_seq"],
+                              line_label(item, None, outside_bins=True), outside_bins=True))
+    return lines
 
 
 def plan_count_plan(ctx: Ctx, inp: PlanStockCount, *, lock: bool = False) -> PlanDraft:
-    warehouse = masters._match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    warehouse = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")
     when = inp.date or ctx.today
     if when < ctx.today:
         raise Refusal(f"The count's day {when.isoformat()} is past; plan for today or later.", PLAN_DATE_PAST,
@@ -169,7 +222,7 @@ def plan_count_plan(ctx: Ctx, inp: PlanStockCount, *, lock: bool = False) -> Pla
         t.stock_item.c.company_id == ctx.company_id,
         t.stock_item.c.item_id.in_([head["item_id"] for head in heads] or [None]))).mappings()} if heads else {}
     lines: list[PlanLine] = []
-    total = ZERO
+    binned = _has_bins(ctx, warehouse["id"])
     held = sorted((head for head in heads if head["qty"] > 0), key=lambda head: items[head["item_id"]]["name"])
     for head in held:
         item = items[head["item_id"]]
@@ -180,15 +233,17 @@ def plan_count_plan(ctx: Ctx, inp: PlanStockCount, *, lock: bool = False) -> Pla
             lots = _lots_on_hand(ctx, item["id"], warehouse["id"])
             for found in lots:
                 lines.append(PlanLine(len(lines) + 1, item, found.lot, found.qty, found.value,
-                                      head["last_seq"], _line_label(item, found.lot)))
+                                      head["last_seq"], line_label(item, found.lot)))
             rest_qty = head["qty"] - sum((found.qty for found in lots), ZERO)
             rest_value = head["value"] - sum((found.value for found in lots), ZERO)
             if rest_qty > 0:
                 lines.append(PlanLine(len(lines) + 1, item, None, rest_qty, rest_value, head["last_seq"],
-                                      _line_label(item, None)))
-        else:  # goods without lots, and goods tracked by serial: one line for the item
-            lines.append(PlanLine(len(lines) + 1, item, None, head["qty"], head["value"], head["last_seq"],
-                                  _line_label(item, None)))
+                                      line_label(item, None)))
+            continue
+        # goods without lots, and goods tracked by serial: one line for each place, else one for the warehouse
+        placed = _place_lines(ctx, item, warehouse, head, len(lines) + 1, rows) if binned else []
+        lines.extend(placed or [PlanLine(len(lines) + 1, item, None, head["qty"], head["value"], head["last_seq"],
+                                         line_label(item, None))])
     total = sum((line.value for line in lines), ZERO)
     return PlanDraft(warehouse, when, filled, lines, total, sorted(rows))
 
@@ -212,8 +267,15 @@ def find_count_plan(ctx: Ctx, number: str) -> FoundPlan:
     lots = {row["id"]: dict(row) for row in ctx.conn.execute(select(lots_table).where(
         lots_table.c.company_id == ctx.company_id, lots_table.c.id.in_(lot_ids or [None]))).mappings()} \
         if lot_ids else {}
-    lines = [{**dict(row), "item": items[row["item_id"]],
-              "lot": lots.get(row["lot_id"]) if row["lot_id"] is not None else None} for row in rows]
+    bin_ids = [row["bin_id"] for row in rows if row["bin_id"] is not None]
+    codes = dict(ctx.conn.execute(select(t.bin.c.id, t.bin.c.code).where(
+        t.bin.c.company_id == ctx.company_id, t.bin.c.id.in_(bin_ids))).all()) if bin_ids else {}
+    lines = []
+    for row in rows:
+        item, lot = items[row["item_id"]], lots.get(row["lot_id"]) if row["lot_id"] is not None else None
+        code = codes[row["bin_id"]] if row["bin_id"] is not None else None
+        lines.append({**dict(row), "item": item, "lot": lot, "bin_code": code,
+                      "label": line_label(item, lot, code, row["outside_bins"])})
     entered = ctx.conn.execute(select(t.voucher.c.number).where(
         t.voucher.c.company_id == ctx.company_id, t.voucher.c.count_plan_id == plan["id"])).scalar_one_or_none()
     return FoundPlan(plan, s.warehouse(ctx, plan["warehouse_id"]), lines, entered)
@@ -271,7 +333,8 @@ def commit_count_plan(ctx: Ctx, inp: PlanStockCount, key: str) -> Result:
             id=new_id(), company_id=ctx.company_id, plan_id=plan_id, line_no=line.number, item_id=line.item["id"],
             lot_id=line.lot["id"] if line.lot is not None else None, currency=ctx.currency,
             expected_qty=fmt_qty(line.qty), expected_value=quantize(line.value, ctx.currency),
-            head_seq=line.head_seq))
+            head_seq=line.head_seq, bin_id=line.bin["id"] if line.bin is not None else None,
+            outside_bins=line.outside_bins))
     count = len(draft.lines)
     word = "line" if count == 1 else "lines"
     return Result(f"Planned the count of {draft.warehouse['name']}: {number}, {count} {word}.",
@@ -294,7 +357,7 @@ CONTRACT = WriteContract(
     NAME, "stock", "write", "Plan a stock count of one warehouse, freezing the books' figures for the count.",
     PlanStockCount, preview=preview_count_plan, commit=commit_count_plan,
     find_by_operation_key=find_plan_result, read_set=count_plan_read_set, planned=None, amounts=(),
-    moves_money=False)
+    moves_money=False, policy_class="routine")
 
 CONTRACTS = [CONTRACT]
 SERVICES: list = []

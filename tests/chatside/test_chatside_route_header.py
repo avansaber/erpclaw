@@ -22,6 +22,7 @@ sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+import consent_stand_in  # noqa: E402
 
 from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
@@ -33,6 +34,8 @@ MCP_FILES = [
     "packages/core/src/tool/mcp.ts",
     "packages/core/src/mcp/index.ts",
     "packages/core/src/mcp/client.ts",
+    "packages/core/src/session/runner/step.ts",
+    "packages/core/src/session/title.ts",
 ]
 
 
@@ -158,6 +161,8 @@ def test_built_program_sends_route_with_each_mcp_request(tmp_path):
                 "metric": {"type": "string"}}, "required": ["metric"]})])
 
     async def _call_tool(ctx, params):
+        if consent_stand_in.is_check(params):
+            return consent_stand_in.live_result()
         try:
             meta = dict(ctx.meta) if ctx.meta else {}
         except Exception:

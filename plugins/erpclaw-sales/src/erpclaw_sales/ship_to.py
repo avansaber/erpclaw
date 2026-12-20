@@ -50,7 +50,7 @@ SHIP_TO_CONTRACT = WriteContract(
     commit=partial(commit_billing_address, kind="shipping"),
     find_by_operation_key=partial(committed_result, contract="set_ship_to_address"),
     read_set=partial(read_set_billing_address, kind="shipping"),
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="routine",
     no_date_reason={"en": "Setting a shipping address posts nothing."})
 
 CONTRACTS = [SHIP_TO_CONTRACT]

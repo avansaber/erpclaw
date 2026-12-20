@@ -14,7 +14,6 @@ quoted rates.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated
@@ -24,7 +23,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.db import Runtime
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import customer_label, find_customer, find_item
@@ -80,10 +79,6 @@ def _parse_rate(ctx: Ctx, value: str) -> Decimal:
     if rate.adjusted() >= 15:
         raise Refusal("The rate is too large.", "bad_amount", field="rate")
     return rate
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _all_lists(ctx: Ctx) -> list[dict]:
@@ -214,7 +209,7 @@ def preview_item_price(ctx: Ctx, inp: SetItemPrice) -> Preview:
     sh.book("Nothing is posted.")
     sh.title(f"Set the {plan.name} rate of {plan.item['name']}")
     listed: tuple = ("new", plan.name) if plan.price_list is None else (plan.price_list["id"],)
-    return Preview(sh.card(), _token(ctx.company_id, *listed, plan.item["id"], plan.spelling,
+    return Preview(sh.card(), state_token(ctx.company_id, *listed, plan.item["id"], plan.spelling,
                                      plan.stored["rate"] if plan.stored is not None else None))
 
 
@@ -268,7 +263,7 @@ SET_ITEM_PRICE = WriteContract(
     "Set one rate on one price list, making the list when the owner names a new one.",
     SetItemPrice, preview=preview_item_price, commit=commit_item_price,
     find_by_operation_key=item_price_by_key, read_set=read_set_item_price, amounts=(),
-    moves_money=False, no_date_reason={"en": "Setting a price list rate posts nothing."})
+    moves_money=False, policy_class="routine", no_date_reason={"en": "Setting a price list rate posts nothing."})
 
 
 # ---------- set_customer_price_list ----------
@@ -338,7 +333,7 @@ def preview_customer_price(ctx: Ctx, inp: SetCustomerPriceList) -> Preview:
         title = f"Set the price list of {plan.customer['name']}"
     sh.book("Nothing is posted.")
     sh.title(title)
-    return Preview(sh.card(), _token(ctx.company_id, plan.customer["id"], plan.clear,
+    return Preview(sh.card(), state_token(ctx.company_id, plan.customer["id"], plan.clear,
                                      plan.price_list["id"] if plan.price_list is not None else None,
                                      plan.stored["id"] if plan.stored is not None else None))
 
@@ -393,7 +388,7 @@ SET_CUSTOMER_PRICE_LIST = WriteContract(
     "Link a customer to a price list, or clear the link.",
     SetCustomerPriceList, preview=preview_customer_price, commit=commit_customer_price,
     find_by_operation_key=customer_price_by_key, read_set=read_set_customer_price, amounts=(),
-    moves_money=False, no_date_reason={"en": "Setting a customer's price list posts nothing."})
+    moves_money=False, policy_class="routine", no_date_reason={"en": "Setting a customer's price list posts nothing."})
 
 
 # ---------- list_item_prices ----------

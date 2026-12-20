@@ -10,7 +10,7 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
-from . import models as m
+from . import dialect, models as m
 from .common import Ctx, Refusal, new_id
 from .textkey import text_key
 
@@ -150,6 +150,15 @@ def _match(rows: list[dict], said: str, what: str, plural: bool = False, referen
     raise Refusal(f"I can't find a {what} called '{said}'.", f"{what}_unknown")
 
 
+def find_person(ctx: Ctx, said: str) -> dict:
+    """The person a said name means, among the persons with any grant on the company, by the same name match as a
+    customer's. A disabled person never matches."""
+    granted = select(m.principal_grant.c.principal_id).where(m.principal_grant.c.company_id == ctx.company_id)
+    rows = [dict(r) for r in ctx.conn.execute(select(m.principal.c.id, m.principal.c.name).where(
+        m.principal.c.id.in_(granted), m.principal.c.disabled.is_(False)).order_by(m.principal.c.name)).mappings()]
+    return _match(rows, said, "person")
+
+
 def customers(ctx: Ctx) -> list[dict]:
     return [dict(r) for r in ctx.conn.execute(select(m.party).where(
         m.party.c.company_id == ctx.company_id, m.party.c.kind == "customer")).mappings()]
@@ -181,6 +190,17 @@ def filter_matches(needle: str, *, name: str, code: str | None = None) -> bool:
     return _filter_name_matches(_norm(needle).replace(" ", ""), name)
 
 
+def _byte_order_key(row) -> tuple:
+    """The PostgreSQL byte-order key for one row, as Python bytes.
+
+    `convert_to(name, "UTF8")` sorts by the name's UTF-8 bytes, then the
+    id's. A missing name sorts last, as it does on PostgreSQL.
+    """
+    name, row_id = row["name"], row["id"]
+    return ((1, b"") if name is None else (0, name.encode("utf-8")),
+            (1, b"") if row_id is None else (0, row_id.encode("utf-8")))
+
+
 def master_page(ctx: Ctx, what: str, offset: int, limit: int,
                 name_filter: str | None = None, query: str | None = None) -> tuple[int, list[dict]]:
     """Count and page this company's masters in raw-name and id order."""
@@ -188,6 +208,26 @@ def master_page(ctx: Ctx, what: str, offset: int, limit: int,
     conditions = [source.c.company_id == ctx.company_id]
     if what != "item":
         conditions.append(source.c.kind == what)
+    if dialect.is_sqlite(ctx.conn):
+        # SQLite has no convert_to. Fetch the matching rows, sort them by
+        # UTF-8 bytes in Python, then slice the page here.
+        rows = [dict(row) for row in ctx.conn.execute(
+            select(source).where(*conditions)).mappings()]
+        if what == "item" and query is not None:
+            def _matches(row) -> bool:
+                if name_filter is not None and not filter_matches(name_filter, name=row["name"]):
+                    return False
+                try:
+                    code = row["code"]
+                except (KeyError, AttributeError):
+                    code = None
+                return filter_matches(query, name=row["name"], code=code)
+
+            rows = [row for row in rows if _matches(row)]
+        elif name_filter is not None:
+            rows = [row for row in rows if filter_matches(name_filter, name=row["name"])]
+        rows.sort(key=_byte_order_key)
+        return len(rows), rows[offset:offset + limit]
     if what == "item" and query is not None:
         def _matches(row) -> bool:
             if name_filter is not None and not filter_matches(name_filter, name=row["name"]):
@@ -199,7 +239,7 @@ def master_page(ctx: Ctx, what: str, offset: int, limit: int,
             return filter_matches(query, name=row["name"], code=code)
 
         matches = (row for row in ctx.conn.execute(select(source).where(*conditions).order_by(
-            func.convert_to(source.c.name, "UTF8"), func.convert_to(source.c.id, "UTF8"))).mappings()
+            *dialect.byte_order_columns(source))).mappings()
                    if _matches(row))
         count, page = 0, []
         for row in matches:
@@ -209,7 +249,7 @@ def master_page(ctx: Ctx, what: str, offset: int, limit: int,
         return count, page
     if name_filter is not None:
         matches = (row for row in ctx.conn.execute(select(source).where(*conditions).order_by(
-            func.convert_to(source.c.name, "UTF8"), func.convert_to(source.c.id, "UTF8"))).mappings()
+            *dialect.byte_order_columns(source))).mappings()
                    if filter_matches(name_filter, name=row["name"]))
         count, page = 0, []
         for row in matches:
@@ -219,7 +259,7 @@ def master_page(ctx: Ctx, what: str, offset: int, limit: int,
         return count, page
     count = ctx.conn.execute(select(func.count()).select_from(source).where(*conditions)).scalar_one()
     rows = ctx.conn.execute(select(source).where(*conditions).order_by(
-        func.convert_to(source.c.name, "UTF8"), func.convert_to(source.c.id, "UTF8"))
+        *dialect.byte_order_columns(source))
         .offset(offset).limit(limit)).mappings()
     return count, [dict(row) for row in rows]
 
@@ -280,3 +320,8 @@ def create_item(ctx: Ctx, name: str, standard_rate: Decimal, unit: str = "unit",
     known = set(m.item.c.keys())
     ctx.conn.execute(m.item.insert().values(**{k: v for k, v in values.items() if k in known}))
     return iid
+
+
+match = _match
+near = _near
+same_name = _same_name

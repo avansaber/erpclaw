@@ -95,6 +95,7 @@ def test_the_three_billing_readers_ignore_a_shipping_row(engine):
         assert billing_address(ctx, cust)["address_line1"] == "1 Main St"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_may_not_update_the_new_order_columns_or_the_revision_table(engine, runtime_login):
     """The runtime may update the order's status, the columns an order change writes (revision, delivery date,
     total, discount and ship-to) and the cancel day, each by its own column grant; the order's trigger refuses any of

@@ -42,6 +42,7 @@ def _threads(fns) -> list[BaseException]:
 
 
 @pytest.mark.parametrize("third", ["posting", "period_lock"])
+@pytest.mark.postgres_only("row locks")
 def test_two_cards_taking_the_last_stock_with_a_posting_or_a_period_lock_racing(books, third):
     engine = books["engine"]
     receive(books, "10", "10.00")
@@ -98,6 +99,7 @@ def test_the_loser_of_a_race_cannot_issue_more_than_is_left(books):
     assert caught.value.code == "insufficient_stock" and caught.value.data["on_hand"] == "4"
 
 
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_a_trusted_write_takes_the_chain_head_before_any_stock_row(books):
     """The engine's one lock order: the chain head first, then the stock heads. An approved commit holds the chain
     head (the card's approval takes it first); a trusted write waiting behind it must hold no stock row meanwhile,

@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+import consent_stand_in  # noqa: E402
 from test_chatside_route_header import (MCP_FILES, PATCH, PIN, _free_port,  # noqa: E402
                                         _resolve_chat_binary, _resolve_source_dir)
 
@@ -68,6 +69,8 @@ def _books_stand_in(recorded: list):
                           "required": ["metric"]})])
 
     async def _call_tool(ctx, params):
+        if consent_stand_in.is_check(params):
+            return consent_stand_in.live_result()
         recorded.append(dict(ctx.meta) if ctx.meta else {})
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(
             {"kind": "read", "action": "get_metric", "text": "1.00", "data": {"value": "1.00"},

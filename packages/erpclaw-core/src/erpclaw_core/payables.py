@@ -14,7 +14,7 @@ from decimal import Decimal
 
 from sqlalchemy import select, text
 
-from . import ledger, models as m
+from . import dialect, ledger, models as m
 from .common import Ctx, Refusal, audit, new_id, now
 from .db import Runtime
 from .money import MoneyError, fmt, quantize, to_amount, to_decimal
@@ -383,10 +383,8 @@ def take_over_receipt_item(ctx: Ctx, *, item_id: str, supplier_id: str, bill_num
             or item["supplier_id"] != supplier_id or to_decimal(item["outstanding"]) != to_decimal(total)):
         raise Refusal(f"The payable of {item['source_number']} changed; nothing was saved. Ask for a fresh card.",
                       "stale")
-    taken = ctx.conn.execute(text(
-        "SELECT erpclaw_takeover_payable(:company_id, :payable_id, :supplier_id, :outstanding, :bill_number)"),
-        {"company_id": ctx.company_id, "payable_id": item["id"], "supplier_id": supplier_id,
-         "outstanding": str(item["outstanding"]), "bill_number": bill_number}).scalar_one()
+    taken = dialect.take_over_payable(ctx.conn, ctx.company_id, item["id"], supplier_id,
+                                      str(item["outstanding"]), bill_number)
     if taken != 1:
         raise Refusal(f"The payable of {item['source_number']} changed; nothing was saved. Ask for a fresh card.",
                       "stale")
@@ -495,3 +493,8 @@ def open_items(ctx: Ctx, supplier_id: str, on_or_before: date | None = None, *,
     return [{**r, "number": r["source_number"]} for r in rows
             if (on_or_before is None or r["posting_date"] <= on_or_before)
             and (day is None or not is_held(r, day))]
+
+
+supplier = _supplier
+items = _items
+authorize = _authorize

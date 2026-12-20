@@ -116,6 +116,7 @@ def _raw_cancel(eng, inv_id):
                           "WHERE id = :id"), {"id": inv_id})
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_database_refuses_a_cancel_with_only_a_writeoff_standing(books, monkeypatch):
     eng, owner = books
     number = _make_500(eng, owner, monkeypatch)

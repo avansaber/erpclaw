@@ -138,6 +138,9 @@ def test_the_fold_is_decided_by_the_json_keys_only(patched_tree):
     """Rule 6: whether the fold shows comes from the JSON's keys and value
     types, never from the text of the books or of the model."""
     logic = (patched_tree / RESULTS_TS).read_text(encoding="utf-8")
+    view = (patched_tree / RESULTS_VIEW).read_text(encoding="utf-8")
+    assert 'row.key === "plugin" ? "App" : row.key' in view
+    assert "const fields = fieldsOf(data)" in _function_body(logic, "function postedView(")
     body = _function_body(logic, "function detailsHoldMore(")
     assert "Object.keys(" in body
     for word in ("text", "RegExp", ".match(", ".test(", "toLowerCase", "split("):
@@ -210,7 +213,7 @@ def test_bun_details_fold_and_loaded_result(patched_tree):
 # Live: the built web app, the books server's loader on
 # ---------------------------------------------------------------------------
 
-READS = {"books_get_metric": "Get metric", "books_list_plugins": "List plugins"}
+READS = {"books_get_metric": "Get metric", "books_list_plugins": "List apps"}
 LOAD_AREA = "invoices"
 
 BROWSER_SCRIPT = r"""
@@ -356,7 +359,7 @@ def test_live_the_fold_shows_only_when_it_holds_more_and_a_loaded_answer_folds_i
         # Closed when it holds more; absent when the rows show all.
         metric_card = seen["reads"]["Get metric"]
         assert metric_card["details"] == [{"slot": "books-details", "open": False}], metric_card
-        plugins_card = seen["reads"]["List plugins"]
+        plugins_card = seen["reads"]["List apps"]
         assert plugins_card["tables"] >= 1, plugins_card
         # Only a long list's own fold ("Show details"), no Details fold.
         assert [fold["slot"] for fold in plugins_card["details"]] in ([], ["books-list-more"]), plugins_card

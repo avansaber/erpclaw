@@ -12,6 +12,7 @@ from sqlalchemy import select
 from erpclaw_books_server import waiting as waiting_mod
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
+import pytest
 
 INVOICE = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "2"}]}
 
@@ -53,6 +54,7 @@ def _invoice_cards(engine):
     return owner, ana, owner_card, ana_card
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_others_holds_the_other_persons_invoice_card(engine):
     owner, ana, owner_card, ana_card = _invoice_cards(engine)
     got = waiting_mod.waiting_json(
@@ -142,6 +144,7 @@ def test_no_card_id_or_digest_in_payload_or_page(engine):
     assert "a done \u2014 Done (2026-11-15T10:42:08Z)" in page
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_others_card_has_buttons_not_a_pointer(engine):
     owner, ana, owner_card, _ana_card = _invoice_cards(engine)
     got = waiting_mod.waiting_json(
@@ -153,6 +156,7 @@ def test_others_card_has_buttons_not_a_pointer(engine):
     assert "/api/cards/tok-owner/yes" in page
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_person_without_approve_right_sees_no_others(engine):
     owner = _owner(engine)
     priya = _second(engine, "Priya", ("view", "draft"))
@@ -162,6 +166,7 @@ def test_person_without_approve_right_sees_no_others(engine):
     assert got["others"] == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_door_card_without_a_link_is_left_out_and_never_rendered(engine):
     _owner, ana, _owner_card, _ana_card = _invoice_cards(engine)
     got = waiting_mod.waiting_json(engine, ana, own=[], links={})

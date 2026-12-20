@@ -3,8 +3,9 @@
 Another plugin reads a held chart file, types its cells and calls here with
 the mode and the rows. The preview runs every check and answers what the
 caller's card shows; the write runs the same checks again under the caller's
-approved commit and inserts the new rows, parents first. Another plugin also
-sends an account the owner names through the chart's own role check here.
+approved commit and inserts the new rows, parents first, through core's one
+account writer, which checks each row once more. Another plugin also sends an
+account the owner names through the chart's own role check here.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from sqlalchemy import select
 
 from erpclaw_core import accounts as shared
 from erpclaw_core import models as m
-from erpclaw_core.common import Ctx, Refusal, audit, new_id
+from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Service, ServiceModel
 
 from .chart import MULTI_ACCOUNT_ROLES
@@ -78,11 +79,6 @@ class CheckRoleOut(ServiceModel):
     number: str
     name: str
     role: str
-
-
-def _norm_name(value: str) -> str:
-    """Lower-case and single-space: the only normalising a name check uses."""
-    return " ".join(value.lower().split())
 
 
 def _books(ctx: Ctx) -> list[dict]:
@@ -195,7 +191,7 @@ def _plan(ctx: Ctx, mode: str, rows: list[ChartFileRow]) -> dict:
         seen_numbers.add(item["number"])
     seen_names: set[tuple[str, str]] = set()
     for item in filed:
-        key = (item["parent"] or "", _norm_name(item["name"]))
+        key = (item["parent"] or "", shared.norm_name(item["name"]))
         if key in seen_names:
             if item["parent"]:
                 raise Refusal(f"Row {item['line']}: {item['name']} appears twice under {item['parent']}.",
@@ -287,10 +283,10 @@ def _plan(ctx: Ctx, mode: str, rows: list[ChartFileRow]) -> dict:
                 raise Refusal(f"Row {item['line']}: number {item['number']} is already used by "
                               f"{holder['name']}.", "account_number_used")
         for item in filed:
-            want = _norm_name(item["name"])
+            want = shared.norm_name(item["name"])
             pnum = item["parent"] or ""
             for row in books:
-                if _norm_name(row["name"]) == want and books_parent[row["number"]] == pnum:
+                if shared.norm_name(row["name"]) == want and books_parent[row["number"]] == pnum:
                     if pnum:
                         where = f"{pnum} {by_number[pnum]['name']}"
                         raise Refusal(f"Row {item['line']}: {item['name']} already exists under {where}.",
@@ -358,15 +354,10 @@ def preview_chart_file(ctx: Ctx, inp: ChartFileIn) -> dict:
 def write_chart_file(ctx: Ctx, inp: ChartFileIn) -> dict:
     """Check again under the caller's approved commit, then insert the new rows."""
     plan = _plan(ctx, inp.mode, inp.rows)
-    ids = {number: row["id"] for number, row in plan["by_number"].items()}
     for item in _parents_first(plan["new"], plan["by_number"]):
-        aid = new_id()
-        ctx.conn.execute(m.account.insert().values(
-            id=aid, company_id=ctx.company_id, number=item["number"], name=item["name"],
-            root_type=item["root"], account_type=item["role"], is_group=item["group"],
-            parent_id=ids.get(item["parent"]) if item["parent"] else None,
-            frozen=item["frozen"], normal_side=item["side"]))
-        ids[item["number"]] = aid
+        shared.create_account(ctx, number=item["number"], name=item["name"], root=item["root"],
+                              parent=item["parent"], account_type=item["role"], is_group=item["group"],
+                              frozen=item["frozen"], normal_side=item["side"])
     audit(ctx, "import_chart", detail={"mode": inp.mode, "added": plan["added"],
                                        "groups": plan["groups"], "leaves": plan["leaves"],
                                        "kept": plan["kept"]})
@@ -408,13 +399,13 @@ def insert_accounts(ctx: Ctx, inp: InsertIn) -> dict:
             held = by_number[item["number"]]
             raise Refusal(f"Account number {item['number']} is already used by {held['name']}.",
                           "account_number_used")
-        want = _norm_name(item["name"])
+        want = shared.norm_name(item["name"])
         for row in books:
-            if row["parent_id"] == parent["id"] and _norm_name(row["name"]) == want:
+            if row["parent_id"] == parent["id"] and shared.norm_name(row["name"]) == want:
                 raise Refusal(f"{item['name']} already exists under {parent['number']} {parent['name']}.",
                               "account_exists")
         for done in planned:
-            if done["parent_id"] == parent["id"] and _norm_name(done["name"]) == want:
+            if done["parent_id"] == parent["id"] and shared.norm_name(done["name"]) == want:
                 raise Refusal(f"{item['name']} already exists under {parent['number']} {parent['name']}.",
                               "account_exists")
         if item["role"]:
@@ -422,14 +413,13 @@ def insert_accounts(ctx: Ctx, inp: InsertIn) -> dict:
                              "name": item["name"], "root_type": parent["root_type"],
                              "is_group": item["is_group"]}, item["role"])
         planned.append({**item, "root": parent["root_type"], "parent_id": parent["id"],
+                        "parent_number": parent["number"],
                         "side": _side_for(item["role"], parent["root_type"], catalogue)})
     ordered = _insert_order(planned, by_number)
     for item in ordered:
-        aid = new_id()
-        ctx.conn.execute(m.account.insert().values(
-            id=aid, company_id=ctx.company_id, number=item["number"], name=item["name"],
-            root_type=item["root"], account_type=item["role"], is_group=item["is_group"],
-            parent_id=item["parent_id"], frozen=False, normal_side=item["side"]))
+        shared.create_account(ctx, number=item["number"], name=item["name"], root=item["root"],
+                              parent=item["parent_number"], account_type=item["role"],
+                              is_group=item["is_group"], normal_side=item["side"])
     audit(ctx, "insert_accounts", detail={"added": len(ordered)})
     books = _books(ctx)
     lines = []

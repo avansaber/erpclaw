@@ -12,16 +12,17 @@ each package's barcode against it before the goods leave.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import Field
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from erpclaw_core import dialect
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import find_item
 from erpclaw_core.money import fmt_qty, to_decimal
@@ -30,7 +31,7 @@ from erpclaw_core.outcomes import committed_result
 from erpclaw_core.text import same_text
 
 from . import tables as t
-from .bins import CALLER, Quantity, _stock, _token
+from .bins import CALLER, Quantity, _stock
 from .confirm import Scan, _pick_lines, _refuse_closed, _resolved, _scan_field, check_scans
 from .picks import ZERO, _find_pick, _items, _warehouse_name
 
@@ -229,7 +230,7 @@ def preview_pack_pick(ctx: Ctx, inp: PackPick) -> Preview:
     if inp.kind is None:
         sh.filled("kind", KIND, "default", f"{KIND}: you did not name a package, so the goods go in a {KIND}.")
     card = sh.card()
-    return Preview(card, _token(card, plan.read_set))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True, default=str)))
 
 
 def read_set_pack_pick(ctx: Ctx, inp: PackPick) -> list[tuple[str, str]]:
@@ -241,10 +242,11 @@ def commit_pack_pick(ctx: Ctx, inp: PackPick, key: str) -> Result:
     pick = plan.pick
     number = next_number(ctx, "PKG", ctx.today)
     package_id = new_id()
-    made = ctx.conn.execute(pg_insert(t.package).values(
+    made = ctx.conn.execute(dialect.insert_on_conflict_do_nothing(
+        ctx, t.package, constraint="uq_warehouse_package_barcode").values(
         id=package_id, company_id=ctx.company_id, number=number, pick_id=pick["id"], kind=plan.kind,
         barcode=plan.barcode, status="closed" if plan.closed else "open", created_at=now(),
-    ).on_conflict_do_nothing(constraint="uq_warehouse_package_barcode").returning(t.package.c.id)).first()
+    ).returning(t.package.c.id)).first()
     if made is None:  # another approval gave a package this barcode since the card was made
         raise Refusal(f"{plan.barcode} is already the barcode of another package.", "barcode_exists",
                       field="barcode", barcode=plan.barcode)
@@ -299,7 +301,7 @@ PACK_PICK = WriteContract(
     "and closed if the owner says; only what is picked and not packed yet. It moves no stock and posts nothing.",
     PackPick, preview=preview_pack_pick, commit=commit_pack_pick,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="pack_pick"),
-    read_set=read_set_pack_pick, moves_money=False,
+    read_set=read_set_pack_pick, moves_money=False, policy_class="routine",
     no_date_reason={"en": "packing moves no stock and posts nothing."}, amounts=())
 
 GET_PACKING_SLIP = Contract(

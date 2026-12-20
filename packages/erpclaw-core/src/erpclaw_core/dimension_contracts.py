@@ -7,7 +7,6 @@ previews, commits, read sets and finders.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 from decimal import Decimal
@@ -19,13 +18,10 @@ from sqlalchemy import select
 from . import dimensions, models as m
 from .accounts import find_account, merged_ids
 from .common import Ctx, Refusal, audit, new_id, now
-from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from .masters import normalise_name
 from .money import quantize
 
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -112,13 +108,17 @@ def _check_kind_code_free(ctx: Ctx, code: str) -> None:
         raise Refusal(f"{code} is already used by the tag kind {row['name']}.", "code_used")
 
 
+def _check_kind(ctx: Ctx, name: str, code: str | None) -> None:
+    _check_kind_free(ctx, name)
+    if code is not None:
+        _check_code_shape(code)
+        _check_kind_code_free(ctx, code)
+
+
 def preview_add_dimension_kind(ctx: Ctx, inp: AddDimensionKind) -> Preview:
     from .core_contracts import NOTHING_POSTED
 
-    _check_kind_free(ctx, inp.name)
-    if inp.code is not None:
-        _check_code_shape(inp.code)
-        _check_kind_code_free(ctx, inp.code)
+    _check_kind(ctx, inp.name, inp.code)
     sh = Shown(ctx.currency)
     sh.title("Name a tag kind")
     sh.line("Kind", inp.name)
@@ -126,18 +126,11 @@ def preview_add_dimension_kind(ctx: Ctx, inp: AddDimensionKind) -> Preview:
         sh.line("Code", inp.code)
     sh.line("Next", "Name its values next with add_dimension_value.")
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(inp.name, inp.code))
+    return Preview(sh.card(), state_token(inp.name, inp.code))
 
 
 def commit_add_dimension_kind(ctx: Ctx, inp: AddDimensionKind, key: str) -> Result:
-    _check_kind_free(ctx, inp.name)
-    if inp.code is not None:
-        _check_code_shape(inp.code)
-        _check_kind_code_free(ctx, inp.code)
-    tid = new_id()
-    ctx.conn.execute(m.dimension_type.insert().values(
-        id=tid, company_id=ctx.company_id, name=inp.name, code=inp.code, created_at=now()))
-    audit(ctx, "add_dimension_kind", "dimension_type", tid, detail={"name": inp.name, "code": inp.code})
+    _write_tag(ctx, inp.name, inp.code)
     if inp.code is not None:
         return Result(f"Named the tag kind {inp.name} (code {inp.code}).",
                       {"name": inp.name, "code": inp.code})
@@ -155,7 +148,7 @@ ADD_DIMENSION_KIND = WriteContract(
     AddDimensionKind, preview=preview_add_dimension_kind, commit=commit_add_dimension_kind,
     find_by_operation_key=_committed, read_set=read_set_add_dimension_kind,
     plain="name tag kinds", planned_name="naming a tag kind", moves_money=False,
-    no_date_reason={"en": "Naming a tag kind posts nothing."})
+    no_date_reason={"en": "Naming a tag kind posts nothing."}, policy_class="routine")
 
 
 # --- add_dimension_value -------------------------------------------------------------------------------------------
@@ -198,14 +191,42 @@ def _check_value_code_free(ctx: Ctx, kind: dict, code: str) -> None:
         raise Refusal(f"{code} is already used in {kind['name']}.", "code_used")
 
 
+def _check_value(ctx: Ctx, kind: dict | None, name: str, code: str | None) -> None:
+    """A new kind has no names or codes in use yet."""
+    if kind is not None:
+        _check_value_free(ctx, kind, name)
+    if code is not None:
+        _check_code_shape(code)
+        if kind is not None:
+            _check_value_code_free(ctx, kind, code)
+
+
+def _write_tag(ctx: Ctx, name: str, code: str | None, *, kind: dict | None = None,
+               caller: str | None = None) -> str:
+    """Write a kind, or a value of the given kind, and record who requested it."""
+    fields = {"name": name, "code": code}
+    detail = fields.copy()
+    if kind is None:
+        _check_kind(ctx, name, code)
+        table, action = m.dimension_type, "add_dimension_kind"
+    else:
+        _check_value(ctx, kind, name, code)
+        table, action = m.dimension_value, "add_dimension_value"
+        fields.update(type_id=kind["id"], frozen=False)
+        detail["kind"] = kind["name"]
+    if caller is not None:
+        detail["caller"] = caller
+    row_id = new_id()
+    ctx.conn.execute(table.insert().values(id=row_id, company_id=ctx.company_id, created_at=now(), **fields))
+    audit(ctx, action, table.name, row_id, detail=detail)
+    return row_id
+
+
 def preview_add_dimension_value(ctx: Ctx, inp: AddDimensionValue) -> Preview:
     from .core_contracts import NOTHING_POSTED
 
     kind = _resolve_kind(ctx, inp.kind)
-    _check_value_free(ctx, kind, inp.name)
-    if inp.code is not None:
-        _check_code_shape(inp.code)
-        _check_value_code_free(ctx, kind, inp.code)
+    _check_value(ctx, kind, inp.name, inp.code)
     sh = Shown(ctx.currency)
     sh.title("Name a tag value")
     sh.line("Kind", kind["name"])
@@ -213,21 +234,12 @@ def preview_add_dimension_value(ctx: Ctx, inp: AddDimensionValue) -> Preview:
     if inp.code is not None:
         sh.line("Code", inp.code)
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(kind["id"], inp.name, inp.code))
+    return Preview(sh.card(), state_token(kind["id"], inp.name, inp.code))
 
 
 def commit_add_dimension_value(ctx: Ctx, inp: AddDimensionValue, key: str) -> Result:
     kind = _resolve_kind(ctx, inp.kind)
-    _check_value_free(ctx, kind, inp.name)
-    if inp.code is not None:
-        _check_code_shape(inp.code)
-        _check_value_code_free(ctx, kind, inp.code)
-    vid = new_id()
-    ctx.conn.execute(m.dimension_value.insert().values(
-        id=vid, company_id=ctx.company_id, type_id=kind["id"], name=inp.name, code=inp.code, frozen=False,
-        created_at=now()))
-    audit(ctx, "add_dimension_value", "dimension_value", vid,
-          detail={"kind": kind["name"], "name": inp.name, "code": inp.code})
+    _write_tag(ctx, inp.name, inp.code, kind=kind)
     if inp.code is not None:
         return Result(f"Named the {kind['name']} tag {inp.name} (code {inp.code}).",
                       {"kind": kind["name"], "name": inp.name, "code": inp.code})
@@ -246,7 +258,7 @@ ADD_DIMENSION_VALUE = WriteContract(
     AddDimensionValue, preview=preview_add_dimension_value, commit=commit_add_dimension_value,
     find_by_operation_key=_committed, read_set=read_set_add_dimension_value,
     plain="name tag values", planned_name="naming a tag value", moves_money=False,
-    no_date_reason={"en": "Naming a tag value posts nothing."})
+    no_date_reason={"en": "Naming a tag value posts nothing."}, policy_class="routine")
 
 
 # --- freeze_dimension_value ----------------------------------------------------------------------------------------
@@ -274,7 +286,7 @@ def preview_freeze_dimension_value(ctx: Ctx, inp: FreezeDimensionValue) -> Previ
     sh.line("Frozen", "no" if not inp.frozen else "yes")
     sh.line("Note", "Old postings keep their tags; only new postings are refused.")
     sh.book(NOTHING_POSTED)
-    return Preview(sh.card(), _token(value["id"], inp.frozen, value["frozen"]))
+    return Preview(sh.card(), state_token(value["id"], inp.frozen, value["frozen"]))
 
 
 def commit_freeze_dimension_value(ctx: Ctx, inp: FreezeDimensionValue, key: str) -> Result:
@@ -302,7 +314,7 @@ FREEZE_DIMENSION_VALUE = WriteContract(
     FreezeDimensionValue, preview=preview_freeze_dimension_value, commit=commit_freeze_dimension_value,
     find_by_operation_key=_committed, read_set=read_set_freeze_dimension_value,
     plain="freeze tag values", planned_name="freezing a tag value", moves_money=False,
-    no_date_reason={"en": "Freezing a tag value posts nothing."})
+    no_date_reason={"en": "Freezing a tag value posts nothing."}, policy_class="ask")
 
 
 # --- list_dimensions -----------------------------------------------------------------------------------------------

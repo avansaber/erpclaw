@@ -19,11 +19,11 @@ def proposal(engine, args=None):
 
 
 def test_muse_words_and_details_and_date_source(engine):
-    from erpclaw_core.hosted_consent import paragraph
+    from erpclaw_core.hosted_consent import paragraph_parts
     card = proposal(engine).card
-    assert card["books"] == [paragraph(fields())] + [TEXT[k] for k in (
-        "recipient", "sharing", "contributor_training", "third_party", "photo", "guard", "undo", "private",
-        "unknown_retention")]
+    assert card["books"] == paragraph_parts(fields()) + [TEXT[k] for k in (
+        "recipient", "sharing", "contributor_training", "third_party", "photo", "guard", "undo", "withdraw",
+        "private", "unknown_retention")]
     assert card["books"][0].startswith("To answer you, muse-spark-1.3-contributor from Meta reads ")
     assert ["Details", "api.meta.ai, muse-spark-1.3-contributor, muse"] in card["lines"]
     assert not card.get("date_source")
@@ -33,22 +33,22 @@ def test_muse_words_and_details_and_date_source(engine):
 
 
 def test_the_paragraph_covers_a_non_muse_route(engine, monkeypatch):
-    from erpclaw_core.hosted_consent import paragraph
+    from erpclaw_core.hosted_consent import paragraph_parts
     args = route_fields("other", "other", "model", "models.example.test")
-    assert proposal(engine, args).card["books"] == [paragraph(args)] + [
-        TEXT[k] for k in ("photo", "guard", "undo", "private", "unknown_retention")]
+    assert proposal(engine, args).card["books"] == paragraph_parts(args) + [
+        TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private", "unknown_retention")]
     with pytest.raises(Refusal):
         proposal(engine, route_fields("other", "muse", "model", "models.example.test"))
     words = {"recipient": "Your request goes to Example.", "training": "Example does not train on this."}
     monkeypatch.setitem(REVIEWED_WORDING, ("other", WORDING_VERSION), words)
     card = proposal(engine, args)
-    assert card.card["books"][0] == paragraph(args) and all(w in card.card["books"][1:] for w in words.values())
+    assert card.card["books"][:2] == paragraph_parts(args) and all(w in card.card["books"][2:] for w in words.values())
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
     with engine.connect() as conn:
         row = live_consent(conn, conn.execute(select(m.company.c.id)).scalars().first(), args)
         assert row is not None
         stored = conn.execute(select(m.approval.c.card_json).where(m.approval.c.id == card.approval_id)).scalar_one()
-        assert json.loads(stored)["books"][0] == paragraph(args)
+        assert json.loads(stored)["books"][:2] == paragraph_parts(args)
 
 
 @pytest.mark.parametrize("field", ["route_digest", "retention_version", "endpoint_host", "model_id"])

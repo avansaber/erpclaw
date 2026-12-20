@@ -3,9 +3,10 @@
 The Details row shows the host only when it is real (never the placeholder).
 Non-Muse routes hold no host at all, so the whole card holds no placeholder.
 The paragraph uses display names from the provider table, with a passes-on
-sentence for providers that forward the request; the card splits that longer
-paragraph across two books entries so each fits the card bound. New routes
-carry wording version 2, so a consent given under version 1 no longer matches.
+sentence for providers that forward the request; the card shows the
+paragraph as two books entries so each fits the card bound. New routes carry
+the current wording version, so a consent given under an earlier one no longer
+matches.
 """
 from __future__ import annotations
 
@@ -61,8 +62,10 @@ def test_muse_card_details_row_is_unchanged(engine):
 def test_anthropic_paragraph_uses_display_names():
     text = paragraph(route_for_request("anthropic", "claude-sonnet-5-5"))
     assert "Claude Sonnet 5.5 from Anthropic reads " in text
-    assert "Anthropic is a separate company" in text
-    assert "Nothing goes to Anthropic until you approve." in text
+    assert "That data goes to Anthropic, and its own terms apply to it." in text
+    assert ("Nothing goes to Anthropic until you approve: not what you type, not a photo or file you add, and not "
+            "your books' answers to Claude Sonnet 5.5. The chat page, the full-screen chat, and the erpclaw run, "
+            "mini and acp commands all check for your approval before every request.") in text
     assert "claude-sonnet-5-5" not in text
     assert " from anthropic " not in text
 
@@ -73,8 +76,11 @@ def test_openrouter_paragraph_carries_passes_on_after_second_sentence():
     parts = text.split(". ")
     assert len(parts) == 5, text
     assert parts[2] == "OpenRouter passes the request on to the model's own provider", text
-    assert parts[1].endswith("its own terms apply to that data"), text
-    assert parts[3].startswith("Nothing goes to OpenRouter until you approve"), text
+    assert parts[1].endswith("its own terms apply to it"), text
+    assert parts[3] == ("Nothing goes to OpenRouter until you approve: not what you type, not a photo or file you "
+                        "add, and not your books' answers to Qwen3.5 9B"), text
+    assert parts[4] == ("The chat page, the full-screen chat, and the erpclaw run, mini and acp commands all check "
+                        "for your approval before every request."), text
 
 
 def test_openrouter_card_splits_the_longer_paragraph_within_bounds(engine):
@@ -85,16 +91,17 @@ def test_openrouter_card_splits_the_longer_paragraph_within_bounds(engine):
     books = card["books"]
     assert all(len(entry) <= CARD_BOOK_MAX for entry in books)
     assert books[0].endswith("OpenRouter passes the request on to the model's own provider.")
-    assert books[1].startswith("Nothing goes to OpenRouter until you approve.")
+    assert books[1].startswith("Nothing goes to OpenRouter until you approve")
     assert books[0] + " " + books[1] == paragraph(args)
-    assert books[2:] == [TEXT[k] for k in ("photo", "guard", "undo", "private", "unknown_retention")]
+    assert books[2:] == [TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private",
+                                           "unknown_retention")]
     assert _details(card) == "qwen/qwen3.5-9b, openrouter"
 
 
 def test_ids_not_in_table_show_as_sent():
     text = paragraph(route_for_request("other-provider", "other-model"))
     assert text.startswith("To answer you, other-model from other-provider reads "), text
-    assert "other-provider is a separate company" in text
+    assert "That data goes to other-provider, and its own terms apply to it." in text
     muse_text = paragraph(route_for_request("muse", "muse-spark-1.3"))
     assert muse_text.startswith("To answer you, muse-spark-1.3 from Meta reads "), muse_text
 
@@ -121,12 +128,12 @@ def test_bad_hosts_are_still_refused(engine, host):
     assert refused.value.code == "consent_unavailable"
 
 
-def test_new_route_carries_version_2_and_version_1_consent_does_not_match():
+def test_new_route_carries_version_10_and_a_version_9_consent_does_not_match():
     route = route_for_request("anthropic", "claude-sonnet-5-5")
-    assert route["wording_version"] == "3"
-    assert WORDING_VERSION == "3"
-    assert route_fields("hosted", "anthropic", "claude-sonnet-5-5", "")["wording_version"] == "3"
-    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", "", wording_version="1")
+    assert route["wording_version"] == "10"
+    assert WORDING_VERSION == "10"
+    assert route_fields("hosted", "anthropic", "claude-sonnet-5-5", "")["wording_version"] == "10"
+    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", "", wording_version="9")
     assert old["route_digest"] != route["route_digest"]
     assert not consent_matches_route(dict(old, status="live"), route)
     assert consent_matches_route(dict(route, status="live"), route)

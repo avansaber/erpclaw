@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-reports"
 version = "0.0.1"
-description = "ERPClaw reports plugin"
+description = "ERPClaw reports app"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core"]

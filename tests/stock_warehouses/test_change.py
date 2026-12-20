@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 from erpclaw_core import approvals, db, door, setup
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.plugins import REGISTRY
@@ -47,8 +47,9 @@ def own(monkeypatch, warehouses):
     eng = empty_books()
     setup.create_own_books(eng)
     db.mark_demo(eng, db.EVAL_MARK)
-    with eng.begin() as conn:
-        conn.execute(text("""
+    if not IS_SQLITE_RUN:  # the guard trigger exists only on PostgreSQL books
+        with eng.begin() as conn:
+            conn.execute(text("""
     CREATE OR REPLACE FUNCTION stock_warehouse_change_guard()
     RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN

@@ -101,7 +101,8 @@ def test_sheet_by_scan_warns_for_rest(stocked):
                              {"plan": number, "lines": [
                                  {"scan": "5901234123457", "quantity": "48"}]})
     assert card.status == "card"
-    assert "3 lines not counted" in (card.card or {}).get("warnings", [])
+    assert ("3 lines not counted: Circuit Board, Copper Wire and Motor Housing Unit."
+            in (card.card or {}).get("warnings", []))
     out = approvals.approve(engine, card.approval_id, card.digest)
     assert out.status == "committed"
 

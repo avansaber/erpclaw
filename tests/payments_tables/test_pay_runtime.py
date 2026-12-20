@@ -84,6 +84,7 @@ def _refused(fn):
     assert caught.value.orig.sqlstate == "42501"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_inserts_and_named_updates_only(granted):
     engine, runtime, company_id, _ = granted
     account, payout, party = _ids(engine, company_id)

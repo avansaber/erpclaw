@@ -60,8 +60,8 @@ def test_a_receipt_line_puts_its_goods_away_and_one_without_a_bin_stays_unassign
 
 def test_a_return_out_names_the_bin_its_goods_leave(b, engine, monkeypatch):
     install(monkeypatch, engine, consumer.plugin())
-    _receive(b, "rc-2", _line(b, "10", bin="A-01"))
-    put(b, "Widget", "40", "A-01")  # nothing outside a bin, so a return with no bin has nothing to take
+    _receive(b, "rc-2", _line(b, "10"))  # no bin of its own, so a return with no bin takes the stock outside bins
+    put(b, "Widget", "50", "A-01")  # nothing outside a bin, so a return with no bin has nothing to take
     back = {"voucher": "sb-1", "posting_date": DAY.isoformat(), "original_voucher": "rc-2", "original_line": 1,
             "qty": "3"}
     no = _refused(b, "send_binned_goods_back", back)

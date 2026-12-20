@@ -19,6 +19,7 @@ from erpclaw_core import models as m
 from erpclaw_core.db import READ, metadata
 from erpclaw_core.plugins import REGISTRY, _branch_ids, check_installed
 from test_plugins import plug
+from tests.support.own_books import engine  # noqa: F401  (updates run on a copy of file books)
 
 EXTRA_0001 = '''"""extra base"""
 from alembic import op

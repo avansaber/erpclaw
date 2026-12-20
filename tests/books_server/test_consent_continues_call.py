@@ -143,6 +143,7 @@ def test_a_consent_decline_runs_nothing(real_books):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_another_persons_consent_waits(real_books):
     with real_books.begin() as conn:
         company = conn.execute(select(m.company.c.id)).scalar_one()

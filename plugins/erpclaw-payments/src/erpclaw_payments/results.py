@@ -51,7 +51,6 @@ for the payment to be posted again.
 from __future__ import annotations
 
 import datetime as _dt
-import hashlib
 import json
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -62,10 +61,10 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, now
-from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.db import metadata
 from erpclaw_core.declarations import PostingType, ToolPlace
-from erpclaw_core.money import fmt, quantize, to_decimal
+from erpclaw_core.money import books_amount, fmt, quantize, to_decimal
 from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
 
@@ -141,12 +140,6 @@ def _money(value: Decimal, currency: str) -> dict:
     return {"value": _text(value, currency), "currency": currency}
 
 
-def _to_books(ctx: Ctx, amount: Decimal, rate: Decimal | None) -> Decimal:
-    """An amount in books money: as it is with no rate, else round_half_up(amount x rate) at the books scale, the
-    way the ledger turns a foreign line into books money."""
-    return amount if rate is None else quantize(amount * rate, ctx.currency)
-
-
 def _rate_on(ctx: Ctx, currency: str, day) -> Decimal | None:
     """The rate a payment in `currency` received on `day` takes, the one the sales payment looks up; None in the
     books currency."""
@@ -162,7 +155,7 @@ def _shown(sh: Shown, ctx: Ctx, amount: Decimal, currency: str, rate: Decimal | 
         return f"{sh.amount(amount)} {currency}"
     if rate is None:
         return f"{fmt(amount, currency)} {currency}"
-    return f"{fmt(amount, currency)} {currency} = {sh.amount(_to_books(ctx, amount, rate))} {ctx.currency}"
+    return f"{fmt(amount, currency)} {currency} = {sh.amount(books_amount(amount, rate, ctx.currency))} {ctx.currency}"
 
 
 def _invoice_of(finding: dict) -> str:
@@ -317,11 +310,13 @@ def _left_out(finding: dict, words: str) -> _Entry:
 def _expense_lines(ctx: Ctx, expense: dict, clearing: dict, amount: Decimal, currency: str,
                    rate: Decimal | None) -> list[ledger.Line]:
     """Dr the expense, Cr clearing. In another currency the expense line keeps its foreign amount at the
-    payment's rate, and clearing takes the books amount, as the payment's own clearing line does."""
+    payment's rate with that books amount alongside, and clearing takes the books amount, as the payment's
+    own clearing line does."""
     if rate is None:
         return [ledger.Line(expense["id"], debit=amount), ledger.Line(clearing["id"], credit=amount)]
-    return [ledger.Line(expense["id"], debit=amount, currency=currency, rate=rate),
-            ledger.Line(clearing["id"], credit=_to_books(ctx, amount, rate))]
+    books = books_amount(amount, rate, ctx.currency)
+    return [ledger.Line(expense["id"], debit=amount, currency=currency, rate=rate, functional_debit=books),
+            ledger.Line(clearing["id"], credit=books)]
 
 
 def _fee_lines(ctx: Ctx, fee_account: dict, clearing: dict, fee: Decimal, currency: str,
@@ -931,9 +926,9 @@ def _plan(ctx: Ctx, inp: PostProviderResults) -> _Plan:
         if entry.payout is not None and all(b["id"] != entry.payout.bank["id"] for b in banks):
             banks.append(entry.payout.bank)
     read = _read_set(ctx, entries, settings, held, gone) + [("pay_link", link["id"]) for link in wrong]
-    token = _token(ctx, inp, entries, settings, total, held, gone)
+    token = _result_token(ctx, inp, entries, settings, total, held, gone)
     if links:
-        token = _hash([token, *links])
+        token = state_token(token, *links)
     return _Plan(entries, read, token, total, len(posting), pending, _owing(ctx, entries), banks, held, settling,
                  wrong, gone)
 
@@ -950,7 +945,9 @@ def _rate_of(entry: _Entry) -> Decimal | None:
 def _books_amount(ctx: Ctx, entry: _Entry) -> Decimal:
     """A posting result's amount in books money, at its payment's rate."""
     finding = entry.finding
-    return _to_books(ctx, _scaled(finding["amount"], finding["currency"]), _rate_of(entry))
+    amount = _scaled(finding["amount"], finding["currency"])
+    rate = _rate_of(entry)
+    return amount if rate is None else books_amount(amount, rate, ctx.currency)
 
 
 def _read_set(ctx: Ctx, entries: list[_Entry], settings: dict[str, dict | None],
@@ -996,8 +993,8 @@ def _read_set(ctx: Ctx, entries: list[_Entry], settings: dict[str, dict | None],
     return list(dict.fromkeys(read))
 
 
-def _token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], settings: dict[str, dict | None],
-           total: Decimal, held: list[dict], gone: list) -> str:
+def _result_token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], settings: dict[str, dict | None],
+                  total: Decimal, held: list[dict], gone: list) -> str:
     parts: list = [inp.invoice or "", inp.bank_account or ""]
     parts += [part for row in held for part in (row["row_id"], row["words"])]
     parts += [part for paid in gone for part in (paid.finding["id"], paid.payment, undone.words(paid))]
@@ -1028,12 +1025,7 @@ def _token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], settings: 
             parts += [entry.back.sent, entry.back.posting_id, entry.back.bank["id"], ctx.today]
             parts += [_line_part(line) for line in entry.back.lines]
     parts.append(total)
-    return _hash(parts)
-
-
-def _hash(parts: list) -> str:
-    """A card's token: every part that decides what it posts, hashed."""
-    return hashlib.sha256("|".join(str(part) for part in parts).encode()).hexdigest()
+    return state_token(*parts)
 
 
 def _line_part(line: BookLine) -> str:
@@ -1070,7 +1062,7 @@ def _own_books(sh: Shown, ctx: Ctx, debit: dict, credit: dict, amount: Decimal, 
                rate: Decimal | None) -> None:
     """The two lines this card posts itself (`_expense_lines`): the expense, in another currency with its own
     amount at its payment's rate, and clearing in books money; each at the books amount the ledger posts."""
-    books = _to_books(ctx, amount, rate)
+    books = amount if rate is None else books_amount(amount, rate, ctx.currency)
     own = (currency, amount, rate) if rate is not None else ()
     sh.book(_book_text(BookLine(debit["number"], debit["name"], books, Decimal(0), "", *own), ctx.currency, sh))
     sh.book(_book_text(BookLine(credit["number"], credit["name"], Decimal(0), books, ""), ctx.currency, sh))
@@ -1117,6 +1109,47 @@ def _paid_rows(sh: Shown, ctx: Ctx, plan: _Plan, entry: _Entry) -> None:
         sh.line("Fee", f"{invoice}: {_shown(sh, ctx, paid.fee, paid.fee_currency, paid.fee_rate)}, "
                        f"to {_display(finding['provider'])}")
         _own_books(sh, ctx, paid.fee_account, paid.clearing, paid.fee, paid.fee_currency, paid.fee_rate)
+
+
+def _in_books(ctx: Ctx, amount: Decimal, rate: Decimal | None) -> Decimal:
+    return amount if rate is None else books_amount(amount, rate, ctx.currency)
+
+
+def _own_postings(ctx, entry):
+    finding = entry.finding
+    paid, lost = entry.paid, entry.lost
+    if paid is not None and paid.fee_account is not None:
+        lines = _fee_lines(ctx, paid.fee_account, paid.clearing, paid.fee, paid.fee_currency, paid.fee_rate)
+        yield FEE_VOUCHER, lines, "fee", _in_books(ctx, paid.fee, paid.fee_rate)
+    if lost is not None:
+        currency = finding["currency"]
+        amount = _scaled(finding["amount"], currency)
+        lines = _chargeback_lines(ctx, lost.charge_account, lost.clearing, amount, currency, lost.rate)
+        yield CHARGEBACK_VOUCHER, lines, "chargeback", _in_books(ctx, amount, lost.rate)
+        if lost.fee_account is not None:
+            lines = _fee_lines(ctx, lost.fee_account, lost.clearing, lost.fee, lost.fee_currency, lost.fee_rate)
+            yield FEE_VOUCHER, lines, "dispute fee", _in_books(ctx, lost.fee, lost.fee_rate)
+
+
+def _budget_preview(ctx, plan):
+    def books(ln, own, functional):
+        # The budget reads books money: a foreign line without its books amount takes it from its rate.
+        if functional is not None:
+            return functional
+        if ln.currency is not None and ln.currency != ctx.currency and ln.rate is not None:
+            return quantize(own * ln.rate, ctx.currency)
+        return own
+
+    lines = [{"account_id": ln.account_id, "date": entry.finding["occurred_on"].isoformat(),
+              "debit": str(books(ln, ln.debit, ln.functional_debit)),
+              "credit": str(books(ln, ln.credit, ln.functional_credit))}
+             for entry in plan.entries for _, posting, _, _ in _own_postings(ctx, entry) for ln in posting]
+    try:
+        return call_service(ctx, CALLER, "budgets.spend_left", {"lines": lines})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
+        return {"rows": [], "read_set": [], "asks": False}
 
 
 def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
@@ -1189,8 +1222,12 @@ def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
     for bank in plan.banks:
         sh.filled("payout_account", _label(bank), "payout_account",
                   f"{_label(bank)}: the account this card's payouts go to.")
+    budget = _budget_preview(ctx, plan)
+    for row in budget["rows"]:
+        sh.line("Budget left", row["text"])
     sh.footer("Nothing else posts.")
-    return Preview(sh.card(), plan.token, needs=ApprovalNeeds(amount=plan.total))
+    return Preview(sh.card(), plan.token, needs=ApprovalNeeds(amount=plan.total),
+                   policy_class="ask" if budget["asks"] else None)
 
 
 def preview_post(ctx: Ctx, inp: PostProviderResults) -> Preview:
@@ -1198,7 +1235,8 @@ def preview_post(ctx: Ctx, inp: PostProviderResults) -> Preview:
 
 
 def read_set_post(ctx: Ctx, inp: PostProviderResults) -> list[tuple[str, str]]:
-    return _plan(ctx, inp).read
+    plan = _plan(ctx, inp)
+    return [*plan.read, *map(tuple, _budget_preview(ctx, plan)["read_set"])]
 
 
 def _mark_posted(ctx: Ctx, finding: dict, ref: str) -> None:
@@ -1209,44 +1247,34 @@ def _mark_posted(ctx: Ctx, finding: dict, ref: str) -> None:
 
 
 def _post_own(ctx: Ctx, key: str, finding: dict, voucher: str, lines: list[ledger.Line], word: str,
-              amount: Decimal) -> None:
+              amount: Decimal) -> str:
     invoice = _invoice_of(finding)
     memo = f"{_display(finding['provider'])} {word}" + (f" for {invoice}" if invoice else "")
     posted = ledger.post(ctx, finding["occurred_on"], voucher, finding["id"], lines, memo=memo,
                          operation_key=key)
     audit(ctx, NAME, voucher, posted.posting_id,
           detail={"finding": finding["id"], "amount": _text(amount, ctx.currency)})
+    return posted.posting_id
 
 
 def commit_post(ctx: Ctx, inp: PostProviderResults, key: str) -> Result:
     plan = _plan(ctx, inp)
+    own_postings, documents = [], []
     for entry in plan.entries:
         finding = entry.finding
+        own_ref = None
         if entry.paid is not None:
             paid = entry.paid
             out = call_service(ctx, CALLER, SALES_MAKE_PAYMENT,
                                _payment_fields(finding, paid.customer["id"], paid.clearing, paid.mode))
-            if paid.fee_account is not None:
-                _post_own(ctx, key, finding, FEE_VOUCHER,
-                          _fee_lines(ctx, paid.fee_account, paid.clearing, paid.fee, paid.fee_currency, paid.fee_rate),
-                          "fee", _to_books(ctx, paid.fee, paid.fee_rate))
-            _mark_posted(ctx, finding, out["number"])
+            own_ref = out["number"]
         elif entry.refund is not None:
             out = call_service(ctx, CALLER, SALES_MAKE_REFUND,
                                _refund_fields(finding, entry.refund.pay_number, entry.refund.clearing))
             _mark_posted(ctx, finding, out.get("refund_number") or out.get("reversed") or "")
             _follow_payment(ctx, finding, entry.refund.pay_number, out)
         elif entry.lost is not None:
-            lost, own = entry.lost, finding["currency"]
-            amount = _scaled(finding["amount"], own)
-            _post_own(ctx, key, finding, CHARGEBACK_VOUCHER,
-                      _chargeback_lines(ctx, lost.charge_account, lost.clearing, amount, own, lost.rate),
-                      "chargeback", _to_books(ctx, amount, lost.rate))
-            if lost.fee_account is not None:
-                _post_own(ctx, key, finding, FEE_VOUCHER,
-                          _fee_lines(ctx, lost.fee_account, lost.clearing, lost.fee, lost.fee_currency, lost.fee_rate),
-                          "dispute fee", _to_books(ctx, lost.fee, lost.fee_rate))
-            _mark_posted(ctx, finding, finding["id"])
+            own_ref = finding["id"]
         elif entry.payout is not None:
             out = call_service(ctx, CALLER, TRANSFER_MAKE,
                                _payout_fields(ctx, finding, entry.payout.clearing, entry.payout.bank))
@@ -1260,6 +1288,21 @@ def commit_post(ctx: Ctx, inp: PostProviderResults, key: str) -> Result:
                           finding.get("link_id"), finding.get("invoice_number"))
             audit(ctx, NAME, "pay_finding", finding["id"],
                   detail={"refund": finding["object_id"], "closed": "its payment's posting was undone"})
+        for voucher, lines, word, amount in _own_postings(ctx, entry):
+            own_postings.append(_post_own(ctx, key, finding, voucher, lines, word, amount))
+            documents.append(_invoice_of(finding) or finding["object_id"])
+        if own_ref is not None:
+            _mark_posted(ctx, finding, own_ref)
+    if own_postings:
+        # A provider card can carry several fees and posting dates. Check its
+        # own postings together so the warning uses their full effect.
+        try:
+            call_service(ctx, CALLER, "budgets.check_spend", {
+                "posting_ids": own_postings, "operation_key": key,
+                "document": ", ".join(dict.fromkeys(documents))})
+        except Refusal as exc:
+            if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+                raise
     return _result(ctx, plan)
 
 
@@ -1305,7 +1348,7 @@ CONTRACT = WriteContract(
     NAME, CALLER, "write",
     "Post the staged provider results: card payments with their fees, refunds, chargebacks and payouts, as one card.",
     PostProviderResults, preview=preview_post, commit=commit_post, read_set=read_set_post,
-    find_by_operation_key=results_by_key, moves_money=True, amounts=("total",),
+    find_by_operation_key=results_by_key, moves_money=True, policy_class="ask", amounts=("total",),
     no_date_reason={"en": "Each posting uses the date the provider reported."})
 
 CONTRACTS = [CONTRACT]

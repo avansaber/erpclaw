@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from erpclaw_core import approvals
 
 from bin_books import amounts, approved, card, figures, fresh, read
+import pytest
 
 MOVE = {"warehouse": "Main Warehouse", "item": "Widget", "to_bin": "A-01"}
 
@@ -43,6 +44,7 @@ def test_the_second_card_whose_figures_moved_is_shown_again(engine):
                         ("bin_qty", "Main Warehouse | unassigned | Widget", "40")]
 
 
+@pytest.mark.postgres_only("row locks")
 def test_two_approvals_at_once_move_the_stock_once(engine):
     b = fresh(engine)
     approved(b, "add_bin", warehouse="Main Warehouse", code="A-01")

@@ -1,0 +1,518 @@
+{
+  "contract": "plugin/6",
+  "part": "contract",
+  "name": "contract_interface",
+  "expect": {
+    "PLUGIN_CONTRACT": "plugin/6",
+    "manifest_fields": [
+      "key_header",
+      "person_host",
+      "planned_areas"
+    ],
+    "manifest_optional": [
+      "key_header",
+      "person_host",
+      "planned_areas"
+    ],
+    "discovered_uses": [
+      "*.voucher_numbers?"
+    ],
+    "kit_checks": [
+      9
+    ]
+  },
+  "calls": {
+    "approval_scope.slot_call": [
+      "ctx",
+      "owner"
+    ],
+    "plugins.declares_service": [
+      "plugin",
+      "name"
+    ],
+    "plugins.documents_of": [
+      "name"
+    ],
+    "plugins.exports_of": [
+      "name"
+    ],
+    "plugins.is_enabled": [
+      "conn",
+      "name"
+    ],
+    "plugins.loaded_order": [],
+    "plugins.manifest_of": [
+      "name"
+    ],
+    "plugins.owner_of_contract": [
+      "contract"
+    ],
+    "plugins.owner_of_voucher_type": [
+      "voucher_type"
+    ],
+    "plugins.reports_of": [
+      "name"
+    ],
+    "plugins.services_of": [
+      "name"
+    ],
+    "plugins.title_of": [
+      "name"
+    ]
+  },
+  "helpers": {
+    "accounts": [
+      "MULTI_ACCOUNT_ROLES",
+      "ROOTS",
+      "SPECIAL_LEAVES",
+      "check_group_empty",
+      "check_name_free",
+      "check_not_fixed",
+      "check_not_in_use",
+      "check_not_last_of_role",
+      "check_number_free",
+      "check_parent",
+      "check_role",
+      "create_account",
+      "find_account",
+      "holds_postings",
+      "merged_ids",
+      "next_account_number",
+      "norm_name",
+      "subtree_ids"
+    ],
+    "approval_scope": [
+      "can_register",
+      "committing",
+      "related_issued",
+      "running_app",
+      "slot_call"
+    ],
+    "approvals": [
+      "Changed",
+      "approver",
+      "committing",
+      "digest",
+      "row_digest"
+    ],
+    "attachments": [
+      "MAX_PER_DOCUMENT",
+      "attach",
+      "carriable",
+      "check_carriable",
+      "copy_files",
+      "files_for",
+      "remove"
+    ],
+    "bank_default": [
+      "default_bank_account"
+    ],
+    "catalogue": [
+      "Entry",
+      "capability",
+      "catalogue",
+      "switched_on",
+      "switched_on_names"
+    ],
+    "codes": [
+      "next_code",
+      "peek_code"
+    ],
+    "common": [
+      "Ctx",
+      "Refusal",
+      "audit",
+      "company_ctx",
+      "company_now",
+      "new_id",
+      "now"
+    ],
+    "connector_call": [
+      "Answer",
+      "call",
+      "refusal_for"
+    ],
+    "connector_keys": [
+      "given",
+      "key_test_answer",
+      "key_test_check_result"
+    ],
+    "contracts": [
+      "Amount",
+      "ApprovalNeeds",
+      "CARD_VALUE_MAX",
+      "Card",
+      "CardAmount",
+      "Contract",
+      "Input",
+      "Money",
+      "Preview",
+      "Result",
+      "Service",
+      "ServiceModel",
+      "Shown",
+      "WriteContract",
+      "inline_refs",
+      "planned_text",
+      "state_token"
+    ],
+    "core_contracts": [
+      "MetricPeriod",
+      "NOTHING_POSTED",
+      "reversal_document",
+      "say"
+    ],
+    "dates": [
+      "day_of_timestamp",
+      "display_day"
+    ],
+    "db": [
+      "APPEND",
+      "Money",
+      "MoneyText",
+      "Qty",
+      "Runtime",
+      "data_root",
+      "metadata",
+      "rate8_check",
+      "rate_check",
+      "scale_check",
+      "sign_check"
+    ],
+    "declarations": [
+      "AreaDecl",
+      "DocumentDecl",
+      "DueBatch",
+      "DueWork",
+      "ExportFile",
+      "OwedSource",
+      "Poll",
+      "PostingType",
+      "Report",
+      "RoleDecl",
+      "ToolPlace"
+    ],
+    "dimension_contracts": [
+      "ADD_DIMENSION_KIND",
+      "ADD_DIMENSION_VALUE",
+      "FREEZE_DIMENSION_VALUE",
+      "LIST_DIMENSIONS",
+      "LIST_TAGGED_LINES"
+    ],
+    "dimensions": [
+      "card_tags",
+      "names_of",
+      "set_for",
+      "validate"
+    ],
+    "document_numbers": [
+      "numbers_and_off",
+      "numbers_for",
+      "posting_of_number"
+    ],
+    "documents": [
+      "Address",
+      "Branding",
+      "DocumentModel",
+      "Link",
+      "MoneyBlock",
+      "Party",
+      "PricedLine",
+      "Table",
+      "TableColumn",
+      "TaxRow",
+      "branding",
+      "branding_from_dict",
+      "font_sha256",
+      "model_text",
+      "party_data",
+      "pdf_name",
+      "pdf_url",
+      "render_html",
+      "render_pdf",
+      "render_text"
+    ],
+    "export_rows": [
+      "money",
+      "reversal_dates",
+      "stood_at"
+    ],
+    "files": [
+      "PDF_TYPE",
+      "check_pdf",
+      "csv_text",
+      "put",
+      "sniff_media_type"
+    ],
+    "integration": [
+      "account_codes",
+      "link_external",
+      "system_of_record"
+    ],
+    "item_contracts": [
+      "AddItem",
+      "committed",
+      "item_kind_unit",
+      "item_plan",
+      "item_stock_plan",
+      "no_float"
+    ],
+    "items": [
+      "item_allows"
+    ],
+    "journal_export": [
+      "HEADER",
+      "cell",
+      "journal_query"
+    ],
+    "ledger": [
+      "CHAIN_BROKEN",
+      "CLOSING",
+      "EARLIER_YEAR_OPEN",
+      "Line",
+      "NO_NEXT_YEAR",
+      "NO_YEAR",
+      "OPENING",
+      "RETAINED_EARNINGS_BAD",
+      "RETAINED_EARNINGS_NONE",
+      "ROLE_WORDS",
+      "TRIAL_BALANCE",
+      "ZERO",
+      "account_by_number",
+      "account_by_type",
+      "balance",
+      "check_post",
+      "check_reverse",
+      "close_year",
+      "find_period",
+      "for_update",
+      "lock_chain",
+      "lock_through",
+      "open_period",
+      "periods_not_locked_words",
+      "post",
+      "posting_for_voucher",
+      "reverse",
+      "trial_balance_difference",
+      "verify_chain",
+      "year_closed_words"
+    ],
+    "makers": [
+      "ask_before_cancel",
+      "card_plugin"
+    ],
+    "manifest": [
+      "Capabilities",
+      "Events",
+      "Manifest",
+      "PUBLISHER",
+      "ServiceDecl",
+      "SlotDecl",
+      "Source"
+    ],
+    "masters": [
+      "create_item",
+      "create_party",
+      "customer_label",
+      "customers",
+      "filter_matches",
+      "find_customer",
+      "find_item",
+      "find_person",
+      "find_supplier",
+      "mark_stock_item",
+      "match",
+      "near",
+      "normalise_name",
+      "regular_plural",
+      "same_name",
+      "suppliers"
+    ],
+    "metrics": [
+      "Metric",
+      "MetricResult",
+      "MetricRow"
+    ],
+    "models": [
+      "DEBIT_ROOTS",
+      "ROLE_SIDES",
+      "account",
+      "account_map",
+      "account_role",
+      "approval",
+      "attachment",
+      "audit_log",
+      "company",
+      "currency",
+      "customer_opening_receivable",
+      "dimension_set",
+      "dimension_value",
+      "external_ref",
+      "file_object",
+      "fiscal_period",
+      "fiscal_year",
+      "fiscal_year_close",
+      "item",
+      "ledger_entry",
+      "number_series",
+      "operation_outcome",
+      "outbox",
+      "outbox_attachment",
+      "party",
+      "plugin_install",
+      "posting",
+      "principal",
+      "upload"
+    ],
+    "module_registry": [
+      "Joined",
+      "join_modules"
+    ],
+    "money": [
+      "MAX_INTEGER_DIGITS",
+      "MINOR_UNITS",
+      "MoneyError",
+      "PLAIN",
+      "books_amount",
+      "canonical",
+      "fmt",
+      "fmt_qty",
+      "fmt_rate",
+      "quantize",
+      "share_of",
+      "to_amount",
+      "to_decimal",
+      "upper_code"
+    ],
+    "numbering": [
+      "next_journal_entry_number",
+      "next_number"
+    ],
+    "opening_position": [
+      "BALANCES_ALREADY_IMPORTED_TEXT",
+      "BALANCES_CHECK_ROLES",
+      "opening_ways",
+      "restore_customer_receivable",
+      "settle_customer_receivable"
+    ],
+    "outbox": [
+      "Attachment",
+      "OutboundMessage",
+      "ReadCtx",
+      "SendOutcome",
+      "SenderSnapshot",
+      "enqueue",
+      "mail_state",
+      "sender",
+      "slot_available"
+    ],
+    "outcomes": [
+      "committed_result"
+    ],
+    "outside": [
+      "for_books",
+      "get_json"
+    ],
+    "outside_runs": [
+      "current"
+    ],
+    "party_contracts": [
+      "AddCustomer",
+      "AddSupplier",
+      "party_plan"
+    ],
+    "payable_tables": [
+      "supplier_payable",
+      "supplier_payment",
+      "supplier_payment_allocation"
+    ],
+    "payables": [
+      "BILL",
+      "CREDITS_READ",
+      "DELIVERY",
+      "apply_credit",
+      "authorize",
+      "check_close_item",
+      "close_item",
+      "is_held",
+      "items",
+      "open_item",
+      "open_items",
+      "payable_account",
+      "paying_account",
+      "set_hold",
+      "supplier",
+      "take_over_receipt_item"
+    ],
+    "payment_link": [
+      "link_for"
+    ],
+    "periods": [
+      "Period",
+      "fiscal_year_bounds",
+      "fiscal_year_of",
+      "period_for"
+    ],
+    "plugin_text": [
+      "say"
+    ],
+    "plugins": [
+      "Plugin",
+      "call_service",
+      "declares_service",
+      "documents_of",
+      "exports_of",
+      "is_enabled",
+      "loaded_order",
+      "manifest_of",
+      "owner_of_contract",
+      "owner_of_voucher_type",
+      "pack_for_country",
+      "reports_of",
+      "services_of",
+      "title_of"
+    ],
+    "previews": [
+      "CardRow",
+      "PostingLine",
+      "PreviewBase",
+      "require_bank_or_clearing"
+    ],
+    "principals": [
+      "OWNER",
+      "by_id",
+      "owner",
+      "require"
+    ],
+    "receivable_tables": [
+      "customer_opening_receivable"
+    ],
+    "setup": [
+      "books_start",
+      "open_year"
+    ],
+    "text": [
+      "same_text"
+    ],
+    "textkey": [
+      "text_key"
+    ],
+    "units": [
+      "company_units",
+      "stock_quantity"
+    ],
+    "uploads": [
+      "held",
+      "read",
+      "resolve"
+    ],
+    "voucher_numbers": [
+      "VoucherNumber",
+      "VoucherNumbersIn",
+      "VoucherNumbersOut",
+      "VoucherPair",
+      "VoucherPosting"
+    ]
+  },
+  "note": "The additions frozen here join the earlier contracts: new manifest fields, the discovered use, the import and table check, public call signatures, and the core helpers listed for apps."
+}

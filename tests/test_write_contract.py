@@ -10,7 +10,7 @@ import pytest
 from erpclaw_core import approvals
 from erpclaw_core.common import company_ctx
 from erpclaw_core.contracts import Contract, Input, Preview, Shown, WriteContract, moves_money
-from erpclaw_core.manifest import FIRST_PARTY_DISTRIBUTIONS
+from erpclaw_core.manifest import build_record
 from erpclaw_core.plugins import REGISTRY, PluginRefused, Registry
 from test_plugins import plug
 
@@ -107,7 +107,7 @@ def test_an_older_write_with_no_reason_still_loads():
 def test_every_write_of_core_or_a_first_party_plugin_is_a_write_contract():
     """No first-party write sits on the older fallback by oversight; a write core registers itself counts too."""
     first_party = {n for n, p in REGISTRY.plugins.items() if n == "core" or p.manifest.distribution in
-                   FIRST_PARTY_DISTRIBUTIONS}
+                   build_record().bundled}
     plain = [c.name for c in REGISTRY.contracts.values() if c.effect != "read"
              and REGISTRY.contract_plugin[c.name] in first_party and not isinstance(c, WriteContract)]
     assert plain == []

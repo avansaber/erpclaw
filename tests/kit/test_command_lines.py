@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 
-from erpclaw_plugin_kit import check_books_rules, check_migrations, check_no_money, check_refused_twice, check_switch
+from erpclaw_plugin_kit import check_books_rules, check_imports, check_migrations, check_no_money, check_refused_twice, check_switch
 
 TITLE_3 = check_migrations.TITLE
 TITLE_5 = check_books_rules.TITLE
@@ -72,15 +72,16 @@ def test_only_runs_the_new_checks_and_marks_the_rest_not_run(other_database, tmp
     assert proc.returncode == 0, proc.stderr
     assert proc.stderr == ""
     assert proc.stdout.splitlines() == [
-        "check 1, The manifest is valid; names carry the plugin's prefix; "
+        "check 1, The manifest is valid; names carry the app's prefix; "
         "the contract version is one that the engine has: not run: not selected by --only",
-        "check 2, The plugin loads with the core and its declared plugins only: not run: not selected by --only",
+        "check 2, The app loads with the core and its declared apps only: not run: not selected by --only",
         f"check 3, {TITLE_3}: passed",
         "check 4, Each write action has one scenario: not run: not selected by --only",
         f"check 5, {TITLE_5}: passed",
         f"check 6, {TITLE_6}: passed",
         f"check 7, {TITLE_7}: passed",
         f"check 8, {TITLE_8}: passed",
+        f"check 9, {check_imports.TITLE}: not run: not selected by --only",
     ]
 
 
@@ -95,6 +96,6 @@ def test_a_failing_new_check_reports_failed_with_its_first_problem(other_databas
     assert proc.stderr == ""
     lines = proc.stdout.splitlines()
     heads = [line for line in lines if line.startswith("check ")]
-    assert [line.split(",")[0] for line in heads] == [f"check {n}" for n in (1, 2, 3, 4, 5, 6, 7, 8)]
+    assert [line.split(",")[0] for line in heads] == [f"check {n}" for n in range(1, 10)]
     failed_7 = next(line for line in heads if line.startswith(f"check 7, {TITLE_7}: failed: cmdtiny_add: "))
     assert "the proposal failed" in failed_7

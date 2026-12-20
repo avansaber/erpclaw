@@ -16,7 +16,7 @@ from sqlalchemy import select
 from erpclaw_core import integration, ledger, models as m, payables
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.core_contracts import reversal_document
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt_qty, to_amount
 
 from . import service as s, tables as t
@@ -75,7 +75,7 @@ def _document(ctx: Ctx, request: ReverseGoodsReceived) -> tuple[dict, dict]:
 def plan_reverse_goods_received(ctx: Ctx, request: ReverseGoodsReceived, *, lock: bool = False) -> ReversalPlan:
     """Recompute before effects, locking stock heads before the owed item's row."""
     voucher, header = _document(ctx, request)
-    supplier = payables._supplier(ctx, header["supplier_id"])
+    supplier = payables.supplier(ctx, header["supplier_id"])
     moves = s._reverse_moves(ctx, VOUCHER, voucher["id"], request.reversal_date, lock=lock)
     posting = ledger.posting_for_voucher(ctx, VOUCHER, voucher["id"])
     if posting["posting_date"] != voucher["posting_date"]:
@@ -121,6 +121,7 @@ def plan_reverse_goods_received(ctx: Ctx, request: ReverseGoodsReceived, *, lock
                 or payable["currency"] != ctx.currency or to_amount(payable["amount"], ctx.currency) != total):
             raise _inconsistent()
         rows.add(("supplier_payable", payable["id"]))
+    rows.update(s.reversal_bin_rows(ctx, moves))  # the bins the mirrors take the goods out of
     accounts = {}
     for line in mirror:
         row = ctx.conn.execute(select(m.account).where(m.account.c.company_id == ctx.company_id,
@@ -155,7 +156,7 @@ def preview_reverse_goods_received(ctx: Ctx, request: ReverseGoodsReceived) -> P
         item = plan.items[move.pair.item["item_id"]]
         sh.line(item["name"], f"Remove {fmt_qty(move.qty)} {item['unit']} from {move.pair.wh['name']}: "
                 f"{sh.amount(move.value)} {ctx.currency}; {fmt_qty(move.qty_after)} {item['unit']} remain.")
-    for said in s.bins_words(ctx, plan.moves):  # only where bins hold the item: the bins keep what they hold
+    for said in s.bins_words(ctx, plan.moves):  # the bins that give the goods back, or the stock outside bins
         sh.line("Bins", said)
     sh.line("Total reversed", f"{sh.amount(plan.total)} {ctx.currency}")
     if plan.payable is not None:
@@ -171,7 +172,7 @@ def preview_reverse_goods_received(ctx: Ctx, request: ReverseGoodsReceived) -> P
         sh.book(f"{account['number']} {account['name']}{party}{mapped}: {side} {sh.amount(value)} {ctx.currency}")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    return Preview(card, token, needs=ApprovalNeeds(amount=plan.total))
 
 
 def reverse_goods_received_read_set(ctx: Ctx, request: ReverseGoodsReceived) -> list[tuple[str, str]]:
@@ -179,14 +180,14 @@ def reverse_goods_received_read_set(ctx: Ctx, request: ReverseGoodsReceived) -> 
 
 
 def _authorize(ctx: Ctx) -> None:
-    from erpclaw_core.plugins import REGISTRY
+    from erpclaw_core.plugins import owner_of_contract
     from erpclaw_core.approvals import committing
 
-    payables._authorize(ctx)
+    payables.authorize(ctx)
     approval_id = committing(ctx)
     contract = ctx.conn.execute(select(m.approval.c.contract).where(m.approval.c.id == approval_id,
         m.approval.c.company_id == ctx.company_id)).scalar_one_or_none() if approval_id else None
-    if contract != NAME or REGISTRY.contract_plugin.get(NAME) != "stock":
+    if contract != NAME or owner_of_contract(NAME) != "stock":
         raise Refusal("A delivery reverses only inside its own approved stock card.", "not_approved")
 
 
@@ -196,8 +197,8 @@ def commit_reverse_goods_received(ctx: Ctx, request: ReverseGoodsReceived, opera
     s.check_fresh(ctx, [], plan.read_set)
     # One caller-owned savepoint: immutable stock mirrors, exact original ledger
     # mirror, and (only when owed) core's locked, conditional payable close.
-    for move in plan.moves:
-        s._entry_id(ctx, move, request.reversal_date, VOUCHER + ":reversal", plan.voucher["id"])
+    for move in plan.moves:  # each mirror takes its goods out of the bin its receipt line put them into
+        s.mirror_entry(ctx, move, request.reversal_date, VOUCHER + ":reversal", plan.voucher["id"])
     ledger.reverse(ctx, plan.posting["id"], request.reversal_date)
     if plan.payable is not None:
         payables.close_item(ctx, VOUCHER, plan.voucher["id"])
@@ -290,4 +291,4 @@ CONTRACT = WriteContract(NAME, "stock", "write", "Reverse a stored goods-receive
                          ReverseGoodsReceivedInput, preview=preview, commit=commit_goods_reversal, read_set=read_set,
                          find_by_operation_key=find_reverse_goods_received,
                          planned=None,
-                         moves_money=True, amounts=("value",))
+                         moves_money=True, policy_class="ask", amounts=("value",))

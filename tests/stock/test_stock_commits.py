@@ -9,6 +9,8 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import func, select
 
+from conftest import file_books
+
 from erpclaw_core import approvals, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -176,9 +178,10 @@ def test_a_card_whose_read_set_left_out_the_stock_it_read_is_refused_as_stale(bo
 
 
 def test_a_zero_cost_card_in_yen_says_less_than_one_yen(engine, monkeypatch):
-    install(monkeypatch, engine, consumer.plugin())
     from erpclaw_core.setup import create_company
+    engine = file_books(engine)
     cid = create_company(engine, f"Yen Co {new_id()[:8]}", "JPY")
+    install(monkeypatch, engine, consumer.plugin())
     trusted = Trusted("the yen test's receipt")
     with engine.begin() as conn:
         ctx = company_ctx(conn, company_id=cid)

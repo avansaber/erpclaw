@@ -8,12 +8,15 @@ from erpclaw_core.common import Refusal
 from erpclaw_stock import lots, serials
 
 import move_books as mb
+from conftest import file_books
+
 
 D = Decimal
 
 
 @pytest.fixture
 def jars(engine):
+    engine = file_books(engine)
     books = mb.make_books(engine, "move lots", items={"@item:glass_jar": {"method": "fifo"},
                                                       "@item:widget": {"method": "fifo"}},
                           receipts=[("@item:widget", "10", "5.00")])
@@ -68,6 +71,7 @@ def test_lot_refusals(jars, line, code):
 
 @pytest.fixture
 def pumps(engine):
+    engine = file_books(engine)
     books = mb.make_books(engine, "move serials", items={"@item:pump": {"method": "fifo"}})
     mb.mark(books, "@item:pump", serial_tracked=True)
     mb.receive_in(books, "@item:pump", "3", "180.00", first_serial="P-101", serial_count="3")

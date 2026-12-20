@@ -18,6 +18,7 @@ from erpclaw_core.plugins import MESSAGE_SLOTS, REGISTRY
 from test_books_server_helpers import (Elicitation, Notes, asgi_json, build_open,
                                        make_settings, meta, newest_card,
                                        tool_payload, wait_for)
+import pytest
 
 SETUP_FIELDS = {"name": "Stark Manufacturing", "currency": "USD",
                 "fiscal_year_start_month": 1, "date_order": "MDY", "time_zone": "UTC"}
@@ -77,6 +78,7 @@ def _second_plugin(engine) -> str:
     return "bank_feeds" if "bank_feeds" in candidates else sorted(candidates)[0]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_switch_on_approved_by_another_person_notifies_on_next_call(engine):
     async def scenario():
         _switch_off(engine, "exchange_rates")
@@ -187,6 +189,7 @@ def test_set_up_answered_on_the_page_later_notifies_on_next_call():
         eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_switch_on_by_another_person_with_the_loader_notifies(engine):
     async def scenario():
         _switch_off(engine, "exchange_rates")
@@ -230,6 +233,7 @@ def test_switch_on_by_another_person_with_the_loader_notifies(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_approval_that_changes_no_tools_sends_no_notice(engine):
     async def scenario():
         priya = _make_priya(engine)
@@ -257,6 +261,7 @@ def test_approval_that_changes_no_tools_sends_no_notice(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_switch_on_outside_the_allow_list_sends_no_notice(engine):
     async def scenario():
         _switch_off(engine, "exchange_rates")
@@ -278,6 +283,7 @@ def test_switch_on_outside_the_allow_list_sends_no_notice(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_rights_change_and_switch_on_send_one_notice(engine):
     async def scenario():
         _switch_off(engine, "exchange_rates")

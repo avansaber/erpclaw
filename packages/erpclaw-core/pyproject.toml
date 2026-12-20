@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-core"
 version = "0.0.2"
-description = "ERPClaw core: ledger, money, periods, approvals, operation keys, outbox, plugin loader"
+description = "ERPClaw core: ledger, money, periods, approvals, operation keys, outbox, app loader"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -10,6 +10,7 @@ dependencies = [
     "alembic>=1.13",
     "packaging>=24.0",
     "psycopg[binary]>=3.2",
+    "cryptography>=50.0.2",
 ]
 
 [project.scripts]

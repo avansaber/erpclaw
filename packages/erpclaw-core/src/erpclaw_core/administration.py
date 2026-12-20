@@ -12,7 +12,6 @@ no card row is taken here.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import secrets
 from datetime import timedelta
@@ -20,9 +19,9 @@ from datetime import timedelta
 from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
 
-from . import models as m
+from . import credentials, dialect, models as m
 from .common import Ctx, Refusal, audit, company_ctx, new_id, now
-from .contracts import Input, Preview, Result, Shown, WriteContract
+from .contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from .principals import OWNER, code_digest, token_digest
 
 from typing import Literal
@@ -42,16 +41,18 @@ ROLE_DISPLAY = {"owner": "Owner", "viewer": "Read only", "bookkeeper": "Bookkeep
 
 def _locked(conn, name: str) -> dict:
     q = select(m.principal).where(m.principal.c.name == name)
-    row = conn.execute(q.with_for_update()).mappings().first()
+    row = conn.execute(dialect.for_update(conn, q)).mappings().first()
     if row is None:
-        raise Refusal(f"There is no principal called {name}.", "no_principal")
+        raise Refusal(f"There is no principal called {credentials.screen(name, 'field 1')}.", "no_principal")
     return dict(row)
 
 
 def _check(permissions) -> list[str]:
     bad = sorted(set(permissions) - set(m.PERMISSIONS))
     if bad:
-        raise Refusal(f"Unknown permission {bad[0]}; the permissions are {', '.join(m.PERMISSIONS)}.", "bad_permission")
+        raise Refusal(
+            f"Unknown permission {credentials.screen(bad[0], 'field 1')}; "
+            f"the permissions are {', '.join(m.PERMISSIONS)}.", "bad_permission")
     return sorted(set(permissions))
 
 
@@ -72,14 +73,17 @@ def ensure_owner(conn, company_id: str) -> str:
 
 def issue_token(conn, name: str) -> str:
     """A new API token for the principal, returned once; only its SHA-256 is kept (the old one stops working)."""
+    dialect.refuse_if_second_person(conn, name)  # the one-person rule on SQLite
     p = _locked(conn, name)
-    token = secrets.token_urlsafe(32)
+    token = credentials.fresh_token(lambda: secrets.token_urlsafe(32))
     conn.execute(update(m.principal).where(m.principal.c.id == p["id"]).values(token_sha256=token_digest(token)))
     return token
 
 
 def add_principal(conn, name: str, permissions, company_ids: list[str]) -> str:
     """A new principal with the permissions on each company; returns its API token, shown once."""
+    credentials.refuse(name)
+    dialect.refuse_if_second_person(conn, name)  # the one-person rule on SQLite
     if conn.execute(select(m.principal.c.id).where(m.principal.c.name == name)).first():
         raise Refusal(f"A principal called {name} already exists.", "principal_exists")
     perms = _check(permissions)
@@ -123,15 +127,19 @@ def _principal_audit(conn, p: dict, actor: str, action: str, **detail) -> None:
     """Principals belong to the books; attach their audit to an existing company."""
     cid = conn.execute(select(m.company.c.id).order_by(m.company.c.id).limit(1)).scalar()
     ctx = company_ctx(conn, actor=actor, company_id=cid)
-    audit(ctx, action, "principal", p["id"], detail={"principal": p["name"], **detail})
+    audit(ctx, action, "principal", p["id"], detail={"principal": credentials.screen(p["name"]), **detail})
 
 
 def mint_sign_in_code(conn, name: str, actor: str, run_id: str | None = None) -> str:
     """Return a single-use, ten-minute code once; store only its hash in this transaction."""
+    dialect.refuse_if_second_person(conn, name)  # the one-person rule on SQLite
     p = _locked(conn, name)
     if p["disabled"]:
-        raise Refusal(f"The principal {name} is disabled; a sign-in code cannot be made.", "forbidden")
-    code = base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("=")
+        raise Refusal(
+            f"The principal {credentials.screen(name, 'field 1')} is disabled; "
+            "a sign-in code cannot be made.", "forbidden")
+    code = credentials.fresh_token(
+        lambda: base64.b32encode(secrets.token_bytes(16)).decode("ascii").rstrip("="))
     at = now()
     conn.execute(m.principal_sign_in.insert().values(
         code_sha256=code_digest(code), principal_id=p["id"], created_at=at,
@@ -161,8 +169,8 @@ def end_sessions(conn, principal_id: str, why: str, actor: str) -> int:
     """End this principal's open sessions and audit the reason in the caller's transaction."""
     if why not in ("sign_out", "expired", "disabled", "restored", "engine_start", "sign_out_all"):
         raise Refusal("That is not an allowed reason to end a session.", "bad_session_end_reason")
-    p = conn.execute(select(m.principal).where(m.principal.c.id == principal_id)
-                     .with_for_update()).mappings().first()
+    p = conn.execute(dialect.for_update(
+        conn, select(m.principal).where(m.principal.c.id == principal_id))).mappings().first()
     if p is None:
         raise Refusal("That principal does not exist.", "no_principal")
     t = m.principal_session
@@ -202,7 +210,8 @@ def list_sessions(conn, name: str | None = None) -> list[dict]:
     q = q.where(t.c.ended_at.is_(None))
     if name is not None:
         q = q.where(m.principal.c.name == name)
-    return [dict(row) for row in conn.execute(q.order_by(m.principal.c.name, t.c.created_at, t.c.id)).mappings()]
+    rows = conn.execute(q.order_by(m.principal.c.name, t.c.created_at, t.c.id)).mappings()
+    return credentials.screen([dict(row) for row in rows])
 
 
 def _bump(conn, p: dict) -> int:
@@ -216,10 +225,12 @@ def set_date_order(conn, company_id: str, date_order: str, actor: str = OWNER) -
     """How the owner writes figure dates ("MDY" or "DMY"), set or changed, with an audit row naming the old and new
     setting. It changes how dates in future requests are read, never a stored date. Returns the old setting."""
     if date_order not in m.DATE_ORDERS:
-        raise Refusal(f"The date order is MDY (month first) or DMY (day first), not {date_order}.", "bad_date_order")
+        raise Refusal(
+            f"The date order is MDY (month first) or DMY (day first), "
+            f"not {credentials.screen(date_order, 'field 1')}.", "bad_date_order")
     ctx = company_ctx(conn, actor=actor, company_id=company_id)
     q = select(m.company.c.date_order).where(m.company.c.id == ctx.company_id)
-    old = conn.execute(q.with_for_update()).scalar_one()
+    old = conn.execute(dialect.for_update(conn, q)).scalar_one()
     if old != date_order:
         conn.execute(update(m.company).where(m.company.c.id == ctx.company_id).values(date_order=date_order))
         audit(ctx, "set_date_order", "company", ctx.company_id, detail={"from": old, "to": date_order})
@@ -239,10 +250,14 @@ def add_person(conn: Connection, name: str, role: str, company_id: str) -> str:
     and one `principal_grant` row for each right of the role. A name a person already has,
     compared without letter case, is refused with `principal_exists`."""
     name = name.strip()
+    credentials.refuse(name)
     if not name:
         raise Refusal("A name of 1 to 100 characters is needed.", "invalid_field", field="name")
+    dialect.refuse_if_second_person(conn, name)  # the one-person rule on SQLite
     if role not in ROLES:
-        raise Refusal(f"The role is viewer, bookkeeper, manager or owner, not {role}.", "invalid_field", field="role")
+        raise Refusal(
+            f"The role is viewer, bookkeeper, manager or owner, "
+            f"not {credentials.screen(role, 'field 1')}.", "invalid_field", field="role")
     if _have_name(conn, name):
         raise Refusal(f"A person called {name} already exists.", "principal_exists")
     pid = new_id()
@@ -263,9 +278,6 @@ _ROLE_MAY: dict[str, tuple[str, str]] = {
               "Nothing is blocked"),
 }
 
-
-def _person_token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _person_exists(ctx: Ctx, name: str) -> bool:
@@ -289,6 +301,8 @@ class AddPerson(Input):
 
 
 def preview_add_person(ctx: Ctx, inp: AddPerson) -> Preview:
+    credentials.refuse(inp.name)
+    dialect.refuse_if_second_person(ctx, inp.name)  # the one-person rule on SQLite
     if _person_exists(ctx, inp.name):
         raise Refusal(f"A person called {inp.name} already exists.", "principal_exists")
     may, may_not = _ROLE_MAY[inp.role]
@@ -299,7 +313,7 @@ def preview_add_person(ctx: Ctx, inp: AddPerson) -> Preview:
     sh.line("May not", may_not)
     sh.book("Nothing is posted.")
     sh.title("Add a person")
-    return Preview(sh.card(), _person_token(inp.name, inp.role))
+    return Preview(sh.card(), state_token(inp.name, inp.role))
 
 
 def read_set_add_person(ctx: Ctx, inp: AddPerson) -> list[tuple[str, str]]:
@@ -317,6 +331,8 @@ def find_add_person(ctx: Ctx, key: str) -> Result | None:
 
 
 def commit_add_person(ctx: Ctx, inp: AddPerson, key: str) -> Result:
+    credentials.refuse(inp.name)
+    dialect.refuse_if_second_person(ctx, inp.name)  # the one-person rule on SQLite
     if _person_exists(ctx, inp.name):
         raise Refusal(f"A person called {inp.name} already exists.", "principal_exists")
     pid = add_person(ctx.conn, inp.name, inp.role, ctx.company_id)
@@ -328,4 +344,5 @@ ADD_PERSON = WriteContract("add_person", "core", "write",
                            "Add a person with one of four roles: viewer, bookkeeper, manager or owner.",
                            AddPerson, preview=preview_add_person, commit=commit_add_person,
                            find_by_operation_key=find_add_person, read_set=read_set_add_person,
-                           moves_money=False, no_date_reason={"en": "adding a person posts nothing."})
+                           moves_money=False, no_date_reason={"en": "adding a person posts nothing."},
+                           policy_class="ask")

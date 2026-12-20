@@ -13,18 +13,31 @@ from erpclaw_stock import goods_receipts, serials
 from erpclaw_stock import service as stock
 
 import serial_books as b
+from conftest import file_books
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 
 @pytest.fixture(params=["fifo", "moving_average"])
 def books(engine, monkeypatch, request):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name=f"serial returns {request.param}", method=request.param)
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    return b.make_books(engine, b.case(name=f"serial returns {request.param}", method=request.param))
+    return b.make_books(engine, _case)
 
 
 @pytest.fixture
 def mabooks(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = b.case(name="serial returns ma", method="moving_average")
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     b.install_serial(monkeypatch, engine)
-    return b.make_books(engine, b.case(name="serial returns ma", method="moving_average"))
+    return b.make_books(engine, _case)
 
 
 def stocked(books):

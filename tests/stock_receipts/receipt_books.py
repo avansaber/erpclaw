@@ -13,7 +13,7 @@ from pathlib import Path
 
 from mcp import Client
 
-from conftest import drop_everything, empty_books
+from conftest import add_missing_columns, drop_everything, empty_books
 from erpclaw_core import db, door, setup
 from erpclaw_core.plugins import REGISTRY, load_plugins
 
@@ -186,10 +186,21 @@ SCHEMA_DDL = [
 def ensure_extended_schema(eng):
     """The lot, serial, barcode and unit columns and tables the tests read and write, each made only when
     missing, so the same setup runs on books with and without the tables that carry them."""
+    import re
+
     from sqlalchemy import text
 
+    adds = []
+    creates = []
+    for statement in SCHEMA_DDL:
+        match = re.match(r"ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+) (.+)", statement, re.DOTALL)
+        if match:
+            adds.append((match.group(1), match.group(2), match.group(3)))
+        else:
+            creates.append(statement)
     with eng.begin() as conn:
-        for statement in SCHEMA_DDL:
+        add_missing_columns(conn, adds)
+        for statement in creates:
             conn.execute(text(statement))
 
 
@@ -270,13 +281,13 @@ def entry_rows(eng):
 
 def lot_rows(eng):
     """Every lot row, or none while the books have no lot table."""
-    from sqlalchemy import column, inspect, select, table
+    from sqlalchemy import Date, column, inspect, select, table
 
     with eng.connect() as conn:
         if not inspect(conn).has_table("stock_lot"):
             return []
     lots = table("stock_lot", column("id"), column("company_id"), column("item_id"), column("number"),
-                 column("expiry_date"))
+                 column("expiry_date", Date))
     with eng.connect() as conn:
         rows = conn.execute(select(lots).where(
             lots.c.company_id == company_id(eng))).mappings().all()

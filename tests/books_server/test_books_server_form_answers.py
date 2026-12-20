@@ -24,6 +24,7 @@ from erpclaw_core import models as m
 from test_books_server_helpers import (INVOICE, approval_status, build_open, changed,
                                        latest_approval, meta, newest_card, picture,
                                        pictures, tool_payload)
+import pytest
 
 APPROVER_RIGHTS = ("view", "draft", "approve", "post")
 PREPARER_RIGHTS = ("view", "draft")
@@ -144,6 +145,7 @@ def _location(headers) -> str:
     return found[0]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_yes_goes_back_to_waiting_and_posts(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -173,6 +175,7 @@ def test_form_yes_goes_back_to_waiting_and_posts(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_no_goes_back_to_waiting_and_declines(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -197,6 +200,7 @@ def test_form_no_goes_back_to_waiting_and_declines(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_change_goes_back_to_waiting_and_asks(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -217,6 +221,7 @@ def test_form_change_goes_back_to_waiting_and_asks(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_yes_on_stale_card_redirects_and_shows_the_reason(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -258,6 +263,7 @@ def test_form_yes_on_stale_card_redirects_and_shows_the_reason(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_yes_without_a_version_redirects_out_of_date(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -289,6 +295,7 @@ def test_form_yes_without_a_version_redirects_out_of_date(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_answer_with_a_wrong_csrf_redirects_forged(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -320,6 +327,7 @@ def test_form_answer_with_a_wrong_csrf_redirects_forged(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_answer_without_sign_in_redirects(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -344,6 +352,7 @@ def test_form_answer_without_sign_in_redirects(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_json_and_plain_form_answers_stay_json(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -374,6 +383,7 @@ def test_json_and_plain_form_answers_stay_json(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_form_change_with_a_bad_note_redirects(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -405,6 +415,7 @@ def test_form_change_with_a_bad_note_redirects(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_unknown_answer_code_shows_no_line_and_echoes_nothing(engine):
     async def scenario():
         persons = _make_persons(engine)

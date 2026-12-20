@@ -28,6 +28,7 @@ def test_backup_py_every_engine_hides_parameters():
     assert missing == [], f"create_engine without hide_parameters=True at lines {missing}"
 
 
+@pytest.mark.postgres_only("created databases")
 def test_backup_engine_error_hides_statement_parameters(caplog):
     from conftest import PG_URL
 

@@ -42,6 +42,7 @@ def _rows(conn) -> dict[str, list[dict]]:
     return out
 
 
+@pytest.mark.postgres_only('migration history')
 def test_older_books_keep_every_row_stay_unset_and_get_one_identity(engine):
     drop_everything(engine)
     with engine.begin() as conn:
@@ -70,6 +71,7 @@ def test_older_books_keep_every_row_stay_unset_and_get_one_identity(engine):
         assert conn.execute(text("SELECT count(*) FROM books_identity")).scalar_one() == 1
 
 
+@pytest.mark.postgres_only("database checks")
 def test_older_books_with_a_company_but_no_mark_still_get_an_identity(engine):
     drop_everything(engine)
     with engine.begin() as conn:
@@ -81,6 +83,7 @@ def test_older_books_with_a_company_but_no_mark_still_get_an_identity(engine):
         assert UUID.match(books_id(conn))
 
 
+@pytest.mark.postgres_only('migration history')
 def test_an_empty_database_gets_its_identity_from_init_not_from_the_revision(engine):
     """A restore's staging database is upgraded empty: the revision writes no identity there, so the backup's own
     is the one restored; init writes one for new books."""
@@ -107,6 +110,7 @@ def test_fresh_head_init_is_idempotent_and_keeps_books_identity(engine):
 
 @pytest.mark.parametrize("sql", ["UPDATE books_identity SET books_id = '00000000-0000-4000-8000-000000000000'",
                                  "DELETE FROM books_identity", "TRUNCATE books_identity"])
+@pytest.mark.postgres_only('database triggers')
 def test_the_identity_never_changes_even_for_the_owner(engine, sql):
     with engine.connect() as conn:
         first = books_id(conn)
@@ -118,6 +122,7 @@ def test_the_identity_never_changes_even_for_the_owner(engine, sql):
 
 
 @pytest.mark.parametrize("row", ["(2, '00000000-0000-4000-8000-000000000000')", "(1, 'not-a-uuid')"])
+@pytest.mark.postgres_only('migration history')
 def test_a_second_identity_or_one_of_another_shape_is_refused(engine, row):
     drop_everything(engine)
     with engine.begin() as conn:

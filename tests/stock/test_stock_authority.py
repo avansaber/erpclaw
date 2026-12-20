@@ -21,6 +21,7 @@ from erpclaw_stock.service import Trusted
 from stock_fixtures import CONSUMER, consumer
 import stock_consumer as planted
 from test_stock_commits import books, receive, stocked_books  # noqa: F401  (the demo books fixture and its helpers)
+from conftest import file_books
 from service_plugins import register  # tests/ is on the path
 
 WHEN = date(2026, 3, 12)
@@ -28,6 +29,7 @@ WHEN = date(2026, 3, 12)
 
 @pytest.fixture
 def stocked(engine, monkeypatch):
+    engine = file_books(engine)
     register(monkeypatch, consumer())
     cid = create_company(engine, f"Authority Co {new_id()[:8]}")
     trusted = Trusted("the authority tests' books")
@@ -125,13 +127,15 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
         "stock.preview_opening_stock", "stock.make_opening_stock",
         "stock.voucher_numbers",
         "stock.preview_receive", "stock.receive_in", "stock.preview_return_out", "stock.return_out",
-        "stock.goods_receipts", "stock.count_sheet_model",
-        "stock.move_note_model", "stock.due_work", "stock.free_quantity", "stock.receipt_warehouse",
+        "stock.goods_receipts", "stock.receipt_of_voucher", "stock.count_sheet_model",
+        "stock.move_note_model", "stock.due_work", "stock.free_quantity", "stock.open_reservations", "stock.receipt_warehouse",
         "stock.stock_outflow", "stock.resolve_barcode", "stock.item_barcodes", "stock.landed_costs_of_bill",
         "stock.find_bin", "stock.bin_quantities", "stock.preview_bin_move", "stock.move_bin_stock",
         "stock.preview_make_bin", "stock.make_bin", "stock.preview_change_bin", "stock.change_bin",
         "stock.warehouse_bins",
         "stock.lots_on_hand", "stock.serials_on_hand",
+        "stock.consume", "stock.preview_consume", "stock.receive_at_value", "stock.preview_receive_at_value",
+        "stock.reverse_consumed", "stock.preview_reverse_consumed",
     }
     for name, sv in services.items():
         fields = set(sv.input_model.model_fields)

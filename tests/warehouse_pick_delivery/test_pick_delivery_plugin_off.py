@@ -18,7 +18,7 @@ def test_a_pick_needs_the_warehouse_plugin(engine):
         disable_plugin(conn, "warehouse")
 
     off = refused(b, "deliver_order", {"order": number, "pick": "PK-2026-00001"})
-    assert off.code == "pick_not_available" and "warehouse plugin" in off.args[0]
+    assert off.code == "pick_not_available" and "warehouse app" in off.args[0]
     assert deliveries(b) == 0
     assert b.head("Widget", "Main Warehouse") == (Decimal(100), Decimal("1200.00"))
 

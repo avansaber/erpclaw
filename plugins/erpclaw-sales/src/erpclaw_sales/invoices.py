@@ -6,7 +6,6 @@ split live here; `payments`, `orders` and `credit_notes` import them from here.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -19,12 +18,14 @@ from sqlalchemy import select
 from erpclaw_core import dimensions, ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, _inline_refs
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract, inline_refs,
+                                    planned_text, state_token)
+from erpclaw_core.dates import display_day
 from erpclaw_core.items import item_allows
 from erpclaw_core.makers import ask_before_cancel
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
-from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.money import upper_code, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.periods import Period
 from erpclaw_core.plugins import call_service
 from erpclaw_core.textkey import text_key
@@ -60,49 +61,22 @@ def _no_float(v):
     return v
 
 
-def _upper(value):
-    return value.strip().upper() if isinstance(value, str) else value
-
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _display(day) -> str:
-    day = dt.date.fromisoformat(day) if isinstance(day, str) else day
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
-
-
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
 
 
-def _normalize_sent_rate(raw: object) -> str:
-    """A sent rate in its stored spelling: Decimal-normalized (no trailing zeros, which the ledger refuses),
-    positive, at most 8 places."""
-    if isinstance(raw, (float, bool)):
-        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
-    try:
-        text = raw.strip() if isinstance(raw, str) else raw
-        number = text if isinstance(text, Decimal) else Decimal(text)
-    except (InvalidOperation, ValueError, AttributeError, TypeError):
-        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate") from None
-    if not number.is_finite():
-        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
-    spelling = format(number.normalize(), "f")
-    if not _RATE_SHAPE.match(spelling) or not re.search(r"[1-9]", spelling):
-        raise Refusal("A rate is positive with at most 8 decimals.", "bad_rate", field="rate")
-    return spelling
 
 
 def _rate_row_id(ctx: Ctx, currency: str, rate_date) -> str | None:
-    """The stored rate row an invoice used, for the read set (a custom rate names no row)."""
-    from erpclaw_core.db import metadata as _metadata
-
-    table = _metadata.tables.get("currency_rate")
-    if table is None:
-        return None
-    return ctx.conn.execute(select(table.c.id).where(
-        table.c.company_id == ctx.company_id, table.c.currency == currency,
-        table.c.rate_date == rate_date)).scalar_one_or_none()
+    """The stored rate row an invoice used, for the read set (a custom rate names no row), through the
+    currency plugin's declared read."""
+    try:
+        found = call_service(ctx, "sales", "currency.lookup_rate",
+                             {"currency": currency, "date": rate_date.isoformat()})
+    except Refusal as exc:
+        if exc.code == "no_rate":
+            return None
+        raise
+    return found.get("id")
 
 
 def _rate_label(ctx: Ctx, day, inv_ccy: str, rate_spelling: str, stored_rate: Decimal) -> str:
@@ -116,16 +90,12 @@ def _rate_label(ctx: Ctx, day, inv_ccy: str, rate_spelling: str, stored_rate: De
             return f"1 {inv_ccy} = {rate_spelling} {ctx.currency} (custom)"
         raise
     if Decimal(found["rate"]) == stored_rate:
-        return f"1 {inv_ccy} = {rate_spelling} {ctx.currency} (stored {_display(found['rate_date'])})"
+        return f"1 {inv_ccy} = {rate_spelling} {ctx.currency} (stored {display_day(found['rate_date'])})"
     return f"1 {inv_ccy} = {rate_spelling} {ctx.currency} (custom)"
 
 
 Number = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
                    WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -224,7 +194,7 @@ class OfferedInvoice(Input):
         "true when the owner says to email, send or mail the invoice to the customer "
         "(for example 'send Wayne an invoice'); false otherwise."))
     no_tax: bool = Field(default=False, description="true only when the owner said to ignore the tax.")
-    currency: Annotated[str | None, BeforeValidator(_upper)] = Field(
+    currency: Annotated[str | None, BeforeValidator(upper_code)] = Field(
         default=None, min_length=3, max_length=3,
         description="The invoice currency, e.g. EUR. Leave empty for books currency.")
     rate: str | None = Field(
@@ -266,7 +236,7 @@ class CreateInvoice(OfferedInvoice):
 
 def _offered_invoice(_: dict) -> dict:
     """The tool schema the model sees: create_invoice without the door-only order field."""
-    return {k: v for k, v in _inline_refs(OfferedInvoice.model_json_schema()).items() if k != "title"}
+    return {k: v for k, v in inline_refs(OfferedInvoice.model_json_schema()).items() if k != "title"}
 
 
 @dataclass
@@ -330,7 +300,7 @@ def _resolve_currency_rate(ctx: Ctx, inp: CreateInvoice) -> tuple[str, Decimal |
         known = ctx.conn.execute(select(m.currency.c.code).where(m.currency.c.code == inv_ccy)).first()
         if known is None:
             raise Refusal(f"ERPClaw knows no currency {inv_ccy}.", "unknown_currency", field="currency")
-    normalized = _normalize_sent_rate(sent_rate) if sent_rate is not None else None
+    normalized = s._normalize_sent_rate(sent_rate) if sent_rate is not None else None
     if inv_ccy == ctx.currency:
         if normalized is not None and Decimal(normalized) != 1:
             raise Refusal(f"The invoice is in {ctx.currency}, so its rate is 1.", "same_currency_rate",
@@ -487,7 +457,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         if plan.custom_rate:
             sh.line("Rate", f"1 {inv_ccy} = {plan.rate_spelling} {ctx.currency} (custom)")
         else:
-            sh.line("Rate", f"1 {inv_ccy} = {plan.rate_spelling} {ctx.currency} (stored {_display(plan.rate_date)})")
+            sh.line("Rate", f"1 {inv_ccy} = {plan.rate_spelling} {ctx.currency} (stored {display_day(plan.rate_date)})")
     by_line = {i.key: i for i in plan.stock.issued}
     for k, p in enumerate(priced):
         if home:
@@ -646,7 +616,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
     else:
         sh.book("Nothing posts to the books until the draft is submitted.")
         sh.title("Save a draft sales invoice")
-    token = _token(cust["id"], cust["email"], ctx.today, "send_message", email_ok,
+    token = state_token(cust["id"], cust["email"], ctx.today, "send_message", email_ok,
                    sender and (sender.from_address, sender.from_name, sender.reply_to),
                    plan.order and plan.order["id"], plan.net, plan.discount_percent, plan.discount_amount,
                    plan.tax.on, plan.currency, plan.rate_spelling, plan.rate_date, plan.custom_rate,
@@ -656,7 +626,11 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
                    *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued],
                    *[n and n["warehouse"] for n in plan.named],
                    *[f"{name}={row['id']}" for tag in plan.tags for name, row in sorted(tag.items())])
-    return Preview(sh.card(), token)
+    # the approval amount: the books total, never the invoice's own money; a draft states the total it would post
+    books_total = total if home else s.convert_to_books(ctx, total, inv_ccy, plan.rate_spelling or "")
+    # a mail asked for makes this card ask, whatever the owner's posting limit
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=books_total),
+                   policy_class="mails" if inp.email else None)
 
 
 def commit_invoice(ctx: Ctx, inp: CreateInvoice, key: str) -> Result:
@@ -668,8 +642,8 @@ def commit_invoice(ctx: Ctx, inp: CreateInvoice, key: str) -> Result:
         if inp.email and _invoice_email_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_email()
     email_ok, sender = approved
@@ -915,13 +889,13 @@ def preview_submit(ctx: Ctx, inp: SubmitInvoice) -> Preview:
     kept = ([(n, item["tax_id"], item["base"], item["amount"])
              for n, slot in sorted(stored.by_no.items()) for item in slot.taxes]
             if stored is not None else [])
-    token = _token(inv["id"], inv["status"], inv["total"], inv["discount_percent"], inv["discount_amount"],
+    token = state_token(inv["id"], inv["status"], inv["total"], inv["discount_percent"], inv["discount_amount"],
                    inv["posting_date"], inv["customer_id"], s.tax_on(ctx), inv["currency"], spelling,
                    inv["functional_total"],
                    *[(ln["id"], ln["item_id"], ln["quantity"], ln["rate"], ln["amount"]) for ln in lines],
                    *kept, *[(i.key, i.source.warehouse, i.cost) for i in stock.issued],
                    *[f"{name}={row['id']}" for tag in tags for name, row in sorted(tag.items())])
-    return Preview(sh.card(), token)
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=_books_total(ctx, inv)))
 
 
 def commit_submit(ctx: Ctx, inp: SubmitInvoice, key: str) -> Result:
@@ -1035,8 +1009,8 @@ def preview_cancel(ctx: Ctx, inp: CancelInvoice) -> Preview:
         sh.warning(w)
     link_words = pl.note(ctx, sh, [inv["number"]], "cancelled")
     sh.title("Cancel a sales invoice")
-    return Preview(sh.card(), _token(inv["id"], inv["status"], inv["outstanding"], plan.reversal_date,
-                                     *link_words))
+    return Preview(sh.card(), state_token(inv["id"], inv["status"], inv["outstanding"], plan.reversal_date,
+                                     *link_words), needs=ApprovalNeeds(amount=_books_total(ctx, inv)))
 
 
 def read_set_cancel(ctx: Ctx, inp) -> list[tuple[str, str]]:
@@ -1186,19 +1160,31 @@ SOLD = ("submitted", "partly_paid", "paid", "credited", "written_off")  # every 
 
 
 def _stored_tax(ctx: Ctx, voucher_type: str, ids: list[str]) -> dict[str, Decimal]:
-    """Each voucher's stored tax in its own money, read from the tax plugin's rows through core's table registry
+    """Each voucher's stored tax in its own money, through the tax plugin's declared stored-lines read
     (none when the plugin is off). Credit notes store negated rows, so theirs is negative."""
-    from erpclaw_core.db import metadata
-
-    table = metadata.tables.get("tax_line")
-    if table is None or not ids:
+    if not ids:
         return {}
+    try:
+        rows = call_service(ctx, "sales", "tax.stored_lines_batch",
+                            {"vouchers": [{"voucher_type": voucher_type, "voucher_id": vid} for vid in ids]})["rows"]
+    except Refusal as exc:
+        if exc.code == "plugin_not_enabled":
+            return {}
+        raise
     out: dict[str, Decimal] = {}
-    for vid, amount in ctx.conn.execute(select(table.c.voucher_id, table.c.amount).where(
-            table.c.company_id == ctx.company_id, table.c.voucher_type == voucher_type,
-            table.c.kind == "tax", table.c.voucher_id.in_(ids))):
-        out[vid] = out.get(vid, Decimal(0)) + to_decimal(amount)
+    for row in rows:
+        if row["kind"] == "tax":
+            out[row["voucher_id"]] = out.get(row["voucher_id"], Decimal(0)) + to_decimal(row["amount"])
     return out
+
+
+def _books_total(ctx: Ctx, inv: dict) -> Decimal:
+    """A stored invoice's total in books money, as it posted or would post: the approval amount of its cards."""
+    if (inv["currency"] or ctx.currency) == ctx.currency:
+        return to_decimal(inv["total"])
+    if inv["functional_total"] is not None:
+        return to_decimal(inv["functional_total"])
+    return _books_money(ctx, to_decimal(inv["total"]), inv["currency"], inv["rate"])
 
 
 def _books_money(ctx: Ctx, value: Decimal, currency: str | None, rate) -> Decimal:
@@ -1311,21 +1297,21 @@ CREATE_INVOICE = WriteContract(
     "Do not ask for confirmation yourself.", CreateInvoice,
     preview=preview_invoice, commit=commit_invoice, find_by_operation_key=invoice_by_key,
     read_set=read_set_invoice, amounts=("total",), schema_hook=_offered_invoice,
-    moves_money=True)
+    moves_money=True, policy_class="routine")
 
 SUBMIT_INVOICE = WriteContract(
     "submit_invoice", "sales", "write",
     "Submit a draft invoice by its number, so it posts to the books.",
     SubmitInvoice, preview=preview_submit, commit=commit_submit, find_by_operation_key=submit_by_key,
     read_set=read_set_submit, amounts=("total",),
-    moves_money=True)
+    moves_money=True, policy_class="routine")
 
 CANCEL_INVOICE = WriteContract(
     "cancel_invoice", "sales", "write",
     "Cancel an invoice by its number.", CancelInvoice,
     preview=preview_cancel, commit=commit_cancel, find_by_operation_key=cancel_by_key,
     read_set=read_set_cancel, amounts=("total",),
-    moves_money=True, no_date_reason={"en": "cancelling a draft changes no books."})
+    moves_money=True, policy_class="ask", no_date_reason={"en": "cancelling a draft changes no books."})
 
 LIST_INVOICES_CONTRACT = Contract(
     "list_invoices", "sales", "read",

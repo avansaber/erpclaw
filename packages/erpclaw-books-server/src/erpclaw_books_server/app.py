@@ -13,15 +13,18 @@ import ipaddress
 import json
 import logging
 import re
+import signal
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import uvicorn
-from erpclaw_core import approvals, connector_keys, db, door, files, grants, outbox, plugins, principals
+from erpclaw_core import (admission, approvals, connector_keys, credentials, db, dialect, door, files, grants, outbox,
+                          plugins, principals)
 from erpclaw_core.common import Refusal
 from erpclaw_core.plugins import REGISTRY
 from mcp.server.auth.provider import AccessToken
@@ -32,11 +35,17 @@ from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 from starlette.websockets import WebSocketClose
 
-from . import areas, cards, due_work, kept, page, settings as settings_mod, tools
+from . import areas, cards, due_work, kept, page, policy, settings as settings_mod, tools
 from .cards import CardStore
 from .settings import (Settings, StartupRefused, check_area_names, check_open_mode,
                        check_tool_names, is_loopback, one_line)
 from .tools import PersonResolver
+
+log = logging.getLogger(__name__)
+
+FILE_BOOKS_STOP_SECONDS = 10  # how long a stop of file books waits for open requests before it ends them
+LOG_KEPT = ("The newest rows of the books are still in the file that ends in -wal, beside the books file. Keep the two "
+            "files together. The next start reads both.")
 
 NOT_LOOPBACK = "The open page answers on a loopback address only."
 NOT_DIRECT = "The open page answers direct requests only."
@@ -155,6 +164,8 @@ class BooksTokenVerifier:
         try:
             with db.read_only(self._engine) as conn:
                 principal = principals.authenticate(conn, token)
+                if dialect.second_person(conn, principal["name"]):
+                    return None  # the one-person rule on SQLite
         except Refusal:
             return None
         return AccessToken(token=token, client_id=principal["id"], scopes=[],
@@ -165,6 +176,7 @@ ACCESS_TOKEN_MARK = "[redacted]"
 
 _PAGE_PATH_RE = re.compile(r"/a/[^/\s\"?#]+")
 _CARD_PATH_RE = re.compile(r"/api/cards/[^/\s\"?#]+")
+_UPLOAD_QUERY_RE = re.compile(r"/upload/?\?\S*")
 _QUERY_TOKEN_RE = re.compile(r"([?&]token=)[^&\s\"#]+")
 
 
@@ -174,7 +186,10 @@ def redact_page_tokens(text: str) -> str:
     of the path (``/yes``, ``/no``, ``/change``) stays. Every ``token=``
     query value is replaced too, wherever it sits in the query: a request
     that never reaches the gate (refused by the open-mode check, or on a
-    path without the gate) is logged with its query."""
+    path without the gate) is logged with its query. An upload carries one
+    file per request. Strip its whole query so a repeated or URL-encoded
+    parameter cannot disclose the supplied name."""
+    text = _UPLOAD_QUERY_RE.sub("/upload?file=1", text)
     text = _PAGE_PATH_RE.sub("/a/" + ACCESS_TOKEN_MARK, text)
     text = _CARD_PATH_RE.sub("/api/cards/" + ACCESS_TOKEN_MARK, text)
     return _QUERY_TOKEN_RE.sub(r"\1" + ACCESS_TOKEN_MARK, text)
@@ -245,6 +260,18 @@ def build_app(engine, *, settings: Settings | None = None,
         auth=AuthSettings(issuer_url=resolved.public_url, resource_server_url=resource,
                           required_scopes=None, validate_token_resource=False))
 
+    async def mcp_transport(scope, receive, send):
+        # The SDK logs unknown session IDs. Send a fixed, invalid ID through its normal
+        # authentication and expired-session handling when the header holds a credential.
+        if scope["type"] == "http":
+            headers = [
+                (name, b"invalid" if name.lower() == b"mcp-session-id" and credentials.check(value.decode("latin-1"))
+                 else value)
+                for name, value in scope["headers"]
+            ]
+            scope = {**scope, "headers": headers}
+        await mcp_app(scope, receive, send)
+
     async def health(request) -> JSONResponse:
         return JSONResponse({"ok": True})
 
@@ -252,28 +279,34 @@ def build_app(engine, *, settings: Settings | None = None,
 
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
-        async with mcp_server.session_manager.run():
-            # The sweeper delivers due mail while the server runs and stops
-            # with it; a failed pass is kept as row state and logged, never
-            # raised into a request or an approval.
-            with outbox.delivery_driver(engine):
-                timer = asyncio.ensure_future(due_work.run_daily_loop(
-                    engine, resolved, due_state, notify=due_work.log_chat_sender))
-                try:
-                    yield
-                finally:
-                    timer.cancel()
+        try:
+            async with mcp_server.session_manager.run():
+                # The sweeper delivers due mail while the server runs and stops
+                # with it; a failed pass is kept as row state and logged, never
+                # raised into a request or an approval.
+                with outbox.delivery_driver(engine):
+                    timer = asyncio.ensure_future(due_work.run_daily_loop(
+                        engine, resolved, due_state, notify=due_work.log_chat_sender))
                     try:
-                        await timer
-                    except asyncio.CancelledError:
-                        pass
+                        yield
+                    finally:
+                        timer.cancel()
+                        try:
+                            await timer
+                        except asyncio.CancelledError:
+                            pass
+        finally:
+            # Last, when nothing here writes any more: file books hold every row in the one file.
+            if not dialect.settle_books_file(engine):
+                log.warning(LOG_KEPT)
 
     app = Starlette(routes=[*page.page_routes(engine, resolved, store, validity),
                             *page.exports_routes(engine, resolved),
                             *page.upload_routes(engine, resolved),
                             *page.documents_routes(engine, resolved),
+                            *policy.policy_routes(engine, resolved),
                             Route("/health", health, methods=["GET"]),
-                            Mount("/", app=mcp_app)],
+                            Mount("/", app=mcp_transport)],
                     middleware=[Middleware(LoopbackHostOnly)] if resolved.open_page else [],
                     lifespan=lifespan)
     return BuiltApp(app=app, mcp_server=mcp_server, store=store, settings=resolved,
@@ -307,14 +340,16 @@ def prepare(*, for_start: bool = False, connector_keys_fd: int | None = None) ->
             raise StartupRefused(str(exc)) from None
     try:
         engine = db.make_engine()
-    except (db.RoleRefused, db.ForeignBooks) as exc:
+    except (db.RoleRefused, db.ForeignBooks, dialect.SqliteRefused) as exc:
         raise StartupRefused(one_line(exc)) from None
     except Exception:
         raise StartupRefused("The books cannot be opened.") from None
-    try:
-        grants.validate_runtime_session(engine)
-    except Exception as exc:
-        raise StartupRefused(one_line(exc)) from None
+    if not dialect.is_sqlite(engine):
+        # SQLite books have no roles to validate. Foreign books still refuse above.
+        try:
+            grants.validate_runtime_session(engine)
+        except Exception as exc:
+            raise StartupRefused(one_line(exc)) from None
     try:
         plugins.check_installed(engine)
     except Exception as exc:
@@ -336,7 +371,10 @@ def prepare(*, for_start: bool = False, connector_keys_fd: int | None = None) ->
 
 def print_check(built: BuiltApp) -> None:
     """Print the settings without any secret. The database address only
-    through ``db.safe_url``; a token is never printed."""
+    through ``db.safe_url``; a token is never printed. The last line says
+    whether this engine is the Store build, from its build record."""
+    from erpclaw_core.manifest import build_record
+
     shown = built.settings
     print(f"listen={shown.listen}")
     print(f"public_url={shown.public_url}")
@@ -345,14 +383,41 @@ def print_check(built: BuiltApp) -> None:
     print(f"due_hour={shown.due_hour}")
     print(f"open_page={'on' if shown.open_page else 'off'}")
     print(f"database={db.safe_url(db.database_url())}")
+    print(f"store_build={'on' if build_record().store_build else 'off'}")
 
 
-USAGE = "usage: erpclaw-books-server [--check] [--connector-keys-fd N] | --print-connectors"
+def stop_options(engine) -> dict:
+    """How the web server stops, as options for its run.
+
+    File books stop in order when their window closes too, so that the
+    stop empties their log: the hang-up signal, which would end the
+    program at once, becomes the stop signal, unless the start was told
+    to ignore it. An open request cannot keep such a stop waiting for
+    ever. PostgreSQL books keep the web server's own ways.
+    """
+    if not dialect.is_sqlite(engine):
+        return {}
+    if signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, lambda _signum, _frame: signal.raise_signal(signal.SIGTERM))
+    return {"timeout_graceful_shutdown": FILE_BOOKS_STOP_SECONDS}
+
+
+USAGE = ("usage: erpclaw-books-server [--check] [--apps-dir DIR] [--connector-keys-fd N] "
+         "| --print-connectors | --check-app WHEEL --backup DIR")
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Start the server, check the start and print the settings, or print the connectors."""
+    """Start the server, check the start and print the settings, print the connectors, or check one app file."""
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["--check-app"]:
+        if len(args) != 4 or args[2] != "--backup" or any(not a or a.startswith("-") for a in (args[1], args[3])):
+            print(USAGE, file=sys.stderr)
+            return 2
+        # One JSON answer on stdout, for a success and for a refusal alike; progress goes to stderr.
+        answer = admission.run_check_app(Path(args[1]), backup=Path(args[3]),
+                                         progress=lambda line: print(line, file=sys.stderr, flush=True))
+        print(json.dumps(answer))
+        return 0
     if "--print-connectors" in args:
         if args != ["--print-connectors"]:
             print(USAGE, file=sys.stderr)
@@ -368,12 +433,16 @@ def main(argv: list[str] | None = None) -> int:
     check = False
     keys_fd: int | None = None
     seen_keys = False
+    apps_dir: str | None = None
     i, ok = 0, True
     while ok and i < len(args):
         arg = args[i]
         i += 1
         if arg == "--check" and not check:
             check = True
+        elif arg == "--apps-dir" and apps_dir is None and i < len(args) and args[i] and not args[i].startswith("-"):
+            apps_dir = args[i]
+            i += 1
         elif arg == "--connector-keys-fd" and not seen_keys and i < len(args):
             seen_keys = True
             try:
@@ -386,6 +455,12 @@ def main(argv: list[str] | None = None) -> int:
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
+    if apps_dir is not None:
+        refusal = admission.outside_apps_refusal()
+        if refusal is not None:
+            print(refusal)
+            return 2
+        admission.set_approved_root(Path(apps_dir))
     try:
         built = prepare(for_start=not check, connector_keys_fd=keys_fd)
     except StartupRefused as exc:
@@ -401,7 +476,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Open page: {built.settings.public_url}/waiting")
             print(f"Open token file: {settings_mod.open_token_file(built.settings.port)}")
-    uvicorn.run(built.app, host=built.settings.host, port=built.settings.port, workers=1)
+    uvicorn.run(built.app, host=built.settings.host, port=built.settings.port, workers=1,
+                **stop_options(built.engine))
     return 0
 
 

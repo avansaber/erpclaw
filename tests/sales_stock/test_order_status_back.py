@@ -67,6 +67,7 @@ def test_cancelled_order_invoice_moves_order_back_to_delivered(engine):
     b.verify()
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_direct_completed_to_delivered_without_cancel_is_refused(engine):
     b = _books(engine)
     order, _ = _completed_order(b)
@@ -80,6 +81,7 @@ def test_direct_completed_to_delivered_without_cancel_is_refused(engine):
     assert _order_status(b, order) == "completed"
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_other_backward_moves_stay_refused(engine):
     b = _books(engine)
     order, first = _completed_order(b)

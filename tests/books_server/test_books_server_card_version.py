@@ -26,6 +26,7 @@ from erpclaw_core import models as m
 from test_books_server_helpers import (INVOICE, approval_status, build_open, changed,
                                        latest_approval, meta, newest_card, picture,
                                        pictures, tool_payload)
+import pytest
 
 APPROVER_RIGHTS = ("view", "draft", "approve", "post")
 PREPARER_RIGHTS = ("view", "draft")
@@ -158,6 +159,7 @@ def _assert_stale_yes_refused(built, token, status, payload, before, after, pic)
     return answered
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_old_card_page_cannot_approve_the_fresh_card(engine):
     """The review's example: two people open one card. The books change. A Yes
     on the first page gives a fresh card. A Yes on the second page, which
@@ -200,6 +202,7 @@ def test_old_card_page_cannot_approve_the_fresh_card(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_old_waiting_page_cannot_approve_the_fresh_card_of_another(engine):
     """The waiting page lists Priya's card for Ana. Mo answers the card on its
     page after the books changed: a fresh card. Ana's waiting page has not
@@ -239,6 +242,7 @@ def test_old_waiting_page_cannot_approve_the_fresh_card_of_another(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_old_waiting_page_cannot_approve_the_own_fresh_card(engine):
     """Ana's own card on her waiting page and on its card page in a second
     tab. The books change; the card page's Yes gives a fresh card. The Yes

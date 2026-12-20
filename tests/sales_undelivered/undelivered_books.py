@@ -7,6 +7,8 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
+
 from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -23,6 +25,8 @@ class Books:
     """One company's books, with names mapped to ids."""
 
     def __init__(self, engine, name: str = "Undelivered Co"):
+        if IS_SQLITE_RUN and holds_a_company(engine):
+            engine = empty_books()
         self.engine = engine
         self.company = create_company(engine, f"{name} {new_id()[:8]}")
         self.ids: dict[str, str] = {}

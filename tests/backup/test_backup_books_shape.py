@@ -49,6 +49,7 @@ def _refused(engine, path: Path, message: str) -> None:
     assert not path.exists(), "a refused backup makes no folder"
 
 
+@pytest.mark.postgres_only("migration history")
 def test_books_tables_name_only_the_tables_the_books_hold(at_stock_0006):
     with at_stock_0006.connect() as conn:
         names = [t.name for t in bk.books_tables(conn)]
@@ -63,10 +64,12 @@ def test_books_tables_at_the_heads_are_the_engines_tables_of_their_branches(engi
         assert [t.name for t in bk.books_tables(conn)] == [t.name for t in bk._tables(applied_revisions(conn))]
 
 
+@pytest.mark.postgres_only("migration history")
 def test_a_backup_of_books_at_stock_0006_is_refused(at_stock_0006, tmp_path):
     _refused(at_stock_0006, tmp_path / "b", NEEDS_UPDATE)
 
 
+@pytest.mark.postgres_only("migration history")
 def test_a_column_a_pending_migration_adds_refuses_the_backup(at_stock_0006, tmp_path):
     """The bin tables made, the bin columns of stock_voucher_line and stock_barcode not: every table is there,
     two columns this engine reads are not."""
@@ -79,6 +82,13 @@ def test_a_column_a_pending_migration_adds_refuses_the_backup(at_stock_0006, tmp
     _refused(at_stock_0006, tmp_path / "b", NEEDS_UPDATE)
 
 
+def test_a_missing_install_record_version_refuses_the_backup(engine, tmp_path):
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE plugin_install DROP COLUMN version")
+    _refused(engine, tmp_path / "b", NEEDS_UPDATE)
+
+
+@pytest.mark.postgres_only("migration history")
 def test_books_at_an_older_core_revision_are_refused(engine, tmp_path):
     older_books(engine)
     _refused(engine, tmp_path / "b", NEEDS_UPDATE)
@@ -95,13 +105,12 @@ def test_books_newer_than_this_engine_are_refused(engine, tmp_path, branch):
 
 
 def test_a_branch_behind_with_the_engines_tables_and_columns_is_backed_up(engine, tmp_path):
-    """Manufacturing's later revision adds a guard, no table or column: the books stay this engine's shape, and the
-    backup is taken as before (restore then asks for an upgrade)."""
-    from alembic import command
-    from erpclaw_core.migrate import config
-
+    """Manufacturing's version row set back to its first revision while its tables and columns stay this engine's:
+    the books stay this engine's shape, and the backup is taken as before (restore then asks for an upgrade)."""
     with engine.begin() as conn:
-        command.downgrade(config(conn), "mfg_0001_bom")
+        head = next(r for r in applied_revisions(conn) if r.startswith("mfg_"))
+        conn.execute(text("UPDATE alembic_version SET version_num = 'mfg_0001_bom' WHERE version_num = :head"),
+                     {"head": head})
         assert "mfg_0001_bom" in applied_revisions(conn)
     manifest = bk.backup(engine, tmp_path / "b")
     assert "mfg_bom_rev" in manifest["tables"]

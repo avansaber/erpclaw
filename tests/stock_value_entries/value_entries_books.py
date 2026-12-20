@@ -8,6 +8,8 @@ from decimal import Decimal
 
 from sqlalchemy import func, select
 
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
+
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -21,6 +23,8 @@ DAY = date(2026, 11, 15)
 
 
 def make_books(engine, method: str = "fifo", currency: str = "USD"):
+    if IS_SQLITE_RUN and holds_a_company(engine):
+        engine = empty_books()
     company = create_company(engine, f"Value Co {new_id()[:8]}", currency)
     with engine.begin() as conn:
         ctx = company_ctx(conn, company_id=company)

@@ -54,6 +54,7 @@ def kit_databases():
         admin.dispose()
 
 
+@pytest.mark.postgres_only(reason="created databases")
 def test_check_2_passes_for_every_first_party_plugin_alone(kit_databases):
     def one(plugin):
         return plugin, check_alone.in_subprocess(plugin, kit_databases[plugin])

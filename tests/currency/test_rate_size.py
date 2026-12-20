@@ -7,6 +7,8 @@ The bound is the money rule's: a whole part of at most `MAX_INTEGER_DIGITS` digi
 """
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 from sqlalchemy import select
 
@@ -187,7 +189,7 @@ def test_lookup_refuses_a_stored_rate_too_large(books, monkeypatch):
     with eng.begin() as conn:
         ctx = company_ctx(conn)
         conn.execute(t.currency_rate.insert().values(id=new_id(), company_id=ctx.company_id, currency="EUR",
-                                                     rate_date="2026-11-10", rate="1" + "0" * 30))
+                                                     rate_date=date(2026, 11, 10), rate="1" + "0" * 30))
     caller = _consumer(monkeypatch)
     with eng.connect() as conn:
         with pytest.raises(Refusal) as err:
@@ -196,6 +198,10 @@ def test_lookup_refuses_a_stored_rate_too_large(books, monkeypatch):
         "rate_too_large", "The rate stored for EUR from 10 Nov 2026 has more than 15 digits before the decimal point. "
                           "Set a new rate.")
     with eng.connect() as conn:
-        found = call_service(company_ctx(conn), caller, "currency.lookup_rate",
+        ctx = company_ctx(conn)
+        found = call_service(ctx, caller, "currency.lookup_rate",
                              {"currency": "EUR", "date": "2026-11-06"})
-    assert found == {"rate": "1.085", "rate_date": DAY}
+        row_id = conn.execute(select(t.currency_rate.c.id).where(
+            t.currency_rate.c.company_id == ctx.company_id, t.currency_rate.c.currency == "EUR",
+            t.currency_rate.c.rate_date == date.fromisoformat(DAY))).scalar_one()
+    assert found == {"id": row_id, "rate": "1.085", "rate_date": DAY}

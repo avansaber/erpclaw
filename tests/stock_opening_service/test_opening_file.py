@@ -14,12 +14,18 @@ from erpclaw_core.common import Refusal, company_ctx
 import opening_caller as caller
 import opening_setup as setup
 from service_plugins import install
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+
 
 
 @pytest.fixture
 def books(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
+    engine = file_books(engine)
+    create_all(engine)
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.add_clearing(engine, cid)
     setup.stocked(engine, cid, ["Copper Wire"])
     return cid
@@ -38,8 +44,8 @@ def test_single_line_posts_inventory_against_temporary_opening(engine, books):
 
 
 def test_thirty_lines_in_one_call(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.add_clearing(engine, cid)
     names = [f"Part-{i:02d}" for i in range(1, 31)]
     setup.stocked(engine, cid, names)
@@ -99,8 +105,8 @@ def test_locked_start_refuses(engine, books):
 
 
 def test_missing_temporary_opening_refuses(engine, monkeypatch):
-    install(monkeypatch, engine, caller.plugin())
     cid = setup.fresh_company(engine)
+    install(monkeypatch, engine, caller.plugin())
     setup.stocked(engine, cid, ["Copper Wire"])
     with engine.begin() as conn:
         conn.execute(m.account.update().where(

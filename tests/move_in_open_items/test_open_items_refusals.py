@@ -198,11 +198,11 @@ def test_switched_off_sales_reaches_the_card_unchanged(engine, monkeypatch):
     module = prepare(engine)
 
     def _off(ctx, caller, name, service_input):
-        raise Refusal("The sales plugin is not enabled in these books.", "plugin_not_enabled")
+        raise Refusal("The sales app is not enabled in these books.", "plugin_not_enabled")
 
     monkeypatch.setattr(module, "call_service", _off)
     hold_csv(engine, "owner", "inv.csv", INVOICES_CSV.encode())
     caught = refuse(engine, INVOICES, _args(file="inv.csv"))
     assert caught.code == "plugin_not_enabled"
-    assert caught.message == "The sales plugin is not enabled in these books."
+    assert caught.message == "The sales app is not enabled in these books."
     assert open_items_module() is module

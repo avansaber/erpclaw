@@ -8,18 +8,34 @@ from sqlalchemy import select
 
 from erpclaw_core import administration, approvals, door
 from erpclaw_core import models as m
+from erpclaw_core.common import new_id, now
 from erpclaw_core.contracts import ApprovalNeeds
+from conftest import IS_SQLITE_RUN
 
 from service_plugins import install
 from standin import COMMITTED, NEXT, SEEN_COMMIT, SEEN_PREPARERS, PLANTED, reset
 from test_plugins import plug
+import pytest
+
+
+def _add(engine, name, perms):
+    with engine.begin() as conn:
+        cid = conn.execute(select(m.company.c.id)).scalar_one()
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in perms:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, perms, [cid])
 
 
 def _persons(engine, names=("Ava", "Ben")):
-    with engine.begin() as conn:
-        cid = conn.execute(select(m.company.c.id)).scalar_one()
-        for name in names:
-            administration.add_principal(conn, name, ["view", "draft", "approve", "post", "close_period"], [cid])
+    for name in names:
+        _add(engine, name, ["view", "draft", "approve", "post", "close_period"])
     return {name: door.person(engine, name) for name in (*names, "owner")}
 
 
@@ -64,13 +80,16 @@ def test_changed_need_between_propose_and_approval_remakes_card(engine, monkeypa
     persons = _persons(engine)
     _install_amount(engine, monkeypatch)
     ava, ben = persons["Ava"], persons["Ben"]
+    first_group = ((persons["owner"]["id"], ben["id"]) if IS_SQLITE_RUN
+                   else (ava["id"], ben["id"]))  # file books: the owner is the approver at the door
     NEXT["needs"] = ApprovalNeeds(amount=Decimal("2400.00"), rights=("close_period",),
-                                  approvers=(ava["id"], ben["id"]), waits_for="Ava and Ben")
+                                  approvers=first_group, waits_for="Ava and Ben")
     made = door.act(engine, "planted_money", {"note": "remake"}, ava)
     assert made["kind"] == "card"
     # The need changes before approval: another amount and another group.
     NEXT["needs"] = ApprovalNeeds(amount=Decimal("650.00"), approvers=(ben["id"],), waits_for="Ben")
-    out = door.approve(engine, made["card_id"], made["digest"], ava)
+    out = door.approve(engine, made["card_id"], made["digest"],
+                       persons["owner"] if IS_SQLITE_RUN else ava)  # file books: only the owner approves
     assert out["kind"] == "card"
     assert out["replaces"] is True
     assert COMMITTED == []
@@ -90,7 +109,8 @@ def test_preparer_seen_at_propose_recheck_and_commit(engine, monkeypatch):
     made = door.act(engine, "planted_money", {"note": "prep"}, ava)
     assert made["kind"] == "card"
     assert SEEN_PREPARERS == [ava["id"]]
-    done = door.approve(engine, made["card_id"], made["digest"], ben)
+    done = door.approve(engine, made["card_id"], made["digest"],
+                        persons["owner"] if IS_SQLITE_RUN else ben)  # file books: only the owner approves
     assert done["kind"] == "posted"
     assert SEEN_PREPARERS == [ava["id"], ava["id"]]
     assert SEEN_COMMIT == [ava["id"]]

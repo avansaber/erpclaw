@@ -176,5 +176,5 @@ CONTRACT = WriteContract(
     NAME, "year_end", "write",
     "Open the next fiscal year with its twelve monthly periods, so the books accept postings dated in it.",
     OpenFiscalYear, preview=preview_open, commit=commit_open, find_by_operation_key=open_by_key,
-    read_set=read_set_open, moves_money=False,
+    read_set=read_set_open, moves_money=False, policy_class="ask",
     no_date_reason={"en": "opening a fiscal year posts nothing to the books."})

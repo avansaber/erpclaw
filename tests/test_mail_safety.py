@@ -62,6 +62,7 @@ def test_rights_to_approve_names_settings_rights():
     assert principals.rights_to_approve("update_email_sender") == ("approve", "post", "manage_secrets")
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_cannot_approve_switch_on_plugin_but_owner_can(engine):
     manager = _fresh(engine, _manager(engine))
     own = _fresh(engine, _owner(engine))
@@ -76,6 +77,7 @@ def test_manager_cannot_approve_switch_on_plugin_but_owner_can(engine):
     assert approvals.approve(engine, owned.approval_id, owned.digest, principal=own).status == "committed"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_cannot_approve_update_email_sender_but_owner_can(email_on):
     engine = email_on
     manager = _fresh(engine, _manager(engine))
@@ -90,6 +92,7 @@ def test_manager_cannot_approve_update_email_sender_but_owner_can(email_on):
     assert approvals.approve(engine, owned.approval_id, owned.digest, principal=own).status == "committed"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_settings_cards_are_not_approvable_for_manager(email_on):
     engine = email_on
     manager = _fresh(engine, _manager(engine))
@@ -106,6 +109,7 @@ def test_settings_cards_are_not_approvable_for_manager(email_on):
     assert owned["approvable"] is True
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_waiting_holds_no_settings_cards(email_on):
     engine = email_on
     manager = _fresh(engine, _manager(engine))
@@ -202,6 +206,14 @@ def test_card_without_host_or_user_change_says_nothing_cleared(email_on):
 # --- an environment password never goes to another host or user -------------
 
 
+def _deliver(send, settings, msg):
+    """Send as delivery does: inside the email app's callback for the message's company."""
+    from erpclaw_core import approval_scope
+
+    with approval_scope._running_as("email", company_id=msg.company_id):
+        return send(settings, msg, lambda: True)
+
+
 def _sender_via_db(engine, company_id):
     from erpclaw_core.outbox import ReadCtx
 
@@ -235,7 +247,7 @@ def test_env_password_to_new_username_is_refused_before_auth(
                               reply_to=None, subject="First", body="Body")
         settings = ReadCtx(engine, cid, "email")
         try:
-            result = trusted_slot(settings, msg, lambda: True)
+            result = _deliver(trusted_slot, settings, msg)
         finally:
             settings.close()
         assert result.kind == "accepted" and fake.auth_seen
@@ -247,7 +259,7 @@ def test_env_password_to_new_username_is_refused_before_auth(
         assert _sender_via_db(engine, cid)["username"] == "eve"
         settings = ReadCtx(engine, cid, "email")
         try:
-            refused = trusted_slot(settings, msg, lambda: True)
+            refused = _deliver(trusted_slot, settings, msg)
         finally:
             settings.close()
         assert (refused.stage, refused.kind) == ("before_data", "permanent")
@@ -258,7 +270,7 @@ def test_env_password_to_new_username_is_refused_before_auth(
         monkeypatch.setenv(env_name, new_secret)
         settings = ReadCtx(engine, cid, "email")
         try:
-            again = trusted_slot(settings, msg, lambda: True)
+            again = _deliver(trusted_slot, settings, msg)
         finally:
             settings.close()
         assert again.kind == "accepted" and fake.auth_seen
@@ -335,17 +347,17 @@ def test_env_password_to_new_host_is_refused_before_auth(monkeypatch):
                           recipient=MSG.recipient, from_address=MSG.from_address,
                           from_name=MSG.from_name, reply_to=None,
                           subject=MSG.subject, body=MSG.body)
-    first = smtp_mod.send_message(_MockSettings("smtp.example.test", "books"), msg, lambda: True)
+    first = _deliver(smtp_mod.send_message, _MockSettings("smtp.example.test", "books"), msg)
     assert first.kind == "accepted"
     assert _MockClient.instances[-1].auth_calls, "first send must authenticate"
     _MockClient.instances.clear()
-    refused = smtp_mod.send_message(_MockSettings("mail.example.net", "books"), msg, lambda: True)
+    refused = _deliver(smtp_mod.send_message, _MockSettings("mail.example.net", "books"), msg)
     assert (refused.stage, refused.kind) == ("before_data", "permanent")
     assert refused.reason not in (None, "password_missing", "password_refused")
     assert "again" in refused.text.lower()
     assert _MockClient.instances == [] or all(not c.auth_calls for c in _MockClient.instances)
     monkeypatch.setenv(env_name, new_secret)
     _MockClient.instances.clear()
-    again = smtp_mod.send_message(_MockSettings("mail.example.net", "books"), msg, lambda: True)
+    again = _deliver(smtp_mod.send_message, _MockSettings("mail.example.net", "books"), msg)
     assert again.kind == "accepted"
     assert _MockClient.instances[-1].auth_calls

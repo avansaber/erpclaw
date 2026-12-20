@@ -8,6 +8,7 @@ from sqlalchemy import event, select, text
 
 from erpclaw_core import ledger, models as m, plugins
 from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core.dialect import is_sqlite
 from erpclaw_core.setup import create_company
 
 
@@ -18,6 +19,8 @@ PATHS = ("install_into", "install_record", "install_plugin")
 def books(engine):
     # Bound every competing transaction, including the engine-owned CLI path.
     def timeouts(conn):
+        if is_sqlite(conn):
+            return
         conn.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
         conn.exec_driver_sql("SET LOCAL statement_timeout = '8s'")
 
@@ -65,6 +68,7 @@ def waits_for(holder, future):
 
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("end", ["commit", "rollback"])
+@pytest.mark.postgres_only("row locks")
 def test_first_install_waits_for_chain_head(books, path, end):
     with ThreadPoolExecutor(max_workers=1) as pool:
         with books.connect() as holder:
@@ -98,6 +102,7 @@ def test_install_alone_duplicate_and_reinstall(books, path):
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("first", ["approval", "install"])
 @pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.postgres_only("row locks")
 def test_approval_and_install_lock_order(books, monkeypatch, path, first, existing):
     if existing:
         assert install(books, path) == "installed"
@@ -157,6 +162,7 @@ def test_approval_and_install_lock_order(books, monkeypatch, path, first, existi
 
 
 @pytest.mark.parametrize("path", PATHS)
+@pytest.mark.postgres_only("row locks")
 def test_install_waits_for_another_company(books, path):
     cid = create_company(books, "Other Books")
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -173,6 +179,7 @@ def test_install_waits_for_another_company(books, path):
 
 
 @pytest.mark.parametrize("path", ["install_into", "install_record"])
+@pytest.mark.postgres_only("row locks")
 def test_install_holds_chain_head_until_callers_transaction_ends(books, path):
     with ThreadPoolExecutor(max_workers=1) as pool:
         with books.connect() as holder:

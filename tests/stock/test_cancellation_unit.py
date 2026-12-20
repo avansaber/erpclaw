@@ -143,7 +143,7 @@ def world(monkeypatch):
         "fiscal_period": [dict(id="period",company_id="co",fiscal_year_id="fy",start_date=dt.date(2026,1,1),
                                end_date=dt.date(2026,12,31),status="open")],
         "approval": [dict(id="approval",company_id="co",status="consumed",contract=o.NAME,read_set_json="[]")],
-        "operation_outcome": [], "stock_bin": [], "stock_bin_stock": [],
+        "operation_outcome": [], "stock_bin": [], "stock_bin_stock": [], "stock_entry_bin": [],
     }
     ctx = Ctx(db,"co","Test Books","USD",TODAY,extra={"commit":"approval"})
     groups = {"wire": [Group("g",D(6),D(12))]}
@@ -152,7 +152,7 @@ def world(monkeypatch):
     def unmapped(*args): raise AssertionError("Unexpected external mapping")
     monkeypatch.setattr(o.integration,"account_codes",unmapped)
     monkeypatch.setattr(REGISTRY,"contract_plugin",{o.NAME:"stock"})
-    monkeypatch.setattr(approvals,"_row_digest",lambda *args:"digest")
+    monkeypatch.setattr(approvals,"row_digest",lambda *args:"digest")
     # Real ledger.reverse and post/check_post still run; the append/hash-chain
     # storage boundary is explicit and does not claim real transaction coverage.
     posted = []
@@ -361,7 +361,7 @@ def test_actual_authority_refuses_before_effects(world,case):
 @pytest.mark.parametrize("row",[("stock_head","head-wire"),("stock_ledger_entry","entry"),("posting","posting"),("account","writeoff")])
 def test_actual_readset_freshness_before_any_write(world,row,monkeypatch):
     inp=approve(world)
-    monkeypatch.setattr(approvals,"_row_digest",lambda conn,t,k:"changed" if (t,k)==row else "digest")
+    monkeypatch.setattr(approvals,"row_digest",lambda conn,t,k:"changed" if (t,k)==row else "digest")
     with pytest.raises(Refusal) as exc:o.commit_cancellation(world.ctx,inp,"key")
     assert exc.value.code=="stale" and not world.db.events
 

@@ -31,6 +31,7 @@ OLD_STOCK_MANIFEST = "f9dc98dfb31b3e1f08060e3d6a208e7b8c8f19d342c1f2eb8082ba627e
 OLD_STOCK_ARTIFACT = "1481fae6fb93f5ef5c7f726af322aea8b1f88fc2ebc2a1c9cb9c94007834a159"
 
 
+@pytest.mark.postgres_only("migration history")
 def test_restore_then_install_names_the_switch_on(engine, monkeypatch, tmp_path, pg_new):
     drop_everything(engine)
     order = REGISTRY.order
@@ -86,5 +87,5 @@ def test_install_enabled_plugin_keeps_already_installed(engine):
     with pytest.raises(Refusal) as caught:
         install_plugin(engine, "manufacturing")
     assert caught.value.code == "plugin_installed"
-    assert caught.value.message == "The manufacturing plugin is already installed in these books."
+    assert caught.value.message == "The manufacturing app is already installed in these books."
     assert "next_action" not in caught.value.data

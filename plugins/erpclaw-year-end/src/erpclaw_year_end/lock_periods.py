@@ -172,5 +172,5 @@ CONTRACT = WriteContract(
     "Lock every open accounting period that ends on or before the given day, so nothing more can be posted "
     "into it.",
     LockPeriods, preview=preview_lock, commit=commit_lock, find_by_operation_key=lock_by_key,
-    read_set=read_set_lock, moves_money=False,
+    read_set=read_set_lock, moves_money=False, policy_class="ask",
     no_date_reason={"en": "locking periods posts nothing to the books."})

@@ -21,9 +21,10 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from . import models as m, principals
+from . import approval_scope, models as m, principals
 from .common import Refusal, audit, company_ctx
 from .db import data_root
+from .plugin_text import say
 
 log = logging.getLogger(__name__)
 
@@ -46,19 +47,43 @@ class SecretValue:
     __str__ = __repr__
 
 
+def _plain_str(value) -> str | None:
+    """The true text of a string as an exact str, or None for a non-string.
+
+    str.__str__ bypasses a subclass __str__ override, so a name that reports a
+    false prefix still checks and reaches a backend under its true content.
+    """
+    return str.__str__(value) if isinstance(value, str) else None
+
+
 def _canonical_company(company_id) -> bool:
     try:
-        return isinstance(company_id, str) and str(UUID(company_id)) == company_id
+        return type(company_id) is str and str(UUID(company_id)) == company_id
     except ValueError:
         return False
 
 
 def _item(secret, target) -> str:
+    secret = _plain_str(secret)
+    target = _plain_str(target)
     if secret == "smtp_password" and _canonical_company(target):
         return "erpclaw-v3-smtp-" + target
-    if secret == "model_key" and isinstance(target, str) and target in MODEL_ITEMS:
+    if secret == "model_key" and target is not None and target in MODEL_ITEMS:
         return MODEL_ITEMS[target]
     raise Refusal("That secret or destination does not exist.", "not_found")
+
+
+def _executing_company(app: str) -> str | None:
+    """The company's ID belongs to the live callback, not to copied attribution."""
+    current = approval_scope._running.get(approval_scope._execution())
+    return current.company_id if current is not None and current.name == app else None
+
+
+def _email_company() -> str:
+    company = _plain_str(_executing_company("email"))
+    if not _canonical_company(company):
+        raise Refusal("This consumer may not read that secret.", "forbidden")
+    return company
 
 
 @dataclass(frozen=True)
@@ -78,6 +103,8 @@ def check_manage_secrets(conn, principal_id: str, secret: str, target: str) -> _
     revocation/disable cannot race a write. Model credentials require every
     company's grant, including companies whose setup is still pending.
     """
+    secret = _plain_str(secret)
+    target = _plain_str(target)
     item = _item(secret, target)
     companies = tuple(conn.execute(select(m.company.c.id).order_by(m.company.c.id)).scalars())
     if not companies or (secret == "smtp_password" and target not in companies):
@@ -164,24 +191,58 @@ def remove_secret_in_commit(conn, principal_id: str, secret: str, target: str) -
     item or an unavailable store is not an error: nothing remains to clear. Returns True when the
     store confirmed the deletion.
     """
+    company = _email_company()
+    secret = _plain_str(secret)
+    target = _plain_str(target)
+    principal_id = _plain_str(principal_id)
+    scope = approval_scope._current()
+    if (secret != "smtp_password" or scope is None or scope.conn is not conn
+            or _plain_str(scope.identity.company_id) != target or target != company
+            or not approval_scope.committing(scope.ctx)):
+        raise Refusal(say("plugin_boundary_failed"), "forbidden")
+    from .approvals import approver
+
+    person = approver(scope.ctx)
+    if person is None or _plain_str(person["id"]) != principal_id:
+        raise Refusal(say("plugin_boundary_failed"), "forbidden")
     destination = check_manage_secrets(conn, principal_id, secret, target)
     _audit_change(conn, destination, "remove_secret")
     ok, _ = _store_operation(lambda: _platform_store().delete(destination.item))
     return ok
 
 
-def read_secret(secret: str, target: str, *, consumer: str, _runner=None) -> str | None:
+def read_secret(secret: str, target: str, *, consumer: str, prefer_smtp_environment: bool = False,
+                _runner=None) -> str | None:
     """Consumer-only access, with no cache; saves/removals apply at the next read.
 
     Readers receive canonical destinations from committed engine settings, not
     user input. Company existence and permissions are checked by the mutation
     helpers against books. This accessor never opens books or creates a store.
     """
+    secret = _plain_str(secret)
+    target = _plain_str(target)
+    consumer = _plain_str(consumer)
     item = _item(secret, target)
+    app = approval_scope.running_app()
     if consumer != ("email" if secret == "smtp_password" else "assistant"):
         raise Refusal("This consumer may not read that secret.", "forbidden")
+    if app is not None and (secret != "smtp_password"
+                            or not approval_scope._executing_as("email", company_id=target)):
+        raise Refusal("This consumer may not read that secret.", "forbidden")
+    if secret == "smtp_password" and prefer_smtp_environment:
+        configured = os.environ.get("ERPCLAW_SMTP_PASSWORD_" + target.replace("-", "_"))
+        if configured is not None:
+            return configured
     ok, value = _store_operation(lambda: _platform_store(runner=_runner).read(item))
     return value if ok and isinstance(value, str) else None
+
+
+def read_smtp_password(company_id: str) -> str | None:
+    """Read the saved password for the executing email company."""
+    company = _email_company()
+    if _plain_str(company_id) != company:
+        raise Refusal("This consumer may not read that secret.", "forbidden")
+    return read_secret("smtp_password", company, consumer="email")
 
 
 def check_secret(engine, principal_id: str, secret: str, target: str, probe) -> dict:
@@ -583,3 +644,56 @@ def _platform_store(*, runner=None):
         return _LinuxStore()
     # Secret Service support requires a later reviewed desktop integration.
     return _UnavailableStore()
+
+
+_BINDING_PREFIX = "erpclaw-v3-smtp-binding-"
+_BINDING_KEY_ITEM = _BINDING_PREFIX + "key"
+
+
+def _binding_item(item: str, bound_company: str) -> str:
+    name = _plain_str(item)
+    company = _email_company()
+    if name is None or not name.startswith(_BINDING_PREFIX):
+        raise ValueError("The store item must be an SMTP binding.")
+    if company != bound_company or name not in (_BINDING_PREFIX + company, _BINDING_KEY_ITEM):
+        raise Refusal(say("plugin_boundary_failed"), "forbidden")
+    return name
+
+
+@dataclass(frozen=True, slots=True)
+class _BindingStore:
+    _company: str
+
+    def read(self, item: str) -> str | None:
+        return _platform_store().read(_binding_item(item, self._company))
+
+    def write(self, item: str, value: str) -> None:
+        _platform_store().write(_binding_item(item, self._company), value)
+
+    def delete(self, item: str) -> None:
+        name = _binding_item(item, self._company)
+        if name == _BINDING_KEY_ITEM:
+            raise Refusal(say("plugin_boundary_failed"), "forbidden")
+        _platform_store().delete(name)
+
+
+def binding_store() -> _BindingStore | None:
+    """A handle for the executing email company, or None on a platform without a store.
+
+    The Linux backend checks the configured directory when an item is accessed.
+    """
+    company = _email_company()
+    store = _platform_store()
+    return None if isinstance(store, _UnavailableStore) or store is None else _BindingStore(company)
+
+
+def _sender_binding_store():
+    """The store the mail sender keeps its binding records in, or None without one.
+
+    Inside any app callback this is the company-checked handle of binding_store().
+    Code outside every app callback is the engine's own, as for read_secret.
+    """
+    if approval_scope.running_app() is not None:
+        return binding_store()
+    store = _platform_store()
+    return None if isinstance(store, _UnavailableStore) else store

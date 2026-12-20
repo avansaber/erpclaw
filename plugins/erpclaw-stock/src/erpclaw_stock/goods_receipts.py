@@ -5,6 +5,8 @@ each unit); the bin is not in ERPClaw yet and is left out for now.
 """
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 
 from erpclaw_core import models as m
@@ -139,3 +141,24 @@ def goods_receipts(ctx: Ctx, inp: GoodsReceiptsIn) -> dict:
 
 
 GOODS_RECEIPTS = Service("goods_receipts", "read", GoodsReceiptsIn, GoodsReceiptsOut, goods_receipts)
+
+
+class ReceiptOfVoucherIn(ServiceModel):
+    voucher_id: str
+
+
+class ReceiptOfVoucherOut(ServiceModel):
+    number: str | None
+
+
+def receipt_of_voucher(ctx: Ctx, inp: ReceiptOfVoucherIn) -> dict:
+    """Finds the goods receipt number for a stock voucher id."""
+    if re.search(r"[\x00\ud800-\udfff]", inp.voucher_id):
+        return {"number": None}
+    receipt = t.goods_received.c
+    number = ctx.conn.execute(select(receipt.number).where(
+        receipt.company_id == ctx.company_id, receipt.voucher_id == inp.voucher_id)).scalar_one_or_none()
+    return {"number": number}
+
+
+RECEIPT_OF_VOUCHER = Service("receipt_of_voucher", "read", ReceiptOfVoucherIn, ReceiptOfVoucherOut, receipt_of_voucher)

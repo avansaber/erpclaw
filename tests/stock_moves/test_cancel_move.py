@@ -6,6 +6,8 @@ import pytest
 from erpclaw_core.common import Refusal
 
 import move_books as mb
+from conftest import file_books
+
 
 D = Decimal
 MOVE = {"source": "Main Warehouse", "target": "Leeds", "lines": [{"item": "Widget", "quantity": "30"}]}
@@ -14,6 +16,7 @@ CANCEL = {"document": "MV-2026-00001", "date": mb.TODAY}
 
 @pytest.fixture
 def moved(engine):
+    engine = file_books(engine)
     books = mb.make_books(engine, "cancel move", receipts=[("@item:widget", "100", "12.00")])
     mb.play(books, MOVE)
     return books

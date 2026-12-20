@@ -10,6 +10,8 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
+from conftest import file_books
+
 from erpclaw_core import ledger, models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id, now
 from erpclaw_core.masters import create_party
@@ -20,6 +22,7 @@ EXTRA = [("2100", "Payables", "liability", "payable"), ("3200", "Opening Balance
 
 
 def company(engine, name: str, years=range(2025, 2028)) -> str:
+    engine = file_books(engine)
     cid = create_company(engine, name, years=years)
     seeded = {number: (aname, root, atype) for number, aname, root, atype, _group, _parent in CHART}
     with engine.begin() as conn:
@@ -155,6 +158,7 @@ def test_a_year_with_no_income_or_expense_closes_without_a_posting(engine):
         assert year(ctx_of(conn, name), 2025)["status"] == "closed"
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_closing_one_company_leaves_another_unchanged(engine, co):
     other = company(engine, "Other Co")
     with engine.begin() as conn:
@@ -288,6 +292,7 @@ def test_the_public_post_refuses_the_closing_voucher_type(engine, co, status):
 
 
 @pytest.mark.parametrize("case", ["other_company", "other_year", "not_last_day", "other_voucher"])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_the_private_closing_path_checks_its_target(engine, co, case):
     other = company(engine, "Other Co")
     lock_2025(engine, co)
@@ -387,6 +392,7 @@ def test_an_opening_entry_carries_balance_sheet_balances_only(engine, fresh):
         jp(ctx, date(2025, 1, 1), "1100", "3200", "500.00", voucher=ledger.OPENING)
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_an_opening_receivable_needs_this_companys_customer(engine, fresh):
     other = company(engine, "Other Co")
     with engine.begin() as conn:
@@ -492,6 +498,7 @@ def test_unlock_and_post_against_close(engine, monkeypatch):
             assert ledger.verify_chain(conn, ctx.company_id) is None
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_two_closes_of_one_year_close_it_once(engine, co):
     lock_2025(engine, co)
     results: list[str] = []

@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from . import approvals, integration, ledger, models as m, supplier_payments as payment
 from .common import Ctx, Refusal, audit
-from .contracts import Amount, Preview, Result, Shown
+from .contracts import Amount, ApprovalNeeds, Preview, Result, Shown
 from .money import fmt, quantize, to_decimal
 from .payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
 
@@ -326,7 +326,9 @@ def _preview_plan(ctx: Ctx,plan: ReversalPlan) -> Preview:
                "the bank account in the books, and the supplier is owed it again.")
     for entry in getattr(plan.request, "filled", ()):
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
-    return Preview(sh.card(),"supplier-payment-reversal-v1")
+    # the approval amount: what the reversal reopens, in the books currency
+    reopened=sum((release.functional_amount for release in plan.releases),Decimal(0))
+    return Preview(sh.card(),"supplier-payment-reversal-v1",needs=ApprovalNeeds(amount=reopened))
 
 
 def preview_reversal(ctx,request): return _preview_plan(ctx,plan_reversal(ctx,request))

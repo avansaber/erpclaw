@@ -10,7 +10,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
-from conftest import PG_URL, drop_everything
+from conftest import IS_SQLITE_RUN, PG_URL, drop_everything
 from erpclaw_core import backup as bk, backup_reflect, migrate, models as m, restore_upgrade
 from erpclaw_core.db import OWNER_MARK, READ, books_identity, owner
 from erpclaw_core.grants import TABLE_PRIVILEGES, privilege_differences
@@ -88,6 +88,7 @@ def target():
         admin.dispose()
 
 
+@pytest.mark.postgres_only('migration history')
 def test_migration_chains_on_current_predecessor_and_plugin_install_preserves_one_core_head(engine):
     """Mutation: branch from an older revision or introduce a second core head."""
     scripts = ScriptDirectory.from_config(migrate.config(plugins=False))
@@ -123,7 +124,9 @@ def test_schema_keeps_required_types_company_foreign_key_and_core_owner(engine):
             assert columns[name]["nullable"] is False
             assert table.c[name].nullable is False
             if length is None:
-                assert columns[name]["type"].timezone and table.c[name].type.timezone
+                assert table.c[name].type.timezone
+                if not IS_SQLITE_RUN:  # a reflected file-book type carries no timezone mark
+                    assert columns[name]["type"].timezone
             else:
                 assert columns[name]["type"].length == table.c[name].type.length == length
         assert schema.get_pk_constraint(table.name)["constrained_columns"] == ["company_id", "operation_key"]
@@ -136,12 +139,15 @@ def test_second_live_insert_fails_on_partial_unique_index_but_two_withdrawn_inse
     table = m.hosted_books_consent
     with engine.begin() as conn:
         for key in ("old-one", "old-two"):
-            conn.execute(table.insert().values(**consent(company_id, key, "withdrawn")))
-        conn.execute(table.insert().values(**consent(company_id)))
+            conn.execute(table.insert().values(**consent(company_id, key, "withdrawn", conn=conn)))
+        conn.execute(table.insert().values(**consent(company_id, conn=conn)))
         with pytest.raises(DBAPIError) as raised, conn.begin_nested():
-            conn.execute(table.insert().values(**consent(company_id, "second")))
-        assert raised.value.orig.sqlstate == "23505"
-        assert raised.value.orig.diag.constraint_name == "uq_hosted_books_consent_live"
+            conn.execute(table.insert().values(**consent(company_id, "second", conn=conn)))
+        if IS_SQLITE_RUN:  # file books name the refused columns in the message, not the index in a diag object
+            assert "UNIQUE constraint failed: hosted_books_consent.company_id" in str(raised.value)
+        else:
+            assert raised.value.orig.sqlstate == "23505"
+            assert raised.value.orig.diag.constraint_name == "uq_hosted_books_consent_live"
         assert len(conn.execute(select(table)).all()) == 3
 
 
@@ -152,19 +158,22 @@ def test_invalid_status_company_or_null_insert_is_refused(engine, company_id, ch
     """Mutation: remove the status check, company foreign key, or a NOT NULL constraint."""
     with engine.begin() as conn:
         with pytest.raises(DBAPIError) as raised, conn.begin_nested():
-            conn.execute(m.hosted_books_consent.insert().values(**(consent(company_id) | change)))
-        assert raised.value.orig.sqlstate == state
+            conn.execute(m.hosted_books_consent.insert().values(**(consent(company_id, conn=conn) | change)))
+        if not IS_SQLITE_RUN:  # file books carry no sqlstate; the refusal itself is the check
+            assert raised.value.orig.sqlstate == state
 
 
 def test_lookup_ignores_withdrawn_rows_returns_live_row_and_writes_nothing(engine, company_id):
     """Mutation: fabricate absent consent, treat withdrawn history as live, omit fields, or write during lookup."""
     with engine.begin() as conn:
-        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        if not IS_SQLITE_RUN:  # file books have no read-only transaction to prove the lookup writes nothing
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
     with engine.begin() as conn:
-        conn.execute(m.hosted_books_consent.insert().values(**consent(company_id, "old", "withdrawn")))
+        conn.execute(m.hosted_books_consent.insert().values(**consent(company_id, "old", "withdrawn", conn=conn)))
     with engine.begin() as conn:
-        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        if not IS_SQLITE_RUN:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
     with engine.begin() as conn:
         unverified = consent(company_id, "unverified", conn=conn)
@@ -176,7 +185,8 @@ def test_lookup_ignores_withdrawn_rows_returns_live_row_and_writes_nothing(engin
     with engine.begin() as conn:
         conn.execute(m.hosted_books_consent.insert().values(**row))
     with engine.begin() as conn:
-        conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        if not IS_SQLITE_RUN:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         assert dict(live_consent(conn, company_id, row)) == row
 
 
@@ -187,11 +197,12 @@ def test_lookup_never_returns_another_companys_live_row(engine, company_id):
                                               fiscal_year_start_month=1, created_at=AT))
         conn.execute(m.hosted_books_consent.insert().values(**consent("other", "other-consent", conn=conn)))
         assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None
-        conn.execute(m.hosted_books_consent.insert().values(**consent(company_id)))
+        conn.execute(m.hosted_books_consent.insert().values(**consent(company_id, conn=conn)))
         assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"})["company_id"] == company_id
         assert live_consent(conn, "other", {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"})["operation_key"] == "other-consent"
 
 
+@pytest.mark.postgres_only('roles and grants')
 def test_runtime_grants_allow_only_select_through_the_books_policy(engine, company_id, runtime_login):
     """Mutation: omit the grants policy or grant runtime writes or schema authority."""
     row = consent(company_id)
@@ -223,6 +234,7 @@ def test_runtime_grants_allow_only_select_through_the_books_policy(engine, compa
 
 
 @pytest.mark.parametrize("live", [True, False], ids=["live-and-withdrawn", "only-withdrawn"])
+@pytest.mark.postgres_only('created databases')
 def test_backup_restore_preserves_live_and_withdrawn_rows(engine, company_id, target, tmp_path, live):
     """Mutation: omit consent from backups, alter route evidence, or revive withdrawn history."""
     rows = ([consent(company_id)] if live else []) + [
@@ -256,6 +268,7 @@ def test_backup_restore_preserves_live_and_withdrawn_rows(engine, company_id, ta
         restored.dispose()
 
 
+@pytest.mark.postgres_only('migration history')
 def test_restore_of_predecessor_without_table_never_fabricates_consent(engine, target, tmp_path):
     """Mutation: fail open on a missing table or seed live consent while restoring older books."""
     drop_everything(engine)
@@ -285,7 +298,7 @@ def test_restore_of_predecessor_without_table_never_fabricates_consent(engine, t
 def test_restored_books_with_table_or_live_row_removed_have_no_consent(engine, company_id):
     """Mutation: cache live consent after its row or table disappears."""
     with engine.begin() as conn:
-        conn.execute(m.hosted_books_consent.insert().values(**consent(company_id)))
+        conn.execute(m.hosted_books_consent.insert().values(**consent(company_id, conn=conn)))
         assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is not None
         conn.execute(m.hosted_books_consent.delete())
         assert live_consent(conn, company_id, {"profile_name": "muse", "provider": "muse", "model_id": "muse-spark-1.3-contributor", "endpoint_host": "muse.test"}) is None

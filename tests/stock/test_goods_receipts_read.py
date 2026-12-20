@@ -18,13 +18,23 @@ from service_plugins import install  # tests/ is on the path
 from stock_fixtures import Books, consumer as stockuser
 from test_goods_in_pair import DAY, case, verify
 from test_return_out import FIRST, SUPPLIER, add_supplier, goods_receipt, sendback
+from conftest import file_books
+
+from erpclaw_core.db import create_all
+from erpclaw_core.setup import create_company
+
+
 
 
 @pytest.fixture
 def books(engine, monkeypatch):
+    engine = file_books(engine)
+    create_all(engine)
+    _case = case(name="goods receipts", items={"@item:wire": {"method": "moving_average"},
+                                                             "@item:bolt": {"method": "moving_average"}})
+    create_company(engine, f"Stock fixture {_case['name']}", _case["books"]["currency"])
     install(monkeypatch, engine, receiver.plugin(), stockuser())
-    books = Books(engine, case(name="goods receipts", items={"@item:wire": {"method": "moving_average"},
-                                                             "@item:bolt": {"method": "moving_average"}}))
+    books = Books(engine, _case)
     add_supplier(books)
     return books
 

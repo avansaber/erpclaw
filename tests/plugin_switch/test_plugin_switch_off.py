@@ -79,7 +79,7 @@ def test_switch_off_unused_plugin_then_on(books):
     assert "complete_manufacturing" in _tool_names(books, owner) or any(
         REGISTRY.contract_plugin.get(n) == "manufacturing" for n in _tool_names(books, owner))
     posted = _approve(books, owner, "switch_off_plugin", {"plugin": "manufacturing"})
-    assert posted["text"] == "Manufacturing is off.", posted
+    assert posted["text"] == "The Manufacturing app is off.", posted
     assert posted["data"] == {"plugin": "manufacturing", "status": "off"}, posted
     assert _status(books, "manufacturing") == "disabled"
     listed = door.act(books, "list_plugins", {}, owner)
@@ -88,7 +88,7 @@ def test_switch_off_unused_plugin_then_on(books):
     assert not any(REGISTRY.contract_plugin.get(n) == "manufacturing" for n in _tool_names(books, owner))
     assert "switch_off_plugin" in _tool_names(books, owner)
     posted = _approve(books, owner, "switch_on_plugin", {"plugin": "manufacturing"})
-    assert posted["text"] == "Manufacturing is on.", posted
+    assert posted["text"] == "The Manufacturing app is on.", posted
     assert _status(books, "manufacturing") == "installed"
 
 
@@ -141,7 +141,7 @@ def test_switch_off_counts_open_work(books):
     assert "submit_invoice" in shown and "cancel_invoice" in shown, shown
     posted = door.approve(books, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
-    assert posted["text"] == "Sales is off."
+    assert posted["text"] == "The Sales app is off."
     assert _status(books, "sales") == "disabled"
 
 

@@ -76,9 +76,10 @@ def test_same_bytes_refuse_as_the_first_batch(engine):
 def test_same_bytes_refuse_as_another_kind(engine):
     tables = movein_tables(engine)
     _record(engine, tables, _held(engine), kind="customers")
+    held = _held(engine, "same.csv", DATA_A)
     with engine.connect() as conn:
         with pytest.raises(Refusal) as caught:
-            batches.check_new_file(company_ctx(conn), _held(engine, "same.csv", DATA_A))
+            batches.check_new_file(company_ctx(conn), held)
     assert caught.value.code == "file_already_imported"
     assert str(caught.value) == "same.csv was already imported as batch 1."
 
@@ -86,8 +87,9 @@ def test_same_bytes_refuse_as_another_kind(engine):
 def test_new_bytes_pass_the_dedup(engine):
     tables = movein_tables(engine)
     _record(engine, tables, _held(engine, "a.csv", DATA_A))
+    held = _held(engine, "b.csv", DATA_B)
     with engine.connect() as conn:
-        batches.check_new_file(company_ctx(conn), _held(engine, "b.csv", DATA_B))
+        batches.check_new_file(company_ctx(conn), held)
 
 
 def test_totals_are_stored_as_plain_text(engine):
@@ -115,8 +117,9 @@ def test_totals_are_stored_as_plain_text(engine):
 
 def test_chart_mode_is_stored(engine):
     tables = movein_tables(engine)
+    held = _held(engine, "chart.csv", DATA_A)
     with engine.begin() as conn:
-        batches.record(company_ctx(conn), "chart", _held(engine, "chart.csv", DATA_A), "spreadsheet",
+        batches.record(company_ctx(conn), "chart", held, "spreadsheet",
                        None, [{"row_no": 2, "local_kind": "account", "label": "1500 Equipment"}],
                        mode="add")
     with engine.connect() as conn:

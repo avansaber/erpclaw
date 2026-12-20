@@ -141,6 +141,7 @@ def at_status(engine, status):
 
 # --- no upsert back to draft -----------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("database triggers")
 def test_postgresql_on_conflict_cannot_move_a_submitted_invoice_back_to_draft(engine):
     inv, _ = submitted(engine)
     cols = [c.name for c in t.invoice.columns]
@@ -153,6 +154,7 @@ def test_postgresql_on_conflict_cannot_move_a_submitted_invoice_back_to_draft(en
 # --- status only forward, fixed columns once submitted --------------------------------------------------------
 
 @pytest.mark.parametrize("old", STATUSES)
+@pytest.mark.postgres_only("database triggers")
 def test_every_status_transition_the_rule_refuses_is_refused(engine, old):
     """Each pair the table refuses is refused by the transition rule itself, whatever the amount (the rule is checked
     first): no return to draft, nothing out of cancelled, no cancelling once money stood on it."""
@@ -164,6 +166,7 @@ def test_every_status_transition_the_rule_refuses_is_refused(engine, old):
                 {"s": new, "i": iid}, match="status only moves forward")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_admitted_moves_happen_only_with_the_rows_that_justify_them(engine):
     """paid and partly paid go back only when a payment is reversed; a raw move without that is refused by the
     amount rule; submitted to cancelled only with the posting reversed."""
@@ -188,6 +191,7 @@ def test_the_admitted_moves_happen_only_with_the_rows_that_justify_them(engine):
     ("due_date", "'2026-12-31'"), ("total", "'11.00'"), ("operation_key", "'k'"), ("submit_operation_key", "'k'"),
     ("created_at", "'2026-10-01 00:00:00+00:00'"), ("currency", "'EUR'"),
 ])
+@pytest.mark.postgres_only("database triggers")
 def test_a_fixed_column_changes_on_a_draft_but_not_once_submitted(engine, column, value):
     sql = f"UPDATE sales_invoice SET {column} = {value} WHERE id = :i"
     if column != "currency":  # a draft's currency is bound to its lines' by the composite key
@@ -196,6 +200,7 @@ def test_a_fixed_column_changes_on_a_draft_but_not_once_submitted(engine, column
         refused(engine, sql, {"i": at_status(engine, status)}, match="refused")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_status_outstanding_and_the_cancel_key_change_only_with_the_rows_behind_them(engine):
     iid = at_status(engine, "submitted")
     refused(engine, "UPDATE sales_invoice SET outstanding = '4.00', status = 'partly_paid' WHERE id = :i", {"i": iid},
@@ -206,6 +211,7 @@ def test_status_outstanding_and_the_cancel_key_change_only_with_the_rows_behind_
             match="refused")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_the_back_to_draft_sequence_cannot_start_and_ids_never_change(engine):
     """The sequence: back to draft, add a line, submitted again with the stale posting."""
     inv, lines = submitted(engine)
@@ -215,6 +221,7 @@ def test_the_back_to_draft_sequence_cannot_start_and_ids_never_change(engine):
     assert _invoice(engine, inv["operation_key"]) == (inv, lines)
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_payment_only_moves_forward_and_keeps_its_columns(engine):
     with engine.connect() as conn:
         pid = conn.execute(text("SELECT id FROM sales_payment LIMIT 1")).scalar_one()
@@ -235,6 +242,7 @@ def test_a_payment_only_moves_forward_and_keeps_its_columns(engine):
     refused(engine, "UPDATE sales_payment SET status = 'submitted' WHERE id = :i", {"i": pid}, match="forward")
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_an_invoice_is_inserted_only_as_a_draft(engine):
     with engine.connect() as conn:
         cid, party, _ = _company(conn)
@@ -244,6 +252,7 @@ def test_an_invoice_is_inserted_only_as_a_draft(engine):
                 raw_draft(conn, cid, party, status=status)
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_deletes_are_refused_except_a_bare_draft(engine):
     iid = at_status(engine, "submitted")
     refused(engine, "DELETE FROM sales_invoice WHERE id = :i", {"i": iid}, match="only a draft")
@@ -257,12 +266,14 @@ def test_deletes_are_refused_except_a_bare_draft(engine):
 
 
 @pytest.mark.parametrize("table", ["sales_invoice", "sales_invoice_line", "sales_payment", "sales_payment_allocation"])
+@pytest.mark.postgres_only("database triggers")
 def test_postgresql_truncate_is_refused(engine, table):
     refused(engine, f"TRUNCATE {table} CASCADE", match="refused")
 
 
 # --- lines fixed once submitted -------------------------------------------------------------------------------
 
+@pytest.mark.postgres_only("database triggers")
 def test_a_line_goes_into_a_draft_and_never_into_a_submitted_invoice(engine):
     d, _ = draft(engine)
     with engine.connect() as conn:
@@ -281,6 +292,7 @@ def test_a_line_goes_into_a_draft_and_never_into_a_submitted_invoice(engine):
     assert _invoice(engine, inv["operation_key"]) == (inv, lines)
 
 
+@pytest.mark.postgres_only("database triggers")
 def test_postgresql_a_line_insert_waits_for_a_submission_then_is_refused(engine):
     """Ordered by locks, not sleeps: the submitter holds the draft's row; the line insert's FOR SHARE waits
     (seen in pg_locks), then sees the invoice submitted and is refused."""
@@ -338,6 +350,7 @@ def two(engine):
     return {"c1": c1, "p1": p1, "i1": i1, "c2": c2, "p2": p2, "i2": i2, "d2": d2}
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_cross_company_references_are_refused_by_the_database(engine, two):
     k = two
     with pytest.raises(DBAPIError):  # an invoice with another company's customer
@@ -365,6 +378,7 @@ def test_cross_company_references_are_refused_by_the_database(engine, two):
            {"c": k["c1"], "i": d1, "item": k["i1"]})  # the keys themselves work
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_numbers_are_per_company_and_unique_within_one(engine, two):
     with engine.begin() as conn:
         ctx2 = company_ctx(conn, company_name="Other Co")
@@ -381,6 +395,7 @@ def test_numbers_are_per_company_and_unique_within_one(engine, two):
             raw_draft(conn, two["c1"], two["p1"], number=taken)
 
 
+@pytest.mark.postgres_only("row locks")
 def test_two_invoices_submitted_at_once_get_distinct_consecutive_numbers(engine):
     out, errors = [], []
 
@@ -405,6 +420,7 @@ SCALE = {"JPY": ("100", "100.0"), "USD": ("100.00", "100.0"), "KWD": ("100.000",
 
 
 @pytest.mark.parametrize("currency", sorted(SCALE))
+@pytest.mark.postgres_only("database checks")
 def test_amounts_rates_and_quantities_are_refused_unless_exact_and_canonical(engine, currency):
     good, wrong_scale = SCALE[currency]
     neg = "-" + good
@@ -498,6 +514,7 @@ def test_the_submit_card_is_refused_for_a_non_draft_and_a_draft_in_a_locked_peri
         approvals.propose(engine, REGISTRY.contracts["submit_invoice"], {"invoice": d["number"]})
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_another_companys_draft_cannot_be_submitted(engine, two):
     """A card refuses books with two companies today (it asks which one), so this is shown at the
     contract's preview, which the card calls, with each company's context."""

@@ -2,7 +2,7 @@
 
 US chart of accounts as data, a short explicit list of state sales-tax rates
 as data, and idempotent seed functions that apply both to fresh US books. No
-new actions, no new tables, no card surfaces. The USA plugin replaces the base
+separate chart import is needed. The USA app replaces the base
 chart for US books, keeping our numbers where they match.
 
 Generation date: 2026-11-17.
@@ -12,13 +12,17 @@ Generation date: 2026-11-17.
 No published table of US sales tax by place is taken as truth: the pack holds
 named rates only, each marked until hand-checked.
 
-- `data/usa_chart.json`: 54 leaf rows under 6 kept groups (1000 Assets, 2000
+- `data/usa_chart.json`: 62 leaf rows under 6 kept groups (1000 Assets, 2000
   Liabilities, 3000 Equity, 4000 Income, 5000 Cost of Goods Sold, 6000
-  Expenses; total about 60 accounts), adapted from an open US chart of
+  Expenses; 68 accounts with the groups), adapted from an open US chart of
   accounts; its source and licence are listed in `THIRD_PARTY_NOTICES.md` at
   the repository root. Our numbers kept where they match: 1100 Bank, 1200
   Accounts Receivable, 2100 Accounts Payable, 4100 Sales. Account types with
   no ERPClaw use are dropped (Stock Delivered But Not Billed and the like).
+  Of the 62 rows, 4 fill standard categories the others lacked (3130 Owner's
+  Capital, 3220 Owner's Draws, 6850 Interest Expense, 6860 Income Tax
+  Expense), and the contra accounts carry their own side (1210, 1490, 3210,
+  3220, 4120 and 4130; 1490 and 4130 also their roles).
 - `data/usa_rates.json`: 10 explicit named rates (4%, 5%, 6%, 6.625%,
   6.875%, 7%, Ohio 5.75, California 7.25, Texas 6.25 and "US ST 0%"), not a
   state table and no city data.
@@ -56,7 +60,7 @@ postings:
 
 1. `apply_usa_chart(ctx)`: refused when any posting exists. Deletes the base
    chart's leaf accounts only (keeps the 6 groups 1000-6000 and any tax
-   liability accounts already seeded), then inserts the 54 US leaf rows with
+   liability accounts already seeded), then inserts the 62 US leaf rows with
    fixed numbers via `accounts.create_account`. Returns
    `{"accounts": <count>}`. A second run replaces the same rows and returns
    the same count.

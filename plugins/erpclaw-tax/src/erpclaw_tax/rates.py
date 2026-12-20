@@ -7,8 +7,6 @@ so posted lines keep their meaning. Nothing here posts to the books.
 """
 from __future__ import annotations
 
-import hashlib
-import importlib
 import json
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -21,9 +19,10 @@ from sqlalchemy import select
 from erpclaw_core import accounts
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.masters import _match, customer_label, find_customer
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.masters import customer_label, find_customer, match
 
+from . import tables_lines as lt
 from . import tables_rates as t
 
 ACCOUNT_PREFIX = "Tax payable \u2014 "
@@ -38,10 +37,6 @@ def _no_float(v):
 
 
 Exact = Annotated[Decimal, BeforeValidator(_no_float)]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _rate_text(v: Decimal) -> str:
@@ -112,25 +107,9 @@ def _committed(ctx: Ctx, key: str) -> Result | None:
     return Result(r.get("text") or "", r.get("data") or {})
 
 
-def _tax_line_table():
-    """The tax_line table, or None when its module is missing (its import then fails)."""
-    from erpclaw_core.db import metadata
-
-    table = metadata.tables.get("tax_line")
-    if table is not None:
-        return table
-    try:  # tables_lines arrives with tax_line; a runtime import, so nothing static binds it before then
-        importlib.import_module(".tables_lines", __package__)
-    except ImportError:
-        return None
-    return metadata.tables.get("tax_line")
-
-
 def _tax_in_use(ctx: Ctx, version_ids: list[str]) -> bool:
     """Whether any version has unposted usage: a tax_line row whose voucher has no core posting."""
-    table = _tax_line_table()
-    if table is None:
-        return False
+    table = lt.tax_line
     lines = ctx.conn.execute(select(table.c.voucher_type, table.c.voucher_id).where(
         table.c.company_id == ctx.company_id, table.c.tax_rate_id.in_(version_ids))).all()
     for voucher_type, voucher_id in lines:
@@ -194,7 +173,7 @@ def preview_add_tax_rate(ctx: Ctx, inp: AddTaxRate) -> Preview:
     sh.line("Account", f"Creates {ACCOUNT_PREFIX}{inp.name} under 2000")
     sh.book("Nothing posts to the books. The rate is stored for future lines.")
     sh.title("Add a tax rate")
-    return Preview(sh.card(), _token("add", inp.name, inp.kind, plan["type"], plan["rate"], plan["fixed"],
+    return Preview(sh.card(), state_token("add", inp.name, inp.kind, plan["type"], plan["rate"], plan["fixed"],
                                      inp.price_included, inp.start, inp.end))
 
 
@@ -263,7 +242,7 @@ class ChangePlan:
 
 def _plan_change(ctx: Ctx, inp: ChangeTaxRate) -> ChangePlan:
     rows = _company_rates(ctx)
-    matched = _match(_latest_versions(rows), inp.tax, "tax")
+    matched = match(_latest_versions(rows), inp.tax, "tax")
     versions = sorted([r for r in rows if r["name"].casefold() == matched["name"].casefold()], key=_start_key)
     current = versions[-1]
     if inp.rate is not None and inp.fixed is not None:
@@ -324,7 +303,7 @@ def preview_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate) -> Preview:
         sh.line("Status", status_now)
     sh.book("Nothing posts to the books.")
     sh.title("Change a tax rate")
-    return Preview(sh.card(), _token("change", current["id"], current["name"], current["type"], current["rate"],
+    return Preview(sh.card(), state_token("change", current["id"], current["name"], current["type"], current["rate"],
                                      current["fixed_amount"], current["start_date"], current["end_date"],
                                      current["active"], inp.name, plan.new_type, plan.new_rate, plan.new_fixed,
                                      inp.start, inp.end, inp.active))
@@ -379,12 +358,11 @@ def commit_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate, key: str) -> Result:
 def read_set_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate) -> list[tuple[str, str]]:
     plan = _plan_change(ctx, inp)
     out = [("company", ctx.company_id), *(("tax_rate", v["id"]) for v in plan.versions)]
-    table = _tax_line_table()
-    if table is not None:
-        ids = ctx.conn.execute(select(table.c.id).where(
-            table.c.company_id == ctx.company_id,
-            table.c.tax_rate_id.in_([v["id"] for v in plan.versions]))).scalars().all()
-        out += [("tax_line", i) for i in ids]
+    table = lt.tax_line
+    ids = ctx.conn.execute(select(table.c.id).where(
+        table.c.company_id == ctx.company_id,
+        table.c.tax_rate_id.in_([v["id"] for v in plan.versions]))).scalars()
+    out += [("tax_line", i) for i in ids]
     return out
 
 
@@ -431,7 +409,7 @@ def preview_set_customer_tax_exempt(ctx: Ctx, inp: SetCustomerTaxExempt) -> Prev
     sh.line("Exempt", "exempt" if inp.exempt else "not exempt")
     sh.book("Nothing posts to the books.")
     sh.title("Set a customer's tax exemption")
-    return Preview(sh.card(), _token("exempt", cust["id"], inp.exempt))
+    return Preview(sh.card(), state_token("exempt", cust["id"], inp.exempt))
 
 
 def commit_set_customer_tax_exempt(ctx: Ctx, inp: SetCustomerTaxExempt, key: str) -> Result:
@@ -475,14 +453,14 @@ CONTRACTS = [
         "add_tax_rate", "tax", "write",
         "Add a tax rate with its name, kind, percent or fixed amount, and validity dates.", AddTaxRate,
         preview=preview_add_tax_rate, commit=commit_add_tax_rate, find_by_operation_key=_committed,
-        read_set=read_set_add_tax_rate, moves_money=False,
+        read_set=read_set_add_tax_rate, moves_money=False, policy_class="ask",
         no_date_reason={"en": "storing a tax rate posts nothing."}),
     WriteContract(
         "change_tax_rate", "tax", "write",
         "Change a tax rate: rename it, set a new rate from a future date, change its end date, "
         "or switch it off.", ChangeTaxRate,
         preview=preview_change_tax_rate, commit=commit_change_tax_rate, find_by_operation_key=_committed,
-        read_set=read_set_change_tax_rate, moves_money=False,
+        read_set=read_set_change_tax_rate, moves_money=False, policy_class="ask",
         no_date_reason={"en": "changing a tax rate posts nothing."}),
     Contract("list_tax_rates", "tax", "read",
              "List the tax rates with their kind, account and checked state.", ListTaxRates,
@@ -492,5 +470,5 @@ CONTRACTS = [
         "Mark a customer exempt from tax, or clear the exemption.",
         SetCustomerTaxExempt, preview=preview_set_customer_tax_exempt, commit=commit_set_customer_tax_exempt,
         find_by_operation_key=_committed, read_set=read_set_set_customer_tax_exempt, moves_money=False,
-        no_date_reason={"en": "marking a customer exempt posts nothing."}),
+        policy_class="ask", no_date_reason={"en": "marking a customer exempt posts nothing."}),
 ]

@@ -29,7 +29,7 @@ def _build():
         services=[ServiceDecl(name=service.name, effect=service.effect) for service in services],
         uses=declared.get("uses", []), tool_areas=declared.get("tool_areas", {}),
         rights=declared.get("rights", {}), approval_amounts=declared.get("approval_amounts", []),
-        plugin_contract="plugin/5", tier="default", upload_types=["text/csv"],
+        plugin_contract="plugin/6", tier="default", upload_types=["text/csv"],
         areas=[AreaDecl(
             key="move_in",
             words=("moving in from another system: customers, suppliers, items, open invoices and bills, "

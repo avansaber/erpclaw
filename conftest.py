@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,29 @@ def redact(text: str) -> str:
     text = _KEYWORD.sub(r"\1***", text)
     password = _server_password()
     return text.replace(password, "***") if password else text
+
+
+def pytest_addoption(parser):
+    if not (Path(__file__).resolve().parent / "tests" / "core_set.txt").is_file():
+        return  # no list in this copy of the code, so no option
+    parser.addoption(
+        "--core",
+        action="store_true",
+        help="run only the tests listed in tests/core_set.txt",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    if not config.getoption("--core", default=False):
+        return
+    wanted = {
+        line.strip()
+        for line in (config.rootpath / "tests" / "core_set.txt").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    }
+    items[:] = [
+        item for item in items if item.nodeid in wanted or item.nodeid.split("[", 1)[0] in wanted
+    ]
 
 
 @pytest.hookimpl(wrapper=True)

@@ -35,12 +35,16 @@ def _sanitize(text: str) -> str:
 
 
 def _run(*, name: str, code_only: bool, token_only: bool, owner_url: str) -> int:
-    from erpclaw_core import administration, db, door, plugins
+    from erpclaw_core import administration, db, dialect, door, plugins
     from erpclaw_core.common import Refusal
 
     plugins.load_plugins()
     engine = db.make_engine(owner_url)
     try:
+        if dialect.second_person(engine, name):
+            # The one-person rule on SQLite. No secret is printed.
+            print(dialect.SINGLE_PERSON_MESSAGE, file=sys.stderr)
+            return 1
         try:
             door.person(engine, name)
         except Refusal as exc:
@@ -67,6 +71,13 @@ def main(argv: list[str] | None = None) -> int:
     """Make the secrets and print them; return the exit code."""
     args = build_parser().parse_args(argv)
     owner_url = os.environ.get("ERPCLAW_OWNER_DATABASE_URL")
+    if not owner_url:
+        # On SQLite the one file URL stands for every variable.
+        from erpclaw_core import dialect
+
+        runtime_url = os.environ.get("ERPCLAW_DATABASE_URL") or ""
+        if dialect.is_sqlite_url(runtime_url):
+            owner_url = runtime_url
     if not owner_url:
         print(MISSING_OWNER_URL, file=sys.stderr)
         return 2

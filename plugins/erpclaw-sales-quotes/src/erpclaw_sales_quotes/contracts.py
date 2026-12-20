@@ -1,21 +1,20 @@
-"""Sales quotes contracts: create, change and list a quote, plus the two services a conversion goes
-through (`get_estimate` reads, `mark_ordered` flips inside the caller's commit)."""
+"""Sales quotes tools and services for making and converting estimates."""
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
+import json
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field, WithJsonSchema
+from pydantic import AfterValidator, BeforeValidator, Field, WithJsonSchema
 from sqlalchemy import select
 
-from erpclaw_core import ledger
+from erpclaw_core import approvals, dialect, ledger
 from erpclaw_core import models as m
-from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract
+from erpclaw_core.common import Ctx, Refusal, audit
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract, state_token
 from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
@@ -31,18 +30,19 @@ def _no_float(v):
     return v
 
 
+def _storage_scale(value: Decimal) -> Decimal:
+    # The field already checks the significant places. Drop excess trailing zeros for storage.
+    return value.quantize(Decimal("0.0001")) if value.as_tuple().exponent < -4 else value
+
+
 # A quantity as the owner said it: exact, at most four places. Above zero is the service's rule
 # (bad_quantity), not the model's shape, so the refusal carries the item it is about.
 Quantity = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, decimal_places=4),
-                     WithJsonSchema({"type": "number"})]
+                     AfterValidator(_storage_scale), WithJsonSchema({"type": "number"})]
 
 # A stated unit rate, as create_invoice lines take it: above zero, at most four places.
 Rate = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
-                 WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+                 AfterValidator(_storage_scale), WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -91,15 +91,29 @@ def _resolve_create(ctx: Ctx, inp: CreateEstimate) -> CreatePlan:
     """Everything the quote will store, worked out from the books: the card shows it, the read set names
     its rows and the commit writes it again under its locks (so a change refuses or supersedes the card)."""
     cust = find_customer(ctx, inp.customer)
-    lines = []
-    for n, li in enumerate(inp.items):
-        item = find_item(ctx, li.item)
+    items = []
+    for n, line in enumerate(inp.items):
+        item = find_item(ctx, line.item)
         item_allows(ctx, item, "sell", field=f"items.{n}.item")
-        lines.append((item, li.quantity))
-    priced, total = s.price_lines(ctx, lines, rates=[li.rate for li in inp.items])
-    till = s.resolve_validity(ctx.today, ctx.today, inp.valid_days, inp.valid_till,
-                              ctx.today + timedelta(days=s.DEFAULT_VALID_DAYS))
-    return CreatePlan(cust, priced, total, till)
+        items.append(item)
+    return _estimate_plan(ctx, cust, items, inp.items, inp.valid_days, inp.valid_till)
+
+
+def _estimate_plan(ctx, customer, items, inputs, valid_days, valid_till) -> CreatePlan:
+    lines = [(item, line.quantity) for item, line in zip(items, inputs, strict=True)]
+    priced, total = _price_estimate_lines(ctx, lines, [line.rate for line in inputs])
+    until = s.resolve_validity(ctx.today, ctx.today, valid_days, valid_till,
+                               ctx.today + timedelta(days=s.DEFAULT_VALID_DAYS))
+    return CreatePlan(customer, priced, total, until)
+
+
+def _price_estimate_lines(ctx, lines, rates):
+    priced, total = s.price_lines(ctx, lines, rates=rates)
+    for index, line in enumerate(priced):
+        if line.amount <= 0:
+            raise Refusal(f"The amount for {line.item['name']} must be more than zero in {ctx.currency}.",
+                          "bad_amount", field=f"items.{index}.quantity")
+    return priced, total
 
 
 def preview_create(ctx: Ctx, inp: CreateEstimate) -> Preview:
@@ -119,7 +133,7 @@ def preview_create(ctx: Ctx, inp: CreateEstimate) -> Preview:
                   f"{iso}: you did not send valid_days or valid_till, so {s.DEFAULT_VALID_DAYS} days is used.")
     sh.book("Nothing is posted.")
     sh.title("Create an estimate")
-    token = _token(plan.customer["id"], ctx.today, plan.valid_till,
+    token = state_token(plan.customer["id"], ctx.today, plan.valid_till,
                    *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
     return Preview(sh.card(), token)
 
@@ -197,7 +211,7 @@ def _resolve_change(ctx: Ctx, inp: ChangeEstimate) -> ChangePlan:
             item = find_item(ctx, li.item)
             item_allows(ctx, item, "sell", field=f"items.{n}.item")
             lines.append((item, li.quantity))
-        priced, total = s.price_lines(ctx, lines, rates=[li.rate for li in inp.items])
+        priced, total = _price_estimate_lines(ctx, lines, [li.rate for li in inp.items])
     else:
         total = est["total"]
     till = s.resolve_validity(ctx.today, ctx.today, inp.valid_days, inp.valid_till, est["valid_till"])
@@ -225,7 +239,7 @@ def preview_change(ctx: Ctx, inp: ChangeEstimate) -> Preview:
         sh.line("Notes", inp.notes)
     sh.book("Nothing is posted.")
     sh.title(f"Change estimate {est['number']}")
-    token = _token(est["id"], est["status"], est["total"], est["valid_till"], plan.customer["id"],
+    token = state_token(est["id"], est["status"], est["total"], est["valid_till"], plan.customer["id"],
                    plan.valid_till, plan.status, *covered)
     return Preview(sh.card(), token)
 
@@ -334,13 +348,13 @@ CREATE_ESTIMATE = WriteContract(
     "Quote a customer for items, valid for a time. "
     "Do not ask for confirmation yourself.", CreateEstimate,
     preview=preview_create, commit=commit_create, find_by_operation_key=create_by_key,
-    read_set=read_set_create, amounts=("total",), moves_money=False,
+    read_set=read_set_create, amounts=("total",), moves_money=False, policy_class="routine",
     no_date_reason={"en": "Quotes are priced and dated today."})
 CHANGE_ESTIMATE = WriteContract(
     "change_estimate", "sales_quotes", "write",
     "Change an open quote by its number.", ChangeEstimate,
     preview=preview_change, commit=commit_change, find_by_operation_key=change_by_key,
-    read_set=read_set_change, amounts=("total",), moves_money=False,
+    read_set=read_set_change, amounts=("total",), moves_money=False, policy_class="routine",
     no_date_reason={"en": "Quotes are priced and dated today."})
 LIST_ESTIMATES = Contract(
     "list_estimates", "sales_quotes", "read",
@@ -393,8 +407,110 @@ CONTRACTS = [CREATE_ESTIMATE, CHANGE_ESTIMATE, LIST_ESTIMATES, GET_ESTIMATE_READ
 
 # ---------- services ----------
 
+class EstimateItemById(ServiceModel):
+    item_id: str = Field(min_length=1, max_length=36)
+    quantity: Quantity
+    rate: Rate | None = None
+
+
+class PreviewMakeEstimateIn(ServiceModel):
+    customer_id: str = Field(min_length=1, max_length=36)
+    items: list[EstimateItemById] = Field(min_length=1, max_length=20)
+    valid_days: int | None = Field(default=None, ge=1, le=365)
+    valid_till: dt.date | None = None
+
+
+class MakeEstimateIn(PreviewMakeEstimateIn):
+    operation_key: str = Field(min_length=1, max_length=36)
+
+
+class PricedEstimateLine(ServiceModel):
+    item_id: str
+    item: str
+    quantity: str
+    rate: str
+    amount: str
+
+
+class PreviewMakeEstimateOut(ServiceModel):
+    customer_id: str
+    customer: str
+    lines: list[PricedEstimateLine]
+    total: str
+    posting_date: str
+    valid_till: str
+
+
+class MakeEstimateOut(ServiceModel):
+    id: str
+    number: str
+    total: str
+    valid_till: str
+
+
+def _plan_by_id(ctx: Ctx, inp: PreviewMakeEstimateIn) -> CreatePlan:
+    customer = ctx.conn.execute(select(m.party).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == inp.customer_id, m.party.c.kind == "customer"
+    )).mappings().first()
+    if customer is None:
+        raise Refusal("That customer is no longer in these books.", "customer_unknown")
+    found = {row["id"]: dict(row) for row in ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id, m.item.c.id.in_([line.item_id for line in inp.items])
+    )).mappings()}
+    items = []
+    for line in inp.items:
+        item = found.get(line.item_id)
+        if item is None:
+            raise Refusal("That item is no longer in these books.", "item_unknown")
+        item_allows(ctx, item, "sell")
+        items.append(item)
+    return _estimate_plan(ctx, dict(customer), items, inp.items, inp.valid_days, inp.valid_till)
+
+
+def preview_make_estimate(ctx: Ctx, inp: PreviewMakeEstimateIn) -> dict:
+    """Price and date an estimate from books IDs without saving it."""
+    plan = _plan_by_id(ctx, inp)
+    return {"customer_id": plan.customer["id"], "customer": plan.customer["name"],
+            "lines": [{"item_id": line.item["id"], "item": line.item["name"], "quantity": format(line.quantity, "f"),
+                       "rate": format(line.rate, "f"), "amount": format(line.amount, "f")}
+                      for line in plan.priced],
+            "total": str(plan.total), "posting_date": ctx.today.isoformat(), "valid_till": plan.valid_till.isoformat()}
+
+
+def make_estimate(ctx: Ctx, inp: MakeEstimateIn) -> dict:
+    """Save an open estimate under the approved caller's key."""
+    approval_id = approvals.committing(ctx)
+    approved_key = ctx.conn.scalar(select(m.approval.c.operation_key).where(
+        m.approval.c.id == approval_id, m.approval.c.company_id == ctx.company_id)) if approval_id else None
+    if approved_key != inp.operation_key:
+        raise Refusal("Making an estimate needs the operation key of the approved card.", "not_approved")
+    previous = ctx.conn.execute(select(t.estimate).where(
+        t.estimate.c.company_id == ctx.company_id, t.estimate.c.operation_key == inp.operation_key
+    )).mappings().first()
+    if previous is not None:
+        return {"id": previous["id"], "number": previous["number"], "total": str(previous["total"]),
+                "valid_till": previous["valid_till"].isoformat()}
+    # Editing an open quote replaces its row's last writer key. The service's creation result
+    # remains in the audit log so a repeat cannot make a second quote after that edit.
+    log = m.audit_log
+    stored = ctx.conn.scalar(select(log.c.detail).where(
+        log.c.company_id == ctx.company_id, log.c.action == "make_estimate",
+        dialect.json_text_is(ctx, log.c.detail, "operation_key", inp.operation_key)))
+    if stored is not None:
+        return json.loads(stored)["result"]
+    plan = _plan_by_id(ctx, inp)
+    quote = s.create_estimate(ctx, plan.customer, plan.priced, plan.total, ctx.today, plan.valid_till, inp.operation_key)
+    result = {"id": quote["id"], "number": quote["number"], "total": str(quote["total"]),
+              "valid_till": plan.valid_till.isoformat()}
+    audit(ctx, "make_estimate", "sales_estimate", quote["id"],
+          detail={"operation_key": inp.operation_key, "result": result})
+    return result
+
+
 class GetEstimateIn(ServiceModel):
     estimate_id: str = Field(description="The quote number (e.g. EST-2026-00001).")
+    by_row_id: bool = Field(default=False, description="True only for code that holds the quote's internal row id "
+                                                       "and sends it in `estimate_id`, never for the owner's words.")
 
 
 class EstimateLineOut(ServiceModel):
@@ -437,8 +553,12 @@ class MarkOrderedOut(ServiceModel):
 
 
 def get_estimate(ctx: Ctx, inp: GetEstimateIn) -> dict:
-    """The quote plus its lines as plain data, for conversion."""
-    return s.get_estimate_data(ctx, s.find_estimate(ctx, inp.estimate_id))
+    """The quote plus its lines as plain data, for conversion. The words resolve by number only; an internal
+    id resolves only for a caller that says it sends one (`by_row_id`: a stored deposit or file row holds it)."""
+    est = s.find_estimate_by_id(ctx, inp.estimate_id) if inp.by_row_id else None
+    if est is None:
+        est = s.find_estimate(ctx, inp.estimate_id)
+    return s.get_estimate_data(ctx, est)
 
 
 def mark_ordered(ctx: Ctx, inp: MarkOrderedIn) -> dict:
@@ -465,4 +585,8 @@ def mark_ordered(ctx: Ctx, inp: MarkOrderedIn) -> dict:
 GET_ESTIMATE = Service("get_estimate", "read", GetEstimateIn, GetEstimateOut, get_estimate)
 MARK_ORDERED = Service("mark_ordered", "write", MarkOrderedIn, MarkOrderedOut, mark_ordered)
 
-SERVICES = [GET_ESTIMATE, MARK_ORDERED]
+PREVIEW_MAKE_ESTIMATE = Service("preview_make_estimate", "read", PreviewMakeEstimateIn, PreviewMakeEstimateOut,
+                                preview_make_estimate)
+MAKE_ESTIMATE = Service("make_estimate", "write", MakeEstimateIn, MakeEstimateOut, make_estimate)
+
+SERVICES = [GET_ESTIMATE, MARK_ORDERED, PREVIEW_MAKE_ESTIMATE, MAKE_ESTIMATE]

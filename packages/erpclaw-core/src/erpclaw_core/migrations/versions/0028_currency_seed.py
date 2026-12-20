@@ -1,13 +1,18 @@
-"""Currency seed: every ISO 4217 code with its minor units, plus the core scale checks rebuilt.
+"""Currency seed, plus the core scale checks rebuilt.
 
 Revision ID: 0028
 Revises: 0027
 Data class: schema
 
-Inserts every ISO code missing from the currency table (the 6-row seed is in
-0001), with minor units from each currency's rounding (the data file and its
-licence are listed in THIRD_PARTY_NOTICES.md). Then drops and recreates each core scale
-check with the same name and the widened SQL from db.scale_check.
+The source of the books' currency codes, names and minor units is ISO 4217, from its maintenance agency: list
+one (current currencies, published 2026-09-17) and list three (historic denominations, published 2026-01-01).
+The revision in `*_iso_currency_rows.py` brings every book's currency rows there, new books included.
+
+This revision inserts the codes missing from the currency table (the 6-row seed is in 0001) with the rows of the
+earlier seed, recorded in THIRD_PARTY_NOTICES.md. It keeps writing exactly those rows, because a restore replays
+it to prove a backup taken after it; that revision then renames them, adds the missing ISO codes where every scale
+check of the books lists them, and removes the two codes that are not ISO's where no row names them. Then it drops
+and recreates each core scale check with the same name and the widened SQL from db.scale_check.
 No downgrade: it holds books.
 """
 from alembic import op
@@ -21,7 +26,8 @@ branch_labels = None
 depends_on = None
 creates = ()
 
-# (code, name, minor_units); the data file and its licence are listed in THIRD_PARTY_NOTICES.md.
+# (code, name, minor_units): the earlier seed's rows, unchanged (see the docstring);
+# `*_iso_currency_rows.py` holds ISO's.
 # The 6 rows from 0001 (EUR, GBP, INR, JPY, KWD, USD) are kept as they are.
 CURRENCIES = [
     ("AED", "United Arab Emirates dirham", 2),

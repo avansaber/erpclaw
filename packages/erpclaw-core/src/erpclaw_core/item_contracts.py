@@ -4,12 +4,11 @@ Split out of `core_contracts.py`: the item actions live here, following the
 `dimension_contracts.py` pattern. `core_contracts.py` re-exports every moved name, so no import
 elsewhere changes. This module imports nothing from `core_contracts` at load: the owner wording
 (`say`), the posted-nothing line and the name shape are read lazily inside functions, and the
-`_token`, `_committed`, `resolution_field` and `Price` copies below are identical to core's.
+`_committed`, `resolution_field` and `Price` copies below are identical to core's.
 The list input extends the shared one of `party_contracts`; the change path lives here.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -20,7 +19,7 @@ from sqlalchemy import select
 from . import models as m
 from .codes import ensure_unique_code, next_code, peek_code
 from .common import Ctx, Refusal, audit
-from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from .masters import _near, _norm, _same_name, create_item, find_item
 from .money import fmt_qty
 from .party_contracts import ListMasters
@@ -45,9 +44,6 @@ def _no_float(v):
 Price = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
                   WithJsonSchema({"type": "string"})]
 
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _committed(ctx: Ctx, key: str) -> Result | None:
@@ -369,16 +365,16 @@ def preview_add_item(ctx: Ctx, inp: AddItem) -> Preview:
                   f"{name}: you did not name a warehouse, and it is the only one.")
     sh.book(NOTHING_POSTED)
     sh.title("Add an item")
-    old_token = _token(inp.name, unit, inp.price, near and near["id"], kind,
-                       json.dumps(stock, sort_keys=True))
+    old_token = state_token(inp.name, unit, inp.price, near and near["id"], kind,
+                            json.dumps(stock, sort_keys=True))
     new_sent = any(v is not None for v in (inp.code, inp.status, inp.lot_tracked, inp.lot_required_on,
                                            inp.serial_tracked, inp.shelf_life_days, inp.min_shelf_life_days))
     if not new_sent:
         return Preview(sh.card(), old_token)
-    return Preview(sh.card(), _token(inp.name, unit, inp.price, near and near["id"], kind,
-                                     json.dumps(stock, sort_keys=True), inp.code, peeked, inp.status,
-                                     inp.lot_tracked, inp.lot_required_on, inp.serial_tracked,
-                                     inp.shelf_life_days, inp.min_shelf_life_days))
+    return Preview(sh.card(), state_token(inp.name, unit, inp.price, near and near["id"], kind,
+                                          json.dumps(stock, sort_keys=True), inp.code, peeked, inp.status,
+                                          inp.lot_tracked, inp.lot_required_on, inp.serial_tracked,
+                                          inp.shelf_life_days, inp.min_shelf_life_days))
 
 
 def read_set_add_item(ctx: Ctx, inp: AddItem) -> list[tuple[str, str]]:
@@ -722,13 +718,13 @@ def preview_change_item(ctx: Ctx, inp: ChangeItem) -> Preview:
         sh.warning(f"{near['name']} is already an item; this renames {row['name']} to {inp.name} as another one.")
     sh.book(NOTHING_POSTED)
     if set(changes) <= {"name"}:
-        return Preview(sh.card(), _token(row["id"], json.dumps(changes, sort_keys=True),
-                                         *(row[field] for field in changes)))
-    return Preview(sh.card(), _token(row["id"], json.dumps(changes, sort_keys=True),
-                                     *(str(row.get(field)) for field in changes), peeked or "",
-                                     inp.code, inp.status, inp.lot_tracked, inp.lot_required_on,
-                                     inp.serial_tracked, inp.shelf_life_days, inp.min_shelf_life_days,
-                                     inp.replaced_by))
+        return Preview(sh.card(), state_token(row["id"], json.dumps(changes, sort_keys=True),
+                                              *(row[field] for field in changes)))
+    return Preview(sh.card(), state_token(row["id"], json.dumps(changes, sort_keys=True),
+                                          *(str(row.get(field)) for field in changes), peeked or "",
+                                          inp.code, inp.status, inp.lot_tracked, inp.lot_required_on,
+                                          inp.serial_tracked, inp.shelf_life_days, inp.min_shelf_life_days,
+                                          inp.replaced_by))
 
 
 def read_set_change_item(ctx: Ctx, inp: ChangeItem) -> list[tuple[str, str]]:
@@ -869,7 +865,7 @@ ADD_ITEM = WriteContract("add_item", "core", "write",
               find_by_operation_key=_committed, read_set=read_set_add_item,
               plain="add items", planned_name="adding an item", moves_money=False,
               amounts=("rate",),
-              no_date_reason={"en": "adding an item posts nothing."})
+              no_date_reason={"en": "adding an item posts nothing."}, policy_class="routine")
 
 
 LIST_ITEMS = Contract("list_items", "core", "read", "List items and their stored prices, or find one by name. Request a page to see more.",
@@ -883,4 +879,9 @@ CHANGE_ITEM = WriteContract("change_item", "core", "write",
         read_set=read_set_change_item, find_by_operation_key=_committed,
         plain="change items",
         planned_name="changing a item", moves_money=False,
-        no_date_reason={"en": "changing a item posts nothing."})
+        no_date_reason={"en": "changing a item posts nothing."}, policy_class="routine")
+
+
+committed = _committed
+item_kind_unit = _item_kind_unit
+no_float = _no_float

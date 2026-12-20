@@ -27,6 +27,7 @@ from erpclaw_core import models as m
 from test_books_server_helpers import (INVOICE, approval_status, build_open, changed,
                                        latest_approval, meta, newest_card, picture,
                                        pictures, tool_payload)
+import pytest
 
 APPROVER_RIGHTS = ("view", "draft", "approve", "post")
 PREPARER_RIGHTS = ("view", "draft")
@@ -185,6 +186,7 @@ def _assert_stale_answer_changed_nothing(built, token, status, payload, before, 
     assert card.card_id not in blob and card.digest not in blob
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_old_card_page_no_and_change_get_the_fresh_card(engine):
     """Ana and Mo open Priya's card. The books change; Ana's Yes gives a
     fresh card. Mo's page still shows the old card: its No and its Change
@@ -227,6 +229,7 @@ def test_old_card_page_no_and_change_get_the_fresh_card(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_old_card_page_change_then_fresh_change_asks_the_change(engine):
     """A stale Change gets the fresh card; the Change from the reloaded page
     reaches the door with its note."""
@@ -263,6 +266,7 @@ def test_old_card_page_change_then_fresh_change_asks_the_change(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_old_waiting_page_no_and_change_get_the_fresh_card(engine):
     """Ana's waiting page lists Priya's card. Mo's Yes after the books changed
     gives a fresh card. The No and Change forms of Ana's old waiting page

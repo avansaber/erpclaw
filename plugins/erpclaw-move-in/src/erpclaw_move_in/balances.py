@@ -131,7 +131,7 @@ def _resolve_account(ctx: Ctx, said: str, number: int) -> dict:
 
 def _plan(ctx: Ctx, inp: ImportMoveinBalances) -> _Plan:
     held = held_file(ctx, inp.file)
-    parsed = csv_file.parse(held.data)
+    parsed = csv_file.parse(held.data, held.name)
     vocabulary = _vocabulary()
     checked = column_map.check_map(vocabulary, parsed.header, dict(inp.column_map))
     # File order, not the model's: stored args sort their keys, so the card must read the same at approval.
@@ -382,7 +382,7 @@ CONTRACT = WriteContract(
     "stock file, and income and expense rows move into the opening balance equity account only with "
     "income_to_equity. Posts one opening voucher with an equity plug.",
     ImportMoveinBalances, preview=preview_balances, commit=commit_balances,
-    read_set=balances_read_set, find_by_operation_key=find_balances, moves_money=True,
+    read_set=balances_read_set, find_by_operation_key=find_balances, moves_money=True, policy_class="ask",
     amounts=("total", "value"), no_date_reason={"en": "Opening balances post on the books' start."},
     planned=None)
 

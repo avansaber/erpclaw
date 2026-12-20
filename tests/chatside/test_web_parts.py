@@ -40,6 +40,7 @@ sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+import consent_stand_in  # noqa: E402
 
 from _opencode_tree import make_tree, remove_tree  # noqa: E402
 
@@ -434,6 +435,8 @@ def test_books_call_from_a_web_session_carries_the_route(tmp_path):
                 "metric": {"type": "string"}}, "required": ["metric"]})])
 
     async def _call_tool(ctx, params):
+        if consent_stand_in.is_check(params):
+            return consent_stand_in.live_result()
         try:
             meta = dict(ctx.meta) if ctx.meta else {}
         except Exception:

@@ -1,7 +1,9 @@
 """The words of the bin rule where goods leave or come back without a bin. An issue refused as `bin_required` names
 the way its voucher has: a delivery a pick list or a move out of the bin, an invoice a move out of the bin first. On
-stock's own cancel cards, where bins of the warehouse hold the item, a reversal that gives goods back says they go
-back to the stock outside bins, and one that takes goods out says they leave it and the bins keep what they hold.
+stock's own cancel cards, a reversal of goods that went into a bin or left one with their entry names that bin, with
+what goes back into it or leaves it. Where bins of the warehouse hold the item but the entry had no bin, a reversal
+that gives goods back says they go back to the stock outside bins, and one that takes goods out says they leave it
+and the bins keep what they hold.
 
 The worked example: 100 widgets at 12.00 in Main Warehouse, all of them in bin A-01."""
 from __future__ import annotations
@@ -17,8 +19,6 @@ from erpclaw_core.common import Refusal
 from erpclaw_stock import IssueIn, preview_issue
 
 D = Decimal
-BACK = "The goods go back to stock outside bins."
-LEAVE = "The goods leave stock outside bins; the bins keep what they hold."
 
 
 def _issue_refused(b, voucher_type: str) -> Refusal:
@@ -41,34 +41,32 @@ def test_an_issue_names_the_way_its_voucher_has(engine, voucher_type, way):
                                                   f"are outside a bin. {way}")
 
 
-def test_a_cancelled_write_off_says_the_goods_go_back_outside_bins(engine):
+def test_a_cancelled_write_off_says_the_goods_go_back_into_its_bin(engine):
     b = books(engine, ("A-01", "100"))
     _, out = approved(b, "write_off_stock", item="Widget", quantity="5", warehouse="Main Warehouse", bin="A-01")
     shown = card(b, "cancel_stock_movement", document=out.data["number"])
-    assert lines(shown, "Bins") == [["Bins", BACK]]
-    approved(b, "cancel_stock_movement", document=out.data["number"])
-    assert b.head("Widget", "Main Warehouse") == (D("100"), D("1200.00"))
-    assert places(b, "Widget") == {"A-01": D("95"), "B-01": D("0"), "unassigned": D("5")}
-
-
-def test_a_cancelled_count_gain_says_the_goods_leave_outside_bins(engine):
-    b = books(engine, ("A-01", "100"))
-    _, out = approved(b, "record_stock_count",
-                      lines=[{"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-01", "counted": "105"}])
-    approved(b, "move_between_bins", warehouse="Main Warehouse", item="Widget", quantity="5", from_bin="A-01")
-    shown = card(b, "cancel_stock_movement", document=out.data["number"])
-    assert lines(shown, "Bins") == [["Bins", LEAVE]]
+    assert lines(shown, "Bins") == [["Bins", "5 unit of Widget go back into bin A-01 of Main Warehouse."]]
     approved(b, "cancel_stock_movement", document=out.data["number"])
     assert b.head("Widget", "Main Warehouse") == (D("100"), D("1200.00"))
     assert places(b, "Widget") == {"A-01": D("100"), "B-01": D("0"), "unassigned": D("0")}
 
 
-def test_reversed_goods_received_say_the_goods_leave_outside_bins(engine):
+def test_a_cancelled_count_gain_says_the_goods_leave_its_bin(engine):
+    b = books(engine, ("A-01", "100"))
+    _, out = approved(b, "record_stock_count",
+                      lines=[{"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-01", "counted": "105"}])
+    shown = card(b, "cancel_stock_movement", document=out.data["number"])
+    assert lines(shown, "Bins") == [["Bins", "5 unit of Widget leave bin A-01 of Main Warehouse."]]
+    approved(b, "cancel_stock_movement", document=out.data["number"])
+    assert b.head("Widget", "Main Warehouse") == (D("100"), D("1200.00"))
+    assert places(b, "Widget") == {"A-01": D("100"), "B-01": D("0"), "unassigned": D("0")}
+
+
+def test_reversed_goods_received_say_the_goods_leave_their_bin(engine):
     b = books(engine, ("A-01", "100"))
     _, out = approved(b, "record_goods_received", **receipt(quantity="10", bin="A-01"))
-    approved(b, "move_between_bins", warehouse="Main Warehouse", item="Widget", quantity="10", from_bin="A-01")
     shown = card(b, "reverse_goods_received", delivery=out.data["number"])
-    assert lines(shown, "Bins") == [["Bins", LEAVE]]
+    assert lines(shown, "Bins") == [["Bins", "10 unit of Widget leave bin A-01 of Main Warehouse."]]
     approved(b, "reverse_goods_received", delivery=out.data["number"])
     assert b.head("Widget", "Main Warehouse") == (D("100"), D("1200.00"))
     assert places(b, "Widget") == {"A-01": D("100"), "B-01": D("0"), "unassigned": D("0")}

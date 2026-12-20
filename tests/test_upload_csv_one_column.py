@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 
 import pytest
 from sqlalchemy import func, select
 
 from erpclaw_books_server.app import build_app
 from erpclaw_books_server.settings import Settings
-from erpclaw_core import door, files
+from erpclaw_core import credentials, door, files
 from erpclaw_core import models as m
 from erpclaw_core import uploads as core_uploads
 from erpclaw_core.common import Refusal, company_ctx
@@ -181,7 +182,7 @@ def _post_upload(app, token: str, name: str, body: bytes) -> tuple[int, dict]:
     return status, json.loads(payload.decode())
 
 
-def test_the_upload_route_holds_a_one_column_csv_and_names_an_empty_file(engine):
+def test_the_upload_route_holds_a_one_column_csv_and_names_an_empty_file(engine, monkeypatch):
     token = "open"
     settings = Settings(listen="127.0.0.1:8001", host="127.0.0.1", port=8001, public_url="http://127.0.0.1:8001",
                         tools=None, link_request="auto", open_page=True, open_token=token)
@@ -194,3 +195,13 @@ def test_the_upload_route_holds_a_one_column_csv_and_names_an_empty_file(engine)
     status, answer = _post_upload(app, token, "customers.txt", ONE_COLUMN)
     assert (status, answer) == (400, {"error": "file_type_refused"})
     assert _uploads(engine) == 1
+
+    key = "sk_live_" + secrets.token_hex(12)
+    writes = []
+    # Record a write attempt in memory so even a failed check cannot put the sample on disk.
+    monkeypatch.setattr(files, "_write_durably", lambda path, data: writes.append(path))
+    for name, text in [("customers.csv", "Customer\n"), ("list.txt", "Customer,Account\nAcme,")]:
+        status, answer = _post_upload(app, token, name, (text + key + "\n").encode())
+        assert writes == []
+        assert (status, answer) == (400, {"error": "credential_refused", "text": credentials.CREDENTIAL_REFUSED})
+        assert _uploads(engine) == 1

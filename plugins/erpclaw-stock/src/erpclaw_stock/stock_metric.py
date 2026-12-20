@@ -70,7 +70,7 @@ def run(ctx: Ctx, period: Period, item_name: str | None, warehouse_name: str | N
     method = s.stock_item(ctx, item["id"])["method"]
     warehouses = s.warehouses(ctx)
     if warehouse_name:
-        chosen = masters._match(warehouses, warehouse_name, "warehouse")
+        chosen = masters.match(warehouses, warehouse_name, "warehouse")
         selected = [chosen]
     else:
         selected = list(warehouses)

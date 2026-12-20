@@ -34,7 +34,7 @@ LABELS = {
     "over_90": "over 90 days",
 }
 ZERO = Decimal("0")
-SALES_OFF_NOTE = "Sales invoices are not included: the sales plugin is switched off."
+SALES_OFF_NOTE = "Sales invoices are not included: the sales app is switched off."
 
 
 def _bucket(age_days: int) -> str:

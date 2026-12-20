@@ -21,7 +21,6 @@ and never refuses.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -33,7 +32,7 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import customer_label, find_customer
 from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
@@ -54,10 +53,6 @@ def _no_float(v):
 
 # A refund amount as the model sends it: exact decimal text (or a whole number), never a float.
 RefundText = Annotated[Decimal, BeforeValidator(_no_float), Field(max_digits=18, decimal_places=4)]
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -264,10 +259,11 @@ def preview_refund(ctx: Ctx, inp: RefundCustomer) -> Preview:
     sh.book(f"Accounts Receivable ({plan.customer['name']}) -{sh.amount(plan.amount)}")
     sh.book(f"{plan.bank['number']} {plan.bank['name']} -{sh.amount(plan.amount)}")
     sh.title("Refund a customer")
-    return Preview(sh.card(), _token(plan.customer["id"], plan.amount, plan.bank["id"], plan.when,
+    return Preview(sh.card(), state_token(plan.customer["id"], plan.amount, plan.bank["id"], plan.when,
                                      plan.method, plan.reference,
                                      *[(p["id"], p["status"], p["unallocated"]) for p, _ in plan.allocations],
-                                     *[repeat.id for repeat in repeats]))
+                                     *[repeat.id for repeat in repeats]),
+                   needs=ApprovalNeeds(amount=plan.amount))
 
 
 def read_set_refund(ctx: Ctx, inp: RefundCustomer) -> list[tuple[str, str]]:
@@ -307,4 +303,4 @@ CONTRACT = WriteContract(
     "Refund a customer from their unallocated payment credit.",
     RefundCustomer, preview=preview_refund, commit=commit_refund,
     find_by_operation_key=refund_by_key, read_set=read_set_refund,
-    amounts=("amount",), moves_money=True)
+    amounts=("amount",), moves_money=True, policy_class="money_out")

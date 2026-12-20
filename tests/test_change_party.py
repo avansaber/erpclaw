@@ -132,6 +132,7 @@ def test_supplier_and_item_can_be_changed(engine):
         assert conn.execute(select(m.item.c.name).where(m.item.c.id == item)).scalar_one() == 'Lakeside Parts'
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_runtime_role_can_change_party_but_not_its_kind(engine, runtime_login, customer):
     from sqlalchemy.exc import DBAPIError
     from erpclaw_core.db import make_engine

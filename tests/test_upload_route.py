@@ -17,6 +17,8 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
 
 from file_samples import HTML, JPG_EXIF, PDF, PDF_JS, PNG
+from conftest import IS_SQLITE_RUN
+import pytest
 
 BIG = b"%" * (files.MAX_SIZE + 1)
 EXACT = PDF + b"% pad\n" * ((files.MAX_SIZE - len(PDF)) // 6 + 1)
@@ -103,8 +105,20 @@ async def _sign_in(app, engine, name):
 def _persons(engine):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, "clerk", ["view", "draft"], [cid])
-        administration.add_principal(conn, "Bo", ["view"], [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the rows as setup
+            from erpclaw_core.common import new_id, now
+
+            for name, perms in (("clerk", ["view", "draft"]), ("Bo", ["view"])):
+                pid = new_id()
+                conn.execute(m.principal.insert().values(
+                    id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                    token_sha256=None, created_at=now()))
+                for perm in perms:
+                    conn.execute(m.principal_grant.insert().values(
+                        principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, "clerk", ["view", "draft"], [cid])
+            administration.add_principal(conn, "Bo", ["view"], [cid])
 
 
 def _upload(engine, app, cookies, body, name, **kw):
@@ -113,6 +127,7 @@ def _upload(engine, app, cookies, body, name, **kw):
     return asyncio.run(_call(app, "POST", "/upload", body, cookies=cookies, headers=headers, query=query, **kw))
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_signed_in_person_with_the_draft_right_may_upload(engine):
     _persons(engine)
     built = build_app(engine, settings=_settings())
@@ -129,6 +144,7 @@ def test_a_signed_in_person_with_the_draft_right_may_upload(engine):
     assert sorted(rows) == [("clerk", "contract.pdf"), ("owner", "contract.pdf")]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_only_a_signed_in_person_with_the_write_right_may_upload(engine):
     _persons(engine)
     built = build_app(engine, settings=_settings())

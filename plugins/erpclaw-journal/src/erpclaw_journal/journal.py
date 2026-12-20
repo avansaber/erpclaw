@@ -9,7 +9,6 @@ travel as exact decimal text and parse through the ledger's amount parsing.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated
@@ -21,8 +20,9 @@ from erpclaw_core import dimensions, ledger
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.numbering import next_journal_entry_number
+from erpclaw_core.plugins import call_service
 
 VOUCHER = "journal"
 FUTURE_TEXT = "A journal entry can't be dated in the future."
@@ -55,10 +55,6 @@ class RecordJournal(Input):
         "Else leave it empty: today is used."))
     memo: str | None = Field(default=None, max_length=200, description="A short note stored on the entry.")
     lines: list[JournalLine] = Field(max_length=20)
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 @dataclass
@@ -150,13 +146,32 @@ def journal_card(ctx: Ctx, posting_date: dt.date, memo: str | None, accounts: li
     for acc, ln, tag in zip(accounts, posting, tags):
         parts += [acc["id"], format(ln.debit, "f"), format(ln.credit, "f")]
         parts += [f"{k}={tag[k]['id']}" for k in sorted(tag)]
-    return Preview(sh.card(), _token(*parts))
+    return Preview(sh.card(), state_token(*parts))
+
+
+def _budget_preview(ctx, when, posting):
+    lines = [{"account_id": ln.account_id, "date": when.isoformat(),
+              "debit": str(ln.debit if ln.functional_debit is None else ln.functional_debit),
+              "credit": str(ln.credit if ln.functional_credit is None else ln.functional_credit),
+              "dimensions": ln.dimensions} for ln in posting]
+    try:
+        return call_service(ctx, "journal", "budgets.spend_left", {"lines": lines})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
+        return {"rows": [], "read_set": [], "asks": False}
 
 
 def preview_journal(ctx: Ctx, inp: RecordJournal) -> Preview:
     plan = _resolve(ctx, inp)
-    return journal_card(ctx, plan.posting_date, plan.memo, plan.accounts, plan.posting,
-                        plan.total_debit, plan.total_credit, plan.tags, inp.date is None)
+    preview = journal_card(ctx, plan.posting_date, plan.memo, plan.accounts, plan.posting,
+                           plan.total_debit, plan.total_credit, plan.tags, inp.date is None)
+    preview.needs = ApprovalNeeds(amount=plan.total_debit)
+    budget = _budget_preview(ctx, plan.posting_date, plan.posting)
+    preview.card.lines.extend(("Budget left", row["text"]) for row in budget["rows"])
+    if budget["asks"]:
+        preview.policy_class = "ask"
+    return preview
 
 
 def _result(ctx: Ctx, number: str, posting_date: dt.date, total: Decimal) -> Result:
@@ -174,6 +189,12 @@ def write_journal(ctx: Ctx, posting_date: dt.date, memo: str | None, posting: li
     caller's card outcome is the replay guard) both write through here."""
     number = next_journal_entry_number(ctx, posting_date)  # before the chain head, like every caller
     posted = ledger.post(ctx, posting_date, VOUCHER, number, posting, memo=memo, operation_key=operation_key)
+    try:
+        call_service(ctx, "journal", "budgets.check_spend", {
+            "posting_ids": [posted.posting_id], "operation_key": operation_key, "document": number})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "budgets":
+            raise
     total = sum((ln.debit for ln in posting), ledger.ZERO)
     detail = {"number": number, "total": format(total, "f")}
     if audit_extra:
@@ -204,7 +225,8 @@ def read_set_journal(ctx: Ctx, inp: RecordJournal) -> list[tuple[str, str]]:
     period = ledger.find_period(ctx, plan.posting_date)
     return ([("company", ctx.company_id), ("fiscal_period", period["id"])]
             + [("account", acc["id"]) for acc in plan.accounts]
-            + [("dimension_value", v["id"]) for tag in plan.tags for v in tag.values()])
+            + [("dimension_value", v["id"]) for tag in plan.tags for v in tag.values()]
+            + list(map(tuple, _budget_preview(ctx, plan.posting_date, plan.posting)["read_set"])))
 
 
 CONTRACT = WriteContract(
@@ -212,4 +234,4 @@ CONTRACT = WriteContract(
     "Book a manual journal entry: two to twenty balanced debit and credit lines.",
     RecordJournal, preview=preview_journal, commit=commit_journal,
     find_by_operation_key=journal_by_key, read_set=read_set_journal,
-    amounts=("total",), moves_money=True)
+    amounts=("total",), moves_money=True, policy_class="routine")

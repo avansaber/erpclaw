@@ -10,7 +10,6 @@ with the other move-in files.
 """
 from __future__ import annotations
 
-import hashlib
 from typing import Literal
 
 import pydantic
@@ -19,7 +18,7 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core.accounts import ROOTS
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.ledger import lock_chain
 from erpclaw_core.plugins import call_service
@@ -60,10 +59,6 @@ class ImportChart(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Adding accounts posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _service_row(row: TypedRow) -> dict:
@@ -124,8 +119,8 @@ def preview_import_chart(ctx: Ctx, inp: ImportChart) -> Preview:
         sh.footer(f"Replace keeps every account of the books; it adds {added}.")
     card_frame.nothing_posted(sh)
     sh.title("Import the chart")
-    return Preview(sh.card(), _token(held.sha256, held.name, mode, out["added"], out["groups"],
-                                     out["leaves"], out["kept"], *out["lines"]))
+    return Preview(sh.card(), state_token(held.sha256, held.name, mode, out["added"], out["groups"],
+                                          out["leaves"], out["kept"], *out["lines"]))
 
 
 def read_set_import_chart(ctx: Ctx, inp: ImportChart) -> list[tuple[str, str]]:
@@ -168,7 +163,7 @@ IMPORT_CHART = WriteContract(
     "as export_chart writes it. Adds accounts; posts nothing.",
     ImportChart, preview=preview_import_chart, commit=commit_import_chart,
     find_by_operation_key=import_chart_by_key, read_set=read_set_import_chart,
-    moves_money=False, no_date_reason={"en": "Adding accounts posts nothing."})
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Adding accounts posts nothing."})
 
 CONTRACTS = [IMPORT_CHART]
 

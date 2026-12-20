@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
-import hashlib
 from dataclasses import dataclass
 
 from pydantic import Field
@@ -26,8 +25,7 @@ from erpclaw_core import outbox
 from erpclaw_core import attachments as core_attachments
 from erpclaw_core import files as core_files
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.db import Runtime, metadata
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
 from erpclaw_core.plugins import call_service
 
@@ -40,10 +38,6 @@ from .addresses import customer_address
 
 # The billing-address table moved to `addresses.py` (a move only);
 # it is re-exported here so `send.customer_address` still resolves.
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 @dataclass
@@ -196,7 +190,7 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
     # digest before commit. Keep that snapshot for the final re-read.
     ctx.extra["sales_email_invoice"] = (plan.smtp_ok, plan.sender, plan.folder_ok)
     ctx.extra["sales_email_files"] = at.files_snapshot(plan.files or [])
-    token = _token(inv["id"], inv["number"], inv["total"], inv["due_date"], cust["id"], cust["name"],
+    token = state_token(inv["id"], inv["number"], inv["total"], inv["due_date"], cust["id"], cust["name"],
                    cust["email"], ctx.company_name, ctx.currency, plan.smtp_ok,
                    plan.sender and (plan.sender.from_address, plan.sender.from_name, plan.sender.reply_to),
                    plan.folder_ok, inp.attach_files, inp.attach_pdf,
@@ -241,8 +235,8 @@ def commit_email(ctx: Ctx, inp: EmailInvoice, key: str) -> Result:
         if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_email()
     smtp_ok, sender, _ = approved
@@ -279,7 +273,7 @@ CONTRACT = WriteContract(
     "Email an invoice to the customer on file.",
     EmailInvoice, preview=preview_email, commit=commit_email,
     find_by_operation_key=email_by_key, read_set=read_set_email,
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="mails",
     no_date_reason={"en": "Sending an invoice posts nothing to the books."})
 
 
@@ -387,7 +381,7 @@ def preview_estimate(ctx: Ctx, inp: EmailEstimate) -> Preview:
     # digest before commit. Keep that snapshot for the final re-read.
     ctx.extra["sales_email_estimate"] = (plan.smtp_ok, plan.sender, plan.folder_ok)
     ctx.extra["sales_estimate_files"] = at.files_snapshot(plan.files or [])
-    token = _token(quote["id"], quote["number"], quote["total"], quote["valid_till"], cust["id"],
+    token = state_token(quote["id"], quote["number"], quote["total"], quote["valid_till"], cust["id"],
                    cust["name"], cust["email"], ctx.company_name, ctx.currency, plan.smtp_ok,
                    plan.sender and (plan.sender.from_address, plan.sender.from_name,
                                     plan.sender.reply_to),
@@ -430,8 +424,8 @@ def commit_estimate(ctx: Ctx, inp: EmailEstimate, key: str) -> Result:
         if outbox.mail_state(ctx) != approved:
             # Core rolls back the entire approval and makes a fresh card for
             # this exception, including drift after its initial digest check.
-            from erpclaw_core.approvals import _Changed
-            raise _Changed()
+            from erpclaw_core.approvals import Changed
+            raise Changed()
 
     check_email()
     smtp_ok, sender, _ = approved
@@ -466,5 +460,5 @@ ESTIMATE_CONTRACT = WriteContract(
     "Email a quote to the customer on file.",
     EmailEstimate, preview=preview_estimate, commit=commit_estimate,
     find_by_operation_key=estimate_by_key, read_set=read_set_estimate,
-    amounts=(), moves_money=False,
+    amounts=(), moves_money=False, policy_class="mails",
     no_date_reason={"en": "Sending a quote posts nothing to the books."})

@@ -4,7 +4,7 @@ Owner: the core. Level 3, the contract kit; the upgrade is level 4.
 
 Each test that touches books runs in a subprocess with only that release's
 `src` folder on its path and a database of its own. The kit command tests
-prove the release passes all eight checks; the drivers below prove the books
+prove the release passes all nine checks; the drivers below prove the books
 hold only the core and the tip jar, a tip posts through its card, the read
 lists it, switch-off comes back through the switch-on card, and books made
 with the first release update to the second. This file never imports the
@@ -17,6 +17,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+import pytest
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "outside_plugin"
 V1_SRC = FIXTURES / "v1" / "src"
@@ -34,13 +35,13 @@ def _child_env(url: str, src: Path) -> dict:
 
 
 def _kit_passed(proc: subprocess.CompletedProcess, release: str) -> None:
-    """Exit 0 and eight check lines that end `passed`; otherwise the message holds each other line whole."""
+    """Exit 0 and nine check lines that end `passed`; otherwise the message holds each other line whole."""
     lines = [line for line in proc.stdout.splitlines() if line.startswith("check ")]
     others = [line for line in lines if not line.endswith(": passed")]
     exit_code = proc.returncode
     shown = "\n".join(others) or proc.stdout
     assert exit_code == 0, f"{release}: exit {exit_code}\n{shown}\n{proc.stderr}"
-    assert len(lines) == 8, f"{release}: eight check lines, saw {len(lines)}\n{proc.stdout}"
+    assert len(lines) == 9, f"{release}: nine check lines, saw {len(lines)}\n{proc.stdout}"
     assert others == [], f"{release}:\n" + "\n".join(others)
 
 
@@ -51,6 +52,7 @@ def _driver_passed(proc: subprocess.CompletedProcess, what: str, mark: str) -> N
     assert mark in proc.stdout, f"{what}: no {mark}\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_first_release_passes_the_kit_alone(other_database, tmp_path):
     proc = subprocess.run(
         [sys.executable, "-m", "erpclaw_plugin_kit", "--path", str(V1_SRC),
@@ -60,6 +62,7 @@ def test_first_release_passes_the_kit_alone(other_database, tmp_path):
     _kit_passed(proc, "first release")
 
 
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_second_release_passes_the_kit_alone(other_database, tmp_path):
     proc = subprocess.run(
         [sys.executable, "-m", "erpclaw_plugin_kit", "--path", str(V2_SRC),
@@ -167,10 +170,12 @@ import sys
 sys.path.insert(0, "SRC")
 
 import secrets
+import uuid
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 
-from erpclaw_core import approvals, books_update
+from erpclaw_core import approvals, books_update, plugins
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import make_engine
@@ -194,6 +199,21 @@ engine = make_engine("URL")
 role = f"tip_jar_up_{secrets.token_hex(4)}"
 with engine.begin() as conn:
     conn.exec_driver_sql(f'CREATE ROLE "{role}"')
+try:
+    books_update.update(engine, role)
+except BooksRefused as exc:
+    assert "hold no approval" in str(exc), str(exc)
+else:
+    raise AssertionError("changed files of an outside app were recorded without an approval")
+# The owner approves the new files. This run loads the source folder itself, so the approval is the unsigned
+# kind that demo books allow, for an app whose load found no signature.
+plugins._verified_signatures["tip_jar"] = ""
+app = REGISTRY.plugins["tip_jar"]
+with engine.begin() as conn:
+    conn.execute(m.app_approval.insert().values(
+        distribution=app.manifest.distribution, name=app.name, version=app.version,
+        manifest_digest=app.manifest.digest(), files_digest=app.artifact_digest, signature_id="",
+        approver="Kit Owner", approved_at=datetime.now(timezone.utc), card_key=str(uuid.uuid4())))
 result = books_update.update(engine, role)
 assert result.get("updated") is True, result
 engine.dispose()
@@ -222,6 +242,7 @@ print("UPGRADE_SECOND_OK")
 '''
 
 
+@pytest.mark.postgres_only("PostgreSQL catalogs")
 def test_upgrades(other_database, tmp_path):
     first = UPGRADE_FIRST.replace("SRC", str(V1_SRC)).replace("URL", other_database)
     proc = subprocess.run(
@@ -254,11 +275,7 @@ def test_two_revisions_pass_the_release_lint():
 
 
 def test_not_admitted_as_a_package():
-    """The tip jar's distribution is not a first-party one, so an installed copy would be refused at load.
+    """The tip jar's distribution is outside the build's bundle, and the kit loads it from its release folder."""
+    from erpclaw_core.manifest import build_record
 
-    The kit fills the registry directly from the release folder instead, and this file does not test
-    package admission.
-    """
-    from erpclaw_core.manifest import FIRST_PARTY_DISTRIBUTIONS
-
-    assert "tip-jar" not in FIRST_PARTY_DISTRIBUTIONS
+    assert "tip-jar" not in build_record().bundled

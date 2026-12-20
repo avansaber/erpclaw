@@ -28,6 +28,7 @@ from decimal import Decimal
 
 from sqlalchemy import or_, select
 
+from erpclaw_core import dialect
 from erpclaw_core.common import Ctx, new_id
 from erpclaw_core.money import canonical, fmt, to_decimal
 
@@ -57,7 +58,7 @@ def _kept(ctx: Ctx, provider: str | None = None) -> list[dict]:
     """Every held row and fee row of the company, oldest first: each body with its row id, provider and time."""
     state = t.provider_state
     query = select(state).where(state.c.company_id == ctx.company_id, or_(
-        state.c.resource.like(f"{HELD}-%"), state.c.resource.like(f"{FEE}-%")))
+        dialect.starts_with(ctx, state.c.resource, f"{HELD}-"), dialect.starts_with(ctx, state.c.resource, f"{FEE}-")))
     if provider is not None:
         query = query.where(state.c.provider == provider)
     out = []

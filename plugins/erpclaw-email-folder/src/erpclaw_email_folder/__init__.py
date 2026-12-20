@@ -41,7 +41,7 @@ MANIFEST = Manifest(
     after_core_revision="0001", depends={}, conflicts=[], owned_tables=[], contracts={}, calls=[],
     slots={"deliver_message": SlotDecl(cardinality="one", selection="the only message connector in the books")},
     voucher_types=[], capabilities=Capabilities(network=[], files=["mail"]), metrics=[],
-    plugin_contract="plugin/5",
+    plugin_contract="plugin/6",
 )
 
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector", slots={"deliver_message": deliver_message})

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from erpclaw_core import ledger
+from erpclaw_core import dialect, ledger
 from erpclaw_core.common import company_ctx
 from erpclaw_core.contracts import moves_money
 from erpclaw_core.manifest import parse_use
@@ -20,7 +20,7 @@ from .target import Target
 
 NUMBER = 5
 TITLE = ("For each scenario, through the card: the posting balances, the chain is whole, the trial balance is zero, "
-         "and only the plugin's tables and its declared services changed")
+         "and only the app's tables and its declared services changed")
 
 
 def reached(name: str) -> set[str]:
@@ -54,8 +54,8 @@ def _posting_ids(engine) -> set[str]:
 def _posting_totals(engine, posting_id: str) -> tuple:
     """One posting's lines' functional debits and credits, as the posting rule sums them."""
     with engine.connect() as conn:
-        rows = conn.exec_driver_sql(
-            "SELECT functional_debit, functional_credit FROM ledger_entry WHERE posting_id = %(p)s",
+        rows = dialect.named_query(
+            conn, "SELECT functional_debit, functional_credit FROM ledger_entry WHERE posting_id = :p",
             {"p": posting_id}).all()
     # plain SQL reads money-as-text columns as text: counted as numbers, as the rule counts them
     debit = sum((Decimal(str(r[0])) for r in rows), Decimal(0))
@@ -65,8 +65,7 @@ def _posting_totals(engine, posting_id: str) -> tuple:
 
 def _card_company(engine, card_id: str) -> str:
     with engine.connect() as conn:
-        return conn.exec_driver_sql(
-            "SELECT company_id FROM approval WHERE id = %(a)s", {"a": card_id}).scalar_one()
+        return dialect.named_query(conn, "SELECT company_id FROM approval WHERE id = :a", {"a": card_id}).scalar_one()
 
 
 def check_scenario(engine, target: Target, action: str, args: dict) -> list[str]:

@@ -18,20 +18,20 @@ from datetime import date
 
 from sqlalchemy import Text, cast, select
 
+from erpclaw_core import journal_export, plugins
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx
+from erpclaw_core.declarations import ExportFile
 from erpclaw_core.journal_export import HEADER as JOURNAL_HEADER
-from erpclaw_core.journal_export import _cell, _journal_query
-from erpclaw_core.plugins import REGISTRY
 
 CHART_HEADER = ("number", "name", "root", "role", "group", "parent", "frozen")
 PARTY_HEADER = ("name", "email", "city")
 ITEM_HEADER = ("name", "unit", "standard_rate", "kind")
 
 
-def _declared() -> list:
-    """Every loaded plugin's export files, in registry order."""
-    return [ex for name in REGISTRY.order for ex in REGISTRY.plugins[name].exports]
+def _declared() -> list[ExportFile]:
+    """Every loaded app's export files, in loaded order."""
+    return [ex for name in plugins.loaded_order() for ex in plugins.exports_of(name)]
 
 
 def _ordered() -> tuple[tuple[str, ...], dict[str, tuple[str, ...]], dict[str, Callable]]:
@@ -119,7 +119,7 @@ def csv_text(header: tuple[str, ...], rows: list[dict]) -> str:
 
     write_row(header)
     for row in rows:
-        write_row([_cell(column, row[column]) for column in header])
+        write_row([journal_export.cell(column, row[column]) for column in header])
     return out.getvalue()
 
 
@@ -135,7 +135,7 @@ def _chart(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
 
 
 def _journal(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
-    rows = ctx.conn.execute(_journal_query(ctx.company_id, lo, hi)).mappings().all()
+    rows = ctx.conn.execute(journal_export.journal_query(ctx.company_id, lo, hi)).mappings().all()
     return JOURNAL_HEADER, [dict(row) for row in rows]
 
 

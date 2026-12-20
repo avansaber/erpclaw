@@ -1,0 +1,29 @@
+{
+  "candidate_id": "checked-candidate",
+  "success": {
+    "ok": true,
+    "candidate_id": "checked-candidate",
+    "card": {
+      "name": "tip_jar",
+      "title": "Tip jar",
+      "version": "1.1.0",
+      "adds": "Record tips received, thank the giver, and list the tips.",
+      "sends": "",
+      "publisher": "Example Author",
+      "distribution": "tip-jar",
+      "network_hosts": [],
+      "key_names": [],
+      "slots": [],
+      "setup_action": null,
+      "tier": "optional",
+      "person_host": false,
+      "key_header": "Authorization",
+      "planned_areas": []
+    }
+  },
+  "refusal": {
+    "ok": false,
+    "step": "signature",
+    "refusal": "The signature check failed. The app signature is invalid."
+  }
+}

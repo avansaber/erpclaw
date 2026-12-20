@@ -15,6 +15,7 @@ from sqlalchemy import select
 from erpclaw_core import administration, door
 from erpclaw_core import models as m
 from erpclaw_core import plugins
+import pytest
 
 ARGS = dict(from_address="books@example.test", display_name="Company Books",
             smtp_host="smtp.example.test", port=587, security="starttls",
@@ -54,6 +55,7 @@ def test_owner_is_offered_the_sender_action_and_prepares_its_card(engine):
     assert card["kind"] == "card" and card["approvable"] is True
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_manager_is_not_offered_and_is_refused_at_propose(engine):
     _email_on(engine)
     manager = _add(engine, "Priya", administration.ROLES["manager"])
@@ -65,6 +67,7 @@ def test_manager_is_not_offered_and_is_refused_at_propose(engine):
     assert _sender_cards(engine) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_bookkeeper_is_not_offered_and_is_refused_at_propose(engine):
     _email_on(engine)
     keeper = _add(engine, "Theo", administration.ROLES["bookkeeper"])
@@ -76,6 +79,7 @@ def test_bookkeeper_is_not_offered_and_is_refused_at_propose(engine):
     assert _sender_cards(engine) == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_non_owner_with_the_right_is_offered_and_prepares(engine):
     _email_on(engine)
     admin = _add(engine, "Mail admin", ["view", "draft", "manage_secrets"])

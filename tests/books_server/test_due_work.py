@@ -16,6 +16,7 @@ import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
+from conftest import PG_URL
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sales_reminders"))
 from test_reminders_due import _quiet_seed  # noqa: E402
@@ -191,14 +192,20 @@ def test_past_hour_without_company():
 def test_collect_calls_registered_services_and_writes_nothing(engine, monkeypatch):
     _both_due(engine, monkeypatch)
     assert [name for name, _ in due_work.due_work_services()] == [
-        "bank_feeds.due_work", "payments.due_work", "purchases.due_work", "purchases.reorder_due_work",
-        "sales.back_ordered_lines", "sales.due_work"]
+        "bank_feeds.due_work", "budgets.due_work", "fixed_assets.due_work", "maintenance.due_work", "payments.due_work", "purchases.due_work",
+        "purchases.reorder_due_work",
+        "sales.back_ordered_lines", "sales.due_work", "shop_link.due_work"]
     before, approvals_before = picture(engine), _approvals(engine)
     collected = due_work.collect(engine, date(2026, 12, 4))
     assert collected == {
         "total": 4,
         "services": [{"service": "bank_feeds.due_work", "count": 0,
                       "summary": "No bank lines to import."},
+                     {"service": "budgets.due_work", "count": 0, "summary": ""},
+                     {"service": "fixed_assets.due_work", "count": 0,
+                      "summary": "No depreciation is due."},
+                     {"service": "maintenance.due_work", "count": 0,
+                      "summary": "No preventive service visits due."},
                      {"service": "payments.due_work", "count": 0,
                       "summary": "No payment results to post."},
                      {"service": "purchases.due_work", "count": 0,
@@ -207,7 +214,9 @@ def test_collect_calls_registered_services_and_writes_nothing(engine, monkeypatc
                       "summary": "No items sit at or under their reorder level."},
                      {"service": "sales.back_ordered_lines", "count": 0, "summary": ""},
                      {"service": "sales.due_work", "count": 4,
-                      "summary": "3 recurring invoices and 1 payment reminder are due."}]}
+                      "summary": "3 recurring invoices and 1 payment reminder are due."},
+                     {"service": "shop_link.due_work", "count": 0,
+                      "summary": "No shop orders wait to be posted."}]}
     assert changed(before, picture(engine)) == {}
     assert _approvals(engine) == approvals_before
 
@@ -681,7 +690,7 @@ def test_check_prints_due_hour(engine, monkeypatch, capsys):
     from erpclaw_books_server.app import main
 
     monkeypatch.delenv("ERPCLAW_BOOKS_DUE_HOUR", raising=False)
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     assert main(["--check"]) == 0
     assert "due_hour=8" in capsys.readouterr().out
 

@@ -44,6 +44,7 @@ def row(references, warehouse):
 
 
 @pytest.mark.parametrize('kind', ['missing', 'other', 'own'])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_runtime_insert_checks_warehouse(engine, runtime_login, references, kind):
     warehouse = {'missing': new_id(), 'other': references[3], 'own': references[2]}[kind]
     rt = make_engine(runtime_login)
@@ -62,6 +63,7 @@ def test_runtime_insert_checks_warehouse(engine, runtime_login, references, kind
 
 
 @pytest.mark.parametrize('kind', ['missing', 'other'])
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_restore_and_verify_reject_invalid_warehouse(engine, references, tmp_path, kind):
     invalid = new_id() if kind == 'missing' else references[3]
     with engine.begin() as conn:
@@ -86,6 +88,7 @@ def test_restore_and_verify_reject_invalid_warehouse(engine, references, tmp_pat
     assert any('warehouse' in message for message in bk.verify(path, bk.NewPostgresDatabase(PG_URL, name)))
 
 
+@pytest.mark.postgres_only("created databases")
 def test_restore_without_manufacturing(engine, monkeypatch, tmp_path):
     from conftest import drop_everything
     drop_everything(engine)
@@ -113,6 +116,7 @@ def _warehouse_guard(conn):
     return trigger, function
 
 
+@pytest.mark.postgres_only("migration history")
 def test_manufacturing_warehouse_guard_downgrade_and_upgrade(engine):
     from erpclaw_core.migrate import upgrade
     with engine.begin() as conn:
@@ -125,21 +129,24 @@ def test_manufacturing_warehouse_guard_downgrade_and_upgrade(engine):
 
 @pytest.fixture
 def older_manufacturing_backup(engine, references, tmp_path):
+    from erpclaw_core import backup_reflect
     with engine.begin() as conn:
         _downgrade_manufacturing(conn)
         conn.execute(revision.insert().values(**row(references, references[2])))
     path = tmp_path / 'older'
-    bk.backup(engine, path)
+    backup_reflect.backup(engine, path)  # the older books lack the kit tables, so they back up from their own schema
     return path
 
 
+@pytest.mark.postgres_only("migration history")
 def test_plain_restore_refuses_older_manufacturing(older_manufacturing_backup):
     target = _target()
-    with pytest.raises(bk.BackupRefused, match='restore with upgrade'):
+    with pytest.raises(bk.BackupRefused, match="not this engine's tables"):  # older books lack the kit tables
         bk.restore(older_manufacturing_backup, target)
     _nothing_left(target)
 
 
+@pytest.mark.postgres_only("migration history")
 def test_restore_with_upgrade_adds_warehouse_guard(older_manufacturing_backup, references):
     from erpclaw_core import restore_upgrade
     from test_backup import _open

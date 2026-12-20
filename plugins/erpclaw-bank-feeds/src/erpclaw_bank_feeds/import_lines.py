@@ -11,7 +11,6 @@ statement and posts nothing.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -22,7 +21,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import MoneyError, to_amount
 from erpclaw_core.payables import paying_account
@@ -56,10 +55,6 @@ class ImportFeedLines(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Importing feed lines posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _plain_zero(value: Decimal) -> Decimal:
@@ -229,7 +224,7 @@ def preview_import_feed_lines(ctx: Ctx, inp: ImportFeedLines) -> Preview:
     skip_text = json.dumps([{"date": e.date.isoformat(), "amount": e.amount,
                              "description": e.description} for e in (inp.skip or [])],
                            sort_keys=True)
-    return Preview(sh.card(), _token(
+    return Preview(sh.card(), state_token(
         plan.bank["id"], [(r["id"], str(r["state"])) for r in plan.staged],
         skip_text, statement, [(r["id"], plan.flags[r["id"]]["repeat_of"],
                                 plan.flags[r["id"]]["skipped"]) for r in plan.staged],
@@ -309,7 +304,7 @@ IMPORT_FEED_LINES_CONTRACT = WriteContract(
     "Approval stores a draft statement; nothing posts.",
     ImportFeedLines, preview=preview_import_feed_lines, commit=commit_import_feed_lines,
     find_by_operation_key=import_feed_lines_by_key, read_set=read_set_import_feed_lines,
-    moves_money=False,
+    moves_money=False, policy_class="ask",
     no_date_reason={"en": "Importing feed lines posts nothing."},
     amounts=())
 

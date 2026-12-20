@@ -15,6 +15,8 @@ from erpclaw_core.plugins import REGISTRY, load_plugins
 from erpclaw_stock import pass_through
 
 from sales_books import Books
+from conftest import file_books
+
 
 LINE_FIELDS = ("lot", "serial", "use_expired_lot", "reservation")
 
@@ -22,6 +24,7 @@ LINE_FIELDS = ("lot", "serial", "use_expired_lot", "reservation")
 @pytest.fixture
 def stocked(engine):
     """Copper Wire kept in Main, ten on hand at 20.00."""
+    engine = file_books(engine)
     b = Books(engine, "Named Fields Co")
     b.warehouse("Main", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Acme Corporation")

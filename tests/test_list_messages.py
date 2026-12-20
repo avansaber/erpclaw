@@ -6,6 +6,8 @@ carries a message body, and another company's messages are never listed.
 """
 from __future__ import annotations
 
+import pytest
+
 import json
 
 from sqlalchemy import select
@@ -73,6 +75,7 @@ def test_the_read_lists_states(engine):
     assert BODY_MARKER not in json.dumps(result.data)
 
 
+@pytest.mark.postgres_only(reason="needs a second company in the same books; SQLite books hold one company")
 def test_the_read_shows_only_these_books(engine):
     own_id = enqueue(engine, "These books message")
     create_company(engine, "Other Books")

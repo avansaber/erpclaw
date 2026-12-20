@@ -10,6 +10,7 @@ from erpclaw_core import approvals, ledger, masters
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import service as s
 from erpclaw_stock import count_sheets as o
+from erpclaw_stock import count_stock as c
 from erpclaw_stock.valuation import Group
 
 D = Decimal
@@ -22,7 +23,7 @@ def money_world(request, monkeypatch):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda stmt: None),
                           company_id="co", company_name="Test Books",
                           currency=currency, today=TODAY, extra={})
-    monkeypatch.setattr(o, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
+    monkeypatch.setattr(c, "line_bin", lambda *args, **kwargs: None)  # the books hold no bins
     if currency == "JPY":
         qty, value, counted, loss = D(10), D(53), D(9), D(5)
     else:
@@ -36,7 +37,8 @@ def money_world(request, monkeypatch):
     plan_row = dict(id="plan-1", number="CP-2026-00001", warehouse_id="wh",
                     plan_date=TODAY)
     planned = [dict(id="pl-1", plan_id="plan-1", line_no=1, item_id="wire",
-                    lot_id=None, expected_qty=qty, expected_value=value, head_seq=3)]
+                    lot_id=None, expected_qty=qty, expected_value=value, head_seq=3,
+                    label="Copper Wire")]
     monkeypatch.setattr(masters, "find_item", lambda ctx, said: dict(item))
     monkeypatch.setattr(s, "stock_item", lambda ctx, iid: dict(stock))
 

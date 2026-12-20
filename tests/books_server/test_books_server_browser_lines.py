@@ -33,6 +33,7 @@ from test_books_server_helpers import (INVOICE, Elicitation, approval_status,
                                        build_open, changed, meta, newest_card,
                                        picture, pictures, tool_payload,
                                        wait_for)
+import pytest
 
 APPROVER_RIGHTS = ("view", "draft", "approve", "post")
 PREPARER_RIGHTS = ("view", "draft")
@@ -49,6 +50,10 @@ LINES = {
     "not_waiting": "This card no longer waits. Nothing was saved.",
     "too_old": "This card is too old. Nothing was saved. Ask again in the chat.",
     "not_found": "This card is no longer here. Nothing was changed.",
+    "not_withdrawn": "The consent was not withdrawn. Nothing was changed.",
+    "withdraw_forbidden": "Only a person who may approve a hosted model consent may withdraw one. "
+                          "Nothing was changed.",
+    "withdraw_upgrade": "Update these books before withdrawing a hosted model consent. Nothing was changed.",
 }
 
 
@@ -158,6 +163,7 @@ def _revoke(engine, name: str, rights: list) -> None:
         administration.revoke(conn, name, rights, cid)
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_browser_yes_refused_shows_books_text_and_saves_nothing(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -198,6 +204,7 @@ def test_browser_yes_refused_shows_books_text_and_saves_nothing(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_refused_line_escapes_the_books_text(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -230,6 +237,7 @@ def test_refused_line_escapes_the_books_text(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_browser_yes_after_recheck_redirects_out_of_date(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -264,6 +272,7 @@ def test_browser_yes_after_recheck_redirects_out_of_date(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_browser_answer_to_decided_card_redirects_not_waiting(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -297,6 +306,7 @@ def test_browser_answer_to_decided_card_redirects_not_waiting(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_browser_answer_to_expired_card_redirects_too_old(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -324,6 +334,7 @@ def test_browser_answer_to_expired_card_redirects_too_old(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_browser_answer_to_unknown_token_redirects_not_found(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -354,6 +365,7 @@ def test_browser_answer_to_unknown_token_redirects_not_found(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_approver_sees_answered_card_under_done(engine):
     async def scenario():
         persons = _make_persons(engine)
@@ -421,6 +433,7 @@ def test_open_mode_browser_yes_redirects_and_lists_done(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_server_failure_redirects_show_the_line(engine):
     async def scenario():
         # The open-mode redirect: the approver lookup fails.
@@ -496,6 +509,7 @@ def test_server_failure_redirects_show_the_line(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_every_answer_code_is_sent_and_shown(engine):
     async def scenario():
         persons = _make_persons(engine)

@@ -7,6 +7,8 @@ from erpclaw_core.common import Refusal
 from erpclaw_stock import stock_requests as req
 
 import move_books as mb
+from conftest import file_books
+
 
 D = Decimal
 ASK = {"source": "Main Warehouse", "target": "Leeds", "lines": [{"item": "Gizmo", "quantity": "10"}]}
@@ -19,6 +21,7 @@ def send(qty: str, **more) -> dict:
 
 @pytest.fixture
 def asked(engine):
+    engine = file_books(engine)
     books = mb.make_books(engine, "move request", items={"@item:gizmo": {"method": "fifo"},
                                                          "@item:widget": {"method": "fifo"}},
                           receipts=[("@item:gizmo", "50", "40.00"), ("@item:widget", "20", "5.00")])

@@ -14,6 +14,8 @@ from sqlalchemy import func, select
 
 from typing import Literal
 
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
+
 from erpclaw_core import approvals, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, company_ctx, new_id
@@ -152,9 +154,21 @@ class Books:
     """A fixture's starting books: a fresh company, and every symbol mapped to its row's id."""
 
     def __init__(self, engine, case: dict):
+        self.company = None
+        if IS_SQLITE_RUN and holds_a_company(engine):
+            with engine.connect() as conn:
+                found = conn.execute(
+                    select(m.company.c.id, m.company.c.name, m.company.c.functional_currency).limit(1)).first()
+            if found is not None and found[1].startswith("Stock fixture") \
+                    and found[2] == case["books"]["currency"]:
+                self.company = found[0]  # the caller made these books: schema, plugins and company
+        if self.company is None:
+            if IS_SQLITE_RUN and holds_a_company(engine):
+                engine = empty_books()
+            self.company = create_company(engine, f"Stock fixture {case['name']} {new_id()[:8]}",
+                                          case["books"]["currency"])
         self.engine, self.case = engine, case
         books = case["books"]
-        self.company = create_company(engine, f"Stock fixture {case['name']} {new_id()[:8]}", books["currency"])
         self.ids: dict[str, str] = {}
         with engine.begin() as conn:
             ctx = self.ctx(conn)

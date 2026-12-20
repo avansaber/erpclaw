@@ -1,4 +1,4 @@
-"""The approvals package: an empty workspace package that registers nothing."""
+"""The approvals package: a workspace package that registers the approvals app."""
 from __future__ import annotations
 
 import importlib
@@ -20,24 +20,22 @@ def _loaded():
     plugins.load_plugins()
 
 
-def test_the_approvals_package_is_an_empty_workspace_package():
+def test_the_approvals_package_is_a_workspace_package():
     project = tomllib.loads((FOLDER / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["name"] == "erpclaw-approvals"
     assert project["version"] == "0.0.1"
     assert project["license"] == "GPL-3.0-only"
     assert project["dependencies"] == ["erpclaw-core"]
-    only = FOLDER / "src" / "erpclaw_approvals" / "__init__.py"
-    assert only.is_file()
-    assert sorted(FOLDER.rglob("*.py")) == [only]
+    assert (FOLDER / "src" / "erpclaw_approvals" / "__init__.py").is_file()
 
 
-def test_the_approvals_package_registers_no_entry_point():
+def test_the_approvals_package_registers_the_approvals_app():
     data = tomllib.loads((FOLDER / "pyproject.toml").read_text(encoding="utf-8"))
-    assert "erpclaw.plugins" not in data.get("project", {}).get("entry-points", {})
+    assert data["project"]["entry-points"]["erpclaw.plugins"] == {"approvals": "erpclaw_approvals:PLUGIN"}
     names = {ep.name for ep in importlib.metadata.entry_points(group="erpclaw.plugins")}
-    assert "approvals" not in names
+    assert "approvals" in names
     plugins.load_plugins()
-    assert "approvals" not in REGISTRY.plugins
+    assert REGISTRY.plugins["approvals"].manifest.distribution == "erpclaw-approvals"
 
 
 def test_the_root_project_and_the_lock_name_the_package():

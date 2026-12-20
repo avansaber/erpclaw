@@ -13,6 +13,7 @@ model, listed in the catalogue or reached from the API.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 from dataclasses import KW_ONLY, asdict, dataclass, field
@@ -75,14 +76,23 @@ class Money(ServiceModel):
         if not self.value.is_finite():
             raise ValueError("an amount must be finite")
         places = MINOR_UNITS.get(self.currency)
-        if places is not None and self.value != self.value.quantize(Decimal(1).scaleb(-places)):
-            raise ValueError(f"more than {places} decimal places for {self.currency}")
+        if places is not None:
+            with localcontext() as ctx:
+                ctx.prec = max(ctx.prec, len(self.value.as_tuple().digits)
+                               + abs(self.value.as_tuple().exponent) + 4)
+                scaled = self.value.quantize(Decimal(1).scaleb(-places))
+            if self.value != scaled:
+                raise ValueError(f"more than {places} decimal places for {self.currency}")
         return self
 
     @field_serializer("value")
     def _text(self, v: Decimal) -> str:
         places = MINOR_UNITS.get(self.currency)
-        return format(v if places is None else v.quantize(Decimal(1).scaleb(-places)), "f")
+        if places is None:
+            return format(v, "f")
+        with localcontext() as ctx:
+            ctx.prec = max(ctx.prec, len(v.as_tuple().digits) + abs(v.as_tuple().exponent) + 4)
+            return format(v.quantize(Decimal(1).scaleb(-places)), "f")
 
 
 # Core's own amount names; each contract declares the ones it returns in `amounts`, which need not be these.
@@ -361,6 +371,16 @@ class Preview:
     card: Card
     state_token: str  # changes when anything the write depends on changes
     needs: ApprovalNeeds | None = None
+    # the card's own class when one of its fields makes it ask (a mail asked for, money out); one of POLICY_CLASSES.
+    # None: the contract's own class. A card's class can make it ask, never let it post.
+    policy_class: str | None = None
+
+
+def state_token(*parts) -> str:
+    """A preview's `state_token`: the SHA-256 hex of the parts joined with "|", each part through `str`. One
+    JSON text is one part. The same parts always give the same token, so a card keeps its token when the code
+    that builds it moves."""
+    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 @dataclass
@@ -416,13 +436,39 @@ NO_DATE_GENERIC = "this change posts nothing to the books."  # an older write's 
 NO_DATE_REASON_MAX = 120
 
 
+# What a write may be when the owner has set a posting limit: only a routine write may post with no card; every
+# other class always asks. None, the default, is read as "ask", so a write that does not say always asks.
+POLICY_CLASSES = ("ask", "routine", "money_out", "mails", "deletion")
+POLICY_ASK = "ask"
+POLICY_ROUTINE = "routine"
+
+
 @dataclass
 class WriteContract(Contract):
     """A write that declares plugin/4: whether it moves money, and why it takes no date when its input takes none, as
-    its own sentence per language. The card reads that sentence, never text from the input the model built."""
+    its own sentence per language. The card reads that sentence, never text from the input the model built.
+    `policy_class` is the most the write may be under the owner's posting limit (one of POLICY_CLASSES); none
+    is read as "ask"."""
     _: KW_ONLY
     moves_money: bool
     no_date_reason: dict[str, str] | None = None
+    policy_class: str | None = None
+
+
+def policy_class(contract: Contract) -> str:
+    """A write's class as the posting limit reads it: its own declaration, or "ask" when it declares none (a plain
+    Contract write included)."""
+    declared = contract.policy_class if isinstance(contract, WriteContract) else None
+    return declared or POLICY_ASK
+
+
+def policy_class_problem(contract: Contract) -> str | None:
+    """What is wrong with a WriteContract's policy class, or None (checked when its plugin loads)."""
+    if not isinstance(contract, WriteContract) or contract.policy_class is None:
+        return None
+    if contract.policy_class not in POLICY_CLASSES:
+        return f"declares policy_class {contract.policy_class!r}, not one of {', '.join(POLICY_CLASSES)}"
+    return None
 
 
 def moves_money(contract: Contract) -> bool:
@@ -525,9 +571,14 @@ def planned_capability(contract: Contract) -> str:
 @dataclass
 class Service:
     """An operation a plugin offers other plugins, declared in its manifest's `services`. `fn` runs on the caller's
-    `Ctx` (its connection, transaction and company) with the validated input model, and returns the output model."""
+    `Ctx` (its connection, transaction and company) with the validated input model, and returns the output model.
+    Core honors `read_when_disabled` for the three tax history reads listed in the app contract."""
     name: str
     effect: Literal["read", "write"]
     input_model: type[BaseModel]
     output_model: type[BaseModel]
     fn: Callable[[Ctx, Any], Any]
+    read_when_disabled: bool = False
+
+
+inline_refs = _inline_refs

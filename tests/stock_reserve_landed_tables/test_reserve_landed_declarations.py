@@ -8,6 +8,8 @@ from __future__ import annotations
 import sys
 from datetime import date
 from pathlib import Path
+from conftest import file_books
+
 
 TESTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TESTS / "stock"))
@@ -29,6 +31,7 @@ CASE = {"name": "reserve landed declarations", "books": {
 
 @pytest.fixture
 def books(engine):
+    engine = file_books(engine)
     return sf.Books(engine, CASE)
 
 

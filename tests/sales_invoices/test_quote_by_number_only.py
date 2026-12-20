@@ -136,6 +136,17 @@ def test_internal_id_finds_nothing_through_get_estimate(books, monkeypatch):
     assert f"can't find estimate '{est_id}'" in caught.value.message
 
 
+def test_code_holding_the_internal_id_asks_for_it_by_id(books, monkeypatch):
+    """A stored row (a deposit, a file) holds the internal id: it resolves only when the caller says so."""
+    eng, owner = books
+    number = _quote(eng, owner, monkeypatch)
+    est_id = _estimate(eng, number)["id"]
+    with eng.connect() as conn:
+        got = call_service(company_ctx(conn), "sales", "sales_quotes.get_estimate",
+                           {"estimate_id": est_id, "by_row_id": True})
+    assert (got["number"], got["id"]) == (number, est_id)
+
+
 def test_number_and_tail_still_find_the_quote(books, monkeypatch):
     eng, owner = books
     number = _quote(eng, owner, monkeypatch)

@@ -1,17 +1,22 @@
 """Pick lists by chat: making one for a sales order, cancelling it, and reading it.
 
 The pick plan lives here, beside the warehouse's own pick lists. Every stock figure comes through the stock plugin's
-declared services and the order's lines through the sales plugin's `undelivered_lines`; of the sales tables this
-plugin reads only the order's number, through shared metadata, to find the order the owner named.
+declared services and the order's lines through the sales plugin's `undelivered_lines`; the order the owner named
+is found through the sales plugin's declared order read.
 
 A pick takes free stock: on hand less reserved (stock's free figure) less what the warehouse's other open pick lists
 hold of the item, read from its own rows. Without lines from the owner, code plans every line still to deliver: the
 bins in code order, the stock in no bin last; for an item tracked by lot, the lots in pick order (the sooner expiry
 first), never an expired lot; for an item tracked by serial, each serial by number. A pick list moves no stock and
 posts nothing: the delivery that carries it does.
+
+A pick never takes from a quarantine bin. Such bins stay out of the places a pick may take from, the card names
+what was left out in them, and a bin the owner names that is a quarantine bin is refused. The free figure still
+counts the goods in them as free stock.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -20,8 +25,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.db import metadata
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import find_item
 from erpclaw_core.money import fmt_qty, to_decimal
@@ -31,7 +35,7 @@ from erpclaw_core.plugins import call_service
 from erpclaw_core.text import same_text
 
 from . import tables as t
-from .bins import CALLER, UNASSIGNED, Quantity, _stock, _token, _warehouse
+from .bins import CALLER, UNASSIGNED, Quantity, _stock, _warehouse
 
 ZERO = Decimal(0)
 HOLDING = ("open", "picked")  # a list that still holds its stock: not delivered, not cancelled
@@ -47,11 +51,12 @@ def _sales(ctx: Ctx, service: str, **inp) -> dict:
 def _order(ctx: Ctx, said: str) -> dict:
     """The sales order the owner named, by its number in the issued form, with its lines still to deliver from the
     sales plugin's `undelivered_lines`."""
-    orders = metadata.tables["sales_order"]
-    found = ctx.conn.execute(select(orders.c.id).where(
-        orders.c.company_id == ctx.company_id, orders.c.number == said.strip().upper())).scalar_one_or_none()
-    if found is None:
-        raise Refusal(f"I can't find sales order '{said.strip()}'.", "order_unknown")
+    try:
+        found = _sales(ctx, "order_by_number", number=said)["id"]
+    except Refusal as exc:
+        if exc.code == "order_unknown":
+            raise Refusal(f"I can't find sales order '{said.strip()}'.", "order_unknown") from None
+        raise
     return {"id": found, **_sales(ctx, "undelivered_lines", order=found)}
 
 
@@ -104,10 +109,22 @@ class ItemStock:
     held: Decimal
     free: Decimal
     places: list[list] = field(default_factory=list)  # [bin id or None, code, available], bins in code order
+    quarantined: list[list] = field(default_factory=list)  # [bin id, code, available] of the quarantine bins
     lots: list[list] = field(default_factory=list)  # [lot id, number, expired, available], in pick order
     serials: list[list] = field(default_factory=list)  # [number, lot id], by number, none on another list
     loose: Decimal = ZERO  # what is in no lot or serial, less what other lists hold of it
     read_set: list = field(default_factory=list)
+
+
+def _quarantine_bins(ctx: Ctx, warehouse_id: str) -> dict[str, str]:
+    """The warehouse's quarantine bins by id, in code order: stock's kind list, read once for a plan."""
+    return {b["bin"]: b["code"] for b in _stock(ctx, "warehouse_bins", warehouse=warehouse_id)["bins"]
+            if b["kind"] == "quarantine"}
+
+
+def _quarantined_qty(st: ItemStock) -> Decimal:
+    """What sits in quarantine bins, less what other open or picked lists already hold of it."""
+    return sum((place[2] for place in st.quarantined if place[2] > 0), ZERO)
 
 
 def _item_stock(ctx: Ctx, item: dict, warehouse: dict, held: list[dict]) -> ItemStock:
@@ -120,8 +137,19 @@ def _item_stock(ctx: Ctx, item: dict, warehouse: dict, held: list[dict]) -> Item
     on_hand = to_decimal(row["on_hand"])
     st = ItemStock(item, on_hand, to_decimal(row["reserved"]), taken, max(to_decimal(row["free"]) - taken, ZERO))
     found = _stock(ctx, "bin_quantities", **inp)
+    quarantine = warehouse.get("quarantine_bins")
+    if quarantine is None:
+        quarantine = _quarantine_bins(ctx, warehouse["id"])
     by_bin = _sum(mine, "bin_id")
-    st.places = [[b["bin"], b["code"], to_decimal(b["qty"]) - by_bin.get(b["bin"], ZERO)] for b in found["bins"]]
+    held_bins = [[b["bin"], b["code"], to_decimal(b["qty"]) - by_bin.get(b["bin"], ZERO)] for b in found["bins"]]
+    st.places = [place for place in held_bins if place[0] not in quarantine]
+    # Every quarantine bin stays listed, even one holding nothing now, so a stored line naming it is
+    # still caught when the list is confirmed.
+    st.quarantined = [[bin_id, code, ZERO] for bin_id, code in quarantine.items()]
+    for place in held_bins:
+        known = next((q for q in st.quarantined if q[0] == place[0]), None)
+        if known is not None:
+            known[1], known[2] = place[1], place[2]
     st.places.append([None, UNASSIGNED, to_decimal(found["unassigned_qty"]) - by_bin.get(None, ZERO)])
     if item["serial_tracked"]:
         rows = _stock(ctx, "serials_on_hand", **inp)["serials"]
@@ -138,14 +166,34 @@ def _item_stock(ctx: Ctx, item: dict, warehouse: dict, held: list[dict]) -> Item
     return st
 
 
-def _short(st: ItemStock, warehouse: dict, have: Decimal, asked: Decimal, where: str = "") -> Refusal:
+def _short(st: ItemStock, warehouse: dict, have: Decimal, asked: Decimal, where: str = "", *,
+           quarantined: Decimal = ZERO) -> Refusal:
     item = st.item
+    have = max(have, ZERO)
     held = f", {fmt_qty(st.held)} on other open pick lists" if st.held else ""
     reserved = f", {fmt_qty(st.reserved)} reserved" if st.reserved else ""
     figures = f" ({fmt_qty(st.on_hand)} on hand{reserved}{held})" if not where else ""
-    return Refusal(f"Only {fmt_qty(max(have, ZERO))} {item['unit']} of {item['name']} are free{where} in "
-                   f"{warehouse['name']}{figures}; the pick needs {fmt_qty(asked)}.", "pick_short",
-                   item=item["name"], free=fmt_qty(max(have, ZERO)), asked=fmt_qty(asked))
+    extra = ""
+    codes = ", ".join(place[1] for place in st.quarantined if place[2] > 0)
+    if quarantined > 0 and codes and have < asked <= min(st.free, have + quarantined):
+        extra = f" {fmt_qty(quarantined)} more sit in quarantine bins ({codes})."
+    return Refusal(f"Only {fmt_qty(have)} {item['unit']} of {item['name']} are free{where} in "
+                   f"{warehouse['name']}{figures}; the pick needs {fmt_qty(asked)}.{extra}", "pick_short",
+                   item=item["name"], free=fmt_qty(have), asked=fmt_qty(asked))
+
+
+def _quarantine_refusal(code: str) -> Refusal:
+    return Refusal(f"Bin {code} is a quarantine bin; a pick list never takes from it. Move the goods out with "
+                   f"move_between_bins first, or name another bin.", "pick_quarantine_bin", bin=code)
+
+
+def _left_out(st: ItemStock, figure=str):
+    """What this pick leaves out: each quarantine bin holding goods of the item, with how much sits in it.
+    `figure` writes the quantity; a card passes its own, so the figure is listed with the card's others."""
+    for place in st.quarantined:
+        if place[2] > 0:
+            yield (f"Left out: bin {place[1]} holds {figure(fmt_qty(place[2]))} {st.item['unit']} of "
+                   f"{st.item['name']} in quarantine; a pick list never takes from a quarantine bin.")
 
 
 def _take(entries: list[list], qty: Decimal, at: int) -> list[tuple[list, Decimal]]:
@@ -209,6 +257,8 @@ def _where(ctx: Ctx, st: ItemStock, warehouse: dict, qty: Decimal,
     the stock in no bin last."""
     if bin_said:
         found = _stock(ctx, "find_bin", warehouse=warehouse["id"], code=bin_said)
+        if found.get("kind") == "quarantine":
+            raise _quarantine_refusal(found["code"])
         place = next(p for p in st.places if p[0] == found["bin"])
         if place[2] < qty:
             raise _short(st, warehouse, place[2], qty, f" in bin {place[1]}")
@@ -216,7 +266,8 @@ def _where(ctx: Ctx, st: ItemStock, warehouse: dict, qty: Decimal,
         return [((place[0], place[1]), qty)]
     out = [((p[0], p[1]), part) for p, part in _take(st.places, qty, 2)]
     if sum((part for _, part in out), ZERO) < qty:
-        raise _short(st, warehouse, sum((part for _, part in out), ZERO), qty)
+        raise _short(st, warehouse, sum((part for _, part in out), ZERO), qty,
+                     quarantined=_quarantined_qty(st))
     return out
 
 
@@ -301,6 +352,7 @@ def _plan(ctx: Ctx, inp: MakePickList) -> PickPlan:
                 raise Refusal(f"Sales order {order['number']} has no {item['name']} left to pick.",
                               "item_not_on_order", item=item["name"], order=order["number"])
             asks.setdefault(item["id"], []).append((said.quantity, said.bin, said.lot))
+    warehouse["quarantine_bins"] = _quarantine_bins(ctx, warehouse["id"])
     held = _holding(ctx, t.pick.c.warehouse_id == warehouse["id"], t.pick_line.c.item_id.in_(sorted(asks)))
     need = {iid: sum((qty for qty, _, _ in reqs), ZERO) for iid, reqs in asks.items()}
     stocks, lines = {}, []
@@ -312,9 +364,19 @@ def _plan(ctx: Ctx, inp: MakePickList) -> PickPlan:
                           f"{items[iid]['name']} left to pick; the lines ask {fmt_qty(need[iid])}.",
                           "pick_over_order", item=items[iid]["name"], left=fmt_qty(open_qty))
         if need[iid] > st.free:
-            raise _short(st, warehouse, st.free, need[iid])
+            # The eligible figure a short pick reports: the stock in places a pick may take from, no
+            # more than the free figure itself. Reserved stock is promised at warehouse level, with no
+            # bin of its own, so it is never counted again here; when nothing sits in quarantine this
+            # is the free figure, as before.
+            eligible = sum((place[2] for place in st.places), ZERO)
+            raise _short(st, warehouse, min(max(eligible, ZERO), st.free), need[iid],
+                         quarantined=_quarantined_qty(st))
         pieces = []
         for qty, bin_said, lot_said in reqs:
+            if bin_said:
+                found = _stock(ctx, "find_bin", warehouse=warehouse["id"], code=bin_said)
+                if found.get("kind") == "quarantine":
+                    raise _quarantine_refusal(found["code"])
             pieces += _cut(_what(st, warehouse, qty, lot_said), _where(ctx, st, warehouse, qty, bin_said))
         wanted, runs = need[iid], []
         for ln, qty in left:
@@ -374,12 +436,14 @@ def preview_make_pick_list(ctx: Ctx, inp: MakePickList) -> Preview:
         after = st.free - plan.need[iid]
         sh.line(f"Free after {st.item['name']}",
                 f"{sh.quantity(after)} {st.item['unit']} of {st.item['name']} free in {wh} after this pick")
+        for said in _left_out(st, sh.quantity):
+            sh.line("Left out", said)
     sh.book(NOTHING_POSTS)
     if plan.filled:
         sh.filled("warehouse", wh, "default",
                   f"{wh}: you did not name a warehouse, so the pick list takes from the default warehouse.")
     card = sh.card()
-    return Preview(card, _token(card, plan.read_set))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True, default=str)))
 
 
 def read_set_make_pick_list(ctx: Ctx, inp: MakePickList) -> list[tuple[str, str]]:
@@ -400,8 +464,9 @@ def commit_make_pick_list(ctx: Ctx, inp: MakePickList, key: str) -> Result:
             item_id=line["item"]["id"], bin_id=line["bin"], lot_id=line["lot"], serial=line["serial"],
             to_pick=fmt_qty(line["qty"]), picked="0"))
     said = "; ".join(_label(line) for line in _shown_lines(plan.lines))
+    left_out = " ".join(said_out for st in plan.stocks.values() for said_out in _left_out(st))
     return Result(f"Made pick list {number} for sales order {plan.order['number']} in {plan.warehouse['name']}: "
-                  f"{said}. Nothing posted.", {"number": number}, [], [])
+                  f"{said}. {left_out + ' ' if left_out else ''}Nothing posted.", {"number": number}, [], [])
 
 
 def _find_pick(ctx: Ctx, said: str) -> dict:
@@ -448,7 +513,7 @@ def preview_cancel_pick_list(ctx: Ctx, inp: CancelPickList) -> Preview:
     sh.line("Status", f"{pick['status']} → cancelled")
     sh.book(CANCEL_POSTS)
     card = sh.card()
-    return Preview(card, _token(card, plan["read_set"]))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": plan["read_set"]}, sort_keys=True, default=str)))
 
 
 def read_set_cancel_pick_list(ctx: Ctx, inp: CancelPickList) -> list[tuple[str, str]]:
@@ -512,7 +577,7 @@ MAKE_PICK_LIST = WriteContract(
     "stock and posts nothing.",
     MakePickList, preview=preview_make_pick_list, commit=commit_make_pick_list,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="make_pick_list"),
-    read_set=read_set_make_pick_list, moves_money=False,
+    read_set=read_set_make_pick_list, moves_money=False, policy_class="routine",
     no_date_reason={"en": "a pick list moves no stock and posts nothing."}, amounts=())
 
 CANCEL_PICK_LIST = WriteContract(
@@ -521,7 +586,7 @@ CANCEL_PICK_LIST = WriteContract(
     "posts nothing.",
     CancelPickList, preview=preview_cancel_pick_list, commit=commit_cancel_pick_list,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="cancel_pick_list"),
-    read_set=read_set_cancel_pick_list, moves_money=False,
+    read_set=read_set_cancel_pick_list, moves_money=False, policy_class="ask",
     no_date_reason={"en": "cancelling a pick list posts nothing."}, amounts=())
 
 GET_PICK_LIST = Contract(
@@ -535,5 +600,6 @@ DECLARES = {
     "tool_areas": {"make_pick_list": ToolPlace(area="warehouse", place=50),
                    "cancel_pick_list": ToolPlace(area="warehouse", place=70),
                    "get_pick_list": ToolPlace(area="warehouse", place=80)},
-    "uses": ["stock.free_quantity", "stock.lots_on_hand", "stock.serials_on_hand", "sales.undelivered_lines"],
+    "uses": ["stock.free_quantity", "stock.lots_on_hand", "stock.serials_on_hand", "sales.undelivered_lines",
+             "sales.order_by_number"],
 }

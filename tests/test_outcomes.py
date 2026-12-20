@@ -9,6 +9,7 @@ from erpclaw_core.contracts import Amount, amount_dicts
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_core.setup import create_company
+import pytest
 
 
 def _play(engine, contract, args, company_id=None):
@@ -87,6 +88,7 @@ def test_unknown_key_gives_none(engine):
         assert committed_result(company_ctx(conn), "no-such-key", contract="add_customer") is None
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_other_company_row_gives_none(engine):
     with engine.connect() as conn:
         first = company_ctx(conn).company_id

@@ -21,6 +21,7 @@ from erpclaw_core import door, outbox
 from erpclaw_core import models as m
 
 from pdf_text import flat
+from conftest import PG_URL
 
 
 def _play(eng, owner, action, fields):
@@ -65,7 +66,7 @@ def _file_rows(eng, voucher_type, voucher_id):
 
 
 def _deliver(eng, monkeypatch):
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     return outbox.deliver_pending(eng)
 
 

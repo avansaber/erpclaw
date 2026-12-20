@@ -60,7 +60,9 @@ def test_change_account_refuses_an_unknown_role(engine):
     assert out["code"] == "role_unknown"
     assert out["text"] == "I can't find a role called 'wizardry'."
     assert out["field"] == "role"
-    assert {c["label"] for c in out["choices"]} == set(m.ACCOUNT_TYPES)
+    declared = {role.name for plugin in REGISTRY.plugins.values() for role in plugin.manifest.account_roles}
+    assert declared >= set(m.ACCOUNT_TYPES)
+    assert {c["label"] for c in out["choices"]} == declared
     assert _role(engine, "6100") is None
 
 

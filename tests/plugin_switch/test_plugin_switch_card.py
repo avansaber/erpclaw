@@ -19,7 +19,7 @@ def test_switch_on_manufacturing_card_then_approval():
         assert card.status == "card", (card.status, card.text)
         out = approvals.approve(eng, card.approval_id, card.digest)
         assert out.status == "committed", (out.status, out.text)
-        assert out.text == "Manufacturing is on."
+        assert out.text == "The Manufacturing app is on."
         assert out.data == {"plugin": "manufacturing", "status": "on"}
         with eng.connect() as conn:
             row = conn.execute(select(m.plugin_install).where(

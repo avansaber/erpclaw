@@ -38,6 +38,7 @@ def _session(engine, secret):
             m.principal_session.c.secret_sha256 == session_digest(secret))).mappings().one())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_sign_in_opens_a_session_and_uses_the_code_once(engine, ana):
     assert (signin.IDLE_MINUTES, signin.ABSOLUTE_HOURS) == (30, 12)
     code = _mint(engine)
@@ -70,6 +71,7 @@ def test_sign_in_opens_a_session_and_uses_the_code_once(engine, ana):
     assert got["principal_sign_in"]["added"] == [] and got["principal_sign_in"]["removed"] == []
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_sign_in_strips_spaces_and_keeps_200_characters_of_user_agent(engine, ana):
     code = _mint(engine)
     secret = signin.sign_in(engine, "  Ana  ", "  " + code + "  ", "a" * 300)
@@ -77,6 +79,7 @@ def test_sign_in_strips_spaces_and_keeps_200_characters_of_user_agent(engine, an
     assert _session(engine, secret)["user_agent"] == "a" * 200
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_sign_in_failures_share_one_message_and_change_nothing(engine, ana):
     spent = _mint(engine)
     signin.sign_in(engine, "Ana", spent, "ua")
@@ -100,6 +103,7 @@ def test_sign_in_failures_share_one_message_and_change_nothing(engine, ana):
     assert changes(before, snapshot(engine)) == {}
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_who_returns_the_person_and_refreshes_the_session(engine, ana):
     secret = signin.sign_in(engine, "Ana", _mint(engine), "ua")
     with engine.begin() as conn:
@@ -117,6 +121,7 @@ def test_who_returns_the_person_and_refreshes_the_session(engine, ana):
     assert row["ended_at"] is None and row["ended_why"] is None
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_who_with_an_unknown_secret_returns_null(engine, ana):
     secret = signin.sign_in(engine, "Ana", _mint(engine), "ua")
     assert signin.who(engine, secret)["name"] == "Ana"
@@ -125,6 +130,7 @@ def test_who_with_an_unknown_secret_returns_null(engine, ana):
     assert signin.who(engine, None) is None
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_sign_out_ends_the_session_and_a_wrong_secret_raises_nothing(engine, ana):
     secret = signin.sign_in(engine, "Ana", _mint(engine), "ua")
     assert signin.sign_out(engine, secret) is None
@@ -136,6 +142,7 @@ def test_sign_out_ends_the_session_and_a_wrong_secret_raises_nothing(engine, ana
     assert signin.sign_out(engine, None) is None
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_who_ends_an_idle_session_as_expired(engine, ana):
     secret = signin.sign_in(engine, "Ana", _mint(engine), "ua")
     with engine.begin() as conn:
@@ -147,6 +154,7 @@ def test_who_ends_an_idle_session_as_expired(engine, ana):
     assert row["ended_why"] == "expired" and row["ended_at"] is not None
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_who_ends_a_past_absolute_expiry_as_expired(engine, ana):
     # expires_at freezes at insert, so the lapsed session is inserted already lapsed.
     secret = secrets.token_urlsafe(32)
@@ -162,6 +170,7 @@ def test_who_ends_a_past_absolute_expiry_as_expired(engine, ana):
     assert row["ended_why"] == "expired" and row["ended_at"] is not None
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_who_ends_the_session_of_a_disabled_person(engine, ana):
     secret = signin.sign_in(engine, "Ana", _mint(engine), "ua")
     with engine.begin() as conn:

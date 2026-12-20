@@ -12,7 +12,6 @@ imports again.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass
 from datetime import date
@@ -23,7 +22,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.payables import paying_account
 
 from . import tables as t
@@ -46,10 +45,6 @@ class RemoveStatement(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Removing a draft statement posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 def _lines_word(count: int) -> str:
@@ -238,7 +233,7 @@ def preview_remove_statement(ctx: Ctx, inp: RemoveStatement) -> Preview:
         sh.line("More", f"…and {len(plan.linked) - CARD_LINE_CAP} more matched lines")
     sh.book(BOOKS_LINE)
     sh.title("Remove a statement")
-    return Preview(sh.card(), _token(
+    return Preview(sh.card(), state_token(
         plan.account["id"], statement["id"], statement["status"], statement["line_count"],
         statement["total_amount"], statement["file_sha256"],
         [(line["id"], line["line_no"], line["status"], line["amount"]) for line in plan.lines],
@@ -298,7 +293,8 @@ REMOVE_STATEMENT_CONTRACT = WriteContract(
     "Nothing posts; a posting a line was linked to stays in the books.",
     RemoveStatement, preview=preview_remove_statement, commit=commit_remove_statement,
     find_by_operation_key=remove_statement_by_key, read_set=read_set_remove_statement,
-    moves_money=False, no_date_reason={"en": "removing a draft statement posts nothing."}, amounts=())
+    moves_money=False, policy_class="deletion",
+    no_date_reason={"en": "removing a draft statement posts nothing."}, amounts=())
 
 CONTRACTS = [REMOVE_STATEMENT_CONTRACT]
 SERVICES: list = []

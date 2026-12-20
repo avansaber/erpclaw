@@ -1,6 +1,8 @@
 """Books for the price list tests: a fresh company with customers and service items, and cards run."""
 from __future__ import annotations
 
+from conftest import IS_SQLITE_RUN, empty_books, holds_a_company
+
 from erpclaw_core import approvals
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
@@ -10,6 +12,8 @@ from erpclaw_core.setup import create_company
 
 class Books:
     def __init__(self, engine, name: str = "Price List Co"):
+        if IS_SQLITE_RUN and holds_a_company(engine):
+            engine = empty_books()
         self.engine = engine
         self.company = create_company(engine, f"{name} {new_id()[:8]}")
         self.ids: dict[str, str] = {}

@@ -18,7 +18,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from erpclaw_core import approvals, plugins
+from erpclaw_core import approval_scope, approvals, plugins
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import data_root
 from erpclaw_core.outbox import OutboundMessage, ReadCtx
@@ -139,6 +139,12 @@ def _save(engine, **over):
     return out
 
 
+def _deliver(settings, msg):
+    """Send as delivery does: inside the email app's callback for the message's company."""
+    with approval_scope._running_as("email", company_id=msg.company_id):
+        return smtp.send_message(settings, msg, lambda: True)
+
+
 def _send(engine, cid):
     msg = OutboundMessage(id="6d1f3c2e-0000-4000-8000-000000000134", company_id=cid,
                           message_id="<msg@example.test>", recipient="to@example.test",
@@ -146,7 +152,7 @@ def _send(engine, cid):
                           reply_to=None, subject="Subject", body="Body")
     settings = ReadCtx(engine, cid, "email")
     try:
-        return smtp.send_message(settings, msg, lambda: True)
+        return _deliver(settings, msg)
     finally:
         settings.close()
 
@@ -212,7 +218,7 @@ def test_key_and_binding_live_in_the_store_not_in_files(email_on, wire, memory_s
 def test_first_use_with_an_empty_store_binds_as_today(wire, memory_store, monkeypatch):
     cid = "c0ffee00-0000-4000-8000-000000000134"
     monkeypatch.setenv(_env(cid), _password())
-    assert smtp.send_message(_Settings(), _message(cid), lambda: True).kind == "accepted"
+    assert _deliver(_Settings(), _message(cid)).kind == "accepted"
     assert KEY_ITEM in memory_store.items and _binding_item(cid) in memory_store.items
     assert list(data_root().glob("smtp_password_binding*")) == []
 
@@ -311,7 +317,7 @@ def test_a_store_that_cannot_be_written_refuses_first_use(wire, memory_store, mo
     cid = "c0ffee00-0000-4000-8000-000000000135"
     monkeypatch.setenv(_env(cid), _password())
     monkeypatch.setattr(memory_store, "write", Mock(side_effect=RuntimeError("synthetic store failure")))
-    _assert_save_again(smtp.send_message(_Settings(), _message(cid), lambda: True), wire)
+    _assert_save_again(_deliver(_Settings(), _message(cid)), wire)
 
 
 # --- where this OS has no store, the files hold the binding ----------------------------------

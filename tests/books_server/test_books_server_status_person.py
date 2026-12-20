@@ -21,6 +21,7 @@ from erpclaw_core import models as m
 from test_books_server_helpers import (INVOICE, Elicitation, approval_status,
                                        asgi_json, latest_approval, make_settings,
                                        meta, pictures, tool_payload)
+import pytest
 
 NONE = {"kind": "card_status", "status": "none"}
 WAITS_ANOTHER = {"kind": "card_status", "status": "waits", "waits_for": "another person"}
@@ -66,6 +67,7 @@ async def _status(client, session_id: str | None) -> dict:
     return tool_payload(await client.call_tool("get_approval_status", {}, **kwargs))
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_with_no_session_id_the_owner_never_sees_the_clerks_card(engine):
     async def scenario():
         owner = door.person(engine)
@@ -99,6 +101,7 @@ def test_with_no_session_id_the_owner_never_sees_the_clerks_card(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_two_persons_with_one_session_id_see_only_their_own_cards(engine):
     async def scenario():
         owner = door.person(engine)
@@ -122,6 +125,7 @@ def test_two_persons_with_one_session_id_see_only_their_own_cards(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_second_person_in_one_session_does_not_end_the_first_persons_card(engine):
     async def scenario():
         clerk = _clerk(engine)
@@ -159,6 +163,7 @@ def test_a_second_person_in_one_session_does_not_end_the_first_persons_card(engi
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_second_person_in_one_session_does_not_wait_for_the_first_persons_card(engine):
     async def scenario():
         ana = _approver(engine, "Ana")

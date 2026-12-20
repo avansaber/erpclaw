@@ -57,6 +57,7 @@ def test_definer_commits_verified_grant(engine):
         assert live_consent(conn, company_id, row) is not None
 
 
+@pytest.mark.postgres_only("migration history")
 def test_upgrade_refuses_orphan_consent_visibly(engine):
     from conftest import drop_everything
     from datetime import datetime, timezone

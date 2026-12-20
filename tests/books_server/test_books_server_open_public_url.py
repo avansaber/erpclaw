@@ -16,6 +16,7 @@ from erpclaw_books_server.app import main
 from erpclaw_books_server.settings import StartupRefused, check_open_mode
 from erpclaw_core import door
 from test_books_server_helpers import build_open, make_settings
+from conftest import PG_URL
 
 OUTSIDE = [
     "https://books-test.example.com",
@@ -82,7 +83,7 @@ def test_server_start_refuses_open_page_behind_an_outside_public_url(
         engine, monkeypatch, capsys):
     """The review's example: a loopback listen address, a public address
     of a tunnel. The server must not start."""
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", PG_URL)
     monkeypatch.setenv("ERPCLAW_BOOKS_OPEN_PAGE", "1")
     monkeypatch.setenv("ERPCLAW_BOOKS_LISTEN", "127.0.0.1:8001")
     monkeypatch.setenv("ERPCLAW_BOOKS_PUBLIC_URL", "https://books-test.example.com")

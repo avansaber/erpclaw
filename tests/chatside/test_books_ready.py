@@ -48,6 +48,7 @@ sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
+import consent_stand_in  # noqa: E402
 from test_chatside_route_header import _resolve_source_dir  # noqa: E402
 from test_books_display import (  # noqa: E402
     LIVE_TODAY,
@@ -281,6 +282,8 @@ class _Books:
     async def _call_tool(self, ctx, params):
         from mcp.types import CallToolResult, TextContent
 
+        if consent_stand_in.is_check(params):
+            return consent_stand_in.live_result()
         self.calls.append({"name": getattr(params, "name", None),
                            "arguments": getattr(params, "arguments", None)})
         return CallToolResult(content=[TextContent(type="text", text=TOOL_TEXT)], is_error=False)

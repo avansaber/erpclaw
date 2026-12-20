@@ -365,7 +365,7 @@ RECORD_ORDER_CONFIRMATION = WriteContract(
     CONFIRM_NAME, "purchases", "write",
     "Record a supplier's confirmation of a purchase order, by its number.",
     RecordOrderConfirmation, preview=preview, commit=commit, read_set=read_set,
-    find_by_operation_key=_committed, moves_money=False, amounts=())
+    find_by_operation_key=_committed, moves_money=False, policy_class="routine", amounts=())
 
 CONTRACTS = [LIST_OPEN_PURCHASE_LINES, LIST_UNCONFIRMED_ORDERS, RECORD_ORDER_CONFIRMATION]
 

@@ -1,7 +1,8 @@
-"""A reversal that lowers a warehouse's stock keeps the bins true: goods that went into a bin stay there, so the
-reversal takes only the unassigned rest and is refused as `bin_required` while the rest is too small; once the goods
-are moved out of the bin, it works. Goods received into a bin and reversed, a count that put goods into a bin and is
-cancelled, and a purchase receipt whose goods were put into a bin and that is cancelled, each the same way.
+"""A reversal that lowers a warehouse's stock keeps the bins true. Goods that went into a bin with their entry (goods
+received into a bin, a count that put goods into a bin) leave that same bin when the entry is reversed, so the bin
+figures stay right. Goods with no bin of their own entry take only the unassigned rest: a purchase receipt whose goods
+were moved into a bin afterwards is refused as `bin_required` while the rest is too small, and once the goods are
+moved out of the bin, it works.
 
 The worked example: 100 widgets at 12.00 in Main Warehouse, all of them in bin A-01."""
 from __future__ import annotations
@@ -18,36 +19,24 @@ def said(qty: str) -> str:
     return (f"Widget in Main Warehouse is in bin A-01 ({qty} unit); only 0 unit are outside a bin. {WAY}")
 
 
-def test_goods_received_into_a_bin_are_reversed_only_from_outside_the_bins(engine):
+def test_goods_received_into_a_bin_are_reversed_out_of_that_bin(engine):
     b = binned(engine)
     supplier(b)
     _, out = approved(b, "record_goods_received", **receipt(quantity="10", bin="A-01"))
     assert places(b, "Widget") == {"A-01": D(110), "unassigned": D(0)}
-    before = ledger_lines(b)
-    no = refused(b, "reverse_goods_received", {"delivery": out.data["number"]})
-    assert (no.code, str(no)) == ("bin_required", said("110"))
-    assert ledger_lines(b) == before
-    assert b.head("Widget", "Main Warehouse") == (D(110), D("1320.00"))
-
-    approved(b, "move_between_bins", warehouse="Main Warehouse", item="Widget", quantity="10", from_bin="A-01")
-    approved(b, "reverse_goods_received", delivery=out.data["number"])
+    shown, _ = approved(b, "reverse_goods_received", delivery=out.data["number"])
+    assert [line for line in shown.card["lines"] if line[0] == "Bins"] == [
+        ["Bins", "10 unit of Widget leave bin A-01 of Main Warehouse."]]
     assert b.head("Widget", "Main Warehouse") == (D(100), D("1200.00"))
     assert places(b, "Widget") == {"A-01": D(100), "unassigned": D(0)}
     b.verify()
 
 
-def test_a_count_that_put_goods_into_a_bin_is_cancelled_only_from_outside_the_bins(engine):
+def test_a_count_that_put_goods_into_a_bin_is_cancelled_out_of_that_bin(engine):
     b = binned(engine)
     _, out = approved(b, "record_stock_count",
                       lines=[{"item": "Widget", "warehouse": "Main Warehouse", "bin": "A-01", "counted": "105"}])
     assert places(b, "Widget") == {"A-01": D(105), "unassigned": D(0)}
-    before = ledger_lines(b)
-    no = refused(b, "cancel_stock_movement", {"document": out.data["number"]})
-    assert (no.code, str(no)) == ("bin_required", said("105"))
-    assert ledger_lines(b) == before
-    assert b.head("Widget", "Main Warehouse") == (D(105), D("1260.00"))
-
-    approved(b, "move_between_bins", warehouse="Main Warehouse", item="Widget", quantity="5", from_bin="A-01")
     approved(b, "cancel_stock_movement", document=out.data["number"])
     assert b.head("Widget", "Main Warehouse") == (D(100), D("1200.00"))
     assert places(b, "Widget") == {"A-01": D(100), "unassigned": D(0)}

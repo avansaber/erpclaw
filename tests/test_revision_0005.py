@@ -1,6 +1,7 @@
 """Revision 0005 on older books: their cards and operations carry over."""
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import inspect, text
 
 from conftest import drop_everything
@@ -10,6 +11,7 @@ from erpclaw_core.migrate import upgrade
 NOW = "2026-10-26 12:00:00+00:00"
 
 
+@pytest.mark.postgres_only("migration history")
 def test_older_cards_and_operations_carry_over_and_the_owner_gets_every_permission(engine):
     drop_everything(engine)
     with engine.begin() as conn:

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 from erpclaw_core import approvals, db, door, setup
 from erpclaw_core.contracts import WriteContract, moves_money, no_date_reason_problem
 from erpclaw_core.declarations import AreaDecl, ToolPlace
@@ -38,8 +38,9 @@ def warehouses(monkeypatch):
 def warehouse_change(engine):
     from sqlalchemy import text
 
-    with engine.begin() as conn:
-        conn.execute(text("""
+    if not IS_SQLITE_RUN:  # the guard trigger exists only on PostgreSQL books
+        with engine.begin() as conn:
+            conn.execute(text("""
     CREATE OR REPLACE FUNCTION stock_warehouse_change_guard()
     RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN

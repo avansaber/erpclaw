@@ -10,7 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 import datetime as dt
-import hashlib
 import json
 from decimal import Decimal
 
@@ -20,7 +19,8 @@ from sqlalchemy import select
 from erpclaw_core import ledger, payables
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.dates import display_day
 from erpclaw_core.db import Runtime
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import fmt, quantize, to_decimal
@@ -37,12 +37,6 @@ if "hold_reason" not in _current.update:
     t.purchase_bill.info["runtime"] = Runtime(
         insert=_current.insert, update=(*_current.update, "hold_reason"),
         delete=_current.delete, lock=_current.lock)
-
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-
-
-def _display(day: date) -> str:
-    return f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
 
 
 class HoldBillInput(Input):
@@ -93,7 +87,7 @@ def _bill_items(ctx: Ctx, bill: dict, *, lock: bool = False) -> list[dict]:
 
 
 def _plan_from_bill(ctx: Ctx, bill: dict, *, lock: bool = False) -> HoldPlan:
-    supplier = payables._supplier(ctx, bill["supplier_id"])
+    supplier = payables.supplier(ctx, bill["supplier_id"])
     rows = _bill_items(ctx, bill, lock=lock)
     item = rows[0] if rows else None
     owed = quantize(sum((to_decimal(r["outstanding"]) for r in rows), Decimal(0)), bill["currency"])
@@ -123,7 +117,7 @@ def _refuse_unless_holdable(plan: HoldPlan) -> None:
 def _refuse_if_held(plan: HoldPlan, until: date | None) -> None:
     assert plan.item is not None
     if plan.item["on_hold"] and plan.item["hold_until"] == until:
-        when = f" until {_display(until)}" if until is not None else " until it is released"
+        when = f" until {display_day(until)}" if until is not None else " until it is released"
         raise Refusal(f"{plan.bill['number']} is already held{when}.", "already_held")
 
 
@@ -137,7 +131,7 @@ def _refuse_unless_held(ctx: Ctx, plan: HoldPlan) -> None:
         release = plan.item.get("hold_until") if plan.item is not None else None
         if plan.item is not None and plan.item.get("on_hold") and release is not None \
                 and release <= ctx.today:
-            raise Refusal(f"{bill['number']} is not held from {_display(release)} on.", "bill_not_held")
+            raise Refusal(f"{bill['number']} is not held from {display_day(release)} on.", "bill_not_held")
         raise Refusal(f"{bill['number']} is not on hold.", "bill_not_held")
 
 
@@ -151,8 +145,7 @@ def _outstanding_line(sh: Shown, ctx: Ctx, plan: HoldPlan) -> None:
 
 
 def _token(card, read_set) -> str:
-    return hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": read_set},
-                                     sort_keys=True).encode()).hexdigest()
+    return state_token(json.dumps({"card": card.as_dict(), "rows": read_set}, sort_keys=True))
 
 
 def preview_hold(ctx: Ctx, inp: HoldBillInput) -> Preview:
@@ -163,12 +156,12 @@ def preview_hold(ctx: Ctx, inp: HoldBillInput) -> Preview:
     sh.line("Bill", bill["number"])
     sh.line("Supplier", plan.supplier["name"])
     _outstanding_line(sh, ctx, plan)
-    sh.line("Release date", _display(inp.release_date) if inp.release_date is not None else "until released")
+    sh.line("Release date", display_day(inp.release_date) if inp.release_date is not None else "until released")
     if inp.reason:
         sh.line("Reason", inp.reason)
     sh.book("The posting stays; only payment waits.")
     if inp.release_date is not None and inp.release_date <= ctx.today:
-        sh.warning(f"{bill['number']} is not held from {_display(inp.release_date)} on; payment may take it.")
+        sh.warning(f"{bill['number']} is not held from {display_day(inp.release_date)} on; payment may take it.")
     sh.title("Hold a bill")
     card = sh.card()
     return Preview(card, _token(card, plan.read_set))
@@ -186,9 +179,9 @@ def _result(ctx: Ctx, plan: HoldPlan, held: bool, until: date | None) -> Result:
         f"{fmt(plan.owed, bill_currency)} {bill_currency} = {out} {ctx.currency}"
     if held:
         if until is not None and until <= ctx.today:
-            tail = f"it is not held from {_display(until)} on, so payment may take it"
+            tail = f"it is not held from {display_day(until)} on, so payment may take it"
         elif until is not None:
-            tail = f"payment will skip it until {_display(until)}"
+            tail = f"payment will skip it until {display_day(until)}"
         else:
             tail = "payment will skip it until it is released"
         text = f"Held {plan.bill['number']} ({total} outstanding); {tail}."
@@ -273,14 +266,14 @@ HOLD_CONTRACT = WriteContract(
     HOLD_NAME, "purchases", "write",
     "Hold a submitted supplier bill by its number, so payments skip it; the posting stays.",
     HoldBillInput, preview=preview_hold, commit=commit_hold, read_set=read_set_hold,
-    find_by_operation_key=_by_key, amounts=("outstanding",), moves_money=False,
+    find_by_operation_key=_by_key, amounts=("outstanding",), moves_money=False, policy_class="ask",
     no_date_reason={"en": "holding a bill posts nothing; only payment waits."})
 
 RELEASE_CONTRACT = WriteContract(
     RELEASE_NAME, "purchases", "write",
     "Release a held supplier bill by its number, so payments may take it again.",
     ReleaseBillInput, preview=preview_release, commit=commit_release, read_set=read_set_release,
-    find_by_operation_key=_by_key, amounts=("outstanding",), moves_money=False,
+    find_by_operation_key=_by_key, amounts=("outstanding",), moves_money=False, policy_class="ask",
     no_date_reason={"en": "releasing a bill posts nothing; payment may take it again."})
 
 CONTRACTS = [HOLD_CONTRACT, RELEASE_CONTRACT]

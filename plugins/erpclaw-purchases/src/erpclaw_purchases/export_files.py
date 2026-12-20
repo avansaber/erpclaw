@@ -17,7 +17,7 @@ from sqlalchemy import select
 from erpclaw_core import models as m
 from erpclaw_core import payables
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.export_rows import _money, _reversal_dates, _stood_at
+from erpclaw_core.export_rows import money, reversal_dates, stood_at
 from erpclaw_core.money import to_decimal
 from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
 
@@ -67,10 +67,10 @@ def _bills(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
                                          & (supplier_payment.c.id
                                             == supplier_payment_allocation.c.payment_id))).where(
         supplier_payment_allocation.c.company_id == ctx.company_id)).mappings().all()
-    pay_reversed = _reversal_dates(ctx, "supplier_payment")
+    pay_reversed = reversal_dates(ctx, "supplier_payment")
     paid: dict[str, Decimal] = {}
     for alloc_row in alloc_rows:
-        if alloc_row["posting_date"] <= hi and _stood_at(pay_reversed, alloc_row["id"], hi):
+        if alloc_row["posting_date"] <= hi and stood_at(pay_reversed, alloc_row["id"], hi):
             key = alloc_row["payable_id"]
             paid[key] = paid.get(key, Decimal(0)) + to_decimal(alloc_row["amount"])
     credit = ot.supplier_credit
@@ -84,7 +84,7 @@ def _bills(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
     for alloc_row in credit_rows:
         key = alloc_row["payable_id"]
         credited[key] = credited.get(key, Decimal(0)) + to_decimal(alloc_row["amount"])
-    bill_reversed = _reversal_dates(ctx, BILL_SOURCE)
+    bill_reversed = reversal_dates(ctx, BILL_SOURCE)
     out = []
     for row in rows:
         row = dict(row)
@@ -109,7 +109,7 @@ def _bills(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]]:
                             - credited.get(item["id"], Decimal(0)) for item in items), Decimal(0))
         entry = {"number": row["number"], "supplier": row["supplier"], "bill_date": row["bill_date"],
                  "due_date": row["due_date"], "currency": row["currency"],
-                 "total": _money(to_decimal(row["total"]), row["currency"]),
-                 "outstanding": _money(owed, row["currency"]), "status": row["status"]}
+                 "total": money(to_decimal(row["total"]), row["currency"]),
+                 "outstanding": money(owed, row["currency"]), "status": row["status"]}
         out.append(entry)
     return BILL_HEADER, out

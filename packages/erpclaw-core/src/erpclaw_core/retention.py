@@ -6,15 +6,14 @@ from __future__ import annotations
 import datetime as dt
 from pathlib import Path
 
-from sqlalchemy import literal_column, select
+from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
-from . import files, models as m
+from . import dialect, files, models as m
 from .common import now
 
 OWNER_ONLY = True  # the owner's command: under the runtime role it fails with permission denied
 
-UTC_TODAY = literal_column("(now() AT TIME ZONE 'UTC')::date")
 LEFTOVER_AGE = dt.timedelta(days=1)
 
 
@@ -35,7 +34,7 @@ def retire(engine: Engine) -> dict:
     names. Run with the owner's credential; the runtime role cannot delete a row."""
     fo, att = m.file_object, m.outbox_attachment
     with engine.begin() as conn:
-        due = conn.execute(select(fo.c.id, fo.c.company_id, fo.c.sha256).where(fo.c.retention_until < UTC_TODAY)
+        due = conn.execute(select(fo.c.id, fo.c.company_id, fo.c.sha256).where(fo.c.retention_until < dialect.utc_today(conn))
                            .order_by(fo.c.id)).all()
         held = set(conn.execute(select(att.c.file_id).where(att.c.file_id.in_([d.id for d in due]))).scalars())
         gone = [d for d in due if d.id not in held]
@@ -51,15 +50,9 @@ def retire(engine: Engine) -> dict:
     leftovers = _remove_leftovers(engine, root)
     with engine.connect() as conn:
         server = files.server_identity(conn)
-        marks = files.clean_restore_marks(server, lambda name: _database_exists(conn, name))
+        marks = files.clean_restore_marks(server, lambda name: dialect.database_exists(conn, name))
     return {"retired": len(gone), "skipped_named_by_messages": len(held), "files_removed": removed,
             "leftovers_removed": leftovers, "restore_marks": marks}
-
-
-def _database_exists(conn, name: str | None) -> bool:
-    """Whether the server has the database now; asked at the moment of each decision, never from an earlier list."""
-    return name is not None and conn.exec_driver_sql("SELECT 1 FROM pg_database WHERE datname = %(n)s",
-                                                     {"n": name}).first() is not None
 
 
 def _remove_leftovers(engine: Engine, root: Path) -> int:

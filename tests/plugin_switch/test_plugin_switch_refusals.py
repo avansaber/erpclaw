@@ -18,7 +18,7 @@ def test_unknown_plugin_and_already_on():
         with pytest.raises(Refusal) as exc:
             approvals.propose(eng, REGISTRY.contracts["switch_on_plugin"], {"plugin": "payroll"})
         assert exc.value.code == "plugin_unknown"
-        assert exc.value.message == "ERPClaw has no plugin called payroll."
+        assert exc.value.message == "ERPClaw has no app called payroll."
         assert exc.value.data["field"] == "plugin"
         off = {c["ref"] for c in exc.value.data["choices"]}
         assert {"manufacturing", "email", "email_folder"} <= off
@@ -27,6 +27,11 @@ def test_unknown_plugin_and_already_on():
             approvals.propose(eng, REGISTRY.contracts["switch_on_plugin"], {"plugin": "sales"})
         assert exc.value.code == "plugin_already_on"
         assert exc.value.message == "Sales is already switched on."
+        assert {c["ref"] for c in exc.value.data["choices"]} == off
+        with pytest.raises(Refusal) as exc:
+            approvals.propose(eng, REGISTRY.contracts["switch_on_plugin"], {"plugin": "core"})
+        assert exc.value.code == "plugin_is_core"
+        assert exc.value.message == "The core of ERPClaw is always on."
         assert {c["ref"] for c in exc.value.data["choices"]} == off
     finally:
         drop_everything(eng)

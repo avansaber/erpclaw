@@ -28,6 +28,7 @@ def propose(engine, name: str, role: str):
                              {"name": name, "role": role}, principal=fresh(engine, owner(engine)))
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_add_person_trims_the_name(engine):
     card = propose(engine, "  Priya  ", "bookkeeper")
     assert card.status == "card"
@@ -65,6 +66,7 @@ def test_add_person_takes_no_date_and_posts_nothing():
     assert admin.AddPerson.model_validate({"name": "X", "role": "viewer"}).takes_no_date(None) is True
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_card_shape_for_each_role(engine):
     display = {"viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager", "owner": "Owner"}
     for role in ("viewer", "bookkeeper", "manager", "owner"):
@@ -80,6 +82,7 @@ def test_card_shape_for_each_role(engine):
         assert "business_date" not in card.card
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_may_and_may_not_come_from_the_role(engine):
     expect = {
         "viewer": ("Look things up", "Prepare or approve cards, undo, add people, change settings"),
@@ -96,6 +99,7 @@ def test_may_and_may_not_come_from_the_role(engine):
         assert lines["May not"] == may_not
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_direct_add_person_validates_name_and_role(engine):
     with engine.begin() as conn:
         cid = company_ctx(conn).company_id
@@ -107,6 +111,7 @@ def test_direct_add_person_validates_name_and_role(engine):
         assert exc.value.code == "invalid_field"
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_duplicate_check_ignores_case_and_spaces(engine):
     card = propose(engine, "Priya", "bookkeeper")
     out = approvals.approve(engine, card.approval_id, card.digest, principal=fresh(engine, owner(engine)))

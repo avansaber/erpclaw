@@ -120,7 +120,7 @@ def test_an_open_work_read_that_is_not_one_of_its_read_services_is_refused():
 
 def test_a_document_on_an_undeclared_series_or_foreign_model_is_refused():
     doc = [DocumentDecl(kind="planted_invoice", series="ZZZ", model="quote")]
-    assert "series ZZZ, which no loaded plugin declares" in refused(
+    assert "series ZZZ, which no loaded app declares" in refused(
         _planted("extra_first", services=list(sp.PROVIDER_SERVICES), documents=doc))
     doc = [DocumentDecl(kind="planted_invoice", series="INV", model="record")]
     assert "reads record, which is not one of its read services" in refused(
@@ -129,9 +129,9 @@ def test_a_document_on_an_undeclared_series_or_foreign_model_is_refused():
 
 def test_a_plugin_that_needs_a_newer_contract_is_refused_with_the_fix():
     with pytest.raises(PluginRefused) as caught:
-        fill(_consumer(plugin_contract="plugin/6"))
-    assert str(caught.value) == ("plugin svc_consumer: needs plugin contract plugin/6, this engine offers "
-                                 "plugin/5. Install a newer engine.")
+        fill(_consumer(plugin_contract="plugin/7"))
+    assert str(caught.value) == ("app svc_consumer: needs plugin contract plugin/7, this engine offers "
+                                 "plugin/6. Install a newer engine.")
 
 
 def test_a_default_connector_is_refused():

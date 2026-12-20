@@ -8,6 +8,11 @@ credits count nothing, because they move no money: the paid share already stops 
 goods sold and every other posting count on their own date, as on the accrual basis. A landed cost follows the
 payment of the bill it names.
 
+The cash basis cannot show the wages of an imported pay run: the run owes them on liability accounts, and their
+payment, on any date, touches no expense account. So no figure is shown while the books hold a standing pay run
+(one that no reversal takes back), whatever the period, nor for a period that holds an income or expense line of a
+pay run or of its reversal.
+
 Every posting type has one rule in CASH_RULES; a posting of a type with no rule is refused by name, never
 guessed. Read with SELECT only.
 """
@@ -28,7 +33,8 @@ from erpclaw_core.plugins import call_service
 from erpclaw_reports import shared
 from erpclaw_reports.builders.aged_payables import _posted, _undone
 
-SHARE, DATED, NOTHING = "share", "dated", "nothing"
+SHARE, DATED, NOTHING, NO_PAY_RUN = "share", "dated", "nothing", "no_pay_run"
+PAY_RUN = "payroll_run"
 REVERSAL = ":reversal"
 ZERO = Decimal("0")
 
@@ -39,7 +45,8 @@ def _both(voucher_type: str, rule: str) -> dict[str, str]:
 
 
 # One rule for each posting type and its reversal. "share": its income and expense lines count by the paid share
-# of its document; "dated": they count on the posting's date; "nothing": they never count on a cash basis.
+# of its document; "dated": they count on the posting's date; "nothing": they never count on a cash basis;
+# "no_pay_run": the report is refused.
 CASH_RULES: dict[str, str] = {
     "sales_invoice": SHARE,
     "sales_invoice:reversal": NOTHING,  # a cancel, refused while a payment stands
@@ -70,6 +77,14 @@ CASH_RULES: dict[str, str] = {
     **_both("transfer", DATED),
     **_both("tax_payment", DATED),
     **_both("mfg_completion", DATED),
+    **_both("mfg_kit_build", DATED),  # components into a kit on its date: no money moves
+    **_both("mfg_kit_unbuild", DATED),
+    **_both("maint_visit_issue", DATED),
+    **_both("asset_depreciation", DATED),  # no money moves
+    **_both("asset_disposal", DATED),
+    **_both(PAY_RUN, NO_PAY_RUN),  # owes wages on liability accounts: no money moves at the import
+    **_both("pos_rounding", DATED),  # on a sale or a return paid at the counter
+    **_both("pos_session_close", DATED),  # cash counted over or short in the drawer
     **_both("opening", DATED),
     **_both("year_end_close", NOTHING),  # left out as on the accrual basis
     **_both("currency_revaluation", NOTHING),  # an unrealised exchange difference: no money moved
@@ -186,8 +201,20 @@ def _unknown(voucher_types) -> None:
                       "Nothing was changed.", "cash_basis_unknown_posting", types=unknown)
 
 
+def _pay_run_stands(ctx: Ctx) -> bool:
+    """Whether the books hold a pay run, of any date, that no reversal takes back."""
+    return bool(_posted(ctx, PAY_RUN, dt.date.max) - _undone(ctx, PAY_RUN, dt.date.max))
+
+
+def _pay_run_refusal() -> Refusal:
+    return Refusal("The books hold an imported pay run, and the cash basis cannot show its wages. Use the accrual "
+                   "basis. Nothing was changed.", "cash_basis_pay_run")
+
+
 def cash_sums(ctx: Ctx, accounts: list[dict], start: dt.date, end: dt.date) -> CashSums:
     """The cash-basis sums of the income and expense leaves among `accounts` over the window."""
+    if _pay_run_stands(ctx):
+        raise _pay_run_refusal()
     leaves = [a for a in accounts if not a["is_group"]]
     ids = [a["id"] for a in leaves]
     out: dict[str, Decimal] = {aid: ZERO for aid in ids}
@@ -201,6 +228,8 @@ def cash_sums(ctx: Ctx, accounts: list[dict], start: dt.date, end: dt.date) -> C
     # The lines dated in the window: a type with no rule is refused by name before anything is summed.
     dated = _lines(ctx, ids, targets, [p.c.posting_date >= start, p.c.posting_date <= end])
     _unknown(row.voucher_type for row in dated)
+    if any(CASH_RULES[row.voucher_type] == NO_PAY_RUN for row in dated):  # a reversed run: never half of it
+        raise _pay_run_refusal()
     landed_in_window = False
     for row in dated:
         rule = CASH_RULES[row.voucher_type]

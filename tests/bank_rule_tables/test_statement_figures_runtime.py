@@ -54,6 +54,7 @@ def test_the_runtime_login_changes_a_statement_count_total_and_date(engine, runt
 @pytest.mark.parametrize("column,value", [("name", "'feed-1100-1'"), ("account_id", "'other'"),
                                           ("start_balance", "'1.00'"), ("end_balance", "'1.00'"),
                                           ("operation_key", "'other'")])
+@pytest.mark.postgres_only("roles and grants")
 def test_the_runtime_login_changes_no_other_statement_column(engine, runtime_engine, column, value):
     sid = _draft_statement(engine)
     with pytest.raises(DBAPIError, match="permission denied"):

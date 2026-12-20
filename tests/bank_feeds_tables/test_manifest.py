@@ -48,7 +48,7 @@ def test_manifest_declares_the_tables_and_names_bank():
     assert manifest.services == [ServiceDecl(name="due_work", effect="read")] and manifest.uses == USES
     assert manifest.key_names == ["simplefin_access_url"]
     assert manifest.state_tables == list(TABLES)
-    assert manifest.plugin_contract == "plugin/5"
+    assert manifest.plugin_contract == "plugin/6"
     assert manifest.areas == [AreaDecl(key="bank_feeds",
                                        words="bank lines from your bank through SimpleFIN, without a file",
                                        place=86)]

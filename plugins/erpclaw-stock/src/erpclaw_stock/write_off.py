@@ -27,7 +27,7 @@ from sqlalchemy import select
 
 from erpclaw_core import integration, ledger, masters, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.numbering import next_number
 from erpclaw_core.units import stock_quantity
@@ -293,7 +293,9 @@ def preview_write_off(ctx: Ctx, inp: WriteOffStock) -> Preview:
             sh.book(f"{account['number']} {account['name']}{mapped}: {side} {sh.amount(value)} {ctx.currency}")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
-    return Preview(card, token)
+    # the approval amount: the stock cost that posts, nothing when it is below the smallest unit
+    posted = sum((line.debit for line in plan.lines), Decimal(0))
+    return Preview(card, token, needs=ApprovalNeeds(amount=posted))
 
 
 def write_off_read_set(ctx: Ctx, inp: WriteOffStock) -> list[tuple[str, str]]:
@@ -311,6 +313,7 @@ def commit_write_off(ctx: Ctx, inp: WriteOffStock, key: str) -> Result:
     number = next_number(ctx, "SW", plan.date)
     ctx.conn.execute(t.voucher.insert().values(id=voucher_id, company_id=ctx.company_id, kind="write_off",
         number=number, posting_date=plan.date, reason=inp.reason, created_at=now()))
+    written = []
     for line_no, mv in enumerate(plan.moves, 1):
         mv.line_no = line_no
         values = dict(id=new_id(), company_id=ctx.company_id, voucher_id=voucher_id, line_no=mv.line_no,
@@ -326,8 +329,9 @@ def commit_write_off(ctx: Ctx, inp: WriteOffStock, key: str) -> Result:
         if plan.bin is not None:
             values["bin_id"] = plan.bin.bin_id
         ctx.conn.execute(t.voucher_line.insert().values(**values))
-        s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id)
-    follow(ctx, plan.item["id"], plan.move.pair.wh["id"], plan.bin, -sum((mv.qty for mv in plan.moves), Decimal(0)))
+        written.append(s._entry_id(ctx, mv, plan.date, VOUCHER, voucher_id))
+    follow(ctx, plan.item["id"], plan.move.pair.wh["id"], plan.bin, -sum((mv.qty for mv in plan.moves), Decimal(0)),
+           written)
     if plan.lines:
         ledger.post(ctx, plan.date, VOUCHER, voucher_id, plan.lines, operation_key=key)
     sh = Shown(ctx.currency)
@@ -360,4 +364,4 @@ def find_write_off(ctx: Ctx, key: str) -> Result | None:
 
 CONTRACT = WriteContract(NAME, "stock", "write", "Write off damaged, expired or lost stock at its actual book cost.",
     WriteOffStock, preview=preview_write_off, commit=commit_write_off, find_by_operation_key=find_write_off,
-    read_set=write_off_read_set, planned=None, amounts=("value",), moves_money=True)
+    read_set=write_off_read_set, planned=None, amounts=("value",), moves_money=True, policy_class="routine")

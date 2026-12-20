@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import select
 
-from conftest import drop_everything, empty_books
+from conftest import IS_SQLITE_RUN, drop_everything, empty_books
 from erpclaw_core import administration as admin
 from erpclaw_core import approvals, models as m, setup
 from erpclaw_core import principals as pr
@@ -120,6 +120,28 @@ def test_old_id_already_in_books_refuses(books):
     assert refused.message == "Row 2: old id C-001 already names Acme Corporation."
 
 
+def test_same_name_twice_in_one_file_refuses_in_exact_words(books):
+    _hold(books, "twice-words.csv", "Customer\nAcme Corporation\nHooli\nacme corporation\n")
+    refused = _refuses(books, "import_movein_customers",
+                       {"file": "twice-words.csv", "source": "spreadsheet",
+                        "column_map": TWICE_MAP})
+    assert refused.code == "party_twice"
+    assert refused.message == "Row 4: acme corporation appears twice in this file."
+
+
+def test_name_near_an_earlier_row_of_the_same_file_warns_in_exact_words(books):
+    _hold(books, "near-rows.csv", "Customer\nHooli North\nHooli South\n")
+    contract = REGISTRY.contracts["import_movein_customers"]
+    card = approvals.propose(books, contract, {"file": "near-rows.csv", "source": "spreadsheet",
+                                               "column_map": TWICE_MAP})
+    assert card.status == "card", (card.status, card.text)
+    assert card.card["warnings"] == [
+        "Row 3: Hooli North is already a customer; this adds Hooli South as another one."]
+    out = approvals.approve(books, card.approval_id, card.digest)
+    assert out.status == "committed", (out.status, out.text)
+    assert _run(books, "list_customers", {}).data["count"] == 2
+
+
 def test_near_name_warns_and_imports(books):
     with books.begin() as conn:
         from erpclaw_core import masters
@@ -167,9 +189,31 @@ def test_blank_file_refuses(books):
     assert refused.code == "import_blank_file"
 
 
+def test_a_row_the_card_shows_holding_a_password_refuses(books):
+    """A customer file whose second row holds a password in its City column is refused with the key refusal before
+    any card, and no customer is stored. The password is short words, which the upload check lets through."""
+    _hold(books, "keys.csv", "Customer,City\nAcme Corporation,Austin\nHooli,password: red fox\n")
+    refused = _refuses(books, "import_movein_customers",
+                       {"file": "keys.csv", "source": "spreadsheet",
+                        "column_map": {"Customer": "customer", "City": "city"}})
+    assert refused.code == "credential_refused"
+    assert _run(books, "list_customers", {}).data["count"] == 0
+
+
 def _person(eng, name):
     with eng.begin() as conn:
         ctx = company_ctx(conn)
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            from erpclaw_core.common import new_id, now
+
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in ("view", "draft", "approve", "post"):
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=ctx.company_id, permission=perm))
+            return pr.by_id(conn, pid)
         token = admin.add_principal(conn, name, ["view", "draft", "approve", "post"],
                                     [ctx.company_id])
         return pr.authenticate(conn, token)

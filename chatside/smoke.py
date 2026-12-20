@@ -127,6 +127,13 @@ BOOKS_TOOL = {
     "annotations": {"readOnlyHint": True, "destructiveHint": False},
 }
 BOOKS_TOOL_TEXT = "pong"
+# Patch 41 asks the books before every model request whether a live consent
+# covers the request's route: the books call ``check_consent``, never offered
+# to the model, so it is not in the tool list. The stand-in books stand for
+# books that need no consent, so they answer live, as the books server does
+# there; the serve check's first request then reaches the stand-in model.
+BOOKS_CONSENT_CHECK = "check_consent"
+BOOKS_CONSENT_LIVE = {"kind": "consent", "consent": "live"}
 # Used only when the client's initialize names no protocol version.
 BOOKS_PROTOCOL = "2025-06-18"
 
@@ -216,10 +223,10 @@ class _InstructionURLHandler(BaseHTTPRequestHandler):
 class _Books(ThreadingHTTPServer):
     """A stand-in books server: MCP over Streamable HTTP, JSON answers only.
 
-    It answers ``initialize``, ``ping``, ``tools/list`` (one harmless tool)
-    and ``tools/call`` (a fixed line), takes notifications with 202, and
-    refuses the event stream (GET) and session end (DELETE) with 405, as the
-    protocol allows. It keeps no session and writes nothing. Bind it to
+    It answers ``initialize``, ``ping``, ``tools/list`` (one harmless tool),
+    ``tools/call`` (a fixed line) and the consent check (live, not listed),
+    takes notifications with 202, and refuses the event stream (GET) and
+    session end (DELETE) with 405, as the protocol allows. It keeps no session and writes nothing. Bind it to
     127.0.0.1 with port 0, so the system picks a free port.
     """
 
@@ -269,6 +276,9 @@ class _BooksHandler(BaseHTTPRequestHandler):
             reply["result"] = {"tools": [BOOKS_TOOL]}
         elif method == "tools/call" and params.get("name") == BOOKS_TOOL["name"]:
             reply["result"] = {"content": [{"type": "text", "text": BOOKS_TOOL_TEXT}], "isError": False}
+        elif method == "tools/call" and params.get("name") == BOOKS_CONSENT_CHECK:
+            text = json.dumps(BOOKS_CONSENT_LIVE)
+            reply["result"] = {"content": [{"type": "text", "text": text}], "isError": False}
         else:
             reply["error"] = {"code": -32601, "message": f"not offered by the stand-in books: {method}"}
         return reply

@@ -13,7 +13,8 @@ from erpclaw_core import models as m
 from erpclaw_core.plugins import REGISTRY
 
 from bookdiff import changes, snapshot
-from conftest import empty_books
+from conftest import IS_SQLITE_RUN, empty_books
+from erpclaw_core.common import new_id, now
 
 
 def _owner(engine):
@@ -23,7 +24,16 @@ def _owner(engine):
 def _second(engine, name="amina", permissions=("view", "draft", "approve", "post")):
     with engine.begin() as conn:
         cid = conn.execute(select(m.company.c.id)).scalar_one()
-        administration.add_principal(conn, name, list(permissions), [cid])
+        if IS_SQLITE_RUN:  # file books refuse a second person at creation; seed the row as setup
+            pid = new_id()
+            conn.execute(m.principal.insert().values(
+                id=pid, name=name, kind="person", disabled=False, grants_version=1,
+                token_sha256=None, created_at=now()))
+            for perm in permissions:
+                conn.execute(m.principal_grant.insert().values(
+                    principal_id=pid, company_id=cid, permission=perm))
+        else:
+            administration.add_principal(conn, name, list(permissions), [cid])
     return door.person(engine, name)
 
 
@@ -83,7 +93,10 @@ def test_wrong_digest_unknown_card_and_missing_approve_right(engine):
     waiting = door.act(engine, "create_invoice", dict(INVOICE), clerk)
     assert waiting["approvable"] is False
     refused = door.approve(engine, waiting["card_id"], waiting["digest"], clerk)
-    assert refused["code"] == "forbidden"
+    if IS_SQLITE_RUN:  # the door refuses a second person before the card's own guard
+        assert refused["code"] == "single_person"
+    else:
+        assert refused["code"] == "forbidden"
 
 
 def test_second_card_in_one_conversation_replaces_the_first(engine):
@@ -145,6 +158,7 @@ def test_tools_lists_actions_by_right_and_setup_first(monkeypatch):
         eng.dispose()
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_tools_shape_rights_and_disabled_plugin(engine):
     from erpclaw_core import plugins as plug
 

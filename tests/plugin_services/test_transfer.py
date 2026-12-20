@@ -16,6 +16,8 @@ from erpclaw_core.previews import require_bank_or_clearing
 
 import services_caller as caller
 from service_plugins import install
+from conftest import empty_books
+
 
 DAY = "2026-10-20"
 

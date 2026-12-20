@@ -36,16 +36,20 @@ OPENROUTER_ROUTE = "openrouter/qwen/qwen3.5-9b"
 PLACEHOLDER_HOST = "models.example.invalid"
 BOOKS_DATA = ("Stark", "USD", "4870", "3170", "INV-")
 
-ANTHROPIC_PARAGRAPH = (
+ANTHROPIC_PARAGRAPH = [
     "To answer you, Claude Sonnet 5.5 from Anthropic reads the parts of your books that each "
-    "question needs: names, amounts, dates and documents. Anthropic is a separate company, and "
-    "its own terms apply to that data. Nothing goes to Anthropic until you approve. You can "
-    "withdraw this consent at any time.")
-MUSE_PARAGRAPH = (
+    "question needs: names, amounts, dates and documents. That data goes to Anthropic, and its "
+    "own terms apply to it.",
+    "Nothing goes to Anthropic until you approve: not what you type, not a photo or file you add, and not your "
+    "books' answers to Claude Sonnet 5.5. The chat page, the full-screen chat, and the erpclaw run, mini and acp "
+    "commands all check for your approval before every request."]
+MUSE_PARAGRAPH = [
     "To answer you, muse-spark-1.3 from Meta reads the parts of your books that each question "
-    "needs: names, amounts, dates and documents. Meta is a separate company, and its own terms "
-    "apply to that data. Nothing goes to Meta until you approve. You can withdraw this consent "
-    "at any time.")
+    "needs: names, amounts, dates and documents. That data goes to Meta, and its own terms "
+    "apply to it.",
+    "Nothing goes to Meta until you approve: not what you type, not a photo or file you add, and not your books' "
+    "answers to muse-spark-1.3. The chat page, the full-screen chat, and the erpclaw run, mini and acp commands all "
+    "check for your approval before every request."]
 
 
 @pytest.fixture
@@ -71,8 +75,16 @@ async def _approve(app, cookies, token) -> dict:
     return json.loads(payload.decode())
 
 
-def _token(out: dict) -> str:
-    return out["link"].rsplit("/a/", 1)[1]
+def _token(built, session: str, route: str | None = None) -> str:
+    """The page token of the consent card that waits in this conversation, for the route when one is named. The
+    gate's answer to the model holds no link, so the test reads the card the person is shown."""
+    waiting = [c for c in _consent_cards(built, session) if c.state == "waits"]
+    if route is not None:
+        provider, model = route.split("/", 1)
+        waiting = [c for c in waiting
+                   if (c.card["fields"]["provider"], c.card["fields"]["model_id"]) == (provider, model)]
+    (card,) = waiting
+    return card.page_token
 
 
 def _approval_status(engine, card_id: str) -> str:
@@ -97,16 +109,18 @@ def test_every_consent_card_leads_with_the_decided_paragraph(real_books, route, 
         assert out["kind"] == "card_waits" and out["action"] == "consent_hosted_model", out
         (card,) = _consent_cards(built, "s-words")
         books = [entry["text"] for entry in card.card["books"]]
-        assert books[0] == first
+        assert books[:2] == first
         assert not any(PLACEHOLDER_HOST in entry for entry in books)
         assert TEXT["unreviewed"] not in books
         if route == MUSE_ROUTE:
-            assert books[1:] == [TEXT[k] for k in ("recipient", "sharing", "standard_training", "third_party",
-                                                   "photo", "guard", "undo", "private", "unknown_retention")]
+            assert books[2:] == [TEXT[k] for k in ("recipient", "sharing", "standard_training", "third_party",
+                                                   "photo", "guard", "undo", "withdraw", "private",
+                                                   "unknown_retention")]
             assert ["Details", "api.meta.ai, muse-spark-1.3, muse"] in [
                 [row["label"], row["value"]] for row in card.card["rows"]]
         else:
-            assert books[1:] == [TEXT[k] for k in ("photo", "guard", "undo", "private", "unknown_retention")]
+            assert books[2:] == [TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private",
+                                                   "unknown_retention")]
 
     asyncio.run(scenario())
 
@@ -163,12 +177,12 @@ def test_a_model_change_in_a_session_needs_the_new_routes_own_consent(real_books
         async with Client(built.mcp_server, mode="legacy") as client:
             first = await _metric(client, "s-switch", ANTHROPIC_ROUTE)
             cookies = await _sign_in_owner(real_books, built.app)
-            assert (await _approve(built.app, cookies, _token(first)))["state"] == "posted"
+            assert (await _approve(built.app, cookies, _token(built, "s-switch")))["state"] == "posted"
             reads = await _metric(client, "s-switch", ANTHROPIC_ROUTE)
             assert reads["kind"] == "read" and reads["data"]["value"] == "4870.00", reads
             switched = await _metric(client, "s-switch", OPENROUTER_ROUTE)
             assert switched["kind"] == "card_waits", switched
-            assert switched["action"] == "consent_hosted_model" and switched["link"] != first["link"]
+            assert switched["action"] == "consent_hosted_model" and "link" not in switched
             assert not any(secret in json.dumps(switched) for secret in BOOKS_DATA)
             newest = [c for c in _consent_cards(built, "s-switch") if c.state == "waits"]
             assert [(c.card["fields"]["provider"], c.card["fields"]["model_id"]) for c in newest] == [
@@ -234,13 +248,13 @@ def test_the_status_tool_checks_the_consent_first(real_books):
             out = tool_payload(await client.call_tool(
                 "get_approval_status", {}, meta=_route_meta("s-status", ANTHROPIC_ROUTE)))
             assert out["kind"] == "card_waits" and out["action"] == "consent_hosted_model", out
-            assert out["waits_for"] == "you" and out["link"]
+            assert out["waits_for"] == "you" and "link" not in out
             again = tool_payload(await client.call_tool(
                 "get_approval_status", {}, meta=_route_meta("s-status", ANTHROPIC_ROUTE)))
             assert again == out
             assert len(_consent_cards(built, "s-status")) == 1
             cookies = await _sign_in_owner(real_books, built.app)
-            assert (await _approve(built.app, cookies, _token(out)))["state"] == "posted"
+            assert (await _approve(built.app, cookies, _token(built, "s-status")))["state"] == "posted"
             status = tool_payload(await client.call_tool(
                 "get_approval_status", {}, meta=_route_meta("s-status", ANTHROPIC_ROUTE)))
             assert status["kind"] == "card_status" and status["status"] == "answered", status
@@ -252,6 +266,7 @@ def test_the_status_tool_checks_the_consent_first(real_books):
 # --- the consent card's wait ------------------------------------------------------
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_a_person_who_may_not_approve_waits_for_another_person(real_books):
     with real_books.begin() as conn:
         company = conn.execute(select(m.company.c.id)).scalar_one()
@@ -272,7 +287,7 @@ def test_a_person_who_may_not_approve_waits_for_another_person(real_books):
         owner_built = build_open(real_books, door.person(real_books), open_page=False)
         async with Client(owner_built.mcp_server, mode="legacy") as client:
             mine = await _metric(client, "s-owner", MUSE_ROUTE)
-        assert mine["waits_for"] == "you" and mine["link"]
+        assert mine["waits_for"] == "you" and "link" not in mine
 
     asyncio.run(scenario())
 
@@ -283,20 +298,20 @@ def test_the_consent_card_never_ends_a_card_that_waits_in_the_conversation(real_
         async with Client(built.mcp_server, mode="legacy") as client:
             first = await _metric(client, "s-both", ANTHROPIC_ROUTE)
             cookies = await _sign_in_owner(real_books, built.app)
-            assert (await _approve(built.app, cookies, _token(first)))["state"] == "posted"
+            assert (await _approve(built.app, cookies, _token(built, "s-both")))["state"] == "posted"
             change = tool_payload(await client.call_tool(
                 "add_customer", {"name": "Both Wait Customer"},
                 meta=_route_meta("s-both", ANTHROPIC_ROUTE)))
             assert change["kind"] == "card_waits" and change["action"] == "add_customer", change
             consent = await _metric(client, "s-both", OPENROUTER_ROUTE)
             assert consent["kind"] == "card_waits" and consent["action"] == "consent_hosted_model"
-            assert consent["link"] != change["link"]
+            assert "link" not in consent and change["link"]
             waiting = {c.action: c for c in built.store._cards.values()
                        if c.conversation_id == conv_id("s-both") and c.state == "waits"}
             assert set(waiting) == {"add_customer", "consent_hosted_model"}
             for card in waiting.values():
                 assert _approval_status(real_books, card.card_id) == "pending"
-            assert (await _approve(built.app, cookies, _token(change)))["state"] == "posted"
+            assert (await _approve(built.app, cookies, change["link"].rsplit("/a/", 1)[1]))["state"] == "posted"
             assert _approval_status(real_books, waiting["consent_hosted_model"].card_id) == "pending"
             assert waiting["consent_hosted_model"].state == "waits"
             # Approving this second route waits on one live consent per company and route.

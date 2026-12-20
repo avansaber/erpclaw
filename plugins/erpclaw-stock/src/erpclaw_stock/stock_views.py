@@ -128,7 +128,7 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
     warehouses = s.warehouses(ctx)
     by_warehouse = {w["id"]: w for w in warehouses}
     items = _items(ctx)
-    wanted_warehouse = (masters._match(warehouses, inp.warehouse, "warehouse")["id"]
+    wanted_warehouse = (masters.match(warehouses, inp.warehouse, "warehouse")["id"]
                         if inp.warehouse is not None else None)
     wanted_items = _matching_items(items, inp.item) if inp.item is not None else None
     if inp.lot is not None:

@@ -19,7 +19,9 @@ EXPECTED = ('{"version": "connector-manifest-v1", "connectors": ['
             '"networkHosts": ["bridge.simplefin.org", "beta-bridge.simplefin.org"]}, '
             '{"connectorId": "payments", "displayName": "Online payments", '
             '"keyNames": ["stripe_restricted_key", "paypal_client_id", "paypal_client_secret"], '
-            '"networkHosts": ["api.stripe.com", "api-m.paypal.com", "api-m.sandbox.paypal.com"]}]}')
+            '"networkHosts": ["api.stripe.com", "api-m.paypal.com", "api-m.sandbox.paypal.com"]}, '
+            '{"connectorId": "shop_link", "displayName": "Online shop", '
+            '"keyNames": ["shop_link_key"], "networkHosts": []}]}')
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +89,7 @@ def test_planted_connector_is_listed_in_its_sorted_place(monkeypatch, capsys):
     assert out.err == ""
     document = json.loads(out.out)
     assert document["version"] == "connector-manifest-v1"
-    assert [c["connectorId"] for c in document["connectors"]] == ["aaa_first", "bank_feeds", "payments"]
+    assert [c["connectorId"] for c in document["connectors"]] == ["aaa_first", "bank_feeds", "payments", "shop_link"]
     assert document["connectors"][0] == {"connectorId": "aaa_first", "displayName": "Aaa First",
                                          "keyNames": ["aaa_key"], "networkHosts": ["aaa.example.com"]}
 

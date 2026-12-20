@@ -21,7 +21,7 @@ from sqlalchemy.engine import Connection
 
 from ..common import check_capability
 from ..contracts import FIGURES_ID, figures_planned_text, planned_capability, planned_reply, planned_text
-from ..plugins import REGISTRY, enabled_plugins, load_plugins
+from ..plugins import REGISTRY, _recorded_and_enabled, enabled_plugins, load_plugins
 
 PLANNED = Path(__file__).with_name("planned.json")
 MAX_CHOICES = 3
@@ -83,6 +83,10 @@ def capability(entry: Entry) -> str:
     return f"{entry.state}.{entry.id}"
 
 
+def operation_label(name: str) -> str:
+    return " ".join({"plugin": "app", "plugins": "apps"}.get(word, word) for word in name.split("_"))
+
+
 def _on(contract, enabled: set[str]) -> bool:
     return REGISTRY.contract_plugin[contract.name] in enabled and not contract.planned
 
@@ -109,7 +113,7 @@ def switched_on_names(conn: Connection) -> list[str]:
             names.extend(TEXT[LANGUAGE].get("metric_" + m.name + "_plain", m.title.lower())
                          for m in metrics if not m.planned)
         else:
-            names.append(c.plain or c.name.replace("_", " "))
+            names.append(c.plain or operation_label(c.name))
     return list(dict.fromkeys(names))
 
 
@@ -130,7 +134,7 @@ def _unsupported_reply(u: Unsupported, enabled: set[str]) -> str:
         return u.reply
     if remedy.planned:
         return f"{u.reply} {planned_reply(remedy)}"
-    name = remedy.planned_name or remedy.name.replace("_", " ")
+    name = remedy.planned_name or operation_label(remedy.name)
     return f"{u.reply} {name[0].upper()}{name[1:]} is not switched on in these books."
 
 
@@ -142,42 +146,51 @@ def _planned_data() -> dict:
 
 
 def _planned() -> list[dict]:
-    return _planned_data()["entries"]
+    data = _planned_data()
+    entries = data["entries"]
+    if count := data.get("customer_count"):
+        entries.append(count)
+    return entries
+
+
+def _off_app_reply(plugin: str, recorded: set[str]) -> str:
+    status = ("is switched off" if plugin in recorded else "ships with ERPClaw and is not set up")
+    return f"That needs the {plugin} app, which {status} in these books."
 
 
 def catalogue(conn: Connection) -> list[Entry]:
     """Every entry for these books, sorted by id."""
     from ..core_contracts import say
     load_plugins()
-    enabled = enabled_plugins(conn)
+    recorded, enabled = _recorded_and_enabled(conn)
     stock_on = stock_item_creation_on(enabled)
     planned = _planned()
+    delivered = {area for name in enabled if name in REGISTRY.plugins
+                 for area in REGISTRY.plugins[name].manifest.planned_areas}
     out: list[Entry] = []
     for c in REGISTRY.contracts.values():
         if c.name in ("get_metric", "consent_hosted_model"):  # metrics are entries of their own; get_metric is how they run
             continue
         plugin = REGISTRY.contract_plugin[c.name]
-        out.append(Entry(f"op.{c.name}", "operation", c.name.replace("_", " "), c.description,
+        out.append(Entry(f"op.{c.name}", "operation", operation_label(c.name), c.description,
                          "planned" if c.planned else "installed" if plugin in enabled else "available", plugin,
-                         wave=c.planned, target=c.name))
+                         wave=c.planned, target=c.name,
+                         reply=_off_app_reply(plugin, recorded) if not c.planned and plugin not in enabled else ""))
     for mt in REGISTRY.metrics.values():
         plugin = REGISTRY.metric_plugin[mt.name]
         out.append(Entry(f"metric.{mt.name}", "metric", mt.title, mt.definition,
                          "planned" if mt.planned else "installed" if plugin in enabled else "available", plugin,
-                         wave=mt.planned, target=mt.name))
+                         wave=mt.planned, target=mt.name,
+                         reply=_off_app_reply(plugin, recorded) if not mt.planned and plugin not in enabled else ""))
     for a in planned:
         if a["id"] == "planned.stock_item" and stock_on:
             continue  # these requests now go through add_item
-        if a["installed_as"] and all(p in enabled for p in a["installed_as"]):
+        if a["id"] in delivered or (a.get("installed_as") and all(p in enabled for p in a["installed_as"])):
             continue  # delivered by plugins installed in these books
         out.append(Entry(a["id"], "area", a["name"], a["name"], "planned", wave=a["wave"],
-                         reply=(say("customer_count_reply") if a["id"] == "planned.customer_counts" else a.get("reply", "")), instead_of=tuple(a.get("instead_of", ())),
+                         reply=(say("customer_count_reply") if a["id"] == "planned.customer_counts" else a.get("reply", "")),
+                         instead_of=tuple(a.get("instead_of", ())),
                          except_exact_phrases=tuple(a.get("except_exact_phrases", ()))))
-    count = _planned_data()["customer_count"] if "customer_count" in _planned_data() else None
-    if count:
-        out.append(Entry(count["id"], "area", count["name"], count["name"],
-                         "planned", wave=count["wave"], reply=say("customer_count_reply"),
-                         instead_of=tuple(count["instead_of"])))
     for u in UNSUPPORTED:
         out.append(Entry(u.id, "operation", u.name, u.name, "unsupported",
                          reply=_unsupported_reply(u, enabled)))
@@ -210,8 +223,8 @@ def decide(candidates: list[Entry], pick: str, on_now: str = "") -> Decision:
     if chosen.state == "installed":
         return Decision("a", chosen, None)
     if chosen.state == "available":
-        return Decision("c", chosen, f"That needs the {chosen.plugin} plugin, which is available but not installed "
-                                     "in these books.", capability=capability(chosen))
+        return Decision("c", chosen, chosen.reply or f"That needs the {chosen.plugin} app, which is not switched "
+                                     "on in these books.", capability=capability(chosen))
     if chosen.state == "unsupported":
         return Decision("d", chosen, chosen.reply + tail, capability=capability(chosen))
     if chosen.kind == "metric":  # a figure is named as figures and reports, never by its own title

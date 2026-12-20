@@ -85,12 +85,16 @@ invoice = Table(
     Column("old_number", Text, nullable=True),
     Column("opening", Boolean, nullable=False, server_default=false()),
     Column("made_by", Text, nullable=True),
+    # The id of the order another program took outside the books, when a made invoice bills it (sales_0020):
+    # once per company, so a second invoice for the same order is refused.
+    Column("outside_order_id", String(60), nullable=True),
     ForeignKeyConstraint(["company_id", "customer_id"], ["party.company_id", "party.id"],
                          name="fk_sales_invoice_customer"),
     UniqueConstraint("company_id", "id", name="uq_sales_invoice_company_id"),
     UniqueConstraint("company_id", "id", "currency", name="uq_sales_invoice_currency_key"),
     UniqueConstraint("company_id", "number", name="uq_sales_invoice_number"),
     UniqueConstraint("operation_key", name="uq_sales_invoice_operation_key"),
+    UniqueConstraint("company_id", "outside_order_id", name="uq_sales_invoice_outside_order"),
     UniqueConstraint("submit_operation_key", name="uq_sales_invoice_submit_key"),
     UniqueConstraint("cancel_operation_key", name="uq_sales_invoice_cancel_key"),
     CheckConstraint(INVOICE_STATUS, name="ck_inv_status"),

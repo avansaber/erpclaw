@@ -7,19 +7,18 @@ net, the discount when the order has one, and the total. The delivery note
 shows the goods and their quantities against the order, with no money
 (the products, the quantities and the source document).
 
-Both read the sales tables through core's shared metadata and render
+Both read through the sales plugin's declared document reads and render
 through the documents hub. Each is a declared document with its own model
 service, so the hub serves its PDF by number and does not change.
 """
 from __future__ import annotations
 
+import datetime as dt
 from decimal import Decimal
 from typing import Literal
 
 from pydantic import Field
-from sqlalchemy import select
 
-from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Service, Shown
 from erpclaw_core.documents import (Address, DocumentModel, MoneyBlock, Party, Table, TableColumn, branding,
@@ -27,7 +26,9 @@ from erpclaw_core.documents import (Address, DocumentModel, MoneyBlock, Party, T
 from erpclaw_core.money import fmt_qty, fmt_rate, to_decimal
 
 from .document_models import DocumentNumber
-from .documents import _customer_row, _hub_lines, _q, _set, _table, billing_address
+from erpclaw_core.plugins import call_service
+
+from .documents import _customer_row, _hub_lines, _q, _set
 
 ZERO = Decimal("0")
 ORDER_TEMPLATE = "sales-order-pdf/1"
@@ -43,16 +44,6 @@ def address_text(row: dict | None) -> str | None:
     return ", ".join(row[column] for column in _ADDRESS if row.get(column)) or None
 
 
-def _address_row(ctx: Ctx, address_id: str | None) -> dict | None:
-    """One stored address by its id (a ship-to row), None when none is set."""
-    if address_id is None:
-        return None
-    table = _table("sales_customer_address")
-    row = ctx.conn.execute(select(table).where(
-        table.c.company_id == ctx.company_id, table.c.id == address_id)).mappings().one()
-    return {column: row[column] for column in _ADDRESS}
-
-
 def _hub_address(row: dict | None) -> Address | None:
     if row is None:
         return None
@@ -60,86 +51,20 @@ def _hub_address(row: dict | None) -> Address | None:
                    city=_set(row["city"]), postcode=_set(row["postcode"]), country=_set(row["country"]))
 
 
-def _by_number(ctx: Ctx, table_name: str, said: str) -> dict | None:
-    """The row whose number is the one said, or the only one ending in its
-    digits; None when no row fits."""
-    wanted = said.strip().upper()
-    table = _table(table_name)
-    rows = [dict(r) for r in ctx.conn.execute(select(table).where(
-        table.c.company_id == ctx.company_id)).mappings()]
-    exact = [r for r in rows if r["number"].upper() == wanted]
-    if exact:
-        return exact[0]
-    tail = [r for r in rows if wanted.isdigit() and r["number"].endswith(f"-{int(wanted):05d}")]
-    return tail[0] if len(tail) == 1 else None
-
-
-def find_order(ctx: Ctx, said: str) -> dict:
-    """The sales order by its number; an unknown one refuses `order_unknown`."""
-    order = _by_number(ctx, "sales_order", said)
-    if order is None:
-        raise Refusal(f"I can't find sales order '{said}'.", "order_unknown")
-    return order
-
-
-def find_delivery(ctx: Ctx, said: str) -> dict:
-    """The delivery by its number; an unknown one refuses `delivery_unknown`."""
-    delivery = _by_number(ctx, "sales_delivery", said)
-    if delivery is None:
-        raise Refusal(f"No delivery note {said.strip()} in these books.", "delivery_unknown")
-    return delivery
-
-
-def order_revisions(ctx: Ctx, order: dict) -> list[int]:
-    """The order's revisions: each one a change replaced, and the live one."""
-    rev = _table("sales_order_revision")
-    old = ctx.conn.execute(select(rev.c.revision).where(
-        rev.c.company_id == ctx.company_id, rev.c.order_id == order["id"])).scalars().all()
-    return sorted({*old, order["revision"]})
-
-
-def _header(ctx: Ctx, order: dict, revision: int) -> dict:
-    """The live revision's header is the order row; an older one's is the
-    header its change saved."""
-    if revision == order["revision"]:
-        row = order
-    else:
-        rev = _table("sales_order_revision")
-        row = ctx.conn.execute(select(rev).where(
-            rev.c.company_id == ctx.company_id, rev.c.order_id == order["id"],
-            rev.c.revision == revision)).mappings().one()
-    return {column: row[column] for column in ("delivery_date", "discount_amount", "total", "ship_to_address_id")}
-
-
-def _order_lines(ctx: Ctx, order_id: str, revision: int) -> list[dict]:
-    line = _table("sales_order_line")
-    rows = ctx.conn.execute(
-        select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"))
-        .join(m.item, (m.item.c.company_id == line.c.company_id) & (m.item.c.id == line.c.item_id))
-        .where(line.c.company_id == ctx.company_id, line.c.order_id == order_id, line.c.revision == revision)
-        .order_by(line.c.line_no)).mappings()
-    return [{"line": r["line_no"], "item": r["item_name"], "unit": r["item_unit"] or "unit",
-             "quantity": to_decimal(r["quantity"]), "rate": to_decimal(r["rate"]),
-             "amount": to_decimal(r["amount"])} for r in rows]
-
-
-def order_data(ctx: Ctx, order: dict, revision: int) -> dict:
-    """One revision of an order as stored: every value its document shows,
-    figures exact, dates as dates. The revision is one the order has."""
-    header = _header(ctx, order, revision)
-    currency = order["currency"]
-    lines = _order_lines(ctx, order["id"], revision)
-    for ln in lines:
-        ln["amount"] = _q(currency, ln["amount"])
-    stored = header["discount_amount"]
-    return {"number": order["number"], "status": order["status"], "revision": revision,
-            "posting_date": order["posting_date"], "delivery_date": header["delivery_date"],
-            "currency": currency, "customer": _customer_row(ctx, order["customer_id"]),
-            "billing": billing_address(ctx, order["customer_id"]),
-            "ship_to": _address_row(ctx, header["ship_to_address_id"]), "lines": lines,
-            "net": _q(currency, sum((ln["amount"] for ln in lines), ZERO)),
-            "discount": _q(currency, stored) if stored is not None else None,
-            "total": _q(currency, header["total"])}
+def order_data(ctx: Ctx, payload: dict) -> dict:
+    """One revision of an order as stored, from the sales read: every value its document shows,
+    figures exact, dates as dates."""
+    return {"number": payload["number"], "status": payload["status"], "revision": payload["revision"],
+            "posting_date": dt.date.fromisoformat(payload["posting_date"]),
+            "delivery_date": dt.date.fromisoformat(payload["delivery_date"]),
+            "currency": payload["currency"], "customer": _customer_row(ctx, payload["customer_id"]),
+            "billing": payload["billing"], "ship_to": payload["ship_to"],
+            "lines": [{"line": ln["line"], "item": ln["item"], "unit": ln["unit"],
+                       "quantity": to_decimal(ln["quantity"]), "rate": to_decimal(ln["rate"]),
+                       "amount": to_decimal(ln["amount"])} for ln in payload["lines"]],
+            "net": to_decimal(payload["net"]),
+            "discount": to_decimal(payload["discount"]) if payload["discount"] is not None else None,
+            "total": to_decimal(payload["total"])}
 
 
 def _ship_party(customer: dict, ship_to: dict | None) -> list[Party]:
@@ -168,37 +93,20 @@ def order_document_model(data: dict) -> DocumentModel:
                          currency_line=True, lines=_hub_lines(data["lines"]), money=money)
 
 
-def delivery_data(ctx: Ctx, delivery: dict) -> dict:
-    """One delivery as stored: its order, its customer and the order's
-    ship-to row, and one line for each delivery line in the order's line order. A line taken back in full
-    or in part carries its returned quantity; a return prints through the delivery note."""
-    order_t, dline, oline = _table("sales_order"), _table("sales_delivery_line"), _table("sales_order_line")
-    order = ctx.conn.execute(select(order_t).where(
-        order_t.c.company_id == ctx.company_id, order_t.c.id == delivery["order_id"])).mappings().one()
-    rows = ctx.conn.execute(
-        select(dline.c.id, dline.c.quantity, m.item.c.name.label("item_name"))
-        .join(oline, (oline.c.company_id == dline.c.company_id) & (oline.c.id == dline.c.order_line_id))
-        .join(m.item, (m.item.c.company_id == oline.c.company_id) & (m.item.c.id == oline.c.item_id))
-        .where(dline.c.company_id == ctx.company_id, dline.c.delivery_id == delivery["id"])
-        .order_by(oline.c.line_no, dline.c.id)).mappings()
-    rows = list(rows)
-    back: dict[str, Decimal] = {}
-    if rows:
-        rline = _table("sales_return_line")
-        for r in ctx.conn.execute(select(rline.c.delivery_line_id, rline.c.qty).where(
-                rline.c.company_id == ctx.company_id,
-                rline.c.delivery_line_id.in_([r["id"] for r in rows]))).all():
-            back[r.delivery_line_id] = back.get(r.delivery_line_id, ZERO) + to_decimal(r.qty)
+def delivery_data(ctx: Ctx, payload: dict) -> dict:
+    """One delivery as stored, from the sales read: its order, its customer and the order's
+    ship-to row, and one line for each delivery line in the order's line order."""
     lines = []
-    for n, r in enumerate(rows, start=1):
-        line: dict = {"line": n, "item": r["item_name"], "quantity": fmt_qty(to_decimal(r["quantity"]))}
-        if back.get(r["id"], ZERO) > 0:
-            line["returned"] = fmt_qty(back[r["id"]])
+    for ln in payload["lines"]:
+        line = {"line": ln["line"], "item": ln["item"], "quantity": ln["quantity"]}
+        if ln["returned"] is not None:
+            line["returned"] = ln["returned"]
         lines.append(line)
-    return {"number": delivery["number"], "posting_date": delivery["posting_date"], "order": order["number"],
-            "currency": order["currency"], "customer": _customer_row(ctx, order["customer_id"]),
-            "billing": billing_address(ctx, order["customer_id"]),
-            "ship_to": _address_row(ctx, order["ship_to_address_id"]), "lines": lines}
+    return {"number": payload["number"],
+            "posting_date": dt.date.fromisoformat(payload["posting_date"]),
+            "order": payload["order"], "currency": payload["currency"],
+            "customer": _customer_row(ctx, payload["customer_id"]),
+            "billing": payload["billing"], "ship_to": payload["ship_to"], "lines": lines}
 
 
 def delivery_document_model(data: dict) -> DocumentModel:
@@ -259,10 +167,14 @@ def checked_revision(order: dict, revisions: list[int], asked: int, form: str) -
 
 
 def get_sales_order_document(ctx: Ctx, inp: SalesOrderDocument) -> Result:
-    order = find_order(ctx, inp.order)
-    revision = (order["revision"] if inp.revision is None
-                else checked_revision(order, order_revisions(ctx, order), inp.revision, inp.format))
-    data = order_data(ctx, order, revision)
+    payload = call_service(ctx, "sales_documents", "sales.order_document", {"number": inp.order})
+    if inp.revision is not None:
+        revision = checked_revision({"number": payload["number"], "revision": payload["revision"]},
+                                     payload["revisions"], inp.revision, inp.format)
+        if revision != payload["revision"]:
+            payload = call_service(ctx, "sales_documents", "sales.order_document",
+                                   {"number": inp.order, "revision": revision})
+    data = order_data(ctx, payload)
     model = order_document_model(data)
     number, currency = data["number"], data["currency"]
     discount = data["discount"] if data["discount"] is not None else _q(currency, ZERO)
@@ -293,7 +205,8 @@ def get_sales_order_document(ctx: Ctx, inp: SalesOrderDocument) -> Result:
 
 
 def get_delivery_note_document(ctx: Ctx, inp: DeliveryNoteDocument) -> Result:
-    data = delivery_data(ctx, find_delivery(ctx, inp.delivery))
+    data = delivery_data(ctx, call_service(ctx, "sales_documents", "sales.delivery_document",
+                                           {"number": inp.delivery}))
     model = delivery_document_model(data)
     number = data["number"]
     sh = Shown(data["currency"])
@@ -340,23 +253,23 @@ def _document_unknown(number: str) -> Refusal:
 def sales_order_model_fn(ctx: Ctx, inp: DocumentNumber) -> dict:
     """The live order's hub model by its number, for the page route."""
     try:
-        order = find_order(ctx, inp.number)
+        payload = call_service(ctx, "sales_documents", "sales.order_document", {"number": inp.number})
     except Refusal as refusal:
         if refusal.code == "order_unknown":
             raise _document_unknown(inp.number) from None
         raise
-    return order_document_model(order_data(ctx, order, order["revision"])).model_dump(mode="json")
+    return order_document_model(order_data(ctx, payload)).model_dump(mode="json")
 
 
 def delivery_note_model_fn(ctx: Ctx, inp: DocumentNumber) -> dict:
     """The delivery's hub model by its number, for the page route."""
     try:
-        delivery = find_delivery(ctx, inp.number)
+        payload = call_service(ctx, "sales_documents", "sales.delivery_document", {"number": inp.number})
     except Refusal as refusal:
         if refusal.code == "delivery_unknown":
             raise _document_unknown(inp.number) from None
         raise
-    return delivery_document_model(delivery_data(ctx, delivery)).model_dump(mode="json")
+    return delivery_document_model(delivery_data(ctx, payload)).model_dump(mode="json")
 
 
 SALES_ORDER_MODEL = Service("sales_order_model", "read", DocumentNumber, DocumentModel, sales_order_model_fn)

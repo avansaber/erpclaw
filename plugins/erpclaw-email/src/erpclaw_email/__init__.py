@@ -27,8 +27,11 @@ MANIFEST = Manifest(
     contracts={UPDATE_EMAIL_SENDER.name: UPDATE_EMAIL_SENDER.effect}, calls=[],
     slots={"send_message": SlotDecl(cardinality="one", selection="the company's own mail server, over SMTP"),
            "message_sender": SlotDecl(cardinality="one", selection="the company's email sender settings")},
-    voucher_types=[], capabilities=Capabilities(network=["smtp"], files=[]), metrics=[],
-    plugin_contract="plugin/5", rights={UPDATE_EMAIL_SENDER.name: "manage_secrets"},
+    voucher_types=[], capabilities=Capabilities(
+        network=["smtp"], files=["smtp_password_binding", "smtp_password_binding.key"],
+    ), metrics=[],
+    plugin_contract="plugin/6", rights={UPDATE_EMAIL_SENDER.name: "manage_secrets"},
+    name_columns=["email_sender.display_name"],
 )
 
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector",

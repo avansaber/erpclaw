@@ -117,6 +117,7 @@ def test_cancel_of_a_closed_order_refuses(books, shop):
     assert number in out["text"]
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_order_trigger_freezes_cancelled_closed_and_set_dates(books, shop):
     eng, owner = books
     cancelled = shop.mk_order(ELM, [{"item": WIRE, "quantity": "4", "rate": "18.00"}])

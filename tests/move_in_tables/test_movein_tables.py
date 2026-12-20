@@ -96,6 +96,10 @@ def test_a_negative_plug_inserts(fresh):
 
 
 def _refuses(eng, table, values, match):
+    if match.startswith("uq_"):
+        match = f"(?:{match}|UNIQUE constraint failed)"
+    elif match.startswith("fk_"):
+        match = f"(?:{match}|FOREIGN KEY constraint failed)"
     with pytest.raises(IntegrityError, match=match):
         with eng.begin() as conn:
             conn.execute(table.insert().values(values))

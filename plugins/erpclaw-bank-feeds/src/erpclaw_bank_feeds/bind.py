@@ -9,7 +9,6 @@ Binding sets the map row's bank account and posts nothing.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -19,7 +18,7 @@ from sqlalchemy import func, select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.payables import paying_account
 from erpclaw_core.text import same_text
@@ -45,10 +44,6 @@ class BindFeedAccount(Input):
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Binding a provider account posts nothing, so it takes no date."""
         return True
-
-
-def _token(*parts) -> str:
-    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
 
 
 @dataclass
@@ -201,7 +196,7 @@ def preview_bind_feed_account(ctx: Ctx, inp: BindFeedAccount) -> Preview:
     sh.line("Staged lines", str(plan.staged))
     sh.book("Nothing is posted.")
     sh.title("Bind a provider account")
-    return Preview(sh.card(), _token(
+    return Preview(sh.card(), state_token(
         plan.connection["id"], plan.provider["id"], plan.provider["bank_account_id"],
         plan.bank["id"], plan.staged))
 
@@ -241,7 +236,7 @@ BIND_FEED_ACCOUNT_CONTRACT = WriteContract(
     "by the name the provider gives the account. Approval sets the binding; nothing posts.",
     BindFeedAccount, preview=preview_bind_feed_account, commit=commit_bind_feed_account,
     find_by_operation_key=bind_feed_account_by_key, read_set=read_set_bind_feed_account,
-    moves_money=False, no_date_reason={"en": "Binding a provider account posts nothing."},
+    moves_money=False, policy_class="ask", no_date_reason={"en": "Binding a provider account posts nothing."},
     amounts=())
 
 CONTRACTS = [BIND_FEED_ACCOUNT_CONTRACT]

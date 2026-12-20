@@ -7,6 +7,8 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 
+from conftest import IS_SQLITE_RUN
+
 from erpclaw_core import door
 from erpclaw_core import models as m
 from erpclaw_core.common import new_id
@@ -135,8 +137,9 @@ def test_revaluation_posts_to_unrealised_and_reverses(books):
     before = count_postings(eng)
     reversal = runs[0]["reversal_posting_id"]
     assert _backstops(eng, reversal, REVERSAL) == {"1200": None, "2100": None}
-    assert _backstops(eng, reversal, OLD_REVERSAL) == {"1200": "receivable_source_not_allowed",
-                                                       "2100": "payable_source_not_allowed"}
+    if not IS_SQLITE_RUN:  # the source backstop is a database check there; file books guard it in the service
+        assert _backstops(eng, reversal, OLD_REVERSAL) == {"1200": "receivable_source_not_allowed",
+                                                           "2100": "payable_source_not_allowed"}
     assert count_postings(eng) == before
 
 

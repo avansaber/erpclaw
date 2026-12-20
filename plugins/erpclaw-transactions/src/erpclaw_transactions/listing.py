@@ -14,16 +14,14 @@ from decimal import Decimal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import accounts, ledger
+from erpclaw_core import accounts, document_numbers, ledger
 from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Shown
-from erpclaw_core.manifest import parse_use
 from erpclaw_core.masters import customers, find_customer, find_supplier, suppliers
 from erpclaw_core.money import fmt, quantize
 from erpclaw_core.periods import period_for
-from erpclaw_core.plugins import REGISTRY, call_service
 
 NAME = "list_transactions"
 PAGE_SIZE = 25
@@ -93,62 +91,14 @@ def resolve_party(ctx: Ctx, said: str) -> dict:
 
 
 CALLER = "transactions"
-SERVICE = "voucher_numbers"
-
-
-def _declared() -> set[str]:
-    """The number lookups this plugin declared in its manifest's uses and the
-    registry has: asked in registry order, never imported."""
-    uses = {use for use, _ in map(parse_use, REGISTRY.plugins[CALLER].manifest.uses)}
-    return {n for n in uses if n in REGISTRY.services and n != f"{CALLER}.{SERVICE}"}
-
-
-def _owners() -> dict[str, str]:
-    """Each voucher type's number lookup, from the registry's manifests: only a
-    type its own plugin lists in voucher_types is ever asked. A journal
-    posting already carries its number and lists no type, so it is never
-    asked; transfer and tax_payment postings already carry their numbers too,
-    but their lookups are asked and stay silent on pairs. The core's own
-    types are answered beside this map, through the core's lookup."""
-    out: dict[str, str] = {}
-    for plugin in REGISTRY.order:
-        name = f"{plugin}.{SERVICE}"
-        if name not in _declared():
-            continue
-        for voucher_type in REGISTRY.plugins[plugin].manifest.voucher_types:
-            out.setdefault(voucher_type, name)
-    return out
 
 
 def voucher_numbers(ctx: Ctx, pairs: set[tuple[str, str]]) -> dict[tuple[str, str], str]:
-    """Each asked (voucher type, id) pair's document number: the core's own
-    types through the core's lookup, the rest through the owning plugin's
-    lookup. A pair no lookup answers — another type, a missing row, a
-    switched-off plugin — stays out, and the caller keeps its fallback."""
-    out: dict[tuple[str, str], str] = {}
-    if not pairs:
-        return out
-    from erpclaw_core import voucher_numbers as core_numbers
-    core_wanted = {p for p in pairs if p[0] in core_numbers.VOUCHER_TYPES}
-    if core_wanted:
-        out.update(core_numbers.numbers_for_pairs(ctx, core_wanted))
-    owners = _owners()
-    by_service: dict[str, list[tuple[str, str]]] = {}
-    for voucher_type, voucher_id in pairs:
-        name = owners.get(voucher_type)
-        if name is not None:
-            by_service.setdefault(name, []).append((voucher_type, voucher_id))
-    for name, wanted in by_service.items():
-        try:
-            found = call_service(ctx, CALLER, name, {"pairs": [
-                {"voucher_type": t, "voucher_id": i} for t, i in sorted(wanted)]})
-        except Refusal as exc:
-            if exc.code != "plugin_not_enabled":
-                raise
-            continue
-        for hit in found.get("numbers", []):
-            out[(hit["voucher_type"], hit["voucher_id"])] = hit["number"]
-    return out
+    """Each asked (voucher type, id) pair's document number, through every
+    plugin's number lookup the registry has and the core's. A pair no lookup
+    answers — another type, a missing row, a switched-off plugin — stays out,
+    and the caller keeps its fallback."""
+    return document_numbers.numbers_for(ctx, CALLER, pairs)
 
 
 def display_voucher(ctx: Ctx, posting: dict) -> str:
@@ -156,30 +106,6 @@ def display_voucher(ctx: Ctx, posting: dict) -> str:
     registry, else the voucher id the posting carries."""
     key = (posting["voucher_type"], posting["voucher_id"])
     return voucher_numbers(ctx, {key}).get(key, posting["voucher_id"])
-
-
-def _posting_of_number(ctx: Ctx, voucher: str) -> dict | None:
-    """The one posting a document number names, through every declared lookup
-    in registry order: the first answer that names a posting of these books.
-    A switched-off plugin's numbers stay unfound."""
-    declared = _declared()
-    for name in [f"{p}.{SERVICE}" for p in REGISTRY.order if f"{p}.{SERVICE}" in declared]:
-        try:
-            found = call_service(ctx, CALLER, name, {"number": voucher})
-        except Refusal as exc:
-            if exc.code != "plugin_not_enabled":
-                raise
-            continue
-        hit = found.get("posting")
-        if hit is None:
-            continue
-        row = ctx.conn.execute(select(m.posting).where(
-            m.posting.c.company_id == ctx.company_id,
-            m.posting.c.voucher_type == hit["voucher_type"],
-            m.posting.c.voucher_id == hit["voucher_id"]).order_by(m.posting.c.seq)).mappings().first()
-        if row is not None:
-            return dict(row)
-    return None
 
 
 def resolve_posting(ctx: Ctx, voucher: str) -> dict:
@@ -196,18 +122,9 @@ def resolve_posting(ctx: Ctx, voucher: str) -> dict:
     if row is not None:
         return dict(row)
     if not voucher.isascii() or not voucher.isdigit():
-        found = _posting_of_number(ctx, voucher)
+        found = document_numbers.posting_of_number(ctx, CALLER, voucher)
         if found is not None:
             return found
-        from erpclaw_core import voucher_numbers as core_numbers
-        hit = core_numbers.posting_for_number(ctx, voucher)
-        if hit is not None:
-            row = ctx.conn.execute(select(m.posting).where(
-                m.posting.c.company_id == ctx.company_id,
-                m.posting.c.voucher_type == hit["voucher_type"],
-                m.posting.c.voucher_id == hit["voucher_id"]).order_by(m.posting.c.seq)).mappings().first()
-            if row is not None:
-                return dict(row)
     raise Refusal(f"I can't find {voucher} in these books.", "voucher_unknown")
 
 

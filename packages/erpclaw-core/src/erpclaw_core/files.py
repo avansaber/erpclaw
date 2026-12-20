@@ -20,7 +20,7 @@ from pathlib import Path
 from sqlalchemy import func, inspect, select, text
 from sqlalchemy.engine import Connection, Engine
 
-from . import models as m
+from . import dialect, models as m
 from .common import Ctx, Refusal, new_id, now
 from .db import books_id, data_root, read_only
 from .plugins import BooksRefused
@@ -32,6 +32,10 @@ MEDIA_TYPES = ("application/pdf", "image/png", "image/jpeg")
 PDF_TYPE, PNG_TYPE, JPEG_TYPE = MEDIA_TYPES
 # A held upload only, never a stored file: bytes a plugin reads from the hold stay there, outside the books.
 CSV_TYPE = "text/csv"
+# The feedback file (feedback.py): JSON text, stored only for the feedback voucher, and that voucher stores nothing
+# else. It is not in MEDIA_TYPES, which the attachments and the uploads read, so no document ever carries it.
+FEEDBACK_TYPE = "application/json"
+FEEDBACK_VOUCHER = "feedback"
 MAX_SIZE = 10 * 1024 * 1024
 ROOT_MARKER = "ROOT.json"
 ROOT_FORMAT = 1
@@ -61,7 +65,8 @@ def root_name(database: str) -> str:
 
 
 def database_name(conn: Connection) -> str:
-    return conn.exec_driver_sql("SELECT current_database()").scalar()
+    """The books' name: the catalog name on PostgreSQL, the file stem on SQLite."""
+    return dialect.database_name(conn)
 
 
 def root_dir(conn: Connection) -> Path:
@@ -395,13 +400,38 @@ def strip_jpeg_metadata(data: bytes | bytearray) -> bytes:
     raise _jpeg_refused()  # ended with no image data
 
 
+PNG_TEXT_CHUNKS = (b"eXIf", b"tEXt", b"zTXt", b"iTXt")
+
+
+def strip_png_metadata(data: bytes | bytearray) -> bytes:
+    """The PNG without its text and Exif chunks (where a photo was taken can hide there); every other
+    byte is kept. A tail that is not whole chunks is kept as it is."""
+    raw = bytes(data)
+    if raw[:8] != PNG_MAGIC:
+        return raw
+    out, pos, end = bytearray(raw[:8]), 8, len(raw)
+    while pos < end:
+        if pos + 8 > end:
+            out += raw[pos:]
+            break
+        size = int.from_bytes(raw[pos:pos + 4], "big")
+        if pos + 12 + size > end:
+            out += raw[pos:]
+            break
+        if raw[pos + 4:pos + 8] not in PNG_TEXT_CHUNKS:
+            out += raw[pos:pos + 12 + size]
+        pos += 12 + size
+    return bytes(out)
+
+
 def _empty() -> Refusal:
     log.warning("file_empty: the file holds nothing")
     return Refusal(say("file_empty"), "file_empty")
 
 
 def prepare_file(data: bytes | bytearray, *, csv: bool = False, name: str | None = None) -> tuple[str, bytes]:
-    """Bytes from outside, made storable: the type its first bytes name, EXIF gone from a JPEG, a PDF with active
+    """Bytes from outside, made storable: the type its first bytes name, EXIF gone from a JPEG and text chunks
+    gone from a PNG, a PDF with active
     content refused. A file of no bytes is refused as empty; the store's size cap applies (the upload route already
     capped the body while reading it). With `csv`, bytes whose first bytes name no PDF, PNG or JPEG are held as
     `text/csv`, unchanged, when they read as CSV text (`is_csv`), or when the file's `name` ends in `.csv` and the
@@ -436,6 +466,8 @@ def prepare_file(data: bytes | bytearray, *, csv: bool = False, name: str | None
         return media, raw
     if media == JPEG_TYPE:
         return media, strip_jpeg_metadata(raw)
+    if media == PNG_TYPE:
+        return media, strip_png_metadata(raw)
     return media, raw
 
 
@@ -445,7 +477,7 @@ def lock_bytes(conn: Connection, sha256: str) -> None:
     """One lock per stored bytes in these books, held to the end of the transaction: a put and the retention job
     never act on the same bytes at once."""
     key = int.from_bytes(bytes.fromhex(sha256)[:4], "big", signed=True)
-    conn.execute(text("SELECT pg_advisory_xact_lock(:c, :k)"), {"c": LOCK_CLASS, "k": key})
+    dialect.advisory_lock(conn, key, LOCK_CLASS)
 
 
 def _render_inputs(value, path: str = "render_inputs") -> None:
@@ -474,7 +506,8 @@ def put(ctx: Ctx, data: bytes, media_type: str, document: tuple[str, str], *,
     if not isinstance(data, (bytes, bytearray)):
         log.warning("file_not_bytes: data must be bytes, not %s", type(data).__name__)
         raise Refusal(say("file_not_bytes"), "file_not_bytes")
-    if media_type not in MEDIA_TYPES:
+    feedback_file = isinstance(document, tuple) and len(document) == 2 and document[0] == FEEDBACK_VOUCHER
+    if (media_type not in MEDIA_TYPES or feedback_file) and not (feedback_file and media_type == FEEDBACK_TYPE):
         log.warning("file_type_refused: media_type=<key>; supported=%s", ", ".join(MEDIA_TYPES))
         raise Refusal(TYPE_REFUSED_TEXT, "file_type_refused")
     if not 0 < len(data) <= MAX_SIZE:
@@ -627,8 +660,9 @@ def back_up(source_root: Path, rows: list[dict], dest: Path) -> int:
 
 
 def server_identity(conn: Connection) -> str:
-    """This PostgreSQL server's own identity, never its host name."""
-    return str(conn.exec_driver_sql("SELECT system_identifier FROM pg_control_system()").scalar())
+    """This books server's own identity, never a host name: the PostgreSQL
+    system identifier, or the SQLite books file's resolved path."""
+    return dialect.server_identity(conn)
 
 
 def _lock_marker(path: Path, blocking: bool = False):

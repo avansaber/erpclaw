@@ -24,7 +24,7 @@ from pydantic import BeforeValidator, Field, WithJsonSchema
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.declarations import ToolPlace
-from erpclaw_core.item_contracts import _no_float
+from erpclaw_core.item_contracts import no_float
 from erpclaw_core.masters import find_item, find_supplier
 from erpclaw_core.money import to_decimal
 from erpclaw_core.outcomes import committed_result
@@ -36,9 +36,9 @@ NAME = "import_movein_open_purchase_order"
 PREVIEW_SERVICE = "purchases.preview_import_purchase_order"
 IMPORT_SERVICE = "purchases.import_purchase_order"
 
-Positive = Annotated[Decimal, BeforeValidator(_no_float), Field(gt=0, max_digits=18, decimal_places=4),
+Positive = Annotated[Decimal, BeforeValidator(no_float), Field(gt=0, max_digits=18, decimal_places=4),
                      WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
-BeforeMove = Annotated[Decimal, BeforeValidator(_no_float), Field(ge=0, max_digits=18, decimal_places=4),
+BeforeMove = Annotated[Decimal, BeforeValidator(no_float), Field(ge=0, max_digits=18, decimal_places=4),
                        WithJsonSchema({"type": "number", "minimum": 0})]
 
 
@@ -168,7 +168,7 @@ CONTRACT = WriteContract(
     "of. One card for each order; nothing posts.",
     ImportOpenPurchaseOrder, preview=preview_open_purchase_order, commit=commit_open_purchase_order,
     find_by_operation_key=open_purchase_order_by_key, read_set=read_set_open_purchase_order, amounts=("total",),
-    moves_money=False)
+    moves_money=False, policy_class="ask")
 
 CONTRACTS = [CONTRACT]
 

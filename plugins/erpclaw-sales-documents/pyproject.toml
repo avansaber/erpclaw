@@ -1,7 +1,7 @@
 [project]
 name = "erpclaw-sales-documents"
 version = "0.0.1"
-description = "ERPClaw sales documents plugin"
+description = "ERPClaw sales documents app"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"
 dependencies = ["erpclaw-core"]

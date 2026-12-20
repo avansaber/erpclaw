@@ -16,7 +16,8 @@ LINES = (("earlier_years", "Earlier years closed", False),
          ("chain", "Chain verifies", False),
          ("trial_balance", "Trial balance", True),
          ("drafts", "Drafts", False),
-         ("stock", "Stock", True))
+         ("stock", "Stock", True),
+         ("depreciation", "Depreciation", False))
 
 
 class ChecklistYear(Input):
@@ -33,15 +34,19 @@ def _target(state: gates.State) -> str | None:
 
 def run_checklist(ctx, inp: ChecklistYear) -> Result:
     state = gates.evaluate(ctx, inp.year)
+    state.depreciation = gates.due_depreciation(ctx, state.fy["end_date"])
     found = {item.name: item for item in gates.items(state, ctx.currency)}
-    sh, parts, figures, data_items = Shown(ctx.currency), [f"Year-end checklist for {inp.year}."], [], []
+    sh, parts, figures = Shown(ctx.currency), [f"Year-end checklist for {inp.year}."], []
     for name, label, always in LINES:
+        if name == "depreciation" and name not in found:
+            continue
         item = found[name]
         segment = f"{label}: {'pass' if item.passed else 'fail'}"
-        if item.figure and (always or not item.passed):
+        if name == "depreciation":
+            segment = f"{label}: {item.figure}"
+        elif item.figure and (always or not item.passed):
             segment += f" ({item.figure})"
         parts.append(segment + ".")
-        data_items.append({"name": name, "pass": item.passed, "figure": item.figure})
     for name in ("trial_balance", "drafts", "stock"):
         figures += _figures_of(name, found[name], state, ctx.currency)
     for balance in state.balances:
@@ -62,8 +67,9 @@ def run_checklist(ctx, inp: ChecklistYear) -> Result:
         figures.append(shown)
         side = "profit" if state.net < 0 else "loss"
         parts.append(f"Net {side} {shown}." if target is None else f"Net {side} {shown} to {target}.")
-    balances = found["balances"]
-    data_items.append({"name": "balances", "pass": balances.passed, "figure": balances.figure})
+    # The nine standing gates retain their order. Outstanding depreciation adds a checklist issue.
+    data_items = [{"name": item.name, "pass": item.passed, "figure": item.figure}
+                  for item in found.values() if item.name != "depreciation" or not item.passed]
     failed = [item for item in data_items if not item["pass"]]
     ready = not failed
     parts.append("Ready to close." if ready else f"Not ready: fix {len(failed)} item(s), then close.")

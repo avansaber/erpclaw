@@ -155,6 +155,7 @@ def test_04_rounding_residue_is_an_explicit_line_and_bounded(engine):
 
 # ---------------------------------------------------------------- the database enforces it too
 
+@pytest.mark.postgres_only(reason="needs a second company in the same books; SQLite books hold one company")
 def test_05_company_isolation_in_the_database(engine):
     other = create_company(engine, "Other Co")
     with engine.begin() as conn:
@@ -186,6 +187,7 @@ def test_05_company_isolation_in_the_database(engine):
 
 @pytest.mark.parametrize("table", ["posting", "ledger_entry"])
 @pytest.mark.parametrize("sql", ["UPDATE {t} SET company_id = company_id", "DELETE FROM {t}"])
+@pytest.mark.postgres_only(reason="triggers")
 def test_06_append_only_tables_refuse_update_and_delete(engine, table, sql):
     with engine.connect() as conn:
         with pytest.raises(DBAPIError):
@@ -243,6 +245,7 @@ def _bypass_triggers(conn, table):
     conn.execute(text(f"ALTER TABLE {table} DISABLE TRIGGER USER"))
 
 
+@pytest.mark.postgres_only(reason="triggers")
 def test_09_chain_detects_a_changed_row_but_states_its_limit(engine):
     with engine.connect() as conn:
         ctx = company_ctx(conn)
@@ -294,6 +297,7 @@ def _run_threads(n, fn):
     return errors
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_11_concurrent_posts_into_different_periods_keep_the_chain(engine):
     create_company(engine, "Second Co")
     with engine.connect() as conn:
@@ -315,6 +319,7 @@ def test_11_concurrent_posts_into_different_periods_keep_the_chain(engine):
             assert ledger.verify_chain(conn, cid) is None
 
 
+@pytest.mark.postgres_only(reason="row locks")
 def test_12_close_versus_post_race(engine, monkeypatch):
     # Widen the window between the period check and the write, so a missing
     # lock would let the close commit inside it (checked by a mutation run).
@@ -358,6 +363,7 @@ def test_12_close_versus_post_race(engine, monkeypatch):
 
 # ---------------------------------------------------------------- migrations
 
+@pytest.mark.postgres_only(reason="migration history")
 def test_13_migrated_schema_matches_the_models(engine):
     from alembic.autogenerate import compare_metadata
     from alembic.migration import MigrationContext
@@ -385,6 +391,7 @@ def test_13_migrated_schema_matches_the_models(engine):
         assert {r[0] for r in conn.execute(select(m.currency.c.code))} >= {"USD", "EUR", "JPY", "KWD"}
 
 
+@pytest.mark.postgres_only(reason="triggers")
 def test_06d_postgresql_truncate_is_refused(engine):
     """TRUNCATE fires no row triggers, so a statement trigger refuses it on
     both ledger tables."""
@@ -394,8 +401,8 @@ def test_06d_postgresql_truncate_is_refused(engine):
         conn.rollback()
         assert min(before) > 0
         # The second names every table that references posting, so no foreign key refuses it first.
-        for sql in ("TRUNCATE ledger_entry, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation",
-                    "TRUNCATE posting, ledger_entry, fiscal_year_close, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation, currency_revaluation_run, currency_revaluation_line",
+        for sql in ("TRUNCATE ledger_entry, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation, fa_asset, fa_schedule_line, fa_disposal, fa_disposal_line",
+                    "TRUNCATE posting, ledger_entry, fiscal_year_close, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation, currency_revaluation_run, currency_revaluation_line, mfg_kit_build, mfg_kit_unbuild, mfg_work_order_completion, ll_batch_posting, pay_run, pay_run_line, fa_asset, fa_schedule_line, fa_disposal, fa_disposal_line",
                     "TRUNCATE posting CASCADE"):
             with pytest.raises(DBAPIError, match="TRUNCATE refused"):
                 with conn.begin():
@@ -411,6 +418,7 @@ def _upsert_and_merge(t: str) -> list[str]:
 
 
 @pytest.mark.parametrize("table", ["posting", "ledger_entry"])
+@pytest.mark.postgres_only(reason="triggers")
 def test_06e_upsert_and_merge_cannot_change_a_row(engine, table):
     """Every other statement that changes or removes existing rows (upsert,
     MERGE) is refused, and the table is unchanged."""

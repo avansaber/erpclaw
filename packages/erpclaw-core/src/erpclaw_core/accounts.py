@@ -4,6 +4,11 @@ Every helper runs on the caller's transaction (`ctx.conn`) and commits
 nothing. A caller that takes a number with `next_account_number` names the
 company's account numbers in its range in its card's read set, so a second
 card that took the same number goes stale and is made again.
+
+`create_account` is the one writer of an account row: every card and service
+that adds an account goes through it and its checks, the chart's own, with
+the chart's codes and words. Only the books' seed rows, laid at creation, are
+inserted without it.
 """
 from __future__ import annotations
 
@@ -16,6 +21,13 @@ from .ledger import ROLE_WORDS
 from .masters import _match
 
 ROOTS = ("asset", "liability", "equity", "income", "expense")
+
+#: Roles many accounts may hold at once: one leaf per card beside 2180; a warehouse's own stock
+#: account beside 1300; each bank or cash account (adding one gives it the role); each fixed asset
+#: class (the US chart holds three); one clearing account per payment provider (Stripe, PayPal).
+#: No lookup asks for just one of them. Every other role has at most one live leaf per company, and
+#: setting it on a second account names the account that holds it.
+MULTI_ACCOUNT_ROLES = frozenset({"credit_card", "stock", "bank", "cash", "fixed_asset", "provider_clearing"})
 
 
 def _company_accounts(ctx: Ctx) -> list[dict]:
@@ -55,22 +67,107 @@ def next_account_number(ctx: Ctx, low: int, high: int, step: int = 10) -> str:
     raise Refusal(f"{low}-{high} has no free account number.", "account_number_full")
 
 
-def create_account(ctx: Ctx, *, number: str, name: str, root: str, parent: str,
-                   account_type: str | None) -> dict:
-    """One leaf, unfrozen account under `parent`. The side is left out so the
-    table default (the root's side) applies. Returns the row as a dict."""
-    prow = account_by_number(ctx, parent)
-    if root not in ROOTS or root != prow["root_type"]:
+def create_account(ctx: Ctx, *, number: str, name: str, root: str, parent: str | None,
+                   account_type: str | None, is_group: bool = False, frozen: bool = False,
+                   normal_side: str | None = None) -> dict:
+    """The one account writer: one account under the group numbered `parent`, or a top account when `parent`
+    is None. Returns the new row as a dict.
+
+    Checks in order, with the chart's codes and words: the parent exists (`no_account`), is a group and is not
+    frozen (`parent_not_group`, `frozen_account`; a row added frozen may sit under a frozen group, as an
+    archived group holds archived accounts); the root is the parent's, or one of the roots at the top
+    (`account_root_mismatch`); the number is free (`account_number_used`); the name is free under the parent,
+    or among the top accounts (`account_exists`); the role, when one is given, passes `check_role`. A row
+    added frozen skips the role's frozen and one-holder rules: the plan of the caller that adds frozen rows
+    (the chart file) decides those in its own words.
+
+    The side written is `normal_side` when given, else the role's side from the role catalogue, else the
+    root's side, so a role whose side is not its root's (sales returns: income, debit) is written as the
+    role needs."""
+    prow = account_by_number(ctx, parent) if parent is not None else None
+    if prow is not None:
+        check_parent(ctx, {**prow, "frozen": False} if frozen else prow)
+    if prow is None and root not in ROOTS:
+        raise Refusal(f"{root} is not a root: asset, liability, equity, income or expense.",
+                      "account_root_mismatch")
+    if prow is not None and (root not in ROOTS or root != prow["root_type"]):
         raise Refusal(f"{root} is not the root of {parent}.", "account_root_mismatch")
-    held = ctx.conn.execute(select(m.account).where(
-        m.account.c.company_id == ctx.company_id, m.account.c.number == number)).mappings().first()
-    if held is not None:
-        raise Refusal(f"Account number {number} is already used by {held['name']}.", "account_number_used")
+    check_number_free(ctx, number)
+    check_name_free(ctx, prow, name)
+    role, side = None, normal_side
+    if account_type:
+        side = side or _role_side(ctx, account_type.strip(), root)
+        role = check_role(ctx, {"id": None, "number": number, "name": name, "root_type": root,
+                                "is_group": is_group, "frozen": frozen, "normal_side": side},
+                          account_type, planned_frozen=frozen)
+    side = side or ("debit" if root in m.DEBIT_ROOTS else "credit")
     aid = new_id()
-    ctx.conn.execute(m.account.insert().values(id=aid, company_id=ctx.company_id, number=number, name=name,
-                                              root_type=root, account_type=account_type, is_group=False,
-                                              parent_id=prow["id"], frozen=False))
+    ctx.conn.execute(m.account.insert().values(
+        id=aid, company_id=ctx.company_id, number=number, name=name, root_type=root, account_type=role,
+        is_group=is_group, parent_id=prow["id"] if prow is not None else None, frozen=frozen, normal_side=side))
     return dict(ctx.conn.execute(select(m.account).where(m.account.c.id == aid)).mappings().one())
+
+
+def _role_side(ctx: Ctx, role: str, root: str) -> str:
+    """The normal side of a new account with `role`: the role catalogue's side (its `account_role` row, else
+    the side core fixes for the role), else the side of `root`."""
+    declared = ctx.conn.execute(select(m.account_role.c.normal_side).where(
+        m.account_role.c.name == role)).scalar_one_or_none()
+    if declared is not None:
+        return declared
+    if role in m.ROLE_SIDES:
+        return m.ROLE_SIDES[role][1]
+    return "debit" if root in m.DEBIT_ROOTS else "credit"
+
+
+def check_role(ctx: Ctx, account: dict, role: str, *, planned_frozen: bool = False) -> str:
+    """The stripped role after the checks; refuses what the books cannot hold.
+
+    `account` is a books row, or a planned row with `id` None and the root its parent gives it. Checks in
+    order: the account is a leaf and not frozen; the role is one the books know; the role's root and side fit
+    the account (a planned row without a side takes its root's); no other live leaf holds a role only one may
+    hold. With `planned_frozen`, a row its caller adds frozen, the frozen and one-holder checks are skipped.
+    """
+    name = role.strip()
+    number, title = account["number"], account["name"]
+    if account.get("is_group"):
+        raise Refusal(f"{number} {title} is a group account; only a leaf account holds a role.",
+                      "group_account")
+    if account.get("frozen") and not planned_frozen:
+        raise Refusal(f"{number} {title} is frozen.", "frozen_account")
+    known = ctx.conn.execute(select(m.account_role).where(
+        m.account_role.c.name == name)).mappings().first()
+    if known is None:
+        names = list(ctx.conn.execute(select(m.account_role.c.name).order_by(
+            m.account_role.c.name)).scalars())
+        raise Refusal(f"I can't find a role called '{role}'.", "role_unknown",
+                      options=names, field="role",
+                      choices=[{"label": entry, "ref": entry} for entry in names])
+    side = account.get("normal_side")
+    if side is None:
+        side = "debit" if account["root_type"] in m.DEBIT_ROOTS else "credit"
+    if ((known["root_type"] is not None and known["root_type"] != account["root_type"]) or
+            (known["normal_side"] is not None and known["normal_side"] != side)):
+        article = "an" if known["root_type"][0] in "aeiou" else "a"
+        raise Refusal(f"The {_role_words(name)} role needs {article} {known['root_type']}, "
+                      f"{known['normal_side']}-normal account; {number} {title} is "
+                      f"{account['root_type']}, {side}-normal.", "role_account_mismatch")
+    if name not in MULTI_ACCOUNT_ROLES and not planned_frozen:
+        query = select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.account_type == name,
+            m.account.c.is_group.is_(False), m.account.c.frozen.is_(False))
+        if account.get("id") is not None:
+            query = query.where(m.account.c.id != account["id"])
+        other = ctx.conn.execute(query.order_by(m.account.c.number)).mappings().first()
+        if other is not None:
+            raise Refusal(f"{other['number']} {other['name']} already holds the {_role_words(name)} role, "
+                          "and only one account may hold it.", f"several_{name}_accounts")
+    return name
+
+
+def _role_words(role: str) -> str:
+    """A role in the owner's words, or its name when it has none."""
+    return ROLE_WORDS.get(role, role)
 
 
 #: Every account number the code finds or checks by number, with the code that does. An account with one of
@@ -151,12 +248,16 @@ def check_number_free(ctx: Ctx, number: str) -> None:
         raise Refusal(f"Account number {number} is already used by {held['name']}.", "account_number_used")
 
 
-def check_name_free(ctx: Ctx, parent: dict, name: str, *, other_than: str | None = None) -> None:
-    """No other child of the parent has the name after normalising."""
+def check_name_free(ctx: Ctx, parent: dict | None, name: str, *, other_than: str | None = None) -> None:
+    """No other child of the parent, or no other top account when `parent` is None, has the name after
+    normalising."""
     want = norm_name(name)
+    under = m.account.c.parent_id.is_(None) if parent is None else m.account.c.parent_id == parent["id"]
     for child in ctx.conn.execute(select(m.account).where(
-            m.account.c.company_id == ctx.company_id, m.account.c.parent_id == parent["id"])).mappings():
+            m.account.c.company_id == ctx.company_id, under)).mappings():
         if child["id"] != other_than and norm_name(child["name"]) == want:
+            if parent is None:
+                raise Refusal(f"{name} already exists at the top.", "account_exists")
             raise Refusal(f"{name} already exists under {parent['number']} {parent['name']}.", "account_exists")
 
 
@@ -192,9 +293,12 @@ def check_group_empty(ctx: Ctx, row: dict) -> None:
                       "group_not_empty")
 
 
-def check_not_in_use(ctx: Ctx, row: dict) -> None:
-    """No setting names the account: a later document that used it would be refused `frozen_account`."""
+def check_not_in_use(ctx: Ctx, row: dict, *, tables: tuple[str, ...] | None = None) -> None:
+    """No setting names the account: a later document that used it would be refused `frozen_account`.
+    `tables` asks about the settings of those tables only."""
     for table_name, column, words in SETTINGS:
+        if tables is not None and table_name not in tables:
+            continue
         table = m.metadata.tables.get(table_name)
         if table is None:
             continue

@@ -19,7 +19,7 @@ from __future__ import annotations
 from pydantic import Field
 
 from erpclaw_core.common import Ctx, Refusal, audit
-from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
 
 from . import held as kept
@@ -104,8 +104,8 @@ def _preview_undone(ctx: Ctx, paid: undone.Undone) -> Preview:
     sh.book("Nothing is posted.")
     sh.footer(f"Close it only when the money at {r._display(paid.provider)} is refunded there or kept outside "
               "these books. Nothing posts.")
-    return Preview(sh.card(), r._hash([paid.link["id"], paid.finding["id"], paid.finding["state"], paid.payment,
-                                       paid.on]))
+    return Preview(sh.card(), state_token(paid.link["id"], paid.finding["id"], paid.finding["state"],
+                                          paid.payment, paid.on))
 
 
 def _commit_undone(ctx: Ctx, paid: undone.Undone) -> Result:
@@ -123,16 +123,6 @@ def _amount(row: dict) -> str:
     return r._text(r._scaled(row["amount"], row["currency"]), row["currency"])
 
 
-def _token(row: dict) -> str:
-    return r._hash([row["id"], row["provider"], row["object_id"], row["charge_id"] or "", row["state"],
-                    row["amount"], row["currency"], row["occurred_on"], row["invoice_number"] or ""])
-
-
-def _held_token(rows: list[dict]) -> str:
-    return r._hash([part for row in rows for part in (row["row_id"], row["provider"], row["object"],
-                                                       row["state"], row["words"])])
-
-
 def _preview_held(ctx: Ctx, rows: list[dict]) -> Preview:
     sh = Shown(ctx.currency)
     sh.title("Close a held provider result")
@@ -141,7 +131,9 @@ def _preview_held(ctx: Ctx, rows: list[dict]) -> Preview:
     sh.line("Closed", "It leaves the payments card and the daily line, and a later check takes it never again.")
     sh.book("Nothing is posted.")
     sh.footer("Close it only after you recorded it by hand. Nothing posts.")
-    return Preview(sh.card(), _held_token(rows))
+    parts = [part for row in rows for part in (row["row_id"], row["provider"], row["object"],
+                                               row["state"], row["words"])]
+    return Preview(sh.card(), state_token(*parts))
 
 
 def _commit_held(ctx: Ctx, rows: list[dict]) -> Result:
@@ -173,7 +165,9 @@ def preview_close(ctx: Ctx, inp: CloseProviderResult) -> Preview:
     sh.line("Closed", "It leaves the staged results and the daily line, and a later check stages it never again.")
     sh.book("Nothing is posted.")
     sh.footer("Close it only if these books never held that payment. Nothing posts.")
-    return Preview(sh.card(), _token(row))
+    return Preview(sh.card(), state_token(row["id"], row["provider"], row["object_id"],
+                                          row["charge_id"] or "", row["state"], row["amount"],
+                                          row["currency"], row["occurred_on"], row["invoice_number"] or ""))
 
 
 def read_set_close(ctx: Ctx, inp: CloseProviderResult) -> list[tuple[str, str]]:
@@ -213,7 +207,7 @@ CONTRACT = WriteContract(
      "ERPClaw: it leaves the staged results. Also close a result the payments check held, once the owner recorded "
      "it by hand, or a paid pay link whose payment's posting was undone, before a new link. Posts nothing."),
     CloseProviderResult, preview=preview_close, commit=commit_close, read_set=read_set_close,
-    find_by_operation_key=r.results_by_key, moves_money=False, amounts=("refund",),
+    find_by_operation_key=r.results_by_key, moves_money=False, policy_class="ask", amounts=("refund",),
     no_date_reason={"en": "Closing a staged refund or a held result posts nothing."})
 
 CONTRACTS = [CONTRACT]

@@ -12,7 +12,7 @@ from sqlalchemy import Text, cast, select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx
-from erpclaw_core.export_rows import _money, _reversal_dates, _stood_at
+from erpclaw_core.export_rows import money, reversal_dates, stood_at
 from erpclaw_core.money import to_decimal
 
 from . import tables as t
@@ -45,31 +45,31 @@ def _invoices(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]
         alloc.c.invoice_id, alloc.c.amount, pay.c.posting_date, pay.c.id).select_from(alloc.join(
             pay, (pay.c.company_id == alloc.c.company_id) & (pay.c.id == alloc.c.payment_id))).where(
         alloc.c.company_id == ctx.company_id)).mappings().all()
-    pay_reversed = _reversal_dates(ctx, "sales_payment")
+    pay_reversed = reversal_dates(ctx, "sales_payment")
     # A credit note, a discount or a write-off reversed on or before hi no longer cuts its invoice; one reversed
     # after hi still did at hi.
     note = t.credit_note
-    note_reversed = _reversal_dates(ctx, "sales_credit_note")
+    note_reversed = reversal_dates(ctx, "sales_credit_note")
     note_rows = [r for r in ctx.conn.execute(select(
         note.c.id, note.c.invoice_id, note.c.posting_date, note.c.total).where(
-        note.c.company_id == ctx.company_id)).mappings().all() if _stood_at(note_reversed, r["id"], hi)]
+        note.c.company_id == ctx.company_id)).mappings().all() if stood_at(note_reversed, r["id"], hi)]
     discount = t.discount
-    disc_reversed = _reversal_dates(ctx, "sales_discount")
+    disc_reversed = reversal_dates(ctx, "sales_discount")
     disc_rows = [r for r in ctx.conn.execute(select(
         discount.c.id, discount.c.invoice_id, discount.c.posting_date, discount.c.amount).where(
-        discount.c.company_id == ctx.company_id)).mappings().all() if _stood_at(disc_reversed, r["id"], hi)]
+        discount.c.company_id == ctx.company_id)).mappings().all() if stood_at(disc_reversed, r["id"], hi)]
     writeoff = t.writeoff
-    wo_reversed = _reversal_dates(ctx, "sales_write_off")
+    wo_reversed = reversal_dates(ctx, "sales_write_off")
     wo_rows = [r for r in ctx.conn.execute(select(
         writeoff.c.id, writeoff.c.invoice_id, writeoff.c.posting_date, writeoff.c.amount).where(
-        writeoff.c.company_id == ctx.company_id)).mappings().all() if _stood_at(wo_reversed, r["id"], hi)]
-    inv_reversed = _reversal_dates(ctx, "sales_invoice")
+        writeoff.c.company_id == ctx.company_id)).mappings().all() if stood_at(wo_reversed, r["id"], hi)]
+    inv_reversed = reversal_dates(ctx, "sales_invoice")
     # What had cut each invoice by hi: payments standing then, credit notes,
     # discounts and write-offs dated then, each with its latest date.
     cut: dict[str, dict] = {}
     for invoice_id, day, amount, kind in (
             [(r["invoice_id"], r["posting_date"], r["amount"], "pay") for r in pay_rows
-             if r["posting_date"] <= hi and _stood_at(pay_reversed, r["id"], hi)]
+             if r["posting_date"] <= hi and stood_at(pay_reversed, r["id"], hi)]
             + [(r["invoice_id"], r["posting_date"], r["total"], "credit") for r in note_rows
                if r["posting_date"] <= hi]
             + [(r["invoice_id"], r["posting_date"], r["amount"], "discount") for r in disc_rows
@@ -107,8 +107,8 @@ def _invoices(ctx: Ctx, lo: date, hi: date) -> tuple[tuple[str, ...], list[dict]
                     if kind in state["when"] and (latest is None or state["when"][kind] > latest):
                         latest, status = state["when"][kind], zeroed
         out.append({"number": row["number"], "customer": row["customer"], "posting_date": row["posting_date"],
-                    "due_date": row["due_date"], "currency": currency, "total": _money(shown, currency),
-                    "outstanding": _money(owed, currency), "status": status})
+                    "due_date": row["due_date"], "currency": currency, "total": money(shown, currency),
+                    "outstanding": money(owed, currency), "status": status})
     return INVOICE_HEADER, out
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backup"))
 from backup_support import open_target, pg_new, snapshot, upgradeable_books  # noqa: E402,F401 (fixtures)
 
@@ -16,6 +18,7 @@ from erpclaw_sales import tables as sales_t
 from price_return_books import Books
 
 
+@pytest.mark.postgres_only("migration history")
 def test_a_backup_from_sales_0016_upgrades_with_new_tables_empty(engine, tmp_path, pg_new):
     b = Books(engine, "Upgrade Price Co")
     b.customer("Acme Corporation")

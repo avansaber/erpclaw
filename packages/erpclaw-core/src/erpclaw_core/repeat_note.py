@@ -365,7 +365,9 @@ def repeat_warning(ctx, *, principal_id: str, contract_name: str, inp) -> str | 
     hit = find_repeat(ctx, principal_id=principal_id, contract_name=contract_name, norm_args=norm)
     if hit is None:
         return None
-    action = contract_name.replace("_", " ")
+    from .catalogue import operation_label
+
+    action = operation_label(contract_name)
     if hit["number"]:
         text = f"The same {action} was posted {hit['ago']} as {hit['number']}."
     else:

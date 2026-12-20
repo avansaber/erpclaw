@@ -6,7 +6,6 @@ posts: a move between places of one warehouse changes neither the head nor the w
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from decimal import Decimal
 from typing import Annotated
@@ -14,9 +13,9 @@ from typing import Annotated
 from pydantic import Field, WithJsonSchema
 
 from erpclaw_core.common import Ctx
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
-from erpclaw_core.masters import _match, find_item
+from erpclaw_core.masters import find_item, match
 from erpclaw_core.money import to_decimal
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
@@ -37,7 +36,7 @@ def _stock(ctx: Ctx, service: str, **inp) -> dict:
 def _warehouse(ctx: Ctx, said: str) -> dict:
     """The warehouse the owner named, from stock's list, by the core's name rules."""
     rows = [{"id": w["warehouse"], "name": w["name"]} for w in _stock(ctx, "list_warehouses")["warehouses"]]
-    return _match(rows, said, "warehouse")
+    return match(rows, said, "warehouse")
 
 
 def _bin(ctx: Ctx, warehouse: dict, said: str | None) -> dict | None:
@@ -45,11 +44,6 @@ def _bin(ctx: Ctx, warehouse: dict, said: str | None) -> dict | None:
     if not said:
         return None
     return _stock(ctx, "find_bin", warehouse=warehouse["id"], code=said)
-
-
-def _token(card, rows) -> str:
-    return hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": rows}, sort_keys=True,
-                                     default=str).encode()).hexdigest()
 
 
 def _read_set(ctx: Ctx, out: dict) -> list[tuple[str, str]]:
@@ -84,7 +78,7 @@ def preview_add_bin(ctx: Ctx, inp: AddBin) -> Preview:
     if inp.kind is None:
         sh.filled("kind", "bin", "default", "bin: you did not name a kind, so the place is a plain bin.")
     card = sh.card()
-    return Preview(card, _token(card, out["read_set"]))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": out["read_set"]}, sort_keys=True, default=str)))
 
 
 def read_set_add_bin(ctx: Ctx, inp: AddBin) -> list[tuple[str, str]]:
@@ -132,7 +126,7 @@ def preview_rename_bin(ctx: Ctx, inp: RenameBin) -> Preview:
         sh.line("Active", "no → yes" if out["new_active"] else "yes → no")
     sh.book(NOTHING_POSTS)
     card = sh.card()
-    return Preview(card, _token(card, out["read_set"]))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": out["read_set"]}, sort_keys=True, default=str)))
 
 
 def read_set_rename_bin(ctx: Ctx, inp: RenameBin) -> list[tuple[str, str]]:
@@ -189,7 +183,7 @@ def preview_move_between_bins(ctx: Ctx, inp: MoveBetweenBins) -> Preview:
                                f"{sh.amount(to_decimal(out['value']))} {out['currency']}, unchanged")
     sh.book(NOTHING_MOVES)
     card = sh.card()
-    return Preview(card, _token(card, out["read_set"]))
+    return Preview(card, state_token(json.dumps({"card": card.as_dict(), "rows": out["read_set"]}, sort_keys=True, default=str)))
 
 
 def read_set_move_between_bins(ctx: Ctx, inp: MoveBetweenBins) -> list[tuple[str, str]]:
@@ -241,7 +235,8 @@ ADD_BIN = WriteContract(
     "add_bin", CALLER, "write", "Add a bin, shelf or other named place to a warehouse; it posts nothing.",
     AddBin, preview=preview_add_bin, commit=commit_add_bin,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="add_bin"),
-    read_set=read_set_add_bin, moves_money=False, no_date_reason={"en": "adding a bin posts nothing."},
+    read_set=read_set_add_bin, moves_money=False, policy_class="routine",
+    no_date_reason={"en": "adding a bin posts nothing."},
     amounts=())
 
 RENAME_BIN = WriteContract(
@@ -249,7 +244,8 @@ RENAME_BIN = WriteContract(
     "Give a bin a new code, or make an empty bin inactive or active again; it posts nothing.",
     RenameBin, preview=preview_rename_bin, commit=commit_rename_bin,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="rename_bin"),
-    read_set=read_set_rename_bin, moves_money=False, no_date_reason={"en": "changing a bin posts nothing."},
+    read_set=read_set_rename_bin, moves_money=False, policy_class="routine",
+    no_date_reason={"en": "changing a bin posts nothing."},
     amounts=())
 
 MOVE_BETWEEN_BINS = WriteContract(
@@ -258,7 +254,7 @@ MOVE_BETWEEN_BINS = WriteContract(
     "the warehouse total stays the same.",
     MoveBetweenBins, preview=preview_move_between_bins, commit=commit_move_between_bins,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="move_between_bins"),
-    read_set=read_set_move_between_bins, moves_money=False,
+    read_set=read_set_move_between_bins, moves_money=False, policy_class="routine",
     no_date_reason={"en": "moving goods between bins posts nothing."}, amounts=())
 
 GET_BIN_STOCK = Contract(

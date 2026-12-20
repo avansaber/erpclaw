@@ -11,6 +11,8 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 
+from conftest import IS_SQLITE_RUN
+
 from erpclaw_core import files, outbox
 from erpclaw_core.common import company_ctx
 from erpclaw_core.outbox import Attachment, OutboundAttachment
@@ -32,6 +34,12 @@ def _queue(engine, attachments):
     with engine.begin() as conn:
         return outbox.enqueue(company_ctx(conn), "deliver_message", "ar@acme.example", "Invoice INV-1",
                               "Please find it attached.", None, sender=SENDER, attachments=attachments)
+
+
+def _database_url(engine):
+    if IS_SQLITE_RUN:  # file books: the connector opens the same copy the test engine uses
+        return engine.url.render_as_string(hide_password=False)
+    return os.environ["ERPCLAW_PG_TEST_URL"]
 
 
 def _parts(raw: bytes):
@@ -87,7 +95,7 @@ def test_a_mail_with_two_files_lands_with_its_parts_in_the_mail_folder(engine, m
     pdf, png = _store(engine, PDF, "application/pdf"), _store(engine, PNG, "image/png")
     oid = _queue(engine, (Attachment(pdf, "contract.pdf", hashlib.sha256(PDF).hexdigest()),
                           Attachment(png, "site.png", hashlib.sha256(PNG).hexdigest())))
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", _database_url(engine))
     assert outbox.deliver_pending(engine)[0]["status"] == "accepted"
     raw = Path(os.environ["ERPCLAW_MAIL_DIR"], f"{oid}.eml").read_bytes()
     mail = _parts(raw)
@@ -99,7 +107,7 @@ def test_a_mail_with_two_files_lands_with_its_parts_in_the_mail_folder(engine, m
 
 def test_a_mail_without_files_lands_as_text_alone(engine, monkeypatch):
     oid = _queue(engine, ())
-    monkeypatch.setenv("ERPCLAW_DATABASE_URL", os.environ["ERPCLAW_PG_TEST_URL"])
+    monkeypatch.setenv("ERPCLAW_DATABASE_URL", _database_url(engine))
     assert outbox.deliver_pending(engine)[0]["status"] == "accepted"
     mail = _parts(Path(os.environ["ERPCLAW_MAIL_DIR"], f"{oid}.eml").read_bytes())
     assert not mail.is_multipart() and mail.get_content().strip() == "Please find it attached."

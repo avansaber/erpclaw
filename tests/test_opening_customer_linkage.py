@@ -207,6 +207,7 @@ def test_named_invoice_payment_leaves_opening_item_untouched(engine):
             tables.payment.c.number == result.data['number'])).scalar_one() == Decimal('1100.00')
 
 
+@pytest.mark.postgres_only("created databases")
 def test_backup_restores_opening_items_and_receipt_allocations(engine, tmp_path, pg_new):
     from erpclaw_core import backup as bk
     from erpclaw_core import backup_reflect as br
@@ -230,6 +231,7 @@ def test_backup_restores_opening_items_and_receipt_allocations(engine, tmp_path,
         restored.dispose()
 
 
+@pytest.mark.postgres_only("migration history")
 def test_upgrade_preserves_old_books_and_adds_both_customer_tables(engine):
     from sqlalchemy import inspect
     from backup.backup_support import upgradeable_books
