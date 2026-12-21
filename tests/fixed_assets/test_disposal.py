@@ -6,8 +6,8 @@ import pytest
 from sqlalchemy import inspect, select
 
 from erpclaw_core import ledger, models as m
-from erpclaw_core.common import company_ctx, new_id
-from erpclaw_fixed_assets.contracts.disposal import Dispose, dispose_read_set
+from erpclaw_core.common import Refusal, company_ctx, new_id
+from erpclaw_fixed_assets.contracts.disposal import Dispose, commit_dispose, dispose_read_set
 from erpclaw_fixed_assets.tables import asset, disposal, schedule_line
 from test_asset_register import CATEGORY, LINE, books, enable, refusal, us_books
 
@@ -17,7 +17,7 @@ SELL_BANK = dict(kind="sell", proceeds_account="1100", proceeds_amount="3500.00"
 
 def register(book, amount="3600.00", **terms):
     category = terms.pop("category", "Machinery")
-    bill = book.play("record_bill", supplier="Elm", date="2026-01-15",
+    bill = book.play("record_bill", supplier="Elm", date=terms.pop("bill_date", "2026-01-15"),
                      lines=[dict(LINE, amount=amount)])["data"]["number"]
     number = book.play("add_asset", category=category, name="Press", source_document=bill,
                        in_use_date="2026-01-01", **terms)["data"]["number"]
@@ -828,3 +828,231 @@ def test_the_disposal_card_is_bound_to_the_other_assets_disposals(books, press):
                               .where(asset.c.number == first))
         reads = dispose_read_set(ctx, Dispose(asset=again, disposal_date="2026-04-30", **SELL_BANK))
     assert (disposal.name, earlier) in reads, reads
+
+
+SCRAP = dict(kind="scrap")
+
+
+def before_cost(number, bill, day, posted="2026-01-15"):
+    return (f"{number} cannot be disposed of on {day}: its cost document {bill} is posted on {posted}. "
+            f"Give a disposal date on or after {posted}.")
+
+
+@pytest.mark.parametrize("terms", [SELL_BANK, SCRAP], ids=["sell", "scrap"])
+def test_a_disposal_dated_before_its_cost_is_refused(books, press, terms):
+    """The card and the commit both refuse, and the date the refusal gives then works."""
+    number, bill = register(books)
+    out = books.act("dispose_asset", asset=number, disposal_date="2026-01-14", **terms)
+    assert (out.get("code"), out.get("field")) == ("asset_disposal_before_cost", "disposal_date"), out
+    assert out["text"] == before_cost(number, bill, "2026-01-14"), out
+    with books.engine.connect() as conn:
+        with pytest.raises(Refusal) as stopped:
+            commit_dispose(company_ctx(conn), Dispose(asset=number, disposal_date="2026-01-14", **terms), new_id())
+    assert (stopped.value.code, stopped.value.data["field"]) == ("asset_disposal_before_cost", "disposal_date")
+    assert entries(books, "asset_disposal") == []
+    assert books.read("get_asset", asset=number)["status"] == "registered"
+    books.play("dispose_asset", asset=number, disposal_date="2026-01-15", **terms)
+    assert min(cost_on_every_day(books).values()) == Decimal("0.00")
+
+
+def test_the_cost_date_is_said_before_the_posted_depreciation(books, press):
+    """No reversal of depreciation makes a date before the cost work, so the date is refused first."""
+    number, bill = press
+    text = refusal(books, "dispose_asset", "asset_disposal_before_cost", asset=number, disposal_date="2026-01-14",
+                   **SCRAP)
+    assert text == before_cost(number, bill, "2026-01-14"), text
+
+
+def test_a_reversal_later_than_the_cost_sets_the_date(books, press):
+    """Before both limits the refusal gives the later one, the reversal date, and that date works."""
+    number, _ = register(books)
+    books.play("dispose_asset", asset=number, disposal_date="2026-03-31", **SELL_BANK)
+    books.play("reverse_asset_disposal", asset=number, reversal_date="2026-04-30")
+    text = refusal(books, "dispose_asset", "asset_disposal_overlaps", asset=number, disposal_date="2026-01-14",
+                   **SELL_BANK)
+    assert "on or after 2026-04-30." in text, text
+    books.play("dispose_asset", asset=number, disposal_date="2026-04-30", **SELL_BANK)
+
+
+@pytest.mark.parametrize("reversed_on", ["2026-01-10", "2026-01-15"])
+def test_a_reversal_no_later_than_the_cost_leaves_the_cost_date(books, press, reversed_on):
+    """Books may hold a disposal dated before its cost. Its reversal date would not work, so the cost's date is said."""
+    number, bill = register(books)
+    books.play("dispose_asset", asset=number, disposal_date="2026-01-15", **SELL_BANK)
+    books.play("reverse_asset_disposal", asset=number, reversal_date="2026-01-31")
+    with books.engine.begin() as conn:
+        asset_id = conn.scalar(select(asset.c.id).where(asset.c.number == number))
+        conn.execute(disposal.update().where(disposal.c.asset_id == asset_id).values(
+            disposal_date=date(2026, 1, 2), reversal_date=date.fromisoformat(reversed_on)))
+    text = refusal(books, "dispose_asset", "asset_disposal_before_cost", asset=number, disposal_date="2026-01-05",
+                   **SELL_BANK)
+    assert text == before_cost(number, bill, "2026-01-05"), text
+    books.play("dispose_asset", asset=number, disposal_date="2026-01-15", **SELL_BANK)
+
+
+def register_answer(book, end):
+    """The register's text and the rows of its data by asset number, as of `end`."""
+    period = dict(kind="from_to", start="2026-01-01", end=end)
+    out = book.act("get_report", report="asset_register", period=period)
+    lines = {line.split(" ", 1)[0]: line for line in out["text"].split("\n")}
+    return lines, {row["asset"]: row for row in out["data"]["assets"]}
+
+
+def cost_facts(row):
+    return row["cost_in_books"], row["cost_posted_on"], row["cost_reversed_on"]
+
+
+def test_the_register_says_a_cost_is_not_in_the_books_yet(books, press):
+    """The row before the cost's date says why its book value is nothing, and the day of the cost says nothing."""
+    number, bill = press
+    words = f" Its cost is not in the books on this date: {bill} is posted on 2026-01-15."
+    lines, rows = register_answer(books, "2026-01-14")
+    assert lines[number].endswith("book value 0.00 USD." + words), lines
+    assert cost_facts(rows[number]) == (False, "2026-01-15", None), rows
+    lines, rows = register_answer(books, "2026-01-15")
+    assert lines[number].endswith("book value 3,600.00 USD."), lines
+    assert cost_facts(rows[number]) == (True, "2026-01-15", None), rows
+
+
+def test_the_register_says_so_beside_depreciation_posted_before_the_cost(books, press):
+    """Months posted before the cost's date keep their figures, and the row says the cost is not in the books."""
+    number, bill = register(books, bill_date="2026-03-10")
+    books.play("make_depreciation_schedule", asset=number)
+    books.play("post_depreciation", asset=number, through="2026-02-28")
+    lines, rows = register_answer(books, "2026-02-28")
+    row = rows[number]
+    assert (row["cost"], row["accumulated"], row["book_value"]) == ("3600.00", "200.00", "0.00"), row
+    assert lines[number].endswith(f" Its cost is not in the books on this date: {bill} is posted on 2026-03-10."), lines
+    assert cost_facts(row) == (False, "2026-03-10", None), row
+
+
+def test_the_register_says_a_reversed_cost_was_reversed(books, press):
+    """A cost that was in the books is not called not yet posted."""
+    source = books.play("record_journal", date="2026-01-15", lines=[
+        {"account": "1430", "debit": "1200.00"}, {"account": "1100", "credit": "1200.00"}])["data"]["number"]
+    number = books.play("add_asset", category="Machinery", name="Lathe", source_document=source,
+                        in_use_date="2026-01-01")["data"]["number"]
+    books.play("reverse_journal", journal=source, date="2026-03-10")
+    lines, rows = register_answer(books, "2026-03-09")
+    assert "not in the books" not in lines[number] and rows[number]["book_value"] == "1200.00", lines
+    assert cost_facts(rows[number]) == (True, "2026-01-15", None), rows
+    lines, rows = register_answer(books, "2026-03-10")
+    assert lines[number].endswith(
+        f"book value 0.00 USD. Its cost is not in the books on this date: {source} was reversed on 2026-03-10."), lines
+    assert cost_facts(rows[number]) == (False, "2026-01-15", "2026-03-10"), rows
+    lines, rows = register_answer(books, "2026-01-14")
+    assert lines[number].endswith(f"{source} is posted on 2026-01-15."), lines
+    assert cost_facts(rows[number]) == (False, "2026-01-15", None), rows
+
+
+def test_a_cost_not_in_the_books_is_counted_at_no_asset(books, press):
+    """Where two assets have months from one line, neither row places a cost the books do not hold."""
+    first, bill = register(books, bill_date="2026-03-10")
+    books.play("make_depreciation_schedule", asset=first)
+    books.play("post_depreciation", asset=first, through="2026-02-28")
+    reverse_both_months(books, first)
+    again = registered_again(books, first, bill)
+    books.play("post_depreciation", asset=again, through="2026-02-28")
+    lines, rows = register_answer(books, "2026-02-28")
+    words = f" Its cost is not in the books on this date: {bill} is posted on 2026-03-10."
+    assert lines[first].endswith(words) and lines[again].endswith(words), lines
+    assert "counted at" not in lines[again], lines
+    assert (rows[again]["cost"], rows[again]["book_value"]) == ("0.00", "-200.00"), rows
+
+
+def test_the_card_names_the_posted_credit_it_counts(books, press):
+    """The card, the result and its data say which line of which document is taken as the proceeds."""
+    number, _ = press
+    books.play("add_account", number="4230", name="Asset sales", parent="4000")
+    journal = books.play("record_journal", lines=[{"account": "1100", "debit": "3500.00"},
+                                                  {"account": "4230", "credit": "3500.00"}])["data"]["number"]
+    line = credit_line(books, "journal", "4230")
+    card = books.card("dispose_asset", asset=number, disposal_date="2026-03-31", kind="sell",
+                      proceeds_document=journal.lower(), proceeds_line=line.line_no)
+    rows = {row["label"]: row["value"] for row in card["rows"]}
+    assert rows["Proceeds credit"] == f"{journal} line {line.line_no}, account 4230 Asset sales, 3,500.00 USD", rows
+    saved = books.approve(card)
+    assert saved["kind"] == "posted", saved
+    assert f"Proceeds are the credit on line {line.line_no} of {journal}." in saved["text"], saved["text"]
+    assert (saved["data"]["proceeds_document"], saved["data"]["proceeds_line"]) == (journal, line.line_no), saved
+
+
+@pytest.mark.parametrize("terms", [SELL_BANK, SCRAP], ids=["sell", "scrap"])
+def test_no_credit_is_named_without_a_posted_one(books, press, terms):
+    number, _ = press
+    card = books.card("dispose_asset", asset=number, disposal_date="2026-03-31", **terms)
+    assert "Proceeds credit" not in [row["label"] for row in card["rows"]], card
+    saved = books.approve(card)
+    assert "line" not in saved["text"] and "proceeds_document" not in saved["data"], saved
+    assert "proceeds_line" not in saved["data"], saved
+
+
+def lathe_from_a_journal(book):
+    """A lathe whose cost of 1200.00 is a journal line, dated 15 January."""
+    source = book.play("record_journal", date="2026-01-15", lines=[
+        {"account": "1430", "debit": "1200.00"}, {"account": "1100", "credit": "1200.00"}])["data"]["number"]
+    number = book.play("add_asset", category="Machinery", name="Lathe", source_document=source,
+                       in_use_date="2026-01-01")["data"]["number"]
+    return source, number
+
+
+def cost_reversed(number, source, first):
+    return (f"{number} cannot be disposed of: its cost document {source} is reversed, so there is no cost to take "
+            f"off. {first} If the cost was right, record it again, add the asset from the new document and dispose "
+            "of that one.")
+
+
+@pytest.mark.parametrize("depreciated", [False, True], ids=["nothing posted", "depreciated"])
+@pytest.mark.parametrize("terms", [SELL_BANK, SCRAP], ids=["sell", "scrap"])
+def test_a_disposal_of_a_reversed_cost_is_refused_and_the_way_out_works(books, press, terms, depreciated):
+    """The card and the commit both refuse, and doing what the refusal says leads to a disposal."""
+    source, number = lathe_from_a_journal(books)
+    first = "Remove the asset."
+    if depreciated:
+        books.play("make_depreciation_schedule", asset=number)
+        books.play("post_depreciation", asset=number, through="2026-02-28")
+        first = (f"Reverse its posted depreciation first ({number} Jan 2026, {number} Feb 2026), "
+                 "then remove the asset.")
+    ask = dict(asset=number, disposal_date="2026-03-31", **terms)
+    made_before = books.card("dispose_asset", **ask)
+    books.play("reverse_journal", journal=source, date="2026-03-10")
+    posted = postings(books)
+    out = books.act("dispose_asset", **ask)
+    assert (out.get("code"), out.get("field")) == ("fa_source_reversed", "asset"), out
+    assert out["text"] == cost_reversed(number, source, first), out
+    # no date makes it work, so a date before the cost is not what gets said
+    text = refusal(books, "dispose_asset", "fa_source_reversed", **dict(ask, disposal_date="2026-01-14"))
+    assert text == cost_reversed(number, source, first), text
+    with books.engine.connect() as conn:
+        with pytest.raises(Refusal) as stopped:
+            commit_dispose(company_ctx(conn), Dispose(**ask), new_id())
+    assert stopped.value.code == "fa_source_reversed"
+    assert books.approve(made_before)["kind"] != "posted"
+    assert postings(books) == posted
+    assert books.read("get_asset", asset=number)["status"] == "registered"
+
+    if depreciated:
+        for month in ("2026-02", "2026-01"):
+            books.play("reverse_depreciation", asset=number, month=month)
+    books.play("remove_asset", asset=number)
+    again, new_number = lathe_from_a_journal(books)
+    books.play("make_depreciation_schedule", asset=new_number)
+    books.play("dispose_asset", **dict(ask, asset=new_number))
+    assert again != source
+    assert account_balance(books, "1430", date(2026, 12, 31)) == Decimal("3600.00")  # the press alone
+
+
+def test_a_disposal_is_still_reversed_after_its_cost_was(books, press):
+    """The disposal can be undone as before; only a new one is refused."""
+    source, number = lathe_from_a_journal(books)
+    books.play("dispose_asset", asset=number, disposal_date="2026-03-31", **SCRAP)
+    # the journal is held while the disposal stands, but books can already hold its cost reversed
+    with books.engine.begin() as conn:
+        ctx = company_ctx(conn)
+        ledger.reverse(ctx, ledger.posting_for_voucher(ctx, "journal", source)["id"], date(2026, 4, 10))
+    books.play("reverse_asset_disposal", asset=number, reversal_date="2026-04-30")
+    assert books.read("get_asset", asset=number)["status"] == "registered"
+    assert account_balance(books, "1430", date(2026, 4, 30)) == Decimal("3600.00")
+    text = refusal(books, "dispose_asset", "fa_source_reversed", asset=number, disposal_date="2026-04-29", **SCRAP)
+    assert text == cost_reversed(number, source, "Remove the asset."), text
+    books.play("remove_asset", asset=number)

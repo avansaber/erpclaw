@@ -9,6 +9,9 @@ While a move journal has taken a line of the entry to another account, the undo 
 the mirror would put the line back on its old account while the moved amount stays on the new one, so the old
 account would go below zero by it. Undoing the move journal first lifts the refusal.
 
+While a disposal of an asset still stands that counts a line of the entry as the proceeds of the sale, or whose
+asset's cost the entry is, the undo is refused, naming the asset. Reversing the disposal first lifts the refusal.
+
 An entry matched to a bank statement line leaves that line in the same commit: the line goes back to unmatched,
 and a reconciled statement reopens.
 
@@ -79,6 +82,28 @@ def check_moves(ctx: Ctx, caller: str, label: str, posting_id: str) -> None:
                       f"{standing[0]} first, then undo {label}.", "moved_by_journal", options=standing)
 
 
+def check_disposals(ctx: Ctx, number: str, posting_id: str) -> None:
+    """Refuse while a disposal that still stands counts the entry: a line of it as the proceeds of a sale, or the
+    entry as the asset's cost. The mirror would take that figure away a second time. No refusal when the fixed
+    assets app is off in these books."""
+    try:
+        held = call_service(ctx, CALLER, "fixed_assets.disposals_of_posting", {"posting_id": posting_id})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return
+    assets = held["proceeds"] or held["cost"]
+    if not assets:
+        return
+    names = ", ".join(assets)
+    one = len(assets) == 1
+    named = f"asset {names}" if one else f"assets {names}"
+    why = (f"is counted as the proceeds of the sale of {named}" if held["proceeds"]
+           else f"is the cost of {named}, which {'is' if one else 'are'} disposed of")
+    raise Refusal(f"{number} {why}, so it cannot be undone. Reverse the {'disposal' if one else 'disposals'} of "
+                  f"{names} first, then undo the journal.", "held_by_disposal")
+
+
 def _plan(ctx: Ctx, inp: ReverseJournal) -> UndoPlan:
     number = inp.journal.strip().upper()
     original = ctx.conn.execute(select(m.posting).where(
@@ -93,6 +118,7 @@ def _plan(ctx: Ctx, inp: ReverseJournal) -> UndoPlan:
     if _reversal_of(ctx, VOUCHER, number) is not None:
         raise Refusal(f"{number} is already reversed.", "already_reversed")
     check_moves(ctx, CALLER, number, original["id"])
+    check_disposals(ctx, number, original["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)
     ids = sorted({ln.account_id for ln in mirror})
     accounts = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.account).where(

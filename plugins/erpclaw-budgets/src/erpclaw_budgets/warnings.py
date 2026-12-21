@@ -41,7 +41,8 @@ def due_work(ctx: Ctx, inp) -> dict:
     if inp.date is not None and inp.date != ctx.today:
         end = datetime.combine(inp.date + timedelta(days=1), time.min,
                                tzinfo=ZoneInfo(ctx.extra.get("time_zone") or "UTC"))
-    count = ctx.conn.execute(select(func.count()).select_from(w).where(
+    # One spend leaves a row for each budget and month it goes over; its operation key is the same on all of them.
+    count = ctx.conn.execute(select(func.count(w.c.operation_key.distinct())).where(
         w.c.company_id == ctx.company_id, w.c.created_at >= end - timedelta(days=1),
         w.c.created_at <= end)).scalar_one()
     if not count:

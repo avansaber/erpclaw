@@ -25,14 +25,17 @@ CUSTOMER_ROWS = ("Credit", "Untaxed", "Tax", "Total credit")
 def discount_row(sale, lines):
     """The Discount row of a return, or none when the sale had no discount. Sales shares a discount over the lines
     of the sale, so the sale's stored figure is the credited one only when this return takes back all that was
-    sold; the discount of a part is stored nowhere, so a part gets words and no figure."""
+    sold; the discount of a part is stored nowhere, so a part gets words and no figure. The amounts shown already
+    have the discount off, and the row says so to keep a reader from taking it off again."""
     said = next((row["value"] for row in sale["invoice_rows"] if row["label"] == "Discount"), None)
     if said is None:
         return None
     sold = sum(Decimal(line["quantity"]) for line in sale["lines"])
     back = sum(Decimal(line.quantity) for line in lines)
     # The sale's row may end with its percent; the return shows the money alone.
-    return {"label": "Discount", "value": said.partition(" (")[0] if back == sold else "after the sale's discount"}
+    what = said.partition(" (")[0] if back == sold else "the sale's discount"
+    # A return saved without its lines shows none, so the words point at the total.
+    return {"label": "Discount", "value": f"{what}, already off the {'lines' if lines else 'total'}"}
 
 
 def company_time(ctx, stamp):

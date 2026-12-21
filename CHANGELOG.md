@@ -2,6 +2,22 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.14.2 (2026-12-21)
+
+### Changed
+
+- The asset register now says when an asset's cost is not in the books on the date of the register, because it is posted later or was reversed.
+- The card for selling an asset now names the document, line and account of a posted credit that it counts as the money from the sale.
+- A return receipt at the till for a sale with a discount now says that the discount is already off the amounts.
+- Limit: the money from the sale of an asset is either an amount received into an account at that moment, or an income credit already posted from a sales invoice or a journal entry.
+- A receipt that you booked from a bank line cannot be counted as that money: it is booked as a customer's payment or a transfer, and neither is income. If you made a sales invoice for the sale, count its income line.
+
+### Fixed
+
+- An asset can no longer be sold or scrapped on a date before its cost is in the books, nor when its cost has been reversed. The refusal says what to do next.
+- While the sale or scrap of an asset stands, you can no longer cancel an invoice or undo a journal entry counted as the money from that sale, nor undo the journal entry that is the asset's cost. Reverse the disposal first.
+- The daily line on budgets now counts a spend once, also when it goes over several budgets or months.
+
 ## 3.14.0 (2026-12-20)
 
 ### Added

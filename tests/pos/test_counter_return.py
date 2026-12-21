@@ -163,7 +163,7 @@ def test_discounted_sale_return_receipt_names_the_discount(engine):
     line, = receipt.lines
     assert (line.item, line.quantity, line.rate, line.amount) == ("Gift Wrap", "3", "10.00", "27.00")
     rows = {row["label"]: row["value"] for row in receipt.table.rows}
-    assert rows["Discount"] == "3.00 USD"
+    assert rows["Discount"] == "3.00 USD, already off the lines"
 
 
 def receipt_rows(engine, number):
@@ -210,13 +210,32 @@ def test_part_return_of_a_discounted_sale_says_so_without_a_figure(engine):
     rest = c.play("return_counter_sale", sale=sale["number"], tender="cash", everything=True)
     assert (one["refund"], rest["refund"]) == ("9.00", "18.00")
     for returned in (one, rest):
-        assert receipt_rows(engine, returned["receipt"])["Discount"] == "after the sale's discount"
+        assert receipt_rows(engine, returned["receipt"])["Discount"] == "the sale's discount, already off the lines"
     with engine.begin() as conn:  # a return saved without its lines
         where = pt.sale_return.c.number == one["receipt"]
         details = json.loads(conn.scalar(select(pt.sale_return.c.details).where(where)))
         del details["lines"]
         conn.execute(pt.sale_return.update().where(where).values(details=json.dumps(details)))
-    assert receipt_rows(engine, one["receipt"])["Discount"] == "after the sale's discount"
+    # No line is shown here, so the words point at the total.
+    assert receipt_rows(engine, one["receipt"])["Discount"] == "the sale's discount, already off the total"
+
+
+@pytest.mark.parametrize(("back", "tax"), [
+    (dict(everything=True), "Sales Tax on 30.00 = 2.40"),
+    (dict(items=[dict(item="Gift Wrap", quantity="1")]), "Sales Tax on 10.00 = 0.80"),
+], ids=["full", "part"])
+def test_taxed_return_receipt_carries_the_tax_row(engine, back, tax):
+    """The customer reads the tax that came back with the goods."""
+    from erpclaw_pos import tables as pt
+    from erpclaw_pos.receipt import return_model
+
+    c = Counter(engine).start()
+    sale = c.approve(c.sale(lines=[dict(item="Gift Wrap", quantity="3", rate="10")]))["data"]
+    number = c.play("return_counter_sale", sale=sale["number"], tender="cash", **back)["receipt"]
+    with engine.connect() as conn:
+        returned = conn.execute(select(pt.sale_return).where(pt.sale_return.c.number == number)).mappings().one()
+        model = return_model(company_ctx(conn), number, returned)
+    assert [row for row in model["table"]["rows"] if row["label"] == "Tax"] == [{"label": "Tax", "value": tax}]
 
 
 def test_untaxed_return_receipt_carries_no_tax_row(engine):

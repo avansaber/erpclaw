@@ -70,6 +70,31 @@ def _earlier_disposals(ctx, row, when):
     return earlier
 
 
+def _check_date(ctx, row, source, when):
+    """A disposal credits the cost account, so it is dated no earlier than the cost it takes off; nor earlier than an
+    earlier disposal of that cost allows. The later of the two limits answers, so the date a refusal gives works."""
+    booked = source["posting_date"]
+    earlier = _earlier_disposals(ctx, row, max(when, booked))
+    if when < booked:
+        raise Refusal(f"{row['number']} cannot be disposed of on {when}: its cost document {row['source_document']} "
+                      f"is posted on {booked}. Give a disposal date on or after {booked}.",
+                      "asset_disposal_before_cost", field="disposal_date")
+    return earlier
+
+
+def _check_cost(ctx, row, source, rows):
+    """A reversed cost posting leaves nothing for a disposal to take off, on any date, so this answers before the date.
+    The reversal cannot itself be reversed: the asset comes off the line, and a cost recorded again is a new asset."""
+    if not reversed_source(ctx, source):
+        return
+    posted = ", ".join(label(row["number"], r["date"]) for r in rows if r["status"] == "posted")
+    first = (f"Reverse its posted depreciation first ({posted}), then remove the asset." if posted
+             else "Remove the asset.")
+    raise Refusal(f"{row['number']} cannot be disposed of: its cost document {row['source_document']} is reversed, "
+                  f"so there is no cost to take off. {first} If the cost was right, record it again, add the asset "
+                  "from the new document and dispose of that one.", "fa_source_reversed", field="asset")
+
+
 def _depreciation_through(ctx, row, rows, when):
     after = [r for r in rows if r["status"] == "posted" and r["date"] > when]
     if after:
@@ -166,7 +191,7 @@ def _proceeds(ctx, inp, row):
     if claim is not None:
         raise Refusal(f"That line is already counted for {claim['asset_number']}.", "asset_line_taken",
                       field="proceeds_line")
-    return entry["functional_credit"], account, posting, entry, claim
+    return entry["functional_credit"], account, posting, entry, document
 
 
 def _gain_account(ctx, inp, cat, gain):
@@ -194,7 +219,9 @@ def disposal_plan(ctx, inp):
     cat = by_id(ctx, category, row["category_id"])
     rows = lines_of(ctx, row["id"])
     when = inp.disposal_date
-    earlier = _earlier_disposals(ctx, row, when)
+    source = by_id(ctx, m.posting, row["source_posting_id"])
+    _check_cost(ctx, row, source, rows)
+    earlier = _check_date(ctx, row, source, when)
     depr = _depreciation_through(ctx, row, rows, when)
     credited = _credited(ctx, rows)
     for item in depr:
@@ -204,7 +231,7 @@ def disposal_plan(ctx, inp):
                    and not any(r["status"] in ("planned", "posted") for r in rows))
     cost = Decimal(row["cost"])
     book = cost - accumulated
-    proceeds, proceeds_account, proceeds_posting, proceeds_entry, _ = _proceeds(ctx, inp, row)
+    proceeds, proceeds_account, proceeds_posting, proceeds_entry, proceeds_document = _proceeds(ctx, inp, row)
     gain = proceeds - book
     gain_account = _gain_account(ctx, inp, cat, gain)
     tags = {"Asset": row["number"]}
@@ -229,7 +256,6 @@ def disposal_plan(ctx, inp):
     elif gain < 0:
         entries.append(ledger.Line(gain_account["id"], debit=-gain, dimensions=tags))
     ledger.check_post(ctx, when, DISPOSAL, new_id(), entries)
-    source = by_id(ctx, m.posting, row["source_posting_id"])
     source_entry = ctx.conn.execute(select(m.ledger_entry).where(
         m.ledger_entry.c.company_id == ctx.company_id, m.ledger_entry.c.posting_id == source["id"],
         m.ledger_entry.c.line_no == row["ledger_line"])).mappings().one()
@@ -249,8 +275,9 @@ def disposal_plan(ctx, inp):
         reads.extend([("posting", proceeds_posting["id"]), ("ledger_entry", proceeds_entry["id"])])
     return dict(row=row, cat=cat, rows=rows, depr=depr, accumulated=accumulated, cost=cost, book=book,
                 proceeds=proceeds, proceeds_account=proceeds_account, proceeds_posting=proceeds_posting,
-                proceeds_entry=proceeds_entry, gain=gain, gain_account=gain_account, entries=entries,
-                unscheduled=unscheduled, total=sum((entry.debit for entry in entries), Decimal(0)), reads=reads)
+                proceeds_entry=proceeds_entry, proceeds_document=proceeds_document, gain=gain,
+                gain_account=gain_account, entries=entries, unscheduled=unscheduled,
+                total=sum((entry.debit for entry in entries), Decimal(0)), reads=reads)
 
 
 def _book_lines(shown, ctx, entries):
@@ -296,6 +323,10 @@ def preview_dispose(ctx, inp):
     sh.line("Book value", f"{sh.amount(plan['book'])} {ctx.currency}")
     if inp.kind == "sell":
         sh.line("Proceeds", f"{sh.amount(plan['proceeds'], 'proceeds', row['number'])} {ctx.currency}")
+        if plan["proceeds_entry"] is not None:
+            account = plan["proceeds_account"]
+            sh.line("Proceeds credit", f"{plan['proceeds_document']} line {plan['proceeds_entry']['line_no']}, "
+                    f"account {account['number']} {account['name']}, {sh.amount(plan['proceeds'])} {ctx.currency}")
         gain = plan["gain"]
         shown_gain = sh.amount(abs(gain), "gain_loss", row["number"])
         sh.line("Gain" if gain >= 0 else "Loss", f"{shown_gain} {ctx.currency}")
@@ -364,6 +395,10 @@ def commit_dispose(ctx, inp, key):
             "accumulated": canonical(plan["accumulated"], ctx.currency),
             "book_value": canonical(plan["book"], ctx.currency),
             "gain_loss": canonical(plan["gain"], ctx.currency), "status": "disposed"}
+    if plan["proceeds_entry"] is not None:
+        document, line_no = plan["proceeds_document"], plan["proceeds_entry"]["line_no"]
+        text += f" Proceeds are the credit on line {line_no} of {document}."
+        data.update(proceeds_document=document, proceeds_line=line_no)
     return Result(text, data, amounts=sh.amounts)
 
 
