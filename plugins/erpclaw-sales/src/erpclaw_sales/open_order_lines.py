@@ -3,6 +3,8 @@ from datetime import date
 
 from sqlalchemy import select
 
+from erpclaw_core import dialect
+from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.money import fmt_qty, to_decimal
@@ -34,9 +36,9 @@ class OpenOrderLinesOut(ServiceModel):
 
 def open_order_lines(ctx: Ctx, inp: OpenOrderLinesIn) -> dict:
     order = t.order
-    orders = ctx.conn.execute(select(order).where(
-        order.c.company_id == ctx.company_id,
-        order.c.status.in_(("submitted", "partly_delivered", "delivered"))).order_by(
+    open_order = (order.c.company_id == ctx.company_id) & order.c.status.in_(
+        ("submitted", "partly_delivered", "delivered"))
+    orders = ctx.conn.execute(select(order).where(open_order).order_by(
         order.c.delivery_date, order.c.number)).mappings().all()
     due_lines = []
     read_set = set()
@@ -55,11 +57,22 @@ def open_order_lines(ctx: Ctx, inp: OpenOrderLinesIn) -> dict:
     if deliveries:
         read_set.update((t.delivery_line.name, key) for key in deliveries)
         returns = t.return_line
-        read_set.update((returns.name, key) for key in ctx.conn.execute(select(returns.c.id).where(
-            returns.c.company_id == ctx.company_id,
-            returns.c.delivery_line_id.in_(deliveries))).scalars())
+        read_set.update((returns.name, key) for key, line_id in ctx.conn.execute(select(
+            returns.c.id, returns.c.delivery_line_id).where(returns.c.company_id == ctx.company_id))
+            if line_id in deliveries)
 
-    items = ss.items_by_id(ctx, {line["item_id"] for _, line, _ in due_lines})
+    # The items of the open orders' lines, by a subquery, and of those the ones still due.
+    due_items = {line["item_id"] for _, line, _ in due_lines}
+    items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id, m.item.c.id.in_(select(t.order_line.c.item_id).join(
+            order, (order.c.company_id == t.order_line.c.company_id) & (order.c.id == t.order_line.c.order_id)
+        ).where(open_order)))).mappings() if r["id"] in due_items}
+    # An order can leave the open set between the statements: read by name the items the subquery no longer holds.
+    missing = sorted(due_items - items.keys())
+    if missing:
+        for named in dialect.id_filters(ctx.conn, m.item.c.id, missing):
+            items.update((r["id"], dict(r)) for r in ctx.conn.execute(select(m.item).where(
+                m.item.c.company_id == ctx.company_id, named)).mappings())
     defaults = {}
     for key in items:
         try:

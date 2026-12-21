@@ -1315,6 +1315,20 @@ def _receive_lines(ctx: Ctx, moves: list[Move], entry_ids: list[str] | None = No
     return out
 
 
+def entry_marks(ctx: Ctx, entry_ids: list[str]) -> list[dict]:
+    """The company's stock entries named, each with the lot and the serial it moved, by number and by id, in entry
+    id order. An id that is no entry of the company gives no row."""
+    e, lot, serial = t.entry, lotmod.lot, t.serial
+    rows = ctx.conn.execute(
+        select(e.c.id.label("entry"), lot.c.number.label("lot"), serial.c.number.label("serial"),
+               e.c.lot_id, e.c.serial_id).select_from(e)
+        .outerjoin(lot, (lot.c.company_id == e.c.company_id) & (lot.c.id == e.c.lot_id))
+        .outerjoin(serial, (serial.c.company_id == e.c.company_id) & (serial.c.id == e.c.serial_id))
+        .where(e.c.company_id == ctx.company_id, e.c.id.in_(entry_ids)).order_by(e.c.id)).mappings()
+    names = ("entry", "lot", "serial", "lot_id", "serial_id")  # plain text keys: only plain data crosses a service
+    return [{name: row[name] for name in names if row[name] is not None} for row in rows]
+
+
 def preview_receive(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
     moves = _receive_moves(ctx, lines, posting_date, lock=False)
     pairs = {id(mv.pair): mv.pair for mv in moves}.values()

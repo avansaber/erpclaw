@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
+from erpclaw_core import dialect
 from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Service
 from erpclaw_core.voucher_numbers import (VoucherNumber, VoucherNumbersIn, VoucherNumbersOut, VoucherPair,
@@ -46,9 +47,9 @@ def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:
             ids = list(dict.fromkeys(wanted.get(voucher_type, [])))
             if not ids:
                 continue
-            found = {row.id: row.number for row in ctx.conn.execute(
-                select(table.c.id, table.c.number).where(
-                    table.c.company_id == ctx.company_id, table.c.id.in_(ids))).all()}
+            found = {row.id: row.number for named in dialect.id_filters(ctx.conn, table.c.id, ids)
+                     for row in ctx.conn.execute(select(table.c.id, table.c.number).where(
+                         table.c.company_id == ctx.company_id, named))}
             for vid in wanted[voucher_type]:
                 if vid in found:
                     numbers.append({"voucher_type": voucher_type, "voucher_id": vid,

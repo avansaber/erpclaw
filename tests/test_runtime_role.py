@@ -738,7 +738,7 @@ def test_the_runtime_may_run_the_withdraw_function_and_nothing_more(engine, rt, 
         with engine.connect() as conn:
             return sorted(conn.execute(select(m.hosted_books_consent.c.status)).scalars())
 
-    route = route_for_request("anthropic", "claude-sonnet-5-5")
+    route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint="models.example.test:443")
     _approve(rt, "consent_hosted_model", **route)
     from erpclaw_core import administration
     with engine.begin() as conn:

@@ -92,8 +92,8 @@ def scenario(request, engine, action):
         return {"kind": "order", "shop_id": "71"}, ""
     if action == "post_shop_orders":
         return {"shop_id": "71"}, ""
-    approve(engine, act(engine, "post_shop_orders"))
     fetch_refund(engine, root, 81)
+    approve(engine, act(engine, "post_shop_orders"))
     return {"shop_id": "81"}, ""
 
 

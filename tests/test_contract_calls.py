@@ -243,8 +243,7 @@ def test_planned_areas_end_the_planned_refusal(engine, monkeypatch):
 
 
 def test_a_slot_filler_can_call_a_read_service(engine, monkeypatch):
-    """Test 7. A payment-link filler can read as itself inside a sales approval, never a write, and outside an
-    approval its read refuses."""
+    """Test 7. A payment-link filler reads as itself, inside a sales approval and outside one, and never writes."""
     from erpclaw_core import approval_scope, approvals, secrets
     from erpclaw_core.payment_link import link_for
     from erpclaw_core.plugins import REGISTRY, call_service, declares_service, disable_plugin
@@ -313,9 +312,8 @@ def test_a_slot_filler_can_call_a_read_service(engine, monkeypatch):
     monkeypatch.setattr(contract, "commit", approval_scope._wrap_contract(commit, "sales", contract.name, "commit"))
     fields = {"customer": "Wayne Enterprises", "items": [{"item": "Circuit Board", "quantity": "2"}]}
     owner = door.person(engine)
-    with engine.connect() as conn, pytest.raises(Refusal) as exc:
-        link_for(company_ctx(conn), invoice.id)  # no approval: the filler holds no read identity
-    assert exc.value.code == "undeclared_service"
+    with engine.connect() as conn:  # no approval: our own filler is still the caller of its read
+        assert link_for(company_ctx(conn), invoice.id)["url"] == f"https://pay.example/{invoice.number}"
     _posted(engine, owner, "create_invoice", fields)
     assert checked == ["sales"]
     replace_check = True
@@ -326,8 +324,8 @@ def test_a_slot_filler_can_call_a_read_service(engine, monkeypatch):
     out = _approve(engine, owner, "create_invoice", fields)
     assert (out["kind"], out["code"]) == ("refusal", "service_outside_commit")
     with engine.connect() as conn, pytest.raises(Refusal) as exc:
-        link_for(company_ctx(conn), invoice.id)
-    assert exc.value.code == "undeclared_service"
+        link_for(company_ctx(conn), invoice.id)  # no approval: a write service still refuses
+    assert exc.value.code == "service_outside_commit"
 
 
 def test_registered_callbacks_keep_their_app_outside_a_card():

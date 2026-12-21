@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
+from erpclaw_core import dialect
 from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Service
 from erpclaw_core.voucher_numbers import (
@@ -39,10 +40,9 @@ def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:
     numbers: list[dict] = []
     ids = list(dict.fromkeys(p.voucher_id for p in inp.pairs if p.voucher_type == VOUCHER_TYPE))
     if ids:
-        found = {row.id: row.number for row in ctx.conn.execute(
-            select(t.purchase_bill.c.id, t.purchase_bill.c.number).where(
-                t.purchase_bill.c.company_id == ctx.company_id,
-                t.purchase_bill.c.id.in_(ids))).all()}
+        found = {row.id: row.number for named in dialect.id_filters(ctx.conn, t.purchase_bill.c.id, ids)
+                 for row in ctx.conn.execute(select(t.purchase_bill.c.id, t.purchase_bill.c.number).where(
+                     t.purchase_bill.c.company_id == ctx.company_id, named))}
         for pair in inp.pairs:
             if pair.voucher_type == VOUCHER_TYPE and pair.voucher_id in found:
                 numbers.append({"voucher_type": VOUCHER_TYPE, "voucher_id": pair.voucher_id,
@@ -50,10 +50,10 @@ def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:
     receipt_ids = list(dict.fromkeys(
         p.voucher_id for p in inp.pairs if p.voucher_type == RECEIPT_TYPE))
     if receipt_ids:
-        receipts = {row.id: row.number for row in ctx.conn.execute(
-            select(ot.purchase_receipt.c.id, ot.purchase_receipt.c.number).where(
-                ot.purchase_receipt.c.company_id == ctx.company_id,
-                ot.purchase_receipt.c.id.in_(receipt_ids))).all()}
+        r = ot.purchase_receipt
+        receipts = {row.id: row.number for named in dialect.id_filters(ctx.conn, r.c.id, receipt_ids)
+                    for row in ctx.conn.execute(select(r.c.id, r.c.number).where(
+                        r.c.company_id == ctx.company_id, named))}
         for pair in inp.pairs:
             if pair.voucher_type == RECEIPT_TYPE and pair.voucher_id in receipts:
                 numbers.append({"voucher_type": RECEIPT_TYPE, "voucher_id": pair.voucher_id,

@@ -81,6 +81,7 @@ def _credit_plan(ctx: Ctx, inp: CreateCreditNote, *, refunding: Decimal = Decima
                                                  ss.named_fields(lot=li.lot, serial=li.serial))
                                         for li in inp.items]
     plan = ss.plan_credit(ctx, inv, asked, inp.date or ctx.today, refunding=refunding)
+    s.refuse_if_income_counted(ctx, inv, [cl.invoice_line["id"] for cl in plan.lines])
     plan.tag_rows = [dimensions.validate(ctx, mapping)  # type: ignore[attr-defined]  (as below)
                      for mapping in ss.credit_tag_maps(ctx, plan)]
     numbered = ss.invoice_lines_numbered(ctx, inv)

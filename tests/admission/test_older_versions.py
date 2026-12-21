@@ -136,3 +136,17 @@ def test_a_revoked_newer_version_leaves_the_older_one_loading(engine, tmp_path, 
         words = str(raised.value)
         assert f"{NAME} {NEWER}" in words and "revoked" in words
         assert "erpclaw-books-update" not in words
+
+
+def test_moving_the_newer_folder_away_opens_books_on_the_older_one(engine, tmp_path, monkeypatch):
+    _private, root, older, _newer = _two_versions(engine, tmp_path, monkeypatch)
+    install_row(engine, older)
+    with loading(monkeypatch, root, engine_url(engine)) as registry:
+        assert registry.plugins[NAME].version == NEWER
+        with pytest.raises(BooksRefused, match="erpclaw-books-update"):
+            _check(engine)
+    (root / DISTRIBUTION / NEWER).rename(tmp_path / "kept")
+    with loading(monkeypatch, root, engine_url(engine)) as registry:
+        assert registry.plugins[NAME].version == OLDER
+        assert registry.plugins[NAME].artifact_digest == older["files_digest"]
+        _check(engine)

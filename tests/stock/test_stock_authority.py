@@ -66,7 +66,8 @@ def test_the_commit_flag_with_no_approval_behind_it_is_refused(stocked):
         with pytest.raises(Refusal) as caught:  # the module's own function, called directly, fails closed too
             stock.issue(ctx, "sales_invoice", "inv-x", WHEN, [{"item": stocked["item"],
                                                                "warehouse": stocked["warehouse"], "qty": "1"}])
-        assert caught.value.code == "not_approved"
+        assert (caught.value.code, caught.value.message) == (
+            "not_approved", "A stock write runs only inside the commit of an approved card that declares it.")
     assert _rows(stocked["engine"]) == before
 
 
@@ -119,7 +120,7 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
     an input naming one is refused before the service runs."""
     services = {k: v for k, v in REGISTRY.services.items() if k.startswith("stock.")}
     assert set(services) == {
-        "stock.stock_on_hand", "stock.stock_items", "stock.choose_warehouse", "stock.preview_issue", "stock.issue",
+        "stock.stock_on_hand", "stock.stock_items", "stock.entry_marks", "stock.choose_warehouse", "stock.preview_issue", "stock.issue",
         "stock.preview_return", "stock.return_in", "stock.preview_reverse", "stock.reverse_movements",
         "stock.list_warehouses", "stock.preview_create_warehouse", "stock.create_warehouse",
         "stock.preview_make_stock_item", "stock.make_stock_item",

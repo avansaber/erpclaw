@@ -278,15 +278,22 @@ def test_a_top_level_line_holds_what_it_held(engine, monkeypatch, tmp_path):
         assert held.held_fields() == {"create_invoice": {"items": "the lines"}}
         entries = door.tools(engine, owner)
         own = _entry(entries, "create_invoice")["function"]["parameters"]
-        assert "items" in own["properties"] and "items" in own["required"]
+        assert "items" in own["properties"] and own["required"] == ["customer"]
         parameters = _entry(not_held(entries), "create_invoice")["function"]["parameters"]
         assert "items" not in parameters["properties"]
-        assert "items" not in parameters.get("required", [])
-        assert "items" in own["properties"] and "items" in own["required"]
+        assert parameters["required"] == ["customer"]
+        assert "items" in own["properties"] and own["required"] == ["customer"]
         built = build_open(engine, owner, schema="full")
         async with Client(built.mcp_server, mode="legacy") as client:
             refused = await client.call_tool("create_invoice", INVOICE, meta=meta("s-held-lines"))
         assert _line(refused) == "The setting the lines is not offered here; leave it out."
         assert newest_card(built, "s-held-lines") is None
+        # a held field that the form requires leaves the required list too
+        other = tmp_path / "other"  # a list file is read once for each path
+        other.mkdir()
+        _list_file(monkeypatch, other, "create_invoice.customer the customer\n")
+        without = _entry(not_held(entries), "create_invoice")["function"]["parameters"]
+        assert "customer" not in without["properties"] and "customer" not in without.get("required", [])
+        assert "customer" in own["properties"] and own["required"] == ["customer"]
 
     asyncio.run(scenario())

@@ -29,7 +29,7 @@ from erpclaw_core import models as m
 from erpclaw_core.hosted_consent import consent_matches_route, live_consent, route_for_request
 from test_books_server_consent_cards import _approve, _consent_cards
 from test_books_server_helpers import Elicitation, build_open, newest_card, tool_payload, wait_for
-from test_books_server_route_consent import (_approve_on_page, _call, _company_id, _route_meta,
+from test_books_server_route_consent import (ADDRESS, _approve_on_page, _call, _company_id, _route_meta,
                                              _sign_in_owner, _unmark)
 
 CHECK = "check_consent"
@@ -154,10 +154,10 @@ def test_the_consent_check_answers_live_or_the_card_and_sends_no_books_data(real
             assert await _check(client, "s-mgr", ANTHROPIC_ROUTE) == LIVE
 
     asyncio.run(scenario())
-    route = route_for_request("anthropic", "claude-sonnet-5-5")
+    route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
     with real_books.connect() as conn:
         assert consent_matches_route(live_consent(conn, _company_id(real_books), route), route)
-        other = route_for_request("openrouter", "qwen/qwen3.5-9b")
+        other = route_for_request("openrouter", "qwen/qwen3.5-9b", endpoint=ADDRESS)
         assert not consent_matches_route(live_consent(conn, _company_id(real_books), other), other)
 
 
@@ -261,7 +261,7 @@ def test_the_consent_card_shows_before_setup(monkeypatch):
         asyncio.run(scenario())
         with eng.connect() as conn:
             status = conn.execute(select(m.company.c.status)).scalar_one()
-            route = route_for_request("anthropic", "claude-sonnet-5-5")
+            route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
             assert status == "ready"
             assert consent_matches_route(live_consent(conn, _company_id(eng), route), route)
     finally:

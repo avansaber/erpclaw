@@ -2,10 +2,11 @@
 
 Owner command only, no card. Run `erpclaw-books-update` as the owner to bring
 books whose plugin version, manifest or code differs from the recorded state
-up to this engine: core migrations to head, then each recorded plugin's branch
-to head in dependency order, then each loaded plugin the books never recorded
-(switched off, its branch to head first), then the install records to the new
-version and digests, then the runtime grants, then one audit row per company.
+up to this engine: core migrations to head, then each plugin branch the books
+hold to head in migration order, then each loaded plugin the books never
+recorded (its branch to head, then its record, switched off), then the install
+records to the new version and digests, then the runtime grants, then one
+audit row per company.
 One transaction as the owner login; any failure rolls everything back and
 changes nothing.
 
@@ -34,7 +35,7 @@ NO_CORE = "These books have no core migration history; they cannot be updated au
 USAGE = """usage: erpclaw-books-update [--apps-dir DIR] [--help]
 
 Bring these books up to the installed engine: core migrations to head, then
-each recorded app's branch to head in dependency order, then the install
+each recorded app's branch to head in migration order, then the install
 records to the new version and digests, then the runtime grants, then one
 audit row per company. One transaction as the owner; any failure rolls back.
 --apps-dir DIR names the approved apps folder; the folder alone approves
@@ -71,7 +72,7 @@ def _branch_head(branch) -> str:
 
 
 def _missing_plugins(rows: dict) -> list[str]:
-    """Loaded plugins the books never recorded, in dependency order, except a real mail sender.
+    """Loaded plugins the books never recorded, in migration order, except a real mail sender.
 
     A mail connector that sends for real is the owner's choice, installed by them: the
     company install leaves it unrecorded (setup._install_plugins), and so does the update.
@@ -81,14 +82,14 @@ def _missing_plugins(rows: dict) -> list[str]:
     the plugins as in a fresh install, so empty rows give no missing plugins.
     """
     from .manifest import PUBLISHER
-    from .plugins import REGISTRY, _process_approval_matches
+    from .plugins import REGISTRY, _process_approval_matches, migration_order
 
     if not rows:
         return []
-    return [n for n in REGISTRY.order if n != "core" and n not in rows
-            and "send_message" not in REGISTRY.plugins[n].slots
-            and (REGISTRY.plugins[n].manifest.publisher == PUBLISHER
-                 or _process_approval_matches(REGISTRY.plugins[n]))]
+    return migration_order([n for n in REGISTRY.order if n != "core" and n not in rows
+                            and "send_message" not in REGISTRY.plugins[n].slots
+                            and (REGISTRY.plugins[n].manifest.publisher == PUBLISHER
+                                 or _process_approval_matches(REGISTRY.plugins[n]))])
 
 
 def _preflight(conn: Connection) -> dict:
@@ -103,7 +104,7 @@ def _preflight(conn: Connection) -> dict:
     from . import admission, migrate
     from .manifest import PUBLISHER
     from .plugins import (REGISTRY, BooksRefused, _branch_ids, _install_columns, _remember_approvals,
-                          _usable_approval, missing_app_message)
+                          _usable_approval, left_out_words, missing_app_message)
 
     from packaging.version import InvalidVersion, Version
 
@@ -116,7 +117,12 @@ def _preflight(conn: Connection) -> dict:
     marked = admission.books_marked(conn)
     _remember_approvals(approvals, marked)
     for name in sorted(rows):
-        if name not in REGISTRY.plugins:
+        p = REGISTRY.plugins.get(name)
+        if p is None or p.manifest.publisher == PUBLISHER:  # a newer version of an outside app is the update's work
+            words = left_out_words(name, rows[name]["version"], rows[name]["artifact_digest"], approvals)
+            if words is not None:
+                raise BooksRefused(words)
+        if p is None:
             raise BooksRefused(missing_app_message(name, rows[name]["version"]))
     present = set(inspect(conn).get_table_names())
     applied = migrate.applied_revisions(conn)
@@ -207,7 +213,7 @@ def update(engine: Engine, runtime_role: str) -> dict:
     Pre-flight on a read connection refuses missing, unknowable or newer
     books before any write. When nothing is pending and every record matches,
     returns {"updated": False} and touches nothing. Else, in one transaction:
-    core to head, each recorded plugin's branch to head in dependency order,
+    core to head, each plugin branch the books hold to head in migration order,
     each loaded plugin the books never recorded (its branch to head, then its
     record switched off), the install records to the running version and
     digests, the runtime grants, and one audit row per company; then verifies
@@ -235,15 +241,13 @@ def update(engine: Engine, runtime_role: str) -> dict:
         befores, afters, rows = plan["befores"], plan["afters"], plan["rows"]
         missing = plan["missing"]
         migrate.upgrade(conn)
-        for name in plugins.REGISTRY.order:
-            if name in rows and plugins.REGISTRY.plugins[name].migrations is not None:
-                migrate.upgrade_plugin(conn, name)
+        # The branches of the recorded apps, and those the books hold but never recorded (empty books' apps, a
+        # sender; the setup records them), in one order: a migration may use the tables of either.
         held = backup_reflect.classify(migrate.applied_revisions(conn)).plugins
-        for name in plugins.REGISTRY.order:  # branches the books hold but never recorded (empty books'
-            if name in held and name not in rows and name not in missing:  # plugins, a sender): to head,
-                if plugins.REGISTRY.plugins[name].migrations is not None:  # unrecorded; the setup records them
-                    migrate.upgrade_plugin(conn, name)
-        for name in missing:  # in dependency order, as new books record them: branch, then off
+        for name in plugins.migration_order({*rows, *held} - set(missing)):
+            if plugins.REGISTRY.plugins[name].migrations is not None:
+                migrate.upgrade_plugin(conn, name)
+        for name in missing:  # in migration order: branch, then its record, switched off
             p = plugins.REGISTRY.plugins[name]
             if p.migrations is not None:
                 migrate.upgrade_plugin(conn, name)
@@ -518,26 +522,22 @@ def _between(ordered_newest_first: list[str], before, after) -> list[str]:
 
 
 def _run_between_backfills(conn: Connection, plan: dict) -> set[tuple[str, str]]:
-    """Run the registered backfills for the revisions this rebuild crosses.
+    """Run the registered backfills for the revisions this rebuild crosses: core's, then
+    each app's, each chain oldest first.
 
     Returns the (table, column) pairs they may change. Revisions with
     no registered backfill change schema only, and run nothing.
     """
     from . import backfills, migrate, plugins
 
-    registered: list[str] = []
-    core_order = migrate.core_revisions()
-    registered += [r for r in _between(core_order, plan["from_core"], plan["to_core"])
-                   if r in backfills.REGISTRY]
-    for name in plugins.REGISTRY.order:
-        if name not in plan["befores"]:
-            continue
+    crossed = _between(migrate.core_revisions(), plan["from_core"], plan["to_core"])
+    for name, before in plan["befores"].items():
         p = plugins.REGISTRY.plugins[name]
         if p.migrations is None:
             continue
         order = [sc.revision for sc in migrate.branch_scripts(p.migrations)]
-        registered += [r for r in _between(order, plan["befores"][name], plan["afters"][name])
-                       if r in backfills.REGISTRY]
+        crossed += _between(order, before, plan["afters"][name])
+    registered = backfills.in_run_order(crossed)
     backfills.run_backfills(conn, registered)
     return backfills.allowed_columns(registered)
 

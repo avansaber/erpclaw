@@ -54,6 +54,24 @@ def backfills_for(revisions) -> list[Backfill]:
     return [REGISTRY[revision] for revision in revisions]
 
 
+def in_run_order(revisions) -> list[str]:
+    """Those of `revisions` that have a registered backfill, in the order they run.
+
+    Core's come first, then each app's, an app after the apps it depends
+    on. Within a chain the oldest revision comes first, as its migration
+    applied. The order of `revisions` itself does not matter. The file
+    books update and both restores take their order from here.
+    """
+    from .backup_reflect import chains
+    from .plugins import REGISTRY as apps
+
+    core_chain, app_chains = chains()  # newest first
+    order = list(reversed(core_chain))
+    for name in apps.order:
+        order += reversed(app_chains.get(name, []))
+    return [revision for revision in order if revision in revisions and revision in REGISTRY]
+
+
 def allowed_columns(revisions) -> set[tuple[str, str]]:
     """Every (table, column) pair these revisions' backfills may change."""
     allowed: set[tuple[str, str]] = set()

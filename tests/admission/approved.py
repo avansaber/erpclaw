@@ -77,6 +77,15 @@ def loading(monkeypatch, root: Path, url: str, *, store: bool = False):
             _cleanup_modules(folder)
 
 
+def assert_left_out(monkeypatch, root: Path, url: str, words: str) -> None:
+    """A start on these books goes on without the app: nothing of it is imported, and what failed is kept."""
+    with loading(monkeypatch, root, url) as registry:
+        assert NAME not in registry.plugins and "sales" in registry.plugins
+        assert NAME not in sys.modules
+        assert any(app == NAME and words in kept for (app, _version), kept in plugins._failed_apps.items()), \
+            plugins._failed_apps
+
+
 def plant_folder(tmp_path, monkeypatch, *, mutate=None, entry_name=None, unsigned=False,
                  manifest_digest=MANIFEST_DIGEST):
     """Unpack one checked wheel under a fresh approved root and return what an

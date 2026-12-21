@@ -32,7 +32,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, is_enabled
 
 from . import order_tables as ot
-from .bills import NO_TAX_NOTICE
+from .bills import NO_TAX_NOTICE, refuse_blank_line_taxes
 from .suppliers import is_supplier_blocked as is_held, refuse_if_blocked
 
 NAME = "create_purchase_order"
@@ -565,6 +565,7 @@ def order_by_key(ctx: Ctx, key: str) -> Result | None:
 
 
 def preview(ctx: Ctx, inp: CreatePurchaseOrder) -> Preview:
+    refuse_blank_line_taxes(inp.lines)
     return preview_order(ctx, _request(ctx, inp))
 
 

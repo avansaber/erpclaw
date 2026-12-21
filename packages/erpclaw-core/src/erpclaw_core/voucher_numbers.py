@@ -21,6 +21,7 @@ from __future__ import annotations
 from pydantic import Field
 from sqlalchemy import select
 
+from . import dialect
 from . import models as m
 from .common import Ctx
 from .contracts import ServiceModel
@@ -68,20 +69,17 @@ def numbers_for_pairs(ctx: Ctx, pairs: set[tuple[str, str]]) -> dict[tuple[str, 
         return out
     pay_ids = list(dict.fromkeys(i for t, i in pairs if t == SUPPLIER_PAYMENT))
     if pay_ids:
-        found = {row.id: row.number for row in ctx.conn.execute(
-            select(supplier_payment.c.id, supplier_payment.c.number).where(
-                supplier_payment.c.company_id == ctx.company_id,
-                supplier_payment.c.id.in_(pay_ids))).all()}
+        found = {row.id: row.number for named in dialect.id_filters(ctx.conn, supplier_payment.c.id, pay_ids)
+                 for row in ctx.conn.execute(select(supplier_payment.c.id, supplier_payment.c.number).where(
+                     supplier_payment.c.company_id == ctx.company_id, named))}
         for voucher_type, voucher_id in pairs:
             if voucher_type == SUPPLIER_PAYMENT and voucher_id in found:
                 out[(voucher_type, voucher_id)] = found[voucher_id]
     open_ids = list(dict.fromkeys(i for t, i in pairs if t == OPENING))
     if open_ids:
-        memos = {row.voucher_id: row.memo for row in ctx.conn.execute(
-            select(m.posting.c.voucher_id, m.posting.c.memo).where(
-                m.posting.c.company_id == ctx.company_id,
-                m.posting.c.voucher_type == OPENING,
-                m.posting.c.voucher_id.in_(open_ids))).all()}
+        memos = {row.voucher_id: row.memo for named in dialect.id_filters(ctx.conn, m.posting.c.voucher_id, open_ids)
+                 for row in ctx.conn.execute(select(m.posting.c.voucher_id, m.posting.c.memo).where(
+                     m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == OPENING, named))}
         for voucher_type, voucher_id in pairs:
             if voucher_type == OPENING and memos.get(voucher_id):
                 out[(voucher_type, voucher_id)] = memos[voucher_id]

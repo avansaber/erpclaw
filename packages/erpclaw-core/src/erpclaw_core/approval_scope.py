@@ -57,6 +57,8 @@ class _RunningApp:
     name: str
     company_id: str | None
     selected_filler: tuple[Any, str] | None
+    # The live filler of our own app reads as itself also outside a card. A copy never carries this.
+    filler_reads: bool
 
 
 # Identity belongs to the active callback. A copied context cannot retain it after return.
@@ -78,20 +80,22 @@ def running_app() -> str | None:
 
 
 @contextmanager
-def _running_as(app: str, *, company_id: str | None = None, slot_ctx=None):
+def _running_as(app: str, *, company_id: str | None = None, slot_ctx=None, filler_reads: bool = False):
     execution = _execution()
     previous = _running.get(execution)
     origin = previous or _source.get()
     selection = origin.selected_filler if origin else None
     if slot_ctx is not None:
         selection = (slot_ctx, app)
+    else:  # a nested callback keeps what the live frame has; copied work starts with nothing
+        filler_reads = previous is not None and previous.filler_reads
     # Nested callbacks keep the dispatch company's identity even if given another context.
     # A copied source outside a live callback carries no executing company.
     if previous is not None:
         company_id = previous.company_id
     elif origin is not None:
         company_id = None
-    current = _RunningApp(app, company_id, selection)
+    current = _RunningApp(app, company_id, selection, filler_reads)
     _running[execution] = current
     token = _source.set(current)
     try:
@@ -177,11 +181,16 @@ def committing(ctx) -> str | None:
 
 
 def _caller_owner(ctx) -> str | None:
-    current = _running.get(_execution()) or _source.get()
+    live = _running.get(_execution())
+    current = live or _source.get()
     scope = _validated_scope(ctx)
     if current and current.selected_filler is not None:
+        in_card = scope is not None and scope.cursor.eligible
+        # Elsewhere, only the live filler with the context and company the slot was asked with.
+        asked = (live is not None and live.filler_reads and live.selected_filler[0] is ctx
+                 and live.company_id in (None, ctx.company_id))
         # An empty owner matches no app. None would allow an ordinary, unscoped read.
-        return current.name if scope is not None and scope.cursor.eligible else ""
+        return current.name if in_card or asked else ""
     if scope is None:
         return None
     return scope.cursor.owner

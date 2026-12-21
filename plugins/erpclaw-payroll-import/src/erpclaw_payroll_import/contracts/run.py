@@ -368,7 +368,7 @@ def run_list_runs(ctx: Ctx, inp: ListPayRuns) -> Result:
     lines += [f"{r['number']} {r['provider']} run {r['run_id']}, pay date {r['pay_date']}, "
               f"period {r['period_start']} to {r['period_end']}, total {r['total']}, {r['status']}"
               for r in runs]
-    return Result("\n".join(lines), {"runs": runs})
+    return Result("\n".join(lines), {"runs": runs, "matching": total})
 
 
 def _run_row(ctx: Ctx, said: str) -> dict:

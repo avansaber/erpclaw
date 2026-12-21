@@ -887,6 +887,15 @@ def approver(ctx: Ctx) -> dict | None:
     return pr.by_id(ctx.conn, pid)
 
 
+def _decoded_card(card_json: str) -> dict:
+    """A stored card as data. One too deep to decode is refused, as any card the key check cannot read whole."""
+    try:
+        return json.loads(card_json)
+    except RecursionError:
+        pass  # refused outside the handler, so the refusal carries nothing of the card
+    raise Refusal(credentials.CREDENTIAL_REFUSED, "credential_refused")
+
+
 def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal: dict | None = None,
             actor: str = "owner", *, ownership_check: Callable[[str], bool] | None = None,
             open_mode: bool = False, policy_post: bool = False) -> Outcome:
@@ -909,7 +918,7 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
         seen = principal or _owner(conn)
         viewer = pr.by_id(conn, seen["id"])
         pr.require(conn, viewer, a["company_id"], *_card_rights(a["contract"], "view"))  # before any result is shown
-        if json.loads(a["card_json"]).get("books_view"):
+        if _decoded_card(a["card_json"]).get("books_view"):
             plugin_switch.require_books_view(conn, viewer)
     if not digest_sent or not hmac.compare_digest(str(digest_sent), a["digest"]):
         raise Refusal("That approval does not match the card (its digest differs); nothing was saved.", "digest")

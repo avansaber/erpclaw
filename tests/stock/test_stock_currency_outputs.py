@@ -46,6 +46,7 @@ SERVICE_MONEY = {
     "make_opening_stock": ("total", "details[].rate", "details[].value", "lines[].debit", "lines[].credit"),
     "stock_on_hand": ("warehouses[].value",),
     "stock_items": (),
+    "entry_marks": (),
     "choose_warehouse": (),
     "preview_issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
@@ -147,7 +148,7 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name for c in PLUGIN.contracts} == set(CONTRACTS)
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
     assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {
-        "stock_items", "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
+        "stock_items", "entry_marks", "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
         "move_note_model", "due_work", "free_quantity", "open_reservations", "receipt_warehouse", "receipt_of_voucher",
         "stock_outflow", "resolve_barcode",
         "item_barcodes",

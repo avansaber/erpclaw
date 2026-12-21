@@ -106,7 +106,9 @@ def list_bills(ctx: Ctx, inp: ListBills) -> Result:
     taken_q = select(supplier_payable).where(
         supplier_payable.c.company_id == ctx.company_id,
         supplier_payable.c.source_type == payables.DELIVERY,
-        supplier_payable.c.source_number.in_([r["number"] for r in rows]))
+        # the listed bills' numbers, by a subquery: the books can hold more bills than a statement has parameters
+        supplier_payable.c.source_number.in_(select(t.purchase_bill.c.number).where(
+            t.purchase_bill.c.company_id == ctx.company_id)))
     if supplier_id is not None:
         taken_q = taken_q.where(supplier_payable.c.supplier_id == supplier_id)
     taken_by_bill: dict[str, list[dict]] = {}

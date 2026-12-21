@@ -785,7 +785,8 @@ def tools(engine, principal) -> list[dict]:
         # and only while a checked candidate waits: anyone else could only
         # prepare a card that nobody, or nothing checked, could approve.
         may_install = me is not None and principals.holds(conn, me["id"], company_id, "install_plugins")
-        waiting = admission.waiting_candidates() if may_install else ()
+        waiting = (plugin_switch.offered_candidates(ctx, admission.waiting_candidates())
+                   if may_install else ())
     out = []
     for name, contract in plugins.REGISTRY.contracts.items():
         if _never_offered(name, contract):

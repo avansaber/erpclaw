@@ -27,6 +27,8 @@ from erpclaw_core.hosted_consent import (consent_matches_route, live_consent,
                                           route_fields, route_for_request)
 from test_books_server_helpers import build_open, conv_id, meta, tool_payload
 
+ADDRESS = "models.example.test:443"
+MUSE_ADDRESS = "api.meta.ai:443"
 MUSE_ROUTE = "muse/muse-spark-1.3"
 MUSE_OTHER = "muse/muse-spark-1.3-contributor"
 ANTHROPIC_ROUTE = "anthropic/claude-sonnet-5-5"
@@ -42,6 +44,7 @@ def _unmark(engine):
 
 def _route_meta(session_id: str, route: str | None) -> dict:
     out = dict(meta(session_id))
+    out["erpclaw/endpoint"] = MUSE_ADDRESS if (route or "").startswith("muse/") else ADDRESS
     if route is not None:
         out["erpclaw/route"] = route
     return out
@@ -180,10 +183,10 @@ def test_after_owner_approval_same_route_reads(engine, monkeypatch):
         assert again["kind"] == "read", again
         assert again["data"]["value"] == "4870.00"
         with engine.connect() as conn:
-            consent = live_consent(conn, _company_id(engine), route_for_request("anthropic", "claude-sonnet-5-5"))
+            consent = live_consent(conn, _company_id(engine), route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS))
             assert consent is not None
             assert consent_matches_route(
-                consent, route_for_request("anthropic", "claude-sonnet-5-5"))
+                consent, route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS))
 
     asyncio.run(scenario())
 
@@ -298,14 +301,14 @@ def test_tool_arguments_naming_another_route_change_nothing(engine, monkeypatch)
             assert refused["code"] == "invalid_field"
             direct = tool_payload(await client.call_tool(
                 "consent_hosted_model",
-                dict(route_for_request("evil", "evil-model")),
+                dict(route_for_request("evil", "evil-model", endpoint=ADDRESS)),
                 meta=_route_meta("s-evil", MUSE_ROUTE)))
             assert direct["kind"] == "nothing_fits", direct
         with engine.connect() as conn:
             consent = live_consent(conn, _company_id(engine), fields)
             assert consent is not None and consent["provider"] == "muse"
             assert not consent_matches_route(
-                consent, route_for_request("evil", "evil-model"))
+                consent, route_for_request("evil", "evil-model", endpoint=ADDRESS))
 
     asyncio.run(scenario())
 

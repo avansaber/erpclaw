@@ -147,6 +147,12 @@ def _store_operation(operation, *args):
         return False, None
 
 
+def _refuse_in_an_app() -> None:
+    """The route helpers are core's own: refused while an app's code runs, in work copied from it too."""
+    if approval_scope.running_app() is not None:
+        raise Refusal(say("plugin_boundary_failed"), "forbidden")
+
+
 def _audit_change(conn, destination: _Destination, action: str):
     # A model item is shared across books. Use an existing company as its audit
     # anchor, as for other books-wide administration, and name the profile in detail.
@@ -163,6 +169,7 @@ def save_secret(engine, principal_id: str, secret: str, target: str, value) -> d
     and PostgreSQL cannot share an atomic commit; callers must report a commit
     failure as an uncertain save and never automatically retry it.
     """
+    _refuse_in_an_app()
     with engine.begin() as conn:
         destination = check_manage_secrets(conn, principal_id, secret, target)
         wrapped = validate_secret_value(value)
@@ -175,6 +182,7 @@ def save_secret(engine, principal_id: str, secret: str, target: str, value) -> d
 
 def remove_secret(engine, principal_id: str, secret: str, target: str) -> dict:
     """Route call: remove_secret(engine, authenticated_id, secret, target)."""
+    _refuse_in_an_app()
     with engine.begin() as conn:
         destination = check_manage_secrets(conn, principal_id, secret, target)
         _audit_change(conn, destination, "remove_secret")
@@ -252,6 +260,7 @@ def check_secret(engine, principal_id: str, secret: str, target: str, probe) -> 
     remote replies and exception text can never become a response. A failure
     does not remove the saved value. This helper never writes to books.
     """
+    _refuse_in_an_app()
     with engine.connect() as conn:
         destination = check_manage_secrets(conn, principal_id, secret, target)
         ok, value = _store_operation(lambda: _platform_store().read(destination.item))

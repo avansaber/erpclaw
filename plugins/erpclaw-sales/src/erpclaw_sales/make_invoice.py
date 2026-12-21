@@ -43,7 +43,7 @@ from erpclaw_core.previews import CardRow, PostingLine, PreviewBase
 from . import discounts as d
 from . import service as s
 from . import stock_sales as ss
-from .report_reads import _payments, _stood_against
+from .report_reads import _sums, _take_off
 from . import tables as t
 
 
@@ -501,6 +501,26 @@ def _payment_account(ctx: Ctx, payment_id: str, cache: dict[str, tuple[str, str]
     return cache[payment_id]
 
 
+def _standing_on_invoice(ctx: Ctx, invoice_id: str, as_of: dt.date) -> list[dict]:
+    """The invoice's own allocations, each with its payment, of the payments that stood on the day: received and
+    posted by then and not reversed by then. Only this invoice's rows are read, however many the books hold."""
+    a, pay = t.allocation, t.payment
+    posted, original, reversal = m.posting.alias("posted"), m.posting.alias("original"), m.posting.alias("reversal")
+    return [dict(r) for r in ctx.conn.execute(select(
+        a.c.payment_id, a.c.invoice_id, a.c.amount, a.c.functional_amount, pay.c.number, pay.c.posting_date,
+        pay.c.currency, pay.c.rate).select_from(a.join(
+            pay, (pay.c.company_id == a.c.company_id) & (pay.c.id == a.c.payment_id))).where(
+        a.c.company_id == ctx.company_id, a.c.invoice_id == invoice_id, pay.c.posting_date <= as_of,
+        select(posted.c.id).where(
+            posted.c.company_id == ctx.company_id, posted.c.voucher_type == "sales_payment",
+            posted.c.voucher_id == pay.c.id, posted.c.posting_date <= as_of).exists(),
+        ~select(reversal.c.id).select_from(original.join(
+            reversal, (reversal.c.company_id == original.c.company_id)
+            & (reversal.c.reverses_posting_id == original.c.id))).where(
+            original.c.company_id == ctx.company_id, original.c.voucher_type == "sales_payment",
+            original.c.voucher_id == pay.c.id, reversal.c.posting_date <= as_of).exists())).mappings()]
+
+
 def invoice_state(ctx: Ctx, inp: InvoiceStateIn) -> dict:
     """One invoice's state: number, status, figures, opening mark and maker, and what stood against
     it today: the payments standing on it and the credit notes, discounts and write-offs that took
@@ -518,18 +538,16 @@ def invoice_state(ctx: Ctx, inp: InvoiceStateIn) -> dict:
     def figure(value) -> str:
         return format(quantize(to_decimal(value), currency), "f")
 
-    payments, live = _payments(ctx, ctx.today, None)
-    stood, rows = _stood_against(ctx, ctx.today, [inv["id"]], live)
+    paid_rows = _standing_on_invoice(ctx, inv["id"], ctx.today)
+    stood = _sums({inv["id"]}, paid_rows)
+    rows = _take_off(ctx, ctx.today, stood, only=inv["id"])
     against = stood[inv["id"]]
     accounts: dict[str, tuple[str, str]] = {}
     standing = []
-    for alloc in rows["allocations"]:
-        if alloc["invoice_id"] != inv["id"]:
-            continue
-        pay = payments[alloc["payment_id"]]
-        account_id, account_number = _payment_account(ctx, alloc["payment_id"], accounts)
+    for pay in paid_rows:
+        account_id, account_number = _payment_account(ctx, pay["payment_id"], accounts)
         standing.append({"number": pay["number"], "date": pay["posting_date"].isoformat(),
-                         "amount": figure(alloc["amount"]), "currency": pay["currency"] or ctx.currency,
+                         "amount": figure(pay["amount"]), "currency": pay["currency"] or ctx.currency,
                          "rate": None if pay["rate"] is None else format(to_decimal(pay["rate"]), "f"),
                          "account_id": account_id, "account_number": account_number})
     standing.sort(key=lambda row: (row["date"], row["number"]))

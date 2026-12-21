@@ -49,4 +49,6 @@ MANIFEST = Manifest(
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=[*rates.CONTRACTS, *payments.CONTRACTS],
                 metrics=[report.TAX_OWED], reports=[sales_tax_report.REPORT],
                 services=[*compute.SERVICES, numbers.SERVICE], title="Tax",
+                # its migrations read, and guard against, the invoices, credit notes and bills behind a tax row
+                migrates_after=("sales", "purchases"),
                 adds="Tax rates, customer tax exemptions, tax payments and the sales tax report.", sends="")

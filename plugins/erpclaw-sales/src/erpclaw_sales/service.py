@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import Callable, Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from erpclaw_core import dimensions, ledger, opening_position, outbox
 from erpclaw_core import models as m
@@ -146,6 +146,17 @@ class InvoiceTax:
     on: bool
     stored_ids: list
     rate_ids: list
+
+
+def named_taxes(value):
+    """The tax names as sent for one place: null and an empty list name none. A blank name is refused, never
+    dropped, so that it is not read as no tax."""
+    if value is None or value == []:
+        return None
+    names = value if isinstance(value, list) else [value]
+    if any(n is None or isinstance(n, str) and not n.strip() for n in names):
+        raise ValueError("A tax name is blank. Name the tax, or leave it out.")
+    return value
 
 
 def _clean_names(names) -> list[str]:
@@ -342,6 +353,20 @@ def plan_invoice_tax(ctx: Ctx, customer_id: str, priced: list, day: date,
     return InvoiceTax(by_no, by_tax, quantize(to_decimal(out["untaxed"]), ccy),
                       quantize(to_decimal(out["total"]), ccy), excluded, True,
                       [], [item["tax_id"] for item in _by_tax(list(by_no.values()), keep_zero=True)])
+
+
+def check_tax_names(ctx: Ctx, customer_id: str, day: date, names: list[str]) -> None:
+    """Refuse a name that is no tax in these books, in the words `tax.compute` has for it on a line. No line takes
+    these names, so a tax that is not for a sale or not valid on the day passes. An exempt customer's names are not
+    looked at, and with the plugin off there is no tax to look them up in."""
+    for name in names:  # one at a time: the compute stops at the first name it refuses
+        try:
+            call_service(ctx, "sales", "tax.compute", {
+                "customer_id": customer_id, "document": "invoice", "date": day.isoformat(),
+                "lines": [{"line": 1, "net": "0", "quantity": "1", "taxes": [name]}]})
+        except Refusal as exc:
+            if exc.code not in ("tax_not_for_sale", "tax_expired", "plugin_not_enabled"):
+                raise
 
 
 def _tax_rates(ctx: Ctx, tax_ids) -> dict[str, dict]:
@@ -817,7 +842,7 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict | None, Deci
     From an order with a discount the invoice takes its share of that discount and states none of its own.
     A creation discount (`discount_percent` or `discount_amount`, never both) is taken off the lines' net; the
     stored total is the reduced total, and the lines keep their net amounts. `line_taxes` names each line's taxes
-    in line order (an order's lines carry none): the taxable base of a line is its net less its discount share,
+    in line order (from an order, the order of the lines its deliveries make): the taxable base of a line is its net less its discount share,
     the stored total is the compute's total, and the link and report rows are stored after the posting (for a
     draft, at its creation). A foreign invoice (`currency`, with its resolved `rate_spelling`) prices, discounts
     and taxes in its own money and stores its rate with its converted books figures. `tags` carries each line's
@@ -859,8 +884,10 @@ def create_invoice(ctx: Ctx, customer: dict, lines: list[tuple[dict | None, Deci
         else:
             stored_percent, stored_amount, total = creation_discount_ccy(ctx, net, discount_percent, discount_amount,
                                                                          inv_ccy)
-    names = [[] for _ in priced] if cover is not None else [
-        _clean_names(line_taxes[n] if line_taxes is not None and n < len(line_taxes) else []) for n in range(len(priced))]
+    # an order's lines are worked out again here, under its lock: no name may fall off them
+    assert cover is None or line_taxes is None or len(line_taxes) == len(priced)
+    names = [_clean_names(line_taxes[n] if line_taxes is not None and n < len(line_taxes) else [])
+             for n in range(len(priced))]
     discounted = [p.amount - share for p, share in zip(
         priced, split_discount(ctx, [p.amount for p in priced], stored_amount or Decimal(0), inv_ccy))]
     tax = plan_invoice_tax(ctx, customer["id"], priced, posting_date, discounted, names, inv_ccy)
@@ -1642,23 +1669,172 @@ def netting_final(ctx: Ctx, deposit_id: str) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def _counted(ctx: Ctx, posting_id: str) -> dict:
+    """The assets whose standing disposal counts a line of the posting as the proceeds of a sale, and the line each
+    counts; none when the fixed assets app is off in these books."""
+    try:
+        return call_service(ctx, "sales", "fixed_assets.disposals_of_posting", {"posting_id": posting_id})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {"proceeds": [], "lines": []}
+
+
+def _sale_of(assets: list[str]) -> tuple[str, str]:
+    """"asset A" and "disposal", or "assets A, B" and "disposals", as the held refusals name them."""
+    names = ", ".join(assets)
+    return (f"asset {names}", "disposal") if len(assets) == 1 else (f"assets {names}", "disposals")
+
+
+def _and_list(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
 def refuse_if_counted(ctx: Ctx, number: str, posting_id: str) -> None:
     """The refusal while a disposal that still stands counts a line of the invoice as the proceeds of a sale:
     cancelling would take that income away a second time. It names the assets and the way out, reversing the
     disposal first; none when the fixed assets app is off in these books."""
-    try:
-        counted = call_service(ctx, "sales", "fixed_assets.disposals_of_posting",
-                               {"posting_id": posting_id})["proceeds"]
-    except Refusal as exc:
-        if exc.code != "plugin_not_enabled":
-            raise
-        return
+    counted = _counted(ctx, posting_id)["proceeds"]
     if counted:
-        names = ", ".join(counted)
-        sale, back = ((f"asset {names}", "disposal") if len(counted) == 1
-                      else (f"assets {names}", "disposals"))
+        sale, back = _sale_of(counted)
         raise Refusal(f"{number} is counted as the proceeds of the sale of {sale}, so it cannot be cancelled. "
-                      f"Reverse the {back} of {names} first, then cancel the invoice.", "held_by_disposal")
+                      f"Reverse the {back} of {', '.join(counted)} first, then cancel the invoice.",
+                      "held_by_disposal")
+
+
+def _income_lines(ctx: Ctx, posting_id: str) -> dict:
+    """The ledger lines of an invoice's posting that credit income, by line number."""
+    entry, account = m.ledger_entry, m.account
+    rows = ctx.conn.execute(select(
+        entry.c.line_no, entry.c.account_id, entry.c.dimension_set_id, entry.c.functional_credit).join(
+        account, (account.c.company_id == entry.c.company_id) & (account.c.id == entry.c.account_id)).where(
+        entry.c.company_id == ctx.company_id, entry.c.posting_id == posting_id,
+        account.c.root_type == "income").order_by(entry.c.line_no)).all()
+    return {r.line_no: r for r in rows if to_decimal(r.functional_credit) > 0}
+
+
+def refuse_if_income_counted(ctx: Ctx, inv: dict, line_ids: list[str] | None) -> None:
+    """The refusal of a credit note (`line_ids`: the invoice lines it credits) or of a discount (None: it is on the
+    invoice as a whole) while a disposal that still stands counts the income it would take back. Invoice lines that
+    post to one income line together are held together."""
+    posting_id = ctx.conn.execute(select(m.posting.c.id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == "sales_invoice",
+        m.posting.c.voucher_id == inv["id"])).scalar_one_or_none()
+    if posting_id is None:
+        return
+    counted = _counted(ctx, posting_id)["lines"]
+    if not counted:
+        return
+    income = {n: (r.account_id, r.dimension_set_id) for n, r in _income_lines(ctx, posting_id).items()}
+    sales_id = ledger.account_by_number(ctx, SALES)["id"]
+    lines = [(n, ln["id"], (ln["account_id"] or sales_id, ln["dimension_set_id"]))
+             for n, ln in enumerate(invoice_lines(ctx, inv["id"]), 1)]
+    credited = None if line_ids is None else {key for _, i, key in lines if i in line_ids}
+    assets, held = [], []
+    for row in counted:
+        key = income[row["line"]]
+        # a credited line with no income line of its own cannot be told apart from a counted one
+        if credited is None or key in credited or credited - set(income.values()):
+            assets.append(row["asset"])
+            held.append(key)
+    if not assets:
+        return
+    why = ""
+    for key in dict.fromkeys(held):
+        group = [str(n) for n, _, other in lines if other == key]
+        if len(group) > 1:
+            why += f" Its lines {_and_list(group)} post to one income line together."
+    sale, back = _sale_of(assets)
+    names = ", ".join(assets)
+    what, then = (("a discount", "give the discount") if line_ids is None
+                  else ("a credit note", "credit the invoice"))
+    same, counts = ("line", "counts") if len(assets) == 1 else ("lines", "count")
+    # a held shop row shows these words as one card line, so they stay short (the card's limit for a value)
+    raise Refusal(f"{inv['number']} has income counted for the sale of {sale}, so {what} cannot take it back.{why} "
+                  f"Reverse the {back} of {names} first, then {then}, then dispose of {names} again and count the "
+                  f"same invoice {same}, which then {counts} only what is left. Scrap if nothing is left.",
+                  "held_by_disposal")
+
+
+def _standing_postings(ctx: Ctx, voucher_type: str, table, invoice_id: str, amount) -> dict:
+    """The postings of the invoice's documents of one type that no reversal posting undoes, each with the
+    document's amount."""
+    original, reversal = m.posting, m.posting.alias("undone_by")
+    return dict(ctx.conn.execute(select(original.c.id, amount).join(
+        table, (table.c.company_id == original.c.company_id) & (table.c.id == original.c.voucher_id)).where(
+        original.c.company_id == ctx.company_id, original.c.voucher_type == voucher_type,
+        table.c.invoice_id == invoice_id,
+        ~select(reversal.c.id).where(reversal.c.company_id == original.c.company_id,
+                                     reversal.c.reverses_posting_id == original.c.id).exists())).all())
+
+
+class TakenLine(ServiceModel):
+    line: int
+    amount: str
+
+
+class IncomeLeftIn(ServiceModel):
+    posting_id: str
+    line: int
+    taken: list[TakenLine] = []  # what other standing disposals already count of this invoice's income lines
+
+
+class IncomeLeftOut(ServiceModel):
+    invoice: str
+    amount: str
+    given_back: str
+    unsure: str
+    left: str
+    others: list[int]  # the invoice's other income lines of which something is left to count
+
+
+def income_left(ctx: Ctx, inp: IncomeLeftIn) -> dict:
+    """What is left of one income line of an invoice, in books currency, after every standing credit note and
+    discount. A credit note comes off the income line of the invoice lines it credits, before tax. Where the invoice
+    has several income lines, the books cannot tell which one a discount belongs to, so all of it comes off the line
+    asked about, less what the disposals in `taken` already left uncounted for it."""
+    posting = ctx.conn.execute(select(m.posting).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.id == inp.posting_id,
+        m.posting.c.voucher_type == "sales_invoice")).mappings().one()
+    inv = ctx.conn.execute(select(t.invoice).where(
+        t.invoice.c.company_id == ctx.company_id, t.invoice.c.id == posting["voucher_id"])).mappings().first()
+    inv = inv or {"id": "", "number": ""}  # a posting with no invoice document has nothing given back
+    income = _income_lines(ctx, inp.posting_id)
+    zero = _zero(ctx)
+    off = {n: zero for n in income}  # what the books place on each income line
+    unsure = zero  # given back, on a line the books cannot tell
+    notes = _standing_postings(ctx, "sales_credit_note", t.credit_note, inv["id"], t.credit_note.c.total)
+    entry, account = m.ledger_entry, m.account
+    # a credit note's sales figure, before tax: one debit per set of tags, as the invoice's income lines are
+    for r in ctx.conn.execute(select(entry.c.dimension_set_id, entry.c.functional_debit).join(
+            account, (account.c.company_id == entry.c.company_id) & (account.c.id == entry.c.account_id)).where(
+            entry.c.company_id == ctx.company_id, entry.c.posting_id.in_(list(notes)),
+            or_(account.c.root_type == "income", account.c.account_type == "sales_returns"))):
+        on = [n for n, line in income.items() if len(income) == 1 or line.dimension_set_id == r.dimension_set_id]
+        if len(on) == 1:
+            off[on[0]] += to_decimal(r.functional_debit)
+        else:
+            unsure += to_decimal(r.functional_debit)
+    # a discount is on the invoice as a whole
+    for discount in _standing_postings(ctx, "sales_discount", t.discount, inv["id"], t.discount.c.amount).values():
+        if len(income) == 1:
+            off[next(iter(income))] += to_decimal(discount)
+        else:
+            unsure += to_decimal(discount)
+    taken = {tk.line: to_decimal(tk.amount) for tk in inp.taken if tk.line in income}
+
+    def figures_of(number: int) -> dict:
+        amount = to_decimal(income[number].functional_credit)
+        borne = sum((max(zero, to_decimal(income[n].functional_credit) - off[n] - counted)
+                     for n, counted in taken.items() if n != number), zero)
+        placed = min(off[number], amount)
+        cannot_tell = min(max(zero, unsure - borne), amount - placed)
+        return dict(amount=amount, given_back=placed + cannot_tell, unsure=cannot_tell,
+                    left=amount - placed - cannot_tell)
+
+    others = [n for n in income if n != inp.line and n not in taken and figures_of(n)["left"] > 0]
+    return {"invoice": inv["number"], "others": others,
+            **{name: canonical(value, ctx.currency) for name, value in figures_of(inp.line).items()}}
 
 
 def plan_cancel(ctx: Ctx, inv: dict, when: date) -> Reversal:
@@ -1720,7 +1896,8 @@ def voucher_line_ids(ctx: Ctx, inp: VoucherLineIdsIn) -> dict:
     return {"line_ids": ids}
 
 
-SERVICES = [Service("voucher_line_ids", "read", VoucherLineIdsIn, VoucherLineIdsOut, voucher_line_ids)]
+SERVICES = [Service("voucher_line_ids", "read", VoucherLineIdsIn, VoucherLineIdsOut, voucher_line_ids),
+            Service("income_left", "read", IncomeLeftIn, IncomeLeftOut, income_left)]
 
 
 def cancel_invoice(ctx: Ctx, plan: Reversal, operation_key: str | None = None) -> dict:

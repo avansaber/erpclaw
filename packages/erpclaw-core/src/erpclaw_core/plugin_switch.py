@@ -243,6 +243,10 @@ def _candidate_title(candidate: admission.StagedCandidate) -> str:
     return candidate.card.get("title") or candidate.name
 
 
+class _CheckAgain(Refusal):
+    """The add card cannot take a checked app until it is checked again."""
+
+
 def _replaced_record(ctx: Ctx, candidate: admission.StagedCandidate, title: str) -> dict | None:
     """The install record these books hold for the candidate's app, None for an app new to them, once the books
     can take it: not already approved at this version, not older than a version they hold, and checked beside
@@ -251,12 +255,12 @@ def _replaced_record(ctx: Ctx, candidate: admission.StagedCandidate, title: str)
     distribution = canonicalize_name(candidate.distribution)
     checked = {tuple(entry) for entry in candidate.card.get("beside", [])}
     held = []
+    unchecked = False  # told only when nothing else stands in the way
     for approval in approvals:
         if canonicalize_name(approval.distribution) != distribution:
             if (canonicalize_name(approval.distribution), approval.name, approval.version,
                     approval.files_digest) not in checked:
-                raise Refusal(f"Another app was approved for these books after {title} was checked. Check {title} "
-                              "again before adding it.", "candidate_refused", field="candidate_id")
+                unchecked = True
             continue
         if approval.name != candidate.name:
             raise Refusal(f"These books already hold this app under the name {approval.name}, so {title} cannot "
@@ -272,6 +276,9 @@ def _replaced_record(ctx: Ctx, candidate: admission.StagedCandidate, title: str)
     if newest is not None and Version(newest) > Version(candidate.version):
         raise Refusal(f"These books already hold {title} {newest}. An older version is not added.",
                       "app_version_older", field="candidate_id")
+    if unchecked:
+        raise _CheckAgain(f"Another app was approved for these books after {title} was checked. Check {title} "
+                          "again before adding it.", "candidate_refused", field="candidate_id")
     return record
 
 
@@ -285,6 +292,37 @@ def _your_books(record: dict | None, version: str) -> str:
              else "The app is off now and stays off; its own switch-on card turns it on.")
     return (f"Nothing changes now. When ERPClaw starts again and the owner update runs, version {version} "
             f"replaces version {record['version']}. {stays}")
+
+
+def _adds_connections(card: dict, record: dict | None) -> list[str]:
+    """The new app's own hosts, then the person's: the one these books already record, when they record one."""
+    connects = list(card["network_hosts"])
+    if not card["person_host"]:
+        return connects
+    host = record.get("person_host") if record is not None else None
+    if host is not None:
+        if host not in connects:
+            connects.append(f"{host}, the host you named")
+    elif record is not None and record["status"] == "installed":  # stays on, so no switch-on card follows
+        connects.append("a host of your own, which you name by switching the app off and on again")
+    else:
+        connects.append("a host you name on its switch-on card")
+    return connects
+
+
+def offered_candidates(ctx: Ctx, candidates: tuple) -> tuple:
+    """The candidates to offer for the add card: those it would take from these books, and those it would take once
+    checked again, so that its words say so. One they already approve, or would refuse for another reason, is not."""
+    offered = []
+    for candidate in candidates:
+        try:
+            _replaced_record(ctx, candidate, _candidate_title(candidate))
+        except _CheckAgain:
+            pass
+        except Refusal:
+            continue
+        offered.append(candidate)
+    return tuple(offered)
 
 
 class AddApp(Input):
@@ -303,9 +341,7 @@ def preview_add_app(ctx: Ctx, inp: AddApp) -> Preview:
     card = candidate.card
     title = _candidate_title(candidate)
     record = _replaced_record(ctx, candidate, title)
-    connects = list(card["network_hosts"])
-    if card["person_host"]:
-        connects.append("a host you name on its switch-on card")
+    connects = _adds_connections(card, record)
     sh = Shown(ctx.currency)
     sh.title(f"Add the {title} app {candidate.version}")
     sh.line("Adds", card["adds"] or "Nothing.")
@@ -320,7 +356,7 @@ def preview_add_app(ctx: Ctx, inp: AddApp) -> Preview:
     token = state_token(candidate.candidate_id, candidate.distribution, candidate.name, candidate.version,
                         candidate.manifest_digest, candidate.files_digest, candidate.signature_id,
                         candidate.statement.maker, candidate.trial_backup_digest,
-                        _your_books(record, candidate.version),
+                        _your_books(record, candidate.version), json.dumps(connects),
                         json.dumps(card, sort_keys=True, separators=(",", ":")))
     return Preview(sh.card(), token)
 

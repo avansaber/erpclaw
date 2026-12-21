@@ -1,9 +1,6 @@
 """Fixed-stage opportunities and the open pipeline total."""
-from dataclasses import replace
 from datetime import date
 from decimal import Decimal
-
-from pydantic import TypeAdapter
 
 from erpclaw_core import dialect, models
 from erpclaw_core.common import Refusal
@@ -209,15 +206,9 @@ def _change(ctx, inp, key):
                    "expected_closing_date": closing.isoformat() if closing else None})
 
 
-def _offer_title(schema):
-    # The shared formatter drops every key named "title", and so the field of that name too.
-    schema["properties"] = {"title": TypeAdapter(Name).json_schema(), **schema["properties"]}
-    return schema
-
-
 CONTRACTS = [
-    replace(write("add_opportunity", "Add an opportunity for a lead or customer.", AddOpportunity,
-                  _preview_add, _add, _add_read_set), schema_hook=_offer_title),
+    write("add_opportunity", "Add an opportunity for a lead or customer.", AddOpportunity,
+          _preview_add, _add, _add_read_set),
     read("list_opportunities", "List recent opportunities with the total for all matching open opportunities.",
          ListOpportunities, _list, amounts=("open_total", "expected_amount")),
     read("get_opportunity", "Read an opportunity by number or its five-digit tail.",

@@ -26,6 +26,7 @@ QUARANTINE_WARNING = ("A quarantine bin is a place, not a hold. A pick list neve
 LINK_WORDS = {"purchase_receipt": "Purchase receipt", "stock_receipt": "Stock receipt",
               "lot": "Lot", "serial": "Serial", "work_order": "Work order"}
 SHOWN_MARKS = 20
+ALL_RETURNED = "all returned, no longer on hand"
 CheckResult = Literal["pass", "fail"]
 LinkKind = Literal["purchase_receipt", "stock_receipt", "lot", "serial", "work_order"]
 
@@ -149,10 +150,16 @@ def _receipt(ctx: Ctx, kind: str, number: str, line_no: int, item: str,
                      ("stock_warehouse", wh["warehouse"])])
     active = state == "open"
     if kind == "stock_receipt":
-        active = active and any(_kept(row) for row in entries)
+        went_back = not any(_kept(row) for row in entries)
+        active = active and not went_back
+    else:
+        went_back = 0 < Decimal(line["accepted"]) <= Decimal(line["returned"])
+    facts = {"receipt": header, "line": line, "entries": entries}
+    if state == "open" and went_back:
+        facts["goods_state"] = ALL_RETURNED
     pin = {"target_id": target_id, "target_number": header["number"], "source_line_id": line[line_id],
            "source_line_no": line["line"], "warehouse_id": header["warehouse_id"], "warehouse": header["warehouse"]}
-    return pin, line, Source(state, {"receipt": header, "line": line, "entries": entries}, rows, active)
+    return pin, line, Source(state, facts, rows, active)
 
 
 def _kept(entry: dict) -> bool:
@@ -336,6 +343,8 @@ def _show_link(shown: Shown, row: dict, source: Source) -> None:
             elif marks:
                 shown.line(f"{mark.capitalize()}s", _listed(marks))
     shown.line("Linked state", source.state)
+    if "goods_state" in source.facts:
+        shown.line("Goods", source.facts["goods_state"])
     if "tracking_state" in source.facts:
         shown.line("Tracking state", source.facts["tracking_state"])
 
@@ -509,8 +518,9 @@ def get_inspection(ctx: Ctx, inp: InspectionNumber) -> Result:
     shown.line("Inspection", f"{row['number']} for {row['item']}")
     shown.line("State", row["state"])
     _show_link(shown, row, source)
-    if "tracking_state" in source.facts:
-        data["tracking_state"] = source.facts["tracking_state"]
+    for key in ("goods_state", "tracking_state"):
+        if key in source.facts:
+            data[key] = source.facts[key]
     if row["link_kind"] == "purchase_receipt" and (line := source.facts.get("line")):
         for key in ("received", "rejected", "accepted", "returned", "reason"):
             data[key] = line[key]

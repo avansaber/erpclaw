@@ -40,7 +40,6 @@ from erpclaw_core.common import Refusal
 from erpclaw_core.db import make_engine
 from erpclaw_core.manifest import build_record
 from erpclaw_core.plugin_switch import _check_can_enable
-from erpclaw_core.plugins import PluginRefused
 from erpclaw_core.setup import create_own_books
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "outside_plugin" / "v3"
@@ -306,9 +305,26 @@ def _trial(monkeypatch, engine, folder, record, backup_path, progress=None):
         return restore_upgrade.trial(backup_path, target, candidate=record, timeout_seconds=300, progress=progress)
 
 
-def _database_names(engine):
+def _trial_copies(engine, backup_path):
+    """The databases a trial of this backup made: each carries the backup's digest in its marker. Other
+    databases on the server belong to other runs."""
+    digest = bk._digest(json.loads((backup_path / "MANIFEST.json").read_text()))
     with engine.connect() as conn:
-        return set(conn.exec_driver_sql("SELECT datname FROM pg_database").scalars())
+        return set(conn.execute(text("SELECT datname FROM pg_database WHERE strpos("
+                                     "shobj_description(oid, 'pg_database'), :digest) > 0"),
+                                {"digest": digest}).scalars())
+
+
+@contextmanager
+def _another_runs_database(engine):
+    """A database that another run on the shared server makes while the trial is going."""
+    name = f"erpclaw_other_{uuid.uuid4().hex[:8]}_test"
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.exec_driver_sql(f'CREATE DATABASE "{name}"')
+        try:
+            yield
+        finally:
+            conn.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
 def _tip_numbers(engine):
@@ -367,7 +383,7 @@ def test_tampered_tip_jar_is_refused_before_import(tmp_path, monkeypatch):
 
 
 def test_unsigned_tip_jar_can_run_only_on_marked_books(engine, tmp_path, monkeypatch, other_database):
-    """The unsigned wheel check is data only; the load refuses unmarked books
+    """The unsigned wheel check is data only; the load leaves it out on unmarked books
     in this direct-download build and accepts marked ones, after which the
     same process refuses unmarked books."""
     assert build_record().store_build is False
@@ -377,9 +393,9 @@ def test_unsigned_tip_jar_can_run_only_on_marked_books(engine, tmp_path, monkeyp
     fresh = _own_books(other_database)
     try:
         plant_approval(fresh, fields)
-        with pytest.raises(PluginRefused, match=NAME):
-            with loading(monkeypatch, root, engine_url(fresh)):
-                pass
+        with loading(monkeypatch, root, engine_url(fresh)) as registry:
+            assert NAME not in registry.plugins and "sales" in registry.plugins
+            assert plugins.unsigned_loaded() is False
         assert NAME not in sys.modules
         plant_approval(engine, fields)
         with loading(monkeypatch, root, engine_url(engine)) as registry:
@@ -407,12 +423,18 @@ def test_failed_tip_jar_trial_leaves_the_books_open_and_keeps_the_backup(engine,
         companies = conn.execute(select(m.company.c.id)).scalars().all()
     folder, record, _card, _statement, _signature = _checked(
         tmp_path, monkeypatch, roots, _variant_members(extra_revision=_broken_migration()))
-    databases = _database_names(engine)
-    steps = []
-    with pytest.raises(BackupRefused, match="cannot be upgraded"):
-        _trial(monkeypatch, engine, folder, record, backup_path, progress=steps.append)
-    assert "migrating the copy" in steps and "checking the migrated copy" not in steps, steps
-    assert _database_names(engine) == databases
+    steps, copies = [], set()
+
+    def progress(line):
+        steps.append(line)
+        if line == "migrating the copy":
+            copies.update(_trial_copies(engine, backup_path))
+
+    with _another_runs_database(engine):
+        with pytest.raises(BackupRefused, match="cannot be upgraded"):
+            _trial(monkeypatch, engine, folder, record, backup_path, progress=progress)
+        assert "migrating the copy" in steps and "checking the migrated copy" not in steps, steps
+        assert copies and _trial_copies(engine, backup_path) == set()
     assert list(roots["staged"].iterdir()) == []
     assert (backup_path / "MANIFEST.json").read_bytes() == before
     with engine.connect() as conn:

@@ -60,6 +60,13 @@ def refuse_open(name):
     raise Refusal(f"Till {name} has an open session; close it first.", "pos_session_open")
 
 
+def refuse_blank_tax(names, field):
+    """A blank tax name is refused, never dropped, so that it is not read as no tax. A waiting card that holds one
+    ends with this refusal when it is approved."""
+    if any(not name.strip() for name in names or []):
+        raise Refusal("A tax name is blank. Name the tax, or leave it out.", "invalid_field", field=field)
+
+
 class TillFields(Input):
     name: str = Field(min_length=1, max_length=140)
     warehouse: str
@@ -165,6 +172,7 @@ def setup_contract(change):
     title = "Change a till" if change else "Set up a till"
 
     def preview(ctx, inp):
+        refuse_blank_tax(inp.default_taxes, "default_taxes")
         till, values, _ = till_plan(ctx, inp, change)
         shown = Shown(ctx.currency)
         shown.title(title)
@@ -174,8 +182,8 @@ def setup_contract(change):
         for field, label in CARD_FIELDS:
             if old and till[field] != values[field]:
                 shown.line(label, f"was {old[field] or 'none'}, now {new[field] or 'none'}")
-            elif new[field]:
-                shown.line(label, new[field])
+            elif new[field] or (old is None and field == "default_taxes"):
+                shown.line(label, new[field] or "none")
         shown.book("Nothing is posted.")
         return Preview(shown.card(), state_token(values))
 

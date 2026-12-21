@@ -446,13 +446,17 @@ def test_a_refund_gone_from_the_shop_does_not_stop_the_fetch(shop, tmp_path, cod
     assert fetch(shop, tmp_path, [plain_order(72)], n=2)["staged"] == 1
 
 
-@pytest.mark.parametrize("body, code", [
-    (b'{"code": "rest_no_route", "message": "No route was found."}', "provider_refused"),
-    (b"<html><body>Not Found</body></html>", "provider_answer_bad"),
-], ids=["route-error", "html-page"])
-def test_a_404_that_is_not_about_the_refund_keeps_it_waiting(shop, tmp_path, body, code):
-    refused = refund_answered_404(shop, tmp_path, body)
-    assert (refused["kind"], refused["code"]) == ("refusal", code), refused
+def test_a_route_that_is_off_keeps_the_refund_waiting(shop, tmp_path):
+    refused = refund_answered_404(shop, tmp_path, b'{"code": "rest_no_route", "message": "No route was found."}')
+    assert (refused["kind"], refused["code"]) == ("refusal", "provider_refused"), refused
+    fetch_refund(shop, tmp_path, 81)
+    assert [row["shop_id"] for row in rows(shop) if row["kind"] == "refund"] == ["81"]
+
+
+def test_a_404_page_sets_the_refund_aside_and_keeps_it_waiting(shop, tmp_path):
+    aside = refund_answered_404(shop, tmp_path, b"<html><body>Not Found</body></html>")
+    assert aside["kind"] == "read" and "refund 81 of order 71, which is still unread" in aside["text"], aside
+    assert fetch(shop, tmp_path, [], n=2)["staged"] == 0
     fetch_refund(shop, tmp_path, 81)
     assert [row["shop_id"] for row in rows(shop) if row["kind"] == "refund"] == ["81"]
 
@@ -482,8 +486,8 @@ def test_a_refund_of_an_order_with_shipping_is_held(shop, tmp_path):
     order, = recorded()
     order["refunds"] = [{"id": 81}]
     fetch(shop, tmp_path, [order])
-    approve(shop, act(shop, "post_shop_orders"))
     fetch_refund(shop, tmp_path, 81)
+    approve(shop, act(shop, "post_shop_orders"))
     before = counts(shop)
     approve(shop, act(shop, "post_shop_refunds"))
     held = by_id(shop)["81"]
@@ -497,8 +501,8 @@ def test_a_refund_of_an_order_with_shipping_is_held(shop, tmp_path):
 def test_a_refund_after_the_clearing_account_changed_is_held(shop, tmp_path):
     """The money stays on the account the order was paid into until the settings name it again."""
     fetch(shop, tmp_path, [plain_order() | {"refunds": [{"id": 81}]}])
-    approve(shop, act(shop, "post_shop_orders"))
     fetch_refund(shop, tmp_path, 81)
+    approve(shop, act(shop, "post_shop_orders"))
     approve(shop, act(shop, "add_account", number="1260", name="Other clearing", parent="1000"))
     approve(shop, act(shop, "change_account", account="1260", role="provider_clearing"))
     approve(shop, act(shop, "set_up_shop", **(SETUP | {"clearing_account": "1260"})))

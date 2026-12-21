@@ -13,7 +13,7 @@ import sys
 import pytest
 from sqlalchemy import select
 
-from approved import _cleanup_modules, engine_url, loading, plant_approval, plant_folder
+from approved import _cleanup_modules, assert_left_out, engine_url, loading, plant_approval, plant_folder
 from erpclaw_core import door, models as m, plugins
 from erpclaw_core.app_signature import signature_id
 from erpclaw_core.db import DEMO_MARK, EVAL_MARK, make_engine, owner
@@ -45,10 +45,7 @@ def test_an_unsigned_app_is_refused_on_real_books(engine, tmp_path, monkeypatch,
     fresh = _own_books(other_database)
     try:
         plant_approval(fresh, fields)
-        with pytest.raises(PluginRefused, match=NAME):
-            with loading(monkeypatch, root, engine_url(fresh)):
-                pass
-        assert NAME not in sys.modules
+        assert_left_out(monkeypatch, root, engine_url(fresh), "it is not signed")
     finally:
         fresh.dispose()
 
@@ -58,10 +55,7 @@ def test_an_unsigned_app_is_refused_on_real_books(engine, tmp_path, monkeypatch,
     (folder2 / "erpclaw-signature.bin").write_bytes(bad)
     fields2 = {**fields2, "signature_id": signature_id(bad)}
     plant_approval(engine, fields2)
-    with pytest.raises(PluginRefused, match=NAME):
-        with loading(monkeypatch, root2, engine_url(engine)):
-            pass
-    assert NAME not in sys.modules
+    assert_left_out(monkeypatch, root2, engine_url(engine), "signature")
 
 
 def test_an_unsigned_app_runs_on_marked_books(engine, tmp_path, monkeypatch, other_database):

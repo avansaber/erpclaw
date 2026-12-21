@@ -35,6 +35,7 @@ from erpclaw_core.plugins import call_service
 from .listing import CONTROL_TYPES, display_voucher, resolve_line, resolve_posting
 
 NAME = "recategorize_transaction"
+NEW_ACCOUNT_LINE = 2  # the line of a move journal that holds the moved amount on the new account
 
 
 class RecategorizeTransaction(Input):
@@ -138,6 +139,98 @@ def _prior_recategorize_journal(ctx: Ctx, posting_id: str, entry_id: str) -> str
     return min(matches)[2]
 
 
+def _moved_by(ctx: Ctx, posting_id: str) -> tuple[str, int] | None:
+    """The posting and line that the posting moved, when it is a recategorize journal; else None."""
+    number = ctx.conn.execute(select(m.posting.c.operation_key).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.id == posting_id,
+        m.posting.c.voucher_type == "journal")).scalar_one_or_none()
+    if number is None:
+        return None
+    approval, outcome = m.approval, m.operation_outcome
+    read_set = ctx.conn.execute(select(approval.c.read_set_json).join(
+        outcome, outcome.c.approval_id == approval.c.id).where(
+        approval.c.company_id == ctx.company_id, approval.c.contract == NAME, approval.c.operation_key == number,
+        outcome.c.company_id == ctx.company_id, outcome.c.status == "committed")).scalar_one_or_none()
+    if read_set is None:
+        return None
+    entry_id = next(row[1] for row in json.loads(read_set) if row[0] == "ledger_entry")
+    entry = ctx.conn.execute(select(m.ledger_entry.c.posting_id, m.ledger_entry.c.line_no).where(
+        m.ledger_entry.c.company_id == ctx.company_id, m.ledger_entry.c.id == entry_id)).one()
+    return entry.posting_id, entry.line_no
+
+
+def _moves_of(ctx: Ctx, posting_id: str, line_no: int) -> list[tuple[str, str]]:
+    """The standing moves of one ledger line, first to last, each as its journal's number and posting. A move can be
+    moved again from its journal's second line, which is followed."""
+    moves: list[tuple[str, str]] = []
+    entry = m.ledger_entry
+    while True:
+        entry_id = ctx.conn.execute(select(entry.c.id).where(
+            entry.c.company_id == ctx.company_id, entry.c.posting_id == posting_id,
+            entry.c.line_no == line_no)).scalar_one_or_none()
+        number = None if entry_id is None else _prior_recategorize_journal(ctx, posting_id, entry_id)
+        if number is None:
+            return moves
+        posting_id = ctx.conn.execute(select(m.posting.c.id).where(
+            m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == "journal",
+            m.posting.c.voucher_id == number)).scalar_one()
+        line_no = NEW_ACCOUNT_LINE
+        moves.append((number, posting_id))
+
+
+def line_chain(ctx: Ctx, posting_id: str, line_no: int) -> list[tuple[str, int]]:
+    """Every ledger line that has held the amount of this one, as posting and line: from the line that first posted it,
+    through each move journal's second line, this line itself, and on to where the standing moves took it. A move
+    journal's first line takes the amount off the old account, so nothing before it held what a move of it holds. The
+    lines before this one are named whether or not their moves were undone since."""
+    here = (posting_id, line_no)
+    before = [here]
+    while before[0][1] == NEW_ACCOUNT_LINE and (source := _moved_by(ctx, before[0][0])) is not None:
+        before.insert(0, source)
+    after = [(moved_to, NEW_ACCOUNT_LINE) for start in dict.fromkeys([before[0], here])
+             for _, moved_to in _moves_of(ctx, *start)]
+    return list(dict.fromkeys([*before, *after]))
+
+
+def _check_disposals(ctx: Ctx, posting: dict, line_no: int) -> None:
+    """Refuse while a disposal that still stands counts the line, or counts a line that the same amount came from or
+    went to by a move: the move would take that figure away a second time. So both lines of a move journal are held
+    with the line it moved. No refusal when the fixed assets app is off in these books."""
+    is_move = _moved_by(ctx, posting["id"]) is not None
+    chain = line_chain(ctx, posting["id"], NEW_ACCOUNT_LINE if is_move else line_no)
+    found: dict[str, list[str]] = {"proceeds": [], "cost": []}
+    direct = False
+    for member in dict.fromkeys([(posting["id"], line_no), *chain]):
+        try:
+            held = call_service(ctx, "transactions", "fixed_assets.disposals_of_posting",
+                                {"posting_id": member[0], "line": member[1]})
+        except Refusal as exc:
+            if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "fixed_assets":
+                raise
+            return
+        for kind, numbers in found.items():
+            numbers.extend(number for number in held[kind] if number not in numbers)
+        if member == (posting["id"], line_no):
+            direct = bool(held["proceeds"] or held["cost"])
+    assets = found["proceeds"] or found["cost"]
+    if not assets:
+        return
+    names = ", ".join(assets)
+    one = len(assets) == 1
+    named = f"asset {names}" if one else f"assets {names}"
+    disposed = f"which {'is' if one else 'are'} disposed of"
+    if found["proceeds"]:
+        why = f"is counted as the proceeds of the sale of {named}"
+        if not direct:
+            why = f"belongs to a move of the line that is counted as the proceeds of the sale of {named}"
+    else:
+        why = f"is the cost of {named}, {disposed}"
+        if not direct:
+            why = f"belongs to a move of the cost of {named}, {disposed}"
+    raise Refusal(f"Line {line_no} of {display_voucher(ctx, posting)} {why}, so it cannot be moved. Reverse the "
+                  f"{'disposal' if one else 'disposals'} of {names} first, then move the line.", "held_by_disposal")
+
+
 def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     posting = resolve_posting(ctx, inp.voucher)
     entry, line_no = resolve_line(ctx, posting, inp.voucher, inp.line)
@@ -231,6 +324,8 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     # The engine's own posting checks (a group or frozen account, the balance):
     # the order above already refused what it names first.
     ledger.check_post(ctx, posting["posting_date"], "journal", None, lines)
+    # Asked last: any other ground for a refusal is told first, so reversing the disposal does lead to the move.
+    _check_disposals(ctx, posting, line_no)
     rows = [("company", ctx.company_id), ("posting", posting["id"]), ("ledger_entry", entry["id"]),
             ("account", src["id"]), ("account", dst["id"]), ("fiscal_period", period["id"])]
     return RecatPlan(posting, line_no, entry, src, dst, amount, src_side, posting["posting_date"],

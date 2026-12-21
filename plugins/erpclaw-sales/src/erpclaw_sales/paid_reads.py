@@ -18,7 +18,7 @@ from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.money import quantize, to_decimal
 
 from . import tables as t
-from .report_reads import _by, _payments
+from .report_reads import _by, _of_payments, _payments
 
 ZERO = Decimal("0")
 
@@ -46,9 +46,10 @@ def _paid_by(ctx: Ctx, day: dt.date) -> dict[str, Decimal]:
     _, live = _payments(ctx, day, None)
     if not live:
         return {}
-    rows = ctx.conn.execute(select(t.allocation.c.invoice_id, t.allocation.c.functional_amount).where(
-        t.allocation.c.company_id == ctx.company_id,
-        t.allocation.c.payment_id.in_(sorted(live)))).mappings()
+    a = t.allocation
+    rows = [r for r in ctx.conn.execute(_of_payments(
+        ctx, a, day, None, a.c.payment_id, a.c.invoice_id, a.c.functional_amount)).mappings()
+        if r["payment_id"] in live]
     return {invoice_id: sums[0] for invoice_id, sums in _by(rows, "invoice_id", "functional_amount").items()}
 
 
@@ -56,14 +57,16 @@ def paid_on_invoices_fn(ctx: Ctx, inp: PaidOnInvoicesIn) -> dict:
     """One row for each invoice whose paid amount differs between the day before `start` and `end`."""
     before = _paid_by(ctx, inp.start - dt.timedelta(days=1))
     by_end = _paid_by(ctx, inp.end)
-    changed = sorted(iid for iid in set(before) | set(by_end)
-                     if before.get(iid, ZERO) != by_end.get(iid, ZERO))
+    changed = {iid for iid in set(before) | set(by_end) if before.get(iid, ZERO) != by_end.get(iid, ZERO)}
     if not changed:
         return {"rows": []}
-    invoices = ctx.conn.execute(select(
+    al = t.allocation
+    last = max(inp.end, inp.start - dt.timedelta(days=1))  # a start after the end still finds them all
+    paid_on = _of_payments(ctx, al, last, None, al.c.invoice_id)  # holds every changed invoice
+    invoices = [row for row in ctx.conn.execute(select(
         t.invoice.c.id, t.invoice.c.number, t.invoice.c.functional_total, t.invoice.c.opening).where(
-        t.invoice.c.company_id == ctx.company_id, t.invoice.c.id.in_(changed)).order_by(
-        t.invoice.c.number)).mappings()
+        t.invoice.c.company_id == ctx.company_id, t.invoice.c.id.in_(paid_on)).order_by(
+        t.invoice.c.number)).mappings() if row["id"] in changed]
 
     def money(value) -> str:
         return format(quantize(to_decimal(value), ctx.currency), "f")

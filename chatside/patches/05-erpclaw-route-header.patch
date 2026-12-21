@@ -1,15 +1,34 @@
 diff --git a/packages/core/src/erpclaw-local-ollama.ts b/packages/core/src/erpclaw-local-ollama.ts
 new file mode 100644
-index 0000000..c2ee44b
+index 0000000..ce537cf
 --- /dev/null
 +++ b/packages/core/src/erpclaw-local-ollama.ts
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,43 @@
 +import { Auth, type StreamOptions } from "@opencode/ai/route"
 +import type { LLMRequest } from "@opencode/ai/effect"
 +import { Context } from "effect"
 +
 +// Only the step that owns the checked model request can mark a books call as local.
 +export const LocalOllama = Context.Reference<boolean>("erpclaw/LocalOllama", { defaultValue: () => false })
++
++// The running step's model, `provider/model`, and where its request goes. Every books call of the step carries both
++// for the owner's consent. They come from the step's one model, so a model that the person switches to while the step
++// runs is never named beside this address.
++export const StepModel = Context.Reference<
++  { readonly route: string; readonly address: string | undefined } | undefined
++>("erpclaw/StepModel", { defaultValue: () => undefined })
++
++// Host and port only, the port always written: never the path, query, user name, password or a key. Nothing when the
++// address is not known (an AI SDK package holds a stand-in address on its route), which the books server refuses.
++export function modelAddress(request: LLMRequest) {
++  const route = request.model.route
++  const base = route.endpoint.baseURL
++  if (route.id.startsWith("ai-sdk:") || !base || !URL.canParse(base)) return
++  const url = new URL(base)
++  const port = { "http:": "80", "https:": "443", "ws:": "80", "wss:": "443" }[url.protocol]
++  if (!port || !url.hostname) return
++  return `${url.hostname}:${url.port || port}`
++}
 +
 +export function localOllamaURL(ref: { providerID: string; id: string }, request: LLMRequest, options: StreamOptions) {
 +  const model = request.model
@@ -29,24 +48,25 @@ index 0000000..c2ee44b
 +  return base + "/chat/completions"
 +}
 diff --git a/packages/core/src/mcp/client.ts b/packages/core/src/mcp/client.ts
-index 9553f00..349af14 100644
+index 9553f00..f14a886 100644
 --- a/packages/core/src/mcp/client.ts
 +++ b/packages/core/src/mcp/client.ts
-@@ -243,6 +243,8 @@ export interface Connection {
+@@ -243,6 +243,9 @@ export interface Connection {
        readonly name: string
        readonly args?: Record<string, unknown>
        readonly sessionID?: Session.ID
 +      readonly route?: string
 +      readonly keylessLoopback?: string
++      readonly modelAddress?: string
      } & PerRequest,
    ) => Effect.Effect<CallToolResult, Error>
    /** MCP Events, when the connection declared them and the server offers them. Experimental; see `Events`. */
-@@ -715,7 +717,16 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
+@@ -715,7 +718,17 @@ export const connect = Effect.fnUntraced(function* (options: ConnectOptions) {
                {
                  name: input.name,
                  arguments: input.args ?? {},
 -                ...(input.sessionID === undefined ? {} : { _meta: { "ai.opencode/sessionID": input.sessionID } }),
-+                // ERPClaw sends the model route with each MCP request.
++                // ERPClaw sends the model route with each MCP request, and to the books the model's address.
 +                ...(input.sessionID === undefined && input.route === undefined
 +                  ? {}
 +                  : {
@@ -54,19 +74,20 @@ index 9553f00..349af14 100644
 +                        ...(input.sessionID === undefined ? {} : { "ai.opencode/sessionID": input.sessionID }),
 +                        ...(input.route === undefined ? {} : { "erpclaw/route": input.route }),
 +                        ...(input.keylessLoopback ? { "erpclaw/keyless-loopback": input.keylessLoopback } : {}),
++                        ...(input.modelAddress ? { "erpclaw/endpoint": input.modelAddress } : {}),
 +                      },
 +                    }),
                },
                {
                  signal: claim(signal, input),
 diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
-index 4f8a5c6..a5dbcf8 100644
+index 4f8a5c6..50dbd50 100644
 --- a/packages/core/src/mcp/index.ts
 +++ b/packages/core/src/mcp/index.ts
 @@ -1,5 +1,7 @@
  export * as Mcp from "./index.js"
 
-+import { LocalOllama } from "../erpclaw-local-ollama.js"
++import { LocalOllama, StepModel } from "../erpclaw-local-ollama.js"
 +
  import { Mcp } from "@opencode/schema/mcp"
  import { McpEvent } from "@opencode/schema/mcp-event"
@@ -79,36 +100,42 @@ index 4f8a5c6..a5dbcf8 100644
    }) => Effect.Effect<ToolResult, NotFoundError | ToolCallError>
    readonly instructions: () => Effect.Effect<ServerInstructions[]>
    readonly prompts: () => Effect.Effect<Prompt[]>
-@@ -981,7 +984,15 @@ export const layer = (options?: Options) =>
+@@ -981,7 +984,21 @@ export const layer = (options?: Options) =>
          callTool: Effect.fn("MCP.callTool")(function* (input) {
            const server = ServerName.make(input.server)
            const call = (connection: McpClient.Connection) =>
 -            connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })
-+            Effect.flatMap(LocalOllama, (local) => connection.callTool({
-+              ...(local && server === "books" && input.route === "ollama-local/gpt-oss:20b"
-+                ? { keylessLoopback: "127.0.0.1" }
-+                : {}),
-+              name: input.name,
-+              args: input.args,
-+              sessionID: input.sessionID,
-+              ...(input.route === undefined ? {} : { route: input.route }),
-+            }))
++            Effect.flatMap(Effect.all([LocalOllama, StepModel]), ([local, step]) => {
++              // ERPClaw: inside a step the route is the step's model, the one its address belongs to; a call outside a
++              // step keeps the caller's route and carries no address.
++              const route = step?.route ?? input.route
++              return connection.callTool({
++                ...(local && server === "books" && route === "ollama-local/gpt-oss:20b"
++                  ? { keylessLoopback: "127.0.0.1" }
++                  : {}),
++                ...(server === "books" && step?.address ? { modelAddress: step.address } : {}),
++                name: input.name,
++                args: input.args,
++                sessionID: input.sessionID,
++                ...(route === undefined ? {} : { route }),
++              })
++            })
            const failed = (owner: string) =>
              Effect.mapError(
                (error: Error) =>
 diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
-index da69c87..c7d0af6 100644
+index da69c87..9bfd99e 100644
 --- a/packages/core/src/session/runner/step.ts
 +++ b/packages/core/src/session/runner/step.ts
 @@ -1,5 +1,7 @@
  export * as SessionStep from "./step.js"
 
-+import { localOllamaURL, LocalOllama } from "../../erpclaw-local-ollama.js"
++import { localOllamaURL, LocalOllama, modelAddress, StepModel } from "../../erpclaw-local-ollama.js"
 +
  import {
    AIError,
    InvalidProviderOutputError,
-@@ -332,7 +334,23 @@ export const make = Effect.gen(function* () {
+@@ -332,7 +334,25 @@ export const make = Effect.gen(function* () {
      )
    }, Effect.scoped)
 
@@ -117,7 +144,8 @@ index da69c87..c7d0af6 100644
 +    attempt: (input: Input) => {
 +      const { request, options } = input.prepared
 +      const url = localOllamaURL(input.model.ref, request, options)
-+      if (!url) return attempt(input)
++      const step = { route: `${input.model.ref.providerID}/${input.model.ref.id}`, address: modelAddress(request) }
++      if (!url) return attempt(input).pipe(Effect.provideService(StepModel, step))
 +      // Pin the actual POST as well. A loopback service cannot forward this request with an HTTP redirect.
 +      const localFetch = (target: Parameters<typeof fetch>[0], init?: RequestInit) => {
 +        if (String(target instanceof Request ? target.url : target) !== url)
@@ -127,6 +155,7 @@ index da69c87..c7d0af6 100644
 +      const localRequest = { ...request, fetch: Object.assign(localFetch, { preconnect: fetch.preconnect }) }
 +      return attempt({ ...input, prepared: { ...input.prepared, request: localRequest } }).pipe(
 +        Effect.provideService(LocalOllama, true),
++        Effect.provideService(StepModel, step),
 +      )
 +    },
 +  }
@@ -148,7 +177,7 @@ index d69dc95..7087305 100644
          (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
          (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
 diff --git a/packages/core/src/tool/mcp.ts b/packages/core/src/tool/mcp.ts
-index cd181b6..17f419c 100644
+index cd181b6..0bc4faf 100644
 --- a/packages/core/src/tool/mcp.ts
 +++ b/packages/core/src/tool/mcp.ts
 @@ -5,13 +5,17 @@ import { McpEvent } from "@opencode/schema/mcp-event"
@@ -157,7 +186,7 @@ index cd181b6..17f419c 100644
  import { extension } from "mime-types"
 +import { Agent } from "../agent.js"
  import { Bus } from "../bus.js"
- 
+
  import { Mcp } from "../mcp/index.js"
  import { Mime } from "../mime.js"
 +import { Model } from "../model.js"
@@ -168,7 +197,7 @@ index cd181b6..17f419c 100644
 +import { SessionStore } from "../session/store.js"
  import { ReadToolFileSystem } from "./read-filesystem.js"
  import { effectiveName, normalizedName } from "./runtime.js"
- 
+
 @@ -42,6 +46,29 @@ export const layer = Layer.effect(
      const bus = yield* Bus.Service
      const permission = yield* Permission.Service
@@ -198,16 +227,17 @@ index cd181b6..17f419c 100644
 +      })
      const lock = Semaphore.makeUnsafe(1)
      let discovered: Mcp.Tool[] = []
- 
-@@ -67,12 +94,25 @@ export const layer = Layer.effect(
+
+@@ -67,12 +94,26 @@ export const layer = Layer.effect(
                        metadata: { input: input ?? {} },
                        ...Permission.invocation(context),
                      })
 +                    // ERPClaw sends the model route (provider and model id, nothing else)
 +                    // with each MCP request, so the books server can check the owner's
-+                    // consent for that route. It is read at each call, so a model change
-+                    // in the session sends the new route. No model at all becomes no route,
-+                    // which the books server refuses.
++                    // consent for that route. A call made inside a model step carries that
++                    // step's model instead (mcp/index.ts), so a model change takes effect
++                    // with the next step. No model at all becomes no route, which the
++                    // books server refuses.
 +                    const route = yield* runnerModel(context.sessionID).pipe(
 +                      Effect.map((model) => {
 +                        if (!model?.providerID || !model?.id) return undefined
@@ -225,7 +255,7 @@ index cd181b6..17f419c 100644
                        })
                        .pipe(
                          Effect.catchTags({
-@@ -173,5 +213,15 @@ const toContent = Effect.fnUntraced(function* (part: Mcp.ToolResultContent, tool
+@@ -173,5 +214,15 @@ const toContent = Effect.fnUntraced(function* (part: Mcp.ToolResultContent, tool
  export const node = makeLocationNode({
    service: Service,
    layer,

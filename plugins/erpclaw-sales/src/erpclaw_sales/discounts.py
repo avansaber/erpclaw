@@ -195,6 +195,7 @@ def plan_discount(ctx: Ctx, said: str, percent: Decimal | None, amount,
             raise Refusal(f"The discount of {fmt(money, ctx.currency)} {ctx.currency} is more than the outstanding "
                           f"{fmt(owed, ctx.currency)} {ctx.currency} on {inv['number']}.",
                           "discount_exceeds_outstanding", field="amount")
+    s.refuse_if_income_counted(ctx, inv, None)
     after = owed - money
     customer = dict(ctx.conn.execute(select(m.party).where(m.party.c.company_id == ctx.company_id,
                                                            m.party.c.id == inv["customer_id"])).mappings().one())

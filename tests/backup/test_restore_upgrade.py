@@ -17,10 +17,10 @@ from backup_support import (PLUGIN_MINIMUM_CORE, SEEDED_TABLES_SKIPPED, assert_a
                             nothing_published,
                             older_books, open_target, pg_new, snapshot, upgradeable_books,
                             with_server_defaults)  # noqa: F401  (a fixture)
-from erpclaw_core import backup as bk, backup_reflect as br, files, restore_upgrade as ru
+from erpclaw_core import backfills, backup as bk, backup_reflect as br, files, restore_upgrade as ru
 from erpclaw_core.common import company_ctx
 from erpclaw_core.db import make_engine
-from erpclaw_core.migrate import applied_revisions, core_head
+from erpclaw_core.migrate import applied_revisions, core_head, upgrade
 from erpclaw_core.plugins import REGISTRY, check_installed
 from test_backup_reflect import _tree, books  # noqa: F401 (fixture with currency scales, a reversal and a PDF)
 
@@ -174,18 +174,13 @@ def _assert_subset_preserved(after_rows: list[dict], before_rows: list[dict], ke
         assert after_by_key.get(row[key]) == row, name
 
 
-def _assert_only_declared_roles_added(after_rows: list[dict], before_rows: list[dict]) -> None:
-    """Every old role is kept as it was; a new row is a role an app's manifest declares, owned by that app."""
-    after_by_name = {row["name"]: row for row in after_rows}
-    assert len(after_by_name) == len(after_rows)
-    for row in before_rows:
-        assert after_by_name.get(row["name"]) == row, row["name"]
-    declared = {(role.name, plugin): {"name": role.name, "root_type": role.root, "normal_side": role.side,
-                                      "owner": plugin}
-                for plugin in REGISTRY.order for role in REGISTRY.plugins[plugin].manifest.account_roles}
-    for name in set(after_by_name) - {row["name"] for row in before_rows}:
-        row = after_by_name[name]
-        assert row == declared.get((name, row["owner"])), name
+def _assert_declared_roles_in_books(rows: list[dict]) -> None:
+    """The restored role table holds every role that core and each loaded app declare, with its root and side and
+    under the app that declares it, and no other row."""
+    declared = [(role.name, role.root, role.side, plugin)
+                for plugin in REGISTRY.order for role in REGISTRY.plugins[plugin].manifest.account_roles]
+    assert any(owner != "core" for _, _, _, owner in declared)  # an app's roles are among them, not core's alone
+    assert sorted((r["name"], r["root_type"], r["normal_side"], r["owner"]) for r in rows) == sorted(declared)
 
 
 # --- an older backup ------------------------------------------------------------------------------------------------
@@ -268,6 +263,21 @@ def test_an_empty_older_backup_is_proven_at_its_revision_and_upgraded(engine, tm
     assert snapshot(engine) == before
 
 
+def test_the_restore_runs_the_backfills_of_each_chain_oldest_first(engine, tmp_path, pg_new, monkeypatch):
+    """A restore that crosses two backfills of one chain runs the older first: core, then each app's chain,
+    an app after the app it depends on."""
+    older_books(engine, "0010", populated=False)
+    with engine.begin() as conn:
+        upgrade(conn, "sq_0001")
+    br.backup(engine, tmp_path / "b", schema_release="3.0.0")
+    calls: list[str] = []
+    monkeypatch.setattr(backfills, "REGISTRY", {})  # put back after the test
+    for revision in ("sales_0002", "0012", "sq_0002", "0011"):
+        backfills.register(revision, lambda conn, revision=revision: calls.append(revision), [])
+    ru.restore(tmp_path / "b", pg_new())
+    assert calls == ["0011", "0012", "sq_0002", "sales_0002"]
+
+
 def test_a_same_version_backup_restores_equal_to_its_books_with_its_files(engine, tmp_path, pg_new):
     with engine.begin() as conn:
         ctx = company_ctx(conn, company_name="Stark Manufacturing")
@@ -280,6 +290,7 @@ def test_a_same_version_backup_restores_equal_to_its_books_with_its_files(engine
     try:
         assert bk.book_diff(engine, restored) == []
         check_installed(restored)
+        _assert_declared_roles_in_books(snapshot(restored)["account_role"])
         with restored.connect() as conn:
             rows = [dict(r) for r in conn.execute(text("SELECT * FROM file_object")).mappings()]
     finally:
@@ -564,7 +575,7 @@ def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_n
                     assert all(_by[n]["status"] == "disabled" for n in _miss), (name, sorted(_miss))
                 continue
             if name == "account_role":
-                _assert_only_declared_roles_added(after[name], rows)
+                _assert_subset_preserved(after[name], rows, "name", name)  # the apps' roles are added to it
                 continue
             assert len(after[name]) == len(rows), name
             # Compare every original column, including every amount, rate and quantity, without totals/rounding.
@@ -573,6 +584,8 @@ def test_supported_revisions_preserve_every_row_and_amount(books, tmp_path, pg_n
             if name in SEEDED_TABLES_SKIPPED:
                 continue
             assert after[name] == [], name
+        # At every core revision, whether or not the backup's books had a role table.
+        _assert_declared_roles_in_books(after["account_role"])
         if core < "0012":
             assert all(row["city_key"] == (row["city"].strip().casefold() if row["city"] else None)
                        for row in after["party"])

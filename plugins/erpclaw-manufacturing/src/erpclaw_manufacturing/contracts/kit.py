@@ -14,7 +14,6 @@ balances to the cent. An unbuild makes its own posting; it never reverses the bu
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -26,9 +25,12 @@ from sqlalchemy import func, select
 
 from erpclaw_core import approvals, ledger, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.contracts import Amount, ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract
+from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract,
+                                    state_token)
+from erpclaw_core.dates import display_day
 from erpclaw_core.money import fmt_qty, quantize
 from erpclaw_core.numbering import next_number
+from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 from erpclaw_core.units import stock_quantity
 
@@ -77,10 +79,6 @@ TEXT = {"en": {
 
 def say(key, **values):
     return TEXT[LANGUAGE][key].format(**values)
-
-
-def _day(when: dt.date) -> str:
-    return f"{when.day} {when:%b %Y}"
 
 
 def _qty(said: str, field: str = "quantity") -> Decimal:
@@ -136,21 +134,8 @@ def _rows(sh: Shown, rows: list[dict] | None) -> None:
         sh.line(row["label"], row["value"])
 
 
-def _committed(ctx: Ctx, key: str, name: str) -> Result | None:
-    outcome, approval = m.operation_outcome, m.approval
-    raw = ctx.conn.execute(select(outcome.c.result_json).join(approval, approval.c.id == outcome.c.approval_id).where(
-        outcome.c.company_id == ctx.company_id, outcome.c.key == key, outcome.c.status == "committed",
-        approval.c.contract == name)).scalar_one_or_none()
-    if raw is None:
-        return None
-    result = json.loads(raw)
-    return Result(result["text"], result.get("data", {}), result.get("figures", []),
-                  [Amount(**a) for a in result.get("amounts", [])])
-
-
 def _token(card, rows) -> str:
-    return hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": sorted(rows)}, sort_keys=True,
-                                     default=str).encode()).hexdigest()
+    return state_token(json.dumps({"card": card.as_dict(), "rows": sorted(rows)}, sort_keys=True, default=str))
 
 
 def _kit_number(ctx: Ctx, when: dt.date) -> str:
@@ -329,7 +314,7 @@ def preview_build(ctx: Ctx, inp: BuildKit) -> Preview:
     plan = plan_build(ctx, inp, rev=_build_revision(ctx))
     sh = Shown(ctx.currency)
     sh.title(say("build_title"))
-    sh.line(say("date"), _day(plan.date))
+    sh.line(say("date"), display_day(plan.date))
     sh.line(say("kit"), say("build_line", qty=fmt_qty(plan.qty), unit=plan.kit["unit"], item=plan.kit["name"],
                             warehouse=plan.warehouse["name"]))
     sh.line(say("bom"), say("revision", rev_no=plan.rev["rev_no"]))
@@ -386,7 +371,7 @@ def commit_build(ctx: Ctx, inp: BuildKit, key: str) -> Result:
     value = sh.amount(total, "value", number)
     return Result(say("built", qty=fmt_qty(plan.qty), unit=plan.kit["unit"], item=plan.kit["name"],
                       warehouse=plan.warehouse["name"], value=value, currency=ctx.currency, number=number,
-                      day=_day(plan.date)),
+                      day=display_day(plan.date)),
                   {"voucher_type": BUILD_VOUCHER, "voucher_id": voucher, "number": number,
                    "posting_date": plan.date.isoformat(), "value": format(total, "f")}, [value], sh.amounts)
 
@@ -497,7 +482,7 @@ def preview_unbuild(ctx: Ctx, inp: UnbuildKit) -> Preview:
     plan = plan_unbuild(ctx, inp)
     sh = Shown(ctx.currency)
     sh.title(say("unbuild_title"))
-    sh.line(say("date"), _day(plan.date))
+    sh.line(say("date"), display_day(plan.date))
     sh.line(say("kit"), say("unbuild_line", qty=fmt_qty(plan.qty), unit=plan.kit["unit"], item=plan.kit["name"],
                             warehouse=plan.warehouse["name"], built=fmt_qty(Decimal(plan.build["qty"])),
                             number=plan.build["number"]))
@@ -545,7 +530,8 @@ def commit_unbuild(ctx: Ctx, inp: UnbuildKit, key: str) -> Result:
     sh = Shown(ctx.currency)
     value = sh.amount(cost, "value", number)
     return Result(say("unbuilt", qty=fmt_qty(plan.qty), unit=plan.kit["unit"], item=plan.kit["name"],
-                      build=build["number"], value=value, currency=ctx.currency, number=number, day=_day(plan.date)),
+                      build=build["number"], value=value, currency=ctx.currency, number=number,
+                      day=display_day(plan.date)),
                   {"voucher_type": UNBUILD_VOUCHER, "voucher_id": voucher, "number": number,
                    "posting_date": plan.date.isoformat(), "value": format(cost, "f"), "build": build["number"]},
                   [value], sh.amounts)
@@ -620,14 +606,16 @@ def run_get_bom(ctx: Ctx, inp: GetBom) -> Result:
 BUILD_CONTRACT = WriteContract(
     BUILD, "manufacturing", "write",
     "Build kits from their components by the kit's bill of materials, at the components' book cost.",
-    BuildKit, preview=preview_build, commit=commit_build, find_by_operation_key=lambda ctx, key: _committed(
-        ctx, key, BUILD), read_set=read_set_build, amounts=("value",), moves_money=True,
+    BuildKit, preview=preview_build, commit=commit_build,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=BUILD), read_set=read_set_build,
+    amounts=("value",), moves_money=True,
     policy_class="routine")
 UNBUILD_CONTRACT = WriteContract(
     UNBUILD, "manufacturing", "write",
     "Unbuild kits of one kit build back into their components, at that build's own cost.",
-    UnbuildKit, preview=preview_unbuild, commit=commit_unbuild, find_by_operation_key=lambda ctx, key: _committed(
-        ctx, key, UNBUILD), read_set=read_set_unbuild, amounts=("value",), moves_money=True,
+    UnbuildKit, preview=preview_unbuild, commit=commit_unbuild,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=UNBUILD), read_set=read_set_unbuild,
+    amounts=("value",), moves_money=True,
     policy_class="routine")
 LIST_BOMS = Contract("list_boms", "manufacturing", "read",
                      "List the bills of materials: each finished item's latest revision.", ListBoms, run=run_list_boms)

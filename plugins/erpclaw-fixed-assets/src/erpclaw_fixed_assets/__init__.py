@@ -17,7 +17,8 @@ MANIFEST = Manifest(
     capabilities=Capabilities(network=[], files=[]), metrics=[], reports=[ASSET_REGISTER.name, ASSET_FORECAST.name],
     plugin_contract="plugin/6", tier="optional", series=["FA"], planned_areas=["planned.assets"],
     uses=["core.preview_dimension_value?", "core.make_dimension_value?", "purchases.bill_asset_lines?",
-          "chart.insert_accounts?", "*.voucher_numbers?", "budgets.spend_left?", "budgets.check_spend?"],
+          "chart.insert_accounts?", "*.voucher_numbers?", "budgets.spend_left?", "budgets.check_spend?",
+          "transactions.line_moves?", "transactions.line_chain?", "sales.income_left?"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
     due_work=[DueWork(service="due_work")],
     posting_types={"asset_depreciation": PostingType(moves="protected", label="a depreciation line",
@@ -25,12 +26,13 @@ MANIFEST = Manifest(
                    "asset_disposal": PostingType(moves="protected", label="an asset disposal",
                    undo="reverse the disposal", undo_action="reverse_asset_disposal")},
     approval_amounts=["post_depreciation", "reverse_depreciation", "dispose_asset", "reverse_asset_disposal"],
-    areas=[AreaDecl(key="fixed_assets", words="asset categories, the asset register and depreciation", place=210)],
+    areas=[AreaDecl(key="fixed_assets", place=210,
+                    words="asset categories, the asset register, depreciation, and selling or scrapping assets")],
     tool_areas={c.name: ToolPlace(area="fixed_assets", place=i * 10) for i, c in enumerate(CONTRACTS, 1)},
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=CONTRACTS, services=SERVICES,
                 reports=[ASSET_REGISTER, ASSET_FORECAST])
 PLUGIN.title = "Fixed assets app"
-PLUGIN.adds = ("An asset register: categories with their accounts, and assets with cost, life and residual. "
-               "Each asset is a tag on the books' lines.")
+PLUGIN.adds = ("An asset register: categories with their accounts, and assets with cost, life and residual, "
+               "their depreciation, and selling or scrapping them. Each asset is a tag on the books' lines.")
 PLUGIN.sends = ""

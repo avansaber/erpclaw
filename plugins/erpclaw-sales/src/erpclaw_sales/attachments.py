@@ -593,8 +593,11 @@ def run_list(ctx: Ctx, inp: ListAttachments) -> Result:
                            "mails": mails})
         line = (f"{f['name']} ({fmt_size(f['size'])}, {short_type(f['media_type'])}), attached by "
                 f"{f['added_by']}, {display_day(f['created_at'])}")
-        if mails:
-            line += "; sent with " + "; ".join(f"{m['subject']} to {m['to']} ({m['status']})" for m in mails)
+        for words, failed in (("sent with ", False), ("not sent: ", True)):
+            named = [f"{m['subject']} to {m['to']} ({m['status']})" for m in mails
+                     if (m["status"] == "failed") is failed]
+            if named:
+                line += "; " + words + "; ".join(named)
         lines.append(line)
     return Result("\n".join(lines), {"number": doc.number, "kind": doc.kind, "count": len(kept),
                                      "files": data_files})

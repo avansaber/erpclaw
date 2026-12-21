@@ -16,7 +16,7 @@ from .db import OWNER_MARK, SETUP_LOCK_KEY, books_identity, create_all, owner
 from .manifest import PUBLISHER
 from .migrate import upgrade, upgrade_plugin
 from .periods import fiscal_year_bounds
-from .plugins import MESSAGE_SLOTS, REGISTRY, install_into, load_plugins, record_disabled
+from .plugins import MESSAGE_SLOTS, REGISTRY, install_into, load_plugins, migration_order, record_disabled
 
 CHART = [  # number, name, root, type, is_group, parent; the normal side is the root's unless SIDES says otherwise
     ("1000", "Assets", "asset", None, True, None),
@@ -190,12 +190,12 @@ def open_year(conn: Connection, cid: str, fy: int, fy_start_month: int) -> None:
 
 
 def _record_all_plugins(conn: Connection) -> None:
-    """Every loaded plugin except core, in dependency order: its tables, then its record. A default plugin is
+    """Every loaded plugin except core, in migration order: its tables, then its record. A default plugin is
     switched on, as the company install leaves it; every other plugin is recorded switched off, without the
     dependency and mail-connector checks. The grants that follow cover every plugin's tables, so a card can switch
     one on later."""
     recorded = set(conn.execute(select(m.plugin_install.c.name)).scalars())  # per books, not per company
-    for name in REGISTRY.order:  # dependencies first; core is not an installable plugin
+    for name in migration_order(REGISTRY.order):  # core is not an installable plugin
         if name == "core" or name in recorded:
             continue
         p = REGISTRY.plugins[name]
@@ -212,7 +212,7 @@ def _install_plugins(conn: Connection) -> None:
     installed = set(conn.execute(select(m.plugin_install.c.name)).scalars())  # per books, not per company
     # one message connector per set of books: a set that has one keeps it, whichever the owner chose
     connector = any(MESSAGE_SLOTS & set(REGISTRY.plugins[n].slots) for n in installed if n in REGISTRY.plugins)
-    for name in REGISTRY.order:  # dependencies first; core is not an installable plugin
+    for name in migration_order(REGISTRY.order):  # core is not an installable plugin
         p = REGISTRY.plugins[name]
         # a mail connector that sends for real is the owner's choice, installed by them; the folder connector is not
         sends = "send_message" in p.slots

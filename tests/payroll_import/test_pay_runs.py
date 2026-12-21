@@ -14,7 +14,7 @@ from sqlalchemy import func, select, update
 
 from erpclaw_core import administration as admin
 from erpclaw_core import approvals, door, files, models as m, principals, uploads
-from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core.common import Refusal, company_ctx, new_id
 from erpclaw_core.plugins import REGISTRY, call_service
 from erpclaw_payroll_import import tables as pt
 
@@ -760,3 +760,30 @@ def test_a_run_id_two_providers_use_is_not_guessed(engine):
                           company_id=b.company)
     assert caught.value.code == "pay_run_ambiguous"
     assert "PR-2026-00001 (Acme Payroll), PR-2026-00002 (Beta Payroll)" in caught.value.args[0]
+
+
+def test_the_list_of_pay_runs_gives_the_number_of_all_that_match(engine):
+    """Fifty runs are listed; the number in the data and in the first line counts every run that matches."""
+    b = _books(engine)
+    _map(b, adds=ADDS)
+    card = _typed(b, engine, TYPED)
+    assert approvals.approve(b.engine, card.approval_id, card.digest).status == "committed"
+    contract = REGISTRY.contracts["list_pay_runs"]
+
+    def listed(**args):
+        with b.engine.connect() as conn:
+            return contract.run(b.ctx(conn), contract.input_model(**args))
+
+    one = listed()
+    assert one.data.get("matching") == 1 and len(one.data["runs"]) == 1
+    assert one.text.splitlines()[0] == "Pay runs shown: 1."
+    stored = _runs(b)[0]
+    with b.engine.begin() as conn:
+        conn.execute(pt.pay_run.insert(), [
+            {**stored, "id": new_id(), "run_id": f"R-{n}", "number": f"PR-2026-{n:05d}", "operation_key": new_id()}
+            for n in range(2, 52)])
+    many = listed()
+    assert many.data.get("matching") == 51 and len(many.data["runs"]) == 50
+    assert many.text.splitlines()[0] == "Pay runs shown: 50 of 51, the newest."
+    none = listed(status="reversed")
+    assert none.data.get("matching") == 0 and none.text == "Pay runs shown: 0."

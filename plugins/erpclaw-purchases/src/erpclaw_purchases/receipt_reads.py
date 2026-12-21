@@ -11,6 +11,7 @@ from datetime import date
 from pydantic import Field
 from sqlalchemy import select
 
+from erpclaw_core import dialect
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Shown
@@ -49,9 +50,9 @@ def _names(ctx: Ctx, rows: list[dict], key: str, table) -> dict[str, str]:
     ids = list({row[key] for row in rows if row.get(key)})
     if not ids:
         return {}
-    found = ctx.conn.execute(select(table.c.id, table.c.name).where(
-        table.c.company_id == ctx.company_id, table.c.id.in_(ids))).all()
-    return {row.id: row.name for row in found}
+    return {row.id: row.name for named in dialect.id_filters(ctx.conn, table.c.id, ids)
+            for row in ctx.conn.execute(select(table.c.id, table.c.name).where(
+                table.c.company_id == ctx.company_id, named))}
 
 
 def _receipt_rows(ctx: Ctx) -> list[dict]:
@@ -207,8 +208,14 @@ def _purchase_list_rows(ctx: Ctx, supplier_id: str | None, order_id: str | None)
         rows = [r for r in rows if r["supplier_id"] == supplier_id]
     if order_id is not None:
         rows = [r for r in rows if r["order_id"] == order_id]
-    orders = _order_numbers(ctx, [r["order_id"] for r in rows])
-    suppliers = _names(ctx, [{"supplier_id": r["supplier_id"]} for r in rows], "supplier_id", m.party)
+    # The names by subqueries over the receipts, not one parameter for each receipt.
+    receipts = purchase_receipt.c.company_id == ctx.company_id
+    orders = {r.id: r.number for r in ctx.conn.execute(select(purchase_order.c.id, purchase_order.c.number).where(
+        purchase_order.c.company_id == ctx.company_id,
+        purchase_order.c.id.in_(select(purchase_receipt.c.order_id).where(receipts))))}
+    suppliers = {r.id: r.name for r in ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
+        m.party.c.company_id == ctx.company_id,
+        m.party.c.id.in_(select(purchase_receipt.c.supplier_id).where(receipts))))}
     return [{"number": r["number"], "kind": "purchase_receipt", "date": r["receipt_date"],
              "supplier": suppliers.get(r["supplier_id"], r["supplier_id"]), "order": orders[r["order_id"]],
              "total": to_decimal(r["total"]), "currency": r["currency"], "status": r["status"]} for r in rows]

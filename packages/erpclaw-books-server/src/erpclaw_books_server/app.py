@@ -349,6 +349,13 @@ def prepare(*, for_start: bool = False, connector_keys_fd: int | None = None) ->
         try:
             grants.validate_runtime_session(engine)
         except Exception as exc:
+            # A left-out app's tables fail the role check; the words that name the app come first.
+            try:
+                plugins.check_left_out(engine)
+            except plugins.BooksRefused as left_out:
+                raise StartupRefused(one_line(left_out)) from None
+            except Exception:  # noqa: BLE001 (these books cannot be read for it: the role check's words stand)
+                pass
             raise StartupRefused(one_line(exc)) from None
     try:
         plugins.check_installed(engine)

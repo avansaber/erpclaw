@@ -187,6 +187,17 @@ def _first(lines: list[str], key: str):
     return next((json.loads(line)[key] for line in lines), None)
 
 
+def _refuse_for_left_out(conn: Connection) -> None:
+    """Refuse when the books record an app left out at the start, in the words the books check uses. Such an app's
+    chain and tables are not read, so its revision looks unknown; the app and what failed say why."""
+    from .plugins import BooksRefused, _install_rows, _refuse_left_out
+
+    try:
+        _refuse_left_out(conn, _install_rows(conn))
+    except BooksRefused as e:
+        raise BackupRefused(str(e)) from None
+
+
 def backup(engine: Engine, path: Path, *, schema_release: str | None = None) -> dict:
     """Write a backup directory at `path` (which must not exist), from the books' own schema; returns its manifest.
     `schema_release` is the ERPClaw release whose schema the books are at, when the caller knows it."""
@@ -195,7 +206,11 @@ def backup(engine: Engine, path: Path, *, schema_release: str | None = None) -> 
         raise BackupRefused("The backup destination already exists; a backup never overwrites.")
     conn, cleanup = _open_snapshot(engine)
     try:
-        books = reflect(conn)  # the catalog, read in the same snapshot as the rows
+        try:
+            books = reflect(conn)  # the catalog, read in the same snapshot as the rows
+        except BackupRefused:
+            _refuse_for_left_out(conn)
+            raise
         dumps = {name: dump(conn, table) for name, table in books.tables.items()}
         if dialect.is_sqlite(engine):  # the copy's file name is not the books' name
             with engine.connect() as live:

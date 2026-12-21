@@ -116,20 +116,13 @@ class SheetPlan:
     net: Decimal
 
 
-def _stock_table(name: str):
-    try:
-        return t.metadata.tables.get(name)
-    except Exception:
-        return None
-
-
 def _has_column(table, column: str) -> bool:
     return table is not None and column in table.c
 
 
 def _find_plan_tables():
-    plan_table = _stock_table("stock_count_plan")
-    line_table = _stock_table("stock_count_line")
+    plan_table = t.metadata.tables.get("stock_count_plan")
+    line_table = t.metadata.tables.get("stock_count_line")
     return plan_table, line_table
 
 
@@ -146,7 +139,7 @@ def _scan_helpers():
 
 
 def _barcode_row(ctx: Ctx, code: str) -> dict | None:
-    table = _stock_table("stock_barcode")
+    table = t.metadata.tables.get("stock_barcode")
     if table is None:
         return None
     text = code.strip()
@@ -270,7 +263,7 @@ def _adapt_resolved(ctx: Ctx, out, said_item: str | None, said_unit: str | None,
 
 
 def _lot_table():
-    return _stock_table("stock_lot")
+    return t.metadata.tables.get("stock_lot")
 
 
 def _lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str) -> dict[str, dict]:

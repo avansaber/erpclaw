@@ -31,6 +31,7 @@ from test_books_server_helpers import Elicitation, Notes, asgi_full, make_settin
 
 TOOL = "withdraw_hosted_consent"
 CHECK = "check_consent"
+ADDRESS = "models.example.test:443"
 ANTHROPIC = "anthropic/claude-sonnet-5-5"
 OPENROUTER = "openrouter/qwen/qwen3.5-9b"
 PICK = {"provider": "anthropic", "model": "claude-sonnet-5-5"}
@@ -61,7 +62,7 @@ class Server:
 
 
 def _meta(session: str, route: str | None) -> dict:
-    out = {"ai.opencode/sessionID": session}
+    out = {"ai.opencode/sessionID": session, "erpclaw/endpoint": ADDRESS}
     if route is not None:
         out["erpclaw/route"] = route
     return out
@@ -150,14 +151,14 @@ def _company(engine) -> str:
 
 
 def _live(engine, provider="anthropic", model="claude-sonnet-5-5") -> bool:
-    route = route_for_request(provider, model)
+    route = route_for_request(provider, model, endpoint=ADDRESS)
     with engine.connect() as conn:
         return consent_matches_route(live_consent(conn, _company(engine), route), route)
 
 
 def _give_consent(engine, provider="anthropic", model="claude-sonnet-5-5") -> None:
     card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"],
-                             dict(route_for_request(provider, model)))
+                             dict(route_for_request(provider, model, endpoint=ADDRESS)))
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
 
 
@@ -386,7 +387,7 @@ def test_the_books_page_withdraws_without_the_model(real_books, runtime_login):
         assert 'action="/api/consents/withdraw"' in page and ">Withdraw</button>" in page
 
         with real_books.connect() as conn:
-            selected = live_consent(conn, _company(real_books), route_for_request(*PICK.values()))["approval_id"]
+            selected = live_consent(conn, _company(real_books), route_for_request(*PICK.values(), endpoint=ADDRESS))["approval_id"]
         assert f'name="consent_id" value="{selected}"' in page
         _give_consent(real_books)
         status, stale = await _withdraw_on_page(server.app, cookies, PICK | {"consent_id": selected})

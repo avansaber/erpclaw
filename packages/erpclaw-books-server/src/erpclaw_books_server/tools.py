@@ -258,6 +258,9 @@ ROUTE_META_MODEL = "erpclaw/model"
 ROUTE_HEADER = "x-erpclaw-route"
 ROUTE_HEADER_PROVIDER = "x-erpclaw-provider"
 ROUTE_HEADER_MODEL = "x-erpclaw-model"
+#: The request data that carries where the chat program sends the model's requests, as ``host:port``. Request data
+#: only, never a tool argument or a header: a header is a setting, not the address of the request.
+ENDPOINT_META_KEY = "erpclaw/endpoint"
 
 
 def _route_pair(provider: object, model: object) -> tuple[str | None, str | None]:
@@ -476,6 +479,19 @@ def _propose_consent_sync(engine, route: dict, person: dict) -> dict:
 
 #: The one answer to a request that names no model on books that need a consent.
 ROUTE_UNKNOWN_TEXT = "The chat program did not name its model, so the books cannot answer."
+#: The one answer to a request whose address cannot be read, on books that need a consent. The chat program shows
+#: the same words after "Nothing was sent to the model.". A new address on the same settings entry does not help every
+#: model (the chat program knows none for an AI SDK package), so the words name an entry that does.
+ADDRESS_UNKNOWN_TEXT = ("The books could not read the address your model's data goes to, so they cannot ask for your "
+                        "consent. Choose another model, or use a provider entry with the package "
+                        "@opencode/ai/providers/openai-compatible and the model's own address (step 7 of the guide). "
+                        "Then send your message again.")
+#: The one answer to a Muse request that does not go to Muse's fixed address, on books that need a consent. The chat
+#: program shows the same words after "Nothing was sent to the model.".
+ADDRESS_FIXED_TEXT = ("A muse model's data may go only to api.meta.ai on port 443, and the books could not see that "
+                      "yours goes there. In your chat settings, give the provider muse the package "
+                      "@opencode/ai/providers/openai-compatible and the baseURL "
+                      "https://api.meta.ai/v1, or choose another model. Then send your message again.")
 #: The gate's words to the model for a consent card the chat program could not show: the person gets the card
 #: from the chat program's own check, so the model gets no link and no page token.
 CONSENT_WAITS_YOU_TEXT = "The card is ready. It waits for the person's answer. Then ask for the status."
@@ -495,6 +511,18 @@ def route_unknown_result(action: str) -> dict:
     """The refusal for a request with no route: no consent card and no books data."""
     return {"kind": "refusal", "action": action, "code": "route_unknown", "field": None,
             "text": ROUTE_UNKNOWN_TEXT, "choices": [], "next_action": None}
+
+
+def address_unknown_result(action: str) -> dict:
+    """The refusal for a request with no readable address: no consent card and no books data."""
+    return {"kind": "refusal", "action": action, "code": "address_unknown", "field": None,
+            "text": ADDRESS_UNKNOWN_TEXT, "choices": [], "next_action": None}
+
+
+def address_fixed_result(action: str) -> dict:
+    """The refusal for a Muse request that goes elsewhere: no consent card and no books data."""
+    return {"kind": "refusal", "action": action, "code": "address_fixed", "field": None,
+            "text": ADDRESS_FIXED_TEXT, "choices": [], "next_action": None}
 
 
 def _consent_state(engine, company_id: str, route: dict, person: dict) -> tuple[bool, bool]:
@@ -582,22 +610,27 @@ def not_held(entries: list[dict]) -> list[dict]:
             for entry in entries if entry["function"]["name"] not in held_now]
 
 
-#: What a withheld reply still says of a card the person answered, by the outcome's kind: a saved change must not
-#: read as a plain read, or the model may make it again.
+#: What a withheld reply still says of a change, by the outcome's kind: a saved or refused change must not read as
+#: a plain read, or the model may make it again or take it as made.
 WITHHELD_OUTCOMES = {
     "posted": f"The change was saved. Do not make it again. {credentials.WITHHELD}",
     "declined": f"The change was declined. {credentials.WITHHELD}",
     "change_asked": f"The person asked for a change. {credentials.WITHHELD}",
     "too_old": f"The card was too old. {credentials.WITHHELD}",
+    "refusal": f"The change was refused and not saved. {credentials.WITHHELD}",
 }
 
 
 def withheld_result(result: CallToolResult) -> CallToolResult:
     """The fixed reply in place of one that holds a key. Nothing of the held reply is kept: the outcome's kind is
-    taken from the fixed list above, and a reply of any other kind is a withheld read."""
+    taken from the fixed list above, from a status answer's outcome too, and a reply of any other kind is a withheld
+    read."""
     try:
-        kind = json.loads(result.content[0].text).get("kind")
-    except (IndexError, AttributeError, ValueError):
+        reply = json.loads(result.content[0].text)
+        kind = reply.get("kind")
+        if kind == "card_status":
+            kind = reply.get("outcome", {}).get("kind")
+    except (IndexError, AttributeError, ValueError, RecursionError):
         kind = None
     for known, words in WITHHELD_OUTCOMES.items():
         if kind == known:
@@ -998,10 +1031,13 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         For hosted models, real books (no test or demo mark) need a live consent for the route
         of this request before any books data leaves, for every tool, the
         status tool too, also while the company's setup is pending (the
-        consent card may show before setup). The route comes only from the
-        request data, never from the arguments. A request that names no
-        route is refused (``route_unknown``): no consent card is made for it
-        and no consent covers it. Otherwise the answer is the route's consent
+        consent card may show before setup). The route, with the address the
+        chat program sends to, comes only from the request data, never from
+        the arguments. A request that names no route is refused
+        (``route_unknown``), and so is one with no readable address
+        (``address_unknown``) and a Muse request that does not go to Muse's
+        fixed address (``address_fixed``): no consent card is made for it and
+        no consent covers it. Otherwise the answer is the route's consent
         card: the one that waits for this person and conversation, else a new
         one. When this person may approve it and the chat side announced URL
         requests (with link requests on), the card goes through the link
@@ -1032,11 +1068,15 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         provider, model = route_from_ctx(ctx)
         meta = getattr(ctx, "meta", None)
         loopback = meta.get("erpclaw/keyless-loopback") if isinstance(meta, dict) else None
-        route = hosted_consent.route_for_request(provider, model, keyless_loopback=loopback)
+        endpoint = meta.get(ENDPOINT_META_KEY) if isinstance(meta, dict) else None
+        route = hosted_consent.route_for_request(provider, model, keyless_loopback=loopback, endpoint=endpoint)
         if hosted_consent.route_is_unknown(route):
             return ok_result(route_unknown_result(name)), None
         if hosted_consent.is_local_ollama(route):
             return None
+        if not route["endpoint_host"]:
+            refused = address_fixed_result if route["provider"] == "muse" else address_unknown_result
+            return ok_result(refused(name)), None
         try:
             live, may_approve = await anyio.to_thread.run_sync(
                 _consent_state, engine, company_id, route, person)

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -19,6 +20,7 @@ import unicodedata
 import uuid
 import zipfile
 import zlib
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from email import policy
 from email.message import EmailMessage
@@ -613,7 +615,8 @@ def _approved_beside(record: AdmissionRecord) -> tuple[tuple[Approval, ...], lis
                    if canonicalize_name(a.distribution) != canonicalize_name(record.distribution))
     try:
         bundled_names = _bundled_names(build_record().bundled, _engine_installation())
-        folders = _verified_approved_folders(_build_record(), bundled_names, root, others, marked)
+        # Strict: a candidate cannot be checked beside an approved app whose own files cannot be loaded.
+        folders = _verified_approved_folders(_build_record(), bundled_names, root, others, marked, strict=True)
     except (PluginRefused, BuildRecordBad, metadata.PackageNotFoundError) as exc:
         raise AdmissionRefused(str(exc)) from exc
     return others, folders
@@ -896,11 +899,15 @@ def find_usable_approval(approvals, *, distribution: str, name: str, version: st
 _books_override: tuple[tuple[Approval, ...], bool] | None = None
 
 
-def set_books_approvals(approvals: tuple[Approval, ...], marked: bool) -> None:
-    """Stand in for the process books' approvals: the restore's pre-import
+_books_override_versions: dict[str, str] = {}
+
+
+def set_books_approvals(approvals: tuple[Approval, ...], marked: bool, versions: Mapping[str, str]) -> None:
+    """Stand in for the process books' approvals and recorded versions: the restore's pre-import
     check reads the backup's own rows, never the live books'."""
-    global _books_override
+    global _books_override, _books_override_versions
     _books_override = (approvals, marked)
+    _books_override_versions = dict(versions)
 
 
 def clear_books_approvals() -> None:
@@ -939,6 +946,31 @@ def _read_process_books() -> tuple[tuple[Approval, ...], bool]:
         engine.dispose()
 
 
+def process_books_versions() -> dict[str, str]:
+    """The version each app is recorded at in the books this process opens, for the choice between
+    approved versions; nothing when that cannot be told."""
+    if _books_override is not None:
+        return _books_override_versions
+    if _on_file_books():
+        return {}
+    from sqlalchemy import create_engine, event, select
+
+    from . import models as m
+    from .db import _postgres_begin, database_url, read_only
+
+    try:
+        engine = create_engine(os.environ.get("ERPCLAW_DATABASE_URL") or database_url(), future=True,
+                               hide_parameters=True)
+        try:
+            event.listen(engine, "begin", _postgres_begin)
+            with read_only(engine) as conn:
+                return dict(conn.execute(select(m.plugin_install.c.name, m.plugin_install.c.version)).all())
+        finally:
+            engine.dispose()
+    except Exception:  # noqa: BLE001 (fail closed: unreadable books record no version)
+        return {}
+
+
 def check_unsigned_wheel(wheel: Path) -> InspectedWheel:
     """The wheel check with just the signature step skipped, for a candidate
     carrying no signature. Every other check (identity, bundled names and
@@ -961,27 +993,41 @@ def unpack_approved(wheel: InspectedWheel, statement: bytes, signature: bytes, *
             raise AdmissionRefused(str(exc)) from exc
     folder = approved_apps / wheel.distribution / wheel.version
     if folder.exists():
-        if files_digest(folder, exclude=_STATEMENT_FILES) != wheel.files_digest:
-            raise AdmissionRefused("The approved app folder already holds different files.")
-        held_statement = folder / STATEMENT_FILE
-        held_signature = folder / SIGNATURE_FILE
-        if statement:
-            if (not held_statement.is_file() or held_statement.read_bytes() != statement
-                    or not held_signature.is_file() or held_signature.read_bytes() != signature):
-                raise AdmissionRefused("The approved app folder already holds a different signing statement.")
-        elif held_statement.exists() or held_signature.exists():
-            raise AdmissionRefused("The approved app folder already holds a signing statement.")
-        return folder
+        return _already_held(folder, wheel, statement, signature)
+    # Written beside its place and renamed there in one step, so a folder under a version's name is whole.
+    # The loader reads only folders named by an approved version, so what a killed run leaves is never read.
+    partial = folder.with_name(f".partial-{uuid.uuid4().hex}")
     try:
-        for relative, content in wheel.files.items():
-            path = folder / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content)
-        if statement:
-            (folder / STATEMENT_FILE).write_bytes(statement)
-            (folder / SIGNATURE_FILE).write_bytes(signature)
+        try:
+            for relative, content in wheel.files.items():
+                path = partial / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            if statement:
+                (partial / STATEMENT_FILE).write_bytes(statement)
+                (partial / SIGNATURE_FILE).write_bytes(signature)
+            partial.rename(folder)
+        finally:
+            shutil.rmtree(partial, ignore_errors=True)  # already gone after the rename
     except OSError:
+        if folder.is_dir():  # another run put it there first
+            return _already_held(folder, wheel, statement, signature)
         raise AdmissionRefused("The approved app folder cannot be written.") from None
+    return folder
+
+
+def _already_held(folder: Path, wheel: InspectedWheel, statement: bytes, signature: bytes) -> Path:
+    """The approved folder that is already there, when it holds exactly these files and this statement."""
+    if files_digest(folder, exclude=_STATEMENT_FILES) != wheel.files_digest:
+        raise AdmissionRefused("The approved app folder already holds different files.")
+    held_statement = folder / STATEMENT_FILE
+    held_signature = folder / SIGNATURE_FILE
+    if statement:
+        if (not held_statement.is_file() or held_statement.read_bytes() != statement
+                or not held_signature.is_file() or held_signature.read_bytes() != signature):
+            raise AdmissionRefused("The approved app folder already holds a different signing statement.")
+    elif held_statement.exists() or held_signature.exists():
+        raise AdmissionRefused("The approved app folder already holds a signing statement.")
     return folder
 
 
@@ -1498,6 +1544,54 @@ _TRIAL_LINE = "check 3 of 3: trial"
 _COPY_OPEN = b"copy open\n"  # the child's first word: it holds its session, so the copy's login can close
 
 
+class _Terminated(BaseException):
+    """The terminate signal, raised in the check so that the run ends and its cleanup follows."""
+
+
+class _Terminate:
+    """A terminate signal that arrived during a check. It ends the run only inside `ends_the_run`; while the
+    private copy is made or dropped it is noted, so neither is cut short."""
+
+    def __init__(self):
+        self.asked = False
+        self._running = False
+
+    def handle(self, signum, frame) -> None:
+        first, self.asked = not self.asked, True
+        if first and self._running:
+            raise _Terminated
+
+    @contextmanager
+    def ends_the_run(self) -> Iterator[None]:
+        self._running = True
+        try:
+            if self.asked:
+                raise _Terminated
+            yield
+        finally:
+            self._running = False
+
+
+@contextmanager
+def _terminate_after_cleanup() -> Iterator[_Terminate]:
+    """Hold the terminate signal back until the block has cleaned up, then let it do what it would have done.
+
+    Only the main thread may set a handler, and a process that ignores the signal goes on ignoring it; the
+    block then runs with signal handling as it is. The earlier handler is back when the block ends."""
+    terminate = _Terminate()
+    previous = signal.getsignal(signal.SIGTERM)
+    if threading.current_thread() is not threading.main_thread() or previous in (None, signal.SIG_IGN):
+        yield terminate
+        return
+    signal.signal(signal.SIGTERM, terminate.handle)
+    try:
+        yield terminate
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if terminate.asked:
+            signal.raise_signal(signal.SIGTERM)
+
+
 def _run_check_child(request: dict, *, server_url: str, digest: str, timeout: float, say) -> _ChildRun:
     """Run the check child once on a private copy made here, forwarding its progress lines.
 
@@ -1505,21 +1599,26 @@ def _run_check_child(request: dict, *, server_url: str, digest: str, timeout: fl
     its one session on the copy, and closes that login before it sends the request that names the app. So no login
     to the books is in the child's input, frames, engine or environment at any time its app can run, and the
     owner's address is never sent. Whatever way the child ends, the copy and its role are dropped before this
-    returns or raises."""
+    returns or raises, on a terminate signal too."""
     from .restore_upgrade import TrialCopy
 
-    copy = TrialCopy(server_url, digest)
     note = ""
     try:
-        run = _talk_to_child(request, copy=copy, timeout=timeout, say=say)
-    finally:
-        left = copy.drop()
-        if left:
-            note = f"A private copy of your books could not be removed ({', '.join(left)})."
-        elif left is None:
-            note = _UNCONFIRMED
-        if note:
-            say(note)
+        with _terminate_after_cleanup() as terminate:
+            copy = TrialCopy(server_url, digest)
+            try:
+                with terminate.ends_the_run():
+                    run = _talk_to_child(request, copy=copy, timeout=timeout, say=say)
+            finally:
+                left = copy.drop()
+                if left:
+                    note = f"A private copy of your books could not be removed ({', '.join(left)})."
+                elif left is None:
+                    note = _UNCONFIRMED
+                if note:
+                    say(note)
+    except _Terminated:  # reached only when this process goes on after the signal
+        raise AdmissionRefused(f"The app check was stopped. {note}".strip()) from None
     return replace(run, note=note)
 
 

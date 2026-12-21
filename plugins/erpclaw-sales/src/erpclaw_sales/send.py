@@ -8,8 +8,9 @@ not an invoice number, so it is refused with `invoice_unknown`. The owner
 approves the exact message on a card; on approve the message is queued in
 the outbox and the runner delivers it. Sending stays asynchronous through
 the `send_message` slot, as today. The folder connector counts as set up:
-with only it on, the message queues without a sender and the runner writes
-the file. Nothing is posted.
+with only it on, the message has no sender. In demo and test books it queues
+and the runner writes the file; in the owner's own books it is stored as not
+sent, and the card and the answer say so. Nothing is posted.
 """
 from __future__ import annotations
 
@@ -184,6 +185,7 @@ def preview_email(ctx: Ctx, inp: EmailInvoice) -> Preview:
             _left_out_row(sh, left_out, sum(f["size"] for f in left_out), "invoice")
     if plan.pdf is not None:
         _pdf_row(sh, plan.pdf)
+    _not_sent_row(sh, ctx, plan.smtp_ok, plan.sender)
     sh.book("Nothing is posted.")
     sh.title("Email an invoice")
     # Approval recomputes this preview under its locks and compares the card
@@ -223,8 +225,18 @@ def read_set_email(ctx: Ctx, inp: EmailInvoice) -> list[tuple[str, str]]:
     return rows
 
 
-def _email_result(number: str, to: str) -> Result:
-    return Result(f"Queued invoice {number} to {to}.", {"number": number, "to": to})
+def _mail_result(kind: str, number: str, to: str, not_sent: str | None) -> Result:
+    """The answer for one mail: queued, or not sent with the reason and the way out."""
+    text = (f"Queued {kind} {number} to {to}." if not_sent is None
+            else f"{kind.capitalize()} {number} to {to} is not sent: {not_sent}.")
+    return Result(text, {"number": number, "to": to})
+
+
+def _not_sent_row(sh: Shown, ctx: Ctx, smtp_ok: bool, sender: outbox.SenderSnapshot | None) -> None:
+    """The card's row for a mail these books will store as not sent."""
+    if outbox.never_sent(ctx.conn, sender if smtp_ok else None):
+        sh.line("Note", "This mail will not be sent: these books have no email sender. "
+                        f"{outbox.way_to_email(ctx.conn, 'email it again')}.")
 
 
 def commit_email(ctx: Ctx, inp: EmailInvoice, key: str) -> Result:
@@ -252,9 +264,10 @@ def commit_email(ctx: Ctx, inp: EmailInvoice, key: str) -> Result:
     parts = at.snapshot_attachments(ctx.extra.get("sales_email_files") or ()) if inp.attach_files else ()
     if plan.pdf is not None:
         parts = (*parts, _store_pdf(ctx, plan.pdf, "sales_invoice", plan.invoice["id"]))
-    outbox.enqueue(ctx, "send_message", plan.customer["email"], subject, body, key, sender=use_sender,
-                   attachments=parts)
-    return _email_result(plan.invoice["number"], plan.customer["email"])
+    oid = outbox.enqueue(ctx, "send_message", plan.customer["email"], subject, body, key, sender=use_sender,
+                         attachments=parts)
+    return _mail_result("invoice", plan.invoice["number"], plan.customer["email"],
+                        outbox.not_sent_reason(ctx.conn, oid))
 
 
 def email_by_key(ctx: Ctx, key: str) -> Result | None:
@@ -265,7 +278,8 @@ def email_by_key(ctx: Ctx, key: str) -> Result | None:
         return None
     row = dict(row)
     head, _, _ = row["subject"].partition(" from ")
-    return _email_result(head.removeprefix("Invoice "), row["recipient"])
+    return _mail_result("invoice", head.removeprefix("Invoice "), row["recipient"],
+                        outbox.not_sent_reason(ctx.conn, row["id"]))
 
 
 CONTRACT = WriteContract(
@@ -375,6 +389,7 @@ def preview_estimate(ctx: Ctx, inp: EmailEstimate) -> Preview:
             _left_out_row(sh, left_out, sum(f["size"] for f in left_out), "quote")
     if plan.pdf is not None:
         _pdf_row(sh, plan.pdf)
+    _not_sent_row(sh, ctx, plan.smtp_ok, plan.sender)
     sh.book("Nothing is posted.")
     sh.title("Email a quote")
     # Approval recomputes this preview under its locks and compares the card
@@ -412,10 +427,6 @@ def read_set_estimate(ctx: Ctx, inp: EmailEstimate) -> list[tuple[str, str]]:
     return rows
 
 
-def _estimate_result(number: str, to: str) -> Result:
-    return Result(f"Queued quote {number} to {to}.", {"number": number, "to": to})
-
-
 def commit_estimate(ctx: Ctx, inp: EmailEstimate, key: str) -> Result:
     plan = _plan_estimate(ctx, inp.estimate, inp.attach_files, inp.attach_pdf)
     approved = ctx.extra["sales_email_estimate"]
@@ -439,9 +450,10 @@ def commit_estimate(ctx: Ctx, inp: EmailEstimate, key: str) -> Result:
     parts = at.snapshot_attachments(ctx.extra.get("sales_estimate_files") or ()) if inp.attach_files else ()
     if plan.pdf is not None:
         parts = (*parts, _store_pdf(ctx, plan.pdf, "sales_estimate", plan.quote["id"]))
-    outbox.enqueue(ctx, "send_message", plan.customer["email"], subject, body, key, sender=use_sender,
-                   attachments=parts)
-    return _estimate_result(plan.quote["number"], plan.customer["email"])
+    oid = outbox.enqueue(ctx, "send_message", plan.customer["email"], subject, body, key, sender=use_sender,
+                         attachments=parts)
+    return _mail_result("quote", plan.quote["number"], plan.customer["email"],
+                        outbox.not_sent_reason(ctx.conn, oid))
 
 
 def estimate_by_key(ctx: Ctx, key: str) -> Result | None:
@@ -452,7 +464,8 @@ def estimate_by_key(ctx: Ctx, key: str) -> Result | None:
         return None
     row = dict(row)
     head, _, _ = row["subject"].partition(" from ")
-    return _estimate_result(head.removeprefix("Quote "), row["recipient"])
+    return _mail_result("quote", head.removeprefix("Quote "), row["recipient"],
+                        outbox.not_sent_reason(ctx.conn, row["id"]))
 
 
 ESTIMATE_CONTRACT = WriteContract(

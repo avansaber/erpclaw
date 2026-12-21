@@ -17,7 +17,7 @@ import pytest
 from alembic import command
 from sqlalchemy import inspect, select
 
-from approved import (_cleanup_modules, engine_url, install_row, loading, plant_approval, plant_folder,
+from approved import (_cleanup_modules, assert_left_out, engine_url, install_row, loading, plant_approval, plant_folder,
                     plant_verified, revoke, revoke_key)
 from erpclaw_core import books_update, models as m, plugins, restore_upgrade
 from erpclaw_core.app_signature import signature_id
@@ -72,15 +72,12 @@ def test_an_approved_folder_loads_after_its_check(engine, tmp_path, monkeypatch)
 
 
 def test_a_byte_changed_after_approval_is_refused_before_import(engine, tmp_path, monkeypatch):
-    """One changed byte breaks the files digest; the refusal names the app and
-    its module never enters sys.modules."""
+    """One changed byte breaks the files digest; the app is left out with what
+    failed and its module never enters sys.modules."""
     root, folder, fields, _private, _s, _sig = plant_folder(tmp_path, monkeypatch)
     plant_approval(engine, fields)
     (folder / NAME / "tips.py").write_bytes((folder / NAME / "tips.py").read_bytes() + b"\n")
-    with pytest.raises(PluginRefused, match=NAME):
-        with loading(monkeypatch, root, engine_url(engine)):
-            pass
-    assert NAME not in sys.modules
+    assert_left_out(monkeypatch, root, engine_url(engine), "do not match the digest")
 
 
 def test_a_folder_without_its_row_never_loads(engine, tmp_path, monkeypatch, other_database):
@@ -99,7 +96,7 @@ def test_a_folder_without_its_row_never_loads(engine, tmp_path, monkeypatch, oth
 
 def test_a_file_in_a_second_package_changes_the_digest(engine, tmp_path, monkeypatch):
     """A file added beside the approved package changes the whole-folder
-    digest, and the app is refused before import."""
+    digest, and the app is left out before import."""
     from erpclaw_core.admission import files_digest
 
     root, folder, fields, _private, _s, _sig = plant_folder(tmp_path, monkeypatch)
@@ -109,21 +106,17 @@ def test_a_file_in_a_second_package_changes_the_digest(engine, tmp_path, monkeyp
     extra.mkdir()
     (extra / "__init__.py").write_bytes(b"")
     assert files_digest(folder) != before
-    with pytest.raises(PluginRefused, match=NAME):
-        with loading(monkeypatch, root, engine_url(engine)):
-            pass
-    assert NAME not in sys.modules
+    assert_left_out(monkeypatch, root, engine_url(engine), "do not match the digest")
 
 
 def test_a_folder_with_a_bundled_name_or_our_publisher_is_refused_before_import(
         engine, tmp_path, monkeypatch, other_database):
-    """Both claims refuse before import: the entry point stays unloaded."""
-    root, _folder, fields, _p, _s, _sig = plant_folder(tmp_path, monkeypatch, entry_name="sales")
+    """Both claims are refused before import: the entry point stays unloaded."""
+    root, folder, fields, _p, _s, _sig = plant_folder(tmp_path, monkeypatch, entry_name="sales")
     plant_approval(engine, fields)
-    with pytest.raises(PluginRefused, match="sales"):
-        with loading(monkeypatch, root, engine_url(engine)):
-            pass
-    assert NAME not in sys.modules
+    with loading(monkeypatch, root, engine_url(engine)) as registry:
+        assert registry.plugins["sales"].artifact_digest != fields["files_digest"]  # the bundled one
+        assert str(folder.resolve()) not in sys.path and NAME not in sys.modules
 
     def our_publisher(members):
         key = f"{NAME}/__init__.py"
@@ -138,9 +131,7 @@ def test_a_folder_with_a_bundled_name_or_our_publisher_is_refused_before_import(
     try:
         create_own_books(fresh)
         plant_approval(fresh, fields)
-        with pytest.raises(PluginRefused, match=NAME):
-            with loading(monkeypatch, root, engine_url(fresh)):
-                pass
+        assert_left_out(monkeypatch, root, engine_url(fresh), "claims our publisher")
     finally:
         fresh.dispose()
     assert NAME not in sys.modules
@@ -472,16 +463,16 @@ def test_a_folder_claiming_our_publisher_in_another_spelling_is_refused_before_i
         monkeypatch.setattr(plugins, "_revoked_apps", {}, raising=False)
         monkeypatch.setattr(plugins, "_process_approvals", (), raising=False)
         monkeypatch.setattr(plugins, "_process_marked", False, raising=False)
-        with pytest.raises(PluginRefused, match=NAME):
-            plugins.load_plugins()
+        assert NAME not in plugins.load_plugins().plugins
         assert NAME not in sys.modules
+        assert "publisher" in plugins._failed_apps[(NAME, VERSION)]
         with engine.begin() as conn:
             conn.execute(m.app_approval.delete())
         _cleanup_modules(root.resolve())
 
 
 def test_a_folder_claiming_a_bundled_distribution_is_refused_before_import(engine, tmp_path, monkeypatch):
-    """An approved folder whose distribution is bundled refuses before import,
+    """An approved folder whose distribution is bundled is refused before import,
     even though its files and statement match its approval row."""
     from erpclaw_core.admission import files_digest
 
@@ -506,10 +497,7 @@ def test_a_folder_claiming_a_bundled_distribution_is_refused_before_import(engin
                                 manifest_digest=MANIFEST_DIGEST, files_digest=digest,
                                 signature_id=signature_id(signature), approver="Test Owner",
                                 approved_at=datetime.now(timezone.utc), card_key=str(uuid.uuid4())))
-    with pytest.raises(PluginRefused, match=NAME):
-        with loading(monkeypatch, root, engine_url(engine)):
-            pass
-    assert NAME not in sys.modules
+    assert_left_out(monkeypatch, root, engine_url(engine), "claims a bundled distribution")
 
 
 def test_a_fresh_approval_for_changed_files_appends(engine):

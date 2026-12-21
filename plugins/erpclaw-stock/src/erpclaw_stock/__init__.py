@@ -79,6 +79,24 @@ class StockItemsOut(ServiceModel):
     items: list[str]
 
 
+class EntryMarksIn(ServiceModel):
+    entry_ids: list[str]
+
+
+class EntryMarks(Omitting):
+    """The lot and the serial one stock entry moved, by number and by id; each left out when it has none."""
+
+    entry: str
+    lot: str | None = None
+    serial: str | None = None
+    lot_id: str | None = None
+    serial_id: str | None = None
+
+
+class EntryMarksOut(ServiceModel):
+    entries: list[EntryMarks]
+
+
 class ChooseIn(ServiceModel):
     item: str
     qty: str
@@ -334,6 +352,10 @@ def stock_on_hand(ctx, inp: ItemIn) -> dict:
     return service.stock_on_hand(ctx, inp.item, inp.warehouse)
 
 
+def entry_marks(ctx, inp: EntryMarksIn) -> dict:
+    return {"entries": service.entry_marks(ctx, inp.entry_ids)}
+
+
 def choose_warehouse(ctx, inp: ChooseIn) -> dict:
     refuse_unfilled(inp.model_dump(), ())
     return {k: v for k, v in service.choose_warehouse(ctx, inp.item, inp.qty, inp.warehouse,
@@ -485,6 +507,7 @@ _BASE_SERVICES = [
     Service("make_opening_stock", "write", OpeningFileInput, OpeningFileOutput, make_opening_stock_fn),
     Service("stock_on_hand", "read", ItemIn, OnHandOut, stock_on_hand),
     Service("stock_items", "read", NoInput, StockItemsOut, stock_items),
+    Service("entry_marks", "read", EntryMarksIn, EntryMarksOut, entry_marks),
     Service("choose_warehouse", "read", ChooseIn, ChooseOut, choose_warehouse),
     Service("preview_issue", "read", IssueIn, PreviewIssueOut, preview_issue),
     Service("issue", "write", IssueIn, IssueOut, issue),

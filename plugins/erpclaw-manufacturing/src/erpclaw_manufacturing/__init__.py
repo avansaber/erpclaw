@@ -20,7 +20,7 @@ CONTRACTS = [CONTRACT, *with_operations(KIT_CONTRACTS), *WORK_ORDER_CONTRACTS, *
              *OPERATION_CONTRACTS, *PLANNING_CONTRACTS, *TIME_LOG_CONTRACTS]
 SERVICES = [numbers.SERVICE, traveler.SERVICE, planning.SERVICE, quality_work_order_read.SERVICE]
 REPORTS = open_orders.REPORTS
-USES = ["stock.stock_on_hand", "stock.consume", "stock.preview_consume", "stock.receive_at_value",
+USES = ["stock.stock_on_hand", "stock.entry_marks", "stock.consume", "stock.preview_consume", "stock.receive_at_value",
         "stock.preview_receive_at_value", "stock.reverse_consumed", "stock.preview_reverse_consumed",
         "stock.return_out", "stock.preview_return_out",
         # a named bin goes down (a component) or up (a kit, finished goods) with its entry, through the bin move

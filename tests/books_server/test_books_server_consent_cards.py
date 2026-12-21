@@ -27,7 +27,7 @@ from erpclaw_core.hosted_consent import (TEXT, consent_matches_route, live_conse
                                           route_for_request, route_is_unknown)
 from erpclaw_core.plugins import REGISTRY
 from test_books_server_helpers import build_open, conv_id, meta, tool_payload
-from test_books_server_route_consent import (_call, _company_id, _route_meta,
+from test_books_server_route_consent import (ADDRESS, _call, _company_id, _route_meta,
                                              _sign_in_owner, _unmark)
 
 MUSE_ROUTE = "muse/muse-spark-1.3"
@@ -190,9 +190,9 @@ def test_a_model_change_in_a_session_needs_the_new_routes_own_consent(real_books
             back = await _metric(client, "s-switch", ANTHROPIC_ROUTE)
             assert back["kind"] == "read", back
         with real_books.connect() as conn:
-            consent = live_consent(conn, _company_id(real_books), route_for_request("anthropic", "claude-sonnet-5-5"))
-            assert consent_matches_route(consent, route_for_request("anthropic", "claude-sonnet-5-5"))
-            assert not consent_matches_route(consent, route_for_request("openrouter", "qwen/qwen3.5-9b"))
+            consent = live_consent(conn, _company_id(real_books), route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS))
+            assert consent_matches_route(consent, route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS))
+            assert not consent_matches_route(consent, route_for_request("openrouter", "qwen/qwen3.5-9b", endpoint=ADDRESS))
 
     asyncio.run(scenario())
 

@@ -43,7 +43,8 @@ def test_consent_cards_carry_no_private_option(engine):
 
     for provider, model in (("muse", "muse-spark-1.3"), ("anthropic", "claude-sonnet-5-5"),
                             ("openrouter", "qwen/qwen3.5-9b")):
-        args = route_for_request(provider, model)
+        args = route_for_request(provider, model,
+                                 endpoint="api.meta.ai:443" if provider == "muse" else "models.example.test:443")
         card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], args).card
         assert "private option" not in json.dumps(card)
 

@@ -109,6 +109,19 @@ def test_patched_source_sends_provider_and_model_id(patched_tree):
     assert '"ai.opencode/sessionID"' in client
 
 
+def test_patched_source_sends_the_address_of_every_step_to_the_books_alone(patched_tree):
+    step = (patched_tree / "packages/core/src/session/runner/step.ts").read_text(encoding="utf-8")
+    # the step's model and its address are one value, made from the step alone
+    assert ("const step = { route: `${input.model.ref.providerID}/${input.model.ref.id}`, "
+            "address: modelAddress(request) }") in step
+    assert step.count("Effect.provideService(StepModel, step)") == 2  # a local step and every other one
+    index = (patched_tree / "packages/core/src/mcp/index.ts").read_text(encoding="utf-8")
+    assert "const route = step?.route ?? input.route" in index
+    assert 'server === "books" && step?.address' in index
+    client = (patched_tree / "packages/core/src/mcp/client.ts").read_text(encoding="utf-8")
+    assert '"erpclaw/endpoint": input.modelAddress' in client
+
+
 def test_patch_applies_after_the_other_patches(tmp_path, request):
     dst = tmp_path / "src"
     make_tree(dst, PIN)

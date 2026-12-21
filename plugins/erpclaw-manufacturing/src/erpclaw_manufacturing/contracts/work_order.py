@@ -34,15 +34,16 @@ from sqlalchemy import select
 from erpclaw_core import ledger, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
-from erpclaw_core.db import metadata
+from erpclaw_core.dates import display_day
 from erpclaw_core.money import fmt_qty, quantize
 from erpclaw_core.numbering import next_number
+from erpclaw_core.outcomes import committed_result
 
 from erpclaw_manufacturing import tables as t
 from erpclaw_manufacturing.contracts.bom import (item_id, latest_revision, revision_lines, say as bom_say,
                                                  warehouse_id)
-from erpclaw_manufacturing.contracts.kit import (KitPart, _book, _committed, _day, _in_unit, _item, _lines, _rows,
-                                                 _stock, _token, _warehouse_row)
+from erpclaw_manufacturing.contracts.kit import (KitPart, _book, _in_unit, _item, _lines, _rows, _stock, _token,
+                                                 _warehouse_row)
 from erpclaw_manufacturing.operation_cost import (Frozen, Logged, Share, absorb, freeze, frozen, give_back, log_totals,
                                                   money, share_lines, shares, time_logs, to_freeze)
 from erpclaw_manufacturing.work_order_cost import (ZERO, Progress, component_need, consumed_cost, finished_value,
@@ -335,7 +336,7 @@ def preview_create(ctx: Ctx, inp: CreateWorkOrder) -> Preview:
     plan = plan_create(ctx, inp)
     sh = Shown(ctx.currency)
     sh.title(say("create_title"))
-    sh.line(say("date"), _day(plan.date))
+    sh.line(say("date"), display_day(plan.date))
     sh.line(say("finished"), say("makes", qty=fmt_qty(plan.qty), unit=plan.item["unit"], item=plan.item["name"],
                                  warehouse=plan.warehouse["name"]))
     sh.line(say("bom"), say("by_hand") if plan.rev is None else say("revision", rev_no=plan.rev["rev_no"]))
@@ -366,7 +367,7 @@ def commit_create(ctx: Ctx, inp: CreateWorkOrder, key: str) -> Result:
             qty=per))
     bom = say("by_hand") if plan.rev is None else say("revision", rev_no=plan.rev["rev_no"])
     return Result(say("made", number=number, qty=fmt_qty(plan.qty), unit=plan.item["unit"], item=plan.item["name"],
-                      warehouse=plan.warehouse["name"], bom=bom, day=_day(plan.date)),
+                      warehouse=plan.warehouse["name"], bom=bom, day=display_day(plan.date)),
                   {"number": number, "order_id": order_id, "item": plan.item["name"],
                    "warehouse": plan.warehouse["name"], "quantity": fmt_qty(plan.qty),
                    "rev_no": None if plan.rev is None else plan.rev["rev_no"], "status": "draft",
@@ -582,7 +583,7 @@ def preview_complete(ctx: Ctx, inp: CompleteWorkOrder) -> Preview:
     unit = plan.order.item["unit"]
     sh = Shown(ctx.currency)
     sh.title(say("complete_title"))
-    sh.line(say("date"), _day(plan.date))
+    sh.line(say("date"), display_day(plan.date))
     sh.line(say("order"), plan.order.makes())
     sh.line(say("good"), say("units", qty=fmt_qty(plan.good), unit=unit))
     if plan.scrapped:
@@ -621,16 +622,6 @@ def read_set_complete(ctx: Ctx, inp: CompleteWorkOrder) -> list[tuple[str, str]]
     return plan_complete(ctx, inp).read_set
 
 
-def _receipt_tracking(ctx: Ctx, entry_ids: list[str]) -> tuple[str | None, str | None]:
-    entry, lot, serial = (metadata.tables[name] for name in ("stock_ledger_entry", "stock_lot", "stock_serial"))
-    # A completion takes a single lot and at most one serial, so its receipt has one stock entry.
-    marks = ctx.conn.execute(select(lot.c.number, serial.c.number).select_from(entry)
-        .outerjoin(lot, (lot.c.company_id == entry.c.company_id) & (lot.c.id == entry.c.lot_id))
-        .outerjoin(serial, (serial.c.company_id == entry.c.company_id) & (serial.c.id == entry.c.serial_id))
-        .where(entry.c.company_id == ctx.company_id, entry.c.id.in_(entry_ids))).one()
-    return marks[0], marks[1]
-
-
 def commit_complete(ctx: Ctx, inp: CompleteWorkOrder, key: str) -> Result:
     plan = plan_complete(ctx, inp)
     order = plan.order
@@ -649,15 +640,14 @@ def commit_complete(ctx: Ctx, inp: CompleteWorkOrder, key: str) -> Result:
     components = [{"item": part.item["id"], "qty": fmt_qty(part.qty), "cost": format(cost, "f"),
                    "lot": part.consume["lot"]} for part, cost in zip(plan.parts, costs)]
     n = len(plan.done.completions) + 1
-    lot, serial = _receipt_tracking(ctx, got["entry_ids"])
-    receipt = metadata.tables["stock_ledger_entry"]
-    lot_id, serial_id = ctx.conn.execute(select(receipt.c.lot_id, receipt.c.serial_id).where(
-        receipt.c.company_id == ctx.company_id, receipt.c.id.in_(got["entry_ids"]))).one()
+    # A completion takes a single lot and at most one serial, so its receipt has one stock entry.
+    [marks] = _stock(ctx, "entry_marks", {"entry_ids": got["entry_ids"]})["entries"]
+    lot, serial = marks.get("lot"), marks.get("serial")
     ctx.conn.execute(t.work_order_completion.insert().values(
         id=voucher, company_id=ctx.company_id, order_id=order.row["id"], completion_no=n, good=fmt_qty(plan.good),
         scrapped=fmt_qty(plan.scrapped), value=format(total, "f"),
         posting_id=None if posted is None else posted.posting_id, finished_line_no=got["line_no"],
-        lot=lot, serial=serial, lot_id=lot_id, serial_id=serial_id,
+        lot=lot, serial=serial, lot_id=marks.get("lot_id"), serial_id=marks.get("serial_id"),
         components=json.dumps(components, sort_keys=True), posting_date=plan.date, created_at=now()))
     unit = order.item["unit"]
     sh = Shown(ctx.currency)
@@ -672,7 +662,7 @@ def commit_complete(ctx: Ctx, inp: CompleteWorkOrder, key: str) -> Result:
         data["operations"] = [{"operation": op.operation, "account": op.account, "share": money(share.cost, ctx.currency)}
                               for op, share in zip(plan.operations, plan.shares)]
     return Result(say("done", good=fmt_qty(plan.good), unit=unit, item=order.item["name"], number=order.number,
-                      value=value, currency=ctx.currency, scrap=scrap, day=_day(plan.date)),
+                      value=value, currency=ctx.currency, scrap=scrap, day=display_day(plan.date)),
                   data, [value], sh.amounts)
 
 
@@ -789,12 +779,12 @@ def preview_cancel(ctx: Ctx, inp: CancelWorkOrder) -> Preview:
     if not plan.undo:
         sh.book(say("cancel_nothing"))
     else:
-        sh.line(say("reversal_date"), _day(plan.date))
+        sh.line(say("reversal_date"), display_day(plan.date))
         for u in plan.undo:
             c = u.completion
             sh.line(say("completion", n=c["completion_no"]), say(
                 "completion_value", qty=c["good"], unit=order.item["unit"], item=order.item["name"],
-                value=sh.amount(Decimal(c["value"])), currency=ctx.currency, day=_day(c["posting_date"])))
+                value=sh.amount(Decimal(c["value"])), currency=ctx.currency, day=display_day(c["posting_date"])))
         _rows(sh, plan.bin_rows)
         sh.line(say("reversed"), say("reversed_value", value=sh.amount(plan.value), currency=ctx.currency))
         posting = [ln for u in plan.undo for ln in u.posting]
@@ -832,7 +822,7 @@ def commit_cancel(ctx: Ctx, inp: CancelWorkOrder, key: str) -> Result:
     count = len(plan.undo)
     return Result(say("cancelled_done", number=order.number, count=count,
                       word="completion" if count == 1 else "completions", value=value, currency=ctx.currency,
-                      day=_day(plan.date)), {**data, "posting_date": plan.date.isoformat()}, [value], sh.amounts)
+                      day=display_day(plan.date)), {**data, "posting_date": plan.date.isoformat()}, [value], sh.amounts)
 
 
 # ---------------------------------------------------------------- the contracts
@@ -841,32 +831,32 @@ CREATE_CONTRACT = WriteContract(
     CREATE, "manufacturing", "write",
     "Make a work order for finished goods, from a bill of materials revision or from components given by hand.",
     CreateWorkOrder, preview=preview_create, commit=commit_create,
-    find_by_operation_key=lambda ctx, key: _committed(ctx, key, CREATE), read_set=read_set_create,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=CREATE), read_set=read_set_create,
     moves_money=False, policy_class="ask")
 RELEASE_CONTRACT = WriteContract(
     RELEASE, "manufacturing", "write",
     "Release a work order, so it can be completed: what each finished unit consumes is then final.",
     ReleaseWorkOrder, preview=preview_release, commit=commit_release,
-    find_by_operation_key=lambda ctx, key: _committed(ctx, key, RELEASE), read_set=read_set_release,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=RELEASE), read_set=read_set_release,
     moves_money=False, no_date_reason={"en": NO_DATE["release"]}, policy_class="ask")
 COMPLETE_CONTRACT = WriteContract(
     COMPLETE, "manufacturing", "write",
     "Complete good finished units of a released work order, with any scrapped, consuming their components at "
     "book cost.",
     CompleteWorkOrder, preview=preview_complete, commit=commit_complete,
-    find_by_operation_key=lambda ctx, key: _committed(ctx, key, COMPLETE), read_set=read_set_complete,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=COMPLETE), read_set=read_set_complete,
     amounts=("value",), moves_money=True, policy_class="routine")
 CLOSE_CONTRACT = WriteContract(
     CLOSE, "manufacturing", "write",
     "Close a released work order, even short of its quantity; nothing more is completed or posted.",
     CloseWorkOrder, preview=preview_close, commit=commit_close,
-    find_by_operation_key=lambda ctx, key: _committed(ctx, key, CLOSE), read_set=read_set_close,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=CLOSE), read_set=read_set_close,
     moves_money=False, no_date_reason={"en": NO_DATE["close"]}, policy_class="ask")
 CANCEL_CONTRACT = WriteContract(
     CANCEL, "manufacturing", "write",
     "Cancel a work order: every completion is reversed, newest first, stock and ledger together.",
     CancelWorkOrder, preview=preview_cancel, commit=commit_cancel,
-    find_by_operation_key=lambda ctx, key: _committed(ctx, key, CANCEL), read_set=read_set_cancel,
+    find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=CANCEL), read_set=read_set_cancel,
     amounts=("value",), moves_money=True, no_date_reason={"en": NO_DATE["cancel"]}, policy_class="ask")
 
 CONTRACTS = [CREATE_CONTRACT, RELEASE_CONTRACT, COMPLETE_CONTRACT, CLOSE_CONTRACT, CANCEL_CONTRACT]

@@ -2,7 +2,7 @@
 from datetime import date
 from typing import Annotated
 
-from pydantic import BeforeValidator, Field, TypeAdapter, model_validator
+from pydantic import BeforeValidator, Field, model_validator
 from sqlalchemy import select
 
 from erpclaw_core.common import Ctx, Refusal, new_id, now
@@ -47,7 +47,8 @@ class AddSchedule(RecordInput):
 
 class ChangeSchedule(RecordInput):
     schedule: Number = Field(description="The preventive schedule's MPS number.")
-    title: Name | None = None
+    # A factory default puts no "default" into the tool schema, so the model is offered the name alone.
+    title: Name | None = Field(default_factory=lambda: None)
     interval_days: Interval | None = None
     next_due: date | None = None
     note: Note | None = Field(default=None, description="The new note, or empty to clear it.")
@@ -62,12 +63,6 @@ class ChangeSchedule(RecordInput):
 
 class ListSchedules(Input):
     pass
-
-
-def _schedule_tool_schema(schema: dict) -> dict:
-    # The shared formatter strips schema titles before the app's hook runs.
-    schema["properties"]["title"] = TypeAdapter(Name).json_schema()
-    return schema
 
 
 def _view(row: dict) -> dict:
@@ -182,14 +177,13 @@ def _run_list(ctx: Ctx, inp: ListSchedules) -> Result:
 CONTRACTS = [
     WriteContract(ADD, "maintenance", "write", "Save a preventive schedule for equipment with an interval in days "
                   "and a next due date.", AddSchedule, preview=_preview_add, commit=_commit_add, read_set=_read_set_add,
-                  schema_hook=_schedule_tool_schema,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=ADD),
                   policy_class="ask", moves_money=False, no_date_reason=NO_DATE),
     Contract("list_preventive_schedules", "maintenance", "read", "List preventive schedules with dates and status.",
              ListSchedules, run=_run_list),
     WriteContract(CHANGE, "maintenance", "write", "Change a preventive schedule by MPS number, including its due "
                   "date, interval and whether it is active.", ChangeSchedule, preview=_preview_change,
-                  commit=_commit_change, read_set=_read_set_change, schema_hook=_schedule_tool_schema,
+                  commit=_commit_change, read_set=_read_set_change,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=CHANGE),
                   policy_class="ask", moves_money=False, no_date_reason=NO_DATE),
 ]

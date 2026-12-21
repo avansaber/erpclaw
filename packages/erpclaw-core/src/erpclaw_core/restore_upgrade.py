@@ -46,8 +46,8 @@ from sqlalchemy.pool import NullPool, StaticPool
 
 from . import files as files_mod
 from .backup import (FORMAT, SQLITE_RESTORE_MESSAGE, VERSION_TABLE, BackupRefused, NewPostgresDatabase, NewSqliteFile,
-                     _decode, _digest, _dump, _integrity, _PostgresStage, _matches_restored_consent, _q,
-                     _require_identity, _require_mark, _rows, _sha, _versions, currency_rows_differ_by_book,
+                     _backup_approvals, _decode, _digest, _dump, _integrity, _PostgresStage, _matches_restored_consent, _q,
+                     _refuse_left_out, _require_identity, _require_mark, _rows, _sha, _versions, currency_rows_differ_by_book,
                      drop_trial_role, trial_role)
 from .db import metadata
 from .backup_reflect import Reflected, Revisions, chains, classify, dump, key_order, reflect, restore_order
@@ -198,6 +198,7 @@ def accept(manifest: dict, files: dict[str, list[str]]) -> Revisions:
     rows = _versions(files[VERSION_TABLE])
     if manifest.get("core_revision") not in core_chain:
         raise BackupRefused(NEWER)
+    _refuse_left_out(_rows(files.get("plugin_install", [])), files)  # first: it names what failed
     sv = manifest.get("schema_version")
     if sv is not None:  # acceptance reads the books' schema version, never the program that wrote the backup
         if not isinstance(sv, dict) or not isinstance(sv.get("plugins"), dict):
@@ -370,7 +371,7 @@ def _refresh_install_records(conn: Connection, *, trial: bool = False) -> None:
 
 
 def _missing_branches(conn: Connection, *, candidate: str | None = None) -> list[str]:
-    """Loaded plugins the restored books never recorded, in dependency order, by the update's one rule.
+    """Loaded plugins the restored books never recorded, in migration order, by the update's one rule.
 
     Empty rows (no company setup yet) give no missing plugins: the setup installs them later as in a fresh
     install. A real mail sender stays unrecorded, as after an update. A trial names its `candidate`: that app is
@@ -379,7 +380,7 @@ def _missing_branches(conn: Connection, *, candidate: str | None = None) -> list
     """
     from . import admission, models as m
     from .books_update import _missing_plugins
-    from .plugins import REGISTRY, _remember_approvals
+    from .plugins import REGISTRY, _remember_approvals, migration_order
 
     rows = {r["name"]: dict(r) for r in conn.execute(select(m.plugin_install)).mappings()}
     # The restored books' own approvals, read on the staged connection: an
@@ -394,7 +395,7 @@ def _missing_branches(conn: Connection, *, candidate: str | None = None) -> list
         if name != "core" and name not in rows:
             wanted.add(name)
         todo.extend(REGISTRY.plugins[name].manifest.depends)
-    return [n for n in REGISTRY.order if n in wanted]
+    return migration_order(wanted)
 
 
 def _install_missing(conn: Connection, missing: list[str], *, trial: bool = False) -> None:
@@ -408,7 +409,7 @@ def _install_missing(conn: Connection, missing: list[str], *, trial: bool = Fals
 
     approvals = admission.read_approvals(conn)
     marked = admission.books_marked(conn)
-    for name in missing:  # in dependency order, as new books record them: branch, then off
+    for name in missing:  # in migration order: branch, then its record, switched off
         p = REGISTRY.plugins[name]
         if p.manifest.publisher != PUBLISHER and not trial:
             if _usable_approval(p, approvals, marked) is None:
@@ -419,10 +420,22 @@ def _install_missing(conn: Connection, missing: list[str], *, trial: bool = Fals
         record_disabled(conn, p)
 
 
+def _schema_at(conn: Connection, recorded: Revisions) -> None:
+    """The schema at the recorded revisions: core's, then each app's, in migration order, since an app's table may
+    hold a key into another app's."""
+    from .plugins import migration_order
+
+    upgrade(conn, recorded.core)
+    for name in migration_order(recorded.plugins):
+        upgrade(conn, recorded.plugins[name])
+
+
 def _migrate(conn: Connection, recorded: Revisions) -> Revisions:
+    from .plugins import migration_order
+
     try:
         upgrade(conn)  # core to this installation's head
-        for name in sorted(recorded.plugins):
+        for name in migration_order(recorded.plugins):
             upgrade(conn, f"{name}@head")  # each plugin branch the books hold
     except DBAPIError:
         # In particular, core's ledger-format boundary deliberately refuses populated pre-format-2 books.
@@ -450,18 +463,14 @@ def _migrated_with_missing(conn: Connection, recorded: Revisions, missing: list[
 
 
 def _run_restore_backfills(conn: Connection, recorded: Revisions, migrated: Revisions) -> None:
-    """The registered Python backfills for the revisions this restore applied, in chain order.
+    """The registered Python backfills for the revisions this restore applied: core's, then each app's, each
+    chain oldest first.
 
     The registry ships empty, so this runs nothing until an entry is registered for an applied revision.
     """
     from . import backfills as backfills_mod
 
-    applied = _applied_revisions(recorded, migrated)
-    core_chain, plugin_chains = chains()
-    ordered = [revision for revision in core_chain if revision in applied]
-    for chain in plugin_chains.values():
-        ordered += [revision for revision in chain if revision in applied]
-    run = [revision for revision in ordered if revision in backfills_mod.REGISTRY]
+    run = backfills_mod.in_run_order(_applied_revisions(recorded, migrated))
     if run:
         backfills_mod.run_backfills(conn, run)
 
@@ -514,11 +523,11 @@ def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> Upgrad
     # process that already loaded its registry that first load returns at
     # once, so the recorded apps are matched against the same rows again before
     # anything is staged; an app this process did not load refuses at accept().
-    backup_approvals = tuple(admission.approval_from_row(dict(row))
-                             for row in _rows(files.get("app_approval", [])))
+    backup_approvals = _backup_approvals(files)
     backup_marks = {row.get("mark") for row in _rows(files.get("erpclaw_books", []))}
     backup_marked = DEMO_MARK in backup_marks or EVAL_MARK in backup_marks
-    admission.set_books_approvals(backup_approvals, backup_marked)
+    backup_versions = {row["name"]: row["version"] for row in _rows(files.get("plugin_install", []))}
+    admission.set_books_approvals(backup_approvals, backup_marked, backup_versions)
     try:
         load_plugins()
     finally:
@@ -541,9 +550,7 @@ def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> Upgrad
         engine = stage.engine()
         with engine.connect() as conn:
             stage.begin(conn)  # 1. the schema at the recorded revisions and the rows, in one transaction
-            upgrade(conn, recorded.core)
-            for rev in sorted(recorded.plugins.values()):
-                upgrade(conn, rev)
+            _schema_at(conn, recorded)
             books = reflect(conn)
             if books.revisions != recorded:
                 raise BackupRefused("the new database is not at the backup's recorded revisions")
@@ -907,9 +914,7 @@ def trial(path: Path, target: NewPostgresDatabase | OpenCopy, *, candidate, time
                 within()
                 report("loading the backup into the copy")
                 stage.begin(conn)  # the schema at the recorded revisions and the rows, in one transaction
-                upgrade(conn, recorded.core)
-                for rev in sorted(recorded.plugins.values()):
-                    upgrade(conn, rev)
+                _schema_at(conn, recorded)
                 books = reflect(conn)
                 if books.revisions != recorded:
                     raise BackupRefused("the new database is not at the backup's recorded revisions")

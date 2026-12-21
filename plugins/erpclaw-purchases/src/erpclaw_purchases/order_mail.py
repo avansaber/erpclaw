@@ -5,7 +5,8 @@ approves the exact message on a card; on approval the message queues in
 the outbox with the order's PDF. The PDF is rendered once through the
 hub in the plan and those exact bytes are stored at the commit, so the
 mail binds the PDF's sha256. The first send stamps the order and moves
-it to sent; a later mail queues another message and moves nothing.
+it to sent; a later mail queues another message and moves nothing. A mail
+these books can never send stamps and moves nothing.
 Nothing is posted.
 """
 from __future__ import annotations
@@ -179,7 +180,11 @@ def preview_email_order(ctx: Ctx, inp: EmailPurchaseOrder) -> Preview:
     order_email(supplier, order, plan.priced, ctx, shown=sh)
     if plan.pdf is not None:
         _pdf_row(sh, plan.pdf)
-    if order["sent_at"] is None:
+    if outbox.never_sent(ctx.conn, plan.sender if plan.smtp_ok else None):
+        unmarked = " The order is not marked sent." if order["sent_at"] is None else ""
+        sh.line("Note", "This mail will not be sent: these books have no email sender. "
+                        f"{outbox.way_to_email(ctx.conn, 'email it again')}.{unmarked}")
+    elif order["sent_at"] is None:
         sh.line("Note", "This first send moves the order to sent.")
     sh.book("Nothing is posted.")
     sh.title("Email a purchase order")
@@ -213,8 +218,11 @@ def read_set_email_order(ctx: Ctx, inp: EmailPurchaseOrder) -> list[tuple[str, s
     return rows
 
 
-def _email_result(number: str, to: str) -> Result:
-    return Result(f"Queued purchase order {number} to {to}.", {"number": number, "to": to})
+def _email_result(number: str, to: str, not_sent: str | None) -> Result:
+    """The answer for the mail: queued, or not sent with the reason and the way out."""
+    text = (f"Queued purchase order {number} to {to}." if not_sent is None
+            else f"Purchase order {number} to {to} is not sent: {not_sent}.")
+    return Result(text, {"number": number, "to": to})
 
 
 def commit_email_order(ctx: Ctx, inp: EmailPurchaseOrder, key: str) -> Result:
@@ -238,14 +246,16 @@ def commit_email_order(ctx: Ctx, inp: EmailPurchaseOrder, key: str) -> Result:
     parts = ()
     if plan.pdf is not None:
         parts = (_store_pdf(ctx, plan.pdf, "purchase_order", plan.order["id"]),)
-    outbox.enqueue(ctx, "send_message", plan.supplier["email"], subject, body, key,
-                   sender=use_sender, attachments=parts)
-    if plan.order["sent_at"] is None:
+    oid = outbox.enqueue(ctx, "send_message", plan.supplier["email"], subject, body, key,
+                         sender=use_sender, attachments=parts)
+    # A mail these books can never send is stored as failed: it does not make the order sent.
+    not_sent = outbox.not_sent_reason(ctx.conn, oid)
+    if plan.order["sent_at"] is None and not_sent is None:
         ctx.conn.execute(update(order_tables.purchase_order).where(
             order_tables.purchase_order.c.company_id == ctx.company_id,
             order_tables.purchase_order.c.id == plan.order["id"]).values(sent_at=ctx.today))
         pg.recompute_status(ctx, {**plan.order, "sent_at": ctx.today})
-    return _email_result(plan.order["number"], plan.supplier["email"])
+    return _email_result(plan.order["number"], plan.supplier["email"], not_sent)
 
 
 def email_order_by_key(ctx: Ctx, key: str) -> Result | None:
@@ -256,7 +266,8 @@ def email_order_by_key(ctx: Ctx, key: str) -> Result | None:
         return None
     row = dict(row)
     head, _, _ = row["subject"].partition(" from ")
-    return _email_result(head.removeprefix("Purchase order "), row["recipient"])
+    return _email_result(head.removeprefix("Purchase order "), row["recipient"],
+                         outbox.not_sent_reason(ctx.conn, row["id"]))
 
 
 CONTRACT = WriteContract(

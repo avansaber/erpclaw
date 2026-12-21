@@ -1,5 +1,6 @@
 """Plan a staged shop row with the same service calls the approval will commit."""
 import json
+import re
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -14,6 +15,39 @@ from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 
 from .. import tables as t
+from ..fetch import HELD_FOR_REFUND, ORDER_UNREAD, order_hold, refund_hold
+
+# A card line and the message kept on a held row hold this many characters.
+MESSAGE_MAX = 500
+# Two or more document numbers in a row, such as FA-2026-00001, FA-2026-00002.
+NUMBER = r"[A-Za-z]+(?:-\w+)*-\d+"
+NUMBERS = re.compile(rf"{NUMBER}(?:, {NUMBER})+")
+
+
+def fitted(message):
+    """The reason for holding a row, cut to the length that is kept. It is shortened in steps, each only while it
+    is still too long, so that the document at its start and the way out at its end can be read."""
+    if len(message) <= MESSAGE_MAX:
+        return message
+    said = set()
+
+    def once(found):  # a list of numbers said before reads "them"
+        if found[0] in said:
+            return "them"
+        said.add(found[0])
+        return found[0]
+
+    def first(found):
+        names = found[0].split(", ")
+        return found[0] if len(names) <= 3 else f"{names[0]}, {names[1]} and {len(names) - 2} more"
+
+    message = NUMBERS.sub(once, message)
+    if len(message) > MESSAGE_MAX:
+        message = NUMBERS.sub(first, message)
+    if len(message) > MESSAGE_MAX:
+        half = (MESSAGE_MAX - len(" ... ")) // 2
+        message = f"{message[:half]} ... {message[-half:]}"
+    return message
 
 
 class SelectRows(Input):
@@ -36,7 +70,7 @@ class PlannedRow:
     message: str | None = None
 
     def hold(self, code, message):
-        self.reason, self.message = code, message
+        self.reason, self.message = code, fitted(message)
 
     def holding_changes(self):
         """Whether approving would change what the books keep about this held row."""
@@ -171,13 +205,23 @@ def unit_rate(ctx, line, base):
     return format(rate.normalize(), "f")
 
 
+def refund_read(ctx, host, order_id):
+    """Refuse an order with a listed refund that was not read: it must not post as if it had none."""
+    message = refund_hold(ctx, host, order_id)
+    if message:
+        raise Refusal(message, HELD_FOR_REFUND)
+
+
 def plan_order(ctx, settings, planned):
     row = planned.row
     data = row["details"]
+    if "unread" in data:
+        raise Refusal(order_hold(row["shop_id"], data["unread"]), ORDER_UNREAD)
     if data["status"] in ("cancelled", "failed", "trash"):
         raise Refusal(f"The shop shows this order as {data['status']}.", "shop_order_cancelled")
     if data["paid"] is None:
         raise Refusal("The shop has not confirmed payment for this order.")
+    refund_read(ctx, settings["host"], row["shop_id"])
     lines = []
     # WooCommerce's discount_total already includes discounts distributed over line totals.
     # The part carried by coupon lines belongs to the order. Other line discounts stay on their lines.
