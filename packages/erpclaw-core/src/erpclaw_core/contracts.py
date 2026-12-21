@@ -513,7 +513,8 @@ def no_date_reason_problem(contract: Contract) -> str | None:
 
 
 def _inline_refs(schema: dict) -> dict:
-    """Small models do better with flat schemas: inline $defs, drop titles."""
+    """Small models do better with flat schemas: inline $defs, drop title annotations. An input that is itself
+    named title stays: the keys under "properties" are input names, not annotations."""
     defs = schema.pop("$defs", {})
 
     def walk(node):
@@ -525,7 +526,8 @@ def _inline_refs(schema: dict) -> dict:
             for k, v in node.items():
                 if k == "title":
                     continue
-                out[k] = walk(v)
+                names = k == "properties" and isinstance(v, dict)  # a default or an example may hold anything there
+                out[k] = {name: walk(prop) for name, prop in v.items()} if names else walk(v)
             if "anyOf" in out:  # Optional[X] -> X, not required
                 non_null = [a for a in out["anyOf"] if a.get("type") != "null"]
                 if len(non_null) == 1:

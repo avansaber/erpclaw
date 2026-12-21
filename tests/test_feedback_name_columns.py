@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import inspect, select
+from sqlalchemy import Column, String, Table, inspect, select
 from sqlalchemy.engine import make_url
 
 from erpclaw_core import books_update, door, feedback, files, models as m, plugins
@@ -138,3 +140,53 @@ def test_the_loader_refuses_a_name_column_it_cannot_read(columns, words):
                              contracts=crm.contracts)
     with pytest.raises(PluginRefused, match=words):
         plugins._check_name_columns(planted)
+
+
+def _load_with_crm(monkeypatch, **changes):
+    """The engine's own load of every installed app, the crm entry point handing over its manifest with
+    `changes`."""
+    crm = REGISTRY.plugins["crm"]
+    planted = replace(crm, manifest=crm.manifest.model_copy(update=changes))
+    found = list(plugins.entry_points(group=plugins.GROUP))
+    assert [ep.name for ep in found].count("crm") == 1
+    eps = [SimpleNamespace(name=ep.name, dist=ep.dist, module=ep.module, load=lambda: planted)
+           if ep.name == "crm" else ep for ep in found]
+    monkeypatch.setattr(plugins, "REGISTRY", plugins.Registry())
+    monkeypatch.setattr(plugins, "_loaded", False)
+    monkeypatch.setattr(plugins, "entry_points", lambda group: eps)
+    return plugins.load_plugins()
+
+
+def test_the_load_of_the_apps_takes_a_name_column_it_can_read(monkeypatch):
+    plugins.load_plugins()
+    loaded = _load_with_crm(monkeypatch, name_columns=["crm_lead.name"])
+    assert loaded.plugins["crm"].manifest.name_columns == ["crm_lead.name"]
+
+
+@pytest.mark.parametrize("columns, words", [
+    (["party.name"], "is not a text column of its own company tables"),
+    (["crm_lead.created_on"], "is not a text column of its own company tables"),
+    (["crm_lead.name", "crm_lead.name"], "declares name column crm_lead.name twice"),
+])
+def test_the_load_of_the_apps_refuses_a_name_column_it_cannot_read(monkeypatch, columns, words):
+    plugins.load_plugins()
+    with pytest.raises(PluginRefused, match=words):
+        _load_with_crm(monkeypatch, name_columns=columns)
+
+
+@pytest.mark.parametrize("company, words", [
+    (False, "name column crm_planted.name is not a text column of its own company tables"),
+    # past the name column check: the load stops later, since no migration makes the planted table
+    (True, "owns table crm_planted, which none of its revisions creates"),
+], ids=["without_company_id", "with_company_id"])
+def test_the_load_refuses_a_name_column_of_an_owned_table_without_a_company_id(monkeypatch, company, words):
+    """The two planted tables differ in the company_id column alone."""
+    plugins.load_plugins()
+    owned = REGISTRY.plugins["crm"].manifest.owned_tables
+    table = Table("crm_planted", metadata, Column("id", String, primary_key=True), Column("name", String),
+                  *([Column("company_id", String)] if company else []), info={"owner": "crm"})
+    try:
+        with pytest.raises(PluginRefused, match=words):
+            _load_with_crm(monkeypatch, owned_tables=[*owned, table.name], name_columns=[f"{table.name}.name"])
+    finally:
+        metadata.remove(table)

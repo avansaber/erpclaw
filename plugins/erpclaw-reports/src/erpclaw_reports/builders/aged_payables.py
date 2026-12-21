@@ -136,13 +136,14 @@ def build(ctx: Ctx, inp) -> Result:
     # (supplier_bill:reversal); deliveries are reversed too.
     undone_bill = _undone(ctx, "supplier_bill", as_of)
     undone_delivery = _undone(ctx, "stock_goods_received", as_of)
-    opening_ids = [r["posting_id"] for r in found
-                   if r["source_type"] == "opening" and r["posting_id"] is not None]
     undone_opening: set[str] = set()
-    if opening_ids:
+    if any(r["source_type"] == "opening" for r in found):
+        # The opening items' postings by a subquery, not one parameter for each item.
+        opening_postings = select(sp.c.posting_id).where(sp.c.company_id == ctx.company_id,
+                                                         sp.c.source_type == "opening")
         undone_opening = set(ctx.conn.execute(select(m.posting.c.reverses_posting_id).where(
             m.posting.c.company_id == ctx.company_id,
-            m.posting.c.reverses_posting_id.in_(opening_ids),
+            m.posting.c.reverses_posting_id.in_(opening_postings),
             m.posting.c.posting_date <= as_of)).scalars())
     live_items = []
     for row in found:
@@ -175,13 +176,19 @@ def build(ctx: Ctx, inp) -> Result:
     payment_ids = list(ctx.conn.execute(pay_q).scalars())
     posted = _posted(ctx, "supplier_payment", as_of)
     undone = _undone(ctx, "supplier_payment", as_of)
-    live = [pid for pid in payment_ids if pid in posted and pid not in undone]
+    live = {pid for pid in payment_ids if pid in posted and pid not in undone}
     paid: dict[str, list[Decimal]] = {}
     if live:
-        alloc = supplier_payment_allocation
-        for r in ctx.conn.execute(select(alloc.c.payable_id, alloc.c.amount,
-                                         alloc.c.functional_amount).where(
-                alloc.c.company_id == ctx.company_id, alloc.c.payment_id.in_(live))).mappings():
+        # Joined to the payments of the date, not one parameter for each payment; the standing ones count.
+        alloc, payment = supplier_payment_allocation, supplier_payment
+        alloc_q = select(alloc.c.payment_id, alloc.c.payable_id, alloc.c.amount, alloc.c.functional_amount).join(
+            payment, (payment.c.company_id == alloc.c.company_id) & (payment.c.id == alloc.c.payment_id)).where(
+            alloc.c.company_id == ctx.company_id, payment.c.posting_date <= as_of)
+        if supplier is not None:
+            alloc_q = alloc_q.where(payment.c.supplier_id == supplier["id"])
+        for r in ctx.conn.execute(alloc_q).mappings():
+            if r["payment_id"] not in live:
+                continue
             sums = paid.setdefault(r["payable_id"], [ZERO, ZERO])
             sums[0] += to_decimal(r["amount"])
             sums[1] += to_decimal(r["functional_amount"])

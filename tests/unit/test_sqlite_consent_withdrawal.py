@@ -15,6 +15,7 @@ from erpclaw_core.plugins import REGISTRY, load_plugins
 from tests.unit.test_sqlite_books_slice import ready_books
 
 ROUTE = ("anthropic", "claude-sonnet-5-5")
+ADDRESS = "models.example.test:443"
 
 
 def _post(engine, action: str, args: dict, owner) -> dict:
@@ -27,7 +28,7 @@ def _post(engine, action: str, args: dict, owner) -> dict:
 
 def _give(engine) -> str:
     """A consent for the route, asked by the card the chat side makes; returns the card's id."""
-    card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(route_for_request(*ROUTE)))
+    card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(route_for_request(*ROUTE, endpoint=ADDRESS)))
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
     return card.approval_id
 

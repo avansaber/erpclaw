@@ -1,11 +1,13 @@
 """Plugin loader, registry, slots and per-books installs.
 
-Plugins are found through the `erpclaw.plugins` entry-point group. Each one
-exposes a PLUGIN object: its manifest (`manifest.py`) plus the contracts,
-metrics, slot callbacks and services the manifest declares. Only first-party,
-in-process (tier 1) plugins load; this is not a sandbox. The loader fails
-closed: the first plugin that breaks a rule stops the engine from starting,
-with the rule and the fix. There is no "load what you can" mode.
+Bundled plugins are found through the `erpclaw.plugins` entry-point group,
+and approved outside apps in the approved apps folder. Each one exposes a
+PLUGIN object: its manifest (`manifest.py`) plus the contracts, metrics, slot
+callbacks and services the manifest declares. All load in process; this is not
+a sandbox. The loader fails closed: a plugin that breaks a rule stops the
+engine from starting, with the rule and the fix. One case goes on: an approved
+outside app that is revoked, or whose folder fails its check before its code is
+imported, is left out, and the books that record it do not open.
 """
 from __future__ import annotations
 
@@ -111,6 +113,9 @@ class Plugin:
     title: str = ""  # the owner's name for it, on the switch-on card and the plugin list
     adds: str = ""  # what switching it on adds, in the owner's words
     sends: str = ""  # what leaves these books through it, in the owner's words; empty when nothing does
+    # apps it does not depend on whose tables its migrations use: theirs run first. It decides the order of the
+    # migrations only, never what must be loaded or what can be switched on or off
+    migrates_after: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
@@ -201,6 +206,11 @@ _makers: dict[str, str] = {}
 _verified_signatures: dict[str, str] = {}
 _verified_key_ids: dict[str, str] = {}
 _revoked_apps: dict[tuple[str, str], str] = {}
+# Approved apps this load left out because their folder failed its check, by (name, version): what failed.
+_failed_apps: dict[tuple[str, str], str] = {}
+# The same for an approval whose app name a bundled app holds, by (name, files digest): the bundled app's own record
+# has other files, so it is not taken for that approval's.
+_claimed_apps: dict[tuple[str, str], str] = {}
 _process_approvals: tuple = ()
 _process_marked = False
 
@@ -838,10 +848,15 @@ def _check_set(plugins: list[Plugin]) -> dict[str, Plugin]:
             if doc.series not in declared_series:
                 raise _refuse(p.name, f"document {doc.kind} is on series {doc.series}, which no loaded app declares",
                               "Declare the series in a loaded app.")
+    for p in plugins:
+        after = p.migrates_after
+        if not isinstance(after, (tuple, list)) or not all(isinstance(n, str) for n in after):
+            raise _refuse(p.name, "migrates_after is not a list of app names", 'Write it as ("sales",).')
     _check_tables(by_name)
     for p in plugins:  # after the table marks: each plugin's branch creates exactly its owned tables
         _check_branch(p)
     _dependency_order(by_name)  # raises on a cycle
+    _migration_order(by_name, sorted(by_name))  # raises on a circle through migrates_after
     return by_name
 
 
@@ -904,6 +919,39 @@ def _dependency_order(by_name: dict[str, Plugin]) -> list[str]:
         order.remove("core")
         order.insert(0, "core")
     return order
+
+
+def _migration_order(by_name: dict[str, Plugin], names: list[str]) -> list[str]:
+    """`names` in the order their migrations run: each after every app it depends on or names in migrates_after,
+    and otherwise in the order given. A named app that is not loaded holds nothing back; an app between two of
+    `names` still does, though it is not among them."""
+    wanted, order = set(names), []
+    state: dict[str, str] = {}
+
+    def visit(name: str, path: list[str]) -> None:
+        if state.get(name) == "done":
+            return
+        if state.get(name) == "visiting":
+            circle = path[path.index(name):] + [name]
+            raise _refuse(name, f"cannot be put in order, as their migrations wait for each other: "
+                                f"{' -> '.join(circle)}", "Take one of these names out of migrates_after.")
+        state[name] = "visiting"
+        app = by_name[name]
+        for first in sorted({*app.manifest.depends, *app.migrates_after}):
+            if first in by_name:
+                visit(first, path + [name])
+        state[name] = "done"
+        if name in wanted:
+            order.append(name)
+
+    for name in names:
+        visit(name, [])
+    return order
+
+
+def migration_order(names) -> list[str]:
+    """The loaded apps among `names`, in the order their migrations run."""
+    return _migration_order(REGISTRY.plugins, [n for n in REGISTRY.order if n in names])
 
 
 def _build_record() -> BuildRecord:
@@ -1014,10 +1062,13 @@ def never_write_bytecode() -> None:
 def _approved_plugins(record: BuildRecord, bundled_names: frozenset[str]) -> list[Plugin]:
     """The outside apps this process's books approve, each checked as data
     before its folder joins the import path. A folder with no row in these
-    books is ignored; a revoked app is skipped (its books refuse at open);
-    every other mismatch refuses the load, naming the app."""
+    books is ignored; a revoked app or a folder that fails its check is left
+    out, and books that record it refuse at open. An app that fails a check
+    made after its import refuses the load, naming the app."""
     from . import admission
 
+    _failed_apps.clear()
+    _claimed_apps.clear()
     root = admission.approved_root()
     if root is None:
         return []
@@ -1028,10 +1079,19 @@ def _approved_plugins(record: BuildRecord, bundled_names: frozenset[str]) -> lis
             in _verified_approved_folders(record, bundled_names, root, approvals, marked)]
 
 
+def _newer(version: str, than: Version) -> bool:
+    """Whether a version that was left out is newer than `than`; one that cannot be read counts as newer."""
+    try:
+        return Version(version) > than
+    except InvalidVersion:
+        return True
+
+
 def _verified_approved_folders(record: BuildRecord, bundled_names: frozenset[str], root: Path,
-                               approvals: tuple, marked: bool) -> list[tuple]:
+                               approvals: tuple, marked: bool, *, strict: bool = False) -> list[tuple]:
     """Each approved folder a load of these approvals imports, as (folder, approval, what its check
-    proved). Data only: nothing is imported here."""
+    proved). Data only: nothing is imported here. A folder that fails its check is left out and what
+    failed is kept; with `strict` it refuses instead."""
     from . import admission
 
     if not root.is_dir():
@@ -1041,6 +1101,7 @@ def _verified_approved_folders(record: BuildRecord, bundled_names: frozenset[str
         # Every approved version is checked as data; only the newest that passes is
         # imported, since two versions of one package cannot both be in a process.
         passed: list[tuple] = []
+        left_out: list[str] = []
         for version_dir in sorted((p for p in dist_dir.iterdir() if p.is_dir()), key=lambda p: p.name):
             candidates = [a for a in approvals
                           if canonicalize_name(a.distribution) == canonicalize_name(dist_dir.name)
@@ -1068,12 +1129,28 @@ def _verified_approved_folders(record: BuildRecord, bundled_names: frozenset[str
                     chosen = (approval, verified)
                     break
             if chosen is None:
-                if revoked:
-                    continue
-                raise PluginRefused(str(refusal)) from refusal
+                if not revoked:
+                    if strict:
+                        raise PluginRefused(str(refusal)) from refusal
+                    log.warning("%s It was not loaded.", refusal)
+                    for approval in candidates:
+                        if canonicalize_name(approval.name) in bundled_names:
+                            _claimed_apps[(approval.name, approval.files_digest)] = str(refusal)
+                        else:
+                            _failed_apps[(approval.name, _normal_version(approval.version))] = str(refusal)
+                left_out.append(version_dir.name)
+                continue
             passed.append((Version(chosen[1].version), version_dir, *chosen))
-        if passed:
-            _, version_dir, approval, verified = max(passed, key=lambda item: item[0])
+        if not passed:
+            continue
+        pick = max(passed, key=lambda item: item[0])
+        if any(_newer(version, pick[0]) for version in left_out):
+            # An older version stands in for a newer one only when these books record that very version.
+            recorded = admission.process_books_versions()
+            pick = next((item for item in passed
+                         if _normal_version(recorded.get(item[2].name, "")) == str(item[0])), None)
+        if pick is not None:
+            _, version_dir, approval, verified = pick
             found.append((version_dir, approval, verified))
     return found
 
@@ -1263,6 +1340,56 @@ def missing_app_message(name: str, version: str) -> str:
     return f"These books use the app {name} {version}, which this engine does not have."
 
 
+def left_out_words(name: str, version: str, artifact_digest: str = "", approvals: tuple = ()) -> str | None:
+    """Why books with this install record do not open, when the record is of an approved app that was left out: the
+    app, what failed and the way out; else None. `approvals` are the ones held beside the record. A record of one of
+    them under a name that a bundled app holds is never taken for the bundled app's own."""
+    p = REGISTRY.plugins.get(name)
+    claim = _claimed_apps.get((name, artifact_digest))
+    if claim is None and p is not None and p.manifest.publisher == PUBLISHER \
+            and any(a.name == name and a.files_digest == artifact_digest for a in approvals):
+        claim = f"The app {name}: it claims a bundled app name."  # its folder is gone, or was not looked at
+    recorded = _normal_version(version)
+    newer = ""
+    if claim is not None:
+        why = f"which this engine does not run. {claim}"
+        way_out = "Use the ERPClaw that ran this app, or restore a backup from before the app was approved."
+    else:
+        if p is not None and _normal_version(p.version) == recorded:
+            return None
+        if (name, recorded) in _revoked_apps:
+            why = "whose signing approval was revoked, so this engine does not run it."
+            way_out = "Restore a backup from before the app was approved."
+        elif (name, recorded) in _failed_apps:
+            why = f"which this engine does not run. {_failed_apps[(name, recorded)]}"
+            way_out = ("If its approved folder was changed, put it back as it was approved, or restore a backup "
+                       "from before the app was approved.")
+        else:
+            return None
+        if p is not None and Version(p.version) > Version(recorded):
+            newer = f"Run `erpclaw-books-update` as the owner to move these books to {p.version}. Otherwise: "
+    return f"These books use the app {name} {version}, {why} {newer}{way_out} Nothing was changed."
+
+
+def _refuse_left_out(conn: Connection, rows: dict) -> None:
+    from . import admission
+
+    approvals = admission.read_approvals(conn) if rows else ()
+    for name, r in sorted(rows.items()):
+        words = left_out_words(name, r["version"], r["artifact_digest"], approvals)
+        if words is not None:
+            raise BooksRefused(words)
+
+
+def check_left_out(engine: Engine) -> None:
+    """Refuse books that record a left-out app, and check nothing else. Such an app's tables have no policy in this
+    process, so a server whose role check fails asks this for the words that come first."""
+    from .db import read_only
+
+    with read_only(engine) as conn:
+        _refuse_left_out(conn, _install_rows(conn))
+
+
 def check_books(conn: Connection) -> None:
     """check_installed on an open connection; lifecycle changes run it first."""
     from . import admission
@@ -1270,22 +1397,15 @@ def check_books(conn: Connection) -> None:
 
     if _unsigned_loaded and not admission.books_marked(conn):
         raise BooksRefused(UNSIGNED_WORDS)
+    rows = _install_rows(conn)
+    _refuse_left_out(conn, rows)
     present, applied = set(inspect(conn).get_table_names()), applied_revisions(conn)
     for name, p in sorted(REGISTRY.plugins.items()):
         if p.migrations is not None and present & set(p.manifest.owned_tables) and not applied & _branch_ids(p.migrations):
             raise BooksRefused(f"These books have tables for app {name}, but their migration history for that "
                                "app is missing, so the engine cannot update them. Nothing was changed.")
-    rows = _install_rows(conn)
     for name, r in sorted(rows.items()):
         p = REGISTRY.plugins.get(name)
-        recorded = _normal_version(r["version"])
-        if (name, recorded) in _revoked_apps and (p is None or _normal_version(p.version) != recorded):
-            newer = ""
-            if p is not None and Version(p.version) > Version(recorded):
-                newer = f"Run `erpclaw-books-update` as the owner to move these books to {p.version}. Otherwise: "
-            raise BooksRefused(f"These books use the app {name} {r['version']}, whose signing approval was "
-                               f"revoked, so this engine does not run it. {newer}Restore a backup from before the "
-                               "app was approved. Nothing was changed.")
         if p is None:
             raise BooksRefused(missing_app_message(name, r["version"]))
         differs = [what for what, rec, now in (("version", r["version"], p.version),

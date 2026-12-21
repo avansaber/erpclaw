@@ -236,16 +236,15 @@ def _sent_invoices(ctx: Ctx) -> set[str]:
 def _open_invoices(ctx: Ctx) -> list[tuple[dict, dict]]:
     """Open invoices (submitted or partly paid, still owed) with their
     customer, oldest due date first."""
-    invs = [dict(r) for r in ctx.conn.execute(select(t.invoice).where(
-        t.invoice.c.company_id == ctx.company_id,
-        t.invoice.c.status.in_(("submitted", "partly_paid"))).order_by(
+    owed = (t.invoice.c.company_id == ctx.company_id) & t.invoice.c.status.in_(("submitted", "partly_paid"))
+    invs = [dict(r) for r in ctx.conn.execute(select(t.invoice).where(owed).order_by(
         t.invoice.c.due_date, t.invoice.c.number)).mappings()]
     invs = [i for i in invs if to_decimal(i["outstanding"]) > 0]
     if not invs:
         return []
     custs = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.party).where(
         m.party.c.company_id == ctx.company_id,
-        m.party.c.id.in_({i["customer_id"] for i in invs}))).mappings()}
+        m.party.c.id.in_(select(t.invoice.c.customer_id).where(owed)))).mappings()}
     return [(i, custs[i["customer_id"]]) for i in invs if i["customer_id"] in custs]
 
 
@@ -659,6 +658,7 @@ def preview_send(ctx: Ctx, inp: SendDue) -> Preview:
                       "Send them in two cards.", "too_many_reminders")
     email_state = outbox.mail_state(ctx)
     mail_setup.check_mail(ctx, email_state)
+    mail_setup.check_reminder_sendable(ctx, email_state)
     ctx.extra["reminder_email"] = email_state
     chosen, left, shown_cannot, cannot_left = _choose(due, cannot)
     sh = Shown(ctx.currency)
@@ -754,6 +754,7 @@ def commit_send(ctx: Ctx, inp: SendDue, key: str) -> Result:
             raise Changed()
 
     check_email()
+    mail_setup.check_reminder_sendable(ctx, approved)
     due, cannot = _due_for_send(ctx, as_of, inp.invoices)
     chosen, left, _, _ = _choose(due, cannot)
     if not chosen:
@@ -847,6 +848,7 @@ def _resolve_one(ctx: Ctx, said: str) -> OnePlan:
                       next_action="change_customer")
     state = outbox.mail_state(ctx)
     mail_setup.check_mail(ctx, state)
+    mail_setup.check_reminder_sendable(ctx, state)
     smtp_ok, sender, folder_ok = state
     total, out = to_decimal(inv["total"]), to_decimal(inv["outstanding"])
     return OnePlan(inv, cust, (ctx.today - inv["due_date"]).days, total, total - out, out,

@@ -22,6 +22,7 @@ from erpclaw_core.plugins import REGISTRY
 
 TOOL = "withdraw_hosted_consent"
 PICK = {"provider": "anthropic", "model": "claude-sonnet-5-5"}
+ADDRESS = "models.example.test:443"
 WITHDRAW_SENTENCE = (
     "On updated books, someone who can approve this consent can withdraw it on the signed-in Waiting page. "
     "Real books ask again at the next check for this connection. Books marked for tests or demos skip that check."
@@ -51,7 +52,7 @@ def _company(engine) -> str:
 
 
 def _give_consent(engine, provider="anthropic", model="claude-sonnet-5-5") -> dict:
-    route = route_for_request(provider, model)
+    route = route_for_request(provider, model, endpoint=ADDRESS)
     card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(route))
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
     return route
@@ -126,7 +127,7 @@ def test_the_card_says_how_to_withdraw_in_plain_words(real_books):
     answer says so too. A pick that is not live is refused in plain words and offers the live ones. No word names
     a tool."""
     assert TEXT["withdraw"] == WITHDRAW_SENTENCE
-    route = route_for_request(*PICK.values())
+    route = route_for_request(*PICK.values(), endpoint=ADDRESS)
     words = card_words(route)
     assert words[words.index(TEXT["undo"]) + 1] == WITHDRAW_SENTENCE
 
@@ -146,7 +147,7 @@ def test_the_card_says_how_to_withdraw_in_plain_words(real_books):
     assert card["title"] == "Withdraw a hosted model consent"
     assert [(row["label"], row["value"]) for row in card["rows"]] == [
         ("Company", "Stark Manufacturing"), ("Provider", "Anthropic"), ("Model", "Claude Sonnet 5.5"),
-        ("Connection", "hosted"), ("Given by", "owner"), ("Given on", given.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))]
+        ("Connection", f"hosted at {ADDRESS}"), ("Given by", "owner"), ("Given on", given.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))]
     assert [entry["text"] for entry in card["books"]] == CARD_BOOKS
     done = door.approve(real_books, card["card_id"], card["digest"], owner)
     assert done["kind"] == "posted" and done["text"] == WITHDRAWN, done
@@ -157,7 +158,7 @@ def test_the_card_says_how_to_withdraw_in_plain_words(real_books):
                              "nothing to withdraw.")
     with real_books.connect() as conn:
         remaining = live_consent(conn, _company(real_books), other)
-    assert again["choices"] == [{"label": "Qwen3.5 9B from OpenRouter (hosted)",
+    assert again["choices"] == [{"label": f"Qwen3.5 9B from OpenRouter (hosted at {ADDRESS})",
                                  "fields": {"provider": "openrouter", "model": "qwen/qwen3.5-9b",
                                             "consent_id": remaining["approval_id"]}}]
     assert _live(real_books, other)

@@ -5,12 +5,35 @@ from zoneinfo import ZoneInfo
 
 from erpclaw_core import connector_call, outside
 from erpclaw_core.common import Refusal
-from erpclaw_core.money import to_amount
+from erpclaw_core.money import MINOR_UNITS, to_amount
+
+from .tables import encoded
 
 ORDER_PATH = "/wp-json/wc/v3/orders"
+ORDER_FIELDS = ("id,status,currency,date_created_gmt,date_modified_gmt,date_paid_gmt,total,discount_total,line_items,"
+                "shipping_lines,tax_lines,coupon_lines,refunds")
 # The shop's own codes for a refund it does not have. A 404 without one of them can come from a
-# route that is off or from a layer in front of the shop, and says nothing about the refund.
+# route that is off or from a layer in front of the shop, and says nothing about the refund. Such a
+# page on one refund sets that refund aside, so that it does not stop the rest. A wrong shop address
+# still stops the run: the orders get the same page, and that refuses.
 NO_SUCH_REFUND = ("woocommerce_rest_invalid_order_refund_id", "woocommerce_rest_shop_order_refund_invalid_id")
+NO_SUCH_ORDER = ("woocommerce_rest_shop_order_invalid_id",)
+
+
+# Why one refund or order was not read. The words are ours: nothing from the shop's answer goes into them.
+UNREAD = {"unreadable": "the shop's answer could not be read", "refused": "the shop refused the request"}
+# Answers about the sign-in or the limit on calls, not about what was asked for.
+SIGN_IN = (401, 403)
+WHOLE_SHOP = (*SIGN_IN, 429)
+
+
+class Unread(Exception):
+    """One refund or order could not be read. The rest of the shop can still be asked. `answered` says that the
+    shop's answer was JSON, which it gives only to a key that it takes."""
+
+    def __init__(self, why="unreadable", *, answered=False):
+        super().__init__(why)
+        self.why, self.answered = why, answered
 
 
 def unreadable():
@@ -27,6 +50,30 @@ def money(value, currency):
     if not isinstance(value, str):
         raise unreadable()
     return format(to_amount(value, currency), "f")
+
+
+def text(value):
+    """A text of the shop's as the books can keep it."""
+    if not isinstance(value, str) or "\x00" in value:
+        raise unreadable()
+    return value
+
+
+def sku(value):
+    # The shop gives none for a line whose product is deleted.
+    return None if value is None else text(value)
+
+
+def storable(row):
+    """Refuse a row that cannot be written down, while it can still be set aside by its number."""
+    encoded(row["details"]).encode()
+    return row
+
+
+def gmt(stamp):
+    """A time of change in one form, GMT with no zone, as the shop is asked."""
+    when = datetime.fromisoformat(stamp)
+    return when if when.tzinfo is None else when.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def books_zone(ctx):
@@ -46,10 +93,8 @@ def parse_order(raw, zone):
     currency = raw["currency"]
     when = books_day(raw["date_created_gmt"], zone)
     paid_day = books_day(raw["date_paid_gmt"], zone).isoformat() if raw["date_paid_gmt"] else None
-    status = raw["status"]
-    if not isinstance(status, str):
-        raise unreadable()
-    labels = {identifier(line["rate_id"]): line["label"] for line in raw["tax_lines"]}
+    status = text(raw["status"])
+    labels = {identifier(line["rate_id"]): text(line["label"]) for line in raw["tax_lines"]}
 
     def taxes(line):
         return [labels[identifier(tax["id"])] for tax in line["taxes"]]
@@ -57,7 +102,7 @@ def parse_order(raw, zone):
     items = []
     for line in raw["line_items"]:
         quantity = identifier(line["quantity"])
-        items.append({"sku": line["sku"], "quantity": quantity, "subtotal": money(line["subtotal"], currency),
+        items.append({"sku": sku(line["sku"]), "quantity": quantity, "subtotal": money(line["subtotal"], currency),
                       "net": money(line["total"], currency), "taxes": taxes(line)})
     shipping = [{"amount": money(line["total"], currency), "taxes": taxes(line)} for line in raw["shipping_lines"]]
     total = money(raw["total"], currency)
@@ -68,43 +113,113 @@ def parse_order(raw, zone):
                         "paid_day": paid_day}}
 
 
-def read(ctx, host, path, params=None, *, missing_ok=False):
-    with outside.for_books(ctx.conn):
-        answer = connector_call.call("shop_link", "shop_link_key", "GET", f"https://{host}{path}",
-                                     auth="basic", params=params)
-    if (missing_ok and answer.status == 404 and isinstance(answer.data, dict)
-            and answer.data.get("code") in NO_SUCH_REFUND):
+def read(ctx, host, path, params=None, *, gone=None):
+    """The shop's answer. With `gone`, the shop's codes for not having the one thing asked for, an answer that is
+    no use for that thing alone raises Unread, and None says the shop no longer has it."""
+    try:
+        with outside.for_books(ctx.conn):
+            answer = connector_call.call("shop_link", "shop_link_key", "GET", f"https://{host}{path}",
+                                         auth="basic", params=params)
+    except Refusal as exc:
+        # An error of the shop's own, or a body that is no JSON. A gateway, a redirect or no answer
+        # at all concerns the whole shop.
+        status = getattr(exc, "http_status", 0)
+        if gone and (status == 500 or 200 <= status <= 299):
+            raise Unread from None
+        raise
+    code = answer.data.get("code") if isinstance(answer.data, dict) else None
+    if gone and answer.status == 404 and code in gone:
         return None
     refusal = connector_call.refusal_for(answer)
     if refusal:
+        # `rest_no_route` says the shop's interface is off.
+        if gone and answer.status not in WHOLE_SHOP and code != "rest_no_route":
+            raise Unread("unreadable" if answer.data is None else "refused", answered=answer.data is not None)
+        refusal.http_status = answer.status
         raise refusal
     return answer.data
 
 
+def whole_order(raw, host, zone):
+    """One order's row and the refunds it lists."""
+    row = parse_order(raw, zone)
+    row["details"]["host"] = host
+    storable(row)
+    refunds = [{"order_id": row["shop_id"], "id": identifier(refund["id"]), "currency": row["currency"]}
+               for refund in raw["refunds"]]
+    return row, refunds
+
+
+def listed_refunds(raw, order_id):
+    """The refunds of an unreadable order that can still be named, so that they are not lost with it."""
+    currency, listed = raw.get("currency"), raw.get("refunds")
+    if not isinstance(currency, str) or currency not in MINOR_UNITS or not isinstance(listed, list):
+        return []
+    found = []
+    for refund in listed:
+        try:
+            found.append({"order_id": order_id, "id": identifier(refund["id"]), "currency": currency})
+        except (KeyError, TypeError, Refusal):
+            continue
+    return found
+
+
+# What a broken order raises while it is read.
+BROKEN = (KeyError, TypeError, ValueError, InvalidOperation, OverflowError, Refusal)
+
+
 def orders(ctx, host, params):
+    """The rows of one page, the refunds they list, when each order was changed, and the numbers of the orders
+    that could not be read. An order with no readable number cannot be set aside, so its page is refused."""
     data = read(ctx, host, ORDER_PATH, params)
     if not isinstance(data, list) or len(data) > 100:
         raise unreadable()
+    rows, refunds, modified, unread, undated = [], [], [], [], []
+    for raw in data:
+        try:
+            order_id = identifier(raw["id"])
+        except BROKEN:
+            raise unreadable() from None
+        try:
+            changed = gmt(raw["date_modified_gmt"])
+            modified.append((changed, order_id))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            changed = None
+            undated.append(order_id)
+        try:
+            if changed is None:
+                raise unreadable()
+            row, listed = whole_order(raw, host, books_zone(ctx))
+        except BROKEN:
+            unread.append(order_id)
+            refunds.extend(listed_refunds(raw, order_id))
+            continue
+        rows.append(row)
+        refunds.extend(listed)
+    # The next page starts from the change times: a full page needs at least one.
+    if len(data) == 100 and not modified:
+        raise unreadable()
+    if undated and modified:
+        modified.extend((max(stamp for stamp, _ in modified), key) for key in undated)
+    return rows, refunds, modified, unread
+
+
+def order(ctx, host, order_id):
+    """One order asked for by its number: its row and its refunds, or None when the shop no longer has it."""
+    raw = read(ctx, host, f"{ORDER_PATH}/{order_id}", {"_fields": ORDER_FIELDS}, gone=NO_SUCH_ORDER)
+    if raw is None:
+        return None
     try:
-        rows = []
-        refunds = []
-        modified = []
-        for raw in data:
-            modified.append((datetime.fromisoformat(raw["date_modified_gmt"]), identifier(raw["id"])))
-            row = parse_order(raw, books_zone(ctx))
-            row["details"]["host"] = host
-            rows.append(row)
-            for refund in raw["refunds"]:
-                refunds.append({"order_id": row["shop_id"], "id": identifier(refund["id"]),
-                                "currency": row["currency"]})
-    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
-        raise unreadable() from None
-    return rows, refunds, modified
+        if identifier(raw["id"]) != order_id:
+            raise unreadable()
+        return whole_order(raw, host, books_zone(ctx))
+    except BROKEN:
+        raise Unread(answered=True) from None
 
 
 def refund(ctx, host, source):
     order_id, refund_id = source["order_id"], source["id"]
-    raw = read(ctx, host, f"{ORDER_PATH}/{order_id}/refunds/{refund_id}", missing_ok=True)
+    raw = read(ctx, host, f"{ORDER_PATH}/{order_id}/refunds/{refund_id}", gone=NO_SUCH_REFUND)
     if raw is None:
         return None
     try:
@@ -116,9 +231,9 @@ def refund(ctx, host, source):
         for line in raw["line_items"]:
             quantity = line["quantity"]
             if quantity:
-                items.append({"sku": line["sku"], "quantity": identifier(abs(quantity))})
-        return {"shop_id": refund_id, "day": books_day(raw["date_created_gmt"], books_zone(ctx)),
-                "currency": currency, "shop_total": total,
-                "details": {"host": host, "order_id": order_id, "items": items}}
-    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
-        raise unreadable() from None
+                items.append({"sku": sku(line["sku"]), "quantity": identifier(abs(quantity))})
+        return storable({"shop_id": refund_id, "day": books_day(raw["date_created_gmt"], books_zone(ctx)),
+                         "currency": currency, "shop_total": total,
+                         "details": {"host": host, "order_id": order_id, "items": items}})
+    except BROKEN:
+        raise Unread(answered=True) from None

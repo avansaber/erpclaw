@@ -75,15 +75,16 @@ index 0000000..20a9e91
 +})
 diff --git a/packages/core/src/session/runner/erpclaw-consent-check.ts b/packages/core/src/session/runner/erpclaw-consent-check.ts
 new file mode 100644
-index 0000000..540bc44
+index 0000000..9c93f92
 --- /dev/null
 +++ b/packages/core/src/session/runner/erpclaw-consent-check.ts
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,219 @@
 +export * as ErpclawConsentCheck from "./erpclaw-consent-check.js"
 +
 +// ERPClaw: one consent check before every model request.
 +//
-+// The books server keeps the person's consent for each model route (the provider and the model id). Its gate holds
++// The books server keeps the person's consent for each model route (the provider, the model id and the address the
++// request goes to, which the step's books calls carry as request data). Its gate holds
 +// back the books' answers until that consent is live, but the chat itself sends what the person types, a photo they
 +// said yes to, and the whole stored conversation, earlier books answers included, with every request. So before every
 +// request to a model's provider (each step of a turn and each retry, step.ts), the chat asks the books server whether
@@ -136,6 +137,20 @@ index 0000000..540bc44
 +export const RUN_LINK_LINE = "Nothing was sent to the model. The card waits for you. Answer it on its page:"
 +/** The request named no model. */
 +export const ROUTE_UNKNOWN_TEXT = "The chat program did not name its model, so nothing was sent."
++/** The books could not read where the model's requests go (the books server's own words after the first sentence). */
++export const ADDRESS_UNKNOWN_TEXT =
++  "Nothing was sent to the model. " +
++  "The books could not read the address your model's data goes to, so they cannot ask for your " +
++  "consent. Choose another model, or use a provider entry with the package " +
++  "@opencode/ai/providers/openai-compatible and the model's own address (step 7 of the guide). " +
++  "Then send your message again."
++/** A model with a fixed address, sent elsewhere (the books server's own words after the first sentence). */
++export const ADDRESS_FIXED_TEXT =
++  "Nothing was sent to the model. " +
++  "A muse model's data may go only to api.meta.ai on port 443, and the books could not see that " +
++  "yours goes there. In your chat settings, give the provider muse the package " +
++  "@opencode/ai/providers/openai-compatible and the baseURL " +
++  "https://api.meta.ai/v1, or choose another model. Then send your message again."
 +
 +/** What the books server answered, read by its fields only. */
 +export type Answer =
@@ -143,6 +158,8 @@ index 0000000..540bc44
 +  | { readonly kind: "waits_another" }
 +  | { readonly kind: "waits_you"; readonly link?: string }
 +  | { readonly kind: "route_unknown" }
++  | { readonly kind: "address_unknown" }
++  | { readonly kind: "address_fixed" }
 +  | { readonly kind: "not_approved" }
 +  | { readonly kind: "no_answer" }
 +
@@ -178,6 +195,8 @@ index 0000000..540bc44
 +    const link = typeof answer.link === "string" && /^https?:\/\//.test(answer.link) ? answer.link : undefined
 +    return link === undefined ? { kind: "waits_you" } : { kind: "waits_you", link }
 +  }
++  if (answer.kind === "refusal" && answer.code === "address_unknown") return { kind: "address_unknown" }
++  if (answer.kind === "refusal" && answer.code === "address_fixed") return { kind: "address_fixed" }
 +  if (answer.kind === "refusal") return answer.code === "route_unknown" ? { kind: "route_unknown" } : { kind: "not_approved" }
 +  // A No, a change asked, or a card too old or stopped: no consent. A refusal above made no card: no consent either.
 +  if (NOT_APPROVED.has(answer.kind)) return { kind: "not_approved" }
@@ -204,6 +223,10 @@ index 0000000..540bc44
 +      }
 +    case "route_unknown":
 +      return { type: CONSENT_TYPE, message: ROUTE_UNKNOWN_TEXT }
++    case "address_unknown":
++      return { type: CONSENT_TYPE, message: ADDRESS_UNKNOWN_TEXT }
++    case "address_fixed":
++      return { type: CONSENT_TYPE, message: ADDRESS_FIXED_TEXT }
 +    case "not_approved":
 +      return { type: CONSENT_TYPE, message: NOT_APPROVED_TEXT }
 +    case "no_answer":
@@ -309,10 +332,10 @@ index a6fe803..75db845 100644
                      })
                    if (promoted > 0) step = 1
 diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
-index 6dac2e0..31d6404 100644
+index 67a9f80..d0b50f3 100644
 --- a/packages/core/src/session/runner/step.ts
 +++ b/packages/core/src/session/runner/step.ts
-@@ -26,6 +26,7 @@ import { SessionUsage } from "../usage.js"
+@@ -28,6 +28,7 @@ import { SessionUsage } from "../usage.js"
  import { SessionRunnerModel } from "./model.js"
  import { createLLMEventPublisher } from "./publish-llm-event.js"
  import { ErpclawStepLimit } from "./erpclaw-step-limit.js"
@@ -320,7 +343,7 @@ index 6dac2e0..31d6404 100644
  import { SessionRunnerRetry } from "./retry.js"
  
  export type Outcome = Data.TaggedEnum<{
-@@ -89,6 +90,12 @@ export const make = Effect.gen(function* () {
+@@ -91,6 +92,12 @@ export const make = Effect.gen(function* () {
      let stepText = false
      const completedStep = (needsContinuation: boolean) =>
        stepText ? Outcome.Completed({ needsContinuation, hasText: true }) : Outcome.Completed({ needsContinuation })
@@ -335,10 +358,10 @@ index 6dac2e0..31d6404 100644
        "gen_ai.request.model": input.model.ref.id,
 diff --git a/packages/core/test/erpclaw-consent-check.test.ts b/packages/core/test/erpclaw-consent-check.test.ts
 new file mode 100644
-index 0000000..831395d
+index 0000000..f782bb5
 --- /dev/null
 +++ b/packages/core/test/erpclaw-consent-check.test.ts
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,364 @@
 +// ERPClaw: the consent check before every model request, alone, with a stand-in books connection whose answers the
 +// test gives and a stand-in provider that records each request it receives. `send` does what a step does (step.ts):
 +// it asks first, and only a live answer lets the request reach the provider.
@@ -415,6 +438,30 @@ index 0000000..831395d
 +}
 +
 +describe("ERPClaw consent check before every model request", () => {
++  test("an address the books cannot read sends nothing and says what to check", async () => {
++    const { connection } = books(() =>
++      text({ kind: "refusal", action: "check_consent", code: "address_unknown", text: "not shown" }),
++    )
++    const { received, send } = provider()
++    expect(await send(connection, "ses_address", "mock/mock-small", [TYPED])).toEqual({
++      type: ErpclawConsentCheck.CONSENT_TYPE,
++      message: ErpclawConsentCheck.ADDRESS_UNKNOWN_TEXT,
++    })
++    expect(received).toEqual([])
++  })
++
++  test("a model with a fixed address that is sent elsewhere sends nothing and names the address", async () => {
++    const { connection } = books(() =>
++      text({ kind: "refusal", action: "check_consent", code: "address_fixed", text: "not shown" }),
++    )
++    const { received, send } = provider()
++    expect(await send(connection, "ses_fixed", "mock/mock-small", [TYPED])).toEqual({
++      type: ErpclawConsentCheck.CONSENT_TYPE,
++      message: ErpclawConsentCheck.ADDRESS_FIXED_TEXT,
++    })
++    expect(received).toEqual([])
++  })
++
 +  test("the first typed message waits for the consent: nothing goes before the Yes, the message goes after it", async () => {
 +    const yes = card()
 +    const { connection, asked } = books(() => yes.given)

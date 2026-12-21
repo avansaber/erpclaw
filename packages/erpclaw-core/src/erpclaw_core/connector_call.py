@@ -197,21 +197,25 @@ def _send_keyed(request: _KeyedRequest) -> tuple[int, bytes]:
 
 
 def _exchange(request: _KeyedRequest, host: str, method: str) -> Answer:
-    """Send the data request and read its answer: a 2xx with JSON, a 4xx as it is, else no answer."""
+    """Send the data request and read its answer: a 2xx with JSON, a 4xx as it is, else no answer.
+
+    A "no answer" refusal for a host that did answer carries the status in `http_status`,
+    so a caller can tell an answer it cannot use from a host it did not reach.
+    """
     try:
         status, body = _send_keyed(request)
     except Exception:
         raise _no_answer(host, method) from None
-    if len(body) > _SIZE_LIMIT:
-        raise _no_answer(host, method) from None
-    if 200 <= status <= 299:
-        data = _try_json(body)
-        if data is _NO_JSON:
-            raise _no_answer(host, method) from None
-        return Answer(status, data, host, common.now())
-    if 400 <= status <= 499:
-        return Answer(status, _json_or_none(body), host, common.now())
-    raise _no_answer(host, method) from None
+    if len(body) <= _SIZE_LIMIT:
+        if 200 <= status <= 299:
+            data = _try_json(body)
+            if data is not _NO_JSON:
+                return Answer(status, data, host, common.now())
+        elif 400 <= status <= 499:
+            return Answer(status, _json_or_none(body), host, common.now())
+    refusal = _no_answer(host, method)
+    refusal.http_status = status
+    raise refusal
 
 
 def _token_bearer(plugin: str, host: str, token_path: str, id_text: str, secret_text: str, method: str) -> str | Answer:

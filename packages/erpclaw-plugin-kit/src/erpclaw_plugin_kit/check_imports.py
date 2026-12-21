@@ -50,7 +50,8 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "RoleDecl ToolPlace"
     ),
     "dialect": (
-        "decimal_total id_filters independent_transaction insert_on_conflict_do_nothing json_text_in json_text_is "
+        "decimal_total id_filters independent_transaction insert_on_conflict_do_nothing json_holds_value json_text_in "
+        "json_text_is "
         "pair_filters rows_summed_by starts_with summed"
     ),
     "dimension_contracts": (

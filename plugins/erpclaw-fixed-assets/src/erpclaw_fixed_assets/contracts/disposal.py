@@ -12,11 +12,12 @@ from erpclaw_core import accounts, ledger, models as m
 from erpclaw_core.common import Refusal, audit, new_id
 from erpclaw_core.contracts import ApprovalNeeds, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.document_numbers import posting_of_number
-from erpclaw_core.money import MoneyError, canonical, quantize, to_amount
+from erpclaw_core.money import MoneyError, canonical, fmt, quantize, to_amount
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 
 from ..schedule import active_disposal, disposed_refusal, label, lines_of
+from ..services import counting_account, counts_line, counts_posting, line_chain, standing_disposals
 from ..tables import asset, category, disposal, disposal_line as dline, schedule_line as line
 from .asset import AssetNumber, find_asset, reversed_source
 from .category import APP, Account, by_id, check_gain_loss
@@ -53,15 +54,17 @@ def _live_account(row, words):
 
 
 def _earlier_disposals(ctx, row, when):
-    """The reversed disposals of every asset that held this asset's cost line, its own included: a line removed and
-    registered again is the same cost. One reversed after its own date stays in the books until the reversal date, so
-    a disposal dated before that would count the cost, the proceeds and the gain twice in between. One reversed on its
-    own date stands on no day."""
-    earlier = ctx.conn.execute(select(disposal, asset.c.number.label("asset_number")).join(
-        asset, disposal.c.asset_id == asset.c.id).where(disposal.c.company_id == ctx.company_id,
-        asset.c.company_id == ctx.company_id, asset.c.source_posting_id == row["source_posting_id"],
-        asset.c.ledger_line == row["ledger_line"], disposal.c.status == "reversed").order_by(
-        disposal.c.reversal_date.desc(), disposal.c.id)).mappings().all()
+    """The reversed disposals of every asset that held this asset's cost, its own included: a line removed and
+    registered again, or a line a journal moved the cost from or to, is the same cost. One reversed after its own
+    date stays in the books until the reversal date, so a disposal dated before that would count the cost, the
+    proceeds and the gain twice in between. One reversed on its own date stands on no day."""
+    cost_line = line_chain(ctx, row["source_posting_id"], row["ledger_line"])[0]
+    reversed_ones = ctx.conn.execute(select(disposal, asset.c.number.label("asset_number"), asset.c.source_posting_id,
+        asset.c.ledger_line).join(asset, disposal.c.asset_id == asset.c.id).where(
+        disposal.c.company_id == ctx.company_id, asset.c.company_id == ctx.company_id,
+        disposal.c.status == "reversed").order_by(disposal.c.reversal_date.desc(), disposal.c.id)).mappings().all()
+    earlier = [r for r in reversed_ones
+               if line_chain(ctx, r["source_posting_id"], r["ledger_line"])[0] == cost_line]
     last = next((r for r in earlier if r["disposal_date"] < r["reversal_date"]), None)
     if last is not None and when < last["reversal_date"]:
         raise Refusal(f"{last['asset_number']} was disposed of on {last['disposal_date']} and that disposal was "
@@ -133,13 +136,267 @@ def _credited(ctx, rows):
     return totals
 
 
+def _line_moves(ctx, posting_id, line_no):
+    """The standing moves that took the ledger line to another account and what undoes them; nothing when the
+    transactions app is off in these books."""
+    try:
+        return call_service(ctx, APP, "transactions.line_moves", {"posting_id": posting_id, "line": line_no})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "transactions":
+            raise
+        return {"moves": [], "undo": [], "moved_on": None}
+
+
+def _named(account):
+    return f"{account['number']} {account['name']}"
+
+
+def _bring_back(account):
+    return f"bring back {_named(account)}, which is archived"
+
+
+def _sentence(words):
+    return words[0].upper() + words[1:]
+
+
+def _moved_to(ctx, moves):
+    account = by_id(ctx, m.account, moves[-1]["account_id"])
+    journals = ", ".join(move["journal"] for move in moves)
+    return f"was moved to {_named(account)} by {'journal' if len(moves) == 1 else 'journals'} {journals}"
+
+
+def _took(ctx, posting_id, line_no):
+    """The standing disposals that already took off the amount of this line: one that counts a line it has been on as
+    its proceeds, or whose asset's cost such a line is."""
+    return standing_disposals(ctx, *(condition for held in line_chain(ctx, posting_id, line_no)
+                                     for condition in counts_line(*held)))
+
+
+def _reversal_way(ctx, standing):
+    """How to reverse these disposals: the archived accounts to bring back first, the steps in words, the sentences on
+    the dates, and whether a date leaves days in between. None when the books allow no reversal of one of them: an
+    account it posted to is merged away, or no day is open for it."""
+    archived, steps, dated, gap = {}, [], [], False
+    for gone in standing:
+        postings = [gone["posting_id"], *ctx.conn.execute(select(line.c.posting_id).join(
+            dline, dline.c.schedule_line_id == line.c.id).where(
+            dline.c.company_id == ctx.company_id, dline.c.disposal_id == gone["id"],
+            line.c.status == "posted")).scalars().all()]
+        entry = m.ledger_entry
+        for account_id in ctx.conn.execute(select(entry.c.account_id).where(entry.c.company_id == ctx.company_id,
+                entry.c.posting_id.in_(postings))).scalars().all():
+            account = by_id(ctx, m.account, account_id)
+            if account["merged_into_id"] is not None:
+                return None
+            if account["frozen"]:
+                archived[account_id] = account
+        own = gone["disposal_date"]
+        day = _open_day(ctx, own)
+        if day is None:
+            return None
+        name = f"the disposal of {gone['asset_number']}"
+        steps.append(f"reverse {name}")
+        if day == own:
+            dated.append(f"Give the reversal of {name} the date {day}, its own disposal date.")
+        else:
+            gap = True
+            dated.append(f"The books are not open on {own}, so give the reversal of {name} the date {day} and date "
+                         "the new disposal on or after it.")
+    return archived, steps, dated, gap
+
+
+def _open_day(ctx, since):
+    """The date to give the undo of what is dated `since`: that day, or today when the books are closed on it. None
+    when neither can be posted to."""
+    for day in (since, ctx.today):
+        if day >= since:
+            try:
+                ledger.open_period(ctx, day)
+            except Refusal:
+                continue
+            return day
+    return None
+
+
+def _undo_way(ctx, found, took=()):
+    """How to undo the moves: the steps in words and the sentences on the dates. The disposals in `took`, and those
+    that count a move journal, are reversed first. None when the books allow no undo: an account of a journal
+    or of such a disposal is merged away, or no day is open for it."""
+    moved_on = date.fromisoformat(found["moved_on"])
+    day = _open_day(ctx, moved_on)
+    if day is None or day > ctx.today:  # a journal cannot be dated in the future, so neither can its undo
+        return None
+    accounts_used, holders = {}, {gone["id"]: gone for gone in took}
+    for step in found["undo"]:
+        entry = m.ledger_entry
+        for account_id in ctx.conn.execute(select(entry.c.account_id).where(entry.c.company_id == ctx.company_id,
+                entry.c.posting_id == step["posting_id"]).order_by(entry.c.line_no)).scalars().all():
+            account = by_id(ctx, m.account, account_id)
+            if account["merged_into_id"] is not None:
+                return None
+            if account["frozen"]:
+                accounts_used[account_id] = account
+        holders.update((gone["id"], gone) for gone in standing_disposals(ctx, *counts_posting(ctx, step["posting_id"])))
+    reversal = _reversal_way(ctx, sorted(holders.values(), key=lambda gone: gone["asset_number"]))
+    if reversal is None:
+        return None
+    archived, reverses, dated, gap = reversal
+    accounts_used.update(archived)
+    first = [_bring_back(account) for account in sorted(accounts_used.values(), key=lambda row: row["number"])]
+    first += reverses
+    undo = f"undo {', then '.join(step['journal'] for step in found['undo'])}"
+    if not first:
+        undo += " first"
+    if day == moved_on:
+        dated.append(f"Give the undo the date {day}, the day of the move{'' if gap else ', so that no gap stays'}.")
+    else:
+        dated.append(f"The books are not open on {moved_on}, so give the undo the date {day} and date the disposal on "
+                     "or after it.")
+    return ", then ".join([*first, undo]), " ".join(dated)
+
+
+def _cost_taken(ctx, row, lead, took, options):
+    """The refusal of a cost that another standing disposal already took off. Removing this asset always leaves the
+    books right; reversing the other disposal is offered when the books allow it."""
+    others = " and ".join(gone["asset_number"] for gone in took)
+    posted = ", ".join(label(row["number"], r["date"]) for r in lines_of(ctx, row["id"]) if r["status"] == "posted")
+    words = (f"Reverse the posted depreciation of {row['number']} ({posted}), then remove it." if posted
+             else f"Remove {row['number']}.")
+    reversal = _reversal_way(ctx, took)
+    if reversal is not None:
+        archived, reverses, dated, gap = reversal
+        steps = [*map(_bring_back, sorted(archived.values(), key=lambda account: account["number"])), *reverses]
+        words += (f" Or {', then '.join(steps)}, then dispose of {row['number']}. {' '.join(dated)}"
+                  f"{'' if gap else ' No gap stays then.'}")
+    return Refusal(f"{lead} The disposal of {others} already took that cost off, so {row['number']} cannot take it off "
+                   f"again. {words}", "moved_by_journal", field="asset", options=options)
+
+
+def _unmoved_cost_account(ctx, row):
+    """The account of a cost that stands where it was posted: its own, or the one that account was merged into."""
+    account = by_id(ctx, m.account, row["cost_account_id"])
+    if account["merged_into_id"] is None:
+        return account["id"]
+    stands = counting_account(ctx, account["id"])
+    if stands["frozen"]:
+        raise Refusal(f"{_named(account)} was merged into {_named(stands)}, which is archived. Bring it back first, "
+                      f"then dispose of {row['number']}.", "frozen_account", field="asset")
+    return stands["id"]
+
+
+def _cost_account(ctx, row):
+    """The account the disposal takes the cost off. A cost line that was moved away must be undone first, since
+    clearing the cost account would take it off a second time. Where the books allow no undo, or the moves led back
+    to the cost account or an account merged with it, the cost is taken off the account that counts it now; never
+    when another standing disposal already took it off."""
+    found = _line_moves(ctx, row["source_posting_id"], row["ledger_line"])
+    took = _took(ctx, row["source_posting_id"], row["ledger_line"])
+    words = f"Line {row['source_line']} of {row['source_document']}, the cost of asset {row['number']},"
+    if not found["moves"]:
+        if took:
+            raise _cost_taken(ctx, row, f"{words} holds an amount that a journal moved there.", took,
+                              [gone["asset_number"] for gone in took])
+        return _unmoved_cost_account(ctx, row)
+    stands = counting_account(ctx, found["moves"][-1]["account_id"])
+    lead = f"{words} {_moved_to(ctx, found['moves'])}"
+    journals = [move["journal"] for move in found["moves"]]
+    if stands["id"] != counting_account(ctx, row["cost_account_id"])["id"]:
+        way = _undo_way(ctx, found, took)
+        if way is not None:
+            steps, dated = way
+            raise Refusal(f"{lead}, so the asset cannot be disposed of yet. {_sentence(steps)}, then dispose of "
+                          f"{row['number']}. {dated}", "moved_by_journal", field="asset", options=journals)
+    if took:
+        raise _cost_taken(ctx, row, f"{lead}.", took, journals)
+    if stands["frozen"]:
+        raise Refusal(f"{lead}. {_named(stands)} is archived. Bring it back first, then dispose of "
+                      f"{row['number']}.", "moved_by_journal", field="asset", options=journals)
+    return stands["id"]
+
+
+def _counted_already(ctx, words, took, field, code, options=None):
+    """The refusal of a credit whose amount a standing disposal already counts."""
+    others = " and ".join(gone["asset_number"] for gone in took)
+    reversal = _reversal_way(ctx, took)
+    if reversal is None:
+        way = "Count another credit."
+    else:
+        archived, reverses, dated, gap = reversal
+        steps = [*map(_bring_back, sorted(archived.values(), key=lambda account: account["number"])), *reverses]
+        way = (f"{_sentence(', then '.join(steps))}{' first' if len(steps) == 1 else ''}, or count another credit. "
+               f"{' '.join(dated)}")
+    return Refusal(f"{words} {others}. {way}", code, field=field, options=options)
+
+
+def _moved_proceeds(ctx, document, entry, found, took):
+    """The refusal of a moved credit. It offers only what works: the last move's own line when that is income, undoing
+    the moves, and when the books allow neither, a new journal with a credit to count."""
+    moves = found["moves"]
+    last = moves[-1]["journal"]
+    journals = [move["journal"] for move in moves]
+    stands = counting_account(ctx, moves[-1]["account_id"])
+    lead = f"Line {entry['line_no']} of {document} {_moved_to(ctx, moves)}, so it cannot be counted for a sale."
+
+    def refusal(words):
+        return Refusal(f"{lead} {words}", "moved_by_journal", field="proceeds_line", options=journals)
+
+    if took:
+        moved_to = posting_of_number(ctx, APP, last)["id"]
+        at_end = any(gone["proceeds_posting_id"] == moved_to and gone["proceeds_line"] == 2 for gone in took)
+        what = f"Line 2 of {last}" if at_end else "Its amount"
+        return _counted_already(ctx, f"{lead} {what} is already counted for", took, "proceeds_line",
+                                "moved_by_journal", journals)
+    count = None
+    if stands["root_type"] == "income":
+        count = f"count line 2 of {last} instead"
+        if stands["frozen"]:
+            count = f"{_bring_back(stands)}, then {count}"
+    way = _undo_way(ctx, found)
+    if way is not None:
+        steps, dated = way
+        return refusal(f"{_sentence(count)}, or {steps}. {dated}" if count else f"{_sentence(steps)}. {dated}")
+    if count:
+        return refusal(f"{_sentence(count)}.")
+    back = f"{_sentence(_bring_back(stands))}. Then record" if stands["frozen"] else "Record"
+    return refusal(f"{back} a journal that debits {_named(stands)} and credits an income account with "
+                   f"{fmt(entry['functional_credit'], ctx.currency)}, then count its credit line.")
+
+
+def _income_left(ctx, posting_id, line_no):
+    """What the sales app says is left of this income line of an invoice, after its standing credits and discounts;
+    nothing when that app is off in these books."""
+    taken = [{"line": gone["proceeds_line"], "amount": gone["proceeds"]}
+             for gone in standing_disposals(ctx, disposal.c.proceeds_posting_id == posting_id)]
+    try:
+        return call_service(ctx, APP, "sales.income_left", {"posting_id": posting_id, "line": line_no,
+                                                             "taken": taken})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "sales":
+            raise
+        return None
+
+
+def _nothing_left(ctx, document, line_no, found):
+    """The refusal of an invoice line of which nothing is left to count. Its figures are what is taken off this line,
+    which can be less than what was given back on the invoice."""
+    why = (f"all of its {fmt(Decimal(found['given_back']), ctx.currency)} {ctx.currency} is taken off this line by "
+           "credit notes and discounts.")
+    if Decimal(found["unsure"]) > 0:
+        why += (f" The books cannot tell which line {fmt(Decimal(found['unsure']), ctx.currency)} {ctx.currency} of "
+                "that belongs to, so it is taken off this one.")
+        if found["others"]:
+            why += f" Another line of this invoice can still be counted: line {found['others'][0]}."
+    return Refusal(f"Line {line_no} of {document} cannot be counted for a sale: {why} Scrap the asset, or give the "
+                   "amount received.", "fa_proceeds_given_back", field="proceeds_line")
+
+
 def _proceeds(ctx, inp, row):
     given = [inp.proceeds_account is not None or inp.proceeds_amount is not None,
              inp.proceeds_document is not None or inp.proceeds_line is not None]
     if inp.kind == "scrap":
         if any(given):
             raise Refusal("A scrap takes no proceeds.", "invalid_field", field="kind")
-        return Decimal(0), None, None, None, None
+        return Decimal(0), None, None, None, None, None
     if given[0] == given[1]:
         raise Refusal("A sale takes the amount received now or one posted credit, not both and not neither.",
                       "invalid_field", field="proceeds_account")
@@ -157,7 +414,7 @@ def _proceeds(ctx, inp, row):
                           field="proceeds_amount")
         account = _live_account(accounts.find_account(ctx, inp.proceeds_account),
                                 "That account cannot receive sale proceeds.")
-        return amount, account, None, None, None
+        return amount, account, None, None, None, None
     if inp.proceeds_document is None or inp.proceeds_line is None:
         raise Refusal("Give the document number and its credit line.", "invalid_field",
                       field="proceeds_document")
@@ -184,14 +441,29 @@ def _proceeds(ctx, inp, row):
     if account["root_type"] != "income":
         raise Refusal(f"Line {inp.proceeds_line} of {document} cannot be counted as the proceeds of a sale.",
                       "fa_proceeds_source", field="proceeds_line")
-    claim = ctx.conn.execute(select(disposal, asset.c.number.label("asset_number")).join(
-        asset, disposal.c.asset_id == asset.c.id).where(disposal.c.company_id == ctx.company_id,
-        disposal.c.status == "active", disposal.c.proceeds_posting_id == posting["id"],
-        disposal.c.proceeds_line == inp.proceeds_line)).mappings().first()
-    if claim is not None:
-        raise Refusal(f"That line is already counted for {claim['asset_number']}.", "asset_line_taken",
+    claim = standing_disposals(ctx, counts_line(posting["id"], inp.proceeds_line)[0])
+    if claim:
+        raise Refusal(f"That line is already counted for {claim[0]['asset_number']}.", "asset_line_taken",
                       field="proceeds_line")
-    return entry["functional_credit"], account, posting, entry, document
+    took = _took(ctx, posting["id"], inp.proceeds_line)
+    found = _line_moves(ctx, posting["id"], inp.proceeds_line)
+    if found["moves"]:
+        raise _moved_proceeds(ctx, document, entry, found, took)
+    if took:
+        raise _counted_already(ctx, f"The amount of line {inp.proceeds_line} of {document} is already counted for",
+                               took, "proceeds_line", "asset_line_taken")
+    stands = counting_account(ctx, account["id"])
+    if stands["frozen"]:
+        raise Refusal(f"Line {inp.proceeds_line} of {document} is counted on {_named(stands)}, which is archived. "
+                      "Bring it back first, then count the line.", "frozen_account", field="proceeds_line")
+    amount, found = entry["functional_credit"], None
+    if posting["voucher_type"] == "sales_invoice":
+        found = _income_left(ctx, posting["id"], inp.proceeds_line)
+    if found is not None:
+        if Decimal(found["left"]) <= 0:
+            raise _nothing_left(ctx, document, inp.proceeds_line, found)
+        amount = Decimal(found["left"])
+    return amount, stands, posting, entry, document, found
 
 
 def _gain_account(ctx, inp, cat, gain):
@@ -231,7 +503,9 @@ def disposal_plan(ctx, inp):
                    and not any(r["status"] in ("planned", "posted") for r in rows))
     cost = Decimal(row["cost"])
     book = cost - accumulated
-    proceeds, proceeds_account, proceeds_posting, proceeds_entry, proceeds_document = _proceeds(ctx, inp, row)
+    cost_account_id = _cost_account(ctx, row)
+    proceeds, proceeds_account, proceeds_posting, proceeds_entry, proceeds_document, counted = _proceeds(ctx, inp, row)
+    given_back = Decimal(counted["given_back"]) if counted else Decimal(0)
     gain = proceeds - book
     gain_account = _gain_account(ctx, inp, cat, gain)
     tags = {"Asset": row["number"]}
@@ -250,7 +524,7 @@ def disposal_plan(ctx, inp):
         entries.append(ledger.Line(proceeds_account["id"], debit=proceeds, dimensions=tags))
     for account_id in sorted(credited, key=lambda key: by_id(ctx, m.account, key)["number"]):
         entries.append(ledger.Line(account_id, debit=credited[account_id], dimensions=tags))
-    entries.append(ledger.Line(row["cost_account_id"], credit=cost, dimensions=tags))
+    entries.append(ledger.Line(cost_account_id, credit=cost, dimensions=tags))
     if gain > 0:
         entries.append(ledger.Line(gain_account["id"], credit=gain, dimensions=tags))
     elif gain < 0:
@@ -276,6 +550,7 @@ def disposal_plan(ctx, inp):
     return dict(row=row, cat=cat, rows=rows, depr=depr, accumulated=accumulated, cost=cost, book=book,
                 proceeds=proceeds, proceeds_account=proceeds_account, proceeds_posting=proceeds_posting,
                 proceeds_entry=proceeds_entry, proceeds_document=proceeds_document, gain=gain,
+                given_back=given_back, unsure=Decimal(counted["unsure"]) if counted else Decimal(0),
                 gain_account=gain_account, entries=entries, unscheduled=unscheduled,
                 total=sum((entry.debit for entry in entries), Decimal(0)), reads=reads)
 
@@ -324,9 +599,16 @@ def preview_dispose(ctx, inp):
     if inp.kind == "sell":
         sh.line("Proceeds", f"{sh.amount(plan['proceeds'], 'proceeds', row['number'])} {ctx.currency}")
         if plan["proceeds_entry"] is not None:
-            account = plan["proceeds_account"]
+            account = by_id(ctx, m.account, plan["proceeds_entry"]["account_id"])
+            whole = plan["proceeds"] + plan["given_back"]
             sh.line("Proceeds credit", f"{plan['proceeds_document']} line {plan['proceeds_entry']['line_no']}, "
-                    f"account {account['number']} {account['name']}, {sh.amount(plan['proceeds'])} {ctx.currency}")
+                    f"account {account['number']} {account['name']}, {sh.amount(whole)} {ctx.currency}")
+            if plan["given_back"]:
+                sh.line("Given back", f"{sh.amount(plan['given_back'])} {ctx.currency} by credit notes and discounts")
+                if plan["unsure"]:
+                    sh.line("Cannot be told apart", f"The books cannot tell which line {sh.amount(plan['unsure'])} "
+                            f"{ctx.currency} of what was given back belongs to, so it is taken off this one.")
+                sh.line("Counted", f"{sh.amount(plan['proceeds'])} {ctx.currency}")
         gain = plan["gain"]
         shown_gain = sh.amount(abs(gain), "gain_loss", row["number"])
         sh.line("Gain" if gain >= 0 else "Loss", f"{shown_gain} {ctx.currency}")
@@ -397,7 +679,11 @@ def commit_dispose(ctx, inp, key):
             "gain_loss": canonical(plan["gain"], ctx.currency), "status": "disposed"}
     if plan["proceeds_entry"] is not None:
         document, line_no = plan["proceeds_document"], plan["proceeds_entry"]["line_no"]
-        text += f" Proceeds are the credit on line {line_no} of {document}."
+        if plan["given_back"]:
+            text += (f" Proceeds are the {proceeds} {ctx.currency} left of the credit on line {line_no} of "
+                     f"{document}: {sh.amount(plan['given_back'])} {ctx.currency} was given back.")
+        else:
+            text += f" Proceeds are the credit on line {line_no} of {document}."
         data.update(proceeds_document=document, proceeds_line=line_no)
     return Result(text, data, amounts=sh.amounts)
 

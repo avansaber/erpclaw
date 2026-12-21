@@ -9,12 +9,14 @@ import secrets as random
 import subprocess
 import sys
 import traceback
+from contextvars import copy_context
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import MetaData, event, select, update
 
-from erpclaw_core import administration, models as m, principals, secrets
+from erpclaw_core import administration, approval_scope, models as m, principals, secrets
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.setup import create_company
 from erpclaw_email import smtp
@@ -228,6 +230,53 @@ def test_missing_check_does_not_call_probe_or_write(books, memory):
         secrets.check_secret(engine, admin, "model_key", "sample", probe)
     probe.assert_not_called()
     assert dump_books(engine) == before
+
+
+@pytest.mark.parametrize("app", ["email", "sales"])
+def test_an_apps_code_cannot_check_save_or_remove_a_secret(books, memory, sentinel, app):
+    """Also in work copied out of the app's callback. Nothing is read, written or audited."""
+    engine, cid, _, owner, _ = books
+    secrets.save_secret(engine, owner, "smtp_password", cid, sentinel)
+    memory.writes.clear()
+    memory.read = Mock(wraps=memory.read)
+    probe = Mock(return_value=True)
+    args = (engine, owner, "smtp_password", cid)
+    calls = (lambda: secrets.check_secret(*args, probe), lambda: secrets.save_secret(*args, sentinel[::-1]),
+             lambda: secrets.remove_secret(*args))
+    before = dump_books(engine)
+    with approval_scope._running_as(app, company_id=cid):
+        copied = copy_context()
+        for call in calls:
+            with pytest.raises(Refusal) as exc:
+                call()
+            assert exc.value.code == "forbidden"
+            assert_clean(sentinel, exc.value, exc.value.__dict__)
+    for call in calls:
+        with pytest.raises(Refusal) as exc:
+            copied.run(call)
+        assert exc.value.code == "forbidden"
+    memory.read.assert_not_called()
+    probe.assert_not_called()
+    assert memory.writes == [] and list(memory.items.values()) == [sentinel]
+    assert dump_books(engine) == before
+
+
+def test_the_binding_handle_reads_and_writes_the_shared_key(memory, sentinel):
+    """One key for the mail bindings of the books: each company's handle reads it, and none deletes it."""
+    key_item = "erpclaw-v3-smtp-binding-key"
+    with approval_scope._running_as("email", company_id=str(uuid4())):
+        handle = secrets.binding_store()
+        handle.write(key_item, sentinel)
+        assert handle.read(key_item) == sentinel
+    with approval_scope._running_as("email", company_id=str(uuid4())):
+        handle = secrets.binding_store()
+        assert handle.read(key_item) == sentinel
+        handle.write(key_item, sentinel[::-1])
+        assert handle.read(key_item) == sentinel[::-1]
+        with pytest.raises(Refusal) as exc:
+            handle.delete(key_item)
+        assert exc.value.code == "forbidden"
+    assert memory.items == {key_item: sentinel[::-1]}
 
 
 def test_macos_existing_read_command(monkeypatch, sentinel):

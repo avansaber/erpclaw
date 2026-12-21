@@ -92,7 +92,15 @@ def _plan(ctx: Ctx, inp: BillProjectTime) -> TimeBilling:
     return TimeBilling(project, entries, hours, up_to, invoice, preview)
 
 
+def refuse_blank_tax(names: list[str] | None) -> None:
+    """A blank tax name is refused, never dropped, so that it is not read as no tax. A waiting card that holds one
+    ends with this refusal when it is approved."""
+    if any(not name.strip() for name in names or []):
+        raise Refusal("A tax name is blank. Name the tax, or leave it out.", "invalid_field", field="taxes")
+
+
 def preview_bill(ctx: Ctx, inp: BillProjectTime) -> Preview:
+    refuse_blank_tax(inp.taxes)
     plan = _plan(ctx, inp)
     shown = Shown(ctx.currency)
     shown.title("Bill project time")

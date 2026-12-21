@@ -37,7 +37,7 @@ def real_books(engine, monkeypatch):
 
 def _give_consent(engine, provider: str, model: str) -> None:
     card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"],
-                             dict(route_for_request(provider, model)))
+                             dict(route_for_request(provider, model, endpoint="models.example.test:443")))
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
 
 

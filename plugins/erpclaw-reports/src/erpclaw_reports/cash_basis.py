@@ -149,16 +149,19 @@ def _bill_paid(ctx: Ctx, day: dt.date) -> dict[str, Decimal]:
     payment_ids = list(ctx.conn.execute(select(supplier_payment.c.id).where(
         supplier_payment.c.company_id == ctx.company_id, supplier_payment.c.posting_date <= day)).scalars())
     posted, undone = _posted(ctx, "supplier_payment", day), _undone(ctx, "supplier_payment", day)
-    live = [pid for pid in payment_ids if pid in posted and pid not in undone]
+    live = {pid for pid in payment_ids if pid in posted and pid not in undone}
     if not live:
         return {}
-    sp, alloc = supplier_payable, supplier_payment_allocation
+    sp, alloc, payment = supplier_payable, supplier_payment_allocation, supplier_payment
     out: dict[str, Decimal] = {}
-    for r in ctx.conn.execute(select(sp.c.source_id, alloc.c.functional_amount).join(
-            sp, (sp.c.company_id == alloc.c.company_id) & (sp.c.id == alloc.c.payable_id)).where(
-            alloc.c.company_id == ctx.company_id, alloc.c.payment_id.in_(live),
-            sp.c.source_type == "supplier_bill")).mappings():
-        out[r["source_id"]] = out.get(r["source_id"], ZERO) + to_decimal(r["functional_amount"])
+    # Joined to the payments of the day, not one parameter for each payment; the standing ones count.
+    paid_q = select(alloc.c.payment_id, sp.c.source_id, alloc.c.functional_amount).select_from(alloc.join(
+        sp, (sp.c.company_id == alloc.c.company_id) & (sp.c.id == alloc.c.payable_id)).join(
+        payment, (payment.c.company_id == alloc.c.company_id) & (payment.c.id == alloc.c.payment_id))).where(
+        alloc.c.company_id == ctx.company_id, payment.c.posting_date <= day, sp.c.source_type == "supplier_bill")
+    for r in ctx.conn.execute(paid_q).mappings():
+        if r["payment_id"] in live:
+            out[r["source_id"]] = out.get(r["source_id"], ZERO) + to_decimal(r["functional_amount"])
     return out
 
 

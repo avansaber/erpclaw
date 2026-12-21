@@ -231,6 +231,8 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
     ctx.extra["sales_convert_files"] = [
         {"id": f["id"], "file_id": f["file_id"], "name": f["name"], "media_type": f["media_type"],
          "size": f["size"], "sha256": f["sha256"]} for f in follows]
+    unbilled = _unbilled_orders(ctx, plan)
+    ss.warn_second_issue(sh, ctx, cust["id"], unbilled)
     token = state_token(quote["id"], quote["status"], quote["total"], quote["valid_till"],
                    quote["converted_invoice_id"], cust["id"], ctx.today, total,
                    *[(ln["item_id"], ln["quantity"], ln["rate"]) for ln in quote["lines"]],
@@ -239,7 +241,13 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
                    *[(f["id"], f["file_id"], f["sha256"]) for f in follows],
                    *[_netted_token(n) for n in plan.netted])
     # the approval amount: the converted invoice's total, in the books currency
-    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=total))
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=total),
+                   policy_class=ss.card_class(unbilled))
+
+
+def _unbilled_orders(ctx: Ctx, plan: ConvertPlan) -> tuple[ss.Unbilled, ...]:
+    """The sales orders whose delivered goods the conversion issues again (a draft issues none)."""
+    return ss.unbilled_orders(ctx, plan.customer["id"], {i.item["id"]: i.item["name"] for i in plan.stock.issued})
 
 
 def _netted_token(n) -> tuple:
@@ -259,6 +267,7 @@ def read_set_convert(ctx: Ctx, inp: ConvertEstimate) -> list[tuple[str, str]]:
             *[("item", item["id"]) for item in plan.items],
             *[("attachment", f["id"]) for f in _followed_files(ctx, plan.quote["id"])],
             *plan.stock.read_set,
+            *[("sales_order", found.order_id) for found in _unbilled_orders(ctx, plan)],
             *[row for n in plan.netted for row in (
                 ("sales_invoice", n.invoice["id"]), ("sales_invoice_line", n.line["id"]),
                 *[("tax_line", i) for i in n.tax_ids])]]

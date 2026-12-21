@@ -120,6 +120,24 @@ def test_transport_fault_refused(probe, monkeypatch, method, code, exc):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("status,body", [(500, b"{}"), (503, b""), (200, b"not json")])
+def test_no_answer_from_a_host_that_answered_keeps_its_status(probe, monkeypatch, status, body):
+    th.fake_transport(monkeypatch, lambda req: (status, body))
+    with pytest.raises(Refusal) as got:
+        call(probe, KEY, "GET", URL)
+    assert got.value.http_status == status
+
+
+def test_no_answer_from_a_host_not_reached_has_no_status(probe, monkeypatch):
+    def handle(request):
+        raise ConnectionError("down")
+
+    th.fake_transport(monkeypatch, handle)
+    with pytest.raises(Refusal) as got:
+        call(probe, KEY, "GET", URL)
+    assert not hasattr(got.value, "http_status")
+
+
 def test_refusal_texts(probe, monkeypatch):
     th.fake_transport(monkeypatch, lambda req: (500, b"{}"))
     with pytest.raises(Refusal) as get_got:

@@ -125,15 +125,14 @@ class Take:
 
 # ---------------------------------------------------------------- open credits: the rest the next bills take
 
-def _allocated(ctx: Ctx, credit_ids: list[str]) -> dict[str, Decimal]:
-    if not credit_ids:
-        return {}
-    a = ot.supplier_credit_allocation
-    out: dict[str, Decimal] = {}
-    for credit_id, amount in ctx.conn.execute(select(a.c.credit_id, a.c.amount).where(
-            a.c.company_id == ctx.company_id, a.c.credit_id.in_(credit_ids))).all():
-        out[credit_id] = out.get(credit_id, Decimal(0)) + to_decimal(amount)
-    return out
+def _allocations_of(ctx: Ctx, credits_named) -> list[dict]:
+    """The allocations of the credits that `credits_named` (a condition on the credit table) picks, joined rather
+    than named one by one: the books can hold more credits than one statement can carry as parameters."""
+    a, c = ot.supplier_credit_allocation, ot.supplier_credit
+    return [dict(r) for r in ctx.conn.execute(select(
+        a.c.credit_id, a.c.payable_id, a.c.currency, a.c.amount).select_from(a.join(
+            c, (c.c.company_id == a.c.company_id) & (c.c.id == a.c.credit_id))).where(
+        a.c.company_id == ctx.company_id, credits_named)).mappings()]
 
 
 def open_credits(ctx: Ctx, supplier_id: str) -> list[dict]:
@@ -143,7 +142,9 @@ def open_credits(ctx: Ctx, supplier_id: str) -> list[dict]:
     rows = [dict(r) for r in ctx.conn.execute(select(c).where(
         c.c.company_id == ctx.company_id, c.c.supplier_id == supplier_id, c.c.currency == ctx.currency).order_by(
         c.c.credit_date, c.c.number)).mappings()]
-    taken = _allocated(ctx, [r["id"] for r in rows])
+    taken: dict[str, Decimal] = {}
+    for r in _allocations_of(ctx, ot.supplier_credit.c.supplier_id == supplier_id):
+        taken[r["credit_id"]] = taken.get(r["credit_id"], Decimal(0)) + to_decimal(r["amount"])
     out = []
     for row in rows:
         rest = to_decimal(row["total"]) - taken.get(row["id"], Decimal(0))
@@ -255,11 +256,11 @@ def supplier_credits(ctx: Ctx, inp: SupplierCreditsIn) -> dict:
     rows = list(ctx.conn.execute(q).mappings())
     if not rows:
         return {"credits": []}
-    a = ot.supplier_credit_allocation
-    allocs = list(ctx.conn.execute(select(
-        a.c.credit_id, a.c.payable_id, a.c.currency, a.c.amount).where(
-        a.c.company_id == ctx.company_id,
-        a.c.credit_id.in_([r["id"] for r in rows]))).mappings())
+    named = c.c.credit_date <= inp.as_of
+    if inp.supplier_id is not None:
+        named = named & (c.c.supplier_id == inp.supplier_id)
+    listed = {r["id"] for r in rows}
+    allocs = [r for r in _allocations_of(ctx, named) if r["credit_id"] in listed]
     if any(r["currency"] != ctx.currency for r in allocs):
         raise Refusal("A supplier credit's allocation is not in the books currency.", "payment_source")
     by_credit: dict[str, list[dict]] = {}

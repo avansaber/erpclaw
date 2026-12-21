@@ -15,7 +15,7 @@ from erpclaw_core.textkey import text_key
 from .. import tables as t
 from . import APP, RECORDS_ONLY, committed, token
 from .inspection import (
-    LINK_WORDS, QUARANTINE_WARNING, Source, _mismatch, _on_hand, _read, _warehouse, completion_tracking,
+    LINK_WORDS, QUARANTINE_WARNING, Source, _kept, _mismatch, _on_hand, _read, _warehouse, completion_tracking,
     find_inspection,
 )
 from .template import resolve_item
@@ -27,6 +27,7 @@ NCStatus = Literal["open", "resolved", "cancelled"]
 DocumentKind = Literal["purchase_receipt", "stock_receipt", "work_order", "delivery"]
 LinkKind = Literal["purchase_receipt", "stock_receipt", "work_order", "delivery", "lot", "serial"]
 WORDS = {**LINK_WORDS, "delivery": "Delivery"}
+ALL_RETURNED = "all returned, no longer on hand"
 DOCUMENT_SERVICES = {"purchase_receipt": "purchases.purchase_receipts", "stock_receipt": "stock.goods_receipts",
             "work_order": "manufacturing.work_order", "delivery": "sales.delivery"}
 PIN_FIELDS = ("link_kind", "target_id", "target_number", "source_line_id", "source_line_no",
@@ -141,6 +142,20 @@ def _document(ctx: Ctx, kind: str, number: str) -> tuple[dict, Source]:
     return data, Source(state, {"document": data}, rows, state not in ("reversed", "cancelled"))
 
 
+def _note_returned(kind: str, data: dict, source: Source) -> None:
+    """A receipt stays open when its goods go back, so the pinned line says when all of them are gone."""
+    line = source.facts.get("line")
+    if line is None or source.state != "open":
+        return
+    if kind == "purchase_receipt":
+        gone = 0 < Decimal(line["accepted"]) <= Decimal(line["returned"])
+    else:  # a line of serials has one entry for each unit
+        gone = kind == "stock_receipt" and not any(
+            _kept(entry) for entry in data["lines"] if entry["line"] == line["line"])
+    if gone:
+        source.facts["goods_state"] = ALL_RETURNED
+
+
 def _stock_track(ctx: Ctx, row: dict, source: Source, *, fresh=False) -> None:
     for kind in ("lot", "serial"):
         if not row.get(kind):
@@ -217,6 +232,7 @@ def _fresh_document_pin(ctx: Ctx, inp: RaiseNonConformance) -> tuple[dict, Sourc
     if inp.line is not None:
         row.update(source_line_id=line["id"], source_line_no=line["line"])
         source.facts["line"] = line
+        _note_returned(kind, data, source)
     if tracking:
         row.update(warehouse_id=wh["warehouse"], warehouse=wh["name"])
         _stock_track(ctx, row, source, fresh=True)
@@ -237,6 +253,7 @@ def _current_source(ctx: Ctx, row: dict, *, allow_off: bool) -> Source:
             if line is None:
                 raise _mismatch("line", row["target_number"])
             source.facts["line"] = line
+            _note_returned(kind, data, source)
         if source.present:
             _stock_track(ctx, row, source)
         return source
@@ -334,6 +351,8 @@ def _show(shown: Shown, row: dict, source: Source, offers: list[dict]) -> None:
         shown.line("Warehouse", row["warehouse"])
     if source.state:
         shown.line("Linked state", source.state)
+    if "goods_state" in source.facts:
+        shown.line("Goods", source.facts["goods_state"])
     if "tracking_state" in source.facts:
         shown.line("Tracking state", source.facts["tracking_state"])
     if row["link_kind"] == "purchase_receipt" and (line := source.facts.get("line")):
@@ -465,8 +484,9 @@ def get_non_conformance(ctx: Ctx, inp: NonConformanceNumber) -> Result:
             "linked_state": source.state or None, "inspection": source.facts.get("inspection", {}).get("number"),
             "closed_by": row["closed_by"], "closed_date": row["closed_date"].isoformat() if row["closed_date"] else None,
             "actions": actions, "next_cards": offers}
-    if "tracking_state" in source.facts:
-        data["tracking_state"] = source.facts["tracking_state"]
+    for key in ("goods_state", "tracking_state"):
+        if key in source.facts:
+            data[key] = source.facts[key]
     if row["link_kind"] == "purchase_receipt" and (line := source.facts.get("line")):
         data.update(rejected=line["rejected"], reason=line["reason"])
     card = shown.card()

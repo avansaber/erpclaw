@@ -5,13 +5,14 @@ from erpclaw_core import approvals, models as m
 from erpclaw_core.hosted_consent import consent_matches_route, live_consent, route_fields, route_for_request
 from erpclaw_core.plugins import REGISTRY
 
+ADDRESS = "models.example.test:443"
 SONNET = ("anthropic", "claude-sonnet-4-5")
 HAIKU = ("anthropic", "claude-haiku-4-5")
 
 
 def approve_route(engine, provider, model_id):
     """Propose and approve the consent card for one route; return its route fields."""
-    route = route_for_request(provider, model_id)
+    route = route_for_request(provider, model_id, endpoint=ADDRESS)
     card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(route))
     assert card.status == "card", card
     out = approvals.approve(engine, card.approval_id, card.digest)
@@ -92,7 +93,7 @@ def test_same_route_again_withdraws_the_old_row_and_keeps_the_other_route(engine
 
 def test_version_2_approval_of_the_same_route_withdraws_version_1(engine):
     """Mutation: index or withdraw by the digest, so the version-1 row stays live beside version 2."""
-    v1 = route_fields("hosted", "anthropic", "claude-sonnet-4-5", "", wording_version="1")
+    v1 = route_fields("hosted", "anthropic", "claude-sonnet-4-5", ADDRESS, wording_version="1")
     approve_fields(engine, v1)
     rows = live_rows(engine)
     assert len(rows) == 1 and rows[0]["wording_version"] == "1"

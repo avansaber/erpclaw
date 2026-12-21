@@ -146,7 +146,7 @@ def _check_shape(conn: Connection, versions: set[str], tables: list) -> None:
     """
     from . import backup_reflect
     from .models import plugin_install
-    from .plugins import REGISTRY, missing_app_message
+    from .plugins import REGISTRY, left_out_words, missing_app_message
 
     present = {name: {c["name"] for c in columns}
                for (_, name), columns in inspect(conn).get_multi_columns().items()}
@@ -154,7 +154,7 @@ def _check_shape(conn: Connection, versions: set[str], tables: list) -> None:
         records = conn.execute(select(plugin_install.c.name, plugin_install.c.version))
         for name, version in sorted(records, key=lambda row: row.name):
             if name not in REGISTRY.plugins:
-                raise BackupRefused(missing_app_message(name, version))
+                raise BackupRefused(left_out_words(name, version) or missing_app_message(name, version))
 
     core, chains = backup_reflect.chains()
     if versions - set(core).union(*chains.values()):
@@ -457,7 +457,31 @@ def _read(path: Path) -> tuple[dict, dict[str, list[str]]]:
     return manifest, files
 
 
-def _check_engine(manifest: dict) -> None:
+def _backup_approvals(files: dict[str, list[str]]) -> tuple:
+    """The approvals the backup itself holds."""
+    from . import admission
+
+    return tuple(admission.approval_from_row(dict(row)) for row in _rows(files.get("app_approval", [])))
+
+
+def _refuse_left_out(records: list, files: dict[str, list[str]]) -> None:
+    """Refuse a backup that records an approved app which was left out, naming what failed."""
+    from .manifest import PUBLISHER
+    from .plugins import REGISTRY, left_out_words
+
+    approvals = _backup_approvals(files)
+    for rec in records:
+        name, recorded = rec.get("name"), rec.get("version")
+        if not isinstance(name, str) or not isinstance(recorded, str):
+            continue  # refused by the caller's own check of the record
+        p = REGISTRY.plugins.get(name)
+        if p is None or p.manifest.publisher == PUBLISHER:  # a newer version of an outside app is another matter
+            words = left_out_words(name, recorded, rec.get("artifact_digest") or "", approvals)
+            if words is not None:
+                raise BackupRefused(words)
+
+
+def _check_engine(manifest: dict, files: dict[str, list[str]]) -> None:
     from .plugins import REGISTRY
 
     head = core_head()
@@ -465,6 +489,7 @@ def _check_engine(manifest: dict) -> None:
         raise BackupRefused(f"the backup is at core revision {manifest['core_revision']}, this engine at {head}; "
                             "a backup restores only into an engine at its own core revision, so restore it with "
                             f"an engine at core revision {manifest['core_revision']}")
+    _refuse_left_out(manifest["plugins"], files)
     for rec in manifest["plugins"]:
         p = REGISTRY.plugins.get(rec["name"])
         if p is None:
@@ -866,8 +891,9 @@ def _require_identity(manifest: dict, files: dict[str, list[str]]) -> str:
 
 
 def _backfills_to_run(recorded_core: str, backup_versions: set[str]):
-    """The registered backfills between the backup's revisions and this engine's heads, and the columns they
-    may change. A backup at head has none between, so the list is then empty."""
+    """The registered backfills between the backup's revisions and this engine's heads, in the order they run
+    (core's, then each app's, each chain oldest first), and the columns they may change. A backup at head has
+    none between, so the list is then empty."""
     from . import backfills as backfills_mod
     from .backup_reflect import chains
 
@@ -880,7 +906,7 @@ def _backfills_to_run(recorded_core: str, backup_versions: set[str]):
     for chain in plugin_chains.values():
         recorded = [v for v in backup_versions if v in chain]
         pending += newer(chain, recorded[0]) if recorded else []
-    run = [revision for revision in pending if revision in backfills_mod.REGISTRY]
+    run = backfills_mod.in_run_order(pending)
     return run, (backfills_mod.allowed_columns(run) if run else set())
 
 
@@ -916,7 +942,7 @@ def _restore_sqlite(path: Path, target: NewSqliteFile) -> RestoreResult:
     load_plugins()
     manifest, files = _read(Path(path))
     try:
-        _check_engine(manifest)
+        _check_engine(manifest, files)
     except BackupRefused:
         raise BackupRefused(SQLITE_RESTORE_MESSAGE) from None
     if [json.loads(line) for line in files["plugin_install"]] != manifest["plugins"]:
@@ -1087,11 +1113,11 @@ def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> Restor
     from . import models as m
     from .grants import apply_grants, revoke_consent_executors
     from .migrate import applied_revisions, branch_scripts, upgrade
-    from .plugins import REGISTRY, BooksRefused, check_books, load_plugins
+    from .plugins import REGISTRY, BooksRefused, _branch_ids, check_books, load_plugins, migration_order
 
     load_plugins()
     manifest, files = _read(Path(path))
-    _check_engine(manifest)
+    _check_engine(manifest, files)
     if [json.loads(line) for line in files["plugin_install"]] != manifest["plugins"]:
         raise BackupRefused("the backup's app install records differ from its manifest")
     _require_mark(files)
@@ -1113,8 +1139,10 @@ def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> Restor
         with engine.connect() as conn:
             stage.begin(conn)
             upgrade(conn, manifest["core_revision"])
-            for rev in sorted(json.loads(line)["version_num"] for line in files[VERSION_TABLE]):
-                if rev != manifest["core_revision"]:
+            versions = _versions(files[VERSION_TABLE])
+            for name in migration_order(REGISTRY.order):  # an app's table may hold a key into another app's
+                branch = REGISTRY.plugins[name].migrations
+                for rev in versions & _branch_ids(branch) if branch is not None else ():
                     upgrade(conn, rev)  # each plugin's branch to the revision the backup records
             triggers = _plugin_triggers(conn)
             _suspend(conn, triggers)  # a copy of a state, not business steps

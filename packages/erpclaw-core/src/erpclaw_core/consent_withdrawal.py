@@ -24,6 +24,9 @@ TEXT = {
     "asks_again": "Once you approve, the assistant asks again at the next consent check for {model} from "
                   "{provider} on this connection.",
     "marked": "These test or demo books skip the hosted model consent check.",
+    "no_address": "This consent names no address, so it no longer counts. Withdrawing it takes it off this list.",
+    "withdrawn_no_address": "Withdrawn. This consent named no address, so it no longer counted. What was already "
+                            "sent can't be recalled.",
     "on_its_way": "Withdrawing consent does not cancel a request that has already passed the check.",
     "recall": "What was already sent can't be recalled.",
     "withdrawn": "Withdrawn. The assistant asks again at the next consent check for {model} from {provider} "
@@ -138,6 +141,8 @@ def preview_withdrawal(ctx: Ctx, inp: WithdrawHostedConsent) -> Preview:
 
     if _marked(ctx.conn):
         sh.book(TEXT["marked"])
+    elif not row["endpoint_host"]:
+        sh.book(TEXT["no_address"])
     else:
         sh.book(TEXT["asks_again"].format(provider=choice["provider_name"], model=choice["model_name"]))
     sh.book(TEXT["on_its_way"])
@@ -162,6 +167,7 @@ def commit_withdrawal(ctx: Ctx, inp: WithdrawHostedConsent, key: str) -> Result:
 
     provider_name, model_name = _names(inp.provider, inp.model)
     words = ("Withdrawn. " + TEXT["marked"] if _marked(ctx.conn)
+             else TEXT["withdrawn_no_address"] if not row["endpoint_host"]
              else TEXT["withdrawn"].format(provider=provider_name, model=model_name))
     return Result(words, {"provider": inp.provider, "model": inp.model})
 

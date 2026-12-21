@@ -72,6 +72,15 @@ def _convert(ctx: Ctx, foreign: Decimal, bill_currency: str, rate_spelling: str)
     return to_decimal(out["value"]["value"])
 
 
+def refuse_blank_line_taxes(lines: list | None, key: str = "lines") -> None:
+    """A blank tax name on a line is refused, never dropped, so that it is not read as no tax. A waiting card that
+    holds one ends with this refusal when it is approved."""
+    for index, line in enumerate(lines or []):
+        if any(not name.strip() for name in line.taxes or []):
+            raise Refusal("A tax name is blank. Name the tax, or leave it out.", "invalid_field",
+                          field=f"{key}.{index}.taxes")
+
+
 def _plain_amount(value):
     from erpclaw_core.money import PLAIN
 
@@ -1082,6 +1091,7 @@ def find_bill_by_key(ctx: Ctx, key: str) -> Result | None:
 
 
 def preview(ctx: Ctx, inp: RecordBillInput) -> Preview:
+    refuse_blank_line_taxes(inp.lines)
     return preview_bill(ctx, _request(ctx, inp))
 
 

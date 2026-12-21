@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Annotated, Literal
 
 from pydantic import BeforeValidator, Field, WithJsonSchema, StringConstraints, field_validator, model_validator
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, select, union_all
 
 from . import administration, feedback, models as m, opening_position, outbox, people, supplier_payments, supplier_payment_reversals as supplier_reversal
 from . import dimension_service, policy, supplier_payment_service
@@ -126,22 +126,27 @@ def payables(ctx: Ctx, period: Period, supplier: str | None, city: str | None) -
     party, posting = m.party, m.posting
     original = posting.alias("payable_original")
     reverse = posting.alias("payable_reverse")
-    item_post = ((item.c.source_type == OPENING) & (original.c.id == item.c.posting_id)) | (
-        (item.c.source_type == DELIVERY) & (original.c.voucher_type == DELIVERY) &
-        (original.c.voucher_id == item.c.source_id)) | (
-        (item.c.source_type == BILL) & (original.c.voucher_type == BILL) &
-        (original.c.voucher_id == item.c.source_id))
     reversed_item = exists(select(reverse.c.id).where(reverse.c.company_id == ctx.company_id,
         reverse.c.reverses_posting_id == original.c.id, reverse.c.posting_date <= end))
-    q = (select(item.c.id, item.c.functional_amount, party.c.id.label("supplier_id"), party.c.name)
-         .join(party, (party.c.id == item.c.supplier_id) & (party.c.company_id == item.c.company_id))
-         .join(original, (original.c.company_id == item.c.company_id) & item_post)
-         .where(item.c.company_id == ctx.company_id, item.c.posting_date <= end, ~reversed_item))
-    if supplier:
-        q = q.where(party.c.id == find_supplier(ctx, supplier)["id"])
-    items = ctx.conn.execute(q.limit(201)).all()
-    if len(items) > 200:
-        raise Refusal("There are more than 200 supplier items, so no complete balance can be stated.", "owed_items_limit")
+    supplier_id = find_supplier(ctx, supplier)["id"] if supplier else None
+
+    def items_of(source_type, its_posting):
+        q = (select(item.c.id, item.c.functional_amount, party.c.id.label("supplier_id"), party.c.name)
+             .join(party, (party.c.id == item.c.supplier_id) & (party.c.company_id == item.c.company_id))
+             .join(original, (original.c.company_id == item.c.company_id) & its_posting)
+             .where(item.c.company_id == ctx.company_id, item.c.source_type == source_type,
+                    item.c.posting_date <= end, ~reversed_item))
+        return q.where(party.c.id == supplier_id) if supplier_id else q
+
+    def voucher(source_type):
+        return (original.c.voucher_type == source_type) & (original.c.voucher_id == item.c.source_id)
+
+    # One equality join for each kind of item, so each posting is looked up by its key. One join holding all three
+    # kinds with OR reads every posting of the company for each item on file books. Every item is read: a part of
+    # them would state a part of the balance.
+    items = ctx.conn.execute(union_all(items_of(OPENING, original.c.id == item.c.posting_id),
+                                       items_of(DELIVERY, voucher(DELIVERY)),
+                                       items_of(BILL, voucher(BILL)))).all()
     basis = "opening supplier items and deliveries less supplier payments"
     if not items:
         return MetricResult("payables", "Owed by us", period, basis, None, as_of=True)
@@ -169,11 +174,13 @@ def payables(ctx: Ctx, period: Period, supplier: str | None, city: str | None) -
         .join(payment, (payment.c.id == alloc.c.payment_id) & (payment.c.company_id == alloc.c.company_id))
         .join(payment_post, (payment_post.c.company_id == payment.c.company_id) &
               (payment_post.c.voucher_type == "supplier_payment") & (payment_post.c.voucher_id == payment.c.id))
-        .where(alloc.c.company_id == ctx.company_id, alloc.c.payable_id.in_([r.id for r in items]),
-               payment.c.posting_date <= end, ~reversed_payment))
+        .where(alloc.c.company_id == ctx.company_id, payment.c.posting_date <= end, ~reversed_payment))
+    # Matched here, not joined to the items or sent as one parameter for each: of these allocations, those on the
+    # counted items (the named supplier's, when one is named).
     by_item = {r.id: (r.supplier_id, r.name) for r in items}
     for row in ctx.conn.execute(payments):
-        balances[by_item[row.payable_id]] -= minor(row.functional_amount)
+        if row.payable_id in by_item:
+            balances[by_item[row.payable_id]] -= minor(row.functional_amount)
     # A supplier credit lowers only the item's outstanding, which the sums above do not read: take the credit
     # postings off too. A credit source is a declared payable source of a plugin that offers the payable credits
     # read, that opens no item and is no payment; a reversal is left out, since reversed postings are already left
@@ -379,6 +386,8 @@ def get_metric(ctx: Ctx, inp: GetMetric) -> Result:
         text, figures = render(res, sh)
     if omitted:
         text += "\n" + say("receivables_more", total=len(res.rows) + omitted, omitted=omitted)
+    if inp.metric == "payables" and res.supplier_count > len(res.rows):
+        text += "\n" + say("payables_more", date=f"{res.period.end:%d %b %Y}")
     if scope:
         text = text.replace(res.title, f"{res.title} ({', '.join(scope)})", 1)
     return Result(text, {"metric": res.metric, "value": None if res.value is None else str(res.value),
@@ -405,6 +414,7 @@ def _run_metric(ctx: Ctx, inp: GetMetric) -> Result:
 TEXT = {"en": {
     "customer_count_reply": "Customer counts are not in ERPClaw yet.",
     "receivables_more": "{total} customers with balances; {omitted} not shown.",
+    "payables_more": "For the open bills behind these figures, ask for aged payables as of {date}.",
     "metric_receivables_plain": "say what customers owe you",
     "no_records": "There are no {what}s yet.",
     "master_no_match": "No {plural} match \"{name_filter}\".",
@@ -827,16 +837,24 @@ class ConsentHostedModel(Input):
         return True
 
 
-def preview_consent_card(ctx: Ctx, inp: ConsentHostedModel) -> Preview:
-    from .hosted_consent import HOSTED_ENDPOINT_HOST, TEXT, card_words, is_muse_provider
-    if inp.endpoint_host == "":
-        if is_muse_provider(inp.provider):
-            raise Refusal(TEXT["invalid_host"], "consent_unavailable")
-    elif not re.fullmatch(r"[a-zA-Z0-9.-]+", inp.endpoint_host) or inp.endpoint_host.lower() == "localhost":
+def _check_consent_host(inp: ConsentHostedModel) -> None:
+    """A consent names where the data goes: the `host:port` the chat program sent, or the bare host name of a model
+    whose address is fixed here. Never nothing."""
+    from .hosted_consent import ENDPOINT_HOST_MAX, TEXT, endpoint_address
+
+    host = inp.endpoint_host
+    fixed = (len(host) <= ENDPOINT_HOST_MAX and re.fullmatch(r"[a-zA-Z0-9.-]+", host) is not None
+             and host.lower() != "localhost")
+    if not fixed and (not host or endpoint_address(host) != host):
         raise Refusal(TEXT["invalid_host"], "consent_unavailable")
+
+
+def preview_consent_card(ctx: Ctx, inp: ConsentHostedModel) -> Preview:
+    from .hosted_consent import HOSTED_ENDPOINT_HOST, TEXT, card_words
+    _check_consent_host(inp)
     sh = Shown(ctx.currency)
     sh.title(TEXT["title"])
-    if inp.endpoint_host in ("", HOSTED_ENDPOINT_HOST):
+    if inp.endpoint_host == HOSTED_ENDPOINT_HOST:
         sh.line(TEXT["details"], f"{inp.model_id}, {inp.provider}")
     else:
         sh.line(TEXT["details"], f"{inp.endpoint_host}, {inp.model_id}, {inp.provider}")

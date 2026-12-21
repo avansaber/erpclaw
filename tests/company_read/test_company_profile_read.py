@@ -33,6 +33,7 @@ def _unmark(engine):
 def _route_meta(session_id: str, route: str) -> dict:
     out = dict(meta(session_id))
     out["erpclaw/route"] = route
+    out["erpclaw/endpoint"] = "models.example.test:443"
     return out
 
 

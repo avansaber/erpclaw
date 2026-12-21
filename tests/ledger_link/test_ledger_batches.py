@@ -382,6 +382,36 @@ def test_the_closing_and_opening_postings(engine):
     assert sum(1 for _number, posting_id in membership if posting_id == opening_id) == 1
 
 
+@pytest.mark.parametrize("today, locked_through, says, next_action", [
+    ("2028-01-05", None,
+     ("There is no accounting period for today, 2028-01-05.", "Open the next fiscal year"),
+     "open_fiscal_year"),
+    ("2026-12-31", date(2026, 12, 31),
+     ("The period 2026-12-01 to 2026-12-31, which holds today, 2026-12-31, is locked.",
+      "on or after 2027-01-01"), None),
+    ("2027-12-31", date(2027, 12, 31),
+     ("The period 2027-12-01 to 2027-12-31, which holds today, 2027-12-31, is locked.",
+      "Open the next fiscal year", "on or after 2028-01-01"), "open_fiscal_year"),
+])
+def test_a_refusal_for_today_says_why_and_what_to_do(engine, monkeypatch, today, locked_through, says,
+                                                      next_action):
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-12-15")
+    b = _books(engine)
+    _sale(b)
+    _map_all(b)
+    if locked_through is not None:
+        with b.engine.begin() as conn:
+            ledger.lock_through(b.ctx(conn), locked_through)
+    monkeypatch.setenv("ERPCLAW_TODAY", today)
+    with pytest.raises(Refusal) as caught:
+        _make(b, up_to="2026-12-31")
+    assert caught.value.code == ("no_period" if locked_through is None else "period_closed")
+    assert caught.value.data.get("next_action") == next_action
+    for words in (*says, "numbered by the day it is made"):
+        assert words in caught.value.message
+    assert _batches(b) == []
+
+
 def test_the_file_shows_on_the_exports_page(engine):
     from erpclaw_books_server.exports import list_exports, read_export
 

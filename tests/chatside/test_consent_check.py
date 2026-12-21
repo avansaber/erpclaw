@@ -60,7 +60,7 @@ MINI_BUN_TEST = "packages/tui/test/mini/erpclaw-consent-card.test.ts"
 PATCH_FILES = {CHECK, RUNNER, STEP, ACP, BUN_TEST, ACP_BUN_TEST, MINI_BUN_TEST}
 NEW_FILES = {CHECK, BUN_TEST, ACP_BUN_TEST, MINI_BUN_TEST}
 # Each bun suite of the patch: its package, its file, and how many of its tests pass.
-BUN_SUITES = [("core", "test/erpclaw-consent-check.test.ts", 13),
+BUN_SUITES = [("core", "test/erpclaw-consent-check.test.ts", 15),
               ("cli", "test/acp/erpclaw-consent-check.test.ts", 3),
               ("tui", "test/mini/erpclaw-consent-card.test.ts", 2)]
 RUN_HANDLER = "packages/cli/src/commands/handlers/run.ts"
@@ -114,6 +114,25 @@ def test_patch_41_comes_after_patch_39_and_the_readme_names_it():
         assert words in line, words
 
 
+def test_the_readme_gives_the_update_order_and_the_line_of_an_older_chat_program():
+    """An older chat program sends no address and takes the books' refusal for a card that was not approved, so the
+    README names that exact line and says to build the chat program again, before the books start again. A model that
+    the books do not offer ends with the same line, so the entry gives that cause and its way on too."""
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    entry = next(one for one in readme.splitlines() if NOT_APPROVED in one)
+    for words in ("older than your books", "erpclaw serve", "step 6", "step 8"):
+        assert words in entry, words
+    stays = entry.split("If the line stays after that", 1)[1]
+    for words in ("your books do not offer this model", "choose another one (step 7)"):
+        assert words in stays, words
+    update = readme.split("**An update** of ERPClaw", 1)[1].split("\n## ", 1)[0]
+    order = ["Stop the chat", "erpclaw-books-update", "build the chat program again", "Start the books server again",
+             "Start the chat again"]
+    at = [update.index(words) for words in order]
+    assert at == sorted(at), at
+    assert "if in doubt, build it" in update
+
+
 def test_patch_changes_only_its_files():
     assert set(_patch_files(PATCH)) == PATCH_FILES, sorted(_patch_files(PATCH))
     text = PATCH.read_text(encoding="utf-8")
@@ -144,6 +163,21 @@ def test_the_check_is_the_same_for_every_model_and_sends_nothing_of_the_conversa
     # The check sends the session, the route and no arguments: nothing of the request it guards.
     assert "args: {}," in module
     assert "messages" not in module and "prepared" not in module
+
+
+@pytest.mark.parametrize("name,code", [("ADDRESS_UNKNOWN_TEXT", "address_unknown"),
+                                       ("ADDRESS_FIXED_TEXT", "address_fixed")])
+def test_the_line_for_a_refused_address_is_the_books_own(name, code):
+    from erpclaw_books_server import tools
+
+    module = _code(_added_text(PATCH, CHECK))
+    assert f'answer.code === "{code}"' in module
+    said = re.search(name + r""" =((?:\s*\+?\s*"[^"]*")+)""", module)
+    assert said, f"the check holds no line for {code}"
+    assert "".join(re.findall(r'"([^"]*)"', said.group(1))) == "Nothing was sent to the model. " + getattr(tools, name)
+    if code == "address_fixed":
+        # The whole address: a baseURL without /v1 passes the books' check and then misses the model.
+        assert "the baseURL https://api.meta.ai/v1," in getattr(tools, name)
 
 
 # ---------------------------------------------------------------------------

@@ -40,7 +40,8 @@ You can change a sales order only before anything is delivered.
 A refund comes from money the customer paid that is not used yet.
 Undo actions need the reverse right.
 A bookkeeper prepares these cards. Routine sales entries within the owner's
-posting limit can post with no approver.
+posting limit can post with no approver, except an invoice whose card warns
+of a second issue of goods or of a missing sales tax.
 Other entries need a manager or the owner.
 
 This app is on when books start. It needs the Sales quotes app.

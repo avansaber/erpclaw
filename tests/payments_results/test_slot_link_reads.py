@@ -114,10 +114,8 @@ def test_foreign_payment_card_and_fee_agree_with_currency_service(stage, monkeyp
     assert fee["functional_debit"] == Decimal(fee_books) == Decimal("37.50")
 
 
-# The reads left in place: the pay link slot takes the invoice's number from the
-# sales invoice table, and two payments reads of the sales payment table.
+# The reads left in place: two payments reads of the sales payment table.
 _TABLE_READS = Counter({
-    ("links.py", "table 'sales_invoice' is outside the core and this app's tables"): 1,
     ("posting_undone.py", "table 'sales_payment' is outside the core and this app's tables"): 1,
     ("results.py", "table 'sales_payment' is outside the core and this app's tables"): 1,
 })
@@ -141,10 +139,30 @@ def test_import_and_payment_sources_use_published_helpers(name):
     assert not found - allowed, sorted((found - allowed).elements())
 
 
-def test_manufacturing_numbers_use_the_shared_models():
-    source = (Path(__file__).resolve().parents[2] / "plugins" / "erpclaw-manufacturing" / "src"
-              / "erpclaw_manufacturing" / "numbers.py")
-    tree = ast.parse(source.read_text(encoding="utf-8"))
+_MANUFACTURING = (Path(__file__).resolve().parents[2] / "plugins" / "erpclaw-manufacturing" / "src"
+                  / "erpclaw_manufacturing")
+_MANUFACTURING_READ = ("numbers.py", "contracts/bom.py", "contracts/work_order.py", "contracts/kit.py")
+# A local copy that is right where it is, with the reason.
+_MANUFACTURING_COPIES = {
+    ("contracts/kit.py", "_token"):
+        "the one token builder of the kit and work order cards: it fixes the JSON text of a card and its sorted "
+        "rows, which core's state_token takes as given parts and does not build; work_order.py imports it",
+}
+
+
+def test_manufacturing_sources_hold_no_unnamed_local_copy():
+    found = set()
+    for name in _MANUFACTURING_READ:
+        for node in ast.walk(ast.parse((_MANUFACTURING / name).read_text(encoding="utf-8"))):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_token":
+                found.add((name, node.name))
+    assert found == set(_MANUFACTURING_COPIES), sorted(found ^ set(_MANUFACTURING_COPIES))
+
+
+# contracts/bom.py is not read here: it matches a warehouse through core's private masters._match.
+@pytest.mark.parametrize("name", ["numbers.py", "contracts/work_order.py", "contracts/kit.py"])
+def test_manufacturing_sources_use_no_private_core_name(name):
+    tree = ast.parse((_MANUFACTURING / name).read_text(encoding="utf-8"))
     findings = []
     core_names = set()
     for node in ast.walk(tree):
@@ -152,19 +170,23 @@ def test_manufacturing_numbers_use_the_shared_models():
             for alias in node.names:
                 core_names.add(alias.asname or alias.name)
                 if alias.name.startswith("_"):
-                    findings.append(f"numbers.py:{node.lineno}: private core name {alias.name}")
+                    findings.append(f"{name}:{node.lineno}: private core name {alias.name}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("erpclaw_core"):
                     core_names.add(alias.asname or alias.name.split(".")[0])
-        elif isinstance(node, ast.Attribute) and node.attr.startswith("_"):
+    for node in ast.walk(tree):  # after every import is known, also the ones inside a function
+        if isinstance(node, ast.Attribute) and node.attr.startswith("_"):
             root = node
             while isinstance(root.value, ast.Attribute):
                 root = root.value
             if isinstance(root.value, ast.Name) and root.value.id in core_names:
-                findings.append(f"numbers.py:{node.lineno}: private core name .{node.attr}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_token":
-            findings.append(f"numbers.py:{node.lineno}: local _token")
+                findings.append(f"{name}:{node.lineno}: private core name .{node.attr}")
+    assert not findings, "\n".join(findings)
+
+
+def test_manufacturing_numbers_use_the_shared_models():
+    tree = ast.parse((_MANUFACTURING / "numbers.py").read_text(encoding="utf-8"))
     shared = {
         alias.name
         for node in ast.walk(tree)
@@ -173,4 +195,3 @@ def test_manufacturing_numbers_use_the_shared_models():
     }
     assert {"VoucherPair", "VoucherNumbersIn", "VoucherNumber", "VoucherPosting",
             "VoucherNumbersOut"} <= shared, shared
-    assert not findings, "\n".join(findings)

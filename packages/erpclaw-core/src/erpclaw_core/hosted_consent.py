@@ -1,7 +1,9 @@
 """Read hosted consent only when its granting evidence remains verifiable."""
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 
 from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import Connection, RowMapping
@@ -244,25 +246,56 @@ def consent_matches_route(consent, route: dict) -> bool:
 
 
 #: The profile for every non-Muse route the books server checks. Muse keeps
-#: its own profile and host with its own facts; every other provider gets
-#: the decided paragraph with its own name and model. The chat program marks its keyless loopback transport.
-#: Other non-Muse routes carry an empty host, and the card names
-#: no host for it. HOSTED_ENDPOINT_HOST is the old placeholder: no route
-#: carries it anymore, and the card never shows it.
+#: its own profile and its fixed host with its own facts; every other provider
+#: gets the decided paragraph with its own name and model. The chat program
+#: marks its keyless loopback transport. Every other non-Muse route carries the
+#: host and port that the chat program sends its requests to, so a consent holds
+#: for that address alone; a route with no readable address is refused. A Muse
+#: route shows and keeps its fixed host, and counts only when the chat program
+#: sends to that host on port 443, so what its card says stays true.
+#: HOSTED_ENDPOINT_HOST is the old placeholder: no route carries it anymore, and
+#: the card never shows it.
 HOSTED_PROFILE = "hosted"
 HOSTED_ENDPOINT_HOST = "models.example.invalid"
 MUSE_ENDPOINT_HOST = "api.meta.ai"
 UNKNOWN_PROVIDER = "unknown"
 UNKNOWN_MODEL = "unknown"
+#: The width of the consent table's address column.
+ENDPOINT_HOST_MAX = 253
+_ADDRESS = re.compile(r"(?:\[([0-9a-f:.]+)\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?):([1-9][0-9]{0,4})")
 
 
-def route_for_request(provider: str | None, model_id: str | None, *, keyless_loopback: object = None) -> dict:
+def endpoint_address(value: object) -> str | None:
+    """The address the chat program sent, as `host:port` in lower case with an IPv6 host in brackets, or None.
+
+    The port is always written, so no value here ever equals the bare host of the keyless local route. A value with
+    a scheme, path, query or login is no address, and nothing of it is kept.
+    """
+    if not isinstance(value, str) or len(value) > ENDPOINT_HOST_MAX or not value.isascii():
+        return None
+    text = value.lower()
+    found = _ADDRESS.fullmatch(text)
+    if found is None or int(found.group(2)) > 65535:
+        return None
+    if found.group(1) is not None:
+        try:
+            ipaddress.IPv6Address(found.group(1))
+        except ValueError:
+            return None
+    return text
+
+
+def route_for_request(provider: str | None, model_id: str | None, *, keyless_loopback: object = None,
+                      endpoint: object = None) -> dict:
     """The full route fields for a request's provider and model, digest included.
 
     The books server calls this with the route text its chat program sent
     with the request, never with a tool argument. A missing or empty side
-    becomes the unknown route. Values are cut to the columns of the consent
-    table. The engine computes the digest itself, as for the consent card.
+    becomes the unknown route. Provider and model are cut to the columns of the
+    consent table. The address is never cut: one that cannot be read leaves the
+    host empty, which the server refuses. So does a Muse request that goes
+    anywhere but its fixed host on port 443. The engine computes the digest
+    itself, as for the consent card.
     """
     if (provider, model_id, keyless_loopback) == ("ollama-local", "gpt-oss:20b", "127.0.0.1"):
         return route_fields(HOSTED_PROFILE, provider, model_id, "127.0.0.1")
@@ -271,5 +304,7 @@ def route_for_request(provider: str | None, model_id: str | None, *, keyless_loo
     provider = provider[:60]
     model_id = model_id[:200]
     if provider == "muse":
-        return route_fields("muse", "muse", model_id, MUSE_ENDPOINT_HOST, wording_version=WORDING_VERSION)
-    return route_fields(HOSTED_PROFILE, provider, model_id, "", wording_version=WORDING_VERSION)
+        host = MUSE_ENDPOINT_HOST if endpoint_address(endpoint) == f"{MUSE_ENDPOINT_HOST}:443" else ""
+        return route_fields("muse", "muse", model_id, host, wording_version=WORDING_VERSION)
+    return route_fields(HOSTED_PROFILE, provider, model_id, endpoint_address(endpoint) or "",
+                        wording_version=WORDING_VERSION)

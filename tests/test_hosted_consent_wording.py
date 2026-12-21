@@ -1,4 +1,4 @@
-"""A consent covers only the words reviewed for its own version, and a Muse route must name its host."""
+"""A consent covers only the words reviewed for its own version, and every route must name its host."""
 import pytest
 
 from erpclaw_core import approvals
@@ -46,8 +46,11 @@ def test_muse_route_without_a_host_is_refused(engine):
     assert [TEXT["details"], "api.meta.ai, muse-spark-1.3, muse"] in card["lines"]
 
 
-def test_non_muse_route_without_a_host_still_gives_a_card(engine):
-    args = route_fields("other", "other", "model", "")
+def test_non_muse_route_without_a_host_is_refused_and_with_one_shows_it(engine):
+    with pytest.raises(Refusal) as refused:
+        proposal(engine, route_fields("other", "other", "model", ""))
+    assert refused.value.message == TEXT["invalid_host"]
+    args = route_fields("other", "other", "model", "models.example.test:443")
     card = proposal(engine, args).card
     assert card["books"][:2] == paragraph_parts(args)
-    assert [TEXT["details"], "model, other"] in card["lines"]
+    assert [TEXT["details"], "models.example.test:443, model, other"] in card["lines"]

@@ -2,8 +2,9 @@
 and write the same file again when the first import failed."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from pydantic import Field
@@ -44,10 +45,39 @@ def _generated(ctx: Ctx) -> dict | None:
     return dict(row) if row is not None else None
 
 
-def _peek_number(ctx: Ctx, on: date) -> str:
-    """The next LB number for the day's fiscal year, read without taking it: a preview writes nothing,
+def _refusal_for_today(ctx: Ctx, refused: Refusal) -> Refusal:
+    """Why no batch can be made today, and what to do: the books' own refusal names only a day, which the
+    owner did not give."""
+    why = "A batch is numbered by the day it is made, whatever dates its file covers, so today needs an open period."
+    today = ctx.today.isoformat()
+    if refused.code == "no_period":
+        opens = refused.data.get("next_action") == "open_fiscal_year"
+        todo = "Open the next fiscal year, then make the batch again." if opens else \
+            "Make the batch on a day that has an open accounting period."
+        return Refusal(f"There is no accounting period for today, {today}. {why} {todo}", refused.code,
+                       **refused.data)
+    period = ledger.find_period(ctx, ctx.today)
+    later = ctx.conn.execute(select(m.fiscal_period.c.start_date).where(
+        m.fiscal_period.c.company_id == ctx.company_id, m.fiscal_period.c.status == "open",
+        m.fiscal_period.c.start_date > ctx.today).order_by(m.fiscal_period.c.start_date).limit(1)).scalar()
+    data = dict(refused.data)
+    if later is None:
+        data["next_action"] = "open_fiscal_year"
+        after = period["end_date"] + timedelta(days=1)
+        todo = f"Open the next fiscal year, then make the batch on or after {after.isoformat()}."
+    else:
+        todo = f"Make the batch on or after {later.isoformat()}."
+    return Refusal(f"The period {period['start_date'].isoformat()} to {period['end_date'].isoformat()}, which "
+                   f"holds today, {today}, is {period['status']}. {why} {todo}", refused.code, **data)
+
+
+def _peek_number(ctx: Ctx) -> str:
+    """The next LB number for today's fiscal year, read without taking it: a preview writes nothing,
     so the number is taken only at commit, in the same shape `next_number` gives it."""
-    period = ledger.open_period(ctx, on)
+    try:
+        period = ledger.open_period(ctx, ctx.today)
+    except Refusal as refused:
+        raise _refusal_for_today(ctx, refused) from None
     fy = ctx.conn.execute(select(m.fiscal_year.c.label).where(
         m.fiscal_year.c.id == period["fiscal_year_id"])).scalar_one()
     value = ctx.conn.execute(select(m.number_series.c.next_value).where(
@@ -82,7 +112,7 @@ def _plan(ctx: Ctx, up_to: date, include_opening: bool, check_unconfirmed: bool 
     # naming each missing account. The card names the file the peeked number will give; the real
     # number is taken at commit alone.
     # A batch posts nothing, so it is numbered by the day it is made: the day asked for may be locked.
-    number = _peek_number(ctx, ctx.today)
+    number = _peek_number(ctx)
     journal_file.journal_rows(ctx, selection.postings, number)
     return Plan(postings=selection.postings, omitted=selection.omitted, up_to=up_to,
                 include_opening=include_opening, line_count=lines, debit_total=debit,
@@ -227,17 +257,50 @@ def commit_confirm(ctx: Ctx, inp: BatchInput, key: str) -> Result:
                    "confirmed_on": ctx.today.isoformat(), "confirmed_by": ctx.actor})
 
 
-def _rebuild(ctx: Ctx, batch: dict) -> tuple[bytes, Decimal, Decimal]:
-    """The batch's file again, byte for byte as first written, or a refusal. A batch whose postings shared a
-    document number as their Journal No. comes out the same only under that numbering."""
-    postings = _batch_postings(ctx, batch)
-    for shared in (False, True):
-        rows, debit, credit = journal_file.journal_rows(ctx, postings, batch["number"], shared)
+def _numberings(ctx: Ctx, batch: dict, postings: list[dict]) -> Iterator[list[str]]:
+    """The Journal Nos. the batch's file may hold: as the file on disk says, then as a file is numbered now,
+    then as batches already written were."""
+    saved = journal_file.saved_numbers(ctx, batch, postings)
+    if saved is not None:
+        yield saved
+    number = batch["number"]
+    yield journal_file.journal_numbers(ctx, postings, number)
+    yield journal_file.journal_numbers(ctx, postings, number, earlier=False)
+    yield journal_file.journal_numbers(ctx, postings, number, shared=True)
+
+
+def _as_written(ctx: Ctx, batch: dict,
+                postings: list[dict]) -> tuple[list[str], bytes, Decimal, Decimal] | None:
+    """The numbering under which the batch's file comes out byte for byte as first written, with that file
+    and its totals, or None when none does."""
+    for numbers in _numberings(ctx, batch, postings):
+        rows, debit, credit = journal_file.journal_rows(ctx, postings, batch["number"], numbers)
         payload = journal_file.zip_bytes(journal_file.csv_bytes(rows), f"journal-{batch['number']}.csv")
         if journal_file.digest_of(payload) == batch["digest"]:
-            return payload, debit, credit
-    raise Refusal(f"Batch {batch['number']} would not come out the same; nothing was written.",
-                  "ll_batch_changed")
+            return numbers, payload, debit, credit
+    return None
+
+
+def _rebuild(ctx: Ctx, batch: dict) -> tuple[bytes, Decimal, Decimal]:
+    """The batch's file again, byte for byte as first written, or a refusal."""
+    written = _as_written(ctx, batch, _batch_postings(ctx, batch))
+    if written is None:
+        raise Refusal(f"Batch {batch['number']} would not come out the same; nothing was written.",
+                      "ll_batch_changed")
+    return written[1:]
+
+
+def _shown_numbers(ctx: Ctx, batch: dict, postings: list[dict]) -> tuple[list[str], bool]:
+    """The batch's Journal Nos., and whether they are known to be the ones its file holds. The saved file
+    says it even after the books' names changed; without it, the numbering that gives the same file. When
+    neither is left, the numbering of today, which may not be what the file held."""
+    saved = journal_file.saved_numbers(ctx, batch, postings)
+    if saved is not None:
+        return saved, True
+    written = _as_written(ctx, batch, postings)
+    if written is not None:
+        return written[0], True
+    return journal_file.journal_numbers(ctx, postings, batch["number"]), False
 
 
 def preview_again(ctx: Ctx, inp: BatchInput) -> Preview:
@@ -307,8 +370,9 @@ def run_list_batches(ctx: Ctx, inp: ListBatches) -> Result:
 def run_get_batch(ctx: Ctx, inp: BatchInput) -> Result:
     batch = _batch(ctx, inp.batch)
     postings = _batch_postings(ctx, batch)
+    numbers, checked = _shown_numbers(ctx, batch, postings)
     shown_postings = []
-    for posting, number in zip(postings, journal_file.journal_numbers(ctx, postings, batch["number"])):
+    for posting, number in zip(postings, numbers):
         shown_postings.append({
             "document": number,
             "date": posting["posting_date"].isoformat(),
@@ -316,8 +380,14 @@ def run_get_batch(ctx: Ctx, inp: BatchInput) -> Result:
     summary = _batch_summary(batch)
     lines = [f"Batch {batch['number']}: {batch['posting_count']} postings, {batch['status']}, "
              f"file {batch['file_name']}."]
+    data = {**summary, "postings": shown_postings}
+    if not checked:
+        warning = (f"The file {batch['file_name']} is gone or changed, so the numbers below could not be "
+                   f"checked against the file and may differ from what was imported.")
+        lines.append(warning)
+        data.update(numbers_checked=False, warning=warning)
     lines += [f"{p['document']} on {p['date']}" for p in shown_postings]
-    return Result("\n".join(lines), {**summary, "postings": shown_postings})
+    return Result("\n".join(lines), data)
 
 
 CONTRACTS = [

@@ -17,7 +17,6 @@ from sqlalchemy import select
 
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
-from erpclaw_core.db import metadata
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.manifest import SlotDecl
 from erpclaw_core.money import canonical, fmt, to_decimal
@@ -221,12 +220,11 @@ LIST_PAY_LINKS = Contract(
 
 
 def _invoice_number(ctx: Ctx, invoice_id: str) -> str | None:
-    """The invoice's number, read from the sales invoice table. The slot is asked inside other plugins' cards
-    and services (the invoice mail, the invoice document), where a service call made here would not be the
-    caller's own and core refuses it."""
-    invoices = metadata.tables["sales_invoice"]
-    return ctx.conn.execute(select(invoices.c.number).where(
-        invoices.c.company_id == ctx.company_id, invoices.c.id == invoice_id)).scalar_one_or_none()
+    """The invoice's number, from the sales app; None for an invoice this company does not hold. The lookup reads
+    that invoice's row only, so a document or a mail costs the same however many payments the books hold."""
+    pairs = [{"voucher_type": "sales_invoice", "voucher_id": invoice_id}]
+    found = call_service(ctx, "payments", "sales.voucher_numbers", {"pairs": pairs})["numbers"]
+    return found[0]["number"] if found else None
 
 
 def payment_link_fn(ctx: Ctx, invoice_id: str) -> dict | None:
@@ -243,6 +241,6 @@ SLOT_FILLERS = [("payment_link", payment_link_fn)]
 DECLARES = {
     "tool_areas": {"make_pay_link": ToolPlace(area="payments", place=20),
                    "list_pay_links": ToolPlace(area="payments", place=60)},
-    "uses": ["sales.open_invoices"],
+    "uses": ["sales.open_invoices", "sales.voucher_numbers"],
     "slots": {"payment_link": SlotDecl(cardinality="one", selection="the invoice's confirmed card pay link")},
 }

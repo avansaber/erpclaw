@@ -18,12 +18,14 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from erpclaw_core import models as m
+from erpclaw_core import outbox
 from erpclaw_core.common import Ctx, Refusal
 
 NOT_SET_UP = "Email isn't set up."
 NO_SENDER = ("Email isn't set up: the email sender is not saved. "
              "Only the owner can set up the email sender.")
 NO_MAIL_APP = "Email isn't set up: no mail app is installed in these books."
+REMINDER_NOT_SENT = "The reminder is not sent and nothing is recorded: these books have no email sender."
 # The order to name an off mail app in: the SMTP app first, since only the owner installs it.
 MAIL_APPS = ("email", "email_folder")
 
@@ -51,6 +53,20 @@ def not_set_up(ctx: Ctx, state) -> Refusal:
             return Refusal(NOT_SET_UP, "email_not_set_up", next_action="switch_on_plugin",
                            next_fields={"plugin": name})
     return Refusal(NO_MAIL_APP, "email_not_set_up")
+
+
+def check_reminder_sendable(ctx: Ctx, state) -> None:
+    """A reminder is recorded as sent, so one these books would store as not sent is refused: before a card offers
+    it, and again at the commit. The next step switches the folder app off, since one mail app is on at a time."""
+    smtp_ok, sender, _ = state
+    if not outbox.never_sent(ctx.conn, sender if smtp_ok else None):
+        return
+    if smtp_ok:
+        raise not_set_up(ctx, state)
+    if "email" in _recorded_off(ctx):
+        raise Refusal(f"{REMINDER_NOT_SENT} {outbox.SWITCH_TO_EMAIL}, then ask again.", "email_not_set_up",
+                      next_action="switch_off_plugin", next_fields={"plugin": "email_folder"})
+    raise Refusal(f"{REMINDER_NOT_SENT} {outbox.NO_EMAIL_APP}.", "email_not_set_up")
 
 
 def check_mail(ctx: Ctx, state) -> None:

@@ -31,6 +31,7 @@ from erpclaw_core.plugins import is_enabled
 from . import order_tables as ot
 from . import progress as pg
 from . import tables as t
+from .bills import refuse_blank_line_taxes
 from .orders import (PLANNED_STOCK, Discount, Number, OrderTaxLine, PurchaseOrderLineInput,
                      check_line_account, compute_order_tax, line_amount, resolve_line_warehouse)
 
@@ -480,6 +481,7 @@ def _change_rows(sh: Shown, plan: ChangePlan) -> bool:
 
 
 def preview_change(ctx: Ctx, inp: ChangePurchaseOrder) -> Preview:
+    refuse_blank_line_taxes(inp.add_lines, "add_lines")
     plan = _resolve_change(ctx, inp)
     order, sh = plan.order, Shown(ctx.currency)
     sh.title("Change a purchase order")

@@ -26,11 +26,11 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.declarations import Report
 from erpclaw_core.money import fmt, fmt_qty, quantize, share_of, to_decimal
-from erpclaw_core.payable_tables import supplier_payable
+from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
 
 from . import order_tables as ot
 from . import progress as pg
-from .bills import VOUCHER, live_bill_payments
+from .bills import VOUCHER
 from .tables import purchase_bill, purchase_bill_line
 
 OPEN_ORDERS = "open_purchase_orders"
@@ -93,28 +93,48 @@ def _books(ctx: Ctx, value: Decimal, currency: str, bill: dict) -> Decimal:
         return quantize(value * to_decimal(bill["functional_total"]) / to_decimal(bill["total"]), ctx.currency)
 
 
-def _paid_by_bill(ctx: Ctx, bills: dict[str, dict]) -> dict[str, Decimal]:
+def _paid_by_bill(ctx: Ctx, bills: dict[str, dict], chosen) -> dict[str, Decimal]:
     """What payments have paid on each bill, in books money: on each of the bill's payable items, the
     allocations of the payments still standing (the bills module's `live_bill_payments`). The items are the
     bill's own and the goods receipt item it took over, which keeps the receipt's source and carries the
-    bill's number. A credit is no payment and never counts."""
+    bill's number. A credit is no payment and never counts. `chosen` selects the ids of `bills` (or more of
+    them), so the statements carry no parameter for each bill."""
     if not bills:
         return {}
     item, bill = supplier_payable, purchase_bill
-    own = select(item.c.id, item.c.source_id.label("bill_id"), item.c.currency).where(
-        item.c.company_id == ctx.company_id, item.c.source_type == VOUCHER, item.c.source_id.in_(list(bills)))
+    alloc, payment = supplier_payment_allocation, supplier_payment
+    # One row for each allocation of each item, its payment only when it still stands (as `live_bill_payments`).
+    columns = (item.c.id, item.c.currency, alloc.c.amount, payment.c.id.label("payment_id"))
+
+    def with_payments(query):
+        return query.outerjoin(alloc, (alloc.c.company_id == item.c.company_id) & (alloc.c.payable_id == item.c.id)
+                               ).outerjoin(payment, (payment.c.company_id == alloc.c.company_id)
+                                           & (payment.c.id == alloc.c.payment_id) & (payment.c.status == "posted"))
+
+    paid: dict[tuple[str, str], Decimal] = {}  # (bill, item): each item's sum is taken to books money by itself
+    currencies: dict[str, str] = {}
+    own = with_payments(select(item.c.source_id.label("bill_id"), *columns)).where(
+        item.c.company_id == ctx.company_id, item.c.source_type == VOUCHER, item.c.source_id.in_(chosen))
     # Matched as list_bills matches it: the receipt source, the bill's number, its company and its supplier.
-    taken = select(item.c.id, bill.c.id.label("bill_id"), item.c.currency).select_from(bill.join(
+    taken = with_payments(select(bill.c.id.label("bill_id"), *columns).select_from(bill.join(
         item, (item.c.company_id == bill.c.company_id) & (item.c.supplier_id == bill.c.supplier_id)
-        & (item.c.source_type == payables.DELIVERY) & (item.c.source_number == bill.c.number))).where(
-        bill.c.company_id == ctx.company_id, bill.c.id.in_(list(bills)))
-    out: dict[str, Decimal] = {}
+        & (item.c.source_type == payables.DELIVERY) & (item.c.source_number == bill.c.number)))).where(
+        bill.c.company_id == ctx.company_id, bill.c.id.in_(chosen))
     for query in (own, taken):
-        for r in ctx.conn.execute(query).mappings():
-            paid = sum((to_decimal(a["amount"]) for a in live_bill_payments(ctx, r["id"])), ZERO)
-            out[r["bill_id"]] = out.get(r["bill_id"], ZERO) + _books(ctx, paid, r["currency"],
-                                                                      bills[r["bill_id"]])
+        _add_paid((r for r in ctx.conn.execute(query).mappings() if r["bill_id"] in bills), paid, currencies)
+    out: dict[str, Decimal] = {}
+    for (bill_id, item_id), amount in paid.items():
+        out[bill_id] = out.get(bill_id, ZERO) + _books(ctx, amount, currencies[item_id], bills[bill_id])
     return out
+
+
+def _add_paid(rows, paid: dict[tuple[str, str], Decimal], currencies: dict[str, str]) -> None:
+    """Add each row's allocation to its item's sum; an allocation of a payment that no longer stands adds 0."""
+    for r in rows:
+        key = (r["bill_id"], r["id"])
+        amount = ZERO if r["payment_id"] is None else to_decimal(r["amount"])
+        paid[key] = paid.get(key, ZERO) + amount
+        currencies[r["id"]] = r["currency"]
 
 
 def _paid_shares(ctx: Ctx, order_line_ids: list[str]) -> dict[str, Decimal]:
@@ -130,7 +150,7 @@ def _paid_shares(ctx: Ctx, order_line_ids: list[str]) -> dict[str, Decimal]:
                       bill.c.status == "submitted", bill.c.opening.is_(False)))
     billing_bills = {r["id"]: dict(r) for r in ctx.conn.execute(billing).mappings()}
     bill_ids = sorted(billing_bills)
-    paid = _paid_by_bill(ctx, billing_bills)
+    paid = _paid_by_bill(ctx, billing_bills, billing.with_only_columns(bill.c.id))
     lines: dict[str, list[dict]] = {}
     if bill_ids:
         for r in ctx.conn.execute(select(bl.c.id, bl.c.bill_id, bl.c.line_no, bl.c.order_line_id, bl.c.amount)
@@ -258,7 +278,7 @@ def build_order_status(ctx: Ctx, inp) -> Result:
 
 # ---------------------------------------------------------------- supplier purchase history
 
-def _credits_by_bill(ctx: Ctx, bills: dict[str, dict]) -> dict[str, Decimal]:
+def _credits_by_bill(ctx: Ctx, bills: dict[str, dict], chosen) -> dict[str, Decimal]:
     """The supplier credits on each bill, in books money: a credit in another currency at its bill's rate."""
     if not bills:
         return {}
@@ -266,7 +286,9 @@ def _credits_by_bill(ctx: Ctx, bills: dict[str, dict]) -> dict[str, Decimal]:
     for r in ctx.conn.execute(select(ot.supplier_credit.c.bill_id, ot.supplier_credit.c.currency,
                                      ot.supplier_credit.c.total).where(
             ot.supplier_credit.c.company_id == ctx.company_id,
-            ot.supplier_credit.c.bill_id.in_(list(bills)))).mappings():
+            ot.supplier_credit.c.bill_id.in_(chosen))).mappings():
+        if r["bill_id"] not in bills:
+            continue
         value = _books(ctx, to_decimal(r["total"]), r["currency"], bills[r["bill_id"]])
         out[r["bill_id"]] = out.get(r["bill_id"], ZERO) + value
     return out
@@ -291,8 +313,9 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
     for supplier_id, total in ctx.conn.execute(q).all():
         ordered[supplier_id] = ordered.get(supplier_id, ZERO) + to_decimal(total)
     bills = {r["id"]: dict(r) for r in ctx.conn.execute(bq).mappings()}
-    credits = _credits_by_bill(ctx, bills)
-    paid_on = _paid_by_bill(ctx, bills)
+    chosen = bq.with_only_columns(purchase_bill.c.id)  # the same bills as a subquery, not one parameter each
+    credits = _credits_by_bill(ctx, bills, chosen)
+    paid_on = _paid_by_bill(ctx, bills, chosen)
     billed: dict[str, Decimal] = {}
     paid: dict[str, Decimal] = {}
     for bill_id, bill in bills.items():

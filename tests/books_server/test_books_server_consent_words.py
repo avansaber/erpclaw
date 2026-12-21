@@ -27,7 +27,7 @@ from erpclaw_core.hosted_consent import TEXT, consent_matches_route, live_consen
 from erpclaw_core.plugins import REGISTRY
 from test_books_server_consent_cards import _approve, _consent_cards, _metric
 from test_books_server_helpers import build_open, tool_payload
-from test_books_server_route_consent import _company_id, _route_meta, _sign_in_owner, _unmark
+from test_books_server_route_consent import ADDRESS, _company_id, _route_meta, _sign_in_owner, _unmark
 
 ANTHROPIC_ROUTE = "anthropic/claude-sonnet-5-5"
 OPENROUTER_ROUTE = "openrouter/qwen/qwen3.5-9b"
@@ -76,7 +76,7 @@ def real_books(engine, monkeypatch):
 
 def _give_version_9_consent(engine) -> dict:
     """A consent for the Anthropic route as the books held it under the words before."""
-    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", "", wording_version="9")
+    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", ADDRESS, wording_version="9")
     card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(old))
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
     return old
@@ -94,7 +94,7 @@ def _books(card) -> list[str]:
 
 def test_version_10_asks_again_and_the_card_says_nothing_goes_before_the_yes(real_books):
     old = _give_version_9_consent(real_books)
-    route = route_for_request("anthropic", "claude-sonnet-5-5")
+    route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
     assert route["wording_version"] == "10"
     with real_books.connect() as conn:
         given = live_consent(conn, _company_id(real_books), old)

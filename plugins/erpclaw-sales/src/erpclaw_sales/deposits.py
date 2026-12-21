@@ -186,10 +186,7 @@ class RequestDeposit(Input):
     @field_validator("taxes", mode="before")
     @classmethod
     def _clean_taxes(cls, value):
-        if value is None:
-            return None
-        kept = [n.strip() for n in value if isinstance(n, str) and n.strip()]
-        return kept or None
+        return s.named_taxes(value)
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """A deposit is dated today, so the card carries no books date."""
@@ -352,11 +349,14 @@ DECLARES = {"tool_areas": {"request_deposit": ToolPlace(area="quotes_orders", pl
 # ---------------------------------------------------------------- the sales figures' reads
 
 def deposit_invoice_ids(ctx: Ctx, ids: list[str]) -> set[str]:
-    """Which of these invoices are deposits: no sale, so the sales figures leave them out."""
+    """Which of these invoices are deposits: no sale, so the sales figures leave them out.
+
+    The company's deposits are read and matched here: the invoices asked about are every one of a period, more
+    than one statement can carry as parameters."""
     if not ids:
         return set()
-    return {r[0] for r in ctx.conn.execute(select(t.invoice_deposit.c.invoice_id).where(
-        t.invoice_deposit.c.company_id == ctx.company_id, t.invoice_deposit.c.invoice_id.in_(ids)))}
+    return set(ids) & set(ctx.conn.execute(select(t.invoice_deposit.c.invoice_id).where(
+        t.invoice_deposit.c.company_id == ctx.company_id)).scalars())
 
 
 def netted_deposits(ctx: Ctx, ids: list[str]) -> dict[str, list[dict]]:
@@ -364,15 +364,18 @@ def netted_deposits(ctx: Ctx, ids: list[str]) -> dict[str, list[dict]]:
     line order."""
     if not ids:
         return {}
+    wanted = set(ids)
     dep = t.invoice.alias("deposit")
     rows = ctx.conn.execute(select(t.invoice_line.c.invoice_id, dep).select_from(
         t.invoice_line.join(dep, (dep.c.company_id == t.invoice_line.c.company_id)
                             & (dep.c.id == t.invoice_line.c.deposit_invoice_id))).where(
-        t.invoice_line.c.company_id == ctx.company_id, t.invoice_line.c.invoice_id.in_(ids),
+        t.invoice_line.c.company_id == ctx.company_id,
         t.invoice_line.c.deposit_invoice_id.is_not(None)).order_by(
         t.invoice_line.c.invoice_id, t.invoice_line.c.line_no)).mappings()
     out: dict[str, list[dict]] = {}
     for r in rows:
         r = dict(r)
-        out.setdefault(r.pop("invoice_id"), []).append(r)
+        invoice_id = r.pop("invoice_id")
+        if invoice_id in wanted:
+            out.setdefault(invoice_id, []).append(r)
     return out

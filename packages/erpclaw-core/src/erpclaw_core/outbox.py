@@ -31,6 +31,7 @@ PLANNED = "Core"
 LEASE = dt.timedelta(minutes=5)
 BACKOFF = (dt.timedelta(minutes=1), dt.timedelta(minutes=5), dt.timedelta(minutes=30), dt.timedelta(hours=2),
            dt.timedelta(hours=6))
+_NO_SENDER = "it was approved with no sender, so it is not sent from an address the card did not show"
 REASONS = {  # core words every reason; a connector never supplies owner text
     "password_missing": "the mail account's password is not set up",
     "password_refused": "the mail account's password was refused",
@@ -40,7 +41,10 @@ REASONS = {  # core words every reason; a connector never supplies owner text
     "recipient_refused": "the mail server refused the recipient address ({code})",
     "message_refused": "the mail server refused the message ({code})",
     "attachment_unavailable": "the attached file could not be read",
+    "no_sender": f"{_NO_SENDER}. Email it again with a new card",
 }
+SWITCH_TO_EMAIL = "Switch off the Email to a folder app, switch on the Email app and set up its sender"
+NO_EMAIL_APP = "No Email app is installed in these books"
 FOLDER_ONLY = ("This connector writes messages to a folder for the demo and the evals; set up an email account to "
                "send.")
 FOLDER_DONE = "written to the mail folder"
@@ -199,7 +203,8 @@ def _attachment_rows(ctx: Ctx, attachments: tuple) -> list[dict]:
 def enqueue(ctx: Ctx, slot: str, recipient: str, subject: str, body: str, operation_key: str | None, *,
             sender: SenderSnapshot | None = None, attachments: tuple = ()) -> str:
     """Queue the approved message, refusing a header that could inject, anything but one plain recipient, and an
-    attachment that is not the caller's approved stored file."""
+    attachment that is not the caller's approved stored file. A message with no sender can only ever be written to
+    the mail folder, so in books that do not write there it is stored as failed, never queued."""
     credentials.refuse([recipient, subject, body,
                         [sender.from_address, sender.from_name, sender.reply_to] if sender else []])
     for value, what in ((recipient, "recipient"), (subject, "subject")):
@@ -214,15 +219,49 @@ def enqueue(ctx: Ctx, slot: str, recipient: str, subject: str, body: str, operat
             _one_address(sender.reply_to, "reply-to address")
     parts = _attachment_rows(ctx, tuple(attachments))
     oid = new_id()
+    unsendable = never_sent(ctx.conn, sender)
+    detail = _no_sender_detail(ctx.conn) if unsendable else None
     ctx.conn.execute(m.outbox.insert().values(
         id=oid, company_id=ctx.company_id, operation_key=operation_key, slot=slot, recipient=recipient,
-        subject=subject, body=body, status="queued", created_at=clock(), message_id=f"<{oid}@{domain}>",
+        subject=subject, body=body, status="failed" if unsendable else "queued",
+        detail=detail, created_at=clock(), message_id=f"<{oid}@{domain}>",
         from_address=sender.from_address if sender else None, from_name=sender.from_name if sender else None,
         reply_to=sender.reply_to if sender else None, tries=0))
     for part in parts:
         ctx.conn.execute(m.outbox_attachment.insert().values(id=new_id(), outbox_id=oid,
                                                             company_id=ctx.company_id, **part))
     return oid
+
+
+def never_sent(conn: Connection, sender: SenderSnapshot | None) -> bool:
+    """Whether a message queued now with this sender would be stored as not sent: it has none, and these books
+    write no mail folder."""
+    return sender is None and not _marked_for_folder(conn)
+
+
+def way_to_email(conn: Connection, then: str) -> str:
+    """The steps from where these books are to a mail that goes out, ending in `then`, as one sentence without its
+    full stop. With no Email app installed there are none, and the sentence says that."""
+    if slot_available(conn, "send_message"):
+        return f"Set up the Email app's sender, then {then}"
+    if conn.execute(select(m.plugin_install.c.name).where(m.plugin_install.c.name == "email")).first() is None:
+        return NO_EMAIL_APP
+    if slot_available(conn, "deliver_message"):
+        return f"{SWITCH_TO_EMAIL}, then {then}"
+    return f"Switch on the Email app and set up its sender, then {then}"
+
+
+def _no_sender_detail(conn: Connection) -> str:
+    """Why a message with no sender is not sent, and the way out: with the Email app on, a new card."""
+    if slot_available(conn, "send_message"):
+        return REASONS["no_sender"]
+    return f"{_NO_SENDER}. {way_to_email(conn, 'email it again with a new card')}"
+
+
+def not_sent_reason(conn: Connection, oid: str) -> str | None:
+    """The reason, with the way out, of a message stored as not sent; None for any other."""
+    status, detail = conn.execute(select(m.outbox.c.status, m.outbox.c.detail).where(m.outbox.c.id == oid)).one()
+    return (detail or "the reason was not recorded") if status == "failed" else None
 
 
 def slot_available(conn: Connection, slot: str) -> bool:
@@ -553,7 +592,9 @@ def due_rows(conn: Connection) -> list[dict]:
 
 def deliver_pending(engine: Engine) -> list[dict]:
     """Recover first, then send each due queued message through the connector these books have now: the enabled
-    send_message filler, else the folder connector in demo or eval books; otherwise it stays queued with the reason."""
+    send_message filler, else the folder connector in demo or eval books; otherwise it stays queued with the reason.
+    A message approved with no sender is never handed to a send_message filler: it fails with the reason, as it does
+    in books that write no mail folder."""
     if DELIVERY_PLANNED:
         return []
     recover(engine)
@@ -565,8 +606,15 @@ def deliver_pending(engine: Engine) -> list[dict]:
     for r in rows:
         try:
             plugin, fn = REGISTRY.slot_filler("send_message", enabled)
-            _send(engine, r, plugin, fn)
+            if r["from_address"] is None:
+                _fail_without_sender(engine, r["id"])
+            else:
+                _send(engine, r, plugin, fn)
         except EmptySlot:
+            if r["from_address"] is None and not folder_ok:
+                _fail_without_sender(engine, r["id"])
+                results.append(_result(engine, r["id"]))
+                continue
             try:
                 _, fn = REGISTRY.slot_filler("deliver_message", enabled)
             except EmptySlot as e:
@@ -654,6 +702,13 @@ def _set_detail(engine: Engine, oid: str, detail: str) -> None:
     with engine.begin() as conn:
         conn.execute(m.outbox.update().where(m.outbox.c.id == oid, m.outbox.c.status == "queued").values(
             detail=detail))
+
+
+def _fail_without_sender(engine: Engine, oid: str) -> None:
+    """A queued message with no sender that can no longer be written to the mail folder ends as not sent."""
+    with engine.begin() as conn:
+        conn.execute(m.outbox.update().where(m.outbox.c.id == oid, m.outbox.c.status == "queued").values(
+            status="failed", detail=_no_sender_detail(conn)))
 
 
 def _result(engine: Engine, oid: str) -> dict:

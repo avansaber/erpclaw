@@ -2,6 +2,103 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.14.5 (2026-12-21)
+
+### Changed
+
+- Your yes to a hosted model now holds only for the address that its card shows: the name of the server that gets your data, with its port number, such as `api.anthropic.com:443` (a `muse` card shows the name alone). If your data would go to another server or port, your books ask again; a `muse` model is refused instead.
+- After this update, your books ask once more for each hosted model you approved before, except a `muse` model.
+- A `muse` model now works with your books only at its own address, `api.meta.ai` on port 443.
+- A model that the chat program reaches through an add-on (an AI SDK package) no longer works with your books: your books say they cannot read your model's address. Step 7 of the README says what to do.
+- Build the chat program again together with this update, in the order that the README gives under "Back up and update". With an older one, your books refuse every model that needs your consent.
+- The card of a new till now also says when the till has no default taxes.
+- Online shop: after a daily read, the daily line says when the shop refuses the key or no key is set, since when and what to do.
+- When the shop limits the calls, does not answer or gives no usable answer, the daily line says so after three daily runs in a row.
+
+### Fixed
+
+- A counter sale and a project time bill no longer ignore a blank tax name. They refuse it, and so do a till's default taxes, a supplier bill and a purchase order.
+- A card that was already waiting with such a blank name now ends with the refusal when you approve it, and nothing is saved.
+- A bill that an earlier version kept as a draft with a blank tax name can still be submitted, without that tax. Check the tax on such drafts and on entries made before, and the default taxes of your tills.
+- What you owe suppliers is no longer refused above 200 supplier bills and items. It is stated for all of them, for all suppliers or for one.
+- When that answer leaves suppliers out, it now says to ask for aged payables as of its date.
+- Online shop: an order that cannot be read, but whose number can, no longer stops the other orders. The books set it aside, do not post it and tell you.
+- The books ask the shop for such an order again. If you record it by hand, close it by its number with close_shop_row, kind order.
+- An order that you post or close while a read sets it aside stays posted or closed.
+- A very long reason for holding a shop refund is now shortened, and still says what to do.
+- An update or a restore of older books no longer fails because of the name of an added app that depends on Tax. Each app's changes now run after those of the apps whose records they read.
+
+## 3.14.4 (2026-12-21)
+
+### Changed
+
+- With only the Email to a folder app on, in books of your own, the card that emails an invoice, a quote or a purchase order now says before your Yes that the mail will not be sent, why, and what to do. The answer after your Yes says that it is not sent.
+- A mail approved that way, also one still waiting from before, is never sent later. To send it, switch off the Email to a folder app, switch on the Email app and set up its sender, then email it again with a new card.
+- In books of your own, a purchase order is no longer marked sent by such a mail, and a payment reminder that cannot go out is refused before the card, with nothing recorded.
+- With only the Email to a folder app on, in books of your own, the cards that create or change a recurring invoice set to submit and email, and the card that makes its due invoices, now say that no email goes out, and the answer after a run says that no mail went out.
+- Earlier versions marked a purchase order sent, or recorded a reminder as sent, for such a mail, and these may still read as sent. Look at the message list to see which mails were not sent.
+- A reminder step recorded as sent in that way is not offered again, so the customer may never get it.
+- Online shop: a refund that the shop does not give readably, or refuses by itself, no longer stops the reading of other refunds and new orders. The books set it aside and tell you until it is read or closed, or the shop no longer has it.
+- Refunds not tried yet are still read first, so while they wait, a read, also the daily one, brings no orders. Pages of orders left over are read before an unread refund is asked again.
+- The daily run asks for an unread refund again after a week, and at least three days after the last retry. When you ask with fetch_shop_orders, retries take turns with new orders.
+- A refused sign-in, a limit on calls or a shop that cannot be reached still refuses the whole read, except on a retry of one unread refund. When you ask, that read names the refund and says why, and the next one reads orders.
+- An order is now held while a refund the shop listed for it is not read. It goes back to waiting once the refund is read or the shop no longer has it.
+- If you record such a refund by hand, close it by its number with close_shop_row, kind refund. Its order, if not posted, then stays held for you to record by hand and close.
+- Daily work now also counts the shop refunds that wait to be read.
+- You can now ask list_assets for only the assets you sold or scrapped. The list of all assets already showed them.
+- The card that adds a new version of an outside app, when the app is on and still needs a host of yours, now says to switch it off and on again to name the host.
+- Selling an asset against an invoice line now counts only what is left of that line after credit notes, also those of till returns and shop refunds, and after discounts. On an invoice with several income lines, a discount comes off the counted line.
+- If an earlier disposal counted money you had given back, reverse it and dispose of the asset again.
+- While a disposal that counts an invoice line stands, a credit note or till return that takes back the counted line, and any discount on that invoice, are now refused, and such a shop refund is held. Each says what to do. Where the income of several items on an invoice is booked as one amount, the books cannot tell them apart, so a credit note for any of them is refused too.
+- For people who write apps: ERPClaw's own pay-link app can now call a read service it declares while it fills a link in a preview, a read or a document. Another publisher's pay-link app still can only inside an approved card's commit, and none can call a write service.
+- For people who write apps: your app may now import json_holds_value from erpclaw_core.dialect.
+
+### Fixed
+
+- A new journal file of the Ledger file link app no longer uses a document number that an earlier file used. Files already written keep their numbers.
+- get_ledger_batch shows the numbers that the batch's file holds, or says that they could not be checked against the file.
+- When a batch is refused because today has no open accounting period, the refusal now says so and what to do.
+- Quality: inspection and non-conformance cards now say when all the goods of a purchase receipt line went back and are no longer on hand.
+- The list of a document's files no longer says that a file was sent with a mail that failed.
+- A recurring invoice kept as a draft no longer says that it is emailed.
+- When ERPClaw shows older stored text, more ways of writing a secret are now withheld whole, such as a quoted value with more joined to it or a value that starts on a later line. Some harmless lines written in those ways are withheld too.
+- For people who write apps: an input named title is no longer dropped from a tool's form.
+- An older backup with finished work orders now restores instead of being refused.
+- When an added app is left out because its files failed their check, the refusal to back up such books now names the app, what failed and what to do.
+- With very many payments, invoices, bills or orders in the books, some reports and lists could fail. Aged receivables, customer credits, income by customer, the sales figures, payment reminders and what is paid and still owed on an invoice no longer fail for that reason, and their figures are unchanged.
+- The same is true of aged payables, cash-basis profit and loss, supplier purchase history, the bill and goods receipt lists, reorder proposals and the open sales order lines used for planning. What you owe suppliers is still refused when there are more than 200 supplier bills and items; ask for aged payables.
+- A blank tax name on a sales invoice, a repeating invoice or a deposit request is now refused instead of being billed without the tax. A counter sale and a project time bill still ignore a blank name, so check the tax on them.
+
+## 3.14.3 (2026-12-21)
+
+### Added
+
+- You can now bill a delivered sales order in the chat by its number, with its sales tax. Name the tax, and give an item its own taxes where it differs.
+
+### Changed
+
+- In books with a sales tax, the card of an order's invoice that names no tax now says that it adds none, unless the customer is tax exempt. It always asks you, also within your posting limit.
+- When a sales order has delivered goods that are not invoiced yet, a new invoice by item, a converted quote, a submitted draft or repeating invoices for the same customer can take those goods out of stock again. The card now warns you, names the order and asks you, also within your posting limit.
+- Counter sales, service visit bills and shop orders do not give this warning.
+- An added app made outside ERPClaw whose files fail their check when ERPClaw starts no longer stops ERPClaw. The app is left out and never loaded.
+- Books that record such an app do not open, update or restore, and the message names the app, the reason and what to do next. An app whose own code fails while it loads still stops the start.
+- Some harmless text that names a password or an authorization is now withheld whole.
+
+### Fixed
+
+- When the books show older stored text, they now withhold secrets written in more ways: in three quotes, as a quoted sign-in scheme with its value, or going on below its line. Before, a part of such a secret could still show.
+- A list nested very deep is now withheld or refused by the key check. Before, the answer could end in an error.
+- When the books hold back their answer about a card because it holds a key, the answer now still says whether the change was saved, declined or refused. Before, it did not, and the assistant could prepare a saved change again.
+- Code of an app can no longer use the server's own functions that save, check or remove the stored mail password or a model key. Clearing the mail password on the email settings card works as before.
+- A copy of your books that an app check made is now removed also when the check is told to stop.
+- An approved app's folder is now written whole or not at all.
+- The assistant no longer offers to add an app that your books already approve.
+- For a new version of an app, the add card now shows the server address your books already record for it, instead of saying that you still name one.
+- Restoring an older backup now fills in computed values oldest change first, as the update does. No real books were affected, since no such step exists yet.
+- While the sale or scrap of an asset stands, you can no longer move a line that it counts to another account, nor undo a move of such a line. Reverse the disposal first.
+- A sale or scrap that meets a line already moved to another account is now refused, or takes the cost off the account that counts it now. The refusal names what to do, and one cost is not taken off twice.
+- The asset register and the check on a new asset's cost now count an account together with the accounts merged into it.
+
 ## 3.14.2 (2026-12-21)
 
 ### Changed
@@ -117,7 +214,7 @@ What changed in ERPClaw for the people who keep their books with it, newest rele
 
 ### Fixed
 
-- A move-in file is now checked for passwords and keys in every row and cell before its card is shown, and again when you approve it. Before, the check read only what the card showed of the file, so a password in a later row could be saved. A file with a hit is refused. The refusal names the file, the row and the column number, never what the cell holds. A value in a password or key column counts too, also when your column map leaves the column out. Such a column is named exactly password, passwd, pwd, secret, token, authorization, client_secret, api_key, api_token, access_key or secret_access_key (capitals or small letters; a hyphen may stand for an underscore, or the underscore may be left out, as in api-key or apikey), or PayPal client ID or PayPal client secret. A name with other words, such as User password, or API key written with a space, does not count; there only a value the check knows as a password or key by its own shape is found.
+- A move-in file is now checked for passwords and keys in every row and cell before its card is shown, and again when you approve it. Before, the check read only what the card showed of the file, so a password in a later row could be saved. A file with a hit is refused. That check's refusal names the file, the row and the column number, never what the cell holds; a file that the upload page refuses first gets no row or column. A value in a password or key column counts too, also when your column map leaves the column out. Such a column is named exactly password, passwd, pwd, secret, token, authorization, client_secret, api_key, api_token, access_key or secret_access_key (capitals or small letters; a hyphen may stand for an underscore, or the underscore may be left out, as in api-key or apikey), or PayPal client ID or PayPal client secret. A name with other words, such as User password, or API key written with a space, does not count; there only a value the check knows as a password or key by its own shape is found.
 - The mail password is bound to its company. Inside a card or a send of one company, the email app reads that company's saved mail password, and another company's is refused before it is read. Clearing the saved password needs the email app's approved card, with both the person who approved it and that company.
 
 ## 3.7.3 (2026-12-14)

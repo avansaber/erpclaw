@@ -748,6 +748,8 @@ def send_message(settings: ReadCtx, msg: OutboundMessage, mark_data: Callable[[]
         return outcome("no_answer" if marked else "permanent", why=reason)
 
     try:
+        if not msg.from_address:  # approved with no sender: none is put in its place
+            return outcome("permanent", why="no_sender")
         if msg.attachments and not _attachments_sendable(msg.attachments):
             return outcome("permanent", why="message_refused")
         if not _canonical_company_id(msg.company_id):

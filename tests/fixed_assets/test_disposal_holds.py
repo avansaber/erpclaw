@@ -66,7 +66,8 @@ def held(book, posting_type, voucher=None):
     with book.engine.connect() as conn:
         posting_id = conn.execute(query).scalar_one()
         service = REGISTRY.services["fixed_assets.disposals_of_posting"]
-        return service.fn(company_ctx(conn), service.input_model(posting_id=posting_id))
+        found = service.fn(company_ctx(conn), service.input_model(posting_id=posting_id))
+    return {kind: found[kind] for kind in ("proceeds", "cost")}
 
 
 CANCELS = {"invoice": (income_invoice, "cancel_invoice", "invoice", "sales_invoice", "cancel the invoice"),

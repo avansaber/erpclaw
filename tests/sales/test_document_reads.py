@@ -5,8 +5,8 @@ supersedes. The static check scans the three sales apps for contract breaks.
 """
 from __future__ import annotations
 
+import ast
 import json
-import re
 import sys
 from datetime import date
 from decimal import Decimal
@@ -90,6 +90,35 @@ def _invoice(b: Books, quantity: str = "5") -> str:
     return out.data["number"]
 
 
+def _private_core_imports(source: str) -> list[str]:
+    """Every private name imported from core, as module.name, however the import statement is laid out."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            names = [f"{node.module}.{alias.name}" for alias in node.names] if node.module else []
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        else:
+            continue
+        found += [name for name in names if name.split(".")[0] == "erpclaw_core"
+                  and any(part.startswith("_") for part in name.split(".")[1:])]
+    return found
+
+
+@pytest.mark.parametrize("source, found", [
+    ("from erpclaw_core.common import _hidden\n", ["erpclaw_core.common._hidden"]),
+    ("from erpclaw_core.common import (Refusal,\n                                 _hidden)\n",
+     ["erpclaw_core.common._hidden"]),
+    ("def late():\n    from erpclaw_core.masters import \\\n        _match as match\n",
+     ["erpclaw_core.masters._match"]),
+    ("from erpclaw_core import (models,\n                          _hidden)\n", ["erpclaw_core._hidden"]),
+    ("import erpclaw_core._hidden\n", ["erpclaw_core._hidden"]),
+    ("from erpclaw_core.common import (Refusal,\n                                 new_id)\n", []),
+])
+def test_the_private_import_check_reads_whole_statements(source, found):
+    assert _private_core_imports(source) == found
+
+
 def test_the_apps_use_only_the_declared_services():
     hits = []
     for folder in APPS:
@@ -98,8 +127,8 @@ def test_the_apps_use_only_the_declared_services():
             for needle in FORBIDDEN:
                 if needle in text:
                     hits.append(f"{path.relative_to(ROOT)}: {needle}")
-            for match in re.finditer(r"from erpclaw_core\.\w+ import [^\n]*\b_\w+", text):
-                hits.append(f"{path.relative_to(ROOT)}: private import {match.group(0)[:80]}")
+            for name in _private_core_imports(text):
+                hits.append(f"{path.relative_to(ROOT)}: private import {name}")
     assert hits == []
     sent = [str(p.relative_to(ROOT)) for folder in APPS for p in folder.rglob("*.py")
             if "def _normalize_sent_rate" in p.read_text()]

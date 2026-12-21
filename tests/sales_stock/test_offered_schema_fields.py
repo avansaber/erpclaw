@@ -36,13 +36,13 @@ def _offered_parameters(action):
 
 def test_offered_create_invoice_line_carries_rate_and_warehouse_as_text():
     schema = _offered_parameters("create_invoice")
-    assert "order" not in schema["properties"]
+    assert "order" in schema["properties"]
     line = schema["properties"]["items"]["items"]["properties"]
     assert {"item", "quantity", "rate", "warehouse"} <= set(line)
     for field in ("rate", "warehouse"):
         assert line[field]["type"] == "string", field
         assert line[field].get("description"), field
-    assert schema["required"] == ["customer", "items"]
+    assert schema["required"] == ["customer"]  # the items or the order: the books refuse neither and both
 
 
 def _sent_calls(action):

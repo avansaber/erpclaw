@@ -21,10 +21,10 @@ import re
 from typing import Annotated
 
 from pydantic import BeforeValidator, Field, WithJsonSchema
-from sqlalchemy import select, tuple_
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from erpclaw_core import masters
+from erpclaw_core import dialect, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import (Contract, Input, Preview, Result, Service, ServiceModel, Shown,
@@ -36,7 +36,7 @@ from erpclaw_core.plugins import call_service
 
 from . import order_tables as ot
 from . import reorder_tables as rt
-from .follow import open_lines
+from .follow import FINAL, open_lines
 
 NAME = "set_reorder_level"
 READ_NAME = "list_reorder_proposals"
@@ -330,26 +330,68 @@ def _receipt_warehouse_of(ctx: Ctx, item_id: str, cache: dict[str, str | None]) 
     return cache[item_id]
 
 
-def _inflow_rows(ctx: Ctx, lines: list[dict]) -> list[tuple[str, str]]:
-    """The order, receipt and return rows behind the counted open quantities."""
+def _inflow_rows(ctx: Ctx, item_id: str, lines: list[dict]) -> list[tuple[str, str]]:
+    """The order, receipt and return rows behind one item's counted open quantities. They are picked by the item,
+    not by one parameter for each open line."""
     if not lines:
         return []
     order, line = ot.purchase_order, ot.purchase_order_line
-    refs = [(row["order"], row["line"]) for row in lines]
-    inputs = ctx.conn.execute(select(order.c.id, line.c.id).join(
-        line, (line.c.company_id == order.c.company_id) & (line.c.order_id == order.c.id)).where(
-        order.c.company_id == ctx.company_id, tuple_(order.c.number, line.c.line_no).in_(refs))).all()
-    read = [(order.name, number) for number, _ in inputs] + [(line.name, key) for _, key in inputs]
     receipt, part, returned = ot.purchase_receipt, ot.purchase_receipt_line, ot.purchase_return_line
-    receipts = ctx.conn.execute(select(part.c.receipt_id, part.c.id).where(
-        part.c.company_id == ctx.company_id, part.c.order_line_id.in_([key for _, key in inputs]))).all()
+    refs = {(row["order"], row["line"]) for row in lines}
+    item_lines = select(line.c.id).where(line.c.company_id == ctx.company_id, line.c.item_id == item_id)
+    inputs = [(row[0], row[1]) for row in ctx.conn.execute(select(
+        order.c.id, line.c.id, order.c.number, line.c.line_no).join(
+        line, (line.c.company_id == order.c.company_id) & (line.c.order_id == order.c.id)).where(
+        order.c.company_id == ctx.company_id, line.c.item_id == item_id,
+        order.c.status.notin_(FINAL))).all() if (row[2], row[3]) in refs]
+    read = [(order.name, number) for number, _ in inputs] + [(line.name, key) for _, key in inputs]
+    counted = {key for _, key in inputs}
+    receipts = [(row[0], row[1]) for row in ctx.conn.execute(select(
+        part.c.receipt_id, part.c.id, part.c.order_line_id).where(
+        part.c.company_id == ctx.company_id, part.c.order_line_id.in_(item_lines))).all() if row[2] in counted]
     read.extend((receipt.name, key) for key, _ in receipts)
     read.extend((part.name, key) for _, key in receipts)
     if receipts:
-        read.extend((returned.name, key) for key in ctx.conn.execute(select(returned.c.id).where(
-            returned.c.company_id == ctx.company_id,
-            returned.c.receipt_line_id.in_([key for _, key in receipts]))).scalars())
+        received = {key for _, key in receipts}
+        read.extend((returned.name, key) for key, receipt_line_id in ctx.conn.execute(select(
+            returned.c.id, returned.c.receipt_line_id).where(
+            returned.c.company_id == ctx.company_id, returned.c.receipt_line_id.in_(
+                select(part.c.id).where(part.c.company_id == ctx.company_id,
+                                        part.c.order_line_id.in_(item_lines))))).all()
+            if receipt_line_id in received)
     return read
+
+
+def items_of_proposals(ctx: Ctx, item_ids) -> dict[str, dict]:
+    """The items of the proposals: those with a reorder level by a subquery, the others (wanted by component
+    demand alone) in parts."""
+    wanted = set(item_ids)
+    level = rt.purchase_reorder_level
+    items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id, m.item.c.id.in_(
+            select(level.c.item_id).where(level.c.company_id == ctx.company_id)))).mappings()
+        if r["id"] in wanted}
+    missing = sorted(wanted - items.keys())
+    if missing:
+        for named in dialect.id_filters(ctx.conn, m.item.c.id, missing):
+            items.update((r["id"], dict(r)) for r in ctx.conn.execute(select(m.item).where(
+                m.item.c.company_id == ctx.company_id, named)).mappings())
+    return items
+
+
+def _suppliers_of_proposals(ctx: Ctx, supplier_ids: set[str]) -> dict[str, str]:
+    """The names of the suppliers of the levels read: those a level still names by a subquery, the others (a level
+    given another supplier since it was read) in parts."""
+    level = rt.purchase_reorder_level
+    names = dict(ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id.in_(
+            select(level.c.supplier_id).where(level.c.company_id == ctx.company_id)))).all())
+    missing = sorted(supplier_ids - names.keys())
+    if missing:
+        for named in dialect.id_filters(ctx.conn, m.party.c.id, missing):
+            names.update(ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
+                m.party.c.company_id == ctx.company_id, named)).all())
+    return names
 
 
 def _quarantine(ctx: Ctx, item: str, warehouse: str, bins_by_warehouse: dict) -> tuple[Decimal, list]:
@@ -396,12 +438,9 @@ def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
     keys = levels.keys() | demand.keys()
     if not keys:
         return []
-    items = {r["id"]: r for r in ctx.conn.execute(select(m.item).where(
-        m.item.c.company_id == ctx.company_id, m.item.c.id.in_({item for item, _ in keys}))).mappings()}
+    items = items_of_proposals(ctx, {item for item, _ in keys})
     warehouses = {w["warehouse"]: w["name"] for w in _lookup_warehouses(ctx)}
-    supplier_ids = {lv["supplier_id"] for lv in levels.values() if lv["supplier_id"] is not None}
-    suppliers = dict(ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
-        m.party.c.company_id == ctx.company_id, m.party.c.id.in_(supplier_ids))).all()) if supplier_ids else {}
+    suppliers = _suppliers_of_proposals(ctx, {r["supplier_id"] for r in levels.values() if r["supplier_id"]})
     out = []
     lines_by_item: dict[str, list[dict]] = {}
     fallback: dict[str, str | None] = {}
@@ -436,7 +475,7 @@ def reorder_proposals(ctx: Ctx, *, as_of: date) -> list[dict]:
                     (available / daily).to_integral_value(rounding=ROUND_FLOOR))
         item = items[item_id]
         read_set = [("item", item_id), ("stock_warehouse", wid), *free_rows, *bin_rows,
-                    *_inflow_rows(ctx, inflow_lines), *demand_read]
+                    *_inflow_rows(ctx, item_id, inflow_lines), *demand_read]
         if lv:
             read_set.append(("purchase_reorder_level", lv["id"]))
         if item_id in fallback:

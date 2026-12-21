@@ -348,11 +348,11 @@ def test_the_model_is_offered_create_invoice_with_rate_and_warehouse_as_text():
     from erpclaw_sales import OfferedInvoice
 
     schema = REGISTRY.contracts["create_invoice"].tool_schema()["function"]["parameters"]
-    assert "order" not in schema["properties"]
+    assert "order" in schema["properties"]
     line = schema["properties"]["items"]["items"]["properties"]
     assert line["rate"]["type"] == "string" and line["rate"].get("description")
     assert line["warehouse"]["type"] == "string" and line["warehouse"].get("description")
-    assert schema["required"] == ["customer", "items"] and schema["properties"]["items"]["minItems"] == 1
+    assert schema["required"] == ["customer"] and schema["properties"]["items"]["minItems"] == 1
     assert set(schema["properties"]) == set(OfferedInvoice.model_fields)
 
 

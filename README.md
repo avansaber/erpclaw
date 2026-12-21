@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.14.2 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.14.5 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -86,11 +86,11 @@ What ERPClaw promises:
 - Amounts are exact decimals, and every entry balances.
 - Totals and ids on a card come from the books server. It finds the names and numbers you send and refuses ones it cannot find.
 
-ERPClaw works with any model that opencode supports with tool calling. How well it reads your words depends on the model.
+ERPClaw works with models that opencode supports with tool calling. With your books, a model that opencode reaches through an add-on called an AI SDK package does not work (step 7), and a `muse` model works only at its own address, `api.meta.ai`. How well ERPClaw reads your words depends on the model.
 
 ## New in 3.14
 
-ERPClaw 3.14.2, which this guide installs, adds these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
+ERPClaw 3.14.5, which this guide installs, adds these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
 
 **Books in one file.**
 
@@ -113,13 +113,14 @@ ERPClaw 3.14.2, which this guide installs, adds these since 3.6.2. The full list
 
 - **Who did what.** Ask for the audit trail: what happened in your books, newest first, with the time, the person, the action and the document. Ask for the people of your books and their roles. Only a person with the administer_users right can read these: the owner, as books are made (no role below owner holds it).
 - **People.** A card can change a person's role (read only, bookkeeper or manager) or remove a person. A removed person is signed out and loses every right; nothing of theirs is deleted. Only a person with the administer_users right approves these cards: the owner, as books are made.
-- **A posting limit.** You, the owner, can set a posting limit by a card. Then routine entries, such as an invoice, a bill, a payment received or a journal entry, whose amount is at or below the limit post at once with no card, also when a bookkeeper asks for them. An entry that an approval rule sends to another person for approval still asks. A rule whose only approver is you does not stop your own entries: within the limit they post with no card. The answer says so, and the audit trail marks them. With the Budgets app switched on, spending that goes over a budget set to warn also asks, and spending that goes over a budget set to stop is refused. Taking back delivered goods not yet invoiced, stock write-offs, taking a kit apart and a journal entry that credits the bank are routine too. Money going out through a payment, such as paying a supplier or refunding a customer, credit notes, also for goods a customer returns, mail, a return to a supplier, cancels, reversals, removals and changes with no amount on their card, such as a new customer or an item's price, always ask. With no limit, which is how books start, every change asks.
+- **A posting limit.** You, the owner, can set a posting limit by a card. Then routine entries, such as an invoice, a bill, a payment received or a journal entry, whose amount is at or below the limit post at once with no card, also when a bookkeeper asks for them. An entry that an approval rule sends to another person for approval still asks. So does an invoice whose card warns that goods would leave your stock a second time, and, in books with a sales tax, an order's invoice that names no tax for a customer who is not tax exempt. A rule whose only approver is you does not stop your own entries: within the limit they post with no card. The answer says so, and the audit trail marks them. With the Budgets app switched on, spending that goes over a budget set to warn also asks, and spending that goes over a budget set to stop is refused. Taking back delivered goods not yet invoiced, stock write-offs, taking a kit apart and a journal entry that credits the bank are routine too. Money going out through a payment, such as paying a supplier or refunding a customer, credit notes, also for goods a customer returns, mail, a return to a supplier, cancels, reversals, removals and changes with no amount on their card, such as a new customer or an item's price, always ask. With no limit, which is how books start, every change asks.
 - **Several cards at once.** On the waiting page, select several cards and approve them together. Each one is checked and saved on its own, and shows its own result.
 
 **Models, consent and keys.**
 
 - **More models.** OpenAI, Google Gemini, xAI Grok and a local Ollama (step 7).
 - **The hosted model's consent card** says that nothing goes to the provider until you approve, including what you type, a photo or file you add, and your books' answers. The chat page, the full-screen chat, and the `erpclaw run`, `mini` and `acp` commands all check for your approval before every request. Your books refuse a change when their key check finds a password or key in a format it knows. For a move-in file, the check reads every row. Because the words changed, your books ask for consent once more for each hosted model.
+- **A consent names the address.** The chat program tells your books the host and port it sends your model's requests to. The card's details and the list of consents to withdraw show that address, and your yes holds for it alone: another host or port asks again, while a changed path on the same host and port does not. A model whose address the books fix themselves shows that one: a `muse` model's card shows `api.meta.ai`, and the books refuse its requests unless the chat program sends them to that address on port 443. A consent given before the books kept the address no longer counts, so your books ask once more; it stays in the list and you can still withdraw it. When the books cannot read the address, they refuse the request and say what to do. This needs the new books and the new chat program together (see "Back up and update").
 - **Withdraw a consent.** A person who may approve a hosted model consent may also withdraw one, by a card or on the books server's waiting page. The next request to that model on that connection then waits for a new consent. A request that already passed the check finishes, and what was already sent cannot be recalled.
 - **The key check** works in more places, in the chat and at the books server. A message you type that holds a key in a shape the check knows is not sent, and a reply from your books that holds a key is withheld whole. The contents of a PDF or a photo are not checked.
 - **Feedback about the app.** It is off until you switch it on. Then people can save their feedback in your books, and you download a feedback file. When the app makes the file, it masks keys, passwords, ids, links, mail addresses, phone numbers and amounts in the shapes it knows, and the names of your company, customers, suppliers, items and people written exactly as your books hold them, also the names of your CRM contacts and leads and the leads' company names. The owner principal's name and names under two letters are not taken out. Other text stays, such as 40 dollars or a street address, and the scan can mask a whole answer, so read the file before you send it. ERPClaw itself sends no feedback anywhere. Messages you send in the chat go to the model's provider. If you ask for the file there, the provider can see it. You choose whether to send the file.
@@ -381,7 +382,8 @@ Open `~/erpclaw-work/opencode.json` in a text editor (`nano ~/erpclaw-work/openc
    - OpenAI uses `openai/gpt-5.4-mini` with provider `openai` and key `OPENAI_API_KEY`.
    - Google Gemini uses `google/gemini-3.5-flash` with provider `google` and key `GOOGLE_GENERATIVE_AI_API_KEY`.
    - xAI Grok uses `xai/grok-4.3` with provider `xai` and key `XAI_API_KEY`.
-   - Local Ollama uses `ollama-local/gpt-oss:20b` with provider `ollama-local` at `http://127.0.0.1:11434/v1`. Skip the model key step. For real books, the chat skips hosted-model consent for this keyless loopback connection. A remote endpoint or a model key goes through hosted-model consent.
+   - One limit: with your books, you cannot use a model that opencode reaches through an AI SDK package, since the chat program cannot tell the books where its data goes and a `baseURL` on that entry does not change this; where its provider offers an OpenAI-compatible address, add an entry under a new name in `providers`, shaped like the Local Ollama entry below, with the package `@opencode/ai/providers/openai-compatible`, that address as `baseURL` and `"apiKey": "{env:YOUR_KEY_NAME}"` in `settings`, or choose another model.
+   - Local Ollama uses `ollama-local/gpt-oss:20b` with provider `ollama-local` at `http://127.0.0.1:11434/v1`. Skip the model key step. For real books, hosted-model consent is skipped only for `gpt-oss:20b` of the provider `ollama-local`, sent with no key to `http://127.0.0.1:11434/v1` (any port on `127.0.0.1` counts), with no extra header, body override or proxy. Any other local model or any other address, `localhost` included, needs your consent. That consent is kept for the provider, the model and the address (host and port), so another host or port asks again; a changed path on the same host and port does not.
 
    For local Ollama, have `gpt-oss:20b` available in the Ollama server on this computer. Add this entry inside the existing `providers` object:
 
@@ -445,8 +447,10 @@ To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2,
 
 **An update** of ERPClaw, in the `erpclaw` folder (`cd erpclaw`):
 
+The books and the chat program belong together. An update that changes both, such as the one that makes a consent name the address, works only when both are new: on your books, new books refuse an older chat program's requests to a model that needs your consent. Do the steps in this order:
+
 1. Get the new code (`git pull`) and run `uv sync --locked --no-dev --python 3.12`.
-2. Stop the books server (Ctrl-C in its terminal).
+2. Stop the chat (Ctrl and C where `erpclaw serve` runs), then the books server (Ctrl and C in its window).
 3. Bring the books up to the new code, as the owner:
 
    ```
@@ -454,7 +458,9 @@ To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2,
    uv run erpclaw-books-update
    ```
 
-4. Start the books server again (step 5). If `chatside/` changed, build the chat program again (step 6).
+4. If `chatside/` changed (`git pull` lists the changed files; if in doubt, build it), build the chat program again and put it on your PATH (step 6), before you start anything.
+5. Start the books server again (step 5).
+6. Start the chat again (`erpclaw serve`, step 8).
 
 On SQLite books there is no `pg_dump` step. The update command makes its own dated backup beside the file before it rebuilds, and keeps the old file beside the new one (see "Or: one file for the books (SQLite)"). To copy the books by hand, stop the books server first, then copy the whole folder:
 
@@ -468,6 +474,7 @@ Copy the folder, not only `books.db`: after a stop that was cut short, the newes
 
 - **A command says `command not found`.** Open a new terminal window and try again: a window finds a new tool only after it opens. In the new window, run `cd erpclaw` first for the commands that this guide runs in the `erpclaw` folder. If `erpclaw` is still not found, run this line once, then open a new window. On a Mac: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`. On Ubuntu: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`.
 - **The chat page says "The model in your settings cannot be used."** Check the model's name in step 7, and the key that you pasted in step 8. Then stop the chat (Ctrl and C in its window) and start it again (step 8).
+- **The chat says "Nothing was sent to the model, because its card was not approved. Send your message again to see the card." and no card ever shows.** Your chat program is older than your books. Stop it (Ctrl and C where `erpclaw serve` runs), build the chat program again (step 6), and start it again (step 8). If the line stays after that, your books do not offer this model: choose another one (step 7), then stop the chat and start it again (step 8).
 - **The chat says "The books are not reachable yet; try again in a moment."** Check that the books window (step 5) is open and shows no error. Then ask again.
 - **The books server does not start, and says the runtime role "does not hold exactly its policy".** Someone gave the runtime role rights by hand, or took some away. Set them back as the owner, then start the server again:
 

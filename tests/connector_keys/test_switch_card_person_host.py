@@ -131,6 +131,21 @@ def test_card_shows_and_stores_the_host(books):
     assert _listed(books, SHOP)["connects_to"] == [SHOP_HOST, "new-shop.example"]
 
 
+def test_an_app_that_is_on_takes_a_host_by_switching_off_and_on_again(books):
+    """An app that is on gets no switch-on card; switched off by its card, its switch-on card takes the host."""
+    with books.begin() as conn:
+        conn.execute(update(m.plugin_install).where(m.plugin_install.c.name == SHOP).values(status="installed"))
+    owner = door.person(books)
+    on = door.act(books, "switch_on_plugin", {"plugin": SHOP, "host": "shop.example"}, owner)
+    assert (on["kind"], on["code"]) == ("refusal", "plugin_already_on"), on
+    off = door.act(books, "switch_off_plugin", {"plugin": SHOP}, owner)
+    assert off["kind"] == "card", off
+    assert door.approve(books, off["card_id"], off["digest"], owner)["kind"] == "posted"
+    assert _switch_on(books, {"plugin": SHOP, "host": "shop.example"})["kind"] == "posted"
+    row = _row(books, SHOP)
+    assert (row["status"], row["person_host"]) == ("installed", "shop.example")
+
+
 BAD_HOSTS = ["http://shop.example", "shop.example:8443", "user@shop.example", "shop.example/orders",
              "Shop.example", "shop", "192.168.1.20", "0x7f.1", "localhost", "shop.localhost", "shop.example.",
              ".shop.example", "shop..example", "shop_one.example", "shöp.example", "shop example",

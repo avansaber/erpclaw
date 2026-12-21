@@ -22,7 +22,7 @@ from erpclaw_core import models as m
 from erpclaw_core.hosted_consent import live_consent, route_for_request
 from test_books_server_helpers import (Elicitation, build_open, newest_card,
                                        tool_payload, wait_for)
-from test_books_server_route_consent import (_call, _company_id, _route_meta,
+from test_books_server_route_consent import (ADDRESS, _call, _company_id, _route_meta,
                                              _sign_in_owner, _unmark)
 
 ROUTE = "anthropic/claude-sonnet-5-5"
@@ -74,7 +74,7 @@ def test_a_same_call_consent_yes_runs_the_read(real_books):
         assert len(elicit.requests) == 1
         with real_books.connect() as conn:
             consent = live_consent(conn, _company_id(real_books),
-                                   route_for_request("anthropic", "claude-sonnet-5-5"))
+                                   route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS))
             assert consent is not None
 
     asyncio.run(scenario())
@@ -109,7 +109,7 @@ def test_a_same_call_consent_yes_runs_the_write(real_books):
         assert out["action"] == "add_customer", out
         with real_books.connect() as conn:
             consent = live_consent(conn, _company_id(real_books),
-                                   route_for_request("anthropic", "claude-sonnet-5-5"))
+                                   route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS))
             assert consent is not None
 
     asyncio.run(scenario())
@@ -138,7 +138,7 @@ def test_a_consent_decline_runs_nothing(real_books):
         assert len(elicit.requests) == 1
         with real_books.connect() as conn:
             assert live_consent(conn, _company_id(real_books),
-                                route_for_request("anthropic", "claude-sonnet-5-5")) is None
+                                route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)) is None
 
     asyncio.run(scenario())
 
@@ -166,6 +166,6 @@ def test_another_persons_consent_waits(real_books):
         assert elicit.requests == []
         with real_books.connect() as conn:
             assert live_consent(conn, _company_id(real_books),
-                                route_for_request("anthropic", "claude-sonnet-5-5")) is None
+                                route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)) is None
 
     asyncio.run(scenario())

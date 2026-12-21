@@ -18,7 +18,7 @@ KNOWN_SERVICES = {"plan_position_stock", "write_position_stock", "preview_openin
                   "preview_issue", "issue", "preview_return", "return_in", "preview_reverse", "reverse_movements",
                   "list_warehouses", "preview_create_warehouse", "create_warehouse", "preview_make_stock_item",
                   "make_stock_item", "voucher_numbers", "preview_receive", "receive_in", "preview_return_out",
-                  "return_out", "goods_receipts", "receipt_of_voucher", "move_note_model"}
+                  "return_out", "goods_receipts", "receipt_of_voucher", "move_note_model", "entry_marks"}
 KNOWN_CONTRACTS = {"record_opening_stock": "write", "write_off_stock": "write", "record_stock_count": "write",
                    "cancel_stock_movement": "write", "reverse_goods_received": "write",
                    "record_goods_received": "write"}

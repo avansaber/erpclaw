@@ -3,15 +3,21 @@
 The slot's filler answers the link for an invoice, or nothing when the
 invoice has none. An empty slot is the guard: with no filler enabled the
 link is simply absent, and every caller shows the invoice without one.
+
+While it runs, our own app's filler is the caller of its service calls,
+wherever the slot is asked; another publisher's filler is that only inside an
+approved card's commit. Outside the commit the filler calls nothing out.
 """
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from urllib.parse import urlsplit
 
-from .approval_scope import _running_as, slot_call
+from . import outside_runs
+from .approval_scope import _running_as, committing, slot_call
 from .common import Ctx
-from .manifest import NAME
+from .manifest import NAME, PUBLISHER
 from .plugins import EmptySlot, REGISTRY, enabled_plugins
 
 _PROVIDER = re.compile(f"^{NAME}$")
@@ -32,7 +38,10 @@ def link_for(ctx: Ctx, invoice_id: str) -> dict | None:
         owner, fn = REGISTRY.slot_filler("payment_link", enabled_plugins(ctx.conn))
     except EmptySlot:
         return None
-    with _running_as(owner, company_id=ctx.company_id, slot_ctx=ctx), slot_call(ctx, owner):
+    calls_out = nullcontext() if committing(ctx) else outside_runs.closed()
+    ours = REGISTRY.plugins[owner].manifest.publisher == PUBLISHER
+    with calls_out, _running_as(owner, company_id=ctx.company_id, slot_ctx=ctx, filler_reads=ours), \
+            slot_call(ctx, owner):
         found = fn(ctx, invoice_id)
     if found is None:
         return None

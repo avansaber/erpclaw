@@ -90,34 +90,46 @@ def _posted(ctx: Ctx, voucher_type: str, as_of: dt.date) -> set[str]:
         p.c.posting_date <= as_of)).scalars())
 
 
+def _received(ctx: Ctx, query, as_of: dt.date, customer_id: str | None):
+    """`query`, which holds the payment table, narrowed to the payments received on or before the date."""
+    query = query.where(t.payment.c.company_id == ctx.company_id, t.payment.c.posting_date <= as_of)
+    if customer_id is not None:
+        query = query.where(t.payment.c.customer_id == customer_id)
+    return query
+
+
+def _of_payments(ctx: Ctx, table, as_of: dt.date, customer_id: str | None, *columns):
+    """`columns` of the rows of `table` (allocations) that belong to the payments received on or before the date.
+    A join, not a list of ids: the books can hold more payments than one statement can carry as parameters."""
+    query = select(*columns).select_from(table.join(
+        t.payment, (t.payment.c.company_id == table.c.company_id) & (t.payment.c.id == table.c.payment_id))).where(
+        table.c.company_id == ctx.company_id)
+    return _received(ctx, query, as_of, customer_id)
+
+
 def _payments(ctx: Ctx, as_of: dt.date, customer_id: str | None) -> tuple[dict[str, dict], set[str]]:
     """Every payment received on or before the date, and those of them that still stood on it (not reversed on
     or before it)."""
-    q = (select(t.payment, m.party.c.name.label("customer_name"))
-         .join(m.party, (m.party.c.id == t.payment.c.customer_id)
-               & (m.party.c.company_id == t.payment.c.company_id))
-         .where(t.payment.c.company_id == ctx.company_id, t.payment.c.posting_date <= as_of)
-         .order_by(t.payment.c.posting_date, t.payment.c.number))
-    if customer_id is not None:
-        q = q.where(t.payment.c.customer_id == customer_id)
+    q = _received(ctx, select(t.payment, m.party.c.name.label("customer_name"))
+                  .join(m.party, (m.party.c.id == t.payment.c.customer_id)
+                        & (m.party.c.company_id == t.payment.c.company_id))
+                  .order_by(t.payment.c.posting_date, t.payment.c.number), as_of, customer_id)
     posted = _posted(ctx, "sales_payment", as_of)
     rows = {r["id"]: dict(r) for r in ctx.conn.execute(q).mappings() if r["id"] in posted}
     undone = _undone(ctx, "sales_payment", as_of)
     return rows, {pid for pid in rows if pid not in undone}
 
 
-def _refunded(ctx: Ctx, as_of: dt.date, payment_ids: list[str]) -> dict[str, Decimal]:
+def _refunded(ctx: Ctx, as_of: dt.date, customer_id: str | None, payments: dict) -> dict[str, Decimal]:
     """Per payment, the credit that refunds dated on or before the date paid back; a refund reversed on or before
     the date gave its credit back."""
     undone = _undone(ctx, "sales_refund", as_of)
-    rows = [r for r in ctx.conn.execute(select(t.refund_allocation.c.payment_id, t.refund_allocation.c.amount,
-                                               t.refund.c.id.label("refund_id"))
-                                        .join(t.refund, (t.refund.c.id == t.refund_allocation.c.refund_id)
-                                              & (t.refund.c.company_id == t.refund_allocation.c.company_id))
-                                        .where(t.refund_allocation.c.company_id == ctx.company_id,
-                                               t.refund_allocation.c.payment_id.in_(payment_ids),
-                                               t.refund.c.posting_date <= as_of)).mappings()
-            if r["refund_id"] not in undone]
+    query = _of_payments(ctx, t.refund_allocation, as_of, customer_id, t.refund_allocation.c.payment_id,
+                         t.refund_allocation.c.amount, t.refund.c.id.label("refund_id")).join(
+        t.refund, (t.refund.c.id == t.refund_allocation.c.refund_id)
+        & (t.refund.c.company_id == t.refund_allocation.c.company_id)).where(t.refund.c.posting_date <= as_of)
+    rows = [r for r in ctx.conn.execute(query).mappings()
+            if r["refund_id"] not in undone and r["payment_id"] in payments]
     return {pid: sums[0] for pid, sums in _by(rows, "payment_id", "amount").items()}
 
 
@@ -131,31 +143,24 @@ def _by(rows, key: str, *columns: str) -> dict[str, list[Decimal]]:
     return out
 
 
-def _stood_against(ctx: Ctx, as_of: dt.date, invoice_ids: list[str], live: set[str]):
-    """What stood against each named invoice on a day, and the documents that stood there.
-
-    `live` is the standing set `_payments` returns. The sums count the allocations of those
-    payments and the credit notes, discounts and write-offs dated by the day; credit notes, discounts
-    and write-offs are in books money only (a foreign one is refused), so each lowers the invoice's own
-    open amount and its books open amount alike. One reversed on or before the day no longer stood
-    against the invoice; one reversed later still did on the day. Returns `(sums, rows)`: `sums` maps
-    an invoice id to its `paid`, `functional_paid`, `credited`, `discounted` and `written_off` figures;
-    `rows` holds the allocations of the live payments (every invoice's, as the credits leg of
-    `open_invoices` needs them) and, per kind, each document against a named invoice with its number
-    where it has one, its date and its amount.
-    """
-    ids = list(invoice_ids)
-    allocations = [dict(r) for r in ctx.conn.execute(select(
-        t.allocation.c.payment_id, t.allocation.c.invoice_id, t.allocation.c.amount,
-        t.allocation.c.functional_amount).where(
-        t.allocation.c.company_id == ctx.company_id,
-        t.allocation.c.payment_id.in_(list(live)))).mappings()]
-    paid = _by([a for a in allocations if a["invoice_id"] in ids], "invoice_id", "amount",
+def _sums(invoice_ids, allocations: list[dict]) -> dict[str, dict]:
+    """Per invoice, what the allocations paid on it, with nothing yet taken off."""
+    paid = _by([a for a in allocations if a["invoice_id"] in invoice_ids], "invoice_id", "amount",
                "functional_amount")
-    sums = {i: {"paid": paid.get(i, [ZERO, ZERO])[0], "functional_paid": paid.get(i, [ZERO, ZERO])[1],
-                "credited": ZERO, "discounted": ZERO, "written_off": ZERO} for i in ids}
-    rows: dict[str, list[dict]] = {"allocations": allocations, "credit_notes": [], "discounts": [],
-                                   "write_offs": []}
+    return {i: {"paid": paid.get(i, [ZERO, ZERO])[0], "functional_paid": paid.get(i, [ZERO, ZERO])[1],
+                "credited": ZERO, "discounted": ZERO, "written_off": ZERO} for i in invoice_ids}
+
+
+def _take_off(ctx: Ctx, as_of: dt.date, sums: dict[str, dict], only: str | None = None) -> dict[str, list[dict]]:
+    """Add to `sums` (invoice id to figures) the credit notes, discounts and write-offs dated by the day, and
+    return them per kind, each with its number where it has one, its date and its amount.
+
+    These are in books money only (a foreign one is refused), so each lowers the invoice's own open amount and
+    its books open amount alike. One reversed on or before the day no longer stood against the invoice; one
+    reversed later still did on the day. With `only`, the documents of that one invoice are read; else every
+    document dated by the day, of which those of the invoices in `sums` count.
+    """
+    rows: dict[str, list[dict]] = {"credit_notes": [], "discounts": [], "write_offs": []}
     for kind, table, column, key, voucher_type in (
             ("credit_notes", t.credit_note, t.credit_note.c.total, "credited", "sales_credit_note"),
             ("discounts", t.discount, t.discount.c.amount, "discounted", "sales_discount"),
@@ -164,11 +169,11 @@ def _stood_against(ctx: Ctx, as_of: dt.date, invoice_ids: list[str], live: set[s
         columns = [table.c.id, table.c.invoice_id, column.label("amount"), table.c.posting_date]
         if kind == "credit_notes":
             columns.append(table.c.number)
-        got = ctx.conn.execute(select(*columns).where(
-            table.c.company_id == ctx.company_id, table.c.posting_date <= as_of,
-            table.c.invoice_id.in_(ids)).order_by(table.c.posting_date)).mappings()
-        for row in got:
-            if row["id"] in undone:
+        query = select(*columns).where(table.c.company_id == ctx.company_id, table.c.posting_date <= as_of)
+        if only is not None:
+            query = query.where(table.c.invoice_id == only)
+        for row in ctx.conn.execute(query.order_by(table.c.posting_date)).mappings():
+            if row["id"] in undone or row["invoice_id"] not in sums:
                 continue
             sums[row["invoice_id"]][key] += to_decimal(row["amount"])
             entry = {"invoice_id": row["invoice_id"], "posting_date": row["posting_date"],
@@ -176,7 +181,7 @@ def _stood_against(ctx: Ctx, as_of: dt.date, invoice_ids: list[str], live: set[s
             if kind == "credit_notes":
                 entry["number"] = row["number"]
             rows[kind].append(entry)
-    return sums, rows
+    return rows
 
 
 def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
@@ -213,11 +218,15 @@ def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
     cancelled = _undone(ctx, "sales_invoice", as_of)
     invoices = [dict(r) for r in ctx.conn.execute(q).mappings()
                 if r["id"] in posted and r["id"] not in cancelled]
-    ids = [r["id"] for r in invoices]
     payments, live = _payments(ctx, as_of, inp.customer_id)
 
-    stood, stood_rows = _stood_against(ctx, as_of, ids, live)
-    allocations = stood_rows["allocations"]
+    # Every allocation of a standing payment, whatever its invoice: the credits below need them all.
+    a = t.allocation
+    allocations = [dict(r) for r in ctx.conn.execute(_of_payments(
+        ctx, a, as_of, inp.customer_id, a.c.payment_id, a.c.invoice_id, a.c.amount,
+        a.c.functional_amount)).mappings() if r["payment_id"] in live]
+    stood = _sums({r["id"] for r in invoices}, allocations)
+    _take_off(ctx, as_of, stood)
 
     out = []
     for row in invoices:
@@ -243,14 +252,14 @@ def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
             }
         )
 
-    opening = [dict(r) for r in ctx.conn.execute(select(
-        t.opening_allocation.c.payment_id, t.opening_allocation.c.receivable_id, t.opening_allocation.c.amount).where(
-        t.opening_allocation.c.company_id == ctx.company_id,
-        t.opening_allocation.c.payment_id.in_(list(live)))).mappings()]
+    oa = t.opening_allocation
+    opening = [dict(r) for r in ctx.conn.execute(_of_payments(
+        ctx, oa, as_of, inp.customer_id, oa.c.payment_id, oa.c.receivable_id, oa.c.amount)).mappings()
+        if r["payment_id"] in live]
     settled = _by(opening, "receivable_id", "amount")
     used = _by(allocations, "payment_id", "amount")
     used_opening = _by(opening, "payment_id", "amount")
-    refunds = _refunded(ctx, as_of, list(payments))
+    refunds = _refunded(ctx, as_of, inp.customer_id, payments)
     credits = []
     for pid, pay in payments.items():
         left = ZERO

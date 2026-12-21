@@ -31,7 +31,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field, WithJsonSchema, model_validator
+from pydantic import BeforeValidator, Field, WithJsonSchema, field_validator, model_validator
 from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint,
                         Integer, String, Table, Text, UniqueConstraint, delete, select)
 
@@ -339,6 +339,17 @@ def _mail_ready(state) -> bool:
     return bool((smtp_ok and sender is not None) or folder_ok)
 
 
+def _never_sent(ctx: Ctx, state) -> bool:
+    """Whether a run's mail would be stored as not sent in these books."""
+    smtp_ok, sender, _ = state
+    return outbox.never_sent(ctx.conn, sender if smtp_ok else None)
+
+
+def _no_sender_warning(ctx: Ctx, then: str) -> str:
+    """A card's words for a schedule or a run whose mail would not be sent."""
+    return f"No email goes out: these books have no email sender. {outbox.way_to_email(ctx.conn, then)}."
+
+
 def _no_float(v):
     if isinstance(v, (float, bool)):
         raise ValueError("amounts and quantities must be exact (text or integer), never floating point")
@@ -364,12 +375,10 @@ class RecurringItem(Input):
         description="The taxes on this line, each exactly as the owner said it. "
         "Leave out when the owner named no tax.")
 
-    @model_validator(mode="after")
-    def _clean(self):
-        if self.taxes is not None:
-            kept = [n.strip() for n in self.taxes if isinstance(n, str) and n.strip()]
-            self.taxes = kept or None
-        return self
+    @field_validator("taxes", mode="before")
+    @classmethod
+    def _clean_taxes(cls, value):
+        return s.named_taxes(value)
 
 
 class CreateRecurring(Input):
@@ -636,6 +645,8 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
         sh.line("Email", "No")
     if not inp.submit and inp.email:
         sh.warning("Drafts are not emailed: no email goes out until the invoice is submitted.")
+    elif inp.email and _never_sent(ctx, _email_state(ctx)):
+        sh.warning(_no_sender_warning(ctx, "later runs email their invoices"))
     sh.line("Attach files", "Yes" if inp.attach_files else "No")
     if plan.filled_customer and plan.source_invoice is not None:
         sh.filled("customer", cust["name"], "from_invoice",
@@ -686,7 +697,12 @@ def _created_result(ctx: Ctx, number: str, customer: str, total: Decimal, curren
                 f"first {first[0]:%d %b %Y}.")
     else:
         text = f"Saved recurring invoice {number} for {customer}: {shown} each time, {kind}."
-    if email_to:
+    if email_to and not submit:
+        text += " Drafts are not emailed."
+    elif email_to and _never_sent(ctx, _email_state(ctx)):
+        way = outbox.way_to_email(ctx.conn, "later runs email their invoices")
+        text += f" The invoices are not emailed: these books have no email sender. {way}."
+    elif email_to:
         text += f" Each invoice emailed to {email_to}."
     data: dict = {"number": number, "total": str(total)}
     if currency != ctx.currency:
@@ -937,6 +953,10 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
     sh.line("Email", f"Yes, to {plan.customer['email']}" if plan.email else "No")
     sh.line("Attach files", "Yes" if plan.attach_files else "No")
     sh.line("Runs made", "Runs already made do not change.")
+    if plan.email and not plan.submit:
+        sh.warning("Drafts are not emailed: no email goes out until the invoice is submitted.")
+    elif plan.email and _never_sent(ctx, _email_state(ctx)):
+        sh.warning(_no_sender_warning(ctx, "later runs email their invoices"))
     sh.book("Nothing is posted: changing a schedule posts nothing.")
     sh.title("Change a recurring invoice")
     return Preview(sh.card(), state_token(sched["id"], sched["state"], plan.currency, plan.net, plan.discount_percent,
@@ -1555,6 +1575,8 @@ def _plan_run(ctx: Ctx, due: DueRow, email_state) -> RunPlan:
             email_note = "no address"
         elif not _mail_ready(email_state):
             email_note = "not set up"
+        elif _never_sent(ctx, email_state):
+            email_note = "not sent, no email sender"
         else:
             email_to = cust["email"]
     elif sched["email"] and not sched["submit"]:
@@ -1590,6 +1612,27 @@ def _check_make_date(ctx: Ctx, inp: MakeDue) -> date:
     if inp.date is not None and inp.date > ctx.today:
         raise Refusal("Invoices can't be made for a future date.", "future_date")
     return inp.date or ctx.today
+
+
+def _second_issues(ctx: Ctx, plans: list[RunPlan]) -> list[tuple[str, tuple, dict]]:
+    """For the runs that take goods out of stock, by customer: the customer's id, the sales orders that delivered
+    some of those goods and did not invoice them, and by order id the runs that take them."""
+    by_customer: dict[str, list[RunPlan]] = {}
+    for plan in plans:
+        if plan.cannot is None and getattr(plan.stock, "issued", None):
+            by_customer.setdefault(plan.due.customer["id"], []).append(plan)
+    out = []
+    for customer_id, mine in by_customer.items():
+        unbilled = ss.unbilled_orders(ctx, customer_id, {
+            i.item["id"]: i.item["name"] for plan in mine for i in plan.stock.issued})
+        runs = {}
+        for found in unbilled:
+            goods = {item_id for item_id, _, _ in found.goods}
+            runs[found.order_id] = [(plan.due.sched["number"], plan.due.run_no) for plan in mine
+                                    if goods & {i.item["id"] for i in plan.stock.issued}]
+        if unbilled:
+            out.append((customer_id, unbilled, runs))
+    return out
 
 
 def preview_make(ctx: Ctx, inp: MakeDue) -> Preview:
@@ -1724,8 +1767,11 @@ def preview_make(ctx: Ctx, inp: MakeDue) -> Preview:
                     else:
                         sh.book(f"{exchange['name']} ({exchange['number']}) +{sh.amount(-remainder)}")
             _stock_books(sh, ctx, getattr(plan.stock, "lines", []) or [])
+    ss.warn_second_runs(sh, ctx, _second_issues(ctx, chosen))
     if left > 0:
         sh.warning(f"{left} more invoice{'s' if left != 1 else ''} due: approve this card, then make the next.")
+    if any(plan.email_note == "not sent, no email sender" for plan in chosen):
+        sh.warning(_no_sender_warning(ctx, "email the invoices"))
     for plan in chosen:
         if plan.cannot is None and plan.email_note == "no address":
             sh.warning(f"{plan.due.sched['number']} run {plan.due.run_no}: the customer has no email address, "
@@ -1798,6 +1844,8 @@ def read_set_make(ctx: Ctx, inp: MakeDue) -> list[tuple[str, str]]:
         stock = getattr(plan.stock, "read_set", None)
         if stock:
             rows.extend(list(stock))
+    rows.extend(("sales_order", found.order_id) for _, unbilled, _ in _second_issues(ctx, plans)
+                for found in unbilled)
     # dedupe, keep order
     out: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -1846,6 +1894,7 @@ def commit_make(ctx: Ctx, inp: MakeDue, key: str) -> Result:
     left = len(plans) - len(chosen)
     made: list[tuple[str, str, Decimal, str]] = []
     cannot = 0
+    unsent = False  # an invoice was made whose mail these books cannot send
     smtp_ok, sender, _ = approved
     for plan in chosen:
         r = plan.due
@@ -1917,6 +1966,7 @@ def commit_make(ctx: Ctx, inp: MakeDue, key: str) -> Result:
         audit(ctx, "make_due_invoices", "sales_invoice", created["id"],
               detail={"number": created["number"], "schedule": sched["number"], "run_no": r.run_no})
         made.append((created["number"], sched["number"], to_decimal(created["total"]), sched["currency"]))
+        unsent = unsent or plan.email_note == "not sent, no email sender"
     # result text with home totals as amounts, in card order
     sh = Shown(ctx.currency)
     figures: list[str] = []
@@ -1930,6 +1980,9 @@ def commit_make(ctx: Ctx, inp: MakeDue, key: str) -> Result:
             f"{inv} ({fig})" for (inv, _, _, _), fig in zip(made, figures)) + "."
     else:
         text = "Made no invoice."
+    if unsent:
+        way = outbox.way_to_email(ctx.conn, "email the invoices")
+        text += f" No email went out: these books have no email sender. {way}."
     if cannot:
         text += f" {cannot} run{'s' if cannot != 1 else ''} cannot be made."
     if left:

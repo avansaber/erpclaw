@@ -116,13 +116,15 @@ def test_the_hold_stands_when_the_sales_read_is_unavailable(engine, monkeypatch)
     _, made = reserve(b, item="Widget", quantity="40", purpose="Job 12", order=order)
     assert made.status == "committed", made.text
 
+    assert _free(b) == "60"
+    _, out = b.run("cancel_sales_order", order=order)
+    assert out.status == "committed", out.text
+    assert _free(b) == "100"
+
     def unavailable(ctx, numbers):
         raise Refusal("The sales app is not switched on in these books.", "plugin_not_enabled")
 
     monkeypatch.setattr(rsv, "_order_states", unavailable)
-    assert _free(b) == "60"
-    _, out = b.run("cancel_sales_order", order=order)
-    assert out.status == "committed", out.text
     # with the sales read unavailable the cancellation is not seen, so the hold stands
     assert _free(b) == "60"
 
@@ -286,13 +288,20 @@ def test_open_reservations_through_the_service_door(engine):
 def test_the_hold_stands_and_a_named_order_refuses_with_the_sales_app_off(engine):
     b = fresh(engine)
     order = _order(b)
-    _, made = reserve(b, item="Widget", quantity="40", purpose="Job 12", order=order)
+    cancelled = _order(b)
+    _, made = reserve(b, item="Widget", quantity="10", purpose="Job 12", order=order)
     assert made.status == "committed", made.text
-    assert _free(b) == "60"
+    _, made_cancelled = reserve(b, item="Widget", quantity="40", purpose="Job 13", order=cancelled)
+    assert made_cancelled.status == "committed", made_cancelled.text
+    assert _free(b) == "50"
+    _, out = b.run("cancel_sales_order", order=cancelled)
+    assert out.status == "committed", out.text
+    assert _free(b) == "90"  # with sales on, the cancelled order's hold is not counted
     with b.engine.begin() as conn:
         conn.execute(update(core_models.plugin_install).where(
             core_models.plugin_install.c.name == "sales").values(status="disabled"))
-    assert _free(b) == "60"
+    # sales off: the cancellation is not read, so both holds count again
+    assert _free(b) == "50"
     got = refused(b, "reserve_stock", {"item": "Widget", "quantity": "10", "purpose": "Job 12",
                                        "order": order})
     assert got.code == "plugin_not_enabled"

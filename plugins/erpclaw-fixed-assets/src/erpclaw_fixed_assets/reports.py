@@ -4,10 +4,11 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date
 from decimal import Decimal
+from functools import cache
 
 from sqlalchemy import and_, or_, select
 
-from erpclaw_core import ledger, models as m
+from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.declarations import Report
@@ -15,6 +16,7 @@ from erpclaw_core.money import canonical
 from erpclaw_core.periods import period_for
 
 from .schedule import HAS_AMOUNT
+from .services import counted_balance, counting_account
 from .tables import asset, category, disposal, schedule_line as line
 
 NOTE = ("Cash flow shows the cost cleared in investing when an asset is disposed of; "
@@ -81,6 +83,32 @@ def _disposed_on(ctx, as_of):
     return {row.asset_id: row.disposal_date for row in ctx.conn.execute(query)}
 
 
+def _credited_elsewhere(ctx, as_of, counts_on):
+    """The assets whose disposal standing on `as_of` took the cost off an account that does not count on the same one
+    as the asset's cost account: a move and a merge can leave the cost counted elsewhere."""
+    entry = m.ledger_entry
+    query = (select(asset.c.id, asset.c.cost_account_id, entry.c.account_id, entry.c.functional_credit)
+             .join(disposal, and_(disposal.c.asset_id == asset.c.id, disposal.c.company_id == asset.c.company_id))
+             .join(entry, and_(entry.c.posting_id == disposal.c.posting_id,
+                               entry.c.company_id == disposal.c.company_id))
+             .where(asset.c.company_id == ctx.company_id, disposal.c.disposal_date <= as_of,
+                    or_(disposal.c.reversal_date.is_(None), disposal.c.reversal_date > as_of)))
+    seen, at_home = set(), set()
+    for row in ctx.conn.execute(query):
+        seen.add(row.id)
+        if counts_on(row.account_id) == counts_on(row.cost_account_id) and row.functional_credit > 0:
+            at_home.add(row.id)
+    return seen - at_home
+
+
+def _counted(moved, credited, counts_on):
+    """The figures of `_moved` with each account's put on the account that counts it."""
+    figures: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
+    for (asset_id, account_id), amount in moved.items():
+        figures[asset_id, counts_on(account_id)] += amount
+    return figures, {asset_id: set(map(counts_on, ids)) for asset_id, ids in credited.items()}
+
+
 def _holders(assets, as_of, gone, standing):
     """The one asset holding each cost line on `as_of`, by cost line. Of the assets registered from a line and not
     removed by then, one whose disposal stood holds it first, then one with standing depreciation. With no such
@@ -103,7 +131,7 @@ def build_register(ctx: Ctx, inp) -> Result:
     gone = _disposed_on(ctx, as_of)
     costs = _costs(ctx, as_of)
     depreciated, depreciation_credits = _moved(ctx, line, as_of)
-    disposed, _ = _moved(ctx, disposal, as_of)
+    disposed, disposal_credits = _moved(ctx, disposal, as_of)
     rows, words = [], []
     sh = Shown(ctx.currency)
     standing_cost: dict[str, Decimal] = defaultdict(Decimal)
@@ -115,6 +143,11 @@ def build_register(ctx: Ctx, inp) -> Result:
     assets = ctx.conn.execute(query).mappings().all()
     standing = {key[0] for key, amount in (*depreciated.items(), *disposed.items()) if amount}
     holders = _holders(assets, as_of, gone, standing)
+    # an account merged into another counts on that one, as in the trial balance
+    counts_on = cache(lambda account_id: counting_account(ctx, account_id)["id"])
+    elsewhere_credited = _credited_elsewhere(ctx, as_of, counts_on)
+    depreciated, depreciation_credits = _counted(depreciated, depreciation_credits, counts_on)
+    disposed, _ = _counted(disposed, disposal_credits, counts_on)
     for row in assets:
         removed = row["removed_on"] is not None and row["removed_on"] <= as_of
         holder = holders.get((row["source_posting_id"], row["ledger_line"]))
@@ -124,9 +157,9 @@ def build_register(ctx: Ctx, inp) -> Result:
             continue
         cat = cats[row["category_id"]]
         cost = Decimal(row["cost"])
-        cost_account = row["cost_account_id"]
+        cost_account = counts_on(row["cost_account_id"])
         # The accounts its months were posted to, which the category may no longer name.
-        accumulated_in = depreciation_credits.get(row["id"], set()) | {cat["accumulated_account_id"]}
+        accumulated_in = depreciation_credits.get(row["id"], set()) | {counts_on(cat["accumulated_account_id"])}
         accumulated = -sum((depreciated.get((row["id"], a), Decimal(0)) for a in accumulated_in), Decimal(0))
         disposal_date = gone.get(row["id"])
         status = "removed" if removed else "disposed" if disposal_date else "registered"
@@ -163,6 +196,8 @@ def build_register(ctx: Ctx, inp) -> Result:
         accum_accounts |= accumulated_in
         if not removed:
             standing_cost[cost_account] += held + disposed.get((row["id"], cost_account), Decimal(0))
+            if row["id"] in elsewhere_credited:
+                standing_cost[cost_account] -= Decimal(row["cost"])
         for account_id in accumulated_in:
             key = (row["id"], account_id)
             standing_accum[account_id] -= depreciated.get(key, Decimal(0)) + disposed.get(key, Decimal(0))
@@ -172,7 +207,7 @@ def build_register(ctx: Ctx, inp) -> Result:
                                    m.account.c.id == account_id)).mappings().one()
         cost_total = standing_cost.get(account_id, Decimal(0))
         accum_total = standing_accum.get(account_id, Decimal(0))
-        balance = ledger.balance(ctx, account_id, as_of)
+        balance = counted_balance(ctx, account_id, as_of)
         accounts.append(dict(number=account["number"], name=account["name"],
                              cost=canonical(cost_total, ctx.currency),
                              ledger_cost=canonical(balance if account_id in cost_accounts else Decimal(0),

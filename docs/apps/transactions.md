@@ -34,4 +34,17 @@ Moving a line does not edit the old line.
 It posts a new adjustment dated like the original.
 This app has no delete for a posted line.
 
+Some lines cannot be moved.
+These include, for example, lines of sales invoices, customer and supplier payments, tax payments,
+stock moves and counts, goods and purchase receipts, returns, pay runs and depreciation.
+The refusal says how to fix such a document.
+Bill and expense lines can be moved, unless one of the rules below stops the move.
+Lines on the accounts for what customers owe, what you owe suppliers, stock,
+and goods received but not yet billed cannot be moved.
+Nor can a line that counts in the sale or scrap of an asset, as the money from the sale or as its cost,
+while that sale or scrap stands. Reverse the disposal first.
+Nor can lines of a reversed posting, a reversal or a year-end close, or lines in a closed period.
+A moved line cannot be moved again while that move stands.
+Move the line on the new journal instead.
+
 This app is on when books start.

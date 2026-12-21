@@ -18,15 +18,15 @@ from sqlalchemy import select
 from erpclaw_core import dialect, dimensions, ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Shown
+from erpclaw_core.contracts import CARD_WARNING_MAX, Shown
 from erpclaw_core.masters import normalise_name
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, share_of, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, is_enabled
 
 from . import tables as t
-from .service import (AR, SALES, invoice_lines, live_allocations, next_credit_note_number, note_standing,
-                      split_discount)
+from .service import (AR, SALES, _active_tax_names, customer_name, invoice_lines, live_allocations,
+                      next_credit_note_number, note_standing, split_discount)
 
 ZERO = Decimal(0)
 PLANNED_STOCK = "Selling from stock isn't available yet."
@@ -926,8 +926,11 @@ def plan_order_invoice(ctx: Ctx, order: dict) -> OrderInvoice:
             extra = before if n == 0 and before > 0 else ZERO
             out.append(Bill(ln, items[ln["item_id"]], extra + sum((q for _, q in part), ZERO), part, kind, extra))
     if not out:
-        raise Refusal(f"Nothing delivered on {order['number']} is left to invoice; deliver it first, or invoice "
-                      "without the order.", "nothing_to_invoice")
+        if not state.deliveries and not any(q > 0 for q in state.pre_move.values()):
+            raise Refusal(f"Nothing on {order['number']} has been delivered yet, so there is nothing to invoice. "
+                          "Deliver the order first.", "nothing_to_invoice")
+        raise Refusal(f"Nothing is left to invoice on {order['number']}: what it delivered is already invoiced or "
+                      "has come back.", "nothing_to_invoice")
     return OrderInvoice(order, out)
 
 
@@ -945,6 +948,147 @@ def record_order_cover(ctx: Ctx, plan: OrderInvoice, line_ids: list[str]) -> Non
 
 
 # ---------------------------------------------------------------- credit notes
+
+# A card takes 50 warnings of 300 characters (contracts.check_card_bounds): orders past this many share one warning.
+ORDERS_WARNED = 10
+
+
+@dataclass
+class Unbilled:
+    """A sales order that has delivered goods it has not invoiced, of those a new issue to its customer takes."""
+    order_id: str
+    number: str
+    goods: list[tuple[str, str, Decimal]]  # item id, item name, quantity delivered and not invoiced
+
+
+def unbilled_orders(ctx: Ctx, customer_id: str, items: dict[str, str]) -> tuple[Unbilled, ...]:
+    """For a document that takes these stock items (id to name) out of stock and bills no order: each sales order of
+    the same customer that has delivered some of them and not invoiced it yet, by number. Goods delivered before the
+    move count; goods delivered while their item was a service left no stock and do not."""
+    if not items:
+        return ()
+    orders = ctx.conn.execute(select(t.order).where(
+        t.order.c.company_id == ctx.company_id, t.order.c.customer_id == customer_id,
+        t.order.c.status.in_(("partly_delivered", "delivered"))).order_by(t.order.c.number)).mappings().all()
+    out = []
+    for order in orders:
+        state = order_state(ctx, dict(order))
+        left: dict[str, Decimal] = {}
+        for line in state.lines:
+            if line["item_id"] not in items:
+                continue
+            parts = [state.uninvoiced(dl) for dl in state.deliveries
+                     if dl["order_line_id"] == line["id"] and dl["stock_entry_id"]]
+            parts.append(state.pre_move_uninvoiced(line["id"]))
+            qty = sum((q for q in parts if q > 0), ZERO)
+            if qty > 0:
+                left[line["item_id"]] = left.get(line["item_id"], ZERO) + qty
+        if left:
+            out.append(Unbilled(order["id"], order["number"],
+                                [(item_id, items[item_id], qty) for item_id, qty in left.items()]))
+    return tuple(out)
+
+
+def _listed(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
+def card_class(*warned) -> str | None:
+    """The policy class of a card that warns of something the owner has to decide: it asks for the owner's card, also
+    within a posting limit. `warned` holds what each such warning was made from; with none, the card is as usual."""
+    return "ask" if any(warned) else None
+
+
+def sales_tax_left_out(ctx: Ctx, customer_id: str) -> bool:
+    """Whether an order's invoice that names no tax may leave one out for this customer: the books hold a live tax
+    for sales and the tax plugin does not hold the customer exempt (it works out no tax at all for an exempt one,
+    here asked of one live tax on nothing)."""
+    names = _active_tax_names(ctx)
+    if not names:
+        return False
+    worked = call_service(ctx, "sales", "tax.compute", {
+        "customer_id": customer_id, "document": "invoice", "date": ctx.today.isoformat(), "currency": ctx.currency,
+        "lines": [{"line": 1, "net": "0", "quantity": "1", "taxes": [names[0]]}]})
+    return bool(worked["lines"][0]["taxes"])
+
+
+def warn_second_issue(sh: Shown, ctx: Ctx, customer_id: str, unbilled: tuple[Unbilled, ...]) -> None:
+    """The card's warnings that these orders' delivered goods are taken out of stock again."""
+    _warn_orders(sh, ctx, [(customer_id, found, None) for found in unbilled])
+
+
+def warn_second_runs(sh: Shown, ctx: Ctx, seconds: list[tuple[str, tuple[Unbilled, ...], dict]]) -> None:
+    """The same for the card of the repeating invoices: for each customer, the orders and by order id the runs, each
+    as (schedule number, run number), that take their goods."""
+    _warn_orders(sh, ctx, [(customer_id, found, runs[found.order_id]) for customer_id, unbilled, runs in seconds
+                           for found in unbilled])
+
+
+def _warn_orders(sh: Shown, ctx: Ctx, warned: list[tuple[str, Unbilled, list[tuple[str, int]] | None]]) -> None:
+    """One warning for each order, and past ORDERS_WARNED on the whole card one for all the rest."""
+    said: dict[str, tuple[str, str]] = {}  # by customer: name, and what to do when billing the order
+    for customer_id, found, runs in warned[:ORDERS_WARNED]:
+        if customer_id not in said:
+            said[customer_id] = (customer_name(ctx, customer_id),
+                                 " (name any tax due)" if sales_tax_left_out(ctx, customer_id) else "")
+        sh.warning(_second_issue(found, runs, *said[customer_id]))
+    rest = warned[ORDERS_WARNED:]
+    if rest:
+        whom = "this customer" if all(runs is None for _, _, runs in rest) else "customers on this card"
+        more = (f"{len(rest)} more sales order{'s have' if len(rest) > 1 else ' has'} delivered some of these goods "
+                f"to {whom} that are not invoiced yet")
+        full = f"{more}: {_listed([found.number for _, found, _ in rest])}."
+        sh.warning(full if len(full) <= CARD_WARNING_MAX else f"{more}.")
+
+
+def _second_issue(found: Unbilled, runs: list[tuple[str, int]] | None, customer: str, note: str) -> str:
+    """One order's warning, in the fullest words that fit a card. The order is always named. On an invoice's card a
+    long one names neither the goods nor the customer; on the card of the repeating run it keeps the customer and
+    the runs, the runs counted up by schedule or, when even that is too long, called the customer's."""
+    number = found.number
+    goods = _listed([f"{fmt_qty(qty)} {name}" for _, name, qty in found.goods])
+    those = "that run" if runs is not None and len(runs) == 1 else "those runs"
+
+    def full(goods: str, customer: str, subject: str, are: str, takes: str) -> str:
+        start = (f"Sales order {number} has delivered {goods} to {customer} that {are} not invoiced yet. {subject} "
+                 f"{takes} the goods out of stock again. To bill the delivery instead{note}, do not approve this card")
+        if runs is None:
+            return f"{start} and ask to invoice sales order {number}."
+        return f"{start}, ask to invoice sales order {number} and skip {those}."
+
+    if runs is None:
+        text = full(goods, customer, "This invoice", "is", "takes")
+        if len(text) > CARD_WARNING_MAX:
+            text = full("some of these goods", "this customer", "This invoice", "are", "takes")
+        return text
+
+    listed = _listed([f"{schedule} run {n}" for schedule, n in runs])
+    takes = "takes" if len(runs) == 1 else "take"
+    text = full(goods, customer, listed, "is", takes)
+    if len(text) <= CARD_WARNING_MAX:
+        return text
+    text = full("some of these goods", customer, listed, "are", takes)
+    if len(text) <= CARD_WARNING_MAX:
+        return text
+
+    def short(customer: str, subject: str, takes: str) -> str:
+        return (f"Order {number} delivered goods to {customer}, not invoiced yet. {subject} {takes} those goods from "
+                f"stock again. To bill the order instead{note}, do not approve; invoice {number} and skip {those}.")
+
+    by_schedule: dict[str, list[str]] = {}
+    for schedule, n in runs:
+        by_schedule.setdefault(schedule, []).append(str(n))
+    counted = "; ".join(f"{schedule} run{'s' if len(ns) > 1 else ''} {', '.join(ns)}"
+                        for schedule, ns in by_schedule.items())
+    text = short(customer, counted, takes)
+    if len(text) <= CARD_WARNING_MAX:
+        return text
+    text = short(customer, "Each of their runs here", "takes")
+    if len(text) <= CARD_WARNING_MAX:
+        return text
+    room = len(customer) - (len(text) - CARD_WARNING_MAX)
+    return short(f"{customer[:room - 3].rstrip()}...", "Each of their runs here", "takes")
+
 
 @dataclass
 class Part:

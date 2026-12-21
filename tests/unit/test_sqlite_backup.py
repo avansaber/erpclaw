@@ -22,7 +22,7 @@ from sqlalchemy import create_engine, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
-from erpclaw_core import backup as bk, files, ledger, retention
+from erpclaw_core import backfills, backup as bk, backup_reflect, books_update, files, ledger, retention
 from erpclaw_core import models as m
 from erpclaw_core import restore_upgrade
 from erpclaw_core.backup_reflect import backup as reflect_backup
@@ -277,6 +277,57 @@ def test_retention_retire_runs_on_sqlite(tmp_path):
         with pytest.raises(Refusal):
             files.get(company_ctx(conn), fid)
     engine.dispose()
+
+
+def recorded_backfills(monkeypatch, *revisions: str) -> list[str]:
+    """Register one backfill for each revision, in the order given. Returns the list their calls go into.
+    The registry is put back after the test."""
+    calls: list[str] = []
+    monkeypatch.setattr(backfills, "REGISTRY", {})
+    for revision in revisions:
+        backfills.register(revision, lambda conn, revision=revision: calls.append(revision), [])
+    return calls
+
+
+def test_sqlite_restore_runs_the_backfills_of_each_chain_oldest_first(tmp_path, monkeypatch):
+    """A restore that crosses two backfills of one chain runs the older first: core, then each app's chain,
+    an app after the app it depends on."""
+    engine, _cid = story_books(tmp_path / "books.db")
+    bk.backup(engine, tmp_path / "b")
+    engine.dispose()
+    core_chain, app_chains = backup_reflect.chains()
+    # A backup restores only at its own revision, so the newer revisions stand on top of the chains here.
+    later = {**app_chains, "sales": ["sales_later", *app_chains["sales"]],
+             "sales_quotes": ["quotes_later", *app_chains["sales_quotes"]]}
+    monkeypatch.setattr(backup_reflect, "chains", lambda: (["core_later_2", "core_later_1", *core_chain], later))
+    calls = recorded_backfills(monkeypatch, "sales_later", "core_later_2", "quotes_later", "core_later_1")
+    bk.restore(tmp_path / "b", bk.NewSqliteFile(tmp_path / "restored.db"))
+    assert calls == ["core_later_1", "core_later_2", "quotes_later", "sales_later"]
+
+
+def test_a_backup_at_head_has_no_backfill_to_run_and_an_older_one_names_its_columns(monkeypatch):
+    core_chain, app_chains = backup_reflect.chains()
+    heads = {chain[0] for chain in app_chains.values()}
+    monkeypatch.setattr(backfills, "REGISTRY", {})
+    backfills.register(core_chain[0], lambda conn: None, [("company", "name")])
+    backfills.register(app_chains["sales"][0], lambda conn: None, [("sales_invoice", "number")])
+    assert bk._backfills_to_run(core_chain[0], heads) == ([], set())
+    older = (heads - {app_chains["sales"][0]}) | {app_chains["sales"][1]}
+    run, allowed = bk._backfills_to_run(core_chain[1], older)
+    assert run == [core_chain[0], app_chains["sales"][0]]
+    assert allowed == {("company", "name"), ("sales_invoice", "number")}
+
+
+def test_the_file_books_update_runs_the_same_order(monkeypatch):
+    core_chain, app_chains = backup_reflect.chains()
+    sales, quotes = app_chains["sales"], app_chains["sales_quotes"]
+    expected = [core_chain[1], core_chain[0], quotes[1], quotes[0], sales[1], sales[0]]
+    calls = recorded_backfills(monkeypatch, *reversed(expected))
+    plan = {"from_core": core_chain[2], "to_core": core_chain[0],
+            "befores": {"sales": sales[2], "sales_quotes": quotes[2]},
+            "afters": {"sales": sales[0], "sales_quotes": quotes[0]}}
+    books_update._run_between_backfills(None, plan)
+    assert calls == expected
 
 
 # --- between PostgreSQL and file books, in both directions ---------------------

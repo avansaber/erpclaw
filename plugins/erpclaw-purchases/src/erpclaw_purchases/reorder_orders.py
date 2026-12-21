@@ -27,7 +27,7 @@ from erpclaw_core.money import fmt_qty, quantize, to_decimal
 from erpclaw_core.outcomes import committed_result
 
 from .orders import BOOK_LINE, OrderPlan, OrderRequest, ResolvedLine, commit_order, plan_order
-from .reorder import reorder_proposals
+from .reorder import items_of_proposals, reorder_proposals
 from .suppliers import refuse_if_blocked
 
 NAME = "order_from_proposals"
@@ -92,9 +92,7 @@ def plan_proposal_orders(ctx: Ctx, inp: OrderFromProposals) -> ProposalOrders:
     if len(by_hand) == len(rows):
         raise Refusal(f"No proposal here has a preferred supplier, so there is nothing to order: order "
                       f"{', '.join(row['item'] for row in by_hand)} by hand.", "nothing_to_order")
-    items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
-        m.item.c.company_id == ctx.company_id,
-        m.item.c.id.in_(sorted({row["item_id"] for row in rows})))).mappings()}
+    items = items_of_proposals(ctx, {row["item_id"] for row in rows})
     groups: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
         if row["supplier_id"] is not None:

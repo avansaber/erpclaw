@@ -18,9 +18,7 @@ from erpclaw_core.plugins import REGISTRY, disable_plugin, enabled_plugins, inst
 from test_books_server_helpers import build_open
 
 #: (action, dotted field path) -> why the model must not send it.
-HIDDEN = {
-    ("create_invoice", "order"): "the model invoices the items the owner names; billing a sales order by number is not offered.",
-}
+HIDDEN: dict[tuple[str, str], str] = {}
 
 
 def _nested_models(annotation) -> list:

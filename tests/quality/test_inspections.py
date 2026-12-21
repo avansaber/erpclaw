@@ -5,6 +5,7 @@ import ast
 import hashlib
 import json
 import socket
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -657,3 +658,47 @@ def test_a_stored_inspection_reads_with_its_source_app_off(books, app):
     assert (stored["verdict"], stored["note"]) == ("reject", "Bent")
     assert stored["lines"] == [CHECK] and stored["certificates"] == []
     assert stored["linked_state"] == f"The {app} app is not enabled in these books."
+
+
+GONE = "all returned, no longer on hand"
+
+
+def _rows(card):
+    return {row["label"]: row["value"] for row in card["rows"]}
+
+
+def test_a_purchase_line_returned_in_full_says_its_goods_are_no_longer_on_hand(books):
+    """The receipt stays open after a full return, so the cards say that the goods of the line are gone."""
+    receipt = books.purchase()
+    link = {"purchase_receipt": receipt, "line": 1}
+    number = books.inspection(BRACKET, **link)
+    verdict = {"inspection": number, "verdict": "reject", "note": "Bent"}
+
+    def send_back(quantity):
+        books.play("return_to_supplier", receipt=receipt,
+                   lines=[{"line": 1, "item": BRACKET, "quantity": quantity}])
+
+    send_back("4")
+    assert "Goods" not in _rows(books.card("record_verdict", **verdict))
+    assert "goods_state" not in books.read("get_inspection", inspection=number)
+    send_back("6")
+    for card in (books.card("record_inspection", item=BRACKET, lines=[CHECK], **link),
+                 books.card("record_verdict", **verdict)):
+        assert (_rows(card)["Linked state"], _rows(card).get("Goods")) == ("open", GONE)
+    out = books.act("get_inspection", inspection=number)
+    assert out["data"]["linked_state"] == "open" and out["data"].get("goods_state") == GONE
+    assert f"Goods · {GONE}" in out["text"]
+
+
+def test_a_stock_receipt_line_returned_in_full_says_its_goods_are_no_longer_on_hand(books, monkeypatch):
+    """The same words for a goods receipt line whose every entry went back."""
+    receipt = books.receive(BRACKET, "3")
+    link = {"stock_receipt": receipt, "line": 1}
+    number = books.inspection(BRACKET, **link)
+    verdict = {"inspection": number, "verdict": "reject", "note": "Bent"}
+    assert "Goods" not in _rows(books.card("record_verdict", **verdict))
+    # No card returns goods against a plain goods receipt, so the returned figure itself stands in.
+    monkeypatch.setattr(stock, "returned_against", lambda ctx, entry: (Decimal(3), Decimal(6)))
+    card = books.card("record_verdict", **verdict)
+    assert (_rows(card)["Linked state"], _rows(card).get("Goods")) == ("open", GONE)
+    assert "Next card" not in _rows(card)

@@ -46,6 +46,8 @@ RATE_TEXT = {"en": "The stated rate {stated} exceeds the permitted limit for the
 NO_TAX_NOTICE = "No tax calculated: no tax template is set. That is not a statement that no tax is owed."
 TAX_IGNORED_NOTICE = ("Tax ignored as you asked: no tax calculated. "
                       "That is not a statement that no tax is owed.")
+# What the card of an order's invoice says when it names no tax, in books with a sales tax, whatever it bills.
+ORDER_TAX_WARNING = "This invoice adds no tax. If tax is due, name it and ask for a new card."
 
 
 def _label(ctx: Ctx, customer_id: str) -> str:
@@ -134,10 +136,7 @@ class InvoiceItem(Input):
     @field_validator("taxes", mode="before")
     @classmethod
     def _clean_taxes(cls, value):
-        if value is None:
-            return None
-        kept = [n.strip() for n in value if isinstance(n, str) and n.strip()]
-        return kept or None
+        return s.named_taxes(value)
 
     @model_serializer(mode="wrap")
     def _omit_empty_taxes(self, handler):
@@ -167,9 +166,24 @@ class StockLineFields(Input):
         description="The stock reservation number this line uses, only when the owner named one.")
 
 
+# One item of an order whose taxes are not the order's (no docstring, as below: the model would be offered it).
+class OrderItemTaxes(Input):
+    item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
+    taxes: list[str] = Field(max_length=5, description="This item's taxes, in place of the order's; empty for none.")
+
+    @field_validator("taxes", mode="before")
+    @classmethod
+    def _no_blank_tax(cls, value):
+        # only an empty list says that the item takes none: a blank name is never read as that
+        if isinstance(value, list) and any(isinstance(n, str) and not n.strip() for n in value):
+            raise ValueError("A tax name is blank. Name the tax, or give an empty list for none.")
+        return value
+
+
 # create_invoice as the model is offered it (no docstring: it would become the schema's description). A line
 # offers rate and warehouse as text: the owner states a price ("at 120 each") and the warehouse a stock item
-# ships from. The door-only order field is not offered: an API caller billing a sales order gives it.
+# ships from. An invoice takes its items or a sales order's number. Billing an order is this same action, not a tool
+# of its own, so every approval rule, right, limit and audit record for an invoice covers it too.
 class OfferedInvoice(Input):
     class Line(StockLineFields, InvoiceItem):
         rate: str | None = Field(
@@ -184,7 +198,20 @@ class OfferedInvoice(Input):
 
     customer: str = Field(description="Customer name exactly as the owner said it.",
                           max_length=200)
-    items: list[Line] = Field(min_length=1, max_length=20)
+    items: list[Line] = Field(default_factory=list, min_length=1, max_length=20,
+                              description="The items to invoice. Leave out when order is given.")
+    order: str | None = Field(
+        default=None, max_length=30,
+        description=("A sales order's number, e.g. SO-2026-00002, to bill what it has delivered and not yet "
+                     "invoiced. Use it for goods delivered on an order: give the customer and leave items out. "
+                     "Name any tax in taxes."))
+    taxes: list[str] | None = Field(
+        default=None, max_length=5, exclude_if=ss.not_named,
+        description=("Only with order: the taxes on every item of the order, each exactly as the owner said it, "
+                     "e.g. VAT. Leave out when the owner named no tax."))
+    item_taxes: list[OrderItemTaxes] | None = Field(
+        default=None, max_length=20, exclude_if=ss.not_named,
+        description="Only with order: the items of the order whose taxes differ from taxes, each with its own.")
     discount_percent: d.Percent | None = Field(
         default=None, description="Percent off the invoice total, e.g. 10.")
     discount_amount: d.DiscountText | None = Field(
@@ -201,6 +228,11 @@ class OfferedInvoice(Input):
         default=None, max_length=40,
         description=("A custom exchange rate for this invoice only, e.g. 1.09, only if the owner named one; "
                      "not the item price."))
+
+    @field_validator("taxes", mode="before")
+    @classmethod
+    def _clean_order_taxes(cls, value):
+        return s.named_taxes(value)
 
 
 class StockInvoiceItem(StockLineFields, InvoiceItem):
@@ -224,18 +256,19 @@ class StockInvoiceItem(StockLineFields, InvoiceItem):
 
 class CreateInvoice(OfferedInvoice):
     items: list[StockInvoiceItem] = Field(default_factory=list, max_length=20)
-    order: str | None = Field(default=None, max_length=30,
-                              description="A sales order whose delivered, uninvoiced lines this invoice bills.")
 
     @model_validator(mode="after")
     def _lines_or_order(self):
         if bool(self.items) == bool(self.order):
-            raise ValueError("an invoice names its items, or the sales order it bills, not both")
+            raise ValueError("Give the items to invoice or the sales order to bill, one of the two.")
+        if self.items and (self.taxes or self.item_taxes):
+            raise ValueError("Name the taxes on each item. Taxes for the whole invoice are only for billing a sales "
+                             "order.")
         return self
 
 
 def _offered_invoice(_: dict) -> dict:
-    """The tool schema the model sees: create_invoice without the door-only order field."""
+    """The tool schema the model sees: create_invoice with a price and a warehouse as text."""
     return {k: v for k, v in inline_refs(OfferedInvoice.model_json_schema()).items() if k != "title"}
 
 
@@ -252,6 +285,7 @@ class InvoicePlan:
     discount_percent: Decimal | None = None  # the percent stored, or null
     discount_amount: Decimal | None = None   # the money off stored, or null
     tax: s.InvoiceTax | None = None  # the lines' tax (never none: untaxed is an empty plan)
+    tax_names: list | None = None  # each line's tax names, in line order
     currency: str = ""        # the invoice currency (the books currency when home)
     rate: Decimal | None = None  # units of books currency for one of the invoice's (none when home)
     rate_spelling: str | None = None  # the rate as stored and shown
@@ -260,6 +294,8 @@ class InvoicePlan:
     discounted: list | None = None  # each line's net less its discount share, in invoice money
     tags: list | None = None  # each line's tags, kind name to value row, in line order
     order_invoices: tuple = ()  # the order's earlier live invoices, when its discount gives this one a share
+    unbilled_orders: tuple = ()  # by item: the sales orders whose delivered goods it issues again (ss.Unbilled)
+    order_tax_warning: str | None = None  # an order's invoice that names no tax, in books that hold one for sales
 
 
 def _invoice_warehouse(index: int, read):
@@ -272,11 +308,49 @@ def _invoice_warehouse(index: int, read):
         raise
 
 
-def _line_tax_names(inp: CreateInvoice, order: dict | None, count: int) -> list[list[str]]:
-    """Each invoice line's tax names, cleaned: an order's lines and an ignored tax carry none."""
-    if order is not None or inp.no_tax:
-        return [[] for _ in range(count)]
-    return [[n.strip() for n in (li.taxes or []) if n.strip()] for li in inp.items]
+def _order_item_taxes(ctx: Ctx, inp: CreateInvoice, order: dict) -> dict[str, list[str]]:
+    """The taxes named for single items of the order, by item id. Each name is found as on an invoice by item and
+    must be on the order, once."""
+    if not inp.item_taxes:
+        return {}
+    on_order = {ln["item_id"] for ln in ss.order_lines(ctx, order["id"])}
+    own: dict[str, list[str]] = {}
+    for n, entry in enumerate(inp.item_taxes):
+        field = f"item_taxes.{n}.item"
+        try:
+            item = find_item(ctx, entry.item)
+        except Refusal as refusal:
+            refusal.data["field"] = field
+            raise
+        if item["id"] not in on_order:
+            raise Refusal(f"{item['name']} is not on {order['number']}.", "item_not_on_order", field=field)
+        if item["id"] in own:
+            raise Refusal(f"The taxes of {item['name']} are given twice. Name each item once.", "item_taxes_twice",
+                          field=field)
+        own[item["id"]] = entry.taxes
+    return own
+
+
+def _line_tax_names(ctx: Ctx, inp: CreateInvoice, order: dict | None, lines: list) -> list[list[str]]:
+    """Each invoice line's tax names, cleaned. By item, each line names its own. From an order, every line takes the
+    taxes named for the order, but the lines of an item named on its own take that item's. An ignored tax names
+    none."""
+    if order is None:
+        named = [li.taxes or [] for li in inp.items]
+    else:
+        own = _order_item_taxes(ctx, inp, order)
+        named = [own.get(item["id"], inp.taxes or []) for item, _ in lines]
+    if inp.no_tax:
+        return [[] for _ in lines]
+    return [[n.strip() for n in names if n.strip()] for names in named]
+
+
+def _check_unused_tax_names(ctx: Ctx, customer_id: str, inp: CreateInvoice, used: list[list[str]]) -> None:
+    """The names sent with an order's invoice that none of its lines takes: each must still name a tax."""
+    sent = [*(inp.taxes or []), *(name for entry in inp.item_taxes or [] for name in entry.taxes)]
+    taken = {name for names in used for name in names}
+    s.check_tax_names(ctx, customer_id, ctx.today, [n for n in dict.fromkeys(x.strip() for x in sent)
+                                                    if n and n not in taken])
 
 
 def _stock_fields(inp: CreateInvoice) -> list[dict]:
@@ -348,13 +422,17 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
                                                         inv_ccy)
         discounted = [p.amount - share for p, share in zip(
             priced, s.split_discount(ctx, [p.amount for p in priced], damt or Decimal(0), inv_ccy))]
-        tax = s.plan_invoice_tax(ctx, cust["id"], priced, ctx.today, discounted,
-                                 _line_tax_names(inp, order, len(priced)), inv_ccy)
+        names = _line_tax_names(ctx, inp, order, lines)
+        tax = s.plan_invoice_tax(ctx, cust["id"], priced, ctx.today, discounted, names, inv_ccy)
         if tax.by_tax:
             total = tax.total
+        if not inp.no_tax:
+            _check_unused_tax_names(ctx, cust["id"], inp, names)
+        left_out = not any(names) and ss.sales_tax_left_out(ctx, cust["id"])
         return InvoicePlan(cust, lines, priced, total, order, [None] * len(lines), ss.StockPlan(), net, dpct, damt,
-                           tax, inv_ccy, rate, spelling, rate_date, custom, discounted,
-                           [{} for _ in priced], billed)
+                           tax, names, inv_ccy, rate, spelling, rate_date, custom, discounted,
+                           [{} for _ in priced], billed,
+                           order_tax_warning=ORDER_TAX_WARNING if left_out else None)
     lines = []
     for n, li in enumerate(inp.items):
         item = find_item(ctx, li.item)
@@ -407,12 +485,13 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
         stock = ss.preview_issue(ctx, "sales_invoice", ctx.today, wanted)
     discounted = [p.amount - share for p, share in zip(
         priced, s.split_discount(ctx, [p.amount for p in priced], damt or Decimal(0), inv_ccy))]
-    tax = s.plan_invoice_tax(ctx, cust["id"], priced, ctx.today, discounted,
-                             _line_tax_names(inp, order, len(priced)), inv_ccy)
+    names = _line_tax_names(ctx, inp, order, lines)
+    tax = s.plan_invoice_tax(ctx, cust["id"], priced, ctx.today, discounted, names, inv_ccy)
     if tax.by_tax:
         total = tax.total
-    return InvoicePlan(cust, lines, priced, total, None, named, stock, net, dpct, damt, tax, inv_ccy, rate, spelling,
-                       rate_date, custom, discounted, tags)
+    unbilled = ss.unbilled_orders(ctx, cust["id"], {item["id"]: item["name"] for item, _ in lines if ss.is_stock(item)})
+    return InvoicePlan(cust, lines, priced, total, None, named, stock, net, dpct, damt, tax, names, inv_ccy, rate,
+                       spelling, rate_date, custom, discounted, tags, unbilled_orders=unbilled)
 
 
 def _stock_books(sh: Shown, ctx: Ctx, lines: list) -> None:
@@ -452,6 +531,11 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
     sh.line("Customer", customer_label(ctx, cust))
     if plan.order:
         sh.line("Order", f"{plan.order['number']}: what has been delivered and not yet invoiced")
+        if any(ss.is_stock(item) for item, _ in plan.lines):
+            sh.line("Stock", "These goods were already delivered; they are not issued from stock again.")
+    if plan.order_tax_warning:
+        sh.warning(plan.order_tax_warning)
+    ss.warn_second_issue(sh, ctx, cust["id"], plan.unbilled_orders)
     if not home:
         sh.line("Currency", inv_ccy)
         if plan.custom_rate:
@@ -618,7 +702,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         sh.title("Save a draft sales invoice")
     token = state_token(cust["id"], cust["email"], ctx.today, "send_message", email_ok,
                    sender and (sender.from_address, sender.from_name, sender.reply_to),
-                   plan.order and plan.order["id"], plan.net, plan.discount_percent, plan.discount_amount,
+                   plan.order and plan.order["id"], plan.order_tax_warning, plan.net, plan.discount_percent, plan.discount_amount,
                    plan.tax.on, plan.currency, plan.rate_spelling, plan.rate_date, plan.custom_rate,
                    *[(p.item["id"], p.rate, p.quantity) for p in priced],
                    *[(n, item["tax_id"], item["base"], item["amount"])
@@ -630,7 +714,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
     books_total = total if home else s.convert_to_books(ctx, total, inv_ccy, plan.rate_spelling or "")
     # a mail asked for makes this card ask, whatever the owner's posting limit
     return Preview(sh.card(), token, needs=ApprovalNeeds(amount=books_total),
-                   policy_class="mails" if inp.email else None)
+                   policy_class="mails" if inp.email else ss.card_class(plan.unbilled_orders, plan.order_tax_warning))
 
 
 def commit_invoice(ctx: Ctx, inp: CreateInvoice, key: str) -> Result:
@@ -652,7 +736,7 @@ def commit_invoice(ctx: Ctx, inp: CreateInvoice, key: str) -> Result:
                          warehouses=[n and n["warehouse"] for n in plan.named], order=plan.order,
                          sender=sender, email_check=check_email, rates=[li.rate for li in inp.items] if not plan.order else None,
                          discount_percent=inp.discount_percent, discount_amount=inp.discount_amount,
-                         line_taxes=_line_tax_names(inp, plan.order, len(plan.priced)),
+                         line_taxes=plan.tax_names,
                          currency=plan.currency, rate_spelling=plan.rate_spelling,
                          tags=[li.dimensions for li in inp.items] if not plan.order else None,
                          stock_fields=_stock_fields(inp) if not plan.order else None)
@@ -698,6 +782,7 @@ def _period(ctx: Ctx, d) -> tuple[str, str]:
 def read_set_invoice(ctx: Ctx, inp: CreateInvoice) -> list[tuple[str, str]]:
     plan = _resolve_invoice(ctx, inp)
     order = [("sales_order", plan.order["id"])] if plan.order else []
+    order += [("sales_order", found.order_id) for found in plan.unbilled_orders]
     billed = [("sales_invoice", iid) for iid in plan.order_invoices]
     email_rows = []
     if inp.email:
@@ -706,7 +791,7 @@ def read_set_invoice(ctx: Ctx, inp: CreateInvoice) -> list[tuple[str, str]]:
         if sender is not None and sender.read_entry is not None:
             email_rows.append(sender.read_entry)
     tax_rows = [("tax_rate", tid) for tid in plan.tax.rate_ids]
-    if any(_line_tax_names(inp, plan.order, len(plan.priced))):
+    if plan.order or any(plan.tax_names):  # an exemption decides the card
         exempt = s.exempt_row_id(ctx, plan.customer["id"])
         if exempt is not None:
             tax_rows.append(("tax_exempt_party", exempt))
@@ -731,6 +816,11 @@ def _submit_stock(ctx: Ctx, inv: dict, lines: list[dict]) -> ss.StockPlan:
     return ss.preview_issue(ctx, "sales_invoice", inv["posting_date"], ss.draft_issues(ctx, lines))
 
 
+def _draft_unbilled_orders(ctx: Ctx, inv: dict, stock: ss.StockPlan) -> tuple[ss.Unbilled, ...]:
+    """The sales orders whose delivered goods a draft's submission issues again."""
+    return ss.unbilled_orders(ctx, inv["customer_id"], {i.item["id"]: i.item["name"] for i in stock.issued})
+
+
 def read_set_submit(ctx: Ctx, inp) -> list[tuple[str, str]]:
     inv = s.find_invoice(ctx, inp.invoice)
     stored = s.read_stored_tax(ctx, "sales_invoice", inv["id"], inv["total"])
@@ -740,8 +830,10 @@ def read_set_submit(ctx: Ctx, inp) -> list[tuple[str, str]]:
     named = dimensions.names_of(ctx, [ln["dimension_set_id"] for ln in lines])
     tag_rows = [dimensions.validate(ctx, named[ln["dimension_set_id"]]) if ln["dimension_set_id"] else {}
                 for ln in lines]
-    return [("company", ctx.company_id), _period(ctx, inv["posting_date"]), *_invoice_rows(ctx, inv),
-            *[("item", ln["item_id"]) for ln in lines], *_submit_stock(ctx, inv, lines).read_set, *tax_rows,
+    stock = _submit_stock(ctx, inv, lines)
+    orders = [("sales_order", found.order_id) for found in _draft_unbilled_orders(ctx, inv, stock)]
+    return [("company", ctx.company_id), _period(ctx, inv["posting_date"]), *_invoice_rows(ctx, inv), *orders,
+            *[("item", ln["item_id"]) for ln in lines], *stock.read_set, *tax_rows,
             *[("dimension_value", row["id"]) for tag in tag_rows for row in tag.values()]]
 
 
@@ -793,6 +885,8 @@ def preview_submit(ctx: Ctx, inp: SubmitInvoice) -> Preview:
         sh.line("Currency", inv_ccy)
         sh.line("Rate", _rate_label(ctx, inv["posting_date"], inv_ccy, spelling, to_decimal(inv["rate"])))
     by_line = {i.key: i for i in stock.issued}
+    unbilled = _draft_unbilled_orders(ctx, inv, stock)
+    ss.warn_second_issue(sh, ctx, inv["customer_id"], unbilled)
     for pos, ln in enumerate(lines, 1):
         if home:
             value = (f"{fmt_qty(ln['quantity'])} x {items[ln['item_id']]} @ {sh.unit_price(ln['rate'])} = "
@@ -895,7 +989,8 @@ def preview_submit(ctx: Ctx, inp: SubmitInvoice) -> Preview:
                    *[(ln["id"], ln["item_id"], ln["quantity"], ln["rate"], ln["amount"]) for ln in lines],
                    *kept, *[(i.key, i.source.warehouse, i.cost) for i in stock.issued],
                    *[f"{name}={row['id']}" for tag in tags for name, row in sorted(tag.items())])
-    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=_books_total(ctx, inv)))
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=_books_total(ctx, inv)),
+                   policy_class=ss.card_class(unbilled))
 
 
 def commit_submit(ctx: Ctx, inp: SubmitInvoice, key: str) -> Result:
@@ -1293,7 +1388,7 @@ def invoice_count_metric(ctx, period, customer, city) -> MetricResult:
 
 CREATE_INVOICE = WriteContract(
     "create_invoice", "sales", "write",
-    "Invoice a customer for items. To bill a customer is to invoice them. "
+    "Invoice a customer for items, or for what a sales order has delivered. To bill a customer is to invoice them. "
     "Do not ask for confirmation yourself.", CreateInvoice,
     preview=preview_invoice, commit=commit_invoice, find_by_operation_key=invoice_by_key,
     read_set=read_set_invoice, amounts=("total",), schema_hook=_offered_invoice,

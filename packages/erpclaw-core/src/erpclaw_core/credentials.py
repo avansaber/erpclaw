@@ -199,18 +199,19 @@ def named_credential(name, value) -> bool:
             and isinstance(value, (str, int, float)) and bool(str(value).strip()))
 
 
-def _named_field(name, value) -> bool:
-    """A field named as a credential that holds a value, alone or in a list."""
+def _named_field(name, value, depth: int = 0) -> bool:
+    """A field named as a credential that holds a value, alone or in a list. A list nested past the depth bound
+    cannot be read whole, so it counts as a match under any name."""
     if isinstance(value, (list, tuple)):
-        return any(_named_field(name, item) for item in value)
+        return depth >= JSON_DEPTH or any(_named_field(name, item, depth + 1) for item in value)
     return named_credential(name, value)
 
 
-def _named_in_text(name, value) -> bool:
+def _named_in_text(name, value, depth: int = 0) -> bool:
     """For JSON held in a string: a field whose name the name rule reads as a credential, with any value under it, an
     object too. A real object is never read this way: a tool schema may name a parameter "token"."""
     if isinstance(value, (list, tuple)):
-        return any(_named_in_text(name, item) for item in value)
+        return depth >= JSON_DEPTH or any(_named_in_text(name, item, depth + 1) for item in value)
     held = bool(value) if isinstance(value, dict) else value is not None and bool(str(value).strip())
     return held and _NAME_IN_JSON.search(f'"{name}": x') is not None
 
@@ -319,11 +320,29 @@ _QUOTES = ('\\"', "\\'", '"', "'")  # a quote, escaped or not
 _SCHEME = re.compile(r"(?i)(?:basic|bearer|token|apikey|api-key|key)[ \t]+(?=\S)")
 
 
-# The rest of a line that only opens a value, which then goes on below it: an authorization's scheme, a block mark,
-# an opening bracket or quotes, or a continuation mark.
-_OPENER = re.compile(r"""(?i)(?:basic|bearer|token|apikey|api-key|key|digest|negotiate|ntlm|oauth|hmac|"""
-                     r"""aws4-hmac-sha256)|[|>][0-9+-]*|[\[{(][\[{( \t]*|'''|\"\"\"|\\""")
+# The rest of a line that only opens a value, which then goes on below it: an authorization's scheme, quoted or not,
+# a block mark with or without a comment, or an opening bracket, each with or without a tag or an anchor before it,
+# or a tag or an anchor alone.
+_SCHEMES = r"(?:basic|bearer|token|apikey|api-key|key|digest|negotiate|ntlm|oauth|hmac|aws4-hmac-sha256)"
+_OPENER = re.compile(
+    _SCHEMES + r"""|\\?['"]""" + _SCHEMES + r"""[ \t]*\\?['"][ \t]*,?"""
+    r"""|(?:(?:!\S*|&\S+)[ \t]+)*(?:[|>](?:[ \t]*[0-9+-])*(?:[ \t]+#.*)?|[\[{(][\[{( \t]*)"""
+    r"""|(?:!![A-Za-z]+|&[A-Za-z_]\w*)(?:[ \t]+#.*)?""", re.IGNORECASE)
+# The mark of a here-document, wherever it stands in that rest: the value is the lines below.
+_HERE_DOCUMENT = re.compile(r"""<<[-~]?[ \t]*\\?['"]?\w""")
+# Tags and anchors of any shape, and nothing else: with text below them, the value is there.
+_TAGS = re.compile(r"[!&]\S*(?:[ \t]+[!&]\S*)*(?:[ \t]+#.*)?")
+# The mark of a string that may run over lines, as a PowerShell here-string does.
+_AT_STRING = re.compile(r"""@\$?\\?(['"])""")
+# What follows a quoted value that goes on: a plus, here or on a later line; another joining mark; a word or a dot that
+# touches the value; or, after a blank space, a dot or a further string with something in it.
+_JOINED = re.compile(
+    r"""\s*\+|[ \t]*(?:&|%|\|\||<<|\.\.(?!\.))|\.?(?:\\?['"`]|\$\{?)?\w"""
+    r"""|[ \t]+(?:\.|(?:[rRbBfFuUN]|[rR][bBfF]|[bBfF][rR]|[@$]{1,2})?\\?['"`])(?=[^\r\n]*[^\s,;.\]})'"\\])""")
 _BRACKETS = ("[]", "{}", "()")
+_INK = re.compile(r"\S")
+# What may follow a value on its line without being a part of it.
+_CLOSING = re.compile(r"""[ \t,;.\]})'"\\]*""")
 
 
 def value_end(text: str, at: int) -> int:
@@ -357,15 +376,48 @@ def _secret_end(text: str, name: str, at: int) -> int:
     return _LINE.match(text, at).end()
 
 
+def _quoted_end_unsure(text: str, name: str, at: int) -> bool:
+    """Whether a quoted value may go on past its closing quote: the same quote follows at once, more is joined to it,
+    a backtick escapes the quote, or it is one word after an authorization's name, as a scheme is, and more follows on
+    the line."""
+    authorization = "authorization" in name.lower()
+    scheme = _SCHEME.match(text, at) if authorization else None
+    if scheme:
+        at = scheme.end()
+    quote = next((q for q in _QUOTES if text.startswith(q, at)), None)
+    if quote is None:
+        return False
+    end = value_end(text, at)
+    if text.startswith(quote, end) or _JOINED.match(text, end) or text.endswith("`", 0, end - len(quote)):
+        return True
+    return (authorization and not scheme and len(text[at + len(quote):end - len(quote)].split()) < 2
+            and not _CLOSING.fullmatch(_LINE.match(text, end).group()))
+
+
 def _goes_on(text: str) -> bool:
-    """Whether a named secret starts below the line that names it, where no span can be trusted to hold it."""
+    """Whether the end of a named secret is not certain, as when it goes on below the line that names it: no span
+    can then be trusted to hold it."""
     for label, shape in CREDENTIAL_SHAPES:
         if label != "password_assignment":
             continue
         for found in shape.finditer(text):
-            rest = _LINE.match(text, found.end()).group().strip()
-            if _OPENER.fullmatch(rest) or any(
-                    rest.startswith(left) and rest.count(left) > rest.count(right) for left, right in _BRACKETS):
+            line = _LINE.match(text, found.end())
+            rest = line.group().strip()
+            bare = rest.replace("\\", "")  # three quotes in a row, escaped or not, may hold lines
+            if '"""' in bare or "'''" in bare or _quoted_end_unsure(text, found.group(), found.end()):
+                return True
+            # An odd backtick opens a string over lines, or carries the line on.
+            mark = _AT_STRING.search(rest)
+            if rest.count("`") % 2 or mark and rest.count(mark[1]) % 2:
+                return True
+            # With text below: tags alone, or one word under an authorization's name, as a scheme is.
+            if _INK.search(text, line.end()) and (_TAGS.fullmatch(rest) or "authorization" in found.group().lower()
+                                              and len(rest.rstrip(" \t,;.:+])}").split()) == 1):
+                return True
+            # A backslash at the end of a line carries the value on, after text too.
+            opened = rest.removeprefix("@")
+            if _OPENER.fullmatch(rest) or _HERE_DOCUMENT.search(rest) or rest.endswith("\\") or any(
+                    opened.startswith(left) and opened.count(left) > opened.count(right) for left, right in _BRACKETS):
                 return True
     return False
 
@@ -389,8 +441,8 @@ def _secret_spans(text: str) -> list[tuple[int, int]]:
 
 
 def strip_key(text, position: str = "field 1"):
-    """Remove the key-shaped text from one plain string, keeping the rest as it reads. Where a secret goes on below
-    its line, or what is left still matches, the fixed text for the position is returned instead."""
+    """Remove the key-shaped text from one plain string, keeping the rest as it reads. Where the end of a secret is
+    not certain, or what is left still matches, the fixed text for the position is returned instead."""
     if not isinstance(text, str) or check(text) is None:
         return text
     if _goes_on(text):
@@ -451,7 +503,8 @@ def holds_key(value) -> bool:
 
 def _screen_values(value, public, position, withheld, in_text=False):
     """Withhold each matching string, field name and named field, retaining the surrounding record and its types.
-    `in_text` marks JSON decoded from a string: it is never an audit row, and its named fields may hold no object."""
+    `in_text` marks JSON decoded from a string: it is never an audit row, and its named fields may hold no object.
+    A value too deep to walk, as JSON held in strings in turn can be, is withheld whole."""
     named = _named_in_text if in_text else _named_field
 
     def visit(item, position, path):
@@ -476,7 +529,11 @@ def _screen_values(value, public, position, withheld, in_text=False):
             return [visit(child, f"row {index}", (*path, index - 1)) for index, child in enumerate(item, 1)]
         return withheld(position) if isinstance(item, str) and _holds_key(item) else item
 
-    return visit(value, position, ())
+    try:
+        return visit(value, position, ())
+    except RecursionError:
+        pass  # withheld outside the handler, so a refusal carries nothing of the walk
+    return withheld(position)
 
 
 _door_logging = ContextVar("erpclaw_door_logging", default=False)

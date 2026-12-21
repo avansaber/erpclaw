@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import ledger, models as m
+from erpclaw_core import accounts, ledger, models as m
 from erpclaw_core.common import Refusal, audit, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, state_token
 from erpclaw_core.document_numbers import posting_of_number
@@ -16,6 +16,7 @@ from erpclaw_core.plugins import call_service
 
 from ..schedule import (disposed_refusal, editable, history, history_text, planned_months, void_planned,
                         voided_words)
+from ..services import counted_balance, counts_line, line_chain, standing_disposals
 from ..tables import asset, category
 from .category import APP, Life, Method, Name, by_id, check_account, find_category, show_terms, terms, write
 
@@ -49,7 +50,7 @@ class ChangeAsset(AssetNumber):
 
 class ListAssets(Input):
     category: Name | None = None
-    status: Literal["registered", "removed"] | None = None
+    status: Literal["registered", "removed", "disposed"] | None = None
 
 
 def find_asset(ctx, said, registered=False):
@@ -118,6 +119,32 @@ def _tag_input(number):
     return {"kind": "Asset", "name": number, "make_kind": True}
 
 
+def _merged_in_cost(ctx, account, counted, rows):
+    """The cost that the assets recorded on accounts merged into this one bring to it. A merge brings in only what
+    stands on those accounts: no cost whose document is reversed, none that a journal moved outside them, none that
+    another asset's disposal already took off, and one cost that two assets stand for only once."""
+    merged_in = [row for row in rows if row["cost_account_id"] != account["id"]
+                 and not reversed_source(ctx, by_id(ctx, m.posting, row["source_posting_id"]))]
+    if not merged_in:
+        return Decimal(0)
+
+    def chain(row):
+        return line_chain(ctx, row["source_posting_id"], row["ledger_line"])
+
+    entry, total = m.ledger_entry, Decimal(0)
+    seen = {chain(row)[-1] for row in rows if row["cost_account_id"] == account["id"]}
+    for row in merged_in:
+        held = chain(row)
+        stands_on = ctx.conn.scalar(select(entry.c.account_id).where(entry.c.company_id == ctx.company_id,
+                                    entry.c.posting_id == held[-1][0], entry.c.line_no == held[-1][1]))
+        if held[-1] in seen or stands_on not in counted or standing_disposals(
+                ctx, *(condition for each in held for condition in counts_line(*each))):
+            continue
+        seen.add(held[-1])
+        total += Decimal(row["cost"])
+    return total
+
+
 def add_plan(ctx, inp):
     cat = find_category(ctx, inp.category)
     account = by_id(ctx, m.account, cat["cost_account_id"])
@@ -128,8 +155,12 @@ def add_plan(ctx, inp):
     total = cost
     reads = [(category.name, cat["id"]), ("account", account["id"]), ("posting", posting["id"]),
              ("ledger_entry", entry["id"]), ("posting_chain_head", ctx.company_id)]
+    # the accounts merged into this one count on it, with the assets recorded on them
+    counted = accounts.merged_ids(ctx, account["id"])
+    reads.extend(("account", merged) for merged in counted[1:])
+    registered = []
     for row in ctx.conn.execute(select(asset).where(asset.c.company_id == ctx.company_id,
-                                 asset.c.cost_account_id == account["id"])).mappings():
+                                 asset.c.cost_account_id.in_(counted))).mappings().all():
         reads.append((asset.name, row["id"]))
         if row["status"] == "removed":
             continue
@@ -141,8 +172,11 @@ def add_plan(ctx, inp):
         if row["source_posting_id"] == posting["id"] and row["ledger_line"] == entry["line_no"]:
             raise Refusal(f"Line {ordinal} of {document} is already the cost of asset {row['number']}.",
                           "fa_source_taken")
-        total += Decimal(row["cost"])
-    balance = ledger.balance(ctx, account["id"], ctx.today)
+        registered.append(row)
+        if row["cost_account_id"] == account["id"]:
+            total += Decimal(row["cost"])
+    total += _merged_in_cost(ctx, account, counted, registered)
+    balance = counted_balance(ctx, account["id"], ctx.today)
     if total > balance:
         raise Refusal(f"Assets on {account['number']} {account['name']} would total {fmt(total, ctx.currency)}, "
                       f"more than its balance of {fmt(balance, ctx.currency)}.", "fa_over_balance")

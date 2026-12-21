@@ -1,7 +1,7 @@
 """The consent card names the model and its company by display names.
 
 The Details row shows the host only when it is real (never the placeholder).
-Non-Muse routes hold no host at all, so the whole card holds no placeholder.
+Non-Muse routes hold the address the chat program sent, so the whole card holds no placeholder.
 The paragraph uses display names from the provider table, with a passes-on
 sentence for providers that forward the request; the card shows the
 paragraph as two books entries so each fits the card bound. New routes carry
@@ -28,6 +28,9 @@ from erpclaw_core.hosted_consent import (
 from erpclaw_core.plugins import REGISTRY
 
 
+ADDRESS = "models.example.test:443"
+
+
 def _propose(engine, args):
     return approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], args)
 
@@ -39,22 +42,22 @@ def _details(card: dict) -> str:
     raise AssertionError(f"no Details row in {card['lines']!r}")
 
 
-def test_non_muse_route_holds_no_host():
-    route = route_for_request("anthropic", "claude-sonnet-5-5")
-    assert route["endpoint_host"] == ""
-    assert route_for_request("openrouter", "qwen/qwen3.5-9b")["endpoint_host"] == ""
-    assert route_for_request("muse", "muse-spark-1.3")["endpoint_host"] == "api.meta.ai"
+def test_non_muse_route_holds_the_address_the_chat_sent():
+    route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
+    assert route["endpoint_host"] == ADDRESS
+    assert route_for_request("openrouter", "qwen/qwen3.5-9b")["endpoint_host"] == ""  # none sent: refused
+    assert route_for_request("muse", "muse-spark-1.3", endpoint="api.meta.ai:443")["endpoint_host"] == "api.meta.ai"
 
 
 def test_non_muse_card_hides_placeholder_host_and_details_hold_ids(engine):
-    args = route_for_request("anthropic", "claude-sonnet-5-5")
+    args = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
     card = _propose(engine, args).card
     assert HOSTED_ENDPOINT_HOST not in json.dumps(card)
-    assert _details(card) == "claude-sonnet-5-5, anthropic"
+    assert _details(card) == f"{ADDRESS}, claude-sonnet-5-5, anthropic"
 
 
 def test_muse_card_details_row_is_unchanged(engine):
-    args = route_for_request("muse", "muse-spark-1.3")
+    args = route_for_request("muse", "muse-spark-1.3", endpoint="api.meta.ai:443")
     card = _propose(engine, args).card
     assert _details(card) == "api.meta.ai, muse-spark-1.3, muse"
 
@@ -86,7 +89,7 @@ def test_openrouter_paragraph_carries_passes_on_after_second_sentence():
 def test_openrouter_card_splits_the_longer_paragraph_within_bounds(engine):
     from erpclaw_core.contracts import CARD_BOOK_MAX
 
-    args = route_for_request("openrouter", "qwen/qwen3.5-9b")
+    args = route_for_request("openrouter", "qwen/qwen3.5-9b", endpoint=ADDRESS)
     card = _propose(engine, args).card
     books = card["books"]
     assert all(len(entry) <= CARD_BOOK_MAX for entry in books)
@@ -95,7 +98,7 @@ def test_openrouter_card_splits_the_longer_paragraph_within_bounds(engine):
     assert books[0] + " " + books[1] == paragraph(args)
     assert books[2:] == [TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private",
                                            "unknown_retention")]
-    assert _details(card) == "qwen/qwen3.5-9b, openrouter"
+    assert _details(card) == f"{ADDRESS}, qwen/qwen3.5-9b, openrouter"
 
 
 def test_ids_not_in_table_show_as_sent():

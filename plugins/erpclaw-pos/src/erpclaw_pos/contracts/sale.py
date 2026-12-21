@@ -21,7 +21,7 @@ from erpclaw_core.previews import require_bank_or_clearing
 
 from .. import tables as t
 from .session import account, by_number, difference_legs, show_legs
-from .till import check_account, find_till, money, nonnegative, open_session, query
+from .till import check_account, find_till, money, nonnegative, open_session, query, refuse_blank_tax
 
 
 class Line(Input):
@@ -169,6 +169,8 @@ def plan(ctx, inp, lock=False):
 
 
 def preview_sale(ctx, inp):
+    for index, line in enumerate(inp.lines):
+        refuse_blank_tax(line.taxes, f"lines.{index}.taxes")
     p = plan(ctx, inp)
     shown = Shown(ctx.currency)
     shown.title("Record a counter sale")

@@ -11,9 +11,11 @@ import hashlib
 import io
 import os
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+from itertools import takewhile
 from pathlib import Path
 
 from sqlalchemy import select
@@ -32,6 +34,7 @@ from . import tables as t
 SYSTEM = "QuickBooks Online"
 HEADER = ("Journal No.", "Journal Date", "Account Name", "Journal/Description", "Debits", "Credits", "Name")
 ZERO = Decimal(0)
+LOOKUP_SIZE = 5000  # postings per number lookup, well inside what one query may carry
 
 
 @dataclass
@@ -72,14 +75,33 @@ def select_postings(ctx: Ctx, up_to: date, include_opening: bool) -> Selection:
     return Selection(postings=postings, omitted=omitted)
 
 
-def journal_numbers(ctx: Ctx, postings: list[dict], batch_number: str, shared: bool = False) -> list[str]:
+def _numbers_before(ctx: Ctx, batch_number: str) -> set[str]:
+    """The document numbers of the postings in the batches made before this one: in every batch, when this
+    one is not made yet."""
+    made = ctx.conn.execute(select(t.batch.c.id, t.batch.c.number).where(
+        t.batch.c.company_id == ctx.company_id).order_by(t.batch.c.created_at, t.batch.c.number)).all()
+    earlier = [row.id for row in takewhile(lambda row: row.number != batch_number, made)]
+    pairs = [tuple(row) for row in ctx.conn.execute(
+        select(m.posting.c.voucher_type, m.posting.c.voucher_id)
+        .join(t.batch_posting, t.batch_posting.c.posting_id == m.posting.c.id)
+        .where(t.batch_posting.c.company_id == ctx.company_id, t.batch_posting.c.batch_id.in_(earlier))
+        .distinct()).all()]
+    out: set[str] = set()
+    for start in range(0, len(pairs), LOOKUP_SIZE):
+        out.update(numbers_for(ctx, "ledger_link", set(pairs[start:start + LOOKUP_SIZE])).values())
+    return out
+
+
+def journal_numbers(ctx: Ctx, postings: list[dict], batch_number: str, shared: bool = False,
+                    earlier: bool = True) -> list[str]:
     """Each posting's Journal No., in posting order: its document number, or the batch number and position
-    when it has none or an earlier posting of the batch already took it. `shared` lets postings repeat a
-    document number, as some batches already written did."""
+    when it has none or an earlier posting already took it, in this batch or one made before it. Batches
+    already written may be numbered otherwise: without `earlier` only this batch's postings count, and
+    `shared` lets postings repeat a document number."""
     numbers = numbers_for(ctx, "ledger_link",
                           {(p["voucher_type"], p["voucher_id"]) for p in postings})
     out: list[str] = []
-    used: set[str] = set()
+    used = _numbers_before(ctx, batch_number) if earlier and not shared else set()
     for position, posting in enumerate(postings, 1):
         number = numbers.get((posting["voucher_type"], posting["voucher_id"]))
         if number is None or (not shared and number in used):
@@ -89,10 +111,35 @@ def journal_numbers(ctx: Ctx, postings: list[dict], batch_number: str, shared: b
     return out
 
 
+def saved_numbers(ctx: Ctx, batch: dict, postings: list[dict]) -> list[str] | None:
+    """Each posting's Journal No. as the batch's file on disk holds it, or None when that file cannot be
+    read or is not the one written."""
+    try:
+        payload = (data_root() / "exports" / batch["file_name"]).read_bytes()
+    except OSError:
+        return None
+    if digest_of(payload) != batch["digest"]:
+        return None
+    with zipfile.ZipFile(io.BytesIO(payload)) as bundle:
+        text = bundle.read(bundle.namelist()[0]).decode()
+    rows = list(csv.reader(io.StringIO(text, newline="")))[1:]
+    lo = min(p["posting_date"] for p in postings)
+    hi = max(p["posting_date"] for p in postings)
+    lines = Counter(row["seq"] for row in ctx.conn.execute(
+        journal_export.journal_query(ctx.company_id, lo, hi)).mappings())
+    out: list[str] = []
+    first = 0  # the file holds each posting's lines together, in posting order
+    for posting in postings:
+        out.append(rows[first][0])
+        first += lines[posting["seq"]]
+    return out
+
+
 def journal_rows(ctx: Ctx, postings: list[dict], batch_number: str,
-                 shared: bool = False) -> tuple[list[list], Decimal, Decimal]:
+                 numbers: list[str] | None = None) -> tuple[list[list], Decimal, Decimal]:
     """The file's rows over the selected postings: one journal entry per posting, one row per ledger line,
-    balanced on the stored books amounts. Every account in the file must be mapped."""
+    balanced on the stored books amounts. Every account in the file must be mapped. `numbers` gives the
+    Journal Nos. of a file written before."""
     if not postings:
         return [], ZERO, ZERO
     lo = min(r["posting_date"] for r in postings)
@@ -109,7 +156,9 @@ def journal_rows(ctx: Ctx, postings: list[dict], batch_number: str,
     out: list[list] = []
     debit_total = ZERO
     credit_total = ZERO
-    for posting, journal_no in zip(postings, journal_numbers(ctx, postings, batch_number, shared)):
+    if numbers is None:
+        numbers = journal_numbers(ctx, postings, batch_number)
+    for posting, journal_no in zip(postings, numbers):
         for row in by_seq.get(posting["seq"], []):
             account = accounts[row["account_number"]]
             debit = to_decimal(row["functional_debit"])

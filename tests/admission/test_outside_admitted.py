@@ -14,7 +14,7 @@ import sys
 import pytest
 from sqlalchemy import select
 
-from approved import engine_url, loading, plant_approval, plant_folder
+from approved import assert_left_out, engine_url, loading, plant_approval, plant_folder
 from erpclaw_core import models as m, plugins
 from erpclaw_core.plugins import PluginRefused, Registry
 from test_plugins import plug
@@ -54,7 +54,7 @@ def test_the_store_build_loads_no_outside_app(engine, tmp_path, monkeypatch):
 
 
 def test_an_unsigned_app_is_refused_on_real_books(engine, tmp_path, monkeypatch, other_database):
-    """An unsigned candidate with no signature is refused on books with no
+    """An unsigned candidate with no signature is left out on books with no
     test or demo mark, and never imported."""
     from erpclaw_core.db import make_engine
     from erpclaw_core.setup import create_own_books
@@ -65,9 +65,7 @@ def test_an_unsigned_app_is_refused_on_real_books(engine, tmp_path, monkeypatch,
     try:
         create_own_books(fresh_engine)
         plant_approval(fresh_engine, fields)
-        with pytest.raises(PluginRefused, match=NAME):
-            with loading(monkeypatch, root, engine_url(fresh_engine)):
-                pass
+        assert_left_out(monkeypatch, root, engine_url(fresh_engine), "it is not signed")
     finally:
         fresh_engine.dispose()
     assert NAME not in sys.modules

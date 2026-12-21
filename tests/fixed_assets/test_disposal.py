@@ -7,6 +7,7 @@ from sqlalchemy import inspect, select
 
 from erpclaw_core import ledger, models as m
 from erpclaw_core.common import Refusal, company_ctx, new_id
+from erpclaw_core.plugins import REGISTRY
 from erpclaw_fixed_assets.contracts.disposal import Dispose, commit_dispose, dispose_read_set
 from erpclaw_fixed_assets.tables import asset, disposal, schedule_line
 from test_asset_register import CATEGORY, LINE, books, enable, refusal, us_books
@@ -1043,7 +1044,8 @@ def test_a_disposal_of_a_reversed_cost_is_refused_and_the_way_out_works(books, p
 
 
 def test_a_disposal_is_still_reversed_after_its_cost_was(books, press):
-    """The disposal can be undone as before; only a new one is refused."""
+    """The disposal can be undone as before; only a new one is refused. The cost's reversal is written to the ledger,
+    as books hold it from before a counted journal was kept from being undone."""
     source, number = lathe_from_a_journal(books)
     books.play("dispose_asset", asset=number, disposal_date="2026-03-31", **SCRAP)
     # the journal is held while the disposal stands, but books can already hold its cost reversed
@@ -1056,3 +1058,29 @@ def test_a_disposal_is_still_reversed_after_its_cost_was(books, press):
     text = refusal(books, "dispose_asset", "fa_source_reversed", asset=number, disposal_date="2026-04-29", **SCRAP)
     assert text == cost_reversed(number, source, "Remove the asset."), text
     books.play("remove_asset", asset=number)
+
+
+def test_sold_and_scrapped_assets_are_listed_as_disposed(books, press):
+    number, _ = press
+    kept, _ = register(books, amount="1200.00")
+    scrapped, _ = register(books, amount="600.00")
+    for said, how in ((number, SELL_BANK), (scrapped, {"kind": "scrap"})):
+        books.play("dispose_asset", asset=said, disposal_date="2026-03-31", **how)
+
+    def listed(**fields):
+        return [row["asset"] if "asset" in row else row["number"]
+                for row in books.read("list_assets", **fields)["assets"]]
+
+    assert listed(status="disposed") == [number, scrapped]
+    assert listed(status="registered") == [kept]
+    assert listed(status="disposed", category="Machinery") == [number, scrapped]
+    assert listed() == [number, kept, scrapped]
+    offered = REGISTRY.contracts["list_assets"].tool_schema()["function"]["parameters"]
+    assert offered["properties"]["status"]["enum"] == ["registered", "removed", "disposed"]
+
+
+def test_the_app_words_mention_selling_and_scrapping():
+    plugin = REGISTRY.plugins["fixed_assets"]
+    words = [area.words for area in plugin.manifest.areas] + [plugin.adds]
+    for text in words:
+        assert "selling" in text.lower() and "scrapping" in text.lower(), text
