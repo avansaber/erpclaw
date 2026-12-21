@@ -36,20 +36,26 @@ class Recording:
     def execute(self, statement):
         assert statement.is_select, "A read-only planner attempted a write"
         self.queries.append(statement)
-        params = statement.compile().params
-        table = next(iter(statement.selected_columns)).table.name
-        if table == "party": rows = [] if self.supplier is None else [self.supplier]
+        sql = str(statement)
+        table = getattr(next(iter(statement.selected_columns)).table, "name", "supplier_payable")
+        history = [row for item in self.items for row in self.histories.get(item["id"], [])]
+        paying = {row["payment_id"] for row in history}
+        members = [row for group in self.histories.values() for row in group if row["payment_id"] in paying]
+        if "AS payable_id" in sql:  # each open item with its original posting, starting figures by the posting's key
+            opening = "source_type = " in sql
+            rows = [{**self.postings[item["source_id"]], "payable_id": item["id"]} for item in self.items
+                    if item["source_id"] in self.postings and (item["source_type"] == "opening") == opening]
+        elif table == "party": rows = [] if self.supplier is None else [self.supplier]
         elif table == "account": rows = [] if self.bank is None else [self.bank]
         elif table == "supplier_payable":
-            rows = ([row for row in self.items+self.settled_items if row["id"] == params["id_1"]]
-                    if "id_1" in params else self.items)
-        elif table == "posting": rows = [{"id": "reversal"}] if params["reverses_posting_id_1"] in self.reversed else []
-        elif table == "ledger_entry": rows = self.lines[params["posting_id_1"]]
+            named = {row["payable_id"] for row in members}
+            rows = ([row for row in self.items+self.settled_items if row["id"] in named]
+                    if "supplier_payment_allocation" in sql else self.items)
+        elif table == "posting": rows = sorted(self.reversed)
+        elif table == "ledger_entry": rows = [line for lines in self.lines.values() for line in lines]
         elif table == "supplier_payment_allocation":
-            rows = (self.histories.get(params["payable_id_1"], []) if "payable_id_1" in params else
-                    [row for group in self.histories.values() for row in group
-                     if row["payment_id"] == params["payment_id_1"]])
-        elif table == "supplier_payment": rows = [self.payments[params["id_1"]]] if params["id_1"] in self.payments else []
+            rows = members if "IN (SELECT" in sql else history
+        elif table == "supplier_payment": rows = [row for key, row in self.payments.items() if key in paying]
         elif table == "account_map": rows = self.mappings
         # No plugin is installed in these books, so no plugin's reader of supplier credits is asked.
         elif table == "plugin_install": rows = []
@@ -70,6 +76,13 @@ class Recording:
                  account_id="inventory", party_id=None, currency="USD", debit=amount, credit=D(0)),
             dict(id="payable-"+key, company_id="co", posting_id=posting["id"], line_no=2,
                  account_id="ap", party_id="supplier", currency="USD", debit=D(0), credit=amount)]
+        return row
+    def opening(self, key, amount, sequence, old=None):
+        row = self.item(key, amount, number="OP-2026-00001")
+        row.update(source_type="opening", posting_id="post-"+key, source_voucher_id="voucher-"+key,
+                   control_line_no=2, opening_sequence=sequence, old_reference=old)
+        self.postings[row["source_id"]].update(voucher_type="opening", voucher_id="voucher-"+key,
+                                               memo="OP-2026-00001")
         return row
     def history(self, item, amount="100.00", status="posted", key="payment"):
         allocation = dict(id="allocation-"+key, company_id="co", payable_id=item["id"], payment_id=key,
@@ -264,7 +277,7 @@ def test_read_set_covers_future_items_original_postings_lines_accounts_and_perio
             ("fiscal_period","period"),("fiscal_year","year"),("supplier_payable","later"),
             ("posting","post-later"),("ledger_entry","inventory-one"),("ledger_entry","payable-one")} <= rows
     for q in world.conn.queries:
-        if next(iter(q.selected_columns)).table.name == "plugin_install":
+        if getattr(next(iter(q.selected_columns)).table, "name", None) == "plugin_install":
             continue  # which plugins these books have is books-wide, not a company's
         params=q.compile().params
         assert any(k.startswith("company_id") and v=="co" for k,v in params.items())
@@ -294,13 +307,123 @@ def test_existing_posting_refusal_propagates_before_any_effect(world,monkeypatch
     refuses("account_frozen",lambda:plan(world))
 
 
-def test_item_collection_uses_limit_plus_one_and_never_allocates_prefix(world,monkeypatch):
+def test_above_the_check_all_count_every_item_is_checked_and_the_settled_item_is_in_the_read_set(world,monkeypatch):
     monkeypatch.setattr(p,"MAX_ITEMS",2)
     for key in ["a","b","c"]:world.conn.item(key)
-    refuses("payment_items_limit",lambda:plan(world))
-    q=next(q for q in world.conn.queries if next(iter(q.selected_columns)).table.name=="supplier_payable")
-    assert q._limit_clause.value==3
+    result=plan(world)
+    assert result.total_owed==D("4350") and result.owed_after==D("3750")
+    assert [(a.item.id,a.amount,bool(a.item.posting_id)) for a in result.allocations]==[("a",D("600"),True)]
+    tables=[getattr(next(iter(q.selected_columns)).table,"name",None) for q in world.conn.queries]
+    assert next(q for q,t in zip(world.conn.queries,tables) if t=="supplier_payable")._limit_clause is None
+    assert [key for table,key in result.read_set if table=="supplier_payable"]==["a"]
+    # twice the items, with a payment on one of them, is read by the same statements
+    for key in ["d","e","f"]:world.conn.item(key)
+    world.conn.history(world.conn.items[-1])
+    del world.conn.queries[:]
+    plan(world)
+    assert len(world.conn.queries)==len(tables)
+
+
+@pytest.mark.parametrize("bills",[(),("GR-a",)])
+@pytest.mark.parametrize("fault,code",[("outstanding","payment_source"),("reversed","payable_reversed"),
+    ("account","payment_source_account"),("amount","payment_source")])
+def test_a_faulty_item_that_is_not_settled_is_refused_above_the_count_and_with_named_bills(
+        world,monkeypatch,bills,fault,code):
+    monkeypatch.setattr(p,"MAX_ITEMS",2)
+    for key in ["a","b","c"]:world.conn.item(key)
+    if fault=="outstanding":world.conn.items[2]["outstanding"]=D("40")
+    elif fault=="reversed":world.conn.reversed.add("post-c")
+    elif fault=="account":world.conn.lines["post-c"][1]["account_id"]="old-payable"
+    else:world.conn.lines["post-c"][1]["credit"]=D("1449")
+    refuses(code,lambda:plan(world,bills=bills))
     assert not world.checks
+
+
+@pytest.mark.parametrize("bills",[(),("GR-a",)])
+def test_an_unexplained_amount_on_the_other_bill_is_refused_not_added_to_the_total(world,bills):
+    world.conn.item("a","100.00");world.conn.item("b","100.00")
+    good=plan(world,"100",bills=bills)
+    assert (good.total_owed,good.owed_after)==(D("200"),D("100"))
+    world.conn.items[1]["outstanding"]=D("40.00")
+    refuses("payment_source",lambda:plan(world,"100",bills=bills))
+
+
+def test_201_bills_with_a_fault_on_two_that_are_not_settled_are_refused(world):
+    for k in range(201):world.conn.item(f"{k:03}","10.00")
+    assert plan(world,"10").owed_after==D("2000.00")
+    world.conn.items[150]["outstanding"]=D("4.00")
+    refuses("payment_source",lambda:plan(world,"10"))
+    world.conn.items[150]["outstanding"]=D("10.00")
+    world.conn.reversed.add("post-180")
+    refuses("payable_reversed",lambda:plan(world,"10"))
+
+
+def shown(world, **changes):
+    card=approvals._preview(world.ctx,SimpleNamespace(name="pay_supplier",preview=p.preview_payment),
+                            request(**changes))
+    return [list(line) for line in card["lines"] if line[0].startswith("Applied to")]
+
+
+def test_two_starting_bills_of_one_amount_are_told_apart_on_the_card(world):
+    world.conn.opening("one","50.00",1,"INV-1");world.conn.opening("two","50.00",2,"INV-2")
+    paid="50.00 of 50.00 owed; 0.00 remains"
+    for old in ["INV-1","INV-2"]:
+        assert shown(world,amount="50.00",bills=(old,))==[[f"Applied to OP-2026-00001 (old number {old})",paid]]
+    short=refuses("named_bill_unpaid",lambda:plan(world,"50",bills=("INV-1","INV-2")))
+    assert "leave out OP-2026-00001 (old number INV-2)." in short.message
+    # the opening number picks every starting figure, and the money must reach each of them
+    refuses("named_bill_unpaid",lambda:plan(world,"50",bills=("OP-2026-00001",)))
+    assert len(plan(world,"60",bills=("OP-2026-00001",)).allocations)==2
+
+
+def test_starting_bills_with_no_old_number_or_the_same_one_are_told_apart_by_position(world):
+    world.conn.opening("one","50.00",1,"INV-1");world.conn.opening("two","50.00",2,"INV-1")
+    world.conn.opening("three","50.00",3)
+    paid="50.00 of 50.00 owed; 0.00 remains"
+    assert shown(world,amount="50.00",bills=("OP-2026-00001 position 2",))==[
+        ["Applied to OP-2026-00001 position 2 (old number INV-1)",paid]]
+    assert shown(world,amount="50.00",bills=("OP-2026-00001 position 3",))==[
+        ["Applied to OP-2026-00001 position 3",paid]]
+    unclear=refuses("bill_ambiguous",lambda:plan(world,"50",bills=("INV-1",)))
+    assert "OP-2026-00001 position 1, OP-2026-00001 position 2." in unclear.message
+
+
+def test_a_starting_bill_whose_old_number_is_another_bills_number_names_neither(world):
+    world.conn.item("a","50.00");world.conn.opening("one","50.00",1,"GR-a")
+    unclear=refuses("bill_ambiguous",lambda:plan(world,"50",bills=("GR-a",)))
+    assert "GR-a is the number of an open bill" in unclear.message
+    names=unclear.message.split("Name the bill you mean: ")[1].removesuffix(".").split(", ")
+    assert names==["books number GR-a","OP-2026-00001 position 1"]
+    for name,key,label in zip(names,["a","one"],["GR-a","OP-2026-00001 position 1 (old number GR-a)"]):
+        assert [(a.item.id,a.item.label) for a in plan(world,"50",bills=(name,)).allocations]==[(key,label)]
+
+
+def test_a_very_long_old_number_is_shown_cut(world):
+    old="X"*60
+    world.conn.opening("one","50.00",1,old)
+    assert shown(world,amount="50.00",bills=(old,))==[
+        [f"Applied to OP-2026-00001 position 1 (old number {'X'*47}...)","50.00 of 50.00 owed; 0.00 remains"]]
+
+
+def test_starting_bills_past_one_card_are_offered_back_by_names_that_pick_them_again(world,monkeypatch):
+    for k in range(1,4):world.conn.opening(f"o{k}","50.00",k,f"INV-{k}")
+    monkeypatch.setattr(p,"ALWAYS_FITS",0);monkeypatch.setattr(p,"CARD_SPARE_LINES",91)
+    refusal=refuses("payment_bills_limit",lambda:plan(world,"150",bills=("INV-1","INV-2","INV-3")))
+    step=refusal.data["choices"][0]["ref"]
+    assert step=={"amount":"100.00","bills":["INV-1","INV-2"]}
+    again=plan(world,step["amount"],bills=tuple(step["bills"]))
+    assert [(a.item.id,a.amount) for a in again.allocations]==[("o1",D(50)),("o2",D(50))]
+
+
+def test_a_bill_of_two_amounts_split_between_two_cards_is_said_as_amounts(world,monkeypatch):
+    world.conn.item("a","100",APR5,"GR-1");world.conn.item("b","100",APR5,"GR-2")
+    world.conn.item("c","10",APR8,"GR-1")
+    monkeypatch.setattr(p,"ALWAYS_FITS",0);monkeypatch.setattr(p,"CARD_SPARE_LINES",91)
+    refusal=refuses("payment_bills_limit",lambda:plan(world,"210"))
+    assert refusal.data["choices"][0]["ref"]=={"amount":"200.00"}
+    for text in ["would settle 2 bills","at most 2 amounts owed on them","the oldest 2 amounts owed, GR-1 to GR-2",
+                 "Then pay the remaining 10.00"]:
+        assert text in refusal.message
 
 
 def test_allocation_history_overflow_refuses_before_live_filter(world,monkeypatch):

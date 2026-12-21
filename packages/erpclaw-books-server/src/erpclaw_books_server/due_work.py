@@ -11,6 +11,17 @@ nothing. Each plugin declares its due-work kinds and their batch cards in
 its manifest; a connector's poll stages its findings in its own state
 tables first, so the line counts what the poll staged.
 
+An unexpected error in one app's poll or read stops that app only: its
+transaction is rolled back, the other apps run, and the line names the app
+whose daily check failed. So does a statement the database refuses or
+cancels, a deadlock, a serialization failure or a lock timeout; the app is
+tried again the next day. The log gets the app and the kind of error, never
+the error's words. A failure of the database itself leaves the run.
+
+The waiting page's line and the outside apps' daily polls go through this
+same run. There is no daily due-work mail: the shipped sender writes the
+chat line to the server log, so no mail sender needs the same rule.
+
 ``prepare`` is the books-server action behind the waiting page's fixed
 "Prepare" button (and, later, a card in the chat): it makes the batch
 cards through the door, as the model would, one card for each kind with
@@ -23,16 +34,34 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import threading
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from sqlalchemy.exc import DatabaseError, DBAPIError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from erpclaw_core import approval_scope, credentials, db, door, outside, outside_runs, plugins
 from erpclaw_core.common import Refusal, company_ctx, company_now, company_today
 from erpclaw_core.plugins import REGISTRY
 
 log = logging.getLogger(__name__)
+
+#: The code of a Prepare answer for a kind whose app failed unexpectedly.
+APP_FAILED = "app_failed"
+
+#: PostgreSQL error classes that are states of the whole server: connection
+#: (08), out of resources (53), system error (58) and operator intervention
+#: such as a shutdown (57P; a cancelled statement, 57014, is not one).
+SERVER_STATES = ("08", "53", "58", "57P")
+
+#: File books' result codes of one statement: it waited too long for a lock,
+#: or it was cancelled.
+STATEMENT_CODES = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT)
 
 #: The chat line ends where the page line ends, plus one sentence.
 CHAT_SUFFIX = " Open them to prepare the card."
@@ -58,6 +87,47 @@ def due_work_services() -> list[tuple[str, object]]:
             if svc is not None and svc.effect == "read":
                 found.append((full, svc))
     return sorted(found, key=lambda item: item[0])
+
+
+def _database_failure(exc: Exception, *, reading: bool) -> bool:
+    """Whether the database itself failed, so it cannot be reached or used: the connection is gone, no
+    connection is to be had, or the server is in a failed state. A statement the database refuses or cancels on
+    a live connection (a missing table, a wrong value, a write in a read, a limit, a time or lock limit, a
+    deadlock) is that app's error."""
+    if isinstance(exc, PoolTimeout):
+        return True
+    if not isinstance(exc, DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    state = getattr(exc.orig, "sqlstate", None)
+    if state:
+        return state.startswith(SERVER_STATES)
+    failed_use = isinstance(exc, (OperationalError, InterfaceError)) or type(exc) is DatabaseError
+    # File books raise one class for both kinds; the result code tells them apart.
+    code = getattr(exc.orig, "sqlite_errorcode", None)
+    if code is None:
+        # The server gave no state: without a statement the failure is of the connection itself (it could not be
+        # made, or ended at commit); with one, the driver refused that statement.
+        return failed_use and exc.statement is None
+    if code == sqlite3.SQLITE_ERROR or (reading and code == sqlite3.SQLITE_READONLY):
+        return False
+    return failed_use and code & 0xFF not in STATEMENT_CODES
+
+
+def _log_app_error(what: str, app: str, exc: Exception) -> None:
+    """One log line for an app's unexpected error: the app, the kind of error and the place in the code. The
+    error's own words and values can come from the books, so they are not logged."""
+    place = traceback.extract_tb(exc.__traceback__)[-1]
+    log.error("%s of %s failed (%s at %s:%d)", what, app, type(exc).__name__, Path(place.filename).name,
+              place.lineno)
+
+
+def _the_app(name: str) -> str:
+    """The app as the owner knows it: its title, followed by "app" unless the title ends in it."""
+    plugin = REGISTRY.plugins.get(name)
+    title = (plugin.title if plugin is not None else None) or name.replace("_", " ").capitalize()
+    return title if title.casefold().split()[-1] == "app" else f"{title} app"
 
 
 def company_zone(engine) -> str | None:
@@ -100,36 +170,51 @@ def collect(engine, as_of: date | None = None) -> dict:
     """Call every declared due-work read service for a date.
 
     ``{"total": <int>, "services": [{"service", "count", "summary"}]}`` in
-    name order. Each service runs on a read-only connection with the
-    company's context, through its own registered input and output models,
-    so the server never imports a plugin, and with outside calls closed: a
-    read that calls out is refused and left out of the line. A service
-    whose plugin is off in these books is skipped. A read service writes
-    nothing and makes no card; only the approval-free read runs here. One
-    service that fails is left out, so the others' line stays; a missing
-    company still ends the run.
+    name order. Each service runs on a read-only connection of its own with
+    the company's context, through its own registered input and output
+    models, so the server never imports a plugin, and with outside calls
+    closed: a read that calls out is refused and left out of the line. A
+    service whose plugin is off in these books is skipped. A read service
+    writes nothing and makes no card; only the approval-free read runs here.
+    One service that fails is left out, so the others' line stays. After an
+    unexpected error the answer also names the app under ``"failed"``. A
+    missing company or a failure of the database ends the run.
     """
-    with credentials.checked_logs(), db.read_only(engine) as conn:
-        ctx = company_ctx(conn)
-        day = as_of or ctx.today
-        parts = []
+    with credentials.checked_logs():
+        with db.read_only(engine) as conn:
+            ctx = company_ctx(conn)
+            day = as_of or ctx.today
+        parts, failed = [], []
         for full, svc in due_work_services():
             owner = full.partition(".")[0]
-            try:
-                plugins.ensure_enabled(conn, owner)
-            except Refusal:
-                continue
-            try:
-                with approval_scope._running_as(owner, company_id=ctx.company_id), outside_runs.closed():
-                    inp = svc.input_model.model_validate({"date": day})
-                    out = svc.output_model.model_validate(svc.fn(ctx, inp))
-                    parts.append({"service": full, "count": out.count, "summary": out.summary})
-            except Refusal as exc:
-                if exc.code == "no_company":
-                    raise
-                log.warning("due-work read %s failed (%s)", full, exc.code)
-                continue
-    return door.serialize_reply({"total": sum(part["count"] for part in parts), "services": parts})
+            with db.read_only(engine) as conn:
+                try:
+                    plugins.ensure_enabled(conn, owner)
+                except Refusal:
+                    continue
+                ctx = company_ctx(conn)
+                try:
+                    with approval_scope._running_as(owner, company_id=ctx.company_id), outside_runs.closed():
+                        inp = svc.input_model.model_validate({"date": day})
+                        out = svc.output_model.model_validate(svc.fn(ctx, inp))
+                        parts.append({"service": full, "count": out.count, "summary": out.summary})
+                except Refusal as exc:
+                    if exc.code == "no_company":
+                        raise
+                    log.warning("due-work read %s failed (%s)", full, exc.code)
+                except Exception as exc:
+                    if _database_failure(exc, reading=True):
+                        raise
+                    _log_app_error("due-work read", full, exc)
+                    failed.append(owner)
+    collected = {"total": sum(part["count"] for part in parts), "services": parts}
+    return door.serialize_reply(_with_failed(collected, failed))
+
+
+def _with_failed(collected: dict, apps) -> dict:
+    """``collected`` with these apps added to its failed ones, each named once, in name order."""
+    failed = sorted({*collected.get("failed", ()), *apps})
+    return {**collected, "failed": failed} if failed else collected
 
 
 def today_sentence(summary: str) -> str:
@@ -141,20 +226,27 @@ def today_sentence(summary: str) -> str:
 
 
 def page_line(collected: dict) -> str | None:
-    """The one line for the owner's page, or None when nothing is due."""
+    """The one line for the owner's page: what is due, then each app whose daily check failed, or None when
+    there is neither."""
     parts = [today_sentence(item["summary"]) for item in collected["services"]
              if item["count"] > 0 and (item["summary"] or "").strip()]
+    parts += [f"The daily check of the {_the_app(name)} failed and will be tried again the next day."
+              for name in collected.get("failed", ())]
     if not parts:
         return None
     return door.serialize_reply(" ".join(parts))
 
 
+def _something_due(collected: dict) -> bool:
+    return any(item["count"] > 0 and (item["summary"] or "").strip() for item in collected["services"])
+
+
 def chat_line(collected: dict) -> str | None:
-    """The one line for the owner's chat, or None when nothing is due."""
+    """The one line for the owner's chat, or None when there is no page line."""
     line = page_line(collected)
     if line is None:
         return None
-    return door.serialize_reply(f"{line}{CHAT_SUFFIX}")
+    return door.serialize_reply(f"{line}{CHAT_SUFFIX}" if _something_due(collected) else line)
 
 
 def waiting_url(settings) -> str:
@@ -162,22 +254,33 @@ def waiting_url(settings) -> str:
     return f"{settings.public_url}/waiting"
 
 
-def current_page_line(engine, settings) -> str | None:
-    """The due-work line for the waiting page right now, or None.
+def current_notice(engine, settings, state: DueWorkState | None = None) -> tuple[str | None, bool]:
+    """The due-work line for the waiting page right now, and whether anything is due to prepare.
 
-    The page calls this one function on each load: past the set hour it
-    computes the line live from the due-work services; before the hour, or
-    with nothing due, or on any failure, there is no line. Due work is
-    computed, never stored, so a skipped day and a restarted server lose
-    nothing, and the page never breaks on due work.
+    Past the set hour the line is computed live from the due-work services,
+    with the apps whose poll failed in today's tick, as ``state`` holds
+    them; before the hour, or on any failure to compute it, there is no
+    line. Due work is computed, never stored, so a skipped day and a
+    restarted server lose nothing, and the page never breaks on due work.
     """
     try:
         if not past_hour(engine, settings):
-            return None
-        return page_line(collect(engine))
+            return None, False
+        collected = collect(engine)
+        if state is not None:
+            day = company_day(engine)
+            with state.lock:
+                polls = state.polls_failed if state.ran_on == day else ()
+            collected = _with_failed(collected, polls)
+        return page_line(collected), _something_due(collected)
     except Exception:
         log.exception("the due-work line could not be computed")
-        return None
+        return None, False
+
+
+def current_page_line(engine, settings, state: DueWorkState | None = None) -> str | None:
+    """The line of :func:`current_notice` alone."""
+    return current_notice(engine, settings, state)[0]
 
 
 def conversation_for(base: str, action: str) -> str:
@@ -212,40 +315,59 @@ def prepare(engine, person: dict, *, conversation_id: str | None = None) -> dict
     order, then in the order of each declaration: a card when the kind is
     due, the door's refusal when the kind went away (or needs setup)
     between the read and the card. A kind with nothing due, and a read-only
-    kind with no batch, are left out silently.
+    kind with no batch, are left out silently. An unexpected error of one
+    kind gives that kind a refusal that names its app, and the other kinds
+    are still prepared; a failure of the database ends the call.
     """
     results: dict = {}
     for full, _svc in due_work_services():
         for batch in _declared_batches(full):
-            read = door.act(engine, batch.gate, {}, person)
-            if read.get("kind") != "read":
-                results[batch.action] = read
-                continue
             try:
-                due = int((read.get("data") or {}).get("count") or 0)
-            except (TypeError, ValueError):
-                due = 0
-            if due <= 0:
-                continue
-            conv = conversation_for(conversation_id, batch.action) if conversation_id else None
-            results[batch.action] = door.act(engine, batch.action, {}, person, conv)
+                result = _prepare_batch(engine, person, batch, conversation_id)
+            except door.StartRefused:  # the books' own refusal to run, not one app's error
+                raise
+            except Exception as exc:
+                if _database_failure(exc, reading=False):
+                    raise
+                app = full.partition(".")[0]
+                _log_app_error("due-work card", f"{app}.{batch.action}", exc)
+                result = {"kind": "refusal", "action": batch.action, "code": APP_FAILED,
+                          "text": f"The card of the {_the_app(app)} could not be prepared. Try again later."}
+            if result is not None:
+                results[batch.action] = result
     return door.serialize_reply(results)
+
+
+def _prepare_batch(engine, person: dict, batch, conversation_id: str | None) -> dict | None:
+    """One batch kind through the door: the gate read, then the card. None when nothing is due."""
+    read = door.act(engine, batch.gate, {}, person)
+    if read.get("kind") != "read":
+        return read
+    try:
+        due = int((read.get("data") or {}).get("count") or 0)
+    except (TypeError, ValueError):
+        due = 0
+    if due <= 0:
+        return None
+    conv = conversation_for(conversation_id, batch.action) if conversation_id else None
+    return door.act(engine, batch.action, {}, person, conv)
 
 
 @dataclass
 class DueWorkState:
-    """What the daily timer remembers: the last chat line it sent, per day, and the company day of the last
-    tick.
+    """What the daily timer remembers: the last chat line it sent, per day, the company day of the last
+    tick and the apps whose poll failed in it.
 
-    The page needs none of it (it computes its line live); the timer uses it to send the chat line once a
-    day, to keep the last sent line where a later surface can read it, and to run the tick at once when the
-    loop starts past the set hour on a day without a tick yet.
+    The page computes what is due live and takes only the failed polls from here; the timer uses the rest to
+    send the chat line once a day, to keep the last sent line where a later surface can read it, and to run
+    the tick at once when the loop starts past the set hour on a day without a tick yet.
     """
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     notified_date: date | None = None
     last_chat: dict | None = None
     ran_on: date | None = None
+    polls_failed: tuple[str, ...] = ()
 
 
 async def log_chat_sender(message: str, url: str) -> None:
@@ -271,9 +393,12 @@ def _run_poll(engine, plugin_name: str, poll) -> None:
         outside_runs.state_only(conn, plugin_name, baseline)
 
 
-def _run_polls(engine) -> None:
+def _run_polls(engine) -> list[str]:
     """Run every declared poll, in plugin-name order. A failed poll is logged, and the tick goes on with the
-    next poll and the reads, so the line counts what the polls staged."""
+    next poll and the reads, so the line counts what the polls staged. Returns the apps whose poll ended in an
+    unexpected error; nothing of that poll is saved. A missing company or a failure of the database ends the
+    run."""
+    failed = []
     for plugin_name, poll in plugins.polls():
         try:
             with db.read_only(engine) as conn:
@@ -288,19 +413,25 @@ def _run_polls(engine) -> None:
             if exc.code == "no_company":
                 raise
             log.warning("due-work poll %s failed (%s)", plugin_name, exc.code)
+        except Exception as exc:
+            if _database_failure(exc, reading=False):
+                raise
+            _log_app_error("due-work poll", plugin_name, exc)
+            failed.append(plugin_name)
+    return failed
 
 
 async def run_tick(engine, settings, state: DueWorkState, *,
                    notify=None, today: date | None = None) -> dict | None:
     """Run the daily tick: run the polls, compute due work, record and send the chat line.
 
-    ``{"date", "line", "chat", "total", "url"}`` when work is due today,
-    else None. The chat line goes to ``notify`` (an async
+    ``{"date", "line", "chat", "total", "url"}`` when work is due today or an
+    app's daily check failed, else None. The chat line goes to ``notify`` (an async
     ``(message, url)`` callable) at most once a day; whatever the sender
     is, the tick makes no card and writes nothing to the books (a poll
     writes only its own state tables). The database work runs in a worker
     thread, never on the event loop. Each tick records its company day,
-    with or without due work.
+    with or without due work, and the apps whose poll failed.
     """
     if today is not None:
         day = today
@@ -308,14 +439,15 @@ async def run_tick(engine, settings, state: DueWorkState, *,
         day = await asyncio.to_thread(company_day, engine)
     try:
         with credentials.checked_logs():
-            await asyncio.to_thread(_run_polls, engine)
-            collected = await asyncio.to_thread(collect, engine, day)
+            polls_failed = await asyncio.to_thread(_run_polls, engine)
+            collected = _with_failed(await asyncio.to_thread(collect, engine, day), polls_failed)
     except Refusal as exc:
         if exc.code == "no_company":
             return None
         raise
     with state.lock:
         state.ran_on = day
+        state.polls_failed = tuple(polls_failed)
     line, chat = page_line(collected), chat_line(collected)
     if line is None or chat is None:
         return None

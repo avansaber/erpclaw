@@ -270,7 +270,15 @@ def _payment_read_set(ctx: Ctx, plan: s.PaymentPlan, inp: CustomerPaymentIn) -> 
 
 def _card_rows(ctx: Ctx, plan: s.PaymentPlan, inp: CustomerPaymentIn) -> list[dict]:
     """The record card's rows for the planned payment, made by the record card's own preview."""
-    card = _on_plan(pm.preview_payment, plan)(ctx, _said(plan, inp)).card
+    try:
+        card = _on_plan(pm.preview_payment, plan)(ctx, _said(plan, inp)).card
+    except Refusal as refusal:
+        if refusal.code != "payment_invoices_limit":
+            raise
+        # The caller's amount is one payment and cannot take the offered choice, so the way on is in words.
+        raise Refusal(f"{refusal.message} To do this, record the money in those steps as customer payments. A bank "
+                      "statement line can then be matched to them when you reconcile the account.",
+                      refusal.code) from None
     return [{"label": label, "value": text} for label, text in card.lines]
 
 

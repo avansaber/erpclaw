@@ -24,6 +24,7 @@ from mcp import Client
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import OperationalError
 
 from erpclaw_books_server import due_work, page, tools
 from erpclaw_books_server.app import build_app
@@ -467,7 +468,7 @@ def test_stored_expiring_item_in_daily_replies(engine, caplog, monkeypatch):
         assert state.last_chat == notice and notice["chat"] in caplog.text
         cookies = await _sign_in(built.app, engine, "owner")
         status, payload, _ = await _call(built.app, "GET", "/api/due-work", cookies=cookies)
-        assert status == 200 and json.loads(payload) == {"line": line}
+        assert status == 200 and json.loads(payload) == {"line": line, "due": True}
         status, page, _ = await _call(built.app, "GET", "/waiting", cookies=cookies)
         assert status == 200 and line.encode() in page
         check_outputs(engine, caplog, notice, page.decode(), json.loads(payload))
@@ -481,7 +482,8 @@ def test_scheduled_service_failure_with_stored_item(engine, caplog, monkeypatch)
 
     def failed_service(ctx, inp):
         item = ctx.conn.scalar(select(m.item.c.name).where(m.item.c.name == SHAPE))
-        raise ValueError(f"Could not read {item}")
+        raise OperationalError("SELECT name FROM item", {}, Exception(f"Could not read {item}"),
+                               connection_invalidated=True)
 
     monkeypatch.setattr(REGISTRY.services["sales.due_work"], "fn", failed_service)
     state = due_work.DueWorkState()
@@ -499,6 +501,32 @@ def test_scheduled_service_failure_with_stored_item(engine, caplog, monkeypatch)
         assert record.exc_info is None and record.exc_text == "Withheld (field 1)."
     assert "Withheld (field 1)." in caplog.text
     assert state.last_chat is None
+    check_outputs(engine, caplog)
+
+
+def test_scheduled_app_error_with_stored_item(engine, caplog, monkeypatch):
+    """An app's own unexpected error ends neither tick, and its words are not logged at all."""
+    with engine.begin() as conn:
+        conn.execute(m.item.update().where(m.item.c.name == "Copper Wire").values(name=SHAPE))
+
+    def failed_service(ctx, inp):
+        item = ctx.conn.scalar(select(m.item.c.name).where(m.item.c.name == SHAPE))
+        raise ValueError(f"Could not read {item}")
+
+    monkeypatch.setattr(REGISTRY.services["sales.due_work"], "fn", failed_service)
+    state = due_work.DueWorkState()
+    settings = _settings(due_hour=0)
+
+    async def next_tick(delay):
+        assert delay >= 0
+
+    asyncio.run(due_work.run_daily_loop(engine, settings, state, sleep=next_tick, once=True))
+    failures = [r for r in caplog.records if r.name == due_work.__name__ and r.levelno == logging.ERROR]
+    assert len(failures) == 2
+    for record in failures:
+        assert record.getMessage().startswith("due-work read of sales.due_work failed (ValueError at ")
+        assert record.exc_info is None and record.exc_text is None
+    assert "Could not read" not in caplog.text
     check_outputs(engine, caplog)
 
 

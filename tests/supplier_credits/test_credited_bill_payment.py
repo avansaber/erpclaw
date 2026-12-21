@@ -13,7 +13,9 @@ from decimal import Decimal
 from sqlalchemy import update
 
 from credit_books import BOARD, ELM, received_and_billed, rows, shop, values  # noqa: F401
+from erpclaw_core import payables
 from erpclaw_core.payable_tables import supplier_payable
+from erpclaw_core.plugins import REGISTRY
 
 D = Decimal
 
@@ -51,6 +53,15 @@ def test_a_credited_bill_is_paid_in_full(shop):
         "0.00", "0.00", "paid")
     assert [amount for _number, amount in shop.payments(bill)] == ["70.00"]
     assert shop.read("get_metric", {"metric": "payables"})["data"]["value"] == "0.00"
+
+
+def test_an_app_that_offers_only_the_one_item_read_is_asked_item_by_item(shop, monkeypatch):
+    bill = _credited(shop)
+    monkeypatch.delitem(REGISTRY.services, f"purchases.{payables.CREDITS_BY_SUPPLIER}")
+    card = _pay(shop, "70.00")
+    assert values(card)[f"Applied to {bill}"] == ["70.00 of 70.00 owed; 0.00 remains"]
+    shop.approve(card)
+    assert (str(shop.item(bill)["outstanding"]), shop.item(bill)["status"]) == ("0.00", "paid")
 
 
 def test_a_part_payment_after_a_credit_leaves_the_rest_owed(shop):
@@ -148,3 +159,14 @@ def test_a_foreign_bill_takes_no_credit_and_its_check_stays_strict(shop):
     assert (str(item["outstanding"]), str(item["functional_outstanding"])) == ("60.00", "66.00")
     shop.post("pay_supplier", {"supplier": ELM, "amount": "70.00", "pay_from": "Bank", "currency": "USD"})
     assert (shop.outstanding(home), shop.item(home)["status"]) == ("0.00", "paid")
+
+
+def test_a_credited_bill_that_a_named_payment_leaves_alone_is_counted_and_checked(shop):
+    bill = _credited(shop)
+    plain = shop.bill({"supplier": ELM, "lines": [{"account": "Electricity", "amount": "100.00"}]})
+    card = _pay(shop, "40.00", bills=[plain])
+    assert values(card)[f"Applied to {plain}"] == ["40.00 of 100.00 owed; 60.00 remains"]
+    assert rows(card)["Total still owed"] == ["130.00"]
+    _plant(shop, bill, outstanding=D("80.00"), functional_outstanding=D("80.00"))
+    out = shop.refusal("pay_supplier", {"supplier": ELM, "amount": "40.00", "pay_from": "Bank", "bills": [plain]})
+    assert out["code"] == "payment_source"

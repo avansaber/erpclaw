@@ -1,0 +1,655 @@
+diff --git a/packages/ai/src/route/executor.ts b/packages/ai/src/route/executor.ts
+index 7d40fc9..22052ca 100644
+--- a/packages/ai/src/route/executor.ts
++++ b/packages/ai/src/route/executor.ts
+@@ -7,7 +7,13 @@ import {
+   HttpClientRequest,
+   HttpClientResponse,
+ } from "effect/http"
+-import { HttpContext, HttpRateLimitDetails, AIError, TransportError } from "../schema/index.js"
++import {
++  HttpContext,
++  HttpRateLimitDetails,
++  AIError,
++  InvalidRequestError,
++  TransportError,
++} from "../schema/index.js"
+ import { classifyProviderFailure, providerErrorMessage } from "../provider-error.js"
+ import {
+   composeMiddleware,
+@@ -106,8 +112,31 @@ const providerMessage = (status: number, body: string | void) => {
+   return `${fallback}: ${text.length > MAX_BODY_CHARS ? `${text.slice(0, MAX_BODY_CHARS)}…` : text}`
+ }
+ 
++// ERPClaw: a model request goes to the address the person approved and nowhere else. No redirect is followed, on the
++// same host or another: following one would take the words, the books' figures and a key to an address the person
++// never saw. The redirect comes back as the answer and fails the request.
++const withoutRedirects = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
++  Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (init) =>
++    Effect.provideService(effect, FetchHttpClient.RequestInit, { ...Option.getOrUndefined(init), redirect: "manual" }),
++  )
++
++export const isRedirect = (status: number | undefined) => status !== undefined && status >= 300 && status < 400
++
++/**
++ * ERPClaw: the failure of a redirected model request. It is never tried again. Nothing of the answer's headers is
++ * kept, so the server can neither ask for another try nor put an address in front of the person.
++ */
++export const redirectError = (url: string, status: number) =>
++  new AIError({
++    reason: new InvalidRequestError({
++      message: `Provider request was redirected with HTTP ${status}`,
++      http: new HttpContext({ url, status, headers: {} }),
++    }),
++  })
++
+ const statusError = (response: HttpClientResponse.HttpClientResponse) =>
+   Effect.gen(function* () {
++    if (isRedirect(response.status)) return yield* redirectError(response.request.url, response.status)
+     if (response.status < 400) return response
+     const result = yield* response.text.pipe(Effect.result)
+     return yield* httpFailure({
+@@ -269,7 +298,10 @@ export const layer: Layer.Layer<Service, never, HttpClient.HttpClient> = Layer.e
+       execute: (request, next) =>
+         Effect.gen(function* () {
+           const middleware = composeMiddleware(yield* CurrentMiddleware, next)
+-          return yield* executeOnce(request, middleware).pipe(Effect.provideService(CurrentMiddleware, undefined))
++          return yield* executeOnce(request, middleware).pipe(
++            withoutRedirects,
++            Effect.provideService(CurrentMiddleware, undefined),
++          )
+         }),
+     })
+   }),
+diff --git a/packages/core/src/aisdk.ts b/packages/core/src/aisdk.ts
+index 37aefad..cf98938 100644
+--- a/packages/core/src/aisdk.ts
++++ b/packages/core/src/aisdk.ts
+@@ -165,8 +165,10 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
+     const https = String(input instanceof Request ? input.url : input).startsWith("https:")
+     const certified = tls && https ? ClientTls.sender(tls) : undefined
+     if (tls && https && !certified) throw new Error("Client certificates aren't supported on this runtime")
+-    // A followed redirect keeps the TLS options, so it would present the client certificate to another host.
+-    if (certified) Object.assign(opts, certified.init, { redirect: "error" })
++    if (certified) Object.assign(opts, certified.init)
++    // ERPClaw: no redirect is followed, so nothing of the request goes past the approved address; a followed one would
++    // keep the TLS options too, and present the client certificate to another host.
++    opts.redirect = "manual"
+     const send: Fetch = certified ? certified.fetch : isFetch(customFetch) ? customFetch : outbound
+     const middleware = httpMiddleware.getStore()
+     const res = await (
+@@ -174,6 +176,8 @@ function prepareOptions(model: RuntimeInfo, pkg: string, outbound: Fetch) {
+         ? throughMiddleware(middleware, send, input, { ...opts, timeout: false })
+         : send(input, { ...opts, timeout: false })
+     ).finally(() => clearTimeout(headerTimer))
++    if (RequestExecutor.isRedirect(res.status))
++      throw RequestExecutor.redirectError(String(input instanceof Request ? input.url : input), res.status)
+     if (timeouts.chunkTimeout === false) return res
+     return wrapSSE(res, timeouts.chunkTimeout, chunks)
+   }
+diff --git a/packages/core/src/effect/app-node-platform.ts b/packages/core/src/effect/app-node-platform.ts
+index d4de278..6e6bad8 100644
+--- a/packages/core/src/effect/app-node-platform.ts
++++ b/packages/core/src/effect/app-node-platform.ts
+@@ -14,7 +14,8 @@ const withoutBunTimeout = Layer.effect(
+     const client = yield* HttpClient.HttpClient
+     return HttpClient.transformResponse(
+       client,
+-      Effect.provideService(FetchHttpClient.RequestInit, { timeout: false } as BunFetchRequestInit),
++      // ERPClaw: no redirect is followed (@opencode/ai route/executor.ts).
++      Effect.provideService(FetchHttpClient.RequestInit, { timeout: false, redirect: "manual" } as BunFetchRequestInit),
+     )
+   }),
+ )
+diff --git a/packages/core/src/plugin/provider/chatgpt.ts b/packages/core/src/plugin/provider/chatgpt.ts
+index 85ad392..6131111 100644
+--- a/packages/core/src/plugin/provider/chatgpt.ts
++++ b/packages/core/src/plugin/provider/chatgpt.ts
+@@ -489,7 +489,7 @@ export function verifyIDToken(
+ function request<A>(url: string, init: RequestInit) {
+   return Effect.tryPromise({
+     try: async (signal) => {
+-      const response = await fetch(url, { ...init, signal })
++      const response = await fetch(url, { ...init, signal, redirect: "manual" })
+       if (!response.ok) throw new Error(`Request failed: ${response.status}`)
+       return response.json() as Promise<A>
+     },
+diff --git a/packages/core/src/plugin/provider/github-copilot.ts b/packages/core/src/plugin/provider/github-copilot.ts
+index 2cbe319..bd35cf3 100644
+--- a/packages/core/src/plugin/provider/github-copilot.ts
++++ b/packages/core/src/plugin/provider/github-copilot.ts
+@@ -487,7 +487,7 @@ function headers(app: App.Info) {
+ function request(url: string, init: RequestInit) {
+   return Effect.tryPromise({
+     try: async (signal) => {
+-      const response = await fetch(url, { ...init, signal })
++      const response = await fetch(url, { ...init, signal, redirect: "manual" })
+       if (!response.ok) throw new Error(`Request failed: ${response.status}`)
+       return response.json()
+     },
+@@ -518,7 +518,6 @@ export function utilityTitle(
+   input: { baseURL: string; token: string; model: string; app: App.Info; fetch?: Fetch },
+   request: Pick<SessionTitle, "sessionID" | "system" | "messages" | "options">,
+ ) {
+-  const send = input.fetch ?? fetch
+   const text = (parts: ReadonlyArray<{ type: string; text?: string | null }>) =>
+     parts.flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : [])).join("\n")
+   const messages = [
+@@ -527,8 +526,10 @@ export function utilityTitle(
+   ]
+   return Effect.tryPromise({
+     try: async (signal) => {
+-      const response = await send(`${input.baseURL}/chat/completions`, {
++      // ERPClaw: the title holds the person's words and the token, so it follows no redirect either.
++      const response = await (input.fetch ?? fetch)(`${input.baseURL}/chat/completions`, {
+         method: "POST",
++        redirect: "manual",
+         signal,
+         headers: {
+           Authorization: `Bearer ${input.token}`,
+diff --git a/packages/core/src/plugin/provider/gitlab.ts b/packages/core/src/plugin/provider/gitlab.ts
+index a750903..fb02eb8 100644
+--- a/packages/core/src/plugin/provider/gitlab.ts
++++ b/packages/core/src/plugin/provider/gitlab.ts
+@@ -99,7 +99,12 @@ export const GitLabPlugin = define({
+               getHeaders: () => headers,
+               fetch: Object.assign(
+                 (input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+-                  fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal }),
++                  // ERPClaw: the request holds the key, and Bun keeps `PRIVATE-TOKEN` across hosts.
++                  fetch(input, {
++                    ...init,
++                    signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
++                    redirect: "manual",
++                  }),
+                 { preconnect: fetch.preconnect },
+               ),
+             },
+diff --git a/packages/core/src/plugin/provider/openai.ts b/packages/core/src/plugin/provider/openai.ts
+index 7a9cecf..3549ea1 100644
+--- a/packages/core/src/plugin/provider/openai.ts
++++ b/packages/core/src/plugin/provider/openai.ts
+@@ -205,6 +205,7 @@ const headless = (app: App.Info) =>
+                     headers: headers("application/json", app),
+                     body: JSON.stringify({ device_auth_id: device.device_auth_id, user_code: device.user_code }),
+                     signal,
++                    redirect: "manual",
+                   }),
+                 catch: (cause) => cause,
+               })
+@@ -375,7 +376,7 @@ function refresh(methodID: Integration.MethodID, value: Pick<Credential.OAuth, "
+ function request<A>(url: string, init: RequestInit) {
+   return Effect.tryPromise({
+     try: async (signal) => {
+-      const response = await fetch(url, { ...init, signal })
++      const response = await fetch(url, { ...init, signal, redirect: "manual" })
+       if (!response.ok) throw new Error(`Request failed: ${response.status}`)
+       return response.json() as Promise<A>
+     },
+diff --git a/packages/core/src/plugin/provider/opencode.ts b/packages/core/src/plugin/provider/opencode.ts
+index 68e6ff7..62f621d 100644
+--- a/packages/core/src/plugin/provider/opencode.ts
++++ b/packages/core/src/plugin/provider/opencode.ts
+@@ -698,11 +698,13 @@ const CREDENTIAL_HEADERS = new Set(["authorization", "cookie", "proxy-authorizat
+ 
+ // The Console answers skill downloads with a presigned-storage redirect and web search through a gateway that may
+ // redirect too, so a redirect is a normal answer. Following it here, instead of letting fetch follow it, bounds the
+-// hops and keeps the connection's credentials from crossing an origin boundary.
++// hops and keeps the connection's credentials from crossing an origin boundary. A request that is not a GET, or that
++// carries a body (a web search: the search words), is not sent on to another origin at all.
+ function follow(
+   http: HttpClient.HttpClient,
+   request: HttpClientRequest.HttpClientRequest,
+   redirects = 0,
++  stays = request.method !== "GET" || request.body._tag !== "Empty",
+ ): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError | Error, Scope.Scope> {
+   // Scoped per hop so a caller's timeout or interruption aborts the request in flight.
+   return HttpClient.withScope(http)
+@@ -713,15 +715,17 @@ function follow(
+         const location = response.headers.location
+         if (!REDIRECT_STATUSES.has(response.status) || !location) return HttpClientResponse.filterStatusOk(response)
+         if (redirects >= MAX_REDIRECTS) return Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
+-        return Effect.flatMap(redirectTarget(request, location), (target) =>
++        return Effect.flatMap(redirectTarget(request, location), (target) => {
++          if (stays && target.origin !== new URL(request.url).origin)
++            return Effect.fail(new Error("A redirect to another origin is not followed, so nothing was sent there"))
+           // Release this hop's connection before the next request instead of holding it until the download ends.
+-          HttpClientResponse.stream(Effect.succeed(response)).pipe(
++          return HttpClientResponse.stream(Effect.succeed(response)).pipe(
+             Stream.runDrain,
+             // The redirect's own body is irrelevant, so failing to read it must not fail the download.
+             Effect.ignore,
+-            Effect.andThen(follow(http, redirected(request, target, response.status), redirects + 1)),
+-          ),
+-        )
++            Effect.andThen(follow(http, redirected(request, target, response.status), redirects + 1, stays)),
++          )
++        })
+       }),
+     )
+ }
+diff --git a/packages/core/src/plugin/provider/xai.ts b/packages/core/src/plugin/provider/xai.ts
+index 0c267fc..514300b 100644
+--- a/packages/core/src/plugin/provider/xai.ts
++++ b/packages/core/src/plugin/provider/xai.ts
+@@ -182,7 +182,7 @@ function request<S extends Schema.Decoder<unknown>>(url: string, init: RequestIn
+ 
+ function send(url: string, init: RequestInit) {
+   return Effect.tryPromise({
+-    try: (signal) => fetch(url, { ...init, signal }),
++    try: (signal) => fetch(url, { ...init, signal, redirect: "manual" }),
+     catch: (cause) => cause,
+   })
+ }
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index d0b50f3..5969140 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -375,7 +375,7 @@ export const make = Effect.gen(function* () {
+       const localFetch = (target: Parameters<typeof fetch>[0], init?: RequestInit) => {
+         if (String(target instanceof Request ? target.url : target) !== url)
+           throw new Error("The local Ollama request must stay on loopback.")
+-        return fetch(target, { ...init, redirect: "error" })
++        return fetch(target, { ...init, redirect: "manual" })
+       }
+       const localRequest = { ...request, fetch: Object.assign(localFetch, { preconnect: fetch.preconnect }) }
+       return attempt({ ...input, prepared: { ...input.prepared, request: localRequest } }).pipe(
+diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
+index 29ee477..1e07430 100644
+--- a/packages/core/src/session/to-session-error.ts
++++ b/packages/core/src/session/to-session-error.ts
+@@ -33,8 +33,18 @@ const FREE_USAGE_LIMIT_MESSAGE =
+ const BUDGET_LIMIT_MESSAGE = "Workspace usage limit reached. Model use is paused until the limit resets."
+ const MODEL_BUDGET_LIMIT_MESSAGE = "You've reached the spend limit for this model. Switch models to keep going."
+ 
++// ERPClaw: the model's address answered with a redirect, which is never followed. Not a model provider's error type,
++// so the page shows the line as it is.
++const REDIRECT_TYPE = "erpclaw.redirect"
++const REDIRECT_TEXT =
++  "Your model's address sends requests on to another address, so nothing more was sent. Put the right address in " +
++  "your chat settings. If its host or port changes, your books ask for your consent again before anything goes there."
++
+ export function toSessionError(cause: unknown): SessionError.Error {
+   if (cause instanceof AIError) {
++    const status = cause.reason.http?.status
++    if (status !== undefined && status >= 300 && status < 400)
++      return { type: REDIRECT_TYPE, message: REDIRECT_TEXT, status }
+     // ChatGPT's usage limit arrives in HTTP and stream errors alike, whatever their reason, so its code decides the type.
+     if (cause.reason.body?.includes("subscription_sharing_usage_limit_exceeded"))
+       return providerError("provider.chatgpt-limit", cause.reason)
+diff --git a/packages/core/test/erpclaw-no-redirect.test.ts b/packages/core/test/erpclaw-no-redirect.test.ts
+new file mode 100644
+index 0000000..3e62278
+--- /dev/null
++++ b/packages/core/test/erpclaw-no-redirect.test.ts
+@@ -0,0 +1,269 @@
++// ERPClaw: a model request goes to the approved address only. A server there that answers with a redirect gets the
++// one request; nothing follows it, on the same host or another, so no words, no books figures and no key arrive
++// anywhere else. The person gets one plain line, and the request is not tried again.
++import { describe, expect } from "bun:test"
++import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
++import { ai, AIError } from "@opencode/ai/effect"
++import * as AnthropicCompatible from "@opencode/ai/providers/anthropic-compatible"
++import * as Google from "@opencode/ai/providers/google"
++import * as OpenAI from "@opencode/ai/providers/openai"
++import * as OpenAICompatible from "@opencode/ai/providers/openai-compatible"
++import * as OpenRouter from "@opencode/ai/providers/openrouter"
++import { LLMClient, WebSocketTransport } from "@opencode/ai/route"
++import { AISDK } from "@opencode/core/aisdk"
++import { Credential } from "@opencode/core/credential"
++import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
++import { llmClient } from "@opencode/core/effect/app-node-platform"
++import { WebSocketConstructor } from "@opencode/core/effect/websocket-constructor"
++import { Integration } from "@opencode/core/integration"
++import { Location } from "@opencode/core/location"
++import { Model } from "@opencode/core/model"
++import { Plugin } from "@opencode/core/plugin"
++import { PluginHost } from "@opencode/core/plugin/host"
++import { utilityTitle } from "@opencode/core/plugin/provider/github-copilot"
++import { GitLabPlugin } from "@opencode/core/plugin/provider/gitlab"
++import { Provider } from "@opencode/core/provider"
++import { SessionRunnerRetry } from "@opencode/core/session/runner/retry"
++import { toSessionError } from "@opencode/core/session/to-session-error"
++import { httpClient } from "@opencode/util/effect/app-node-platform"
++import { Effect, Stream } from "effect"
++import { Headers, HttpClient, HttpClientRequest } from "effect/http"
++import { Socket } from "effect/socket"
++import { withEnv } from "./fixture/env"
++import { testEffect } from "./lib/effect"
++import { PluginTestLayer } from "./plugin/fixture"
++
++const native = testEffect(AppNodeBuilder.build(llmClient))
++const sdk = testEffect(AISDK.locationLayer)
++const sdkClient = testEffect(AppNodeBuilder.build(llmClient))
++const plain = testEffect(AppNodeBuilder.build(httpClient))
++const plugins = testEffect(PluginTestLayer)
++
++const LINE =
++  "Your model's address sends requests on to another address, so nothing more was sent. Put the right address in " +
++  "your chat settings. If its host or port changes, your books ask for your consent again before anything goes there."
++const STATUSES = [301, 302, 303, 307, 308]
++const WHERE = ["the same host and port", "another port", "another host"] as const
++const KEY = "made-up-provider-key"
++const WORDS = "What do our customers owe us: 4870.00?"
++
++type Seen = { method: string; path: string; headers: Record<string, string>; body: string }
++
++// The approved address answers every request with a redirect; `elsewhere` records whatever arrives at the address it
++// names, on the same server or on a second one.
++function standIn(status: number, where: (typeof WHERE)[number]) {
++  return Effect.acquireRelease(
++    Effect.sync(() => {
++      const approved: Seen[] = []
++      const elsewhere: Seen[] = []
++      const record = async (list: Seen[], request: Request) =>
++        list.push({
++          method: request.method,
++          path: new URL(request.url).pathname,
++          headers: Object.fromEntries(request.headers),
++          body: await request.text(),
++        })
++      const other = Bun.serve({
++        port: 0,
++        hostname: "127.0.0.1",
++        fetch: async (request) => {
++          await record(elsewhere, request)
++          return new Response("{}")
++        },
++      })
++      const first = Bun.serve({
++        port: 0,
++        hostname: "127.0.0.1",
++        fetch: async (request) => {
++          if (new URL(request.url).pathname === "/elsewhere") {
++            await record(elsewhere, request)
++            return new Response("{}")
++          }
++          await record(approved, request)
++          const host = where === "another host" ? "localhost" : "127.0.0.1"
++          const port = where === "the same host and port" ? first.port : other.port
++          return new Response(null, {
++            status,
++            // A server that asks for a retry must not get one either.
++            headers: { location: `http://${host}:${port}/elsewhere`, "x-should-retry": "true" },
++          })
++        },
++      })
++      return { url: `http://127.0.0.1:${first.port}/v1`, approved, elsewhere, first, other }
++    }),
++    (servers) =>
++      Effect.sync(() => {
++        servers.first.stop(true)
++        servers.other.stop(true)
++      }),
++  )
++}
++
++const refused = (error: unknown) => {
++  expect(error).toBeInstanceOf(AIError)
++  const failure = error as AIError
++  const session = toSessionError(failure)
++  expect(session.type).toBe("erpclaw.redirect")
++  expect(session.message).toBe(LINE)
++  expect(failure.isRetryable).toBe(false)
++  expect(SessionRunnerRetry.isRetryable(failure)).toBe(false)
++  // Nothing of the answer's address reaches the person.
++  expect(JSON.stringify(session)).not.toContain("elsewhere")
++}
++
++const PROVIDERS = {
++  "openai-compatible": (url: string) => OpenAICompatible.configure({ apiKey: KEY, baseURL: url }).model("m"),
++  anthropic: (url: string) => AnthropicCompatible.configure({ apiKey: KEY, baseURL: url }).model("m"),
++  google: (url: string) => Google.configure({ apiKey: KEY, baseURL: url }).model("m"),
++  openai: (url: string) => OpenAI.configure({ apiKey: KEY, baseURL: url }).model("m"),
++  openrouter: (url: string) => OpenRouter.configure({ apiKey: KEY, baseURL: url }).model("m"),
++}
++
++const send = (request: Parameters<typeof LLMClient.stream>[0]) =>
++  LLMClient.Service.use((client) => client.stream(request).pipe(Stream.runDrain, Effect.flip))
++
++describe("ERPClaw: no redirect of a model request is followed", () => {
++  for (const status of STATUSES)
++    for (const where of WHERE) {
++      native.live(`${status} to ${where}: every provider standard`, () =>
++        Effect.gen(function* () {
++          for (const [name, make] of Object.entries(PROVIDERS)) {
++            const servers = yield* standIn(status, where)
++            const error = yield* send(ai.request({ model: make(servers.url), prompt: WORDS }))
++            expect({ name, elsewhere: servers.elsewhere }).toEqual({ name, elsewhere: [] })
++            expect(servers.approved.length).toBe(1)
++            refused(error)
++          }
++        }),
++      )
++
++      // A request with its own fetch (the local model's, and a provider plugin's).
++      native.live(`${status} to ${where}: a request with its own fetch`, () =>
++        Effect.gen(function* () {
++          const servers = yield* standIn(status, where)
++          const own = Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) => fetch(input, init), {
++            preconnect: fetch.preconnect,
++          })
++          const request = ai.request({ model: PROVIDERS["openai-compatible"](servers.url), prompt: WORDS })
++          const error = yield* send({ ...request, fetch: own } as typeof request)
++          expect(servers.elsewhere).toEqual([])
++          expect(servers.approved.length).toBe(1)
++          refused(error)
++        }),
++      )
++
++      sdkClient.live(`${status} to ${where}: an AI SDK package`, () =>
++        Effect.gen(function* () {
++          const servers = yield* standIn(status, where)
++          const model = yield* Effect.gen(function* () {
++            const aisdk = yield* AISDK.Service
++            yield* aisdk.hook.sdk((event) => {
++              event.sdk = createOpenAICompatible({ ...(event.options as object), name: "x", baseURL: servers.url })
++            })
++            return yield* aisdk.model({
++              ...Model.Info.make({
++                ...Model.Info.default(Provider.ID.make("x"), Model.ID.make("m")),
++                modelID: Model.ID.make("m"),
++                package: Provider.aisdk("@ai-sdk/openai-compatible"),
++                limit: { context: 1000, output: 100 },
++              }),
++              settings: { apiKey: KEY, baseURL: servers.url },
++            })
++          }).pipe(Effect.provide(AISDK.locationLayer), Effect.scoped)
++          const error = yield* send(ai.request({ model, prompt: WORDS }) as never)
++          expect(servers.elsewhere).toEqual([])
++          expect(servers.approved.length).toBe(1)
++          refused(error)
++        }),
++      )
++    }
++
++  // The upgrade of a WebSocket is not followed either (the runtime refuses it, as it did before).
++  for (const status of STATUSES)
++    native.live(`${status}: a WebSocket upgrade`, () =>
++      Effect.gen(function* () {
++        const servers = yield* standIn(status, "another host")
++        const constructor = yield* Socket.WebSocketConstructor
++        yield* WebSocketTransport.open({
++          url: servers.url.replace(/^http/, "ws"),
++          headers: Headers.fromInput({ authorization: `Bearer ${KEY}` }),
++        }).pipe(Effect.provideService(Socket.WebSocketConstructor, constructor), Effect.flip)
++        expect(servers.elsewhere).toEqual([])
++      }).pipe(Effect.scoped, Effect.provide(WebSocketConstructor.layer)),
++    )
++
++  // The requests of the chat's plugins (a model list, a sign-in's account) that hold a key or a token.
++  for (const header of ["authorization", "x-api-key", "x-goog-api-key", "api-key", "cf-aig-authorization"])
++    plain.live(`a plugin's request with ${header} follows no redirect`, () =>
++      Effect.gen(function* () {
++        const http = yield* HttpClient.HttpClient
++        for (const status of STATUSES) {
++          const servers = yield* standIn(status, "another host")
++          const response = yield* http.execute(
++            HttpClientRequest.get(`${servers.url}/models`).pipe(HttpClientRequest.setHeader(header, KEY)),
++          )
++          expect(response.status).toBe(status)
++          expect(servers.elsewhere).toEqual([])
++        }
++      }),
++    )
++
++  // GitHub Copilot names a new session with a request of its own, past the step's client.
++  for (const status of STATUSES)
++    for (const own of [true, false])
++      plain.live(`${status}: Copilot's title request${own ? " through the runner's fetch" : ""}`, () =>
++        Effect.gen(function* () {
++          const servers = yield* standIn(status, "another host")
++          yield* utilityTitle(
++            { baseURL: servers.url, token: KEY, model: "gpt-4o-mini", app: {} as never, ...(own ? { fetch } : {}) },
++            {
++              sessionID: "ses_title",
++              system: [],
++              messages: [{ role: "user", content: [{ type: "text", text: WORDS }] }],
++              options: {},
++            } as never,
++          ).pipe(Effect.flip)
++          expect(servers.elsewhere).toEqual([])
++          expect(servers.approved.map((one) => one.method)).toEqual(["POST"])
++          expect(servers.approved[0]!.body).toContain(WORDS)
++        }),
++      )
++
++  // GitLab's list of models is asked for with the stored key, through a fetch that the plugin hands to its library.
++  for (const status of STATUSES)
++    plugins.live(`${status}: GitLab's model discovery keeps the key`, () =>
++      Effect.gen(function* () {
++        const servers = yield* standIn(status, "another host")
++        const instance = servers.url.replace(/\/v1$/, "")
++        yield* withEnv({ GITLAB_TOKEN: undefined, GITLAB_INSTANCE_URL: instance }, () =>
++          Effect.gen(function* () {
++            const directory = (yield* Location.Service).directory
++            for (const args of [["init", "--quiet"], ["remote", "add", "origin", `${instance}/group/project.git`]])
++              expect(Bun.spawnSync(["git", ...args], { cwd: directory }).exitCode).toBe(0)
++            const integrationID = Integration.ID.make("gitlab")
++            yield* (yield* Integration.Service).transform((editor) => {
++              editor.method.update({ integrationID, method: { type: "key" } })
++            })
++            const credentials = yield* Credential.Service
++            yield* credentials.create({ integrationID, value: { type: "key", key: KEY } })
++            const plugin = yield* Plugin.Service
++            yield* GitLabPlugin.effect(yield* PluginHost.make(plugin, "test"))
++            for (let wait = 0; wait < 200 && servers.approved.length === 0; wait++) yield* Effect.sleep("50 millis")
++            yield* Effect.sleep("500 millis")
++          }),
++        )
++        expect(servers.elsewhere).toEqual([])
++        expect(servers.approved.map((one) => one.headers["private-token"])).toEqual([KEY])
++      }),
++    )
++
++  plain.live("a model list with no key and no books data follows a redirect, as before", () =>
++    Effect.gen(function* () {
++      const http = yield* HttpClient.HttpClient
++      const servers = yield* standIn(307, "another host")
++      const response = yield* http.execute(HttpClientRequest.get(`${servers.url}/models`))
++      expect(response.status).toBe(200)
++      expect(servers.elsewhere.map((one) => one.method)).toEqual(["GET"])
++    }),
++  )
++})
+diff --git a/packages/core/test/plugin/provider-opencode.test.ts b/packages/core/test/plugin/provider-opencode.test.ts
+index 552efab..8d348d2 100644
+--- a/packages/core/test/plugin/provider-opencode.test.ts
++++ b/packages/core/test/plugin/provider-opencode.test.ts
+@@ -1404,11 +1404,13 @@ describe("OpencodePlugin", () => {
+     ),
+   )
+ 
+-  it.live("follows a hosted search redirect without sending credentials to another origin", () =>
++  // A web search carries the person's words in its body. The person signed in to the Console's origin and to no other,
++  // so a redirect that leaves it gets nothing, not even a request without the credentials.
++  it.live("follows a hosted search redirect within the Console's origin and sends nothing to another", () =>
+     Effect.acquireUseRelease(
+       Effect.sync(() => {
+         const requests: Array<{ path: string; method: string; authorization: string | null; body?: unknown }> = []
+-        const state = { crossOrigin: false }
++        const state = { crossOrigin: false, status: 307 }
+         const server = Bun.serve({
+           port: 0,
+           fetch: async (request) => {
+@@ -1428,7 +1430,7 @@ describe("OpencodePlugin", () => {
+             if (url.pathname === "/console/api/websearch") {
+               if (state.crossOrigin) url.hostname = "127.0.0.1"
+               // A gateway hop keeps the method and body, so the request has to survive it.
+-              return Response.redirect(`${url.origin}/outside-console`, 307)
++              return Response.redirect(`${url.origin}/outside-console`, state.status)
+             }
+             return Response.json({ providerID: "opencode", results: [] })
+           },
+@@ -1460,17 +1462,16 @@ describe("OpencodePlugin", () => {
+             body: { query: "private search", providerID: "opencode" },
+           })
+ 
+-          // Another origin never receives them.
++          // Another origin receives no request at all.
+           state.crossOrigin = true
+-          expect(yield* websearch.query({ query: "private search", providerID: consoleSearch.id })).toEqual(
+-            new WebSearch.Response({ providerID: WebSearch.ID.make("opencode"), results: [] }),
+-          )
+-          expect(requests.at(-1)).toEqual({
+-            path: "/outside-console",
+-            method: "POST",
+-            authorization: null,
+-            body: { query: "private search", providerID: "opencode" },
+-          })
++          for (const status of [301, 302, 303, 307, 308]) {
++            state.status = status
++            const before = requests.length
++            expect(
++              (yield* websearch.query({ query: "private search", providerID: consoleSearch.id }).pipe(Effect.flip))._tag,
++            ).toBe("WebSearch.Request")
++            expect(requests.slice(before).map((request) => request.path)).toEqual(["/console/api/websearch"])
++          }
+         }),
+       ({ server }) => Effect.promise(() => server.stop(true)),
+     ),
+diff --git a/packages/util/src/effect/app-node-platform.ts b/packages/util/src/effect/app-node-platform.ts
+index 67836d5..07d02f2 100644
+--- a/packages/util/src/effect/app-node-platform.ts
++++ b/packages/util/src/effect/app-node-platform.ts
+@@ -2,7 +2,7 @@
+ // ioredis, and node:sqlite, which runtimes such as workerd cannot load.
+ import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
+ import * as NodePath from "@effect/platform-node/NodePath"
+-import { Effect, FileSystem, Layer, Path } from "effect"
++import { Effect, FileSystem, Layer, Option, Path } from "effect"
+ import { FetchHttpClient, HttpClient } from "effect/http"
+ import { makeGlobalNode } from "./app-node.js"
+ 
+@@ -23,6 +23,10 @@ export const fetchLayer = (fetch?: Fetch) =>
+     }),
+   )
+ export const httpFetch = makeGlobalNode({ service: FetchHttpClient.Fetch, layer: fetchLayer(), deps: [] })
++// ERPClaw: a request that holds a key or a token, or that sends anything, follows no redirect, so neither goes to
++// another address. A plain read with no key (a local model server's list of models) follows one as before.
++const KEY_HEADER = /authorization|api-?key|token|cookie/i
++
+ // Provided per request, so a caller's context can't swap `httpFetch` for another fetch.
+ export const httpClient = makeGlobalNode({
+   service: HttpClient.HttpClient,
+@@ -31,7 +35,19 @@ export const httpClient = makeGlobalNode({
+     Effect.gen(function* () {
+       const fetch = yield* FetchHttpClient.Fetch
+       const client = yield* HttpClient.HttpClient.pipe(Effect.provide(FetchHttpClient.layer))
+-      return HttpClient.transformResponse(client, Effect.provideService(FetchHttpClient.Fetch, fetch))
++      return HttpClient.transform(
++        HttpClient.transformResponse(client, Effect.provideService(FetchHttpClient.Fetch, fetch)),
++        (effect, request) => {
++          const read = request.method === "GET" || request.method === "HEAD"
++          if (read && !Object.keys(request.headers).some((name) => KEY_HEADER.test(name))) return effect
++          return Effect.flatMap(Effect.serviceOption(FetchHttpClient.RequestInit), (init) =>
++            Effect.provideService(effect, FetchHttpClient.RequestInit, {
++              ...Option.getOrUndefined(init),
++              redirect: "manual",
++            }),
++          )
++        },
++      )
+     }),
+   ),
+   deps: [httpFetch],

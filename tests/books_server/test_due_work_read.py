@@ -1,8 +1,8 @@
 """The JSON read of the due-work line.
 
-``GET /api/due-work`` answers the waiting page's line, word for word, from
-the same function the waiting page calls, or null before the set hour,
-with nothing due, or on any failure. It keeps the open-mode and sign-in
+``GET /api/due-work`` answers the waiting page's line, word for word, and
+whether anything is due, from the same function the waiting page calls; the
+line is null before the set hour, with nothing due, or on any failure. It keeps the open-mode and sign-in
 rules of ``GET /api/waiting``: in the open mode the token cookie lets it
 through, otherwise a signed-in session is needed.
 """
@@ -40,7 +40,7 @@ def test_read_matches_waiting_page_line(engine, monkeypatch):
             built.app, "GET", "/api/due-work", cookies=cookies)
         assert status == 200, payload.decode()
         read = json.loads(payload.decode())
-        assert read == {"line": LINE}
+        assert read == {"line": LINE, "due": True}
         status, _, _, payload = await _call(
             built.app, "GET", "/waiting", cookies=cookies)
         assert status == 200, payload.decode()
@@ -63,7 +63,7 @@ def test_read_before_the_hour_is_null(engine, monkeypatch):
 
     status, _, _, payload = asyncio.run(scenario())
     assert status == 200, payload.decode()
-    assert json.loads(payload.decode()) == {"line": None}
+    assert json.loads(payload.decode()) == {"line": None, "due": False}
 
 
 def test_read_with_nothing_due_is_null(engine, monkeypatch):
@@ -78,7 +78,7 @@ def test_read_with_nothing_due_is_null(engine, monkeypatch):
 
     status, _, _, payload = asyncio.run(scenario())
     assert status == 200, payload.decode()
-    assert json.loads(payload.decode()) == {"line": None}
+    assert json.loads(payload.decode()) == {"line": None, "due": False}
 
 
 def test_read_with_a_failing_line_is_null(engine, monkeypatch):
@@ -89,7 +89,7 @@ def test_read_with_a_failing_line_is_null(engine, monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("the line failed")
 
-    monkeypatch.setattr(due_work, "current_page_line", boom)
+    monkeypatch.setattr(due_work, "current_notice", boom)
 
     async def scenario():
         cookies = await _sign_in(built.app, engine, "owner")
@@ -97,7 +97,7 @@ def test_read_with_a_failing_line_is_null(engine, monkeypatch):
 
     status, _, _, payload = asyncio.run(scenario())
     assert status == 200, payload.decode()
-    assert json.loads(payload.decode()) == {"line": None}
+    assert json.loads(payload.decode()) == {"line": None, "due": False}
 
 
 def test_read_needs_sign_in(engine, monkeypatch):
@@ -136,4 +136,4 @@ def test_read_open_mode_token_gate(engine, monkeypatch):
         assert status == 200, payload.decode()
         return json.loads(payload.decode())
 
-    assert asyncio.run(scenario()) == {"line": LINE}
+    assert asyncio.run(scenario()) == {"line": LINE, "due": True}

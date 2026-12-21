@@ -109,7 +109,7 @@ def test_rights_to_approve_adds_reverse_only_for_undo_actions():
                                          "reverse_credit_note", "reverse_discount", "reverse_write_off",
                                          "reverse_refund",
                                          "reverse_journal", "reverse_expense", "reverse_transfer",
-                                         "reverse_pay_run"})
+                                         "reverse_pay_run", "unlink_pay_run_payment"})
     for action in pr.UNDO_ACTIONS:
         assert pr.rights_to_approve(action) == ("approve", "post", "reverse")
     assert pr.rights_to_approve("add_person") == ("approve", "post", "administer_users")

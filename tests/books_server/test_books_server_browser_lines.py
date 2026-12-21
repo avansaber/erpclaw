@@ -46,6 +46,7 @@ LINES = {
     "forged_request": "That answer did not go through. Nothing was saved.",
     "note_length": "The note holds 1 to 500 characters. Nothing was saved.",
     "server_failed": "The server failed. Nothing was saved.",
+    "not_prepared": "Not every card could be prepared. Try again later.",
     "refused": "The books did not accept this answer. Nothing was saved.",
     "not_waiting": "This card no longer waits. Nothing was saved.",
     "too_old": "This card is too old. Nothing was saved. Ask again in the chat.",

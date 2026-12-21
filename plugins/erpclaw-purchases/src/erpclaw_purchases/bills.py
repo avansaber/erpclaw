@@ -35,6 +35,7 @@ from . import credits, submit
 from . import tables as t
 from .bill_tax import input_tax_lines
 from .match import read_settings as _read_settings
+from .order_taxes import LineTax, adds_tax, check_usable, of_order_line
 from .suppliers import refuse_if_blocked
 
 NAME = "record_bill"
@@ -70,6 +71,72 @@ def _convert(ctx: Ctx, foreign: Decimal, bill_currency: str, rate_spelling: str)
         "amount": {"value": format(foreign, "f"), "currency": bill_currency},
         "rate": rate_spelling, "currency": ctx.currency})
     return to_decimal(out["value"]["value"])
+
+
+def _named(names: list[str]) -> str:
+    """The order line's taxes as a warning names them: short enough for a card, however long the tax names are."""
+    full = ", ".join(names)
+    return full if len(full) <= 70 or len(names) == 1 else f"{names[0]} and {len(names) - 1} more"
+
+
+def _us_tax_words(ctx: Ctx, order: dict, line: dict, kept: LineTax, where: str) -> str:
+    """What the card says about an order's tax on a US bill, where the tax is part of the cost. A second line is
+    offered only for a tax added on top of the price, and only where the books take such a line."""
+    named = f" ({_named(kept.names)})" if kept.names else ""
+    added = adds_tax(ctx, order, line, kept)
+    in_price = kept.holds_tax(to_decimal(line["amount"]))
+    if added is False and (in_price or kept.names is None):
+        return (f"The tax on {where}{named} is in the order's price already, so there is nothing to add: "
+                "bill at the order's rate.")
+    unused = f"The tax on {where}{named} is not used on a US bill."
+    if _read_settings(ctx)["needs_order"]:
+        unused += " These books bill only from orders, so no second line."
+        if added is None:
+            return (f"{unused} The books cannot tell if any was added. If so, put it in the order price before "
+                    "goods arrive.")
+        if in_price:
+            return (f"{unused} Part is in the price. Put the rest, if charged, in the order price before goods "
+                    "arrive.")
+        return f"{unused} If charged, put it in the order line's price, with no tax, before goods arrive."
+    if added is None:
+        return (f"{unused} The books cannot tell if any of it was added on top of the order's price. Only a tax "
+                "added on top goes on a second line, on an expense account.")
+    if in_price:
+        return (f"{unused} Part of it is in the order's price already. If the supplier charged the rest, add only "
+                "that as a second line: an expense account with it as its amount.")
+    return (f"The tax on {where}{named} is not used: on a US bill sales tax is part of the cost. If the supplier "
+            "charged it, add a second line to this bill: an expense account with the tax as its amount.")
+
+
+def _order_line_taxes(ctx: Ctx, pick, bill_date: date, n: int) -> tuple[tuple[str, ...], str | None]:
+    """The taxes a line billed against an order takes from its order line when it names none, and what the card
+    must say when the order's tax is not used."""
+    order, line, kept = of_order_line(ctx, pick.order_line_id)
+    where = f"{pick.order_number} line {pick.order_line_no}"
+    if kept.names == []:
+        return (), None
+    if _us_pack_on(ctx):
+        return (), _us_tax_words(ctx, order, line, kept, where)
+    if kept.names is None:
+        return (), (f"{pick.order_number} has tax on it, but the books do not say which tax line "
+                    f"{pick.order_line_no} has, so no tax is added. Name the taxes for this line, or [] for none.")
+    # Goods go into stock at the order's price, so a tax in that price is never taken over by itself: claiming it
+    # leaves the same amount as a price difference, which the owner has to ask for.
+    not_filled = (f"The order's tax on {where} ({_named(kept.names)}) is not filled in: the price includes tax, and "
+                  "the goods go into stock at that price. Should this bill claim it? Then name it for this line; it "
+                  "shows as a price difference.")
+    if not pick.service and kept.holds_tax(to_decimal(line["amount"])):
+        return (), not_filled
+    check_usable(ctx, kept.names, bill_date, pick.order_number, pick.order_line_no, bill_goods.line_path(n, "taxes"))
+    # A tax in the price can get a rate after the order was made, so the bill line is worked out on its own day too.
+    if not pick.service:
+        from .orders import OrderTaxLine, compute_order_tax
+
+        on_bill = compute_order_tax(ctx, [OrderTaxLine(pick.amount, pick.quantity, tuple(kept.names))], bill_date,
+                                    ctx.currency)
+        if on_bill.untaxed != pick.amount:
+            return (), not_filled
+    return tuple(kept.names), None
 
 
 def refuse_blank_line_taxes(lines: list | None, key: str = "lines") -> None:
@@ -111,9 +178,11 @@ class BillLineInput(ContractInput):
     receipt: str | None = Field(default=None, max_length=30, description=(
         "The goods receipt number, only if the owner named one."))
     note: str | None = Field(default=None, max_length=500, description="What the line is for, in the owner's words.")
-    taxes: list[str] = Field(default_factory=list, max_length=5,
-                             description=("The taxes on this line, each exactly as the owner said it. "
-                                          "Leave out when the owner named no tax."))
+    taxes: list[str] | None = Field(
+        default=None, max_length=5,
+        description=("The taxes on this line, each exactly as the owner said it. Leave out when the owner named "
+                     "no tax: a line billed against an order then takes that order line's taxes, but goods never "
+                     "a tax that is in the price. [] for none."))
     dimensions: dict[str, str] | None = Field(
         default=None, description=("The tags for this line, kind name to value name, at most 5. "
                                    "Leave out on a goods line for the order line tags."))
@@ -177,6 +246,10 @@ class BillRequest:
     # The cancelled bill this bill corrects: its id and number, or None.
     corrects: dict | None = None
     rate_id: str | None = None
+    # What the card must say about an order's tax that is not used, and whether the bill asks for a card: a tax
+    # was taken from an order, or one was left out.
+    notes: tuple = ()
+    asks: bool = False
 
 
 @dataclass
@@ -399,6 +472,8 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
         rate_date = date.fromisoformat(found["rate_date"])
     goods_picks: dict = {}
     goods_pairs: list = []
+    notes: list[str] = []
+    order_taxed = False
     if "goods" in kinds:
         requests = [dict(line_no=n, item=line.item, quantity=line.quantity, rate=line.rate,
                          order=line.order, receipt=line.receipt, dimensions=line.dimensions)
@@ -410,7 +485,7 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
     for num, (line, account, kind) in enumerate(zip(inp.lines, checked, kinds)):
         n = num + 1
         note = line.note.strip() if line.note else None
-        taxes = tuple(name.strip() for name in line.taxes if name.strip())
+        taxes = tuple(name.strip() for name in line.taxes or [] if name.strip())
         try:
             dimensions.validate(ctx, line.dimensions)
         except Refusal as refusal:
@@ -419,6 +494,17 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
         sent_tags = dict(line.dimensions) if line.dimensions else None
         if kind == "goods":
             pick = goods_picks[n]
+            if line.taxes is None:
+                taxes, warning = _order_line_taxes(ctx, pick, bill_date, n)
+                if warning:
+                    notes.append(warning)
+                if taxes:
+                    order_taxed = True
+                    said_as = ", ".join(taxes)
+                    goods_pairs.append({
+                        "field": bill_goods.line_path(n, "taxes"), "value": said_as, "why": "order_taxes",
+                        "text": f"{said_as}: you did not send taxes, so the taxes of {pick.order_number} line "
+                                f"{pick.order_line_no} are used."})
             resolved.append(ResolvedLine(pick.service_account_id, pick.amount, note or None, taxes,
                                          sent_tags, pick))
             continue
@@ -454,7 +540,7 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
                                f"so {supplier['name']}'s currency is used."})
     return BillRequest(supplier["id"], tuple(resolved), bill_date, due_date, reference or None, inp.submit,
                        tuple(filled), bill_currency, rate, rate_spelling, rate_date, custom, receipt,
-                       corrects=corrects, rate_id=rate_id)
+                       corrects=corrects, rate_id=rate_id, notes=tuple(notes), asks=order_taxed or bool(notes))
 
 
 def _us_pack_on(ctx: Ctx) -> bool:
@@ -465,7 +551,8 @@ def _us_pack_on(ctx: Ctx) -> bool:
 def _compute_bill_tax(ctx: Ctx, request: BillRequest) -> dict | None:
     """The `tax.compute` answer for these lines, or None when the tax plugin is
     off and no line names a tax. The US refusal fires before any compute call.
-    A bill line has no quantity of its own, so each line counts as one."""
+    A goods line counts its quantity, as its order line did; an account line has
+    none, so it counts as one."""
     any_taxes = any(line.taxes for line in request.lines)
     if any_taxes and _us_pack_on(ctx):
         raise Refusal("US sales tax on a bill is part of the cost. Enter the line total with no tax.",
@@ -474,7 +561,8 @@ def _compute_bill_tax(ctx: Ctx, request: BillRequest) -> dict | None:
         return call_service(ctx, "purchases", "tax.compute", {
             "customer_id": None, "document": "bill", "date": request.bill_date.isoformat(),
             "currency": request.currency or ctx.currency,
-            "lines": [{"line": n, "net": format(line.amount, "f"), "quantity": "1",
+            "lines": [{"line": n, "net": format(line.amount, "f"),
+                       "quantity": "1" if line.pick is None else format(line.pick.quantity, "f"),
                        "taxes": list(line.taxes)} for n, line in enumerate(request.lines, 1)]})
     except Refusal as exc:
         if exc.code != "plugin_not_enabled":
@@ -728,7 +816,7 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
     if home:
         for num, line in enumerate(plan.lines):
             if line.pick is not None:
-                bill_goods.goods_row(sh, line.pick)
+                bill_goods.goods_row(sh, line.pick, line.note)
                 continue
             shown = sh.amount(line.amount)
             if plan.line_taxes:
@@ -783,6 +871,8 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
     if plan.duplicate is not None:
         sh.warning(f"{plan.supplier['name']} already has a bill with reference {request.reference} "
                    f"({plan.duplicate['number']}). Saving this will create another bill with the same reference.")
+    for note in request.notes:
+        sh.warning(note)
     if request.receipt is None:
         open_receipts = _open_receipts(ctx, plan.supplier["id"])
         if open_receipts:
@@ -858,7 +948,7 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
     # the approval amount: the bill's total in the books currency; a draft states the total it would post
     total = plan.total if home else (plan.functional_total or Decimal(0))
     return Preview(card, token, needs=ApprovalNeeds(amount=total),
-                   policy_class="ask" if budget and budget["asks"] else None)
+                   policy_class="ask" if request.asks or budget and budget["asks"] else None)
 
 
 def bill_read_set(ctx: Ctx, request: BillRequest) -> list[tuple[str, str]]:

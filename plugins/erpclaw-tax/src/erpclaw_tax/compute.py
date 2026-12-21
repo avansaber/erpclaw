@@ -70,6 +70,7 @@ class ComputeIn(ServiceModel):
     date: dt.date
     lines: list[ComputeLineIn] = Field(default_factory=list)
     currency: str | None = None
+    keep_zero: bool = False  # answer a bill's 0.00 taxes too, for a caller that keeps which taxes were named
 
 
 class ComputeTaxOut(ServiceModel):
@@ -189,7 +190,7 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
             else:
                 base, amount = line_base, _excluded(line_base, ln.quantity, version, currency)
                 amounts[version["id"]] = amount
-            if amount == 0 and inp.document == "bill":
+            if amount == 0 and inp.document == "bill" and not inp.keep_zero:
                 # A bill keeps no tax that comes to 0.00 (a 0% rate): it posts no ledger line (the ledger takes
                 # no line without a side), no bill document shows it, and the report counts a bill's tax
                 # amounts only. An invoice keeps it, so its document shows the tax at 0%.
@@ -568,6 +569,7 @@ def _iso_day(value: object) -> dt.date:
 class ChoicesOnIn(ServiceModel):
     date: Annotated[dt.date, BeforeValidator(_iso_day)]
     side: Literal["sale", "purchase", "both"]
+    usable_only: bool = True  # False: every tax of the side by name, switched off or out of its dates too
 
 
 class ChoicesOnOut(ServiceModel):
@@ -575,8 +577,11 @@ class ChoicesOnOut(ServiceModel):
 
 
 def choices_on(ctx: Ctx, inp: ChoicesOnIn) -> dict:
-    """Lists the active tax choices for a day and side."""
-    return {"names": _choices(_company_rates(ctx), SIDE_KINDS[inp.side], inp.date)}
+    """Lists the active tax choices for a day and side, or every tax name of the side."""
+    versions, kinds = _company_rates(ctx), SIDE_KINDS[inp.side]
+    if not inp.usable_only:
+        return {"names": sorted({v["name"] for v in versions if v["kind"] in kinds})}
+    return {"names": _choices(versions, kinds, inp.date)}
 
 
 SERVICES = [

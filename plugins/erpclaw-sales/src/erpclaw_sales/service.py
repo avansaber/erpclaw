@@ -16,7 +16,7 @@ from sqlalchemy import or_, select
 from erpclaw_core import dimensions, ledger, opening_position, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Service, ServiceModel, Shown
+from erpclaw_core.contracts import Service, ServiceModel, Shown, card_has_room
 from erpclaw_core.money import MAX_INTEGER_DIGITS, canonical, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, is_enabled
@@ -1305,6 +1305,24 @@ class PaymentPlan:
 
 def _norm_ref(text: str | None) -> str:
     return " ".join((text or "").lower().split())
+
+
+# A card lists every document it settles. These lines stay free for the company and date lines and for the longer
+# head of the card that reverses it.
+ONE_CARD_SPARE_LINES = 5
+
+
+def most_on_one_card(count: int, preview_of) -> int:
+    """How many of `count` settled documents, oldest first, one card takes; `preview_of(n)` previews the first n.
+    0 when not even one has room: then the documents are not what fills the card."""
+    low, high = 0, count - 1
+    while low < high:
+        middle = (low + high + 1) // 2
+        if card_has_room(preview_of(middle).card.as_dict(), ONE_CARD_SPARE_LINES):
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 def payment_amount(ctx: Ctx, value, currency: str | None = None) -> Decimal:

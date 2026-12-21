@@ -2,6 +2,50 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.14.6 (2026-12-21)
+
+### Added
+
+- You can now name the bills that a supplier payment pays, by their number or by the number they had in your earlier books. The oldest of them is paid first; with no bill named, your oldest open bills are paid first, as before.
+- If a number you give names two open bills, your books refuse it and give you a name for each. The one number of your opening balances still names all of them.
+- With the Payroll import app, you can now link the journal entry that paid a pay run, such as the one made from your bank line, to that run. Linking posts nothing and moves no money.
+- A pay run then shows what is paid and what is still open. You can take a link back, which needs the right to reverse.
+- While a pay run has a linked entry, you cannot reverse that run. While the Payroll import app is on, you also cannot undo the linked entry or move one of its lines to another account until you take the link back.
+- Cash-basis profit and loss is still refused while your books hold a pay run that is not reversed.
+
+### Changed
+
+- When a supplier payment would settle more bills than its card can show, your books now say how many fit, which ones, how much to pay first and how much is then left. That answer saves nothing.
+- A customer's payment over too many invoices for one card now says how many fit, which ones and how much. A refund that takes credit from too many payments says how much to refund first.
+- The supplier payment card now shows a bill's number from your earlier books.
+- When very many bills are on hold, the supplier payment card gives their count and sum instead of one line each.
+- When very many earlier payments look like a customer's payment, its card says so in one warning.
+- When the payments stored against a bill are more than one payment can check, your books name the bill and say why.
+- Build the chat program again with this update, in the order that the README gives under "Back up and update". Until you do, your chat still follows redirects.
+- For people who write apps: your app may now import card_has_room from erpclaw_core.contracts.
+- Outside US books, a bill line for a purchase order now takes that order line's taxes added on top of the price, fixed taxes and 0% taxes when you name none. The card shows them and asks for your Yes, also within your posting limit.
+- For goods, when one of the order line's taxes is included in the price, none of them is filled in: the card names them and asks you. A service line takes all of its order line's taxes.
+- Limit: when you name a tax that is included in the price on a bill for goods from an order, your books claim the tax and also show the same amount as a price difference, which counts as a gain. The goods stay in stock at the price with the tax.
+- Ask your accountant about that price difference. A journal entry can correct its account, but it cannot change the value of your stock.
+- In US books, the order's tax is not put on the bill, and the card says what to do. If the supplier charged a tax on top of the price, add a second line to the same bill: an expense account with the tax as its amount.
+
+### Fixed
+
+- Paying a supplier is no longer refused because you have more than 200 open supplier bills and items.
+- When the server at your model's address sends a request to your model on to another address (a redirect), the chat no longer follows it, on the same server or another. Before, your words, your figures and often your key could go to an address that you never saw.
+- The chat then sends nothing more and tells you to put the right address in your chat settings.
+- When one app's daily check fails, you still get the daily line for your other apps, and it says which app's check failed. That app is checked again the next day.
+- A daily line that only reports a failed check offers no Prepare button.
+- When a fault in one app stops its card, Prepare still makes the other cards and tells you that not all were made.
+- Changing a purchase order, even only its date or a note, no longer drops its tax from the total. Each line keeps its taxes unless you name others or say it has none, and the card shows the old and new tax.
+- If an earlier change took the tax off an order that is still open, change it and name the tax on each of those lines to put it back.
+- If your books cannot tell which tax an older order has, they ask you to name it before they change an amount. A bill from that order warns you and adds no tax.
+- Changing the lines of a repeating invoice no longer drops their tax: an item already on it keeps its taxes unless you name others or say it has none. If the item is on lines with different taxes, you are asked which.
+- If an earlier change took the tax off a repeating invoice, change its lines and name the tax, and check the invoices it has made since.
+- An older repeating invoice may hold a tax by a name that no tax in use has now. Unless the customer is tax exempt, its invoices are then not made until you name the taxes for its lines, and your books say so.
+- Such a repeating invoice is never billed with another tax. The list of repeating invoices shows no total for it and says why.
+- A fixed tax per unit on a bill line for a purchase order now counts each unit, not one.
+
 ## 3.14.5 (2026-12-21)
 
 ### Changed

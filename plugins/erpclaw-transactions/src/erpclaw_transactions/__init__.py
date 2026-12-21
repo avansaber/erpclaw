@@ -16,7 +16,7 @@ MANIFEST = Manifest(
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     uses=["*.voucher_numbers?", "budgets.spend_left?", "budgets.check_spend?",
-          "fixed_assets.disposals_of_posting?"],
+          "fixed_assets.disposals_of_posting?", "payroll_import.links_of_posting?"],
     services=[ServiceDecl(name=numbers.SERVICE.name, effect=numbers.SERVICE.effect),
               ServiceDecl(name=moved_lines.SERVICE.name, effect=moved_lines.SERVICE.effect),
               ServiceDecl(name=moved_lines.LINE_SERVICE.name, effect=moved_lines.LINE_SERVICE.effect),

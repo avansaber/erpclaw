@@ -204,15 +204,18 @@ def _is_browser_form(request: Request) -> bool:
     return ctype == "application/x-www-form-urlencoded" and wants_html
 
 
-def _due_work_html(line: str, csrf: str) -> str:
-    """The due-work notice for the waiting page: the one line and Prepare.
+def _due_work_html(line: str, csrf: str, due: bool) -> str:
+    """The due-work notice for the waiting page: the one line, and Prepare when something is ``due``.
 
     A fixed button, no words read: it posts to ``/api/due-work/prepare``,
     which calls ``due_work.prepare``. The page holds no due-work logic of
-    its own; the line comes from ``due_work.current_page_line``.
+    its own; the line comes from ``due_work.current_notice``.
     """
+    said = '<article class="card"><p>' + html.escape(line) + "</p>"
+    if not due:
+        return said + "</article>"
     return (
-        '<article class="card"><p>' + html.escape(line) + "</p>"
+        said +
         '<div class="answers">'
         '<form method="post" action="/api/due-work/prepare">'
         f'<input type="hidden" name="csrf" value="{html.escape(str(csrf), quote=True)}">'
@@ -575,8 +578,9 @@ async def _open_approver(engine, card: Card) -> dict:
 
 
 def page_routes(engine, settings: Settings, store: CardStore,
-                valid_for: timedelta | float | int) -> list[Route]:
-    """The page routes for the web program."""
+                valid_for: timedelta | float | int,
+                due_state: due_work.DueWorkState | None = None) -> list[Route]:
+    """The page routes for the web program. ``due_state`` is the daily timer's memory, for the due-work line."""
     _install_access_log_screen()
     validity = cards.normalize_valid_for(valid_for)
     secure = settings.public_url.startswith("https")
@@ -715,12 +719,12 @@ def page_routes(engine, settings: Settings, store: CardStore,
             if person is None:
                 return JSONResponse({"error": "sign_in_needed"}, status_code=401)
         try:
-            line = await anyio.to_thread.run_sync(
-                due_work.current_page_line, engine, settings)
+            line, due = await anyio.to_thread.run_sync(
+                due_work.current_notice, engine, settings, due_state)
         except Exception:
             log.exception("due-work read failed")
-            line = None
-        return JSONResponse({"line": line})
+            line, due = None, False
+        return JSONResponse({"line": line, "due": due})
 
     async def show_waiting(request: Request) -> Response:
         if settings.open_page:
@@ -759,6 +763,7 @@ def page_routes(engine, settings: Settings, store: CardStore,
             "forged_request": "That answer did not go through. Nothing was saved.",
             "note_length": "The note holds 1 to 500 characters. Nothing was saved.",
             "server_failed": "The server failed. Nothing was saved.",
+            "not_prepared": "Not every card could be prepared. Try again later.",
             "refused": "The books did not accept this answer. Nothing was saved.",
             "not_waiting": "This card no longer waits. Nothing was saved.",
             "too_old": "This card is too old. Nothing was saved. Ask again in the chat.",
@@ -786,11 +791,11 @@ def page_routes(engine, settings: Settings, store: CardStore,
                 _, _reason, _lines = _kept
         text = waiting.waiting_page(credentials.screen(payload), csrf, credentials.screen(person["name"]),
                                     _reason, _lines)
-        line = await anyio.to_thread.run_sync(
-            due_work.current_page_line, engine, settings)
+        line, due = await anyio.to_thread.run_sync(
+            due_work.current_notice, engine, settings, due_state)
         if line:
             text = text.replace('<main id="lists">',
-                                '<main id="lists">' + _due_work_html(line, csrf), 1)
+                                '<main id="lists">' + _due_work_html(line, csrf, due), 1)
         if settings.open_page:
             return Response(text, media_type="text/html; charset=utf-8")
         try:
@@ -1224,6 +1229,8 @@ def page_routes(engine, settings: Settings, store: CardStore,
             # Both outcomes land on the waiting page: with cards waiting when
             # something was prepared, else the page without the due-work line.
             # The waiting page keeps its closed list of reason codes.
+            if any(entry.get("code") == due_work.APP_FAILED for entry in not_prepared):
+                return RedirectResponse("/waiting?answer=not_prepared", status_code=303)
             return RedirectResponse("/waiting", status_code=303)
         return JSONResponse({"prepared": prepared, "not_prepared": not_prepared})
 

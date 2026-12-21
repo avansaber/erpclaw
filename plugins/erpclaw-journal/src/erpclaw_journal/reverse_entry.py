@@ -12,6 +12,9 @@ account would go below zero by it. Undoing the move journal first lifts the refu
 While a disposal of an asset still stands that counts a line of the entry as the proceeds of the sale, or whose
 asset's cost the entry is, the undo is refused, naming the asset. Reversing the disposal first lifts the refusal.
 
+While the entry is linked as a payment of a pay run, the undo is refused, naming the run. Taking the link back
+first lifts the refusal.
+
 An entry matched to a bank statement line leaves that line in the same commit: the line goes back to unmatched,
 and a reconciled statement reopens.
 
@@ -104,6 +107,24 @@ def check_disposals(ctx: Ctx, number: str, posting_id: str) -> None:
                   f"{names} first, then undo the journal.", "held_by_disposal")
 
 
+def check_pay_links(ctx: Ctx, number: str, posting_id: str) -> None:
+    """Refuse while the entry is linked as a payment of a pay run: the run would read as paid by an undone entry.
+    No refusal when the payroll import app is off in these books."""
+    try:
+        runs = call_service(ctx, CALLER, "payroll_import.links_of_posting", {"posting_id": posting_id})["runs"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return
+    if not runs:
+        return
+    names = ", ".join(runs)
+    one = len(runs) == 1
+    raise Refusal(f"{number} is linked as a payment of pay {'run' if one else 'runs'} {names}, so it cannot be "
+                  f"undone. Take back the {'link' if one else 'links'} to {names} first, then undo the journal.",
+                  "held_by_pay_run")
+
+
 def _plan(ctx: Ctx, inp: ReverseJournal) -> UndoPlan:
     number = inp.journal.strip().upper()
     original = ctx.conn.execute(select(m.posting).where(
@@ -119,6 +140,7 @@ def _plan(ctx: Ctx, inp: ReverseJournal) -> UndoPlan:
         raise Refusal(f"{number} is already reversed.", "already_reversed")
     check_moves(ctx, CALLER, number, original["id"])
     check_disposals(ctx, number, original["id"])
+    check_pay_links(ctx, number, original["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)
     ids = sorted({ln.account_id for ln in mirror})
     accounts = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.account).where(
@@ -211,8 +233,8 @@ def _result(ctx: Ctx, number: str, books: Decimal, currency: str, own: Decimal, 
 
 
 def commit_reverse_journal(ctx: Ctx, inp: ReverseJournal, key: str) -> Result:
+    ledger.lock_chain(ctx)  # before the plan's checks, so no link can be made between them and the reversal
     plan = _plan(ctx, inp)
-    ledger.lock_chain(ctx)
     posted = ledger.reverse(ctx, plan.original["id"], plan.when)
     unlink_bank_line(ctx, CALLER, VOUCHER, plan.number, plan.number)
     books, currency, own = _total(ctx, plan)

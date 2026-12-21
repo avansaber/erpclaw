@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from . import integration, ledger, models as m, payables
 from .common import Ctx, Refusal, audit, new_id, now
-from .contracts import Amount, ApprovalNeeds, Preview, Result, Shown
+from .contracts import Amount, ApprovalNeeds, Preview, Result, Shown, card_has_room
 from .dates import display_day
 from .money import MoneyError, fmt, quantize, to_amount, to_decimal
 from .numbering import next_number
@@ -27,10 +27,25 @@ from .plugin_text import say
 from .plugins import call_service
 
 PAYMENT = "supplier_payment"
+# Every open item is checked in full, whatever their number: its posting, its payments and its credits. The MAX
+# figures bound what one payment certifies row by row in its read set. They hold for every open item of a payment
+# with no named bill and at most MAX_ITEMS of them, and otherwise for the items the payment settles.
 MAX_ITEMS = 200
 MAX_HISTORY_PER_ITEM = 64
 MAX_HISTORY = 1024
 MAX_SOURCE_LINES = 64
+# A person approves what the card shows, so the card stays bounded and every bill a payment settles is on it. The
+# lines left free are for the company and date lines and for the reason on the card that reverses the payment.
+CARD_SPARE_LINES = 3
+# A card with this few bills and skipped bills together always fits.
+ALWAYS_FITS = 20
+# Held bills are listed one by one up to this many, then given as one count and sum.
+SKIPPED_LISTED = 20
+# A number from earlier books is shown up to this length; a longer one is cut, and a starting figure with one is told
+# by its position.
+OLD_NUMBER_SHOWN = 50
+# Put before a number to mean the bill these books gave it, where the same words were another bill's old number.
+BY_BOOKS = "books number "
 
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
 
@@ -67,6 +82,7 @@ class PaySupplier:
     filled: tuple = field(default=())
     currency: str | None = None
     rate: object = None
+    bills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -94,6 +110,8 @@ class Item:
     rate: Decimal | None = None
     functional_original: Decimal | None = None
     functional_outstanding: Decimal | None = None
+    old_number: str = ""   # the number the bill had in earlier books
+    label: str = ""        # how the card and the refusals name it
 
 
 @dataclass(frozen=True)
@@ -213,8 +231,94 @@ def _bank(ctx: Ctx, key: str) -> dict:
     return dict(row)
 
 
+@dataclass
+class _Stored:
+    """The stored rows the check of a supplier's open items reads, fetched by supplier with joined reads."""
+    postings: dict = field(default_factory=dict)    # payable id -> its original posting
+    reversed: set = field(default_factory=set)      # ids of postings that have a reversal
+    lines: dict = field(default_factory=dict)       # posting id -> its ledger lines, in order
+    history: dict = field(default_factory=dict)     # payable id -> its allocations
+    payments: dict = field(default_factory=dict)    # payment id -> the payment
+    members: dict = field(default_factory=dict)     # payment id -> all of its allocations
+    targets: dict = field(default_factory=dict)     # payable id -> the item an allocation names
+    credits: dict = field(default_factory=dict)     # payable id -> (credited, credited in the books currency)
+
+
+def _grouped(ctx: Ctx, statement, key: str) -> dict:
+    out: dict = {}
+    for row in ctx.conn.execute(statement).mappings():
+        out.setdefault(row[key], []).append(dict(row))
+    return out
+
+
+def _stored_rows(ctx: Ctx, supplier_id: str, rows: list[dict]) -> _Stored:
+    """Everything the check of these open items reads, in a fixed number of statements. Each read joins to the
+    supplier's open items, so no statement carries one parameter for each item."""
+    t, a, pay = supplier_payable, supplier_payment_allocation, supplier_payment
+    posting, entry = m.posting, m.ledger_entry
+    open_here = (t.c.company_id == ctx.company_id, t.c.supplier_id == supplier_id, t.c.status == "open")
+    # An opening item names its posting; every other item's posting is that of its own document.
+    by_key = ((posting.c.company_id == t.c.company_id) & (posting.c.id == t.c.posting_id),
+              t.c.source_type == payables.OPENING)
+    by_document = ((posting.c.company_id == t.c.company_id) & (posting.c.voucher_type == t.c.source_type)
+                   & (posting.c.voucher_id == t.c.source_id), t.c.source_type != payables.OPENING)
+    stored = _Stored()
+    posting_ids = []
+    for joined, kind in (by_key, by_document):
+        found = select(t.c.id.label("payable_id"), posting).join(posting, joined).where(*open_here, kind)
+        for row in ctx.conn.execute(found).mappings():
+            stored.postings.setdefault(row["payable_id"], dict(row))
+        posting_ids.append(select(posting.c.id).join(t, joined).where(*open_here, kind))
+    own_postings = posting_ids[0].union(posting_ids[1])
+    stored.reversed = set(ctx.conn.execute(select(posting.c.reverses_posting_id).where(
+        posting.c.company_id == ctx.company_id, posting.c.reverses_posting_id.in_(own_postings))).scalars())
+    stored.lines = _grouped(ctx, select(entry).where(
+        entry.c.company_id == ctx.company_id, entry.c.posting_id.in_(own_postings)).order_by(
+        entry.c.posting_id, entry.c.line_no), "posting_id")
+    stored.history = _grouped(ctx, select(a).join(
+        t, (t.c.company_id == a.c.company_id) & (t.c.id == a.c.payable_id)).where(
+        a.c.company_id == ctx.company_id, *open_here).order_by(a.c.id), "payable_id")
+    paying = select(a.c.payment_id).join(t, (t.c.company_id == a.c.company_id) & (t.c.id == a.c.payable_id)).where(
+        a.c.company_id == ctx.company_id, *open_here)
+    stored.payments = {row["id"]: dict(row) for row in ctx.conn.execute(select(pay).where(
+        pay.c.company_id == ctx.company_id, pay.c.id.in_(paying))).mappings()}
+    stored.members = _grouped(ctx, select(a).where(
+        a.c.company_id == ctx.company_id, a.c.payment_id.in_(paying)).order_by(a.c.id), "payment_id")
+    named_by_them = select(a.c.payable_id).where(a.c.company_id == ctx.company_id, a.c.payment_id.in_(paying))
+    stored.targets = {row["id"]: dict(row) for row in ctx.conn.execute(select(t).where(
+        t.c.company_id == ctx.company_id, t.c.id.in_(named_by_them))).mappings()}
+    stored.credits = payables.credited_items(
+        ctx, supplier_id, {row["id"]: row.get("currency") or ctx.currency for row in rows})
+    return stored
+
+
+def _stored_opening(ctx: Ctx, row: dict) -> _Stored:
+    """What the check reads for a starting figure that is not stored yet: its posting and lines. Nothing can have
+    been paid or credited on it."""
+    stored = _Stored()
+    posting = ctx.conn.execute(select(m.posting).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.id == row.get("posting_id"))).mappings().first()
+    if posting is None:
+        return stored
+    stored.postings[row["id"]] = dict(posting)
+    stored.reversed = set(ctx.conn.execute(select(m.posting.c.reverses_posting_id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.reverses_posting_id == posting["id"])).scalars())
+    stored.lines = _grouped(ctx, select(m.ledger_entry).where(
+        m.ledger_entry.c.company_id == ctx.company_id, m.ledger_entry.c.posting_id == posting["id"]).order_by(
+        m.ledger_entry.c.line_no), "posting_id")
+    return stored
+
+
+def _bounded(rows: list, maximum: int, what: str) -> list:
+    if len(rows) > maximum:
+        raise Refusal(f"There are more than {maximum} {what}; this bounded payment planner cannot certify "
+                      "the complete allocation. Nothing was saved.", "payment_items_limit")
+    return rows
+
+
 def _payment_membership(ctx: Ctx, payment: dict, supplier_id: str,
-                        dependencies: set[tuple[str, str]], verified: dict, allocation_ids: set) -> dict:
+                        dependencies: set[tuple[str, str]], verified: dict, allocation_ids: set,
+                        stored: _Stored | None = None, bounded: bool = True) -> dict:
     """Certify a whole payment, including allocations to items now fully paid.
 
     The open-item list alone is not the payment's membership. Every row stays
@@ -225,8 +329,12 @@ def _payment_membership(ctx: Ctx, payment: dict, supplier_id: str,
         return verified[key]
     pay_currency = payment.get("currency", ctx.currency) or ctx.currency
     a, t = supplier_payment_allocation, supplier_payable
-    rows = _rows(ctx, select(a).where(a.c.company_id == ctx.company_id, a.c.payment_id == key).order_by(a.c.id),
-                 min(MAX_ITEMS, MAX_HISTORY - len(allocation_ids)), "allocations of related payments")
+    maximum = min(MAX_ITEMS, MAX_HISTORY - len(allocation_ids)) if bounded else MAX_ITEMS
+    if stored is None:
+        rows = _rows(ctx, select(a).where(a.c.company_id == ctx.company_id, a.c.payment_id == key).order_by(a.c.id),
+                     maximum, "allocations of related payments")
+    else:
+        rows = _bounded(stored.members.get(key, []), maximum, "allocations of related payments")
     members, targets, amounts = {}, set(), []
     for row in rows:
         if (row["company_id"] != ctx.company_id or row["payment_id"] != key or row["currency"] != pay_currency
@@ -234,8 +342,9 @@ def _payment_membership(ctx: Ctx, payment: dict, supplier_id: str,
             raise Refusal("A stored payment's allocation membership is inconsistent.", "payment_source")
         value = _amount(ctx, row["amount"], currency=pay_currency)
         _amount(ctx, row.get("functional_amount", row["amount"]), positive=True, currency=ctx.currency)
-        target = ctx.conn.execute(select(t).where(t.c.company_id == ctx.company_id,
-                                                     t.c.id == row["payable_id"])).mappings().first()
+        target = (stored.targets.get(row["payable_id"]) if stored is not None else
+                  ctx.conn.execute(select(t).where(t.c.company_id == ctx.company_id,
+                                                   t.c.id == row["payable_id"])).mappings().first())
         if (target is None or target["id"] != row["payable_id"] or target["company_id"] != ctx.company_id
                 or target["supplier_id"] != supplier_id or target["currency"] != pay_currency
                 or target["source_type"] not in payables.item_sources()
@@ -262,9 +371,8 @@ def _opening_link(row: dict) -> bool:
                 and isinstance(row.get("opening_sequence"), int) and row["opening_sequence"] > 0)
 
 
-def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
-            dependencies: set[tuple[str, str]], remaining_history: int,
-            verified_payments: dict, verified_allocations: set) -> Item:
+def _row_item(ctx: Ctx, row: dict, supplier_id: str) -> Item:
+    """One open item as its own row states it, checked for itself; its posting and allocations are not read."""
     item_currency = row.get("currency", ctx.currency) or ctx.currency
     is_bill = row.get("source_type") == payables.BILL
     if (row["company_id"] != ctx.company_id or row["supplier_id"] != supplier_id
@@ -309,28 +417,45 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
     number = row["source_number"]
     if not isinstance(number, str) or not number or len(number) > 30:
         raise Refusal("A delivery's stored identity is invalid.", "payment_source")
-    opening = row["source_type"] == payables.OPENING
+    if row["source_type"] == payables.OPENING and not _opening_link(row):
+        raise Refusal("A supplier starting figure needs its stored posting and payable line.", "payment_source")
+    return Item(key, source, number, when, original, outstanding, "", "", (),
+                row["source_type"], row.get("opening_sequence") or 0, item_currency, rate_value,
+                functional_original, functional_outstanding, (row.get("old_reference") or "").strip(), number)
+
+
+def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
+            dependencies: set[tuple[str, str]], remaining_history: int,
+            verified_payments: dict, verified_allocations: set, stored: _Stored | None = None,
+            bounded: bool = True) -> Item:
+    """One open item checked against its original posting and every stored allocation and credit. `stored` is the
+    supplier's rows already read; without it the item is a starting figure about to be stored. Not `bounded`, the
+    check is the same and the number of rows it reads is not limited."""
+    stored = _stored_opening(ctx, row) if stored is None else stored
+    item = _row_item(ctx, row, supplier_id)
+    key, source, number, when = item.id, item.source_id, item.source_number, item.posting_date
+    original, outstanding, rate_value = item.original_amount, item.outstanding, item.rate
+    functional_original, functional_outstanding = item.functional_original, item.functional_outstanding
+    item_currency = item.currency
+    home_item = item_currency == ctx.currency
+    opening = item.source_type == payables.OPENING
+    posting = stored.postings.get(key)
     if opening:
-        if not _opening_link(row):
-            raise Refusal("A supplier starting figure needs its stored posting and payable line.", "payment_source")
-        posting = ctx.conn.execute(select(m.posting).where(m.posting.c.company_id == ctx.company_id,
-            m.posting.c.id == row.get("posting_id"))).mappings().first()
         if (posting is None or row.get("source_voucher_id") != posting["voucher_id"]
                 or posting["memo"] != number or not isinstance(row.get("opening_sequence"), int)
                 or row["opening_sequence"] <= 0):
             raise Refusal("A supplier starting figure does not match its stored opening posting.", "payment_source")
-    else:
-        posting = ledger.posting_for_voucher(ctx, row["source_type"], source)
+    elif posting is None:
+        posting = ledger.posting_for_voucher(ctx, row["source_type"], source)  # refuses: there is no posting
     if (posting["company_id"] != ctx.company_id or posting["voucher_type"] != row["source_type"]
             or posting["voucher_id"] != (row.get("source_voucher_id") if opening else source) or posting["posting_date"] != when
             or posting["reverses_posting_id"] is not None):
         raise Refusal("A delivery's payable does not match its original posting.", "payment_source")
-    if ctx.conn.execute(select(m.posting.c.id).where(m.posting.c.company_id == ctx.company_id,
-                     m.posting.c.reverses_posting_id == posting["id"]).limit(1)).first():
+    if posting["id"] in stored.reversed:
         raise Refusal("That delivery has been reversed and cannot be paid.", "payable_reversed")
-    lines = _rows(ctx, select(m.ledger_entry).where(m.ledger_entry.c.company_id == ctx.company_id,
-                  m.ledger_entry.c.posting_id == posting["id"]).order_by(m.ledger_entry.c.line_no),
-                  MAX_SOURCE_LINES, "original delivery posting lines")
+    lines = stored.lines.get(posting["id"], [])
+    if bounded:
+        _bounded(lines, MAX_SOURCE_LINES, "original delivery posting lines")
     if home_item:
         if (len(lines) < 2 or len({line["id"] for line in lines}) != len(lines)
                 or any(line["company_id"] != ctx.company_id or line["posting_id"] != posting["id"]
@@ -372,9 +497,9 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
                       "silently move its debt to today's account.", "payment_source_account")
     dependencies.update({("supplier_payable", key), ("posting", posting["id"])})
     dependencies.update(("ledger_entry", line["id"]) for line in lines)
-    a = supplier_payment_allocation
-    history = _rows(ctx, select(a).where(a.c.company_id == ctx.company_id, a.c.payable_id == key)
-                    .order_by(a.c.id), min(MAX_HISTORY_PER_ITEM, remaining_history), "stored allocations")
+    history = stored.history.get(key, [])
+    if bounded:
+        _bounded(history, min(MAX_HISTORY_PER_ITEM, remaining_history), "stored allocations")
     prior, live, live_functional = [], [], []
     seen = set()
     for allocation in history:
@@ -385,9 +510,7 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
         amount = _amount(ctx, allocation["amount"], currency=item_currency)
         functional_alloc = _amount(ctx, allocation.get("functional_amount", allocation["amount"]),
                                    positive=True, currency=ctx.currency)
-        payment = ctx.conn.execute(select(supplier_payment).where(
-            supplier_payment.c.company_id == ctx.company_id,
-            supplier_payment.c.id == allocation["payment_id"])).mappings().first()
+        payment = stored.payments.get(allocation["payment_id"])
         if (payment is None or payment["company_id"] != ctx.company_id
                 or payment["id"] != allocation["payment_id"] or payment["supplier_id"] != supplier_id
                 or payment.get("currency", ctx.currency) != item_currency
@@ -398,7 +521,7 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
                 or _amount(ctx, payment["unallocated"], positive=False, currency=item_currency) != 0):
             raise Refusal("A delivery allocation exceeds its stored payment or original amount.", "payment_source")
         members = _payment_membership(ctx, payment, supplier_id, dependencies,
-                                      verified_payments, verified_allocations)
+                                      verified_payments, verified_allocations, stored, bounded)
         member = members.get(allocation["id"])
         if member is None or any(member[field] != allocation[field] for field in
                                  ("company_id", "payment_id", "payable_id", "currency", "amount")):
@@ -410,14 +533,206 @@ def _source(ctx: Ctx, row: dict, supplier_id: str, payable: dict,
         dependencies.update({("supplier_payment_allocation", allocation["id"]),
                              ("supplier_payment", payment["id"])})
     # What the item still owes is its original less its live payments and less what supplier credits took off it.
-    credit, functional_credit = payables.credited(ctx, key, item_currency)
+    credit, functional_credit = stored.credits.get(key, (Decimal(0), Decimal(0)))
     if original - _sum(ctx, live, item_currency) - credit != outstanding:
         raise Refusal("A delivery's outstanding amount does not match its stored live allocations.", "payment_source")
     if functional_original - _sum(ctx, live_functional) - functional_credit != functional_outstanding:
         raise Refusal("A delivery's outstanding amount does not match its stored live allocations.", "payment_source")
-    return Item(key, source, number, when, original, outstanding, posting["id"], line["account_id"], tuple(prior),
-                row["source_type"], row.get("opening_sequence") or 0, item_currency, rate_value,
-                functional_original, functional_outstanding)
+    return replace(item, posting_id=posting["id"], control_account_id=line["account_id"],
+                   prior_allocations=tuple(prior))
+
+
+def _bill(item: Item) -> tuple[str, str]:
+    """Which bill an open item belongs to. A bill that took over a delivery and its tax are two items under one
+    number; the starting figures share the opening number and are each a bill of their own."""
+    return ("opening", item.id) if item.source_type == payables.OPENING else ("number", item.source_number)
+
+
+def _bills_of(items) -> dict:
+    """Each bill among `items`, in their order, with its first item."""
+    found: dict = {}
+    for item in items:
+        found.setdefault(_bill(item), item)
+    return found
+
+
+class _Names:
+    """What a payment may call the open bills: a bill's number, a starting figure's opening number and position, or
+    the number the bill had in earlier books. A number that is one bill's in these books and another's from earlier
+    books names neither: the first is then asked for after `BY_BOOKS`."""
+
+    def __init__(self, items: list[Item]):
+        self.number: dict[str, list[Item]] = {}
+        self.position: dict[str, list[Item]] = {}
+        self.old: dict[str, list[Item]] = {}
+        for item in items:
+            self.number.setdefault(item.source_number.casefold(), []).append(item)
+            if item.source_type == payables.OPENING:
+                self.position.setdefault(self._position(item).casefold(), []).append(item)
+            if item.old_number:
+                self.old.setdefault(item.old_number.casefold(), []).append(item)
+
+    @staticmethod
+    def _position(item: Item) -> str:
+        return f"{item.source_number} position {item.opening_sequence}"
+
+    def _own(self, key: str) -> list[Item]:
+        """The items `key` names by what these books call them."""
+        if key.startswith(BY_BOOKS):
+            return self._own(key.removeprefix(BY_BOOKS))
+        return self.number.get(key) or self.position.get(key, [])
+
+    def _found(self, key: str) -> list[Item]:
+        own = self._own(key)
+        if own and key.startswith(BY_BOOKS):
+            return own
+        bills = _bills_of(own)
+        others = [item for item in self.old.get(key, []) if _bill(item) not in bills]
+        return own + others
+
+    def _picks(self, said: str, item: Item) -> bool:
+        return [found.id for found in self._found(said.casefold())] == [item.id]
+
+    def name(self, item: Item) -> str:
+        """The name that picks this item's bill and no other."""
+        if item.source_type != payables.OPENING:
+            number = item.source_number
+            return number if len(_bills_of(self._found(number.casefold()))) == 1 else BY_BOOKS + number
+        if item.old_number and self._picks(item.old_number, item):
+            return item.old_number
+        position = self._position(item)
+        return position if self._picks(position, item) else BY_BOOKS + position
+
+    def label(self, item: Item) -> str:
+        """How the card and the refusals show the item: with its number from earlier books when it has one. A
+        starting figure that number does not tell apart is shown by its position."""
+        opening = item.source_type == payables.OPENING
+        old = item.old_number
+        cut = len(old) > OLD_NUMBER_SHOWN
+        if cut:
+            old = old[:OLD_NUMBER_SHOWN - 3] + "..."
+        head = item.source_number
+        if opening and (cut or self.name(item) != item.old_number):
+            head = self._position(item)
+        return f"{head} (old number {old})" if old else head
+
+    def pick(self, supplier: dict, items: list[Item], said: tuple[str, ...]) -> list[Item]:
+        """The open items of the bills the payment names, in the order payments take them."""
+        chosen = set()
+        for name in said:
+            key = name.strip().casefold()
+            hits = self._found(key)
+            if not hits:
+                raise Refusal(f"{name.strip()} is not an open bill of {supplier['name']}. Nothing was saved.",
+                              "bill_unknown")
+            bills = list(_bills_of(hits).values())
+            # The opening number alone names every starting figure: these books gave them all that one number.
+            every_start = key.removeprefix(BY_BOOKS) in self.number and len(hits) == len(self._own(key))
+            if len(bills) > 1 and not every_start:
+                ways = ", ".join(self.name(item) for item in bills[:5])
+                shown = ", ".join(self.label(item) for item in bills[:5])
+                what = ("is the number of an open bill of {0} and also the old number of another"
+                        if self._own(key) else "was the number of more than one open bill of {0}")
+                raise Refusal(f"{name.strip()} {what.format(supplier['name'])}: {shown}. Name the bill you mean: "
+                              f"{ways}.", "bill_ambiguous")
+            chosen.update(item.id for item in hits)
+        return [item for item in items if item.id in chosen]
+
+
+def _bills_on_one_card(ctx: Ctx, plan: PaymentPlan, part, most: int) -> int:
+    """The largest count up to `most` for which `part(count)`, a leading part of the plan's lines, fits one card."""
+    low, high = 1, most
+    while low < high:
+        middle = (low + high + 1) // 2
+        shorter = replace(plan, allocations=part(middle))
+        if card_has_room(_preview_plan(ctx, shorter).card.as_dict(), CARD_SPARE_LINES):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _why_too_long(stored: _Stored, item: Item) -> str:
+    """Why one item alone is more than a payment can check."""
+    if len(stored.history.get(item.id, [])) > MAX_HISTORY_PER_ITEM:
+        return f"it has more than {MAX_HISTORY_PER_ITEM} payments stored against it"
+    posting = stored.postings.get(item.id)
+    if posting is not None and len(stored.lines.get(posting["id"], [])) > MAX_SOURCE_LINES:
+        return f"the posting it came from has more than {MAX_SOURCE_LINES} lines"
+    return "the payments stored against it are more than one payment can check"
+
+
+def _check_one_card(ctx: Ctx, plan: PaymentPlan, names: _Names, stop: int | None, blocked: str) -> None:
+    """Refuse a payment whose bills cannot all go on one card, or whose stored history is more than one payment
+    checks, saying how many bills fit and the next step to take. `stop` is the first line the history does not
+    reach; `blocked` says why that line's bill can never be paid this way, when it alone is too long."""
+    lines, named = plan.allocations, bool(getattr(plan.request, "bills", ()))
+    bills = _bills_of(a.item for a in lines)
+    if stop is None and len(lines) + len(plan.skipped) <= ALWAYS_FITS:
+        return
+    if named:
+        # A named bill goes whole: its lines stay together.
+        order = list(bills)
+
+        def part(count: int) -> tuple:
+            taken = set(order[:count])
+            return tuple(a for a in lines if _bill(a.item) in taken)
+
+        most = len(order)
+        if stop is not None:
+            late = {_bill(a.item) for a in lines[stop:]}
+            most = next((n for n, bill in enumerate(order) if bill in late), most)
+        whole = len(order)
+    else:
+        def part(count: int) -> tuple:
+            return lines[:count]
+
+        most, whole = len(lines) if stop is None else stop, len(lines)
+    stopped = None if stop is None else lines[stop].item.label
+    if most == 0:
+        hint = "Leave it out and pay the other bills." if named else "Name the other bills to pay them."
+        why = blocked or "the payments stored against it are more than one payment can check"
+        raise Refusal(f"{stopped} cannot be paid this way: {why}. {hint} Nothing was saved.", "payment_items_limit")
+    fits = _bills_on_one_card(ctx, plan, part, most)
+    if fits == whole:
+        return
+    code = plan.currency or ctx.currency
+    unit = "" if code == ctx.currency else f" {code}"
+    first = part(fits)
+    step = _sum(ctx, (a.amount for a in first), code)
+    rest = plan.amount - step
+    held = _bills_of(a.item for a in first)
+    split = not named and any(_bill(a.item) in held for a in lines[fits:])
+    # The words name a range of bills, or for a split bill a range of amounts.
+    last = first[-1].item if split else list(held.values())[-1]
+    ends = f"{first[0].item.label} to {last.label}"
+    history = stop is not None and fits == most
+    ref: dict = {"amount": format(quantize(step, code), "f")}
+    after = f"Then pay the remaining {fmt(rest, code)}{unit} as the next payment."
+    if named:
+        ref["bills"] = [names.name(item) for item in held.values()]
+        way = f"Name the oldest {len(held)} first ({ends}) and pay {fmt(step, code)}{unit}."
+        label = f"Pay the oldest {len(held)} named bills: {fmt(step, code)}{unit}"
+        after = f"Then pay the other named bills, {fmt(rest, code)}{unit}, as the next payment."
+    elif split:
+        way = (f"Pay {fmt(step, code)}{unit} first: that is the oldest {fits} amounts owed, {ends} (a bill whose tax "
+               "was added after its delivery is two amounts).")
+        label = f"Pay the oldest amounts: {fmt(step, code)}{unit}"
+    else:
+        way = f"Pay the oldest {len(held)} first: {fmt(step, code)}{unit} in all, {ends}."
+        label = f"Pay the oldest {len(held)} bills: {fmt(step, code)}{unit}"
+    if history and blocked:
+        after = (f"{stopped} cannot be paid this way: {blocked}. "
+                 + ("Leave it out of the next payment." if named else "Name the bills after it to pay them."))
+    if history:
+        reason = f"one payment can check the stored history of at most {len(held)} of them"
+    elif split:
+        reason = f"one payment card can show at most {fits} amounts owed on them"
+    else:
+        reason = f"one payment card can show at most {len(held)} of them"
+    raise Refusal(f"This payment of {fmt(plan.amount, code)}{unit} to {plan.supplier['name']} would settle "
+                  f"{len(bills)} bills, and {reason}. Nothing was saved. {way} {after}", "payment_bills_limit",
+                  options=[label], choices=[{"label": label, "ref": ref}])
 
 
 def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
@@ -466,32 +781,74 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
     home_payment = payment_currency == ctx.currency
     supplier = _supplier(ctx, supplier_id)
     t = supplier_payable
-    rows = _rows(ctx, select(t).where(t.c.company_id == ctx.company_id, t.c.supplier_id == supplier_id,
-                 t.c.status == "open").order_by(t.c.posting_date, t.c.source_number, t.c.opening_sequence, t.c.id),
-                 MAX_ITEMS, "open supplier items")
+    # Every open item's row, however many there are: the order and the totals come from all of them.
+    rows = [dict(row) for row in ctx.conn.execute(select(t).where(
+        t.c.company_id == ctx.company_id, t.c.supplier_id == supplier_id, t.c.status == "open").order_by(
+        t.c.posting_date, t.c.source_number, t.c.opening_sequence, t.c.id)).mappings()]
     if not rows:
         raise Refusal(f"You don't owe {supplier['name']} anything in these books.", "nothing_owed")
     payable = payables.payable_account(ctx)
     if payable.get("company_id") != ctx.company_id or payable.get("account_type") != "payable":
         raise Refusal("The payable account must belong to these books.", "payment_account")
     dependencies = {("company", ctx.company_id), ("party", supplier_id), ("account", payable["id"])}
-    items, history_count, seen = [], 0, set()
-    verified_payments, verified_allocations = {}, set()
+    said = getattr(request, "bills", ())  # a request made elsewhere may name no bills at all
+    check_all = not said and len(rows) <= MAX_ITEMS
+    items, by_id = [], {}
     for row in rows:
-        if row["id"] in seen:
+        if row["id"] in by_id:
             raise Refusal("An open item appeared more than once; no allocation can be certified.", "payment_source")
-        seen.add(row["id"])
-        item = _source(ctx, row, supplier_id, payable, dependencies, MAX_HISTORY - history_count,
-                       verified_payments, verified_allocations)
-        history_count += len(item.prior_allocations)
-        items.append(item)
+        by_id[row["id"]] = row
+        items.append(_row_item(ctx, row, supplier_id))
+    names = _Names(items)
+    items = [replace(item, label=names.label(item)) for item in items]
     items.sort(key=lambda item: (item.posting_date, item.source_number, item.opening_sequence, item.id))
+    # Every open item enters the totals the card states, so every one is checked against what is stored for it.
+    stored = _stored_rows(ctx, supplier_id, rows)
+    history_count, verified_payments, verified_allocations = 0, {}, set()
+
+    def alone(item: Item) -> str:
+        """Why the item alone is more than one payment can check, or nothing."""
+        try:
+            _source(ctx, by_id[item.id], supplier_id, payable, set(), MAX_HISTORY, {}, set(), stored)
+        except Refusal as refusal:
+            if refusal.code != "payment_items_limit":
+                raise
+            return _why_too_long(stored, item)
+        return ""
+
+    for position, item in enumerate(items):
+        if not check_all:
+            _source(ctx, by_id[item.id], supplier_id, payable, set(), MAX_HISTORY, verified_payments,
+                    verified_allocations, stored, bounded=False)
+            continue
+        try:
+            checked = _source(ctx, by_id[item.id], supplier_id, payable, dependencies, MAX_HISTORY - history_count,
+                              verified_payments, verified_allocations, stored)
+        except Refusal as refusal:
+            if refusal.code != "payment_items_limit":
+                raise
+            why = alone(item)
+            if why:
+                raise Refusal(f"{item.label} cannot be paid this way: {why}. Name the other bills to pay them. "
+                              "Nothing was saved.", "payment_items_limit") from None
+            raise Refusal("The stored history of the open bills is more than one payment with no named bill can "
+                          "check. Name the bills to pay. Nothing was saved.", "payment_items_limit") from None
+        history_count += len(checked.prior_allocations)
+        items[position] = replace(checked, label=item.label)
+    if not check_all:
+        verified_payments, verified_allocations = {}, set()  # the read set takes what the settled items read
     held_ids = {row["id"] for row in rows if payables.is_held(row, paid_on)}
     eligible = [item for item in items if item.posting_date <= paid_on]
+    named = names.pick(supplier, items, said) if said else []
+    for item in named:
+        if item.posting_date > paid_on:
+            raise Refusal(f"{item.label} is dated {item.posting_date.isoformat()}, after "
+                          f"{paid_on.isoformat()}, the payment's date, so this payment can't settle it.",
+                          "payment_before_bill")
     if not eligible:
         raise Refusal(f"{supplier['name']}'s deliveries are all dated after {paid_on.isoformat()}, the payment's "
                       "date, so this payment can't settle them.", "owed_after_payment")
-    distinct = sorted({(item.currency or ctx.currency) for item in eligible})
+    distinct = sorted({(item.currency or ctx.currency) for item in named or eligible})
     if not sent_explicit:
         if len(distinct) > 1:
             raise Refusal("Pay bills in one currency at a time.", "currency_mixed")
@@ -506,21 +863,45 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
                 raise Refusal(f"The bills are in {distinct[0]}; this payment is in {payment_currency}.",
                               "currency_mismatch")
             raise Refusal(f"None of the bills are in {payment_currency}.", "currency_mismatch")
+        other = next((item for item in named if item.currency != payment_currency), None)
+        if other is not None:
+            raise Refusal(f"{other.label} is in {other.currency}; this payment is in {payment_currency}.",
+                          "currency_mismatch")
     items_in = [item for item in items if (item.currency or ctx.currency) == payment_currency]
     eligible_in = [item for item in eligible if (item.currency or ctx.currency) == payment_currency]
     total = _sum(ctx, (item.outstanding for item in items_in), payment_currency)
+    if named:
+        waiting = [item for item in named if item.id in held_ids]
+        if waiting:
+            listed = _bills_of(waiting)
+            if len(listed) > SKIPPED_LISTED:
+                held_sum = fmt(_sum(ctx, (i.outstanding for i in waiting), payment_currency), payment_currency)
+                text = f"{len(listed)} of the named bills are on hold, {held_sum} in all. Release them first."
+            else:
+                text = f"{', '.join(i.label for i in listed.values())}: on hold. Release it first."
+            raise Refusal(text, "bills_on_hold", next_action="release_bill")
+        owed_named = _sum(ctx, (item.outstanding for item in named), payment_currency)
+        if amount > owed_named:
+            raise Refusal(f"The named bills owe {fmt(owed_named, payment_currency)}; the payment is "
+                          f"{fmt(amount, payment_currency)}. Pay what they owe, or less.", "payment_above_named")
     if amount > total:
         raise Refusal(f"{supplier['name']} is owed {fmt(total, payment_currency)}; the payment is "
                       f"{fmt(amount, payment_currency)}. Pay what is owed, or less.", "payment_above_owed")
-    held_in = [item for item in items_in if item.id in held_ids]
+    held_in = [] if named else [item for item in items_in if item.id in held_ids]
+    held_bills = _bills_of(held_in)
+    held_sum = fmt(_sum(ctx, (item.outstanding for item in held_in), payment_currency), payment_currency)
     if held_in and len(held_in) == len(items_in):
-        numbers = ", ".join(item.source_number for item in held_in)
+        numbers = (f"{len(held_bills)} bills, {held_sum} in all" if len(held_bills) > SKIPPED_LISTED
+                   else ", ".join(item.label for item in held_bills.values()))
         raise Refusal(f"Every open bill of {supplier['name']} is on hold: {numbers}. Release one first.",
                       "bills_on_hold", next_action="release_bill")
     unheld = _sum(ctx, (item.outstanding for item in items_in if item.id not in held_ids), payment_currency)
     if held_in and amount > unheld:
-        names = ", ".join(item.source_number for item in held_in)
-        waiting = f"{names} is on hold." if len(held_in) == 1 else f"{names} are on hold."
+        if len(held_bills) > SKIPPED_LISTED:
+            waiting = f"{len(held_bills)} bills, {held_sum} in all, are on hold."
+        else:
+            listed = ", ".join(item.label for item in held_bills.values())
+            waiting = f"{listed} is on hold." if len(held_bills) == 1 else f"{listed} are on hold."
         raise Refusal(f"{supplier['name']} is owed {fmt(total, payment_currency)}, of which "
                       f"{fmt(unheld, payment_currency)} is not on hold; the payment is "
                       f"{fmt(amount, payment_currency)}. {waiting}", "payment_above_unheld",
@@ -531,7 +912,7 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
                       f"{paid_on.isoformat()}, the payment's date; the payment is {fmt(amount, payment_currency)}.",
                       "payment_above_eligible")
     left, allocations = amount, []
-    for item in eligible_in:
+    for item in named or eligible_in:
         if item.id in held_ids:
             continue
         if left == 0:
@@ -557,6 +938,28 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
             allocations.append(Allocation(item, take, outstanding_after, blocal,
                                           functional_before - blocal, gain))
         left -= take
+    # A named bill may be paid in part; one the money does not reach at all is refused.
+    reached = {_bill(a.item) for a in allocations}
+    unpaid = [item.label for key, item in _bills_of(named).items() if key not in reached]
+    if unpaid:
+        listed = (", ".join(unpaid) if len(unpaid) <= SKIPPED_LISTED
+                  else f"{len(unpaid)} bills from {unpaid[0]} to {unpaid[-1]}")
+        raise Refusal(f"{fmt(amount, payment_currency)} is used up before {listed}: the oldest named bill is paid "
+                      f"first. Pay more, or leave out {listed}.", "named_bill_unpaid")
+    stop, blocked = None, ""
+    if not check_all:
+        for position, allocation in enumerate(allocations):
+            item = allocation.item
+            try:
+                checked = _source(ctx, by_id[item.id], supplier_id, payable, dependencies,
+                                  MAX_HISTORY - history_count, verified_payments, verified_allocations, stored)
+            except Refusal as refusal:
+                if refusal.code != "payment_items_limit":
+                    raise
+                stop, blocked = position, alone(item)
+                break
+            history_count += len(checked.prior_allocations)
+            allocations[position] = replace(allocation, item=replace(checked, label=item.label))
     if home_payment:
         functional_amount: Decimal | None = amount
     else:
@@ -604,6 +1007,7 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
                        payment_currency, rate, rate_spelling, rate_date, custom,
                        functional_amount, functional_owed_after, exchange, ctx.currency,
                        skipped=tuple(held_in))
+    _check_one_card(ctx, plan, names, stop, blocked)
     ledger.check_post(ctx, paid_on, PAYMENT, None, plan.posting_lines())
     return plan
 
@@ -631,11 +1035,16 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
         sh.line("Amount", f"{foreign_text} {plan.currency} = {functional_text} {ctx.currency}")
     if home:
         for allocation in plan.allocations:
-            sh.line(f"Applied to {allocation.item.source_number}",
+            sh.line(f"Applied to {allocation.item.label}",
                     f"{sh.amount(allocation.amount)} of {sh.amount(allocation.item.outstanding)} owed; "
                     f"{sh.amount(allocation.outstanding_after)} remains")
-        for skipped in plan.skipped:
-            sh.line(f"Skipped {skipped.source_number}", sh.amount(skipped.outstanding))
+        if len(plan.skipped) > SKIPPED_LISTED:
+            held = _sum(ctx, (item.outstanding for item in plan.skipped))
+            sh.line("Skipped on hold", f"{len(plan.skipped)} bills, {sh.amount(held)} in all. Ask to list the bills "
+                                       "still owed to see each.")
+        else:
+            for skipped in plan.skipped:
+                sh.line(f"Skipped {skipped.label}", sh.amount(skipped.outstanding))
         sh.line("Total still owed", sh.amount(plan.owed_after))
     else:
         for allocation in plan.allocations:
@@ -649,7 +1058,7 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
             applied_functional = sh.amount(flocal)
             owed_functional = sh.amount(item.functional_outstanding or Decimal(0))
             remains_functional = sh.amount(allocation.functional_outstanding_after or Decimal(0))
-            sh.line(f"Applied to {item.source_number}",
+            sh.line(f"Applied to {item.label}",
                     f"{applied_foreign} {plan.currency} = {applied_functional} {ctx.currency} of "
                     f"{owed_foreign} {plan.currency} = {owed_functional} {ctx.currency} owed; "
                     f"{remains_foreign} {plan.currency} = {remains_functional} {ctx.currency} remains")
@@ -658,11 +1067,19 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
                     sh.line("Exchange loss", f"{sh.amount(gain)} {ctx.currency}")
                 else:
                     sh.line("Exchange gain", f"{sh.amount(-gain)} {ctx.currency}")
-        for skipped in plan.skipped:
-            out_foreign = fmt(skipped.outstanding, plan.currency)
-            out_functional = sh.amount(skipped.functional_outstanding or Decimal(0))
-            sh.line(f"Skipped {skipped.source_number}",
-                    f"{out_foreign} {plan.currency} = {out_functional} {ctx.currency}")
+        if len(plan.skipped) > SKIPPED_LISTED:
+            held_foreign = fmt(_sum(ctx, (item.outstanding for item in plan.skipped), plan.currency), plan.currency)
+            held_functional = sh.amount(_sum(ctx, (item.functional_outstanding or Decimal(0)
+                                                   for item in plan.skipped)))
+            sh.line("Skipped on hold", f"{len(plan.skipped)} bills, {held_foreign} {plan.currency} = "
+                                       f"{held_functional} {ctx.currency} in all. Ask to list the bills still owed "
+                                       "to see each.")
+        else:
+            for skipped in plan.skipped:
+                out_foreign = fmt(skipped.outstanding, plan.currency)
+                out_functional = sh.amount(skipped.functional_outstanding or Decimal(0))
+                sh.line(f"Skipped {skipped.label}",
+                        f"{out_foreign} {plan.currency} = {out_functional} {ctx.currency}")
         foreign_owed = fmt(plan.owed_after, plan.currency)
         functional_owed = sh.amount(plan.functional_owed_after or Decimal(0))
         sh.line("Total still owed", f"{foreign_owed} {plan.currency} = {functional_owed} {ctx.currency}")

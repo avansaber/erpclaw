@@ -21,7 +21,7 @@ and never refuses.
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from typing import Annotated
@@ -32,9 +32,10 @@ from sqlalchemy import select
 from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.contracts import (ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, card_has_room,
+                                    state_token)
 from erpclaw_core.masters import customer_label, find_customer
-from erpclaw_core.money import MoneyError, fmt, to_amount, to_decimal
+from erpclaw_core.money import MoneyError, fmt, quantize, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
 
 from . import service as s
@@ -232,6 +233,32 @@ def _refund_plan(ctx: Ctx, inp: RefundCustomer) -> RefundPlan:
 
 def preview_refund(ctx: Ctx, inp: RefundCustomer) -> Preview:
     plan = _refund_plan(ctx, inp)
+    preview = _refund_preview(ctx, inp, plan)
+    count = len(plan.allocations)
+    if count <= 1 or card_has_room(preview.card.as_dict(), s.ONE_CARD_SPARE_LINES):
+        return preview
+
+    def first(number: int) -> Preview:
+        taken = plan.allocations[:number]
+        return _refund_preview(ctx, inp, replace(plan, allocations=taken,
+                                                 amount=sum((take for _, take in taken), Decimal(0))))
+
+    fits = s.most_on_one_card(count, first)
+    if not fits:
+        return preview  # the card's own limits decide
+    step = sum((take for _, take in plan.allocations[:fits]), Decimal(0))
+    way = f"Refund {fmt(step, ctx.currency)} first"
+    raise Refusal(
+        f"This refund of {fmt(plan.amount, ctx.currency)} to {plan.customer['name']} would take credit from {count} "
+        f"payments, and one refund card can show at most {fits} of them. Nothing was saved. Refund "
+        f"{fmt(step, ctx.currency)} first, the credit of the oldest {fits}, {plan.allocations[0][0]['number']} to "
+        f"{plan.allocations[fits - 1][0]['number']}. Then refund the remaining "
+        f"{fmt(plan.amount - step, ctx.currency)}.",
+        "refund_credits_limit", options=[way],
+        choices=[{"label": way, "ref": {"amount": format(quantize(step, ctx.currency), "f")}}])
+
+
+def _refund_preview(ctx: Ctx, inp: RefundCustomer, plan: RefundPlan) -> Preview:
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, plan.customer))
     sh.line("Amount", _money(sh, plan.amount))

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint,
-                        Integer, String, Table, Text, UniqueConstraint)
+                        Index, Integer, String, Table, Text, UniqueConstraint, text)
 
 from erpclaw_core.db import APPEND, Runtime, metadata
 
@@ -90,7 +90,33 @@ pay_run_line = Table(
     info={"runtime": APPEND},
 )
 
-TABLES = (pay_map, pay_map_line, pay_run, pay_run_line)
+# Which posted entry paid how much of one liability account of one run. A link moves no money; taken back, the row
+# stays with its status.
+pay_run_payment = Table(
+    "pay_run_payment", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("run_pk", String(36), nullable=False),
+    Column("posting_id", String(36), nullable=False),
+    Column("account_id", String(36), nullable=False),
+    Column("amount", Text, nullable=False),
+    Column("status", String(12), nullable=False),
+    Column("operation_key", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("company_id", "id", name="uq_pay_run_payment_company_id"),
+    CheckConstraint("status IN ('linked', 'taken_back')", name="ck_pay_run_payment_status"),
+    ForeignKeyConstraint(["company_id", "run_pk"], ["pay_run.company_id", "pay_run.id"],
+                         name="fk_pay_run_payment_run"),
+    ForeignKeyConstraint(["company_id", "posting_id"], ["posting.company_id", "posting.id"],
+                         name="fk_pay_run_payment_posting"),
+    ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
+                         name="fk_pay_run_payment_account"),
+    Index("uq_pay_run_payment_linked", "company_id", "run_pk", "posting_id", "account_id", unique=True,
+          postgresql_where=text("status = 'linked'"), sqlite_where=text("status = 'linked'")),
+    info={"runtime": Runtime(insert=True, update=("status",))},
+)
+
+TABLES = (pay_map, pay_map_line, pay_run, pay_run_line, pay_run_payment)
 
 for _table in TABLES:
     _table.info["owner"] = "payroll_import"

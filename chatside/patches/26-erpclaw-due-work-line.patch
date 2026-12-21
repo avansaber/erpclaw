@@ -20,13 +20,13 @@ index 2081796..631ce3d 100644
  }
 diff --git a/packages/app/src/session/requests/books-due-work-line.tsx b/packages/app/src/session/requests/books-due-work-line.tsx
 new file mode 100644
-index 0000000..2bda7d4
+index 0000000..6239bcd
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-due-work-line.tsx
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +// ERPClaw: the due-work line on the view where a new conversation starts:
-+// the server's text exactly, with one Prepare button. Nothing renders
-+// without a line. Prepare opens the books inbox; the text of each kind
++// the server's text exactly, with one Prepare button when something is
++// due. Nothing renders without a line. Prepare opens the books inbox; the text of each kind
 +// that was not prepared shows under the button.
 +import { For, Show } from "solid-js"
 +import { Button } from "@opencode/ui/button"
@@ -46,14 +46,16 @@ index 0000000..2bda7d4
 +          >
 +            {line()}
 +          </p>
-+          <Button
-+            variant="outline"
-+            data-slot="erpclaw-due-work-prepare"
-+            disabled={store.busy()}
-+            onClick={() => store.prepare()}
-+          >
-+            Prepare
-+          </Button>
++          <Show when={store.due()}>
++            <Button
++              variant="outline"
++              data-slot="erpclaw-due-work-prepare"
++              disabled={store.busy()}
++              onClick={() => store.prepare()}
++            >
++              Prepare
++            </Button>
++          </Show>
 +          <Show when={store.notices().length > 0}>
 +            <ul data-slot="erpclaw-due-work-notices" class="flex flex-col items-center gap-1">
 +              <For each={store.notices()}>
@@ -76,10 +78,10 @@ index 0000000..2bda7d4
 +}
 diff --git a/packages/app/src/session/requests/books-due-work.test.ts b/packages/app/src/session/requests/books-due-work.test.ts
 new file mode 100644
-index 0000000..e77ca90
+index 0000000..e5aa723
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-due-work.test.ts
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,426 @@
 +// ERPClaw: the due-work line on the view where a new conversation starts.
 +// One behaviour each: the line parse (the server's text exactly, else no
 +// line); the notices parse (the text of each kind not prepared, in the
@@ -97,6 +99,7 @@ index 0000000..e77ca90
 +  BOOKS_DUE_WORK_PATH,
 +  BOOKS_DUE_WORK_PREPARE_FAILED_LINE,
 +  BOOKS_DUE_WORK_PREPARE_PATH,
++  booksDueWorkDue,
 +  booksDueWorkLine,
 +  booksDueWorkNotices,
 +  createBooksDueWork,
@@ -180,6 +183,15 @@ index 0000000..e77ca90
 +      [],
 +    ]) {
 +      expect(booksDueWorkLine(payload)).toBeUndefined()
++    }
++  })
++})
++
++describe("booksDueWorkDue", () => {
++  test("only the server's own false takes Prepare away", () => {
++    expect(booksDueWorkDue({ line: LINE, due: false })).toBe(false)
++    for (const payload of [{ line: LINE, due: true }, { line: LINE }, {}, undefined, null]) {
++      expect(booksDueWorkDue(payload)).toBe(true)
 +    }
 +  })
 +})
@@ -422,6 +434,23 @@ index 0000000..e77ca90
 +    }
 +  })
 +
++  test("a line with nothing due draws without Prepare", async () => {
++    const failed = "The daily check of the Sales app failed and will be tried again the next day."
++    const { calls, fetchBooks } = mockBooks(() => Response.json({ line: failed, due: false }))
++    const host = document.createElement("div")
++    document.body.appendChild(host)
++    const dispose = render(() => BooksDueWorkLine({ fetchBooks, openInbox: () => {} }), host)
++    try {
++      await until(() => host.querySelector('[data-slot="erpclaw-due-work-text"]') !== null)
++      expect(host.querySelector('[data-slot="erpclaw-due-work-text"]')?.textContent).toBe(failed)
++      expect(host.querySelector('[data-slot="erpclaw-due-work-prepare"]')).toBeNull()
++      expect(calls).toHaveLength(1)
++    } finally {
++      dispose()
++      host.remove()
++    }
++  })
++
 +  test("nothing renders without a line, and nothing is asked without the cookie", async () => {
 +    for (const answer of [() => Response.json({ line: null }), () => Response.json({}, { status: 401 })]) {
 +      const { calls, fetchBooks } = mockBooks(answer)
@@ -481,16 +510,17 @@ index 0000000..e77ca90
 +})
 diff --git a/packages/app/src/session/requests/books-due-work.ts b/packages/app/src/session/requests/books-due-work.ts
 new file mode 100644
-index 0000000..851c941
+index 0000000..be2acd4
 --- /dev/null
 +++ b/packages/app/src/session/requests/books-due-work.ts
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,154 @@
 +// ERPClaw: the due-work line on the view where a new conversation starts.
 +//
 +// When this browser holds the books session's csrf cookie, the view asks
 +// GET /books/api/due-work once and shows the server's line exactly, with
-+// one Prepare button. No line when the answer holds null, when signed
-+// out, or on any failure. Prepare posts to /books/api/due-work/prepare
++// one Prepare button. No button when the answer says nothing is due (the
++// line then only reports a failed daily check). No line when the answer
++// holds null, when signed out, or on any failure. Prepare posts to /books/api/due-work/prepare
 +// with the csrf header, as the card answers send it, then opens the books
 +// inbox, where the prepared cards wait under the person's own; the text
 +// of each kind that was not prepared stays as a notice. No words read,
@@ -520,6 +550,12 @@ index 0000000..851c941
 +  return typeof line === "string" && line !== "" ? line : undefined
 +}
 +
++// Whether the server's answer offers Prepare: only its own false takes
++// the button away.
++export function booksDueWorkDue(payload: unknown): boolean {
++  return asRecord(payload)?.["due"] !== false
++}
++
 +// The texts of the kinds the server did not prepare, in the server's
 +// order. Never throws: anything but non-empty strings is left out.
 +export function booksDueWorkNotices(payload: unknown): readonly string[] {
@@ -535,6 +571,7 @@ index 0000000..851c941
 +
 +export type BooksDueWorkStore = {
 +  line: () => string | undefined
++  due: () => boolean
 +  busy: () => boolean
 +  notices: () => readonly string[]
 +  prepare: () => void
@@ -549,6 +586,7 @@ index 0000000..851c941
 +  const openInbox = input.openInbox ?? (() => window.location.assign(BOOKS_DUE_WORK_INBOX_LOCATION))
 +
 +  const [line, setLine] = createSignal<string | undefined>(undefined)
++  const [due, setDue] = createSignal(false)
 +  const [busy, setBusy] = createSignal(false)
 +  const [notices, setNotices] = createSignal<readonly string[]>([])
 +
@@ -580,7 +618,9 @@ index 0000000..851c941
 +    }
 +    if (disposed) return
 +    const text = booksDueWorkLine(payload)
-+    if (text !== undefined) setLine(text)
++    if (text === undefined) return
++    setDue(booksDueWorkDue(payload))
++    setLine(text)
 +  }
 +
 +  void load()
@@ -626,5 +666,5 @@ index 0000000..851c941
 +    })()
 +  }
 +
-+  return { line, busy, notices, prepare, dispose }
++  return { line, due, busy, notices, prepare, dispose }
 +}

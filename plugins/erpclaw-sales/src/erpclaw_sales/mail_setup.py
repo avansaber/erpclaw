@@ -63,10 +63,11 @@ def check_reminder_sendable(ctx: Ctx, state) -> None:
         return
     if smtp_ok:
         raise not_set_up(ctx, state)
+    refused = f"{REMINDER_NOT_SENT} {outbox.way_to_email(ctx.conn, 'ask again')}."
     if "email" in _recorded_off(ctx):
-        raise Refusal(f"{REMINDER_NOT_SENT} {outbox.SWITCH_TO_EMAIL}, then ask again.", "email_not_set_up",
-                      next_action="switch_off_plugin", next_fields={"plugin": "email_folder"})
-    raise Refusal(f"{REMINDER_NOT_SENT} {outbox.NO_EMAIL_APP}.", "email_not_set_up")
+        raise Refusal(refused, "email_not_set_up", next_action="switch_off_plugin",
+                      next_fields={"plugin": "email_folder"})
+    raise Refusal(refused, "email_not_set_up")
 
 
 def check_mail(ctx: Ctx, state) -> None:
