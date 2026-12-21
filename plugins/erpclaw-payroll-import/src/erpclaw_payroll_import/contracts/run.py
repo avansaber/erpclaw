@@ -22,6 +22,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 
+from .. import settlement
 from .. import tables as t
 
 ZERO = Decimal(0)
@@ -273,7 +274,8 @@ def preview_import(ctx: Ctx, inp: ImportPayRun) -> Preview:
     shown.line("Total", shown.amount(plan.debit_total, "total"))
     if plan.net_pay is not None:
         shown.line("Next step", f"When the provider's bank debit comes in, enter it against "
-                                f"{plan.net_pay['number']} {plan.net_pay['name']}, so wages count once.")
+                                f"{plan.net_pay['number']} {plan.net_pay['name']}, so wages count once. "
+                                f"Then link that entry to this pay run.")
     for ln in lines:
         account = next(a for a in plan.accounts if a["account_id"] == ln.account_id)
         side, value = ("Debit", ln.debit) if ln.debit else ("Credit", ln.credit)
@@ -362,11 +364,19 @@ def run_list_runs(ctx: Ctx, inp: ListPayRuns) -> Result:
     total = ctx.conn.execute(select(func.count()).select_from(query.subquery())).scalar_one()
     rows = [dict(r) for r in ctx.conn.execute(query.order_by(
         t.pay_run.c.created_at.desc(), t.pay_run.c.number.desc()).limit(50)).mappings()]
-    runs = [_run_summary(r) for r in rows]
+    accounts = settlement.accounts_of(ctx)
+    runs = []
+    for r in rows:
+        run = _run_summary(r)
+        if r["status"] == "posted":
+            status = settlement.payment_status(ctx, accounts, r["id"])
+            run.update(paid=status["paid"], accounts=status["accounts"])
+        runs.append(run)
     of_all = f" of {total}, the newest" if total > len(runs) else ""
     lines = [f"Pay runs shown: {len(runs)}{of_all}."]
     lines += [f"{r['number']} {r['provider']} run {r['run_id']}, pay date {r['pay_date']}, "
               f"period {r['period_start']} to {r['period_end']}, total {r['total']}, {r['status']}"
+              + "".join(f", {a['account']} {a['state']}" for a in r.get("accounts", []))
               for r in runs]
     return Result("\n".join(lines), {"runs": runs, "matching": total})
 
@@ -412,6 +422,13 @@ def run_get_run(ctx: Ctx, inp: GetPayRun) -> Result:
                   f"total {run['total']}, {run['status']}, map version {run['map_version']}."]
     text_lines += [f"{r['code']} into {r['account']} {r['name']}: debit {r['debit']}, credit {r['credit']}"
                    for r in shown_lines]
+    if run["status"] == "posted":
+        status = settlement.payment_status(ctx, settlement.accounts_of(ctx), run["id"])
+        data.update(status)
+        text_lines += [f"{a['account']} {a['name']}: {a['state']}, paid {a['paid']}, open {a['open']}"
+                       for a in status["accounts"]]
+        text_lines += [f"Linked {link['entry']} of {link['date']}: {link['amount']} on {link['account']}"
+                       for link in status["links"]]
     return Result("\n".join(text_lines), data)
 
 
@@ -429,10 +446,21 @@ def _reversal_date(ctx: Ctx, run: dict, asked: date | None) -> date:
     return when
 
 
+def _check_links(ctx: Ctx, run: dict) -> None:
+    """Refuse while an entry is linked as a payment of the run: the link names a run that would be gone."""
+    entries = list(dict.fromkeys(r["entry"] for r in settlement.paying(ctx, run["id"])))
+    if entries:
+        names = ", ".join(entries)
+        links = "link" if len(entries) == 1 else "links"
+        raise Refusal(f"{run['number']} is paid by {names}, so it cannot be reversed. Take back the {links} of "
+                      f"{names} first, then reverse the pay run.", "held_by_payment")
+
+
 def preview_reverse(ctx: Ctx, inp: ReversePayRun) -> Preview:
     run = _run_row(ctx, inp.run)
     if run["status"] == "reversed":
         raise Refusal(f"{run['number']} is already reversed.", "pay_run_reversed")
+    _check_links(ctx, run)
     when = _reversal_date(ctx, run, inp.reversal_date)
     mirror = ledger.check_reverse(ctx, run["posting_id"], when)
     total = to_decimal(run["total"])
@@ -459,9 +487,11 @@ def read_set_reverse(ctx: Ctx, inp: ReversePayRun) -> list[tuple[str, str]]:
 
 
 def commit_reverse(ctx: Ctx, inp: ReversePayRun, key: str) -> Result:
+    ledger.lock_chain(ctx)  # so no link can be made between the check and the reversal
     run = _run_row(ctx, inp.run)
     if run["status"] == "reversed":
         raise Refusal(f"{run['number']} is already reversed.", "pay_run_reversed")
+    _check_links(ctx, run)
     when = _reversal_date(ctx, run, inp.reversal_date)
     reversal = ledger.reverse(ctx, run["posting_id"], when)
     saved = ctx.conn.execute(t.pay_run.update().where(

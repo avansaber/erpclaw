@@ -177,7 +177,7 @@ ot.purchase_order.info["runtime"] = Runtime(
                          "confirmed_at", "confirmation_no", "closed_at", "cancelled_at"))
 ot.purchase_order_line.info["runtime"] = Runtime(
     insert=True, update=("quantity", "rate", "discount_percent", "amount", "expected_date", "description",
-                         "account_id", "dimension_set_id"), delete=True)
+                         "account_id", "dimension_set_id", "taxes", "untaxed"), delete=True)
 ot.purchase_receipt.info["runtime"] = Runtime(insert=True, update=("status", "cancel_operation_key"))
 ot.purchase_match_settings.info["runtime"] = Runtime(
     insert=True, update=("quantity_percent", "price_percent", "bill_needs_order", "bill_needs_receipt",

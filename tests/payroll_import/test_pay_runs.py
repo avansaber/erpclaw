@@ -709,6 +709,7 @@ def test_the_map_card_names_the_system_of_record(engine):
             in " ".join(t for _label, t in other.card["lines"]))
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_reversing_a_run_needs_the_reverse_right(engine):
     b = _books(engine)
     _map(b, adds=ADDS)

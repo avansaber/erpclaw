@@ -300,7 +300,7 @@ def build_app(engine, *, settings: Settings | None = None,
             if not dialect.settle_books_file(engine):
                 log.warning(LOG_KEPT)
 
-    app = Starlette(routes=[*page.page_routes(engine, resolved, store, validity),
+    app = Starlette(routes=[*page.page_routes(engine, resolved, store, validity, due_state),
                             *page.exports_routes(engine, resolved),
                             *page.upload_routes(engine, resolved),
                             *page.documents_routes(engine, resolved),

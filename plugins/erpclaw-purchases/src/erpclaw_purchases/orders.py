@@ -33,6 +33,7 @@ from erpclaw_core.plugins import call_service, is_enabled
 
 from . import order_tables as ot
 from .bills import NO_TAX_NOTICE, refuse_blank_line_taxes
+from .order_taxes import encoded
 from .suppliers import is_supplier_blocked as is_held, refuse_if_blocked
 
 NAME = "create_purchase_order"
@@ -161,6 +162,8 @@ class OrderPlan:
     total: Decimal
     by_tax: tuple
     read_set: list[tuple[str, str]]
+    line_tax_ids: tuple = ()
+    line_bases: tuple = ()
 
 
 def _check_expense(account: dict) -> None:
@@ -363,11 +366,14 @@ class OrderTaxLine:
 @dataclass(frozen=True)
 class OrderTax:
     """An order's tax figures: untaxed, the tax total and one row per tax
-    (tax_id, name, base, amount), by tax name."""
+    (tax_id, name, base, amount), by tax name; and for each line the ids of
+    its taxes and its amount less the taxes included in its price."""
 
     untaxed: Decimal
     tax_total: Decimal
     by_tax: tuple = ()
+    line_ids: tuple = ()
+    line_bases: tuple = ()
 
 
 def compute_order_tax(ctx: Ctx, lines: list[OrderTaxLine], order_date: date, currency: str) -> OrderTax:
@@ -378,7 +384,7 @@ def compute_order_tax(ctx: Ctx, lines: list[OrderTaxLine], order_date: date, cur
     try:
         tax_out = call_service(ctx, "purchases", "tax.compute", {
             "customer_id": None, "document": "bill", "date": order_date.isoformat(), "currency": currency,
-            "lines": [{"line": n, "net": format(line.net, "f"),
+            "keep_zero": True, "lines": [{"line": n, "net": format(line.net, "f"),
                        "quantity": format(line.quantity, "f"), "taxes": list(line.taxes)}
                       for n, line in enumerate(lines, 1)]})
     except Refusal as exc:
@@ -387,23 +393,30 @@ def compute_order_tax(ctx: Ctx, lines: list[OrderTaxLine], order_date: date, cur
         if any(line.taxes for line in lines):
             raise Refusal("Tax on purchase orders is not switched on in these books.", "planned",
                           capability="planned.tax") from None
-        untaxed = quantize(sum((line.net for line in lines), Decimal(0)), currency)
-        return OrderTax(untaxed, quantize(Decimal(0), currency), ())
+        return _untaxed_order(lines, currency)
     if not any(out["taxes"] for out in tax_out["lines"]):
-        untaxed = quantize(sum((line.net for line in lines), Decimal(0)), currency)
-        return OrderTax(untaxed, quantize(Decimal(0), currency), ())
+        return _untaxed_order(lines, currency)
+    line_ids = tuple(tuple(entry["tax_id"] for entry in out["taxes"]) for out in tax_out["lines"])
+    line_bases = tuple(quantize(to_decimal(out["base"]), currency) for out in tax_out["lines"])
     agg: dict[str, dict] = {}
     for out in tax_out["lines"]:
         for entry in out["taxes"]:
+            if to_decimal(entry["amount"]) == 0:  # a 0% tax adds nothing to show
+                continue
             row = agg.setdefault(entry["tax_id"], {"tax_id": entry["tax_id"], "name": entry["tax"],
                                                    "base": Decimal(0), "amount": Decimal(0)})
             row["base"] += quantize(to_decimal(entry["base"]), currency)
             row["amount"] += quantize(to_decimal(entry["amount"]), currency)
     by_tax = tuple(agg[key] for key in sorted(agg, key=lambda key: agg[key]["name"]))
-    untaxed = sum((quantize(to_decimal(out["base"]), currency) for out in tax_out["lines"]), Decimal(0))
-    untaxed = quantize(untaxed, currency)
+    untaxed = quantize(sum(line_bases, Decimal(0)), currency)
     tax_total = quantize(sum((entry["amount"] for entry in by_tax), Decimal(0)), currency)
-    return OrderTax(untaxed, tax_total, by_tax)
+    return OrderTax(untaxed, tax_total, by_tax, line_ids, line_bases)
+
+
+def _untaxed_order(lines: list[OrderTaxLine], currency: str) -> OrderTax:
+    bases = tuple(quantize(line.net, currency) for line in lines)
+    untaxed = quantize(sum((line.net for line in lines), Decimal(0)), currency)
+    return OrderTax(untaxed, quantize(Decimal(0), currency), (), tuple(() for _ in lines), bases)
 
 
 def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
@@ -447,7 +460,7 @@ def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
         rows.add(("tax_rate", entry["tax_id"]))
     total = quantize(taxed.untaxed + taxed.tax_total, currency)
     return OrderPlan(request, supplier, order_date, planned, taxed.untaxed, taxed.tax_total, total,
-                     taxed.by_tax, sorted(rows))
+                     taxed.by_tax, sorted(rows), taxed.line_ids, taxed.line_bases)
 
 
 def warehouse_warnings(plan: OrderPlan) -> list[str]:
@@ -537,7 +550,8 @@ def insert_order(ctx: Ctx, plan: OrderPlan, operation_key: str | None, import_re
             discount_percent=line.discount_spelling, amount=line.amount,
             account_id=line.account["id"] if line.account is not None else None,
             warehouse_id=resolved.warehouse_id, expected_date=line.expected_date,
-            dimension_set_id=dimensions.set_for(ctx, resolved.dimensions)))
+            dimension_set_id=dimensions.set_for(ctx, resolved.dimensions),
+            taxes=encoded(plan.line_tax_ids[n - 1]), untaxed=plan.line_bases[n - 1]))
     if import_ref is None:
         audit(ctx, "create_purchase_order", "purchase_order", oid,
               detail={"number": number, "total": str(plan.total)})

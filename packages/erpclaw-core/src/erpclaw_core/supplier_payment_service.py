@@ -18,7 +18,7 @@ from pydantic import Field
 
 from . import ledger
 from . import supplier_payments
-from .common import Ctx
+from .common import Ctx, Refusal
 from .contracts import Money, Service, ServiceModel
 from .makers import card_plugin
 from .previews import PostingLine, PreviewBase
@@ -78,9 +78,20 @@ def _card_rows(ctx: Ctx, plan: supplier_payments.PaymentPlan) -> list[dict]:
     return [{"label": label, "value": text} for label, text in card.lines]
 
 
+def _plan(ctx: Ctx, inp: SupplierPaymentIn) -> supplier_payments.PaymentPlan:
+    try:
+        return supplier_payments.plan_payment(ctx, _request(inp))
+    except Refusal as refusal:
+        if refusal.code != "payment_bills_limit":
+            raise
+        # The caller's amount is one payment and cannot take the offered choice, so the way on is in words.
+        raise Refusal(f"{refusal.message} To do this, pay the supplier in those steps. A bank statement line can "
+                      "then be matched to those payments when you reconcile the account.", refusal.code) from None
+
+
 def preview_supplier_payment(ctx: Ctx, inp: SupplierPaymentIn) -> dict:
     """What the payment would do, without writing and without taking a number."""
-    plan = supplier_payments.plan_payment(ctx, _request(inp))
+    plan = _plan(ctx, inp)
     return {"supplier": plan.supplier["name"], "bank": f"{plan.bank['number']} {plan.bank['name']}",
             "date": plan.request.posting_date.isoformat(), "amount": format(plan.amount, "f"),
             "currency": plan.currency or ctx.currency, "owed_after": format(plan.owed_after, "f"),
@@ -93,7 +104,7 @@ def preview_supplier_payment(ctx: Ctx, inp: SupplierPaymentIn) -> dict:
 
 def make_supplier_payment(ctx: Ctx, inp: SupplierPaymentIn) -> dict:
     """Plan the payment again and write it, in the caller's approved commit."""
-    plan = supplier_payments.plan_payment(ctx, _request(inp))
+    plan = _plan(ctx, inp)
     payment_id, number, _ = supplier_payments.write_planned_payment(
         ctx, plan, operation_key=None, reference=inp.reference,
         audit_action="make_supplier_payment", audit_extra={"caller": card_plugin(ctx)})

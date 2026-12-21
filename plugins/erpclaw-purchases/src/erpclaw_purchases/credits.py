@@ -217,6 +217,41 @@ def payable_credits(ctx: Ctx, inp: PayableCreditsIn) -> dict:
     return {"amount": taken, "functional_amount": taken}
 
 
+class SupplierPayableCreditsIn(ServiceModel):
+    supplier_id: str = Field(min_length=1, max_length=36)
+
+
+class SupplierPayableCredit(ServiceModel):
+    payable_id: str
+    amount: str
+    functional_amount: str
+
+
+class SupplierPayableCreditsOut(ServiceModel):
+    items: list[SupplierPayableCredit]
+
+
+def supplier_payable_credits(ctx: Ctx, inp: SupplierPayableCreditsIn) -> dict:
+    """What `payable_credits` gives, for every open item of one supplier that a credit took from, read with one
+    join: the books can hold more items than one statement can carry as parameters."""
+    a = ot.supplier_credit_allocation
+    found = ctx.conn.execute(select(a.c.payable_id, a.c.currency, a.c.amount).select_from(a.join(
+        supplier_payable, (supplier_payable.c.company_id == a.c.company_id)
+        & (supplier_payable.c.id == a.c.payable_id))).where(
+        a.c.company_id == ctx.company_id, supplier_payable.c.supplier_id == inp.supplier_id,
+        supplier_payable.c.status == "open")).all()
+    if any(currency != ctx.currency for _, currency, _ in found):
+        raise Refusal("A supplier credit's allocation is not in the books currency.", "payment_source")
+    taken: dict[str, Decimal] = {}
+    for payable_id, _, amount in found:
+        taken[payable_id] = taken.get(payable_id, Decimal(0)) + to_decimal(amount)
+    items = []
+    for payable_id, total in taken.items():
+        text = canonical(quantize(total, ctx.currency), ctx.currency)
+        items.append({"payable_id": payable_id, "amount": text, "functional_amount": text})
+    return {"items": items}
+
+
 class SupplierCreditsIn(ServiceModel):
     as_of: dt.date
     supplier_id: str | None = Field(default=None)
@@ -687,9 +722,12 @@ CONTRACT = WriteContract(
 
 CONTRACTS = [CONTRACT]
 
-# The reader the supplier payment check asks: what credits took off one payable item (payables.credited).
+# The readers the supplier payment check asks: what credits took off one payable item (payables.credited), or off
+# each open item of one supplier (payables.credited_items).
 # The dated reader: each credit dated on or before a date, with what each took off each item.
 SERVICES = [Service(payables.CREDITS_READ, "read", PayableCreditsIn, PayableCreditsOut, payable_credits),
+            Service("supplier_payable_credits", "read", SupplierPayableCreditsIn, SupplierPayableCreditsOut,
+                    supplier_payable_credits),
             Service("supplier_credits", "read", SupplierCreditsIn, SupplierCreditsOut, supplier_credits)]
 
 DECLARES = {

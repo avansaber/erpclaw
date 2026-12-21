@@ -69,7 +69,29 @@ def reverse_pay_run(request, engine):
     return {"run": made["number"]}, "Reverse pay run R-0101."
 
 
-NO_MONEY_SCENARIOS = {"set_payroll_map": set_payroll_map}
+def _paid(engine) -> dict:
+    """An imported run and a journal entry that paid its net pay, as the link takes them."""
+    _ready(engine)
+    run = _save(engine, "import_pay_run", **_import_fields())["number"]
+    entry = _save(engine, "record_journal", date="2026-10-15", lines=[
+        {"account": "2120", "debit": "3911.37", "credit": None},
+        {"account": "1100", "debit": None, "credit": "3911.37"}])["number"]
+    return {"run": run, "entry": entry}
+
+
+def link_pay_run_payment(request, engine):
+    fields = {**_paid(engine), "account": "2120", "amount": "3911.37"}
+    return fields, "Link the bank payment of 3,911.37 to pay run R-0101."
+
+
+def unlink_pay_run_payment(request, engine):
+    fields = _paid(engine)
+    _save(engine, "link_pay_run_payment", **fields, account="2120", amount="3911.37")
+    return fields, "Take back the link of the payment to pay run R-0101."
+
+
+NO_MONEY_SCENARIOS = {"set_payroll_map": set_payroll_map, "link_pay_run_payment": link_pay_run_payment,
+                      "unlink_pay_run_payment": unlink_pay_run_payment}
 MONEY_SCENARIOS = {"import_pay_run": import_pay_run, "reverse_pay_run": reverse_pay_run}
 KIT_SCENARIOS = {action: partial(scenario, None)
                  for action, scenario in (NO_MONEY_SCENARIOS | MONEY_SCENARIOS).items()}

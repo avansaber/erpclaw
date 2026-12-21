@@ -32,6 +32,7 @@ from . import order_tables as ot
 from . import progress as pg
 from . import tables as t
 from .bills import refuse_blank_line_taxes
+from .order_taxes import check_usable, encoded, line_taxes, tax_names
 from .orders import (PLANNED_STOCK, Discount, Number, OrderTaxLine, PurchaseOrderLineInput,
                      check_line_account, compute_order_tax, line_amount, resolve_line_warehouse)
 
@@ -54,6 +55,10 @@ class ChangeOrderLine(ContractInput):
     expected_date: dt.date | None = Field(default=None, description="New expected date (ISO). Leave out to keep it.")
     description: str | None = Field(
         default=None, max_length=500, description="New line description. Leave out to keep it.")
+    taxes: list[str] | None = Field(
+        default=None, max_length=5,
+        description=("The taxes on this line after the change, each exactly as the owner said it. "
+                     "Leave out to keep them; [] for none."))
 
 
 class ChangePurchaseOrder(ContractInput):
@@ -204,6 +209,28 @@ class ChangePlan:
     tax: Decimal
     total: Decimal
     read_set: list[tuple[str, str]]
+    had: dict[int, list[str] | None]
+    by_tax: tuple
+    taxed: bool
+    moved: bool
+
+
+def _tax_words(names: list[str] | None) -> str:
+    if names is None:
+        return "not recorded"
+    return ", ".join(names) or "none"
+
+
+def _new_taxes(had: list[str] | None, slot: dict) -> bool:
+    """Whether a line entry names taxes that differ from the line's own."""
+    return "taxes" in slot and (had is None or set(slot["taxes"]) != set(had))
+
+
+def _unknown_taxes(number: str, unknown: list[int]) -> Refusal:
+    named = [str(n) for n in unknown]
+    which = f"line {named[0]} has" if len(named) == 1 else f"lines {', '.join(named[:-1])} and {named[-1]} have"
+    return Refusal(f"{number} has tax on it, but the books do not say which tax {which}. "
+                   "Name the taxes on each line that stays, or [] for none.", "order_taxes_unknown", field="lines")
 
 
 def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
@@ -244,6 +271,8 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
             slot["expected_date"] = entry.expected_date
         if entry.description is not None:
             slot["description"] = _kept_text(entry.description)
+        if entry.taxes is not None:
+            slot["taxes"] = tax_names(ctx, entry.taxes, order["order_date"])
     for n, slot in merged.items():
         row, prog, idx = by_no[n], entries[n], slot["index"]
         if "quantity" in slot:
@@ -259,6 +288,7 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
                     else f"lines.{idx}.discount_percent"
                 raise Refusal(f"Line {n} of {number} has receipts or bills, so its rate and discount cannot change.",
                               "line_has_progress", field=key)
+    had = {n: kept.names for n, kept in line_taxes(ctx, order, stored).items()}
     removed = sorted(set(inp.remove_lines or []))
     for n in removed:
         i = list(inp.remove_lines or []).index(n)
@@ -321,22 +351,45 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
         new_lines.append({"line_no": n, "row_id": row["id"], "item_id": row["item_id"], "quantity": quantity,
                           "rate": rate, "discount": discount, "discount_spelling": spelling, "amount": amount,
                           "expected_date": slot.get("expected_date", row["expected_date"]),
-                          "description": slot.get("description", row["description"])})
+                          "description": slot.get("description", row["description"]),
+                          "taxes": slot.get("taxes", had[n])})
     for pos, line in enumerate(added):
         new_lines.append({"line_no": next_no + pos, "row_id": None, "item_id": line.item["id"],
                           "quantity": line.quantity, "rate": line.rate, "discount": line.discount,
                           "discount_spelling": line.discount_spelling, "amount": line.amount,
                           "expected_date": line.expected_date, "description": line.description,
-                          "added": line})
-    taxed = compute_order_tax(
-        ctx, [OrderTaxLine(ln["amount"], ln["quantity"], ()) for ln in new_lines],
-        order["order_date"], ctx.currency)
-    untaxed, tax = taxed.untaxed, taxed.tax_total
-    total = quantize(untaxed + tax, ctx.currency)
+                          "added": line, "taxes": tax_names(ctx, inp.add_lines[line.index].taxes,
+                                                            order["order_date"])})
+    # A date or a note changes no amount. Else each line is taxed again, as when the order was made.
+    moved = bool(removed or added) or any(
+        slot.get("quantity", to_decimal(by_no[n]["quantity"])) != to_decimal(by_no[n]["quantity"])
+        or slot.get("rate", to_decimal(by_no[n]["rate"])) != to_decimal(by_no[n]["rate"])
+        or ("discount" in slot and (slot["discount"] or ZERO) != to_decimal(by_no[n]["discount_percent"] or 0))
+        or _new_taxes(had[n], slot)
+        for n, slot in merged.items() if n not in removed)
+    by_tax: tuple = ()
+    if moved:
+        unknown = [ln["line_no"] for ln in new_lines if ln["taxes"] is None]
+        if unknown:
+            raise _unknown_taxes(number, unknown)
+        for ln in new_lines:
+            if ln["row_id"] is not None and not _new_taxes(had[ln["line_no"]], merged.get(ln["line_no"], {})):
+                check_usable(ctx, had[ln["line_no"]], order["order_date"], number, ln["line_no"], "lines")
+        taxed = compute_order_tax(
+            ctx, [OrderTaxLine(ln["amount"], ln["quantity"], tuple(ln["taxes"])) for ln in new_lines],
+            order["order_date"], ctx.currency)
+        untaxed, tax, by_tax = taxed.untaxed, taxed.tax_total, taxed.by_tax
+        total = quantize(untaxed + tax, ctx.currency)
+        for ln, ids, base in zip(new_lines, taxed.line_ids, taxed.line_bases):
+            ln["tax_ids"], ln["untaxed"] = ids, base
+    else:
+        untaxed, tax, total = (to_decimal(order[key]) for key in ("untaxed", "tax", "total"))
+    has_tax = bool(to_decimal(order["tax"]) or tax or any(ln["taxes"] for ln in new_lines))
     names = _item_names(ctx, [ln["item_id"] for ln in new_lines] + [ln["item_id"] for ln in stored])
     rows = {("company", ctx.company_id), ("party", order["supplier_id"]), ("purchase_order", order["id"])}
     rows |= {("purchase_order_line", ln["id"]) for ln in stored}
     rows |= {("item", ln["item_id"]) for ln in new_lines} | {("item", ln["item_id"]) for ln in stored}
+    rows |= {("tax_rate", tax_id) for ln in new_lines for tax_id in ln.get("tax_ids", ())}
     for line in added:
         if line.account_id is not None:
             rows.add(("account", line.account_id))
@@ -350,7 +403,7 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
                       if inp.delivery_note is not None else order["delivery_note"], _kept_text(inp.requester)
                       if inp.requester is not None else order["requester"], _kept_text(inp.supplier_ref)
                       if inp.supplier_ref is not None else order["supplier_ref"], new_lines, untaxed, tax, total,
-                      sorted(rows))
+                      sorted(rows), had, by_tax, has_tax, moved)
 
 
 @dataclass
@@ -451,6 +504,9 @@ def _change_rows(sh: Shown, plan: ChangePlan) -> bool:
         if "description" in slot and slot["description"] != row["description"]:
             sh.line(f"Line {n} description", f"{row['description'] or 'none'} → {slot['description'] or 'none'}")
             changed = True
+        if _new_taxes(plan.had[n], slot):
+            sh.line(f"Line {n} tax", f"{_tax_words(plan.had[n])} → {_tax_words(slot['taxes'])}")
+            changed = True
     for n in plan.removed:
         row = plan.by_no[n]
         sh.line("Remove", f"Line {n}: {fmt_qty(to_decimal(row['quantity']))} x {plan.names[row['item_id']]} @ "
@@ -480,7 +536,27 @@ def _change_rows(sh: Shown, plan: ChangePlan) -> bool:
     return changed
 
 
+def _total_rows(ctx: Ctx, sh: Shown, plan: ChangePlan) -> None:
+    """The old and new totals, with the untaxed and tax figures when the order has tax on either side."""
+    order = plan.order
+
+    def money(label: str, value) -> None:
+        sh.line(label, f"{sh.amount(to_decimal(value))} {ctx.currency}")
+
+    if plan.taxed:
+        money("Old untaxed", order["untaxed"])
+        money("Old tax", order["tax"])
+    money("Old total", order["total"])
+    if plan.taxed:
+        money("New untaxed", plan.untaxed)
+        money("New tax", plan.tax)
+        for entry in plan.by_tax:
+            sh.line("Tax", f"{entry['name']} on {sh.amount(entry['base'])} = {sh.amount(entry['amount'])}")
+    money("New total", plan.total)
+
+
 def preview_change(ctx: Ctx, inp: ChangePurchaseOrder) -> Preview:
+    refuse_blank_line_taxes(inp.lines)
     refuse_blank_line_taxes(inp.add_lines, "add_lines")
     plan = _resolve_change(ctx, inp)
     order, sh = plan.order, Shown(ctx.currency)
@@ -489,8 +565,7 @@ def preview_change(ctx: Ctx, inp: ChangePurchaseOrder) -> Preview:
     sh.line("Supplier", plan.supplier_name)
     if not _change_rows(sh, plan):
         raise Refusal(f"That leaves {order['number']} unchanged; nothing was saved.", "nothing_to_change")
-    sh.line("Old total", f"{sh.amount(to_decimal(order['total']))} {ctx.currency}")
-    sh.line("New total", f"{sh.amount(plan.total)} {ctx.currency}")
+    _total_rows(ctx, sh, plan)
     sh.line("Revision", str(int(order["revision"]) + 1))
     sh.book(BOOK_LINE)
     if order["sent_at"] is not None:
@@ -550,6 +625,8 @@ def commit_change(ctx: Ctx, inp: ChangePurchaseOrder, key: str) -> Result:
         id=new_id(), company_id=ctx.company_id, order_id=order["id"], revision=int(order["revision"]),
         action=CHANGE_NAME, snapshot=_snapshot(order, stored_now), created_at=now()))
     touched = {n for n in plan.merged if n not in plan.removed}
+    # A line made before lines kept their taxes keeps them once the amounts are worked out again.
+    newly_kept = {int(ln["line_no"]) for ln in stored_now if ln["taxes"] is None} if plan.moved else set()
     for n in plan.removed:
         ctx.conn.execute(ot.purchase_order_line.delete().where(
             ot.purchase_order_line.c.company_id == ctx.company_id,
@@ -563,13 +640,17 @@ def commit_change(ctx: Ctx, inp: ChangePurchaseOrder, key: str) -> Result:
                 quantity=line["quantity"], rate=line["rate"], discount_percent=line["discount_spelling"],
                 amount=line["amount"], account_id=added.account_id, warehouse_id=added.warehouse_id,
                 expected_date=line["expected_date"],
-                dimension_set_id=dimensions.set_for(ctx, added.dimensions)))
-        elif line["line_no"] in touched:
+                dimension_set_id=dimensions.set_for(ctx, added.dimensions), taxes=encoded(line["tax_ids"]),
+                untaxed=line["untaxed"]))
+        elif line["line_no"] in touched or line["line_no"] in newly_kept:
+            held = plan.by_no[line["line_no"]]  # its stored taxes stay when no amount moves
             ctx.conn.execute(ot.purchase_order_line.update().where(
                 ot.purchase_order_line.c.company_id == ctx.company_id,
                 ot.purchase_order_line.c.id == line["row_id"]).values(
                 quantity=line["quantity"], rate=line["rate"], discount_percent=line["discount_spelling"],
-                amount=line["amount"], expected_date=line["expected_date"], description=line["description"]))
+                amount=line["amount"], expected_date=line["expected_date"], description=line["description"],
+                taxes=encoded(line["tax_ids"]) if plan.moved else held["taxes"],
+                untaxed=line["untaxed"] if plan.moved else held["untaxed"]))
     revision = int(order["revision"]) + 1
     ctx.conn.execute(ot.purchase_order.update().where(
         ot.purchase_order.c.company_id == ctx.company_id, ot.purchase_order.c.id == order["id"]).values(

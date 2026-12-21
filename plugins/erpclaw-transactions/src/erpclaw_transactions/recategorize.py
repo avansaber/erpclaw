@@ -231,6 +231,25 @@ def _check_disposals(ctx: Ctx, posting: dict, line_no: int) -> None:
                   f"{'disposal' if one else 'disposals'} of {names} first, then move the line.", "held_by_disposal")
 
 
+def _check_pay_links(ctx: Ctx, posting: dict, line_no: int) -> None:
+    """Refuse while the entry is linked as a payment of a pay run: a move would change what the link says was
+    paid, or what it was paid with. No refusal when the payroll import app is off in these books."""
+    try:
+        runs = call_service(ctx, "transactions", "payroll_import.links_of_posting",
+                            {"posting_id": posting["id"]})["runs"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "payroll_import":
+            raise
+        return
+    if not runs:
+        return
+    names = ", ".join(runs)
+    one = len(runs) == 1
+    raise Refusal(f"Line {line_no} of {display_voucher(ctx, posting)} belongs to a payment linked to pay "
+                  f"{'run' if one else 'runs'} {names}, so it cannot be moved. Take back the "
+                  f"{'link' if one else 'links'} to {names} first, then move the line.", "held_by_pay_run")
+
+
 def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     posting = resolve_posting(ctx, inp.voucher)
     entry, line_no = resolve_line(ctx, posting, inp.voucher, inp.line)
@@ -326,6 +345,7 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     ledger.check_post(ctx, posting["posting_date"], "journal", None, lines)
     # Asked last: any other ground for a refusal is told first, so reversing the disposal does lead to the move.
     _check_disposals(ctx, posting, line_no)
+    _check_pay_links(ctx, posting, line_no)
     rows = [("company", ctx.company_id), ("posting", posting["id"]), ("ledger_entry", entry["id"]),
             ("account", src["id"]), ("account", dst["id"]), ("fiscal_period", period["id"])]
     return RecatPlan(posting, line_no, entry, src, dst, amount, src_side, posting["posting_date"],
@@ -397,6 +417,7 @@ def recategorize_read_set(ctx: Ctx, inp: RecategorizeTransaction) -> list[tuple[
 
 
 def commit_recategorize(ctx: Ctx, inp: RecategorizeTransaction, key: str) -> Result:
+    ledger.lock_chain(ctx)  # before the plan's checks, so no link can be made between them and the move
     plan = plan_recategorize(ctx, inp)
     number = next_journal_entry_number(ctx, plan.when)
     posted = ledger.post(ctx, plan.when, "journal", number, plan.lines,

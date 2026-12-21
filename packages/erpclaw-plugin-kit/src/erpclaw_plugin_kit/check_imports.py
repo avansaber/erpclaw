@@ -35,7 +35,7 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
     "connector_call": "Answer call refusal_for",
     "connector_keys": "given key_test_answer key_test_check_result",
     "contracts": (
-        "Amount ApprovalNeeds CARD_VALUE_MAX Card CardAmount Contract Input Money Preview Result "
+        "Amount ApprovalNeeds CARD_VALUE_MAX Card CardAmount Contract Input Money Preview Result card_has_room "
         "Service ServiceModel Shown WriteContract inline_refs planned_text state_token"
     ),
     "core_contracts": "MetricPeriod NOTHING_POSTED reversal_document say",
@@ -103,8 +103,8 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "restore_customer_receivable settle_customer_receivable"
     ),
     "outbox": (
-        "Attachment OutboundMessage ReadCtx SendOutcome SenderSnapshot enqueue mail_state sender "
-        "slot_available"
+        "Attachment OutboundMessage ReadCtx SendOutcome SenderSnapshot enqueue mail_state never_sent "
+        "not_sent_reason sender slot_available way_to_email"
     ),
     "outcomes": "committed_result",
     "outside": "for_books get_json",

@@ -35,6 +35,7 @@ This app books accounts by hand, your bank included.
 It refuses stock accounts. Receivable and payable accounts need a customer
 or supplier, which its lines cannot give.
 Undo posts a mirror entry. It does not delete the journal entry.
+While the Payroll import app is on, an entry linked as a payment of a pay run cannot be undone. Take the link back first.
 A journal that credits your bank still asks for a card,
 unless your posting limit covers it as a routine entry.
 

@@ -758,6 +758,10 @@ class PaySupplierInput(Input):
     amount: Annotated[Decimal, BeforeValidator(_plain_payment_amount), WithJsonSchema({"type": "string"}),
                       _mark("figure")] = Field(
         description="The amount to pay as exact decimal text, e.g. 100.00.")
+    bills: list[Annotated[str, StringConstraints(min_length=1, max_length=200)]] | None = Field(
+        default=None, max_length=1000,
+        description=("The numbers of the bills to pay, only if bills were named. The oldest of them is paid first. "
+                     "Leave it out to pay the oldest open bills."))
     date: Annotated[dt.date | None, _mark("date", presence="optional")] = Field(
         default=None, description="The payment date, YYYY-MM-DD.")
     pay_from: Annotated[str | None, _mark("account", outgoing=True)] = Field(
@@ -793,7 +797,7 @@ def _supplier_payment_request(ctx: Ctx, inp: PaySupplierInput) -> supplier_payme
         label = f"{bank['number']} {bank['name']}"
         filled.append({"field": "pay_from", "value": label, "why": "read_as", "text": bank["Read_as"]})
     return supplier_payments.PaySupplier(supplier["id"], bank["id"], inp.amount, inp.date or ctx.today,
-                                         tuple(filled), inp.currency, inp.rate)
+                                         tuple(filled), inp.currency, inp.rate, tuple(inp.bills or ()))
 
 
 def preview_pay_supplier(ctx: Ctx, inp: PaySupplierInput) -> Preview:

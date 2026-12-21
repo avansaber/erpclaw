@@ -130,6 +130,7 @@ def test_one_standing_run_beside_a_reversed_one_still_refuses(books):
     _assert_refused(books, NOV)
 
 
+@pytest.mark.postgres_only("more than one company in one books file")
 def test_another_companys_pay_run_does_not_refuse_this_company(books):
     eng = books[0]
     _rent(books, "2026-10-05", "2026-10-06")

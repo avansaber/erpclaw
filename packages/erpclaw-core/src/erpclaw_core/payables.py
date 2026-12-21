@@ -28,6 +28,9 @@ BILL = "supplier_bill"
 # The name of the read service a plugin offers when its credits lower payable items: it takes one item's
 # `payable_id` and answers what its credits took off that item, `amount` and `functional_amount`.
 CREDITS_READ = "payable_credits"
+# The same figures for all of one supplier's open items in one read: it takes `supplier_id` and answers, for each
+# open item its credits took from, `payable_id`, `amount` and `functional_amount`.
+CREDITS_BY_SUPPLIER = "supplier_payable_credits"
 SOURCE_TEXT = ("Only an approved opening position, a delivery still owed or a supplier payment can change what a supplier "
                "is owed in these books. For a wrong supplier amount, pay or reverse against the actual items, or ask "
                "your accountant; do not journal the payable account.")
@@ -68,28 +71,69 @@ def credited(ctx: Ctx, payable_id: str, currency: str) -> tuple[Decimal, Decimal
     books currency): the sum of the `payable_credits` read service of each plugin that declares a payable source
     and whose tables are in these books, on or off. Core reads no plugin's table; the plugin's service does.
     (0, 0) when no plugin offers one. An answer that is not an amount of at least zero is refused."""
-    from . import approval_scope, outside_runs
+    amount, functional = Decimal(0), Decimal(0)
+    for owner, service in _credit_readers(ctx):
+        out = _ask_credits(ctx, owner, service, {"payable_id": payable_id})
+        took, took_functional = _credit_amounts(ctx, out, currency)
+        amount += took
+        functional += took_functional
+    return quantize(amount, currency), quantize(functional, ctx.currency)
+
+
+def credited_items(ctx: Ctx, supplier_id: str, currencies: dict[str, str]) -> dict[str, tuple[Decimal, Decimal]]:
+    """What `credited` gives, for each of one supplier's open items (`currencies`: item id to its currency). A
+    plugin that offers the by-supplier read is asked once; one that offers only the one-item read, once an item."""
+    from .plugins import REGISTRY
+
+    totals = {key: (Decimal(0), Decimal(0)) for key in currencies}
+
+    def add(key: str, out) -> None:
+        took, took_functional = _credit_amounts(ctx, out, currencies[key])
+        totals[key] = (totals[key][0] + took, totals[key][1] + took_functional)
+
+    for owner, service in _credit_readers(ctx):
+        by_supplier = REGISTRY.services.get(f"{owner}.{CREDITS_BY_SUPPLIER}")
+        if by_supplier is not None and by_supplier.effect == "read":
+            for row in _ask_credits(ctx, owner, by_supplier, {"supplier_id": supplier_id}).items:
+                if row.payable_id in totals:
+                    add(row.payable_id, row)
+        else:
+            for key in currencies:
+                add(key, _ask_credits(ctx, owner, service, {"payable_id": key}))
+    return {key: (quantize(took, currencies[key]), quantize(functional, ctx.currency))
+            for key, (took, functional) in totals.items()}
+
+
+def _credit_readers(ctx: Ctx):
+    """Each plugin that declares a payable source, offers the payable credits read and has its tables in these
+    books, with that service."""
     from .plugins import REGISTRY, owed_sources
 
-    amount, functional = Decimal(0), Decimal(0)
     for owner in dict.fromkeys(owner for owner, _ in owed_sources("payable")):
         service = REGISTRY.services.get(f"{owner}.{CREDITS_READ}")
         if service is None or service.effect != "read":
             continue
         if ctx.conn.execute(select(m.plugin_install.c.name).where(m.plugin_install.c.name == owner)).first() is None:
             continue
-        inp = service.input_model.model_validate({"payable_id": payable_id})
-        with approval_scope._service(ctx, "core", owner, "read"), outside_runs.closed():
-            out = service.output_model.model_validate(service.fn(ctx, inp))
-        try:
-            took, took_functional = to_amount(out.amount, currency), to_amount(out.functional_amount, ctx.currency)
-        except MoneyError:
-            raise Refusal("A supplier credit's stored amount is not an amount.", "payment_source") from None
-        if took < 0 or took_functional < 0:
-            raise Refusal("A supplier credit's stored amount is below zero.", "payment_source")
-        amount += took
-        functional += took_functional
-    return quantize(amount, currency), quantize(functional, ctx.currency)
+        yield owner, service
+
+
+def _ask_credits(ctx: Ctx, owner: str, service, asked: dict):
+    from . import approval_scope, outside_runs
+
+    inp = service.input_model.model_validate(asked)
+    with approval_scope._service(ctx, "core", owner, "read"), outside_runs.closed():
+        return service.output_model.model_validate(service.fn(ctx, inp))
+
+
+def _credit_amounts(ctx: Ctx, out, currency: str) -> tuple[Decimal, Decimal]:
+    try:
+        took, took_functional = to_amount(out.amount, currency), to_amount(out.functional_amount, ctx.currency)
+    except MoneyError:
+        raise Refusal("A supplier credit's stored amount is not an amount.", "payment_source") from None
+    if took < 0 or took_functional < 0:
+        raise Refusal("A supplier credit's stored amount is below zero.", "payment_source")
+    return took, took_functional
 
 
 def check_payable_source(ctx: Ctx, voucher_type: str, lines: list, *, preview: bool = False) -> None:

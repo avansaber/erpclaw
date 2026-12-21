@@ -2,8 +2,8 @@
 
 When the browser holds the books session's csrf cookie, the view asks
 ``GET /books/api/due-work`` once and shows the server's text exactly,
-with one Prepare button. No line when the answer holds null, when signed
-out, or on any failure. Prepare posts to ``/books/api/due-work/prepare``
+with one Prepare button, left out when the answer holds ``due`` false.
+No line when the answer holds null, when signed out, or on any failure. Prepare posts to ``/books/api/due-work/prepare``
 with the csrf header through the one books fetch layer, then the books
 inbox opens, where the prepared cards wait under the person's own; the
 text of each kind that was not prepared shows under the button.
@@ -37,7 +37,7 @@ BOOKS_DUE_WORK_LINE = "packages/app/src/session/requests/books-due-work-line.tsx
 BOOKS_DUE_WORK_TEST = "packages/app/src/session/requests/books-due-work.test.ts"
 WELCOME = "packages/app/src/new-session/erpclaw-welcome.tsx"
 
-EXPECTED_BUN_PASS = 14
+EXPECTED_BUN_PASS = 16
 
 
 def _run(argv, **kwargs):
@@ -123,6 +123,7 @@ def test_patched_source_holds_the_due_work_store(patched_tree):
     src = (patched_tree / BOOKS_DUE_WORK).read_text(encoding="utf-8")
     for part in ("export function booksDueWorkLine",
                  "export function booksDueWorkNotices",
+                 "export function booksDueWorkDue",
                  "export function createBooksDueWork",
                  'BOOKS_DUE_WORK_PATH = "/books/api/due-work"',
                  'BOOKS_DUE_WORK_PREPARE_PATH = "/books/api/due-work/prepare"',
@@ -151,7 +152,7 @@ def test_patched_line_draws_text_prepare_and_notices(patched_tree):
                  "erpclaw-due-work-text", "erpclaw-due-work-prepare",
                  "erpclaw-due-work-notices", "erpclaw-due-work-notice",
                  "Prepare", "store.prepare()", "store.notices()",
-                 "store.line()", "store.busy()"):
+                 "store.line()", "store.busy()", "store.due()"):
         assert part in line, part
     # The view draws outside session routes too, so it uses no server SDK.
     assert "useServerSDK" not in line
@@ -179,8 +180,8 @@ def test_bun_line_null_401_failure_prepare_inbox(patched_tree):
     Prepare posts once with the csrf header and opens the inbox; a
     second press while one runs is dropped; the texts of the kinds not
     prepared stay as notices; a failed prepare keeps the line and says
-    so; dispose; and the draw (the text with Prepare, nothing without a
-    line, the notices under the button).
+    so; dispose; and the draw (the text with Prepare, without it when
+    nothing is due, nothing without a line, the notices under the button).
     """
     bun = _resolve_bun()
     src = _resolve_source_dir()

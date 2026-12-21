@@ -8,7 +8,7 @@ import datetime as dt
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
@@ -20,7 +20,7 @@ from erpclaw_core import ledger, outbox
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract, inline_refs,
-                                    planned_text, state_token)
+                                    card_has_room, planned_text, state_token)
 from erpclaw_core.dates import display_day
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.metrics import Metric, MetricResult, MetricRow
@@ -104,8 +104,52 @@ def _opening_label(item: dict, customer: str) -> str:
     return "opening balance " + (item["old_reference"] or f"{customer}, position {item['opening_sequence']}")
 
 
+# Warnings about documents dated after the payment are listed one by one up to this many, then counted.
+LEFT_OUT_LISTED = 20
+# So are the warnings about earlier payments that look like this one.
+REPEATS_LISTED = 20
+
+
+def _oldest_first(plan: s.PaymentPlan) -> list[tuple]:
+    """What the plan settles, in the order the money went to it: (opening balance or not, document, amount)."""
+    rows = [(i["posting_date"], 1, i["number"], i["id"], False, i, amt) for i, amt in plan.allocations]
+    rows += [(i["posting_date"], 0, i["opening_sequence"], i["id"], True, i, amt)
+             for i, amt in plan.opening_allocations]
+    return [row[4:] for row in sorted(rows, key=lambda row: row[:4])]
+
+
+def _first_targets(plan: s.PaymentPlan, targets: list[tuple]) -> s.PaymentPlan:
+    """The plan of a payment of exactly what these oldest documents are still owed."""
+    return replace(plan, allocations=[(doc, amt) for opening, doc, amt in targets if not opening],
+                   opening_allocations=[(doc, amt) for opening, doc, amt in targets if opening],
+                   amount=sum((amt for _, _, amt in targets), Decimal(0)), unallocated=Decimal(0))
+
+
 def preview_payment(ctx: Ctx, inp: RecordPayment) -> Preview:
     plan = _payment_plan(ctx, inp)
+    preview = _payment_preview(ctx, inp, plan)
+    targets = _oldest_first(plan)
+    if len(targets) <= 1 or card_has_room(preview.card.as_dict(), s.ONE_CARD_SPARE_LINES):
+        return preview
+    fits = s.most_on_one_card(
+        len(targets), lambda count: _payment_preview(ctx, inp, _first_targets(plan, targets[:count])))
+    if not fits:
+        return preview  # the card's own limits decide
+    name = plan.customer["name"]
+    first = targets[:fits]
+    step = sum((amt for _, _, amt in first), Decimal(0))
+    labels = [_opening_label(doc, name) if opening else doc["number"] for opening, doc, _ in (first[0], first[-1])]
+    way = f"Record the oldest {fits}: {fmt(step, ctx.currency)}"
+    raise Refusal(
+        f"This payment of {fmt(plan.amount, ctx.currency)} from {name} would settle {len(targets)} invoices, and one "
+        f"payment card can show at most {fits} of them. Nothing was saved. Record the oldest {fits} first: "
+        f"{fmt(step, ctx.currency)} in all, {labels[0]} to {labels[1]}. Then record the remaining "
+        f"{fmt(plan.amount - step, ctx.currency)} as the next payment, oldest first.",
+        "payment_invoices_limit", options=[way],
+        choices=[{"label": way, "ref": {"amount": format(quantize(step, ctx.currency), "f"), "oldest_first": True}}])
+
+
+def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Preview:
     name, sh = plan.customer["name"], Shown(ctx.currency)
     foreign = plan.rate is not None
     pay_ccy = plan.currency or ctx.currency
@@ -215,11 +259,19 @@ def preview_payment(ctx: Ctx, inp: RecordPayment) -> Preview:
         else:
             sh.warning(f"{_money(sh, plan.amount)} is {where}; {_money(sh, plan.unallocated)} stays as credit in "
                        f"{name}'s favour.")
-    for inv in plan.skipped:
-        sh.warning(f"{inv['number']} is dated {inv['posting_date']:%d %b %Y}, after this payment, so it was left out.")
-    for item in plan.skipped_opening:
-        sh.warning(f"{_opening_label(item, name)} is dated {item['posting_date']:%d %b %Y}, after this payment, so it was left out.")
-    for d in plan.duplicates:
+    left_out = len(plan.skipped) + len(plan.skipped_opening)
+    if left_out > LEFT_OUT_LISTED:
+        sh.warning(f"{left_out} invoices and opening balances are dated after this payment, so they were left out.")
+    else:
+        for inv in plan.skipped:
+            sh.warning(f"{inv['number']} is dated {inv['posting_date']:%d %b %Y}, after this payment, so it was left out.")
+        for item in plan.skipped_opening:
+            sh.warning(f"{_opening_label(item, name)} is dated {item['posting_date']:%d %b %Y}, after this payment, so it was left out.")
+    if len(plan.duplicates) > REPEATS_LISTED:
+        latest = plan.duplicates[-1]
+        sh.warning(f"{name} already has {len(plan.duplicates)} payments like this one, by amount or reference, the "
+                   f"latest on {latest['posting_date']:%d %b %Y} ({latest['number']}). Is this a second payment?")
+    for d in plan.duplicates if len(plan.duplicates) <= REPEATS_LISTED else ():
         if foreign:
             dup_amt = to_decimal(d["amount"])
             if d["rate"] is not None:

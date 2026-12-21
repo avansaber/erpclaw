@@ -402,7 +402,7 @@ def test_06d_postgresql_truncate_is_refused(engine):
         assert min(before) > 0
         # The second names every table that references posting, so no foreign key refuses it first.
         for sql in ("TRUNCATE ledger_entry, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation, fa_asset, fa_schedule_line, fa_disposal, fa_disposal_line",
-                    "TRUNCATE posting, ledger_entry, fiscal_year_close, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation, currency_revaluation_run, currency_revaluation_line, mfg_kit_build, mfg_kit_unbuild, mfg_work_order_completion, ll_batch_posting, pay_run, pay_run_line, fa_asset, fa_schedule_line, fa_disposal, fa_disposal_line",
+                    "TRUNCATE posting, ledger_entry, fiscal_year_close, supplier_payable, supplier_payment_allocation, customer_opening_receivable, customer_opening_allocation, currency_revaluation_run, currency_revaluation_line, mfg_kit_build, mfg_kit_unbuild, mfg_work_order_completion, ll_batch_posting, pay_run, pay_run_line, pay_run_payment, fa_asset, fa_schedule_line, fa_disposal, fa_disposal_line",
                     "TRUNCATE posting CASCADE"):
             with pytest.raises(DBAPIError, match="TRUNCATE refused"):
                 with conn.begin():

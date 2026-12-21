@@ -94,6 +94,10 @@ purchase_order_line = Table(
     Column("warehouse_id", String(36), nullable=True),
     Column("expected_date", Date, nullable=False),
     Column("dimension_set_id", String(36), nullable=True),
+    # The ids of the line's tax rates as JSON text, "[]" for none, and the line's amount less the taxes included
+    # in its price; both empty on lines made before they were kept.
+    Column("taxes", Text, nullable=True),
+    Column("untaxed", MoneyText, nullable=True),
     ForeignKeyConstraint(["company_id", "order_id", "currency"],
                          ["purchase_order.company_id", "purchase_order.id", "purchase_order.currency"],
                          name="fk_purchase_order_line_order"),
@@ -111,6 +115,7 @@ purchase_order_line = Table(
     CheckConstraint("discount_percent::numeric >= 0 AND discount_percent::numeric < 100",
                     name="ck_purchase_order_line_discount_percent_range"),
     *_amount("purchase_order_line", "amount", "positive"),
+    *_amount("purchase_order_line", "untaxed", "not_negative"),
 )
 
 purchase_order_revision = Table(

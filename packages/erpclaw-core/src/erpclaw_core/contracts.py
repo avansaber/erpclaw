@@ -111,6 +111,8 @@ CARD_BOOKS_MAX, CARD_BOOK_MAX = 50, 300
 CARD_WARNINGS_MAX, CARD_WARNING_MAX = 50, 300
 CARD_FOOTER_MAX = 500
 CARD_BYTES_MAX = 65_536
+# Bytes kept free for what the engine adds to a preview's card: the company and date lines, the footer and a note.
+CARD_SPARE_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -296,6 +298,15 @@ def check_card_bounds(card: dict) -> None:
             or len(warnings) > CARD_WARNINGS_MAX or any(len(w) > CARD_WARNING_MAX for w in warnings)
             or len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > CARD_BYTES_MAX):
         raise Refusal("That card is too large to show for approval; nothing was proposed.", "card_too_large")
+
+
+def card_has_room(card: dict, spare_lines: int) -> bool:
+    """Whether a card as a preview makes it stays inside the card's bounds with `spare_lines` more lines, one more
+    warning and the strings the engine adds after the preview. A preview that lists one line for each document asks
+    this first, so it can say how many documents one card takes instead of being refused as too large."""
+    size = len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return (len(card["lines"]) + spare_lines <= CARD_LINES_MAX and len(card["books"]) <= CARD_BOOKS_MAX
+            and len(card["warnings"]) < CARD_WARNINGS_MAX and size + CARD_SPARE_BYTES <= CARD_BYTES_MAX)
 
 
 def check_card_amounts(card: dict) -> None:

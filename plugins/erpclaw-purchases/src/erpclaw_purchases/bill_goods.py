@@ -744,14 +744,15 @@ def goods_posting(ctx: Ctx, picks: list[PickedLine], clearings: list[Decimal],
     return GoodsPosting(legs, books, account_ids)
 
 
-def goods_row(sh, pick: PickedLine) -> None:
-    """One goods line card row: the item with its rate and amount, then where it bills."""
+def goods_row(sh, pick: PickedLine, note: str | None = None) -> None:
+    """One goods line card row: the item with its rate and amount, then where it bills, and the line's note."""
     rate_shown = sh.unit_price(pick.rate)
     amount_shown = sh.amount(pick.amount)
     where = f"on {pick.order_number} line {pick.order_line_no}"
     if pick.receipt_number is not None:
         where += f", receipt {pick.receipt_number} line {pick.receipt_line_no}"
-    sh.line(pick.item_name, f"{rate_shown}, {amount_shown} {where}; {pick.verdict}")
+    value = f"{rate_shown}, {amount_shown} {where}; {pick.verdict}"
+    sh.line(pick.item_name, f"{value}, {note}" if note else value)
 
 
 def recompute_orders(ctx: Ctx, order_ids) -> None:

@@ -1,0 +1,504 @@
+"""A tax included in an order's price is never filled into the bill of its goods.
+
+Goods go into stock at the order's price, so a tax claimed out of that price leaves the same amount as a price
+difference. The demo books with a 10% purchase tax included in the price and a stock item. Every write goes through
+the card path, and each posting is read back line by line.
+"""
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+
+from conftest import drop_everything, empty_books
+from erpclaw_core import db, door, setup
+from erpclaw_core import models as m
+from erpclaw_core.common import company_ctx
+from erpclaw_purchases import tables as t
+from erpclaw_purchases.match import read_settings
+from erpclaw_stock import service as stock
+
+SUPPLIER = "Copperline Metals"
+ROD = "Brass Rod"
+
+
+class Books:
+    def __init__(self, engine):
+        self.engine, self.owner = engine, door.person(engine)
+
+    def card(self, action, **fields) -> dict:
+        card = door.act(self.engine, action, fields, self.owner)
+        assert card["kind"] == "card", card
+        return card
+
+    def approve(self, card) -> dict:
+        posted = door.approve(self.engine, card["card_id"], card["digest"], self.owner)
+        assert posted["kind"] == "posted", posted
+        return posted
+
+    def play(self, action, **fields) -> dict:
+        return self.approve(self.card(action, **fields))
+
+    def set_up(self):
+        self.play("add_supplier", name=SUPPLIER)
+        self.play("add_tax_rate", name="INCL10", kind="purchase", rate="10", price_included=True)
+        self.play("add_item", name=ROD, price="11.00", unit="each", kind="stock", valuation_method="fifo")
+
+    def order(self, quantity="10", *taxes) -> str:
+        line = {"item": ROD, "quantity": quantity, "rate": "11.00"}
+        if taxes:
+            line["taxes"] = list(taxes)
+        return self.play("create_purchase_order", supplier=SUPPLIER, delivery_date="2026-11-20",
+                         lines=[line])["data"]["number"]
+
+    def receive(self, number, quantity="10"):
+        out = door.act(self.engine, "receive_purchase_order",
+                       {"order": number, "lines": [{"line": 1, "received": quantity}]}, self.owner)
+        if out["kind"] == "card":
+            out = self.approve(out)
+        assert out["kind"] == "posted", out
+
+    def bill_card(self, number, quantity="10", **more) -> dict:
+        return self.card("record_bill", supplier=SUPPLIER,
+                         lines=[{"item": ROD, "quantity": quantity, "order": number, **more}])
+
+    def bill(self, number, quantity="10", **more) -> dict:
+        card = self.bill_card(number, quantity, **more)
+        self.approve(card)
+        return card
+
+    def posted(self, voucher_type) -> list[tuple[str, str, str]]:
+        """(account, side, amount) of the newest posting of the voucher type."""
+        with self.engine.connect() as conn:
+            posting = conn.execute(select(m.posting.c.id).where(m.posting.c.voucher_type == voucher_type)
+                                   .order_by(m.posting.c.seq.desc()).limit(1)).scalar_one()
+            rows = conn.execute(select(m.account.c.name, m.ledger_entry.c.debit, m.ledger_entry.c.credit).join(
+                m.ledger_entry, m.ledger_entry.c.account_id == m.account.c.id).where(
+                m.ledger_entry.c.posting_id == posting)).all()
+        return sorted((name, "debit", str(debit)) if Decimal(str(debit)) else (name, "credit", str(credit))
+                      for name, debit, credit in rows)
+
+    def balance(self, account) -> Decimal:
+        """Debits less credits on one account."""
+        with self.engine.connect() as conn:
+            rows = conn.execute(select(m.ledger_entry.c.debit, m.ledger_entry.c.credit).join(
+                m.account, m.account.c.id == m.ledger_entry.c.account_id).where(m.account.c.name == account)).all()
+        return sum((Decimal(str(d)) - Decimal(str(c)) for d, c in rows), Decimal(0))
+
+    def on_hand(self) -> tuple[Decimal, Decimal]:
+        with self.engine.connect() as conn:
+            ctx = company_ctx(conn)
+            item = conn.execute(select(m.item.c.id).where(m.item.c.name == ROD)).scalar_one()
+            held = stock.stock_on_hand(ctx, item, None)["warehouses"]
+        return (sum((Decimal(str(w["qty"])) for w in held), Decimal(0)),
+                sum((Decimal(str(w["value"])) for w in held), Decimal(0)))
+
+
+def _rows(card) -> dict[str, str]:
+    return {row["label"]: row["value"] for row in card["rows"]}
+
+
+def _filled(card) -> dict[str, str]:
+    return {p["field"]: p["value"] for p in card.get("filled_in", [])}
+
+
+RECEIVED = "Stock Received Not Billed"
+INPUT = "Tax payable — INCL10"
+VARIANCE = "Purchase Price Variance"
+
+
+@pytest.fixture
+def books(engine, monkeypatch):
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
+    made = Books(engine)
+    made.set_up()
+    return made
+
+
+def _payable(rows) -> str:
+    return next(name for name, side, _ in rows if side == "credit")
+
+
+def _not_filled(number, named="INCL10") -> str:
+    return (f"The order's tax on {number} line 1 ({named}) is not filled in: the price includes tax, and the goods "
+            "go into stock at that price. Should this bill claim it? Then name it for this line; it shows as a price "
+            "difference.")
+
+
+def _goods_first_or_bill_first(books, number, goods_first, **more) -> dict:
+    """The goods received and billed, in either order; the bill's card."""
+    if goods_first:
+        books.receive(number)
+        return books.bill(number, **more)
+    card = books.bill(number, **more)
+    books.receive(number)
+    return card
+
+
+@pytest.mark.parametrize("goods_first", [True, False], ids=["goods-first", "bill-first"])
+def test_an_included_tax_is_not_filled_into_a_goods_bill_and_the_card_asks(books, goods_first):
+    books.play("set_match_tolerances", bill_needs_receipt=False)
+    number = books.order("10", "INCL10")
+    books.play("set_policy_limit", amount="500.00")  # the card is still asked for within the limit
+
+    card = _goods_first_or_bill_first(books, number, goods_first)
+
+    assert card["warnings"] == [_not_filled(number)]
+    assert "lines.0.taxes" not in _filled(card)
+    posted = books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance(INPUT) == 0
+    assert books.on_hand() == (Decimal("10"), Decimal("110.00"))
+
+
+@pytest.mark.parametrize("goods_first", [True, False], ids=["goods-first", "bill-first"])
+def test_an_included_tax_the_owner_names_is_claimed_and_shows_as_a_price_difference(books, goods_first):
+    books.play("set_match_tolerances", bill_needs_receipt=False)
+    number = books.order("10", "INCL10")
+
+    card = _goods_first_or_bill_first(books, number, goods_first, taxes=["INCL10"])
+
+    assert not card.get("warnings") or _not_filled(number) not in card["warnings"]
+    posted = books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (INPUT, "debit", "10.00"),
+                             (VARIANCE, "credit", "10.00"), (_payable(posted), "credit", "110.00")])
+    assert books.balance(RECEIVED) == 0
+
+
+@pytest.mark.parametrize("goods_first", [True, False], ids=["goods-first", "bill-first"])
+def test_an_included_tax_given_a_rate_after_the_order_is_not_filled_into_a_goods_bill(books, monkeypatch, goods_first):
+    books.play("add_tax_rate", name="RED", kind="purchase", rate="0", price_included=True)
+    books.play("set_match_tolerances", bill_needs_receipt=False)
+    number = books.order("10", "RED")
+    if goods_first:
+        books.receive(number)
+    books.play("change_tax_rate", tax="RED", rate="10", start="2026-11-20")
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-25")
+
+    card = books.bill(number)
+    if not goods_first:
+        books.receive(number)
+
+    assert card["warnings"] == [_not_filled(number, "RED")]
+    assert "lines.0.taxes" not in _filled(card)
+    posted = books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance("Tax payable — RED") == 0
+    assert books.on_hand() == (Decimal("10"), Decimal("110.00"))
+
+
+def test_part_deliveries_returns_and_their_bills_leave_nothing_in_received_not_billed(books):
+    number = books.order("10", "INCL10")
+    books.receive(number, "4")
+    books.receive(number, "6")
+    books.play("return_to_supplier", receipt="PRN-2026-00001", lines=[{"line": 1, "quantity": "1"}])
+
+    books.bill(number, "3")
+    books.bill(number, "6")
+
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance(INPUT) == 0
+    assert books.on_hand() == (Decimal("9"), Decimal("99.00"))
+
+
+def test_an_included_tax_put_on_the_order_after_the_goods_is_not_filled_either(books):
+    number = books.order("10")
+    books.receive(number)
+    books.play("change_purchase_order", order=number, lines=[{"line": 1, "taxes": ["INCL10"]}])
+
+    card = books.bill(number)
+
+    assert card["warnings"] == [_not_filled(number)]
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+
+
+@pytest.mark.parametrize("name, how, claimed", [
+    ("VAT10", {"rate": "10"}, "11.00"), ("LEVY2", {"fixed": "2.00"}, "20.00"), ("ZERO0", {"rate": "0"}, "0"),
+    ("ZEROIN", {"rate": "0", "price_included": True}, "0")], ids=["added", "fixed", "zero", "zero-included"])
+def test_added_fixed_and_zero_taxes_are_still_filled_into_a_goods_bill(books, name, how, claimed):
+    books.play("add_tax_rate", name=name, kind="purchase", **how)
+    number = books.order("10", name)
+    books.receive(number)
+
+    card = books.bill(number)
+
+    assert _filled(card)["lines.0.taxes"] == name
+    assert not [words for words in card.get("warnings") or [] if "is not filled in" in words]
+    posted = books.posted("supplier_bill")
+    tax = [(f"Tax payable — {name}", "debit", claimed)] if claimed != "0" else []
+    total = str(Decimal("110.00") + Decimal(claimed))
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), *tax, (_payable(posted), "credit", total)])
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+
+
+def test_an_added_tax_beside_an_included_one_is_not_filled_either(books):
+    books.play("add_tax_rate", name="VAT5", kind="purchase", rate="5")
+    number = books.order("10", "INCL10", "VAT5")
+    books.receive(number)
+
+    card = books.bill(number)
+
+    assert card["warnings"] == [_not_filled(number, "INCL10, VAT5")]
+    assert "lines.0.taxes" not in _filled(card)
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+
+
+def test_a_service_line_takes_every_tax_of_its_order_line(books):
+    books.play("add_tax_rate", name="VAT5", kind="purchase", rate="5")
+    books.play("add_item", name="Survey Hour", price="11.00")
+    number = books.play("create_purchase_order", supplier=SUPPLIER, delivery_date="2026-11-20", lines=[
+        {"item": "Survey Hour", "quantity": "10", "rate": "11.00", "account": "6200",
+         "taxes": ["INCL10", "VAT5"]}])["data"]["number"]
+
+    card = books.card("record_bill", supplier=SUPPLIER,
+                      lines=[{"item": "Survey Hour", "quantity": "10", "order": number}])
+    books.approve(card)
+
+    assert _filled(card)["lines.0.taxes"] == "INCL10, VAT5"
+    posted = books.posted("supplier_bill")
+    assert [(name, amount) for name, side, amount in posted if side == "credit"] == [(_payable(posted), "115.00")]
+    assert (books.balance(INPUT), books.balance("Tax payable — VAT5")) == (Decimal("10.00"), Decimal("5.00"))
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+
+
+@pytest.fixture
+def us_books(monkeypatch):
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
+    eng = empty_books()
+    setup.create_own_books(eng)
+    db.mark_demo(eng, db.EVAL_MARK)
+    made = Books(eng)
+    try:
+        made.play("set_up_company", name="US Co", currency="USD", country="US")
+        made.set_up()
+        yield made
+    finally:
+        drop_everything(eng)
+        eng.dispose()
+
+
+def test_us_books_keep_the_tax_in_the_cost_and_say_the_orders_tax_is_not_used(us_books):
+    number = us_books.order("10", "INCL10")
+    us_books.receive(number)
+    assert us_books.on_hand() == (Decimal("10"), Decimal("110.00"))
+    us_books.play("set_policy_limit", amount="500.00")
+
+    card = us_books.bill(number)
+
+    assert card["warnings"] == [
+        f"The tax on {number} line 1 (INCL10) is in the order's price already, so there is nothing to add: bill "
+        "at the order's rate."]
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
+
+
+def test_us_books_bill_an_order_with_an_added_tax_at_the_untaxed_price_and_say_why(us_books):
+    us_books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
+    number = us_books.play("create_purchase_order", supplier=SUPPLIER, delivery_date="2026-11-20",
+                           lines=[{"item": ROD, "quantity": "10", "rate": "10.00",
+                                   "taxes": ["VAT10"]}])["data"]["number"]
+    us_books.receive(number)
+
+    card = us_books.bill(number)
+
+    assert card["warnings"] == [_us_added(number)]
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "100.00"), (_payable(posted), "credit", "100.00")])
+
+
+def _us_added(number) -> str:
+    return (f"The tax on {number} line 1 (VAT10) is not used: on a US bill sales tax is part of the cost. If the "
+            "supplier charged it, add a second line to this bill: an expense account with the tax as its amount.")
+
+
+def _us_order(books) -> str:
+    books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
+    return books.play("create_purchase_order", supplier=SUPPLIER, delivery_date="2026-11-20",
+                      lines=[{"item": ROD, "quantity": "10", "rate": "10.00", "taxes": ["VAT10"]}])["data"]["number"]
+
+
+def test_us_books_bill_an_added_tax_at_the_price_with_it_after_widening_the_tolerance(us_books):
+    number = _us_order(us_books)
+    us_books.receive(number)
+    assert us_books.on_hand() == (Decimal("10"), Decimal("100.00"))
+
+    us_books.play("set_match_tolerances", price_percent="10")
+    us_books.bill(number, rate="11.00")
+
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "100.00"), (VARIANCE, "debit", "10.00"),
+                             (_payable(posted), "credit", "110.00")])
+    assert us_books.balance(RECEIVED) == 0
+
+
+def test_us_books_bill_an_added_tax_as_a_second_line_of_the_bill(us_books):
+    number = _us_order(us_books)
+    us_books.receive(number)
+
+    us_books.play("record_bill", supplier=SUPPLIER, lines=[
+        {"item": ROD, "quantity": "10", "order": number}, {"account": "Office Supplies", "amount": "10.00"}])
+
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "100.00"), ("Office Supplies", "debit", "10.00"),
+                             (_payable(posted), "credit", "110.00")])
+    assert us_books.balance(RECEIVED) == us_books.balance(VARIANCE) == 0
+    with us_books.engine.connect() as conn:
+        assert read_settings(company_ctx(conn))["price_pct"] == 0
+
+
+def test_us_books_put_an_added_tax_into_the_order_price_before_the_goods_arrive(us_books):
+    number = _us_order(us_books)
+    us_books.play("change_purchase_order", order=number, lines=[{"line": 1, "rate": "11.00", "taxes": []}])
+    us_books.receive(number)
+    assert us_books.on_hand() == (Decimal("10"), Decimal("110.00"))
+
+    us_books.bill(number)
+
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
+
+
+def _us_in_price(number, named="INCL10") -> str:
+    return (f"The tax on {number} line 1 ({named}) is in the order's price already, so there is nothing to add: "
+            "bill at the order's rate.")
+
+
+def _us_received(books, *taxes) -> str:
+    number = books.order("10", *taxes)
+    books.receive(number)
+    return number
+
+
+def test_us_books_say_an_included_tax_is_in_the_price_after_it_is_switched_off(us_books):
+    number = _us_received(us_books, "INCL10")
+    us_books.play("change_tax_rate", tax="INCL10", active=False)
+    us_books.play("set_policy_limit", amount="500.00")
+
+    card = us_books.bill(number)
+
+    assert card["warnings"] == [_us_in_price(number)]
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
+
+
+def test_us_books_say_only_the_added_tax_goes_on_a_second_line(us_books):
+    us_books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
+    number = _us_received(us_books, "INCL10", "VAT10")
+
+    card = us_books.bill_card(number)
+
+    assert card["warnings"] == [
+        f"The tax on {number} line 1 (INCL10, VAT10) is not used on a US bill. Part of it is in the order's price "
+        "already. If the supplier charged the rest, add only that as a second line: an expense account with it as "
+        "its amount."]
+
+
+def test_us_books_say_they_cannot_tell_whether_a_switched_off_pair_adds_tax(us_books):
+    us_books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
+    number = _us_received(us_books, "INCL10", "VAT10")
+    us_books.play("change_tax_rate", tax="INCL10", active=False)
+
+    card = us_books.bill_card(number)
+
+    assert card["warnings"] == [
+        f"The tax on {number} line 1 (INCL10, VAT10) is not used on a US bill. The books cannot tell if any of it "
+        "was added on top of the order's price. Only a tax added on top goes on a second line, on an expense "
+        "account."]
+
+
+@pytest.mark.parametrize("taxes, off, said", [
+    (["VAT10"], False, "If charged, put it in the order line's price, with no tax, before goods arrive."),
+    (["INCL10", "VAT10"], False, "Part is in the price. Put the rest, if charged, in the order price before goods "
+                                 "arrive."),
+    (["INCL10", "VAT10"], True, "The books cannot tell if any was added. If so, put it in the order price before "
+                                "goods arrive.")], ids=["added", "both", "cannot-tell"])
+def test_us_books_that_bill_only_from_orders_are_not_sent_to_a_second_line(us_books, taxes, off, said):
+    us_books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
+    number = _us_received(us_books, *taxes)
+    if off:
+        us_books.play("change_tax_rate", tax="INCL10", active=False)
+    us_books.play("set_match_tolerances", bill_needs_order=True)
+
+    card = us_books.bill_card(number)
+
+    assert card["warnings"] == [
+        f"The tax on {number} line 1 ({', '.join(taxes)}) is not used on a US bill. These books bill only from "
+        f"orders, so no second line. {said}"]
+    refused = door.act(us_books.engine, "record_bill", {"supplier": SUPPLIER, "lines": [
+        {"item": ROD, "quantity": "10", "order": number}, {"account": "Office Supplies", "amount": "10.00"}]},
+        us_books.owner)
+    assert refused["kind"] != "card" and "these books bill only from purchase orders" in refused["text"], refused
+
+
+def _stored_notes(books) -> list:
+    with books.engine.connect() as conn:
+        return conn.execute(select(t.purchase_bill_line.c.note)).scalars().all()
+
+
+@pytest.mark.parametrize("taxes", [["INCL10"], []], ids=["order-tax", "no-order-tax"])
+def test_a_goods_line_keeps_its_note(books, taxes):
+    number = books.order("4", *taxes)
+    books.receive(number, "4")
+
+    card = books.bill(number, "4", note="for the Miller roof job")
+
+    assert _rows(card)[ROD].endswith(", for the Miller roof job")
+    assert _stored_notes(books) == ["for the Miller roof job"]
+
+
+def test_a_warning_about_the_orders_tax_does_not_become_the_note(us_books):
+    number = us_books.order("4", "INCL10")
+    us_books.receive(number, "4")
+    us_books.play("set_policy_limit", amount="500.00")
+
+    card = us_books.bill(number, "4", note="for the Miller roof job")
+
+    assert card["warnings"] and _rows(card)[ROD].endswith(", for the Miller roof job")
+    assert _stored_notes(books=us_books) == ["for the Miller roof job"]
+
+
+@pytest.mark.parametrize("action", ["record_bill", "change_purchase_order"])
+def test_a_kept_tax_with_the_tax_app_off_is_refused_with_the_way_on(books, action):
+    books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
+    number = books.order("10", "VAT10")
+    books.receive(number, "5")
+    books.play("switch_off_plugin", plugin="tax")
+    fields = {"supplier": SUPPLIER, "lines": [{"item": ROD, "quantity": "5", "order": number}]} \
+        if action == "record_bill" else {"order": number, "lines": [{"line": 1, "quantity": "12"}]}
+
+    out = door.act(books.engine, action, fields, books.owner)
+
+    assert out["kind"] != "card", out
+    assert (f"{number} line 1 has the tax VAT10, and the Tax app is switched off. Switch the Tax app on, or say "
+            "the line has no tax.") in out["text"]
+    fields["lines"][0]["taxes"] = []
+    books.play(action, **fields)
+
+
+def test_goods_with_a_tax_in_the_price_are_billed_with_the_tax_app_off(books):
+    number = books.order("10", "INCL10")
+    books.receive(number)
+    books.play("switch_off_plugin", plugin="tax")
+
+    card = books.bill(number)
+
+    assert card["warnings"] == [_not_filled(number)]
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+
+
+@pytest.mark.parametrize("country", ["included", "us", "us-orders-only"])
+def test_the_warning_fits_a_card_with_five_of_the_longest_tax_names(request, country):
+    books = request.getfixturevalue("books" if country == "included" else "us_books")
+    names = [f"{n} " + "long name " * 5 + "of a tax" for n in range(1, 6)]
+    for name in names:
+        books.play("add_tax_rate", name=name, kind="purchase", rate="1", price_included=True)
+    number = books.order("10", *names)
+    books.receive(number)
+    if country == "us-orders-only":
+        books.play("set_match_tolerances", bill_needs_order=True)
+
+    card = books.bill(number)
+
+    named = f"({names[0]} and 4 more)"
+    assert len(card["warnings"]) == 1 and named in card["warnings"][0], card["warnings"]
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0

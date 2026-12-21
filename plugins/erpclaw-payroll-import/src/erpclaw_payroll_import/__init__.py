@@ -4,11 +4,14 @@ from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, PostingType
 from erpclaw_core.plugins import Plugin
 
 from .contracts import CONTRACTS
-from .numbers import SERVICES
+from .numbers import SERVICES as NUMBER_SERVICES
+from .services import SERVICES as LINK_SERVICES
 from .tables import TABLES
 
+SERVICES = [*NUMBER_SERVICES, *LINK_SERVICES]
+
 MANIFEST = Manifest(
-    name="payroll_import", version="0.0.1", publisher=PUBLISHER, distribution="erpclaw-payroll-import",
+    name="payroll_import", version="0.0.2", publisher=PUBLISHER, distribution="erpclaw-payroll-import",
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0040", depends={}, conflicts=[],
     owned_tables=[table.name for table in TABLES],
@@ -19,8 +22,9 @@ MANIFEST = Manifest(
                                               undo_action="reverse_pay_run")},
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     services=[ServiceDecl(name=service.name, effect=service.effect) for service in SERVICES],
-    approval_amounts=["import_pay_run", "reverse_pay_run"],
-    rights={"reverse_pay_run": "reverse"},
+    approval_amounts=["import_pay_run", "reverse_pay_run", "link_pay_run_payment",
+                      "unlink_pay_run_payment"],
+    rights={"reverse_pay_run": "reverse", "unlink_pay_run_payment": "reverse"},
     plugin_contract="plugin/6", tier="optional", series=["PR"],
     name_columns=["pay_map.provider", "pay_run.provider"],
     uses=["move_in.read_csv?", "chart.insert_accounts?", "budgets.spend_left?", "budgets.check_spend?"],
@@ -33,6 +37,8 @@ MANIFEST = Manifest(
         "list_pay_runs": ToolPlace(area="payroll_import", place=40),
         "get_pay_run": ToolPlace(area="payroll_import", place=50),
         "reverse_pay_run": ToolPlace(area="payroll_import", place=60),
+        "link_pay_run_payment": ToolPlace(area="payroll_import", place=70),
+        "unlink_pay_run_payment": ToolPlace(area="payroll_import", place=80),
     },
 )
 PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=CONTRACTS, services=SERVICES)

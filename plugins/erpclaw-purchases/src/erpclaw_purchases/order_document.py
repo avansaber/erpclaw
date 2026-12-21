@@ -8,8 +8,8 @@ rendered before the send, so it carries no mark.
 
 The document shows a title by state, the priced lines and the payment
 terms line; the money block shows subtotal and total, with no
-paid and no due (the order keeps only its tax total, so no per-rate tax
-rows show). The hub's branding gives the company block.
+paid, no due and no tax rows (the order's lines keep their taxes, and no
+per-rate figures are stored). The hub's branding gives the company block.
 """
 from __future__ import annotations
 
@@ -101,7 +101,7 @@ def order_model(ctx: Ctx, order: dict) -> dict:
                      "email": supplier["email"], "city": supplier["city"]}],
         "references": references, "currency_line": False, "lines": lines,
         "money": {"subtotal": canonical(order["untaxed"], currency),
-                  # The order keeps only its tax total: no per-rate rows are stored, so none show.
+                  # The lines keep their taxes, but no per-rate figures are stored, so no tax rows show.
                   "taxes": [],
                   "tax_currency": currency, "total": canonical(order["total"], currency)},
         "closing": True,
