@@ -100,6 +100,31 @@ def test_bill_warning_and_replay(spend_books):
     assert warnings(books) == [row]
 
 
+def test_due_work_counts_spends_not_warning_rows(spend_books):
+    """One spend over two budgets is one spend, while the list keeps a line for each budget."""
+    from erpclaw_core.plugins import REGISTRY
+
+    books = spend_books
+    numbers = [budget(books, account=account)["number"] for account in ("6100", "6200")]
+    both = act(books, "record_journal", date=DAY, lines=[
+        {"account": "6100", "debit": "600.00"}, {"account": "6200", "debit": "600.00"},
+        {"account": "1100", "credit": "1200.00"}])
+    assert len(budget_rows(both)) == 2
+    approve(books, both)
+
+    def due():
+        with books.connect() as conn:
+            svc = REGISTRY.services["budgets.due_work"]
+            return svc.fn(company_ctx(conn), svc.input_model())
+
+    assert sorted(row["budget"] for row in warnings(books)) == sorted(numbers)
+    assert due() == {"count": 1, "summary": "1 spend went over its budget."}
+    approve(books, act(books, "record_expense", account="6100", amount="10.00", date=DAY))
+    assert due() == {"count": 2, "summary": "2 spends went over their budgets."}
+    listed = act(books, "list_budget_warnings")
+    assert len(listed["data"]["rows"]) == len(listed["text"].splitlines()) == 3
+
+
 def test_stop_credits_and_competing_cards(spend_books, monkeypatch):
     """3, 4, 5, 7. A stop leaves no business writes; credits and reversals remain available."""
     books = spend_books
@@ -303,6 +328,10 @@ def test_a_disposal_warns_on_its_depreciation_and_its_loss(base_books):
     approve(base_books, card)
     assert sorted((r["budget"], r["amount_over"]) for r in warnings(base_books)) == sorted([
         (depreciation, "50.00"), (depreciation, "50.00"), (depreciation, "22.26"), (loss, "2367.74")])
+    from erpclaw_core.plugins import REGISTRY
+    with base_books.connect() as conn:
+        svc = REGISTRY.services["budgets.due_work"]
+        assert svc.fn(company_ctx(conn), svc.input_model()) == {"count": 1, "summary": "1 spend went over its budget."}
 
 
 def test_with_reports_off_a_covered_spend_is_refused(spend_books):

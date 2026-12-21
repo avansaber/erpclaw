@@ -63,14 +63,14 @@ def _moved(ctx, table, as_of):
     return moved, credited
 
 
-def _costs_in_books(ctx, as_of):
-    """The assets whose cost posting was dated, and not yet reversed, on `as_of`."""
+def _costs(ctx, as_of):
+    """Per asset, the date of its cost posting, and the date that posting was reversed when by `as_of`."""
     cost, mirror = m.posting.alias("cost"), m.posting.alias("mirror")
-    query = (select(asset.c.id)
+    query = (select(asset.c.id, cost.c.posting_date.label("posted_on"), mirror.c.posting_date.label("reversed_on"))
              .join(cost, and_(cost.c.company_id == asset.c.company_id, cost.c.id == asset.c.source_posting_id))
              .outerjoin(mirror, and_(mirror.c.reverses_posting_id == cost.c.id, mirror.c.posting_date <= as_of))
-             .where(asset.c.company_id == ctx.company_id, cost.c.posting_date <= as_of, mirror.c.id.is_(None)))
-    return set(ctx.conn.scalars(query))
+             .where(asset.c.company_id == ctx.company_id))
+    return {row.id: row for row in ctx.conn.execute(query)}
 
 
 def _disposed_on(ctx, as_of):
@@ -101,7 +101,7 @@ def build_register(ctx: Ctx, inp) -> Result:
     cats = {r["id"]: r for r in ctx.conn.execute(select(category).where(
         category.c.company_id == ctx.company_id)).mappings()}
     gone = _disposed_on(ctx, as_of)
-    in_books = _costs_in_books(ctx, as_of)
+    costs = _costs(ctx, as_of)
     depreciated, depreciation_credits = _moved(ctx, line, as_of)
     disposed, _ = _moved(ctx, disposal, as_of)
     rows, words = [], []
@@ -130,7 +130,9 @@ def build_register(ctx: Ctx, inp) -> Result:
         accumulated = -sum((depreciated.get((row["id"], a), Decimal(0)) for a in accumulated_in), Decimal(0))
         disposal_date = gone.get(row["id"])
         status = "removed" if removed else "disposed" if disposal_date else "registered"
-        held = cost if holds and row["id"] in in_books else Decimal(0)
+        booked = costs[row["id"]]
+        in_books = booked.posted_on <= as_of and booked.reversed_on is None
+        held = cost if holds and in_books else Decimal(0)
         # Another asset holds the cost, and this one's own depreciation stands: only that is left to show.
         elsewhere = status == "registered" and not holds
         if elsewhere:
@@ -139,15 +141,23 @@ def build_register(ctx: Ctx, inp) -> Result:
         data = dict(asset=row["number"], name=row["name"], category=cat["name"],
                     cost=canonical(cost, ctx.currency), accumulated=canonical(accumulated, ctx.currency),
                     book_value=canonical(book, ctx.currency), status=status,
-                    disposal_date=disposal_date.isoformat() if disposal_date else None)
+                    disposal_date=disposal_date.isoformat() if disposal_date else None,
+                    cost_in_books=in_books, cost_posted_on=booked.posted_on.isoformat(),
+                    cost_reversed_on=booked.reversed_on.isoformat() if booked.reversed_on else None)
         rows.append(data)
         shown_cost = sh.amount(data["cost"], "row", f"{row['number']} cost")
         shown_accum = sh.amount(data["accumulated"], "row", f"{row['number']} accumulated depreciation")
         shown_book = sh.amount(data["book_value"], "row", f"{row['number']} book value")
+        why = ""
+        if not in_books and not removed:  # a removed asset has no claim on the cost left to explain
+            event = (f"was reversed on {booked.reversed_on}" if booked.reversed_on
+                     else f"is posted on {booked.posted_on}")
+            why = f" Its cost is not in the books on this date: {row['source_document']} {event}."
+        elif elsewhere:
+            why = f" Its cost is counted at {holder['number']} on this date."
         words.append(f"{row['number']} {row['name']} ({cat['name']}, {status}): "
                      f"cost {shown_cost}, accumulated depreciation {shown_accum}, "
-                     f"book value {shown_book} {ctx.currency}."
-                     + (f" Its cost is counted at {holder['number']} on this date." if elsewhere else ""))
+                     f"book value {shown_book} {ctx.currency}.{why}")
         shown_accounts |= accumulated_in | {cost_account}
         cost_accounts.add(cost_account)
         accum_accounts |= accumulated_in

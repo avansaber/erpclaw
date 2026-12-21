@@ -1,4 +1,4 @@
-"""The bill cancellation card checks the original posting for registered costs."""
+"""The reads other apps ask before they undo a document that the asset register counts, and the app's own reads."""
 from datetime import date
 
 from sqlalchemy import func, select
@@ -34,6 +34,27 @@ def assets_of_bill(ctx: Ctx, inp: BillIn) -> dict:
 
 
 SERVICE = Service("assets_of_bill", "read", BillIn, AssetNumbers, assets_of_bill)
+
+
+class PostingIn(ServiceModel):
+    posting_id: str
+
+
+class PostingDisposals(ServiceModel):
+    proceeds: list[str]
+    cost: list[str]
+
+
+def disposals_of_posting(ctx: Ctx, inp: PostingIn) -> dict:
+    """The assets whose standing disposal counts a line of the posting as the proceeds of the sale, and those
+    whose cost the posting is."""
+    def numbers(condition):
+        return list(ctx.conn.execute(select(asset.c.number).join(disposal, disposal.c.asset_id == asset.c.id).where(
+            asset.c.company_id == ctx.company_id, disposal.c.company_id == ctx.company_id,
+            disposal.c.status == "active", condition).order_by(asset.c.number)).scalars())
+
+    return {"proceeds": numbers(disposal.c.proceeds_posting_id == inp.posting_id),
+            "cost": numbers(asset.c.source_posting_id == inp.posting_id)}
 
 
 class DueDate(ServiceModel):
@@ -91,6 +112,7 @@ def voucher_numbers(ctx, inp):
     return {"numbers": numbers}
 
 
-SERVICES = [SERVICE, Service("due_lines", "read", DueDate, DueLines, due_lines),
+SERVICES = [SERVICE, Service("disposals_of_posting", "read", PostingIn, PostingDisposals, disposals_of_posting),
+            Service("due_lines", "read", DueDate, DueLines, due_lines),
             Service("due_work", "read", DueDate, DueWorkOut, due_work),
             Service("voucher_numbers", "read", VoucherNumbersIn, VoucherNumbersOut, voucher_numbers)]

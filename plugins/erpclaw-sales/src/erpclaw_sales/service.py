@@ -1642,6 +1642,25 @@ def netting_final(ctx: Ctx, deposit_id: str) -> dict | None:
     return dict(row) if row is not None else None
 
 
+def refuse_if_counted(ctx: Ctx, number: str, posting_id: str) -> None:
+    """The refusal while a disposal that still stands counts a line of the invoice as the proceeds of a sale:
+    cancelling would take that income away a second time. It names the assets and the way out, reversing the
+    disposal first; none when the fixed assets app is off in these books."""
+    try:
+        counted = call_service(ctx, "sales", "fixed_assets.disposals_of_posting",
+                               {"posting_id": posting_id})["proceeds"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return
+    if counted:
+        names = ", ".join(counted)
+        sale, back = ((f"asset {names}", "disposal") if len(counted) == 1
+                      else (f"assets {names}", "disposals"))
+        raise Refusal(f"{number} is counted as the proceeds of the sale of {sale}, so it cannot be cancelled. "
+                      f"Reverse the {back} of {names} first, then cancel the invoice.", "held_by_disposal")
+
+
 def plan_cancel(ctx: Ctx, inv: dict, when: date) -> Reversal:
     if inv["status"] == "cancelled":
         raise Refusal(f"{inv['number']} is already cancelled.", "already_cancelled")
@@ -1673,6 +1692,7 @@ def plan_cancel(ctx: Ctx, inv: dict, when: date) -> Reversal:
         return Reversal(inv, when, None, [])
     _check_date(ctx, when)
     original = ledger.posting_for_voucher(ctx, "sales_invoice", inv["id"])
+    refuse_if_counted(ctx, inv["number"], original["id"])
     mirror = ledger.check_reverse(ctx, original["id"], when)
     from . import stock_sales
 
