@@ -57,8 +57,10 @@ def _as_the_last_release_wrote_them(books) -> None:
             m.posting_chain_head.c.company_id == posting["company_id"]).values(
             last_seq=before["seq"], last_hash=before["hash"]))
         conn.execute(text(f"DROP TABLE {SETTLEMENT}"))
+        # the last release had no tax left out on a receipt line: an old line holds nothing there
+        conn.execute(text("UPDATE purchase_receipt_line SET tax_left_out = NULL"))
         conn.execute(text("UPDATE alembic_version SET version_num = 'purchases_0011' "
-                          "WHERE version_num = 'purchases_0012'"))
+                          "WHERE version_num = 'purchases_0013'"))
         conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == "purchases")
                      .values(artifact_digest="0" * 20))
 
@@ -86,6 +88,7 @@ def test_old_file_books_are_updated_and_an_old_cent_closes_at_the_next_event(eng
     with books.connect() as conn:
         assert SETTLEMENT in inspect(conn).get_table_names()
         assert conn.execute(select(ot.purchase_line_settlement)).all() == []
+        assert conn.execute(select(ot.purchase_receipt_line.c.tax_left_out)).scalars().all() == [None]
     differ = changed(old, picture(books))
     # Only the update's own record changes: the purchases install row, and the audit rows it adds.
     assert set(differ) <= {"plugin_install", "audit_log"}, differ

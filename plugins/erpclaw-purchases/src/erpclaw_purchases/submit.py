@@ -301,7 +301,9 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
                               "so it can't be submitted.", "lines_differ")
         stored = [dict(lines[n], line_no=lines[n].get("line_no") or n + 1) for n in goods_idx]
         picks = bill_goods.recheck_all(ctx, stored, bill_currency)
-        clearings, after = bill_goods.clear_lines(ctx, picks, bill_currency)
+        clearings, after = bill_goods.clear_lines(
+            ctx, picks, bill_currency, [tuple(item["name"] for item in line_taxes[n]) for n in goods_idx],
+            bill["bill_date"])
         closings = tuple(line_balance.planned(ctx, bill["bill_date"], after, rows))
         goods_bases = [bases[n][0] for n in goods_idx]
         goods_post = bill_goods.goods_posting(ctx, picks, clearings, goods_bases)

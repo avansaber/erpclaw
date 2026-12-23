@@ -49,6 +49,7 @@ class ReceiveLineIn(ServiceModel):
     scan: str | None = None
     first_serial: str | None = None
     serial_count: str | None = None
+    value: str | None = None  # a stated value of the line: above zero and not above the quantity times the rate
 
 
 class ReceiveInput(ServiceModel):

@@ -110,7 +110,7 @@ def _walk(books, seed) -> Counter:
     price = rnd.choice(PRICES)
     taxes = ("INCL10",) if rnd.random() < 0.3 else ()
     number = books.order("40", price, *taxes)
-    rate = Decimal(price)
+    rate = Decimal(price) / (Decimal("1.1") if taxes else 1)  # goods come in without the tax in their price
     receipts: list[str] = []
     bills: list[str] = []
     for _ in range(15):

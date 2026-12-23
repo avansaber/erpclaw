@@ -54,8 +54,9 @@ def test_old_books_get_the_closing_table_and_the_next_event_closes(engine, runti
         _play(books, "record_bill", supplier=SUPPLIER, lines=[{"item": ROD, "quantity": "1", "order": number}])
     with books.begin() as conn:
         conn.execute(text("DROP TABLE purchase_line_settlement"))
+        conn.execute(text("ALTER TABLE purchase_receipt_line DROP COLUMN tax_left_out"))
         conn.execute(text("UPDATE alembic_version SET version_num = 'purchases_0011' "
-                          "WHERE version_num = 'purchases_0012'"))
+                          "WHERE version_num = 'purchases_0013'"))
         conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == "purchases")
                      .values(artifact_digest="0" * 20))
     before = _counts(books)
@@ -64,6 +65,7 @@ def test_old_books_get_the_closing_table_and_the_next_event_closes(engine, runti
 
     with books.connect() as conn:
         assert "purchase_line_settlement" in inspect(conn).get_table_names()
+        assert "tax_left_out" in {c["name"] for c in inspect(conn).get_columns("purchase_receipt_line")}
         assert conn.execute(select(ot.purchase_line_settlement)).all() == []
     assert _counts(books) == before
     _play(books, "receive_purchase_order", order=number, lines=[{"line": 1, "received": "3"}])

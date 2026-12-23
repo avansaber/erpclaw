@@ -138,20 +138,26 @@ def _goods_first_or_bill_first(books, number, goods_first, **more) -> dict:
     return card
 
 
+def _claims(amount="10.00", named="INCL10") -> str:
+    return f"The price includes {named}. The goods came in without it, so this bill claims {amount}."
+
+
 @pytest.mark.parametrize("goods_first", [True, False], ids=["goods-first", "bill-first"])
-def test_an_included_tax_is_not_filled_into_a_goods_bill_and_the_card_asks(books, goods_first):
+def test_an_included_tax_is_filled_into_a_goods_bill_whose_goods_came_in_without_it(books, goods_first):
     books.play("set_match_tolerances", bill_needs_receipt=False)
     number = books.order("10", "INCL10")
     books.play("set_policy_limit", amount="500.00")  # the card is still asked for within the limit
 
     card = _goods_first_or_bill_first(books, number, goods_first)
 
-    assert card["warnings"] == [_not_filled(number)]
-    assert "lines.0.taxes" not in _filled(card)
+    assert (card.get("warnings") or []) == ([_claims()] if goods_first else [])
+    assert _filled(card)["lines.0.taxes"] == "INCL10"
     posted = books.posted("supplier_bill")
-    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
-    assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance(INPUT) == 0
-    assert books.on_hand() == (Decimal("10"), Decimal("110.00"))
+    assert posted == sorted([(RECEIVED, "debit", "100.00"), (INPUT, "debit", "10.00"),
+                             (_payable(posted), "credit", "110.00")])
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.balance(INPUT) == Decimal("10.00")
+    assert books.on_hand() == (Decimal("10"), Decimal("100.00"))
 
 
 @pytest.mark.parametrize("goods_first", [True, False], ids=["goods-first", "bill-first"])
@@ -163,24 +169,22 @@ def test_an_included_tax_the_owner_names_is_claimed_and_shows_as_a_price_differe
 
     assert not card.get("warnings") or _not_filled(number) not in card["warnings"]
     posted = books.posted("supplier_bill")
-    assert posted == sorted([(RECEIVED, "debit", "110.00"), (INPUT, "debit", "10.00"),
-                             (VARIANCE, "credit", "10.00"), (_payable(posted), "credit", "110.00")])
-    assert books.balance(RECEIVED) == 0
+    assert posted == sorted([(RECEIVED, "debit", "100.00"), (INPUT, "debit", "10.00"),
+                             (_payable(posted), "credit", "110.00")])
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.on_hand() == (Decimal("10"), Decimal("100.00"))
 
 
-@pytest.mark.parametrize("goods_first", [True, False], ids=["goods-first", "bill-first"])
-def test_an_included_tax_given_a_rate_after_the_order_is_not_filled_into_a_goods_bill(books, monkeypatch, goods_first):
+def test_an_included_tax_given_a_rate_after_goods_that_came_in_at_0_percent_is_not_filled_into_their_bill(
+        books, monkeypatch):
     books.play("add_tax_rate", name="RED", kind="purchase", rate="0", price_included=True)
     books.play("set_match_tolerances", bill_needs_receipt=False)
     number = books.order("10", "RED")
-    if goods_first:
-        books.receive(number)
+    books.receive(number)
     books.play("change_tax_rate", tax="RED", rate="10", start="2026-11-20")
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-25")
 
     card = books.bill(number)
-    if not goods_first:
-        books.receive(number)
 
     assert card["warnings"] == [_not_filled(number, "RED")]
     assert "lines.0.taxes" not in _filled(card)
@@ -188,6 +192,45 @@ def test_an_included_tax_given_a_rate_after_the_order_is_not_filled_into_a_goods
     assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
     assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance("Tax payable — RED") == 0
     assert books.on_hand() == (Decimal("10"), Decimal("110.00"))
+
+
+def test_a_bill_first_on_a_day_its_tax_has_a_rate_claims_it_though_the_order_had_0_percent(books, monkeypatch):
+    books.play("add_tax_rate", name="RED", kind="purchase", rate="0", price_included=True)
+    books.play("set_match_tolerances", bill_needs_receipt=False)
+    number = books.order("10", "RED")
+    books.play("change_tax_rate", tax="RED", rate="10", start="2026-11-20")
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-25")
+
+    card = books.bill(number)
+    books.receive(number)
+
+    assert not card.get("warnings")
+    assert _filled(card)["lines.0.taxes"] == "RED"
+    posted = books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "100.00"), ("Tax payable — RED", "debit", "10.00"),
+                             (_payable(posted), "credit", "110.00")])
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.balance("Tax payable — RED") == Decimal("10.00")
+    assert books.balance(_payable(posted)) == -Decimal("110.00")
+    assert books.on_hand() == (Decimal("10"), Decimal("100.00"))
+
+
+def test_goods_and_bill_on_a_day_the_tax_has_a_rate_leave_it_out_and_claim_it_though_the_order_had_0_percent(
+        books, monkeypatch):
+    books.play("add_tax_rate", name="RED", kind="purchase", rate="0", price_included=True)
+    number = books.order("10", "RED")
+    books.play("change_tax_rate", tax="RED", rate="10", start="2026-11-20")
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-25")
+
+    books.receive(number)
+    card = books.bill(number)
+
+    assert _not_filled(number, "RED") not in (card.get("warnings") or [])
+    assert card["warnings"] == [_claims(named="RED")]
+    assert _filled(card)["lines.0.taxes"] == "RED"
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.balance("Tax payable — RED") == Decimal("10.00")
+    assert books.on_hand() == (Decimal("10"), Decimal("100.00"))
 
 
 def test_part_deliveries_returns_and_their_bills_leave_nothing_in_received_not_billed(books):
@@ -199,8 +242,9 @@ def test_part_deliveries_returns_and_their_bills_leave_nothing_in_received_not_b
     books.bill(number, "3")
     books.bill(number, "6")
 
-    assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance(INPUT) == 0
-    assert books.on_hand() == (Decimal("9"), Decimal("99.00"))
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.balance(INPUT) == Decimal("9.00")
+    assert books.on_hand() == (Decimal("9"), Decimal("90.00"))
 
 
 def test_an_included_tax_put_on_the_order_after_the_goods_is_not_filled_either(books):
@@ -233,16 +277,19 @@ def test_added_fixed_and_zero_taxes_are_still_filled_into_a_goods_bill(books, na
     assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
 
 
-def test_an_added_tax_beside_an_included_one_is_not_filled_either(books):
+def test_an_added_tax_beside_an_included_one_is_filled_with_it(books):
     books.play("add_tax_rate", name="VAT5", kind="purchase", rate="5")
     number = books.order("10", "INCL10", "VAT5")
     books.receive(number)
 
     card = books.bill(number)
 
-    assert card["warnings"] == [_not_filled(number, "INCL10, VAT5")]
-    assert "lines.0.taxes" not in _filled(card)
+    assert card["warnings"] == [_claims(named="INCL10, VAT5")]
+    assert _filled(card)["lines.0.taxes"] == "INCL10, VAT5"
     assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.balance(INPUT) == Decimal("10.00")
+    assert books.balance("Tax payable — VAT5") == Decimal("5.00")
+    assert books.on_hand() == (Decimal("10"), Decimal("100.00"))
 
 
 def test_a_service_line_takes_every_tax_of_its_order_line(books):
@@ -487,15 +534,45 @@ def test_a_kept_tax_with_the_tax_app_off_is_refused_with_the_way_on(books, actio
     books.play(action, **fields)
 
 
-def test_goods_with_a_tax_in_the_price_are_billed_with_the_tax_app_off(books):
+@pytest.mark.parametrize("way_on", ["app-on-again", "no-tax"])
+def test_goods_that_came_in_without_the_tax_are_not_billed_without_it_while_the_tax_app_is_off(books, way_on):
     number = books.order("10", "INCL10")
     books.receive(number)
     books.play("switch_off_plugin", plugin="tax")
 
+    out = door.act(books.engine, "record_bill", {"supplier": SUPPLIER, "lines": [
+        {"item": ROD, "quantity": "10", "order": number}]}, books.owner)
+
+    assert out["kind"] != "card", out
+    assert (f"{number} line 1 has the tax INCL10, and the Tax app is switched off. Switch the Tax app on, or say "
+            "the line has no tax.") in out["text"]
+    assert out["code"] == "order_tax_app_off", out
+    if way_on == "app-on-again":
+        books.play("switch_on_plugin", plugin="tax")
+        card = books.bill(number)
+        assert _filled(card)["lines.0.taxes"] == "INCL10"
+        assert (books.balance(RECEIVED), books.balance(VARIANCE)) == (0, 0)
+        assert books.balance(INPUT) == Decimal("10.00")
+    else:
+        card = books.bill(number, taxes=[])
+        assert card["warnings"] == [
+            "The goods came in without the tax in their price (10.00). This bill does not claim it, so 10.00 goes "
+            "to Purchase Price Variance as a cost."]
+        assert (books.balance(RECEIVED), books.balance(VARIANCE)) == (0, Decimal("10.00"))
+        assert books.balance(INPUT) == 0
+    assert books.on_hand() == (Decimal("10"), Decimal("100.00"))
+
+
+def test_goods_received_while_the_tax_app_is_off_keep_the_full_price_and_their_bill_asks_as_before(books):
+    number = books.order("10", "INCL10")
+    books.play("switch_off_plugin", plugin="tax")
+    books.receive(number)
+
     card = books.bill(number)
 
     assert card["warnings"] == [_not_filled(number)]
-    assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+    assert books.balance(RECEIVED) == books.balance(VARIANCE) == books.balance(INPUT) == 0
+    assert books.on_hand() == (Decimal("10"), Decimal("110.00"))
 
 
 @pytest.mark.parametrize("country", ["included", "us", "us-orders-only"])
@@ -511,7 +588,7 @@ def test_the_warning_fits_a_card_with_five_of_the_longest_tax_names(request, cou
 
     card = books.bill(number)
 
-    named = f"({names[0]} and 4 more)"
+    named = f"{names[0]} and 4 more" if country == "included" else f"({names[0]} and 4 more)"
     assert len(card["warnings"]) == 1 and named in card["warnings"][0], card["warnings"]
     assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
 
