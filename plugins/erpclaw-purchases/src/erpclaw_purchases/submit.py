@@ -24,7 +24,7 @@ from erpclaw_core.db import Runtime
 from erpclaw_core.money import fmt, quantize, to_amount, to_decimal
 from erpclaw_core.plugins import call_service
 
-from . import bill_goods, bills
+from . import bill_goods, bills, line_balance
 from . import credits
 from . import tables as t
 from .bill_tax import input_tax_lines
@@ -217,6 +217,7 @@ class SubmitPlan:
     goods_clearings: tuple = ()  # per line: what the goods line clears, or None for a plain line
     goods_books: tuple = ()
     credit_takes: tuple = ()  # what the supplier's open credits give this bill, oldest first
+    closings: tuple = ()  # the closing amounts of the order lines this bill brings to all billed
 
 
 def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
@@ -285,6 +286,7 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
     goods_books: tuple = ()
     goods_legs: list = []
     takes: tuple = ()
+    closings: tuple = ()
     goods_idx = [n for n, ln in enumerate(lines)
                  if ln.get("item_id") is not None or ln.get("order_line_id") is not None]
     if goods_idx:
@@ -299,7 +301,8 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
                               "so it can't be submitted.", "lines_differ")
         stored = [dict(lines[n], line_no=lines[n].get("line_no") or n + 1) for n in goods_idx]
         picks = bill_goods.recheck_all(ctx, stored, bill_currency)
-        clearings = bill_goods.clear_picks(ctx, picks, bill_currency)
+        clearings, after = bill_goods.clear_lines(ctx, picks, bill_currency)
+        closings = tuple(line_balance.planned(ctx, bill["bill_date"], after, rows))
         goods_bases = [bases[n][0] for n in goods_idx]
         goods_post = bill_goods.goods_posting(ctx, picks, clearings, goods_bases)
         goods_legs = goods_post.legs
@@ -364,7 +367,7 @@ def _submit_plan(ctx: Ctx, bill: dict, lines: list[dict]) -> SubmitPlan:
     return SubmitPlan(bill, supplier, period, payable, planned, total, owed_after, posting, sorted(rows),
                       bill_currency, rate, rate_spelling, functional_total, exchange,
                       line_taxes if taxed else (), by_tax, untaxed, tuple(tax_functionals), bases, tags,
-                      tuple(goods), tuple(goods_clearings), goods_books, takes)
+                      tuple(goods), tuple(goods_clearings), goods_books, takes, closings)
 
 
 def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
@@ -473,6 +476,7 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
                     sh.book(f"{plan.exchange['name']} ({plan.exchange['number']}) +{sh.amount(remainder)}")
                 else:
                     sh.book(f"{plan.exchange['name']} ({plan.exchange['number']}) +{sh.amount(-remainder)}")
+    line_balance.show(sh, list(plan.closings), ctx.currency)
     budget = bills._budget_preview(ctx, bill["bill_date"], plan.posting)
     for row in budget["rows"]:
         sh.line("Budget left", row["text"])
@@ -540,6 +544,8 @@ def submit_draft(ctx: Ctx, bill_id: str, operation_key: str | None) -> dict:
         status="submitted", submit_operation_key=operation_key))
     if res.rowcount != 1:
         raise Refusal("That bill changed while it was being submitted; try again.", "conflict")
+    line_balance.settle(ctx, [pick.order_line_id for pick in plan.goods if pick is not None],
+                        bills.VOUCHER, bill["id"], bill["bill_date"])
     # After the bill is submitted: an order's progress counts submitted bills only.
     bill_goods.recompute_orders(ctx, [pick.order_id for pick in plan.goods if pick is not None])
     audit(ctx, "submit_bill", "purchase_bill", bill["id"],

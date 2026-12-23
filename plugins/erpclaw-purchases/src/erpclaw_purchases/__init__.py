@@ -29,7 +29,7 @@ _BASE_CONTRACTS = [bills.CONTRACT, submit.CONTRACT, queries.CONTRACT,
 _BASE_SERVICES = [numbers.SERVICE, *make_bill.SERVICES]
 _BASE_REPORTS: list = []
 _BASE_USES = ["budgets.spend_left?", "budgets.check_spend?", "currency.lookup_rate?", "currency.convert?", "tax.compute?", "tax.store?",
-              "tax.remove_unposted?", "tax.stored_lines?", "tax.rates_by_id?", "tax.choices_on?",
+              "tax.remove_unposted?", "tax.stored_lines?", "tax.stored_lines_batch?", "tax.rates_by_id?", "tax.choices_on?",
               "fixed_assets.assets_of_bill?", "stock.receipt_of_voucher?", "stock.landed_costs_of_bill?", "transactions.move_journals?"]
 _BASE_AREAS = [AreaDecl(key="purchases", words="suppliers, their bills, expenses and payments to suppliers",
                         place=60)]

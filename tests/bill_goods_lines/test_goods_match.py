@@ -146,34 +146,3 @@ def test_verdict_words():
         "within the tolerance: billed 6 of 6 received")
     assert matchbox.verdict(billed_after=D("2"), base=D("10"), received=False) == (
         "within the tolerance: billed 2 of 10 ordered")
-
-
-def test_clearing_splits_rounding_across_bills():
-    first = bill_goods.clearing_for(receipt_value=D("10.00"), accepted=D("3"), returned=D("0"),
-                                    returns_value=D("0"), billed_before=D("0"), this_qty=D("1"),
-                                    cleared_before=D("0"), currency="USD")
-    second = bill_goods.clearing_for(receipt_value=D("10.00"), accepted=D("3"), returned=D("0"),
-                                     returns_value=D("0"), billed_before=D("1"), this_qty=D("1"),
-                                     cleared_before=first, currency="USD")
-    third = bill_goods.clearing_for(receipt_value=D("10.00"), accepted=D("3"), returned=D("0"),
-                                    returns_value=D("0"), billed_before=D("2"), this_qty=D("1"),
-                                    cleared_before=first + second, currency="USD")
-    assert (first, second, third) == (D("3.33"), D("3.34"), D("3.33"))
-    assert first + second + third == D("10.00")
-
-
-def test_clearing_snaps_to_what_is_left_and_goes_on_past_it():
-    at_net = bill_goods.clearing_for(receipt_value=D("180.00"), accepted=D("6"), returned=D("2"),
-                                     returns_value=D("60.00"), billed_before=D("3"), this_qty=D("1"),
-                                     cleared_before=D("90.00"), currency="USD")
-    assert at_net == D("30.00")
-    past_net = bill_goods.clearing_for(receipt_value=D("180.00"), accepted=D("6"), returned=D("2"),
-                                       returns_value=D("60.00"), billed_before=D("4"), this_qty=D("2"),
-                                       cleared_before=D("120.00"), currency="USD")
-    assert past_net == D("60.00")
-
-
-def test_clearing_without_accepted_clears_nothing():
-    assert bill_goods.clearing_for(receipt_value=D("0"), accepted=D("0"), returned=D("0"),
-                                   returns_value=D("0"), billed_before=D("0"), this_qty=D("1"),
-                                   cleared_before=D("0"), currency="USD") == D("0.00")

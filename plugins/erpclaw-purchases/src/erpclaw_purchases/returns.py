@@ -31,6 +31,7 @@ from erpclaw_core.plugins import call_service
 
 from .order_tables import (purchase_order, purchase_order_line, purchase_receipt, purchase_receipt_line,
                            purchase_return, purchase_return_line)
+from . import line_balance
 from .progress import lock_order, recompute_status
 from .receipt_reads import _money, _names, _show, find_purchase_receipt
 from .tables import purchase_bill, purchase_bill_line
@@ -117,6 +118,7 @@ class ReturnPlan:
     posting: list
     accounts: dict[str, dict]
     read_set: list[tuple[str, str]]
+    closings: tuple = ()  # the closing amounts of the order lines this return brings to all billed
 
 
 def _parse_qty(raw: object, where: str) -> Decimal:
@@ -436,8 +438,20 @@ def plan_return(ctx: Ctx, request: ReturnRequest, *, lock: bool = False) -> Retu
     read_set.update(("account", a) for a in inventory)
     read_set.update(("purchase_bill_line", b["id"]) for b in bill_rows)
     read_set.update(("purchase_bill", bid) for bid in billed_bill_ids)
+    closings = tuple(line_balance.planned(ctx, request.when, _after_return(ctx, by_id, planned), read_set))
     return ReturnPlan(request, receipt, order, supplier, planned, total, billed, posting, accounts,
-                      sorted(read_set))
+                      sorted(read_set), closings)
+
+
+def _after_return(ctx: Ctx, by_id: dict, planned: list) -> dict:
+    """The rows of each order line the return touches, with the return's units and values taken off."""
+    back: dict[str, tuple] = {}
+    for item in planned:
+        lid = item.asked.receipt_line["id"]
+        qty, value = back.get(lid, (_ZERO, _ZERO))
+        back[lid] = (qty + item.asked.qty, value + item.receipt_cost)
+    after = line_balance.read(ctx, [by_id[lid]["order_line_id"] for lid in back])
+    return {key: line_balance.changed(rows, returned=back) for key, rows in after.items()}
 
 
 def _preview_card(ctx: Ctx, plan: ReturnPlan) -> Preview:
@@ -462,6 +476,7 @@ def _preview_card(ctx: Ctx, plan: ReturnPlan) -> Preview:
     for item in plan.lines:
         for row in item.card_rows:
             sh.line(row["label"], row["value"])
+    line_balance.show(sh, list(plan.closings), ctx.currency)
     if plan.billed:
         sh.line("Supplier credit", "The supplier credit is a second card.")
     for line in plan.posting:
@@ -533,6 +548,8 @@ def commit(ctx: Ctx, inp: ReturnToSupplierInput, key: str) -> Result:
             quantity=item.asked.qty, value=to_decimal(out["receipt_cost"]), cost=to_decimal(out["cost"]),
             reason=item.asked.reason, stock_entry_id=out["entry_id"]))
     ledger.post(ctx, request.when, VOUCHER, rid, posting)
+    line_balance.settle(ctx, [item.asked.receipt_line["order_line_id"] for item in plan.lines], VOUCHER, rid,
+                        request.when)
     recompute_status(ctx, order)
     audit(ctx, "return_to_supplier", "purchase_return", rid,
           detail={"number": number, "receipt": plan.receipt["number"], "total": str(receipt_total)})

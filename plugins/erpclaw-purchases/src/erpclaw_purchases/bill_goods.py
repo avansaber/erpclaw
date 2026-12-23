@@ -4,8 +4,8 @@ A bill line is either the plain form (an account with an amount, posted as
 today) or the goods form (an item with a quantity, billed against a purchase
 order and, for stock, a goods receipt). Code picks the order line and the
 receipt line the person did not name, checks the match tolerances, clears
-the received not billed account at the receipt value, and posts any price
-gap to the price variance account. Amounts here are before tax.
+the received not billed account by the rule of the line balance, and posts
+any price gap to the price variance account. Amounts here are before tax.
 """
 from __future__ import annotations
 
@@ -19,8 +19,9 @@ from erpclaw_core import ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.db import metadata
-from erpclaw_core.money import fmt_rate, quantize, share_of, to_decimal
+from erpclaw_core.money import fmt_rate, quantize, to_decimal
 
+from . import line_balance
 from . import match as matchbox
 from . import order_tables as ot
 from . import tables as t
@@ -120,22 +121,6 @@ def _credit_qty(ctx: Ctx, column: str, line_id: str) -> Decimal:
                 if row[0] is not None), Decimal(0))
 
 
-def _credit_cleared(ctx: Ctx, receipt_line_id: str) -> Decimal:
-    """What supplier credits cleared back on one receipt line."""
-    lines = metadata.tables[CREDIT_LINE_TABLE]
-    bill_line = t.purchase_bill_line
-    query = select(lines.c.clearing).select_from(lines).join(
-        bill_line, (bill_line.c.company_id == lines.c.company_id)
-        & (bill_line.c.id == lines.c.bill_line_id)).where(
-        lines.c.company_id == ctx.company_id,
-        bill_line.c.receipt_line_id == receipt_line_id)
-    total = Decimal(0)
-    for row in ctx.conn.execute(query).all():
-        if row[0] is not None:
-            total += to_decimal(row[0])
-    return total
-
-
 def _bill_qty(ctx: Ctx, column: str, line_id: str) -> Decimal:
     """What submitted bills billed on one order line or receipt line."""
     query = select(t.purchase_bill_line.c.quantity).select_from(t.purchase_bill_line).join(
@@ -151,25 +136,6 @@ def _bill_qty(ctx: Ctx, column: str, line_id: str) -> Decimal:
 def billed_on_order_line(ctx: Ctx, order_line_id: str) -> Decimal:
     """Net billed quantity on one order line: submitted bills less credits."""
     return _bill_qty(ctx, "order_line_id", order_line_id) - _credit_qty(ctx, "order_line_id", order_line_id)
-
-
-def billed_on_receipt_line(ctx: Ctx, receipt_line_id: str) -> Decimal:
-    """Net billed quantity on one receipt line: submitted bills less credits."""
-    return _bill_qty(ctx, "receipt_line_id", receipt_line_id) - _credit_qty(ctx, "receipt_line_id",
-                                                                            receipt_line_id)
-
-
-def cleared_on_receipt_line(ctx: Ctx, receipt_line_id: str) -> Decimal:
-    """Net cleared money on one receipt line: submitted bills less credits."""
-    query = select(t.purchase_bill_line.c.cleared).select_from(t.purchase_bill_line).join(
-        t.purchase_bill, (t.purchase_bill.c.company_id == t.purchase_bill_line.c.company_id)
-        & (t.purchase_bill.c.id == t.purchase_bill_line.c.bill_id)).where(
-        t.purchase_bill_line.c.company_id == ctx.company_id,
-        t.purchase_bill_line.c.receipt_line_id == receipt_line_id,
-        t.purchase_bill.c.status == "submitted")
-    total = sum((to_decimal(row[0]) for row in ctx.conn.execute(query).all()
-                 if row[0] is not None), Decimal(0))
-    return total - _credit_cleared(ctx, receipt_line_id)
 
 
 def _orders(ctx: Ctx, supplier_id: str | None = None):
@@ -358,34 +324,6 @@ def pick_receipt_line(ctx: Ctx, *, line_no: int, order_line: dict, said: str | N
     return chosen, pairs
 
 
-def clearing_for(*, receipt_value: Decimal, accepted: Decimal, returned: Decimal,
-                 returns_value: Decimal, billed_before: Decimal, this_qty: Decimal,
-                 cleared_before: Decimal, currency: str) -> Decimal:
-    """What one stock line clears on its receipt line.
-
-    After x units billed in all, the cleared total is the cumulative share
-    of the receipt value; the line clears that total less what earlier
-    bills cleared. When x reaches what is net received, the line clears
-    exactly what is left; beyond that it goes on at value over accepted.
-    """
-    value = to_decimal(receipt_value)
-    whole = to_decimal(accepted)
-    net = to_decimal(accepted) - to_decimal(returned)
-    if net < 0:
-        net = Decimal(0)
-    taken_back = to_decimal(returns_value)
-    before = to_decimal(cleared_before)
-    x = to_decimal(billed_before) + to_decimal(this_qty)
-    if whole <= 0:
-        return quantize(Decimal(0), currency)
-    if x == net:
-        return (value - taken_back) - before
-    if x > net:
-        extra = share_of(value, x - net, whole, Decimal(0), currency)
-        return (value - taken_back) + to_decimal(extra) - before
-    return to_decimal(share_of(value, x, whole, before, currency))
-
-
 @dataclass(frozen=True)
 class PickedLine:
     """One goods line resolved: what it bills, at what rate, with what verdict."""
@@ -417,6 +355,7 @@ class PickedLine:
     billed_after: Decimal = Decimal(0)
     tags: tuple = ()
     verdict: str = ""
+    own_rate: Decimal | None = None
 
 
 def tags_for_set(ctx: Ctx, set_id: str | None) -> dict:
@@ -498,7 +437,8 @@ def _prelim(ctx: Ctx, *, line_no: int, item_id: str, item_name: str, quantity: D
         receipt_value=receipt_value,
         accepted=accepted,
         returned=returned,
-        tags=line_tags(ctx, order_line, dimensions_sent))
+        tags=line_tags(ctx, order_line, dimensions_sent),
+        own_rate=matchbox.own_rate(order_line))
     return pick, pairs
 
 
@@ -526,16 +466,10 @@ def _check_all(ctx: Ctx, picks: list[PickedLine], settings: dict, currency: str)
         matchbox.check_quantity(item=pick.item_name, order=pick.order_number,
                                 ordered=pick.ordered_qty, received=base, billed_before=before,
                                 this_bill=bill_qty, pct=settings["qty_pct"])
-        if pick.receipt_line_id is not None:
-            line_totals = receipt_line_totals(ctx, pick.receipt_line_id)
-            price_base = to_decimal(line_totals["rate"])
-            word = "received at" if to_decimal(line_totals["accepted"]) > 0 else "ordered at"
-        else:
-            price_base = net_rate({"amount": pick.ordered_amount, "quantity": pick.ordered_qty})
-            word = "ordered at"
+        price_base = net_rate({"amount": pick.ordered_amount, "quantity": pick.ordered_qty})
         matchbox.check_price(item=pick.item_name, order=pick.order_number, bill_rate=pick.rate,
                              base_rate=price_base, pct=settings["price_pct"], currency=currency,
-                             base_word=word)
+                             quantity=pick.quantity, own=pick.own_rate)
         out.append(replace(pick, billed_before=before, bill_qty=bill_qty, billed_after=after,
                            verdict=matchbox.verdict(billed_after=after, base=base,
                                                     received=received_word)))
@@ -630,50 +564,29 @@ def recheck_all(ctx: Ctx, stored: list[dict], currency: str) -> list[PickedLine]
             receipt_value=receipt_value,
             accepted=accepted,
             returned=returned,
-            tags=tags))
+            tags=tags, own_rate=matchbox.own_rate(order_line) if order_line else None))
     return _check_all(ctx, prelims, settings, currency)
 
 
-def _returns_value(ctx: Ctx, receipt_line: dict, currency: str) -> Decimal:
-    """What returns took back on one receipt line: the 2300 part of its return lines."""
-    table = metadata.tables["purchase_return_line"]
-    return_table = metadata.tables["purchase_return"]
-    query = select(table.c.value).select_from(table).join(
-        return_table, (return_table.c.company_id == table.c.company_id)
-        & (return_table.c.id == table.c.return_id)).where(
-        table.c.company_id == ctx.company_id,
-        table.c.receipt_line_id == receipt_line["id"])
-    return sum((to_decimal(row[0]) for row in ctx.conn.execute(query).all()
-                if row[0] is not None), Decimal(0))
+def clear_lines(ctx: Ctx, picks: list[PickedLine], currency: str) -> tuple[list[Decimal], dict]:
+    """What each pick clears, in bill order, and the rows of each order line after the bill.
 
-
-def clear_picks(ctx: Ctx, picks: list[PickedLine], currency: str) -> list[Decimal]:
-    """What each pick clears, in bill order, sharing one receipt line cumulative total."""
+    The rule is the line balance's: two lines of one bill on one order line see each other, as each one is added
+    to the rows before the next one clears.
+    """
+    after = line_balance.read(ctx, [pick.order_line_id for pick in picks if not pick.service])
     out: list[Decimal] = []
-    billed_running: dict[str, Decimal] = {}
-    cleared_running: dict[str, Decimal] = {}
     for pick in picks:
         if pick.service:
             out.append(quantize(Decimal(0), currency))
             continue
-        if pick.receipt_line_id is None:
-            rate = net_rate({"amount": pick.ordered_amount, "quantity": pick.ordered_qty})
-            out.append(quantize(pick.quantity * to_decimal(rate), currency))
-            continue
-        key = pick.receipt_line_id
-        billed_before = billed_on_receipt_line(ctx, key) + billed_running.get(key, Decimal(0))
-        cleared_before = cleared_on_receipt_line(ctx, key) + cleared_running.get(key, Decimal(0))
-        receipt_line = {"id": key, "value": pick.receipt_value, "accepted": pick.accepted,
-                        "returned": pick.returned}
-        clearing = clearing_for(
-            receipt_value=pick.receipt_value, accepted=pick.accepted, returned=pick.returned,
-            returns_value=_returns_value(ctx, receipt_line, currency),
-            billed_before=billed_before, this_qty=pick.quantity, cleared_before=cleared_before,
-            currency=currency)
-        billed_running[key] = billed_running.get(key, Decimal(0)) + pick.quantity
-        cleared_running[key] = cleared_running.get(key, Decimal(0)) + clearing
-        out.append(clearing)
-    return out
+        rows = after.get(pick.order_line_id, line_balance.LineRows())
+        rate = net_rate({"amount": pick.ordered_amount, "quantity": pick.ordered_qty})
+        cleared = line_balance.clears(rows, pick.receipt_line_id, pick.quantity, rate, currency)
+        after[pick.order_line_id] = line_balance.changed(
+            rows, bills=(line_balance.BillRow(pick.receipt_line_id, pick.quantity, cleared),))
+        out.append(cleared)
+    return out, after
 
 
 @dataclass

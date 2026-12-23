@@ -157,27 +157,52 @@ def line_taxes(ctx: Ctx, order: dict, lines: list[dict]) -> dict[int, LineTax]:
     return out
 
 
-def adds_tax(ctx: Ctx, order: dict, line: dict, kept: LineTax) -> bool | None:
-    """Whether a line's taxes add money on top of its price; None when the books cannot tell. Where the taxes
-    cannot be worked out, the order's stored figures answer: nothing is added on an order whose total is its
-    lines' amounts, and an order whose amount before tax is that sum has no tax in any price."""
+def zero_tax_names(ctx: Ctx, order: dict, line: dict, kept: LineTax) -> LineTax:
+    """The taxes the card named for an older order line whose taxes all came out 0% on the order's day, where
+    `line_taxes` holds none because the order's tax total is 0. Only the words of a US bill read this: what a
+    bill takes from the order line is still decided by `line_taxes`. The line itself when it is not such a line,
+    or when the card does not give its taxes."""
+    if line["taxes"] is not None or kept.names != [] or to_decimal(order["tax"]) != 0:
+        return kept
+    made = _from_card(ctx, order, pg.order_lines(ctx, order["id"])).get(int(line["line_no"]))
+    return made if made is not None and made.names else kept
+
+
+def tax_kinds(ctx: Ctx, order: dict, line: dict, kept: LineTax) -> tuple[bool, bool] | None:
+    """Whether a line's taxes are in its price and whether any is added on top of it, as (in the price, on top);
+    None when the books cannot tell. A line with stored tax ids asks each tax row, so a tax whose rate was set
+    after the order, or that is switched off now, is told by its mark and not by its amount. An older line is
+    worked out tax by tax on the order's day: a tax that changes the amount before tax is in the price, one
+    that adds an amount is on top, and one that does neither (a rate of 0%) or is refused cannot be told. One
+    tax that cannot be told makes the whole line so."""
     from .orders import OrderTaxLine, compute_order_tax
 
+    if kept.names is None:
+        return None
+    in_price = on_top = False
+    if line["taxes"] is not None:
+        ids = json.loads(line["taxes"])
+        rows = call_service(ctx, "purchases", "tax.rates_by_id", {"rate_ids": sorted(set(ids))})["rows"]
+        marks = {row["id"]: bool(row["price_included"]) for row in rows}
+        if not ids or any(tax_id not in marks for tax_id in ids):
+            return None
+        for tax_id in ids:
+            in_price, on_top = in_price or marks[tax_id], on_top or not marks[tax_id]
+        return in_price, on_top
     amount = to_decimal(line["amount"])
-    if kept.names is not None:
+    for name in kept.names:
         try:
-            taxed = compute_order_tax(
-                ctx, [OrderTaxLine(amount, to_decimal(line["quantity"]), tuple(kept.names))],
-                order["order_date"], order["currency"])
-            return taxed.untaxed + taxed.tax_total != amount
+            taxed = compute_order_tax(ctx, [OrderTaxLine(amount, to_decimal(line["quantity"]), (name,))],
+                                      order["order_date"], order["currency"])
         except Refusal:
-            pass
-    amounts = sum((to_decimal(row["amount"]) for row in pg.order_lines(ctx, order["id"])), Decimal(0))
-    if to_decimal(order["total"]) == amounts:
-        return False
-    if to_decimal(order["untaxed"]) == amounts or (kept.names is not None and not kept.holds_tax(amount)):
-        return True
-    return None
+            return None
+        if taxed.untaxed != amount:
+            in_price = True
+        elif taxed.tax_total != 0:
+            on_top = True
+        else:
+            return None
+    return in_price, on_top
 
 
 def of_order_line(ctx: Ctx, order_line_id: str) -> tuple[dict, dict, LineTax]:

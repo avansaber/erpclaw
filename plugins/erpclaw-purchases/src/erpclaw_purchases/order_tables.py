@@ -7,7 +7,8 @@ amounts are `MoneyText` at the currency's scale; numbers are unique per
 company. The branch's triggers keep each document's rule: an order's
 fixed columns never change and its follow dates are set once, a receipt
 moves only from open to cancelled, and the credit and return rows are
-never changed once written.
+never changed once written. The closing rows of an order line are only
+ever added: a cancel adds an opposite row, it never changes one.
 """
 from sqlalchemy import (Boolean, CheckConstraint, Column, Date, DateTime, ForeignKey, ForeignKeyConstraint, Integer,
                         String, Table, Text, UniqueConstraint)
@@ -322,9 +323,30 @@ purchase_match_settings = Table(
                     name="ck_purchase_match_settings_price_percent_range"),
 )
 
+purchase_line_settlement = Table(
+    "purchase_line_settlement", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("order_line_id", String(36), nullable=False),
+    Column("source_type", String(40), nullable=False),
+    Column("source_id", String(36), nullable=False),
+    Column("amount", MoneyText, nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("posting_date", Date, nullable=False),
+    Column("reverses_id", String(36), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    ForeignKeyConstraint(["company_id", "order_line_id"],
+                         ["purchase_order_line.company_id", "purchase_order_line.id"],
+                         name="fk_purchase_line_settlement_order_line"),
+    UniqueConstraint("company_id", "id", name="uq_purchase_line_settlement_company_id"),
+    UniqueConstraint("reverses_id", name="uq_purchase_line_settlement_reverses"),
+    CheckConstraint(scale_check("amount", "currency"), name="ck_purchase_line_settlement_amount_scale"),
+    CheckConstraint("amount ~ '[1-9]'", name="ck_purchase_line_settlement_amount_not_zero"),
+)
+
 TABLES = (purchase_order, purchase_order_line, purchase_order_revision, purchase_receipt, purchase_receipt_line,
           purchase_return, purchase_return_line, supplier_credit, supplier_credit_line,
-          supplier_credit_allocation, purchase_match_settings)
+          supplier_credit_allocation, purchase_match_settings, purchase_line_settlement)
 
 # Rebind the module's own tables through an import: the runtime-role
 # scanner resolves imported names, not module-level assignments, so the

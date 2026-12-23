@@ -255,7 +255,7 @@ class StoreTaxIn(ServiceModel):
 class StoreLineIn(ServiceModel):
     line_no: int = Field(ge=1)
     line_id: str
-    owner_type: Literal["sales_invoice_line", "sales_credit_note_line", "bill_line"]
+    owner_type: Literal["sales_invoice_line", "sales_credit_note_line", "bill_line", "supplier_credit_line"]
     taxes: list[StoreTaxIn] = Field(default_factory=list)
 
 

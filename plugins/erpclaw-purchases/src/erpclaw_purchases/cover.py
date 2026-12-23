@@ -199,7 +199,7 @@ def _plan(ctx: Ctx, inp: CoverBillWithOrder) -> CoverPlan:
         base_rate = progress.net_rate(order_line)
         matchbox.check_price(item=_item_name(ctx, order_line["item_id"]), order=order["number"],
                              bill_rate=rate, base_rate=base_rate, pct=settings["price_pct"],
-                             currency=bill_currency, base_word="ordered at")
+                             currency=bill_currency, quantity=qty, own=matchbox.own_rate(order_line))
         after = before + totals[key]
         resolved.append(CoverLine(
             bill_line_no=sent.bill_line, bill_line_id=line["id"],

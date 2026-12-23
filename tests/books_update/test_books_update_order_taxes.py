@@ -71,8 +71,9 @@ def test_books_of_the_last_release_are_updated_then_received_and_billed_to_the_e
     with books.begin() as conn:
         conn.execute(recurring_line.update().values(taxes=json.dumps(["vat10"])))
         conn.execute(text("ALTER TABLE purchase_order_line DROP COLUMN taxes, DROP COLUMN untaxed"))
+        conn.execute(text("DROP TABLE purchase_line_settlement"))
         conn.execute(text("UPDATE alembic_version SET version_num = 'purchases_0010' "
-                          "WHERE version_num = 'purchases_0011'"))
+                          "WHERE version_num = 'purchases_0012'"))
         conn.execute(m.plugin_install.update().where(m.plugin_install.c.name == "purchases")
                      .values(artifact_digest="0" * 20))
 

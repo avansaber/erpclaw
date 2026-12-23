@@ -6,6 +6,13 @@ not billed part is round(K x c / b) of the line's clearing K; each credit takes 
 so when c reaches b the line's posting is reversed exactly. The rest of a goods line's share is its own price gap,
 reversed on the price variance account; a covered line's share goes back to its expense account.
 
+A bill with tax gives back a share of each tax row it stored, of its base and of its amount, by the same rule and
+each one alone, against what earlier credits stored below zero for that row: the tax is never worked out again.
+The credit stores its shares as tax rows of its own (voucher `supplier_credit`, one row for each tax and credit
+line, below zero) and credits each tax's own account; a share below zero (three or more taxes in one price can
+store one) debits it. A tax in the price is inside the line's share, so the price gap and an expense share are the
+line's share less those taxes; a tax on top is added to the total. The Tax app must be on to store the rows.
+
 The total lowers what the supplier is owed: first on the bill it names (held or not: a credit is not a payment),
 then on the supplier's other open items, oldest first, held ones left out. Whatever no item takes stays open as the
 supplier's credit, and the supplier's next bills take it first, through `takes_for` and `apply_takes`.
@@ -36,8 +43,9 @@ from erpclaw_core.declarations import PostingType, ToolPlace
 from erpclaw_core.money import canonical, fmt_qty, quantize, share_of, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.payable_tables import supplier_payable
+from erpclaw_core.plugins import call_service, is_enabled
 
-from . import bill_goods, submit
+from . import bill_goods, line_balance, submit
 from . import order_tables as ot
 from . import tables as t
 
@@ -79,6 +87,17 @@ class RecordSupplierCreditInput(ContractInput):
 
 
 @dataclass
+class TaxShare:
+    """One tax row of a bill line and the share of it that a credit line gives back, base and amount."""
+    tax_rate_id: str
+    name: str
+    included: bool
+    account_id: str
+    base: Decimal
+    amount: Decimal
+
+
+@dataclass
 class CreditPart:
     """One credited line: the bill line, how many units, the money it takes back and where that goes."""
     bill_line: dict
@@ -90,6 +109,17 @@ class CreditPart:
     expense: dict | None  # a covered line's expense account
     tags: dict | None  # the bill line's tags, kind name to value name
     shared: bool  # the item sits on more than one line of the bill
+    taxes: list[TaxShare] = field(default_factory=list)  # the shares of the bill line's tax rows
+
+    @property
+    def included(self) -> Decimal:
+        """The shares of the taxes in the price: they are inside the line's share."""
+        return sum((tax.amount for tax in self.taxes if tax.included), Decimal(0))
+
+    @property
+    def on_top(self) -> Decimal:
+        """The shares of the taxes on top of the price: the total adds them."""
+        return sum((tax.amount for tax in self.taxes if not tax.included), Decimal(0))
 
 
 @dataclass
@@ -113,6 +143,7 @@ class CreditPlan:
     reason: str | None
     filled: list[dict] = field(default_factory=list)
     read_set: list[tuple[str, str]] = field(default_factory=list)
+    closings: tuple = ()  # the closing amounts of the order lines this credit brings to all billed
 
 
 @dataclass(frozen=True)
@@ -342,11 +373,21 @@ def _bill(ctx: Ctx, said: str) -> dict:
     if currency != ctx.currency:
         raise Refusal(f"{bill['number']} is in {currency}; a supplier credit is in {ctx.currency} only.",
                       "credit_currency")
-    taxed, _ = submit._stored_taxes(ctx, bill["id"])
-    if any(to_decimal(row["amount"]) != 0 for row in taxed):
-        raise Refusal(f"{bill['number']} carries tax; a supplier credit on a taxed bill is not in ERPClaw yet.",
-                      "credit_taxed_bill")
+    if not tax_can_store(ctx, bill):
+        raise Refusal(f"{bill['number']} carries tax, and the Tax app is switched off. Switch the Tax app on, then "
+                      "record the credit.", "credit_tax_app_off")
     return bill
+
+
+def _carries_tax(taxed: list[dict]) -> bool:
+    return any(to_decimal(row["amount"]) != 0 for row in taxed)
+
+
+def tax_can_store(ctx: Ctx, bill: dict) -> bool:
+    """Whether a credit on the bill can store its tax shares: the bill carries no tax, or the Tax app is on. The
+    tax reads still answer with the app off, but the store does not."""
+    taxed, _ = submit._stored_taxes(ctx, bill["id"])
+    return not _carries_tax(taxed) or is_enabled(ctx.conn, "tax")
 
 
 def _numbered(lines: list[dict]) -> list[tuple[int, dict]]:
@@ -390,19 +431,37 @@ def _pick_line(ctx: Ctx, bill: dict, numbered: list[tuple[int, dict]], inp: Cred
     return on[0]
 
 
-def _credited_before(ctx: Ctx, line_ids: list[str]) -> dict[str, dict]:
-    """Per bill line, what earlier credits took: quantity, amount and clearing."""
-    out = {lid: {"quantity": Decimal(0), "amount": Decimal(0), "clearing": Decimal(0)} for lid in line_ids}
+def _credited_before(ctx: Ctx, line_ids: list[str], *, taxes: bool = False) -> dict[str, dict]:
+    """Per bill line, what earlier credits took: quantity, amount and clearing; with `taxes`, also of each tax
+    row, by tax: the base and the amount, from the credits' own tax rows (stored below zero, so taken back here
+    as above zero), each joined by its credit and the credit line's number to the bill line."""
+    out = {lid: {"quantity": Decimal(0), "amount": Decimal(0), "clearing": Decimal(0), "taxes": {}}
+           for lid in line_ids}
     if not line_ids:
         return out
     cl = ot.supplier_credit_line
-    for row in ctx.conn.execute(select(cl.c.bill_line_id, cl.c.quantity, cl.c.amount, cl.c.clearing).where(
+    owners: dict[tuple[str, int], str] = {}
+    for row in ctx.conn.execute(select(cl.c.credit_id, cl.c.line_no, cl.c.bill_line_id, cl.c.quantity,
+                                       cl.c.amount, cl.c.clearing).where(
             cl.c.company_id == ctx.company_id, cl.c.bill_line_id.in_(line_ids))).mappings():
         slot = out[row["bill_line_id"]]
         slot["quantity"] += to_decimal(row["quantity"])
         slot["amount"] += to_decimal(row["amount"])
         if row["clearing"] is not None:
             slot["clearing"] += to_decimal(row["clearing"])
+        owners[(row["credit_id"], row["line_no"])] = row["bill_line_id"]
+    if not taxes or not owners:
+        return out
+    credit_ids = sorted({credit_id for credit_id, _ in owners})
+    rows = call_service(ctx, "purchases", "tax.stored_lines_batch", {
+        "vouchers": [{"voucher_type": VOUCHER, "voucher_id": cid} for cid in credit_ids]})["rows"]
+    for row in rows:
+        line_id = owners.get((row["voucher_id"], row["line_no"]))
+        if row["kind"] != "tax" or row["voucher_type"] != VOUCHER or line_id is None:
+            continue
+        taken = out[line_id]["taxes"].setdefault(row["tax_rate_id"], {"base": Decimal(0), "amount": Decimal(0)})
+        taken["base"] -= to_decimal(row["base"])
+        taken["amount"] -= to_decimal(row["amount"])
     return out
 
 
@@ -422,7 +481,11 @@ def _parts(ctx: Ctx, bill: dict, inp: RecordSupplierCreditInput) -> list[CreditP
     for n, line_in in enumerate(inp.lines):
         number, line = _pick_line(ctx, bill, numbered, line_in, n)
         picked.append((n, line_in, number, line))
-    before = _credited_before(ctx, [line["id"] for _, _, _, line in picked])
+    taxed, _ = submit._stored_taxes(ctx, bill["id"])
+    by_line: dict[int, list[dict]] = {}
+    for row in taxed:
+        by_line.setdefault(row["line_no"], []).append(row)
+    before = _credited_before(ctx, [line["id"] for _, _, _, line in picked], taxes=bool(taxed))
     received = ledger.account_by_type(ctx, bill_goods.STOCK_RECEIVED_ROLE)
     names = dimensions.names_of(ctx, [line["dimension_set_id"] for _, _, _, line in picked])
     items: dict[str, dict] = {}
@@ -457,20 +520,38 @@ def _parts(ctx: Ctx, bill: dict, inp: RecordSupplierCreditInput) -> list[CreditP
             clearing = share_of(cleared, done, billed, slot["clearing"], ctx.currency)
         else:
             expense = _account(ctx, line["account_id"])
+        shares = []
+        for row in by_line.get(number, []):
+            taken = slot["taxes"].setdefault(row["tax_rate_id"], {"base": Decimal(0), "amount": Decimal(0)})
+            base = share_of(row["base"], done, billed, taken["base"], ctx.currency)
+            tax = share_of(row["amount"], done, billed, taken["amount"], ctx.currency)
+            taken["base"] += base
+            taken["amount"] += tax
+            shares.append(TaxShare(row["tax_rate_id"], row["name"], bool(row["included"]),
+                                   row["liability_account_id"], base, tax))
         slot["quantity"] = done
         slot["amount"] += amount
         if clearing is not None:
             slot["clearing"] += clearing
         tags = names.get(line["dimension_set_id"]) if line["dimension_set_id"] else None
         shared = sum(1 for _, ln in numbered if ln["item_id"] == line["item_id"]) > 1
-        parts.append(CreditPart(line, number, item, quantity, amount, clearing, expense, tags or None, shared))
+        parts.append(CreditPart(line, number, item, quantity, amount, clearing, expense, tags or None, shared,
+                                shares))
     return parts
+
+
+def _leg(account_id: str, amount: Decimal, dimensions_: dict | None = None) -> tuple[ledger.Line, str, Decimal]:
+    """A credit leg of `amount`; one below zero changes its side. With its card side and amount above zero."""
+    if amount >= 0:
+        return ledger.Line(account_id, credit=amount, dimensions=dimensions_), "credit", amount
+    return ledger.Line(account_id, debit=-amount, dimensions=dimensions_), "debit", -amount
 
 
 def _posting(ctx: Ctx, supplier: dict, parts: list[CreditPart],
              total: Decimal) -> tuple[list[ledger.Line], list[tuple[str, str, Decimal]], set]:
     """One payable debit, one received not billed credit, the gap legs and the expense legs, each grouped by
-    account and tag set; with each leg's card row and the accounts it reads."""
+    account and tag set, and one leg for each tax account; with each leg's card row and the accounts it reads.
+    A leg of 0.00 is not posted; a leg below zero changes its side."""
     payable = payables.payable_account(ctx)
     lines = [ledger.Line(payable["id"], debit=total, party_id=supplier["id"])]
     books = [(f"{payable['number']} {payable['name']} ({supplier['name']})", "debit", total)]
@@ -485,7 +566,7 @@ def _posting(ctx: Ctx, supplier: dict, parts: list[CreditPart],
     for part in parts:
         if part.clearing is not None:
             key = tuple(sorted((part.tags or {}).items()))
-            gaps[key] = gaps.get(key, Decimal(0)) + part.amount - part.clearing
+            gaps[key] = gaps.get(key, Decimal(0)) + part.amount - part.included - part.clearing
     if any(gap != 0 for gap in gaps.values()):
         variance = ledger.account_by_type(ctx, bill_goods.VARIANCE_ROLE)
         accounts.add(variance["id"])
@@ -497,28 +578,41 @@ def _posting(ctx: Ctx, supplier: dict, parts: list[CreditPart],
             label = f"{variance['number']} {variance['name']}"
             if mapping:
                 label += f"; tags {dimensions.card_tags(mapping)}"
-            if gap > 0:
-                lines.append(ledger.Line(variance["id"], credit=gap, dimensions=mapping))
-                books.append((label, "credit", gap))
-            else:
-                lines.append(ledger.Line(variance["id"], debit=-gap, dimensions=mapping))
-                books.append((label, "debit", -gap))
+            leg, side, shown_amount = _leg(variance["id"], gap, mapping)
+            lines.append(leg)
+            books.append((label, side, shown_amount))
     expenses: dict[tuple, Decimal] = {}
     shown: dict[str, dict] = {}
     for part in parts:
         if part.expense is not None:
             key = (part.expense["id"], tuple(sorted((part.tags or {}).items())))
-            expenses[key] = expenses.get(key, Decimal(0)) + part.amount
+            expenses[key] = expenses.get(key, Decimal(0)) + part.amount - part.included
             shown[part.expense["id"]] = part.expense
     for account_id, tag_key in sorted(expenses, key=lambda k: (shown[k[0]]["number"], str(k[1]))):
         account = shown[account_id]
         mapping = dict(tag_key) or None
         amount = expenses[(account_id, tag_key)]
-        lines.append(ledger.Line(account_id, credit=amount, dimensions=mapping))
+        if amount == 0:
+            continue
+        leg, side, shown_amount = _leg(account_id, amount, mapping)
+        lines.append(leg)
         label = f"{account['number']} {account['name']}"
         if mapping:
             label += f"; tags {dimensions.card_tags(mapping)}"
-        books.append((label, "credit", amount))
+        books.append((label, side, shown_amount))
+        accounts.add(account_id)
+    taxes: dict[str, Decimal] = {}
+    for part in parts:
+        for tax in part.taxes:
+            taxes[tax.account_id] = taxes.get(tax.account_id, Decimal(0)) + tax.amount
+    for account_id in sorted(taxes, key=lambda a: _account(ctx, a)["number"]):
+        amount = taxes[account_id]
+        if amount == 0:
+            continue
+        account = _account(ctx, account_id)
+        leg, side, shown_amount = _leg(account_id, amount)
+        lines.append(leg)
+        books.append((f"{account['number']} {account['name']}", side, shown_amount))
         accounts.add(account_id)
     return lines, books, accounts
 
@@ -559,7 +653,7 @@ def _plan(ctx: Ctx, inp: RecordSupplierCreditInput) -> CreditPlan:
                       "date_before_bill", field="date")
     period = dict(ledger.open_period(ctx, when))
     parts = _parts(ctx, bill, inp)
-    total = quantize(sum((p.amount for p in parts), Decimal(0)), ctx.currency)
+    total = quantize(sum((p.amount + p.on_top for p in parts), Decimal(0)), ctx.currency)
     posting, books, accounts = _posting(ctx, supplier, parts, total)
     ledger.check_post(ctx, when, VOUCHER, None, posting)
     named, allocations = _allocations(ctx, bill, supplier, total)
@@ -588,8 +682,22 @@ def _plan(ctx: Ctx, inp: RecordSupplierCreditInput) -> CreditPlan:
         filled.append({"field": "date", "value": iso, "why": "today",
                        "text": f"{iso}: you did not send date, so today is used."})
     reason = inp.reason.strip() if inp.reason and inp.reason.strip() else None
+    closings = tuple(line_balance.planned(ctx, when, _after_credit(ctx, parts), rows))
     return CreditPlan(bill, supplier, when, parts, total, allocations, rest, after, posting, books, reason,
-                      filled, sorted(rows))
+                      filled, sorted(rows), closings)
+
+
+def _after_credit(ctx: Ctx, parts: list[CreditPart]) -> dict:
+    """The rows of each order line the credit touches, with the credited units and their clearing taken off."""
+    gone: dict[str, list] = {}
+    for part in parts:
+        order_line_id = part.bill_line["order_line_id"]
+        if order_line_id is None:
+            continue
+        gone.setdefault(order_line_id, []).append(line_balance.BillRow(
+            part.bill_line["receipt_line_id"], -part.quantity, -(part.clearing or Decimal(0))))
+    after = line_balance.read(ctx, list(gone))
+    return {key: line_balance.changed(rows, bills=tuple(gone[key])) for key, rows in after.items()}
 
 
 def _order_ids(ctx: Ctx, parts: list[CreditPart]) -> list[str]:
@@ -616,6 +724,11 @@ def preview(ctx: Ctx, inp: RecordSupplierCreditInput) -> Preview:
         if part.shared:
             value += f" (line {part.number})"
         sh.line("Credit", value)
+    for name, included, amount, of in _tax_rows(plan.parts):
+        if included:
+            sh.line("Tax", f"{name}, in the price: {sh.amount(amount)} of the {sh.amount(of)}")
+        else:
+            sh.line("Tax", f"{name}, on top: {sh.amount(amount)}")
     sh.line("Total credit", f"{sh.amount(plan.total)} {ccy}")
     for allocation in plan.allocations:
         sh.line(f"Applied to {allocation.item['source_number']}", f"{sh.amount(allocation.amount)} {ccy}")
@@ -623,6 +736,7 @@ def preview(ctx: Ctx, inp: RecordSupplierCreditInput) -> Preview:
         sh.line("Left as credit", f"{sh.amount(plan.rest)} {ccy}; {plan.supplier['name']}'s next bills take it "
                                   "first")
     sh.line("Outstanding after", f"{sh.amount(plan.outstanding_after)} {ccy}")
+    line_balance.show(sh, list(plan.closings), ccy)
     sh.line("Date", f"{plan.when:%d %b %Y}")
     if plan.reason:
         sh.line("Reason", plan.reason)
@@ -634,6 +748,18 @@ def preview(ctx: Ctx, inp: RecordSupplierCreditInput) -> Preview:
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()
     return Preview(card, token, needs=ApprovalNeeds(amount=plan.total))
+
+
+def _tax_rows(parts: list[CreditPart]) -> list[tuple[str, bool, Decimal, Decimal]]:
+    """One row for each tax, by name: its name, whether it is in the price, its share in all, and the line shares
+    it sits in."""
+    rows: dict[str, list] = {}
+    for part in parts:
+        for tax in part.taxes:
+            row = rows.setdefault(tax.tax_rate_id, [tax.name, tax.included, Decimal(0), Decimal(0)])
+            row[2] += tax.amount
+            row[3] += part.amount
+    return sorted((tuple(row) for row in rows.values()), key=lambda row: row[0])
 
 
 def read_set(ctx: Ctx, inp: RecordSupplierCreditInput) -> list[tuple[str, str]]:
@@ -688,20 +814,37 @@ def commit(ctx: Ctx, inp: RecordSupplierCreditInput, key: str) -> Result:
         id=credit_id, company_id=ctx.company_id, number=number, bill_id=plan.bill["id"],
         supplier_id=plan.supplier["id"], credit_date=plan.when, currency=ctx.currency, total=plan.total,
         operation_key=key, created_at=now()))
+    tax_lines = []
     for n, part in enumerate(plan.parts, 1):
+        line_id = new_id()
         ctx.conn.execute(ot.supplier_credit_line.insert().values(
-            id=new_id(), company_id=ctx.company_id, credit_id=credit_id, bill_line_id=part.bill_line["id"],
+            id=line_id, company_id=ctx.company_id, credit_id=credit_id, bill_line_id=part.bill_line["id"],
             currency=ctx.currency, line_no=n, quantity=part.quantity, amount=part.amount,
             clearing=part.clearing if part.clearing else None))
+        taxes = [{"tax_id": tax.tax_rate_id, "base": _text(-tax.base, ctx.currency),
+                  "amount": _text(-tax.amount, ctx.currency)}
+                 for tax in part.taxes if tax.base != 0 or tax.amount != 0]
+        if taxes:
+            tax_lines.append({"line_no": n, "line_id": line_id, "owner_type": "supplier_credit_line", "taxes": taxes})
     ledger.post(ctx, plan.when, VOUCHER, credit_id, plan.posting, operation_key=key)
+    if tax_lines and is_enabled(ctx.conn, "tax"):  # off only for a bill whose taxes all came to 0.00
+        call_service(ctx, "purchases", "tax.store", {
+            "voucher_type": VOUCHER, "voucher_id": credit_id, "posting_date": plan.when.isoformat(),
+            "direction": "in", "lines": tax_lines, "currency": ctx.currency})
     for allocation in plan.allocations:
         _allocate(ctx, credit_id, allocation.item["id"], allocation.amount)
+    line_balance.settle(ctx, [p.bill_line["order_line_id"] for p in plan.parts if p.bill_line["order_line_id"]],
+                        VOUCHER, credit_id, plan.when)
     bill_goods.recompute_orders(ctx, _order_ids(ctx, plan.parts))
     audit(ctx, NAME, VOUCHER, credit_id, detail={
         "number": number, "bill": plan.bill["number"], "total": str(plan.total), "reason": plan.reason})
     stored = dict(ctx.conn.execute(select(ot.supplier_credit).where(
         ot.supplier_credit.c.id == credit_id)).mappings().one())
     return _result(ctx, stored)
+
+
+def _text(value: Decimal, currency: str) -> str:
+    return canonical(quantize(value, currency), currency)
 
 
 def credit_by_key(ctx: Ctx, key: str) -> Result | None:

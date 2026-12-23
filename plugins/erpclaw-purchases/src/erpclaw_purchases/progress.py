@@ -172,7 +172,8 @@ def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
     received (accepted on receipts not cancelled, less returned), rejected,
     returned, billed (the quantities of goods lines of submitted bills not
     cancelled, less credited), credited, still due, to bill, the received,
-    billed and credited values, cleared, the 2300 rest, and the line total.
+    billed and credited values, cleared (with the line's closing rows), the 2300
+    rest, and the line total.
     A service line has no receipt leg: its received and rest stay 0."""
     lines = order_lines(ctx, order_id)
     items = _items_by_id(ctx, {ln["item_id"] for ln in lines})
@@ -238,6 +239,11 @@ def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
         slot["credited_value"] += to_decimal(c["amount"])
         if c["clearing"] is not None:
             slot["clearing"] += to_decimal(c["clearing"])
+    if line_ids:
+        settle = ot.purchase_line_settlement
+        for order_line_id, amount in ctx.conn.execute(select(settle.c.order_line_id, settle.c.amount).where(
+                settle.c.company_id == ctx.company_id, settle.c.order_line_id.in_(line_ids))).all():
+            by_order_line[order_line_id]["cleared"] += to_decimal(amount)
     out = []
     for ln in lines:
         slot = by_order_line[ln["id"]]

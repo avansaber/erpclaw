@@ -55,8 +55,8 @@ tax_line_tax = Table(
                          name="fk_tax_line_tax_tax_rate"),
     UniqueConstraint("company_id", "id", name="uq_tax_line_tax_company_id"),
     UniqueConstraint("owner_line_id", "tax_rate_id", name="uq_tax_line_tax_link"),
-    CheckConstraint("owner_type in ('sales_invoice_line','sales_credit_note_line','bill_line')",
-                    name="ck_tax_line_tax_owner"),
+    CheckConstraint("owner_type in ('sales_invoice_line','sales_credit_note_line','bill_line',"
+                    "'supplier_credit_line')", name="ck_tax_line_tax_owner"),
 )
 
 # Ownership is a mark on each table (plugin interface: not inferred from import order).
