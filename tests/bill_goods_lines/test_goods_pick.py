@@ -14,7 +14,7 @@ import pytest
 
 from erpclaw_core import masters
 from erpclaw_core.common import Refusal
-from erpclaw_purchases import bill_goods
+from erpclaw_purchases import bill_goods, line_balance
 from erpclaw_purchases import match as matchbox
 
 D = Decimal
@@ -148,14 +148,10 @@ def books(monkeypatch):
                             key=lambda row: (str(row["receipt_number"]), row["line_no"])))
     monkeypatch.setattr(bill_goods, "billed_on_order_line",
                         lambda ctx, line_id: fake.billed_order.get(line_id, D("0")))
-    monkeypatch.setattr(bill_goods, "billed_on_receipt_line",
-                        lambda ctx, line_id: fake.billed_receipt.get(line_id, D("0")))
-    monkeypatch.setattr(bill_goods, "cleared_on_receipt_line",
-                        lambda ctx, line_id: fake.cleared_receipt.get(line_id, D("0")))
     monkeypatch.setattr(bill_goods, "is_service_order_line",
                         lambda ctx, line: bool(line.get("account_id")))
     monkeypatch.setattr(matchbox, "read_settings", lambda ctx: dict(fake.settings))
-    monkeypatch.setattr(bill_goods, "_returns_value", lambda ctx, line, currency: D("0"))
+    monkeypatch.setattr(line_balance, "read", lambda ctx, ids: {})
     return fake, ctx
 
 
@@ -275,7 +271,7 @@ def test_nothing_received_refuses_only_when_a_receipt_is_needed(books):
     fake.settings["needs_receipt"] = False
     picks, _pairs = bill_goods.resolve_all(ctx, SUPPLIER, [_request(quantity="2")], "USD")
     assert picks[0].receipt_line_id is None
-    assert bill_goods.clear_picks(ctx, picks, "USD") == [D("60.00")]
+    assert bill_goods.clear_lines(ctx, picks, "USD")[0] == [D("60.00")]
 
 
 def test_service_line_posts_to_its_account_and_takes_no_receipt(books):
@@ -285,7 +281,7 @@ def test_service_line_posts_to_its_account_and_takes_no_receipt(books):
     picks, _pairs = bill_goods.resolve_all(ctx, SUPPLIER, [_request(quantity="2")], "USD")
     assert picks[0].service is True and picks[0].receipt_line_id is None
     assert picks[0].amount == D("120.00")
-    assert bill_goods.clear_picks(ctx, picks, "USD") == [D("0.00")]
+    assert bill_goods.clear_lines(ctx, picks, "USD")[0] == [D("0.00")]
     with pytest.raises(Refusal) as exc:
         bill_goods.resolve_all(ctx, SUPPLIER, [_request(quantity="1", receipt="PRN-2026-00001")],
                                "USD")

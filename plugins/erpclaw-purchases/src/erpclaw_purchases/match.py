@@ -8,11 +8,11 @@ refusal and a price refusal, and both name the figures that failed.
 """
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.db import metadata
-from erpclaw_core.money import canonical, fmt_qty, to_decimal
+from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
 
 CODE = "bill_outside_tolerance"
 NEXT_ACTION = "set_match_tolerances"
@@ -75,24 +75,48 @@ def check_quantity(*, item: str, order: str, ordered: Decimal, received: Decimal
     return allowed
 
 
-def check_price(*, item: str, order: str, bill_rate: Decimal, base_rate: Decimal,
-                pct: Decimal, currency: str, base_word: str = "received at") -> None:
-    """Refuse when the bill rate differs from the base rate by more than allowed.
+def own_rate(order_line: dict) -> Decimal:
+    """An order line's own rate less its discount, rounded half up to four places."""
+    rate = to_decimal(order_line.get("rate") or 0)
+    discount = to_decimal(order_line.get("discount_percent") or 0)
+    with localcontext() as context:
+        context.prec = 60
+        return (rate * (Decimal(100) - discount) / Decimal(100)).quantize(Decimal("0.0001"),
+                                                                           rounding=ROUND_HALF_UP)
 
-    The base is the receipt value over accepted, else the order net rate.
+
+def check_price(*, item: str, order: str, bill_rate: Decimal, base_rate: Decimal,
+                pct: Decimal, currency: str, base_word: str = "ordered at",
+                quantity: Decimal | None = None, own: Decimal | None = None) -> None:
+    """Refuse when the bill rate is off both bases of the order line by more than allowed.
+
+    The bases are the order line's net rate (`base_rate`) and its own rate less
+    its discount (`own`). A line passes inside the percentage of one of them,
+    or when its amount is the very amount one of them gives for its quantity.
+    So a bill at the order's own price always passes, also at 0%.
     """
     rate = to_decimal(bill_rate)
-    base = to_decimal(base_rate)
-    limit = base * to_decimal(pct) / Decimal(100)
-    if abs(rate - base) <= limit:
-        return
-    shown_rate = canonical(rate, currency)
-    shown_base = canonical(base, currency)
-    if rate > base:
-        shown_allowed = canonical(base + limit, currency)
+    bases = [to_decimal(base_rate)]
+    if own is not None and to_decimal(own) not in bases:
+        bases.append(to_decimal(own))
+    share = to_decimal(pct) / Decimal(100)
+    for base in bases:
+        if abs(rate - base) <= base * share:
+            return
+    if quantity is not None:
+        qty = to_decimal(quantity)
+        with localcontext() as context:
+            context.prec = 60
+            amount = quantize(qty * rate, currency)
+            if any(amount == quantize(qty * base, currency) for base in bases):
+                return
+    shown_rate = fmt_rate(rate, currency)
+    shown_base = " or ".join(fmt_rate(base, currency) for base in bases)
+    if rate > max(bases):
+        shown_allowed = fmt_rate(max(base + base * share for base in bases), currency)
         bound = f"at most {shown_allowed} may be billed"
     else:
-        shown_allowed = canonical(base - limit, currency)
+        shown_allowed = fmt_rate(min(base - base * share for base in bases), currency)
         bound = f"at least {shown_allowed} may be billed"
     raise Refusal(
         f"{item} on {order}: billed at {shown_rate}, {base_word} {shown_base}; "

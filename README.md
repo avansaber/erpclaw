@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.14.6 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.14.7 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -90,7 +90,7 @@ ERPClaw works with models that opencode supports with tool calling. With your bo
 
 ## New in 3.14
 
-ERPClaw 3.14.6, which this guide installs, adds these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
+ERPClaw 3.14.7, which this guide installs, adds these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
 
 **Books in one file.**
 
@@ -104,7 +104,7 @@ ERPClaw 3.14.6, which this guide installs, adds these since 3.6.2. The full list
 - **Projects and time:** projects, tasks and time, and a sales invoice for the time to bill.
 - **Fixed assets:** an asset register, monthly depreciation, and the sale or scrap of an asset.
 - **Ledger file link:** write your postings into a journal file for QuickBooks Online, which you import there yourself.
-- **Payroll import:** bring a payroll provider's totals into the books. It runs no payroll. Link each bank payment to the pay run it pays, and see what is still open. The cash basis cannot show the wages of a pay run: it is refused while the books hold an imported pay run that is not reversed, and for a period that holds a pay run or its reversal.
+- **Payroll import:** bring a payroll provider's totals into the books. It runs no payroll. Link each bank payment to the pay run it pays, and see what is still open. The cash basis cannot show the wages of a pay run: it is refused while the books hold an imported pay run that is not reversed, and for a period that holds a pay run or its reversal. When every pay run is reversed, it is also refused, by the entry's name, for a period that holds an entry that takes an amount off an account where a reversed run owed wages, or puts an amount on it from a bank or cash account, because the books cannot tell whether that entry paid the run. Wages booked by hand as a cost, an opening balance, an entry with its reversal in the period and an entry more than 92 days before the run's first pay date are not refused.
 - **CRM, Quality and Maintenance:** leads and opportunities; inspections and complaints; customers' equipment and service visits.
 - **Manufacturing:** bills of materials, kits, work orders, work centers and operations, planning what to make and buy, and logging actual time.
 - **Approval rules:** amount ranges for a kind of change, such as a bill, for everyone or for one person. Each range starts at its rule's amount and ends just before the next rule's amount in the same set, if there is one. The card uses the preparer's own rules first and checks the rules for everyone if it reaches none of the preparer's rules. Name someone with the right to approve the change. The books refuse approval from anyone without that right.

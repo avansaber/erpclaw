@@ -11,7 +11,12 @@ payment of the bill it names.
 The cash basis cannot show the wages of an imported pay run: the run owes them on liability accounts, and their
 payment, on any date, touches no expense account. So no figure is shown while the books hold a standing pay run
 (one that no reversal takes back), whatever the period, nor for a period that holds an income or expense line of a
-pay run or of its reversal.
+pay run or of its reversal. When every pay run is reversed, a period is also refused that holds an entry (not a run,
+not its reversal) that takes an amount off a liability account where a reversed run owed wages, or puts an amount on
+such an account from a bank or cash account: the ledger cannot tell whether that entry paid the run's wages. An entry
+that books a cost on such an account, an opening balance, an entry with its reversal when the period holds both, and
+an entry more than 92 days before the first pay date of a reversed run on that account are not refused. The guard
+reads the ledger only and never changes a figure.
 
 Every posting type has one rule in CASH_RULES; a posting of a type with no rule is refused by name, never
 guessed. Read with SELECT only.
@@ -19,12 +24,14 @@ guessed. Read with SELECT only.
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 
 from sqlalchemy import case, select
 
 from erpclaw_core import models as m
+from erpclaw_core import document_numbers
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.money import share_of, to_decimal
 from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
@@ -37,6 +44,9 @@ SHARE, DATED, NOTHING, NO_PAY_RUN = "share", "dated", "nothing", "no_pay_run"
 PAY_RUN = "payroll_run"
 REVERSAL = ":reversal"
 ZERO = Decimal("0")
+CALLER = "reports"
+GUARD_DAYS = 92  # an entry further before the first pay date of a reversed run on an account is not asked about
+MONEY_TYPES = ("bank", "cash")
 
 
 def _both(voucher_type: str, rule: str) -> dict[str, str]:
@@ -71,6 +81,7 @@ CASH_RULES: dict[str, str] = {
     **_both("stock_goods_received", DATED),
     **_both("purchase_receipt", DATED),
     **_both("purchase_return", DATED),
+    **_both("purchase_line_settlement", DATED),  # the last cents of an order line, on the event's date
     **_both("provider_fee", DATED),  # the provider took the money
     **_both("provider_chargeback", DATED),
     **_both("journal", DATED),
@@ -214,6 +225,88 @@ def _pay_run_refusal() -> Refusal:
                    "basis. Nothing was changed.", "cash_basis_pay_run")
 
 
+def _wage_accounts(ctx: Ctx, targets: dict) -> dict[str, dt.date]:
+    """Per live liability account where a pay run owed wages (a credit on it), the date of the first such run.
+    Merged accounts are seen as the account they end on."""
+    le, p, a = m.ledger_entry, m.posting, m.account
+    first: dict[str, dt.date] = {}
+    for row in ctx.conn.execute(
+            select(le.c.account_id, le.c.functional_credit, p.c.posting_date)
+            .join(p, p.c.id == le.c.posting_id).join(a, a.c.id == le.c.account_id)
+            .where(le.c.company_id == ctx.company_id, p.c.voucher_type == PAY_RUN, a.c.root_type == "liability")).all():
+        if to_decimal(row.functional_credit) > 0:
+            live = targets.get(row.account_id, row.account_id)
+            first[live] = min(first.get(live, row.posting_date), row.posting_date)
+    return first
+
+
+def _guard_refusal(ctx: Ctx, voucher_type: str, voucher_id: str, day: dt.date, account: dict) -> Refusal:
+    base = voucher_type.removesuffix(REVERSAL)
+    numbers, _ = document_numbers.numbers_and_off(ctx, CALLER, {(base, voucher_id)})
+    name = numbers.get((base, voucher_id))
+    if name is None:
+        try:
+            uuid.UUID(voucher_id)
+        except ValueError:
+            name = voucher_id  # a journal, transfer or tax payment posts under its own number
+        else:
+            name = f"{base} {voucher_id[:8]}"
+    return Refusal(f"{name} of {day.isoformat()} is on {account['number']} {account['name']}, where a pay run that "
+                   "is now reversed owed wages. The cash basis cannot tell if it paid them. If it did, import the "
+                   "run again and link the payment. For this period, use the accrual basis. Nothing was changed.",
+                   "cash_basis_pay_run")
+
+
+def _pay_run_guard(ctx: Ctx, targets: dict, start: dt.date, end: dt.date) -> None:
+    """Every pay run is reversed: refuse a period that holds an entry (no run, no reversal of a run) that takes an
+    amount off a liability account where a reversed run owed wages, or puts an amount on it from a bank or cash
+    account. Not refused: an entry that books a cost there, an opening balance, an entry and its reversal when the
+    period holds both, an entry more than GUARD_DAYS before the first pay date of a run on that account."""
+    first = _wage_accounts(ctx, targets)
+    if not first:
+        return
+    le, p, a = m.ledger_entry, m.posting, m.account
+    other = p.alias("other")  # the posting this one reverses, or the one that reverses this one
+    mirror = p.alias("mirror")
+    wage_ids = shared.with_merged(sorted(first), targets)
+    on_wages = select(le.c.posting_id).where(le.c.company_id == ctx.company_id, le.c.account_id.in_(wage_ids))
+    rows = ctx.conn.execute(
+        select(p.c.id.label("posting_id"), p.c.seq, p.c.posting_date, p.c.voucher_type, p.c.voucher_id,
+               le.c.account_id, le.c.functional_debit, le.c.functional_credit, a.c.account_type,
+               other.c.posting_date.label("reverses_date"), mirror.c.posting_date.label("reversed_date"))
+        .select_from(le.join(p, p.c.id == le.c.posting_id).join(a, a.c.id == le.c.account_id)
+                     .outerjoin(other, other.c.id == p.c.reverses_posting_id)
+                     .outerjoin(mirror, mirror.c.reverses_posting_id == p.c.id))
+        .where(le.c.company_id == ctx.company_id, p.c.posting_date >= start, p.c.posting_date <= end,
+               p.c.voucher_type.not_in([PAY_RUN, PAY_RUN + REVERSAL]), p.c.id.in_(on_wages))
+        .order_by(p.c.posting_date, p.c.seq, le.c.line_no)).all()
+    entries: dict[str, list] = {}
+    for row in rows:
+        entries.setdefault(row.posting_id, []).append(row)
+    for lines in entries.values():
+        head = lines[0]
+        net: dict[str, Decimal] = {}
+        money_in = False
+        for row in lines:
+            debit, credit = to_decimal(row.functional_debit), to_decimal(row.functional_credit)
+            live = targets.get(row.account_id, row.account_id)
+            if live in first:
+                net[live] = net.get(live, ZERO) + credit - debit
+            money_in = money_in or (row.account_type in MONEY_TYPES and debit > 0)
+        on = {acct: v for acct, v in net.items() if v and head.posting_date >= first[acct] - dt.timedelta(GUARD_DAYS)}
+        if not on:
+            continue
+        partner = head.reverses_date if head.reverses_date is not None else head.reversed_date
+        if partner is not None and start <= partner <= end:
+            continue
+        took = [acct for acct, v in on.items() if v < 0]
+        if not took and (head.voucher_type.removesuffix(REVERSAL) == "opening" or not money_in):
+            continue
+        accounts = {x["id"]: x for x in shared.load_all_accounts(ctx)}
+        named = min((accounts[acct] for acct in (took or on)), key=lambda x: x["number"])
+        raise _guard_refusal(ctx, head.voucher_type, head.voucher_id, head.posting_date, named)
+
+
 def cash_sums(ctx: Ctx, accounts: list[dict], start: dt.date, end: dt.date) -> CashSums:
     """The cash-basis sums of the income and expense leaves among `accounts` over the window."""
     if _pay_run_stands(ctx):
@@ -233,6 +326,7 @@ def cash_sums(ctx: Ctx, accounts: list[dict], start: dt.date, end: dt.date) -> C
     _unknown(row.voucher_type for row in dated)
     if any(CASH_RULES[row.voucher_type] == NO_PAY_RUN for row in dated):  # a reversed run: never half of it
         raise _pay_run_refusal()
+    _pay_run_guard(ctx, targets, start, end)
     landed_in_window = False
     for row in dated:
         rule = CASH_RULES[row.voucher_type]

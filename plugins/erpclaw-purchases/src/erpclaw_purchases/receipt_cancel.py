@@ -28,6 +28,7 @@ from erpclaw_core.plugins import call_service
 
 from .order_tables import (purchase_order, purchase_order_line, purchase_receipt,
                            purchase_receipt_line, purchase_return, purchase_return_line)
+from . import line_balance
 from .progress import lock_order, receipt_line_totals, recompute_status
 from .tables import purchase_bill, purchase_bill_line
 
@@ -69,6 +70,8 @@ class CancelPlan:
     read_set: list[tuple[str, str]]
     stock_touched: bool
     card_rows: list
+    turned: tuple = ()  # the closing rows of this receipt that the cancel turns back
+    closings: tuple = ()  # the closing amounts the cancel itself makes
 
 
 def _find_receipt(ctx: Ctx, said: str) -> dict:
@@ -261,7 +264,14 @@ def plan_cancel(ctx: Ctx, request: CancelRequest) -> CancelPlan:
     for entry in mirror:
         rows.add(("account", entry.account_id))
     rows.update(stock_read)
-    return CancelPlan(request, period, original, mirror, accounts, total, sorted(rows), touched, card_rows)
+    turned = tuple(line_balance.standing_rows(ctx, VOUCHER, request.receipt["id"]))
+    line_balance.check_back(ctx, turned, request.reversal_date, rows)
+    after = line_balance.after_cancel(ctx, VOUCHER, request.receipt["id"],
+                                      [line.order_line["id"] for line in request.lines],
+                                      receipt_line_ids=[line.receipt_line["id"] for line in request.lines])
+    closings = tuple(line_balance.planned(ctx, request.reversal_date, after, rows))
+    return CancelPlan(request, period, original, mirror, accounts, total, sorted(rows), touched, card_rows,
+                      turned, closings)
 
 
 def preview_cancel(ctx: Ctx, request: CancelRequest) -> Preview:
@@ -293,6 +303,8 @@ def preview_cancel(ctx: Ctx, request: CancelRequest) -> Preview:
                 f"{plan.request.reversal_date:%d %b %Y}.")
     else:
         sh.book("Nothing was posted for this receipt; only its status changes.")
+    line_balance.show_back(sh, ctx, list(plan.turned), ctx.currency)
+    line_balance.show(sh, list(plan.closings), ctx.currency)
     if plan.original is not None and ledger.find_period(
             ctx, plan.original["posting_date"])["id"] != ledger.find_period(
             ctx, plan.request.reversal_date)["id"]:
@@ -339,6 +351,10 @@ def commit_cancel(ctx: Ctx, inp: CancelPurchaseReceiptInput, operation_key: str)
     if changed.rowcount != 1:
         raise Refusal("That receipt changed while it was being cancelled; nothing was saved.",
                       "conflict")
+    # After the mirror: the opposite rows of the receipt's closing amounts, then the closing amount of the cancel.
+    line_balance.turn_back(ctx, VOUCHER, request.receipt["id"], request.reversal_date)
+    line_balance.settle(ctx, [line.order_line["id"] for line in request.lines], VOUCHER + ":reversal",
+                        request.receipt["id"], request.reversal_date)
     recompute_status(ctx, locked_order)
     audit(ctx, "cancel_purchase_receipt", "purchase_receipt", request.receipt["id"],
           detail={"number": request.receipt["number"]})

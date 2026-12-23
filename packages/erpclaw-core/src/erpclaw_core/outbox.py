@@ -259,7 +259,8 @@ def _no_sender_detail(conn: Connection) -> str:
 
 
 def not_sent_reason(conn: Connection, oid: str) -> str | None:
-    """The reason, with the way out, of a message stored as not sent; None for any other."""
+    """The reason, with the way out, of a message stored as not sent; None for a message with another status. An id
+    with no message raises NoResultFound: None would read as a mail that goes out. The company is not checked."""
     status, detail = conn.execute(select(m.outbox.c.status, m.outbox.c.detail).where(m.outbox.c.id == oid)).one()
     return (detail or "the reason was not recorded") if status == "failed" else None
 

@@ -23,7 +23,7 @@ from erpclaw_core.db import Runtime
 from erpclaw_core.makers import ask_before_cancel
 from erpclaw_core.money import fmt, quantize, to_decimal
 
-from . import bills, submit
+from . import bills, line_balance, submit
 from . import tables as t
 
 CANCEL_NAME = "cancel_bill"
@@ -119,6 +119,8 @@ def preview_cancel(ctx: Ctx, inp: CancelBillInput) -> Preview:
                            f"{fmt(Decimal(0), bill_currency)} {bill_currency}; status reversed.")
     _mirror_books(sh, ctx, plan)
     sh.book(f"The original entries stay; reversing entries are added on {plan.when:%d %b %Y}.")
+    line_balance.show_back(sh, ctx, list(plan.turned), ctx.currency)
+    line_balance.show(sh, list(plan.closings), ctx.currency)
     if ledger.find_period(ctx, plan.original["posting_date"])["id"] != ledger.find_period(ctx, plan.when)["id"]:
         sh.warning(f"{bill['number']} stays in the figures of {plan.original['posting_date']:%B %Y}; "
                    f"the reversal is dated {plan.when:%d %b %Y}. To take it out of "

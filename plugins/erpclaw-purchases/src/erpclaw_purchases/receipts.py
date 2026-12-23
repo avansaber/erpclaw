@@ -32,6 +32,7 @@ from erpclaw_core.money import fmt_qty, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service
 
+from . import line_balance
 from .order_tables import purchase_order, purchase_receipt, purchase_receipt_line
 from .progress import (find_order, line_of, line_progress, lock_order, net_rate, order_lines,
                           recompute_status)
@@ -149,6 +150,7 @@ class ReceiptPlan:
     warnings: list[str]
     warehouse_filled: dict | None
     header_warehouse: str | None
+    closings: tuple = ()  # the closing amounts of the order lines this receipt brings to all billed
 
 
 def _item_row(ctx: Ctx, item_id: str) -> dict:
@@ -519,9 +521,18 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
             filled = {"value": name, "why": "stock_default",
                       "text": f"{name}: you did not name a warehouse, so the stock choice is used."}
     header_id = next(iter(ids)) if len(ids) == 1 else None
+    keys = [resolved.order_line["id"] for resolved in request.lines]
+    after = line_balance.read(ctx, keys)
+    stock = line_balance.stock_lines(ctx, keys)
+    for index, (resolved, line) in enumerate(zip(request.lines, planned)):
+        key = resolved.order_line["id"]
+        if resolved.accepted > 0 and key in stock:
+            after[key] = line_balance.changed(after[key], receipts=(
+                line_balance.ReceiptRow(f"new-{index}", resolved.accepted, line.value),))
+    closings = tuple(line_balance.planned(ctx, request.receipt_date, after, rows))
     return ReceiptPlan(request, period, srnb, accounts, planned, stock_lines, total, posting,
                        sorted(rows), ordered, received_now, rejected_now, missing, warnings, filled,
-                       header_id)
+                       header_id, closings)
 
 
 def preview_receipt(ctx: Ctx, request: ReceiptRequest) -> Preview:
@@ -559,6 +570,7 @@ def preview_receipt(ctx: Ctx, request: ReceiptRequest) -> Preview:
                 sh.line(str(card_row.get("label", "")), str(card_row.get("value", "")))
     total_text = sh.amount(plan.total)
     sh.line("Total", f"{total_text} {ctx.currency}")
+    line_balance.show(sh, list(plan.closings), ctx.currency)
     received_text = f"{fmt_qty(plan.received_now)} of {fmt_qty(plan.ordered)} received"
     if plan.rejected_now > 0:
         received_text += f", {fmt_qty(plan.rejected_now)} rejected"
@@ -655,6 +667,8 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
     if plan.posting:
         ledger.post(ctx, request.receipt_date, VOUCHER, receipt_id, plan.posting,
                     operation_key=operation_key)
+    line_balance.settle(ctx, [resolved.order_line["id"] for resolved in request.lines], VOUCHER, receipt_id,
+                        request.receipt_date)
     status = recompute_status(ctx, locked)
     if not isinstance(status, str):
         order = find_order(ctx, request.order["number"])

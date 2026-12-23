@@ -502,6 +502,9 @@ POSTING_TYPES = [
      "cancel_purchase_receipt", "that receipt", False),
     ("purchase_return", "purchases", "protected", "a supplier return", "receive the goods again against the order",
      None, None, False),
+    ("purchase_line_settlement", "purchases", "protected", "a closing amount of an order line",
+     "It goes back by itself when its document is cancelled. One that a cancel made stays until the order line "
+     "moves again", None, None, False),
     ("mfg_completion", "manufacturing", "protected", "a work order completion", "cancel the work order",
      "cancel_work_order", None, False),
     ("mfg_kit_build", "manufacturing", "protected", "a kit build", "unbuild the kit", "unbuild_kit", None, False),

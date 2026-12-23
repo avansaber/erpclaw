@@ -30,12 +30,12 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugin_text import say
 from erpclaw_core.plugins import call_service, is_enabled, pack_for_country
 
-from . import bill_goods
+from . import bill_goods, line_balance
 from . import credits, submit
 from . import tables as t
 from .bill_tax import input_tax_lines
 from .match import read_settings as _read_settings
-from .order_taxes import LineTax, adds_tax, check_usable, of_order_line
+from .order_taxes import LineTax, check_usable, of_order_line, tax_kinds, zero_tax_names
 from .suppliers import refuse_if_blocked
 
 NAME = "record_bill"
@@ -83,9 +83,10 @@ def _us_tax_words(ctx: Ctx, order: dict, line: dict, kept: LineTax, where: str) 
     """What the card says about an order's tax on a US bill, where the tax is part of the cost. A second line is
     offered only for a tax added on top of the price, and only where the books take such a line."""
     named = f" ({_named(kept.names)})" if kept.names else ""
-    added = adds_tax(ctx, order, line, kept)
-    in_price = kept.holds_tax(to_decimal(line["amount"]))
-    if added is False and (in_price or kept.names is None):
+    kinds = tax_kinds(ctx, order, line, kept)
+    added = None if kinds is None else kinds[1]
+    in_price = kinds is not None and kinds[0]
+    if kinds is not None and not added:
         return (f"The tax on {where}{named} is in the order's price already, so there is nothing to add: "
                 "bill at the order's rate.")
     unused = f"The tax on {where}{named} is not used on a US bill."
@@ -113,9 +114,12 @@ def _order_line_taxes(ctx: Ctx, pick, bill_date: date, n: int) -> tuple[tuple[st
     must say when the order's tax is not used."""
     order, line, kept = of_order_line(ctx, pick.order_line_id)
     where = f"{pick.order_number} line {pick.order_line_no}"
+    us_books = _us_pack_on(ctx)
+    if us_books:
+        kept = zero_tax_names(ctx, order, line, kept)
     if kept.names == []:
         return (), None
-    if _us_pack_on(ctx):
+    if us_books:
         return (), _us_tax_words(ctx, order, line, kept, where)
     if kept.names is None:
         return (), (f"{pick.order_number} has tax on it, but the books do not say which tax line "
@@ -289,6 +293,7 @@ class BillPlan:
     tags: tuple = ()  # each line's tags, kind name to value row, in line order
     goods_books: tuple = ()
     credit_takes: tuple = ()  # what the supplier's open credits give this bill, oldest first
+    closings: tuple = ()  # the closing amounts of the order lines this bill brings to all billed
 
 
 def _check_expense(account: dict) -> None:
@@ -657,12 +662,15 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
     functional_total: Decimal | None = None
     exchange = None
     goods_books: tuple = ()
+    closings: tuple = ()
     if home:
         goods_idx = [n for n, ln in enumerate(planned) if ln.pick is not None]
         goods_legs: list = []
         if goods_idx:
             picks = [planned[n].pick for n in goods_idx]
-            clearings = bill_goods.clear_picks(ctx, picks, bill_currency)
+            clearings, after = bill_goods.clear_lines(ctx, picks, bill_currency)
+            if request.submit:
+                closings = tuple(line_balance.planned(ctx, request.bill_date, after, rows))
             for n, clearing in zip(goods_idx, clearings):
                 planned[n].clearing = clearing
             if by_tax:
@@ -778,7 +786,7 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                     sorted(rows), bill_currency, request.rate, request.rate_spelling,
                     request.rate_date, request.custom_rate, functional_total, exchange,
                     tuple(line_taxes), tuple(by_tax), untaxed, tax_out is not None,
-                    tuple(tax_functionals), tags, goods_books, takes)
+                    tuple(tax_functionals), tags, goods_books, takes, closings)
 
 
 def _budget_preview(ctx, when, posting):
@@ -936,6 +944,7 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
                         sh.book(f"{plan.exchange['name']} ({plan.exchange['number']}) +{sh.amount(-remainder)}")
     else:
         sh.book("Nothing posts to the books until the draft is submitted.")
+    line_balance.show(sh, list(plan.closings), ctx.currency)
     for entry in request.filled:
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
     budget = _budget_preview(ctx, request.bill_date, plan.posting) if request.submit and not request.opening else None
@@ -1041,7 +1050,24 @@ def _post_bill(ctx: Ctx, posting: list[ledger.Line], *, bill_id: str, number: st
     if values(actual) != values(expected):
         raise Refusal("The bill's payable changed; nothing was saved. Ask for a fresh card.", "stale")
     key = {"operation_key": operation_key} if operation_key is not None else {}
-    return ledger.post(ctx, bill_date, VOUCHER, bill_id, posting, **key)
+    return _post(ctx, bill_date, VOUCHER, bill_id, posting, **key)
+
+
+def _post(ctx: Ctx, when: date, voucher_type: str, voucher_id: str, posting: list[ledger.Line], **key):
+    """The one posting site of the bill paths: a bill, and a closing row of an order line."""
+    return ledger.post(ctx, when, voucher_type, voucher_id, posting, **key)
+
+
+def post_closing(ctx: Ctx, when: date, voucher_type: str, row_id: str, legs: list[ledger.Line]):
+    """The posting of one closing row of an order line, under the row's own id, in the event's transaction.
+
+    It takes no operation key: the event's own posting has it."""
+    return _post(ctx, when, voucher_type, row_id, legs)
+
+
+def reverse_closing(ctx: Ctx, voucher_type: str, row_id: str, when: date):
+    """The reversal of one closing row's posting, when the document that made the row is cancelled."""
+    return ledger.reverse(ctx, ledger.posting_for_voucher(ctx, voucher_type, row_id)["id"], when)
 
 
 def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
@@ -1111,6 +1137,9 @@ def commit_bill(ctx: Ctx, request: BillRequest, operation_key: str) -> Result:
             t.purchase_bill.c.total == plan.total).values(status="submitted"))
         if res.rowcount != 1:
             raise Refusal("That bill changed while it was being recorded; nothing was saved.", "conflict")
+        if plan.currency == ctx.currency:
+            line_balance.settle(ctx, [line.pick.order_line_id for line in plan.lines if line.pick is not None],
+                                VOUCHER, bill_id, request.bill_date)
         bill_goods.recompute_orders(
             ctx, [line.pick.order_id for line in plan.lines if line.pick is not None])
         # A takeover keeps its tax lines too; without tax there is nothing to store.
@@ -1212,6 +1241,8 @@ class BillCancelPlan:
     payable: dict
     accounts: dict
     read_set: list[tuple[str, str]]
+    turned: tuple = ()  # the closing rows of this bill that the cancel turns back
+    closings: tuple = ()  # the closing amounts the cancel itself makes
 
 
 def _bill_lines_for_cancel(ctx: Ctx, bill_id: str) -> list[dict]:
@@ -1291,12 +1322,11 @@ def refuse_if_moved(ctx: Ctx, number: str, posting_id: str) -> None:
 
 def _more_to_credit(ctx: Ctx, bill: dict) -> bool:
     """Whether another supplier credit can take back more of the bill: a bill in the books' currency,
-    with no tax, and an item line that its credits have not taken back in full. A credit refuses
-    every other bill, so only then may a refusal send the owner to record one."""
+    whose tax (if any) the Tax app can store, and an item line that its credits have not taken back in
+    full. A credit refuses every other bill, so only then may a refusal send the owner to record one."""
     if (bill.get("currency") or ctx.currency) != ctx.currency:
         return False
-    taxed, _ = submit._stored_taxes(ctx, bill["id"])
-    if any(to_decimal(row["amount"]) != 0 for row in taxed):
+    if not credits.tax_can_store(ctx, bill):
         return False
     lines = [line for line in submit.bill_lines(ctx, bill["id"]) if line["item_id"] is not None]
     taken = credits._credited_before(ctx, [line["id"] for line in lines])
@@ -1389,7 +1419,15 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
         ("posting", original["id"]),
         ("fiscal_period", period["id"]), ("fiscal_year", period["fiscal_year_id"]),
         ("supplier_payable", payable["id"])}
-    rows.update(("purchase_bill_line", ln["id"]) for ln in _bill_lines_for_cancel(ctx, bill["id"]))
+    own_lines = _bill_lines_for_cancel(ctx, bill["id"])
+    rows.update(("purchase_bill_line", ln["id"]) for ln in own_lines)
+    turned = tuple(line_balance.standing_rows(ctx, VOUCHER, bill["id"]))
+    line_balance.check_back(ctx, turned, when, rows)
+    closings: tuple = ()
+    if (bill.get("currency") or ctx.currency) == ctx.currency:
+        after = line_balance.after_cancel(ctx, VOUCHER, bill["id"], [ln["order_line_id"] for ln in own_lines],
+                                          bill_lines=own_lines)
+        closings = tuple(line_balance.planned(ctx, when, after, rows))
     rows.update(("purchase_order", order_id)
                 for order_id in bill_goods.order_ids_of_bill(ctx, bill["id"]))
     rows.update(("ledger_entry", key) for key in ctx.conn.execute(select(m.ledger_entry.c.id).where(
@@ -1404,7 +1442,8 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
             raise Refusal(f"I can't find an account called '{line.account_id}'.", "account_unknown")
         accounts[line.account_id] = dict(row)
         rows.add(("account", line.account_id))
-    return BillCancelPlan(bill, supplier, when, original, mirror, payable, accounts, sorted(rows))
+    return BillCancelPlan(bill, supplier, when, original, mirror, payable, accounts, sorted(rows), turned,
+                          closings)
 
 
 def _cancel_result(ctx: Ctx, bill: dict) -> Result:
@@ -1447,6 +1486,11 @@ def commit_bill_cancel(ctx: Ctx, bill_id: str, when: date, operation_key: str) -
         status="cancelled", cancel_operation_key=operation_key))
     if res.rowcount != 1:
         raise Refusal("That bill changed while it was being cancelled; nothing was saved.", "conflict")
+    # After the mirror: the opposite rows of the bill's closing amounts, then the closing amount of the cancel.
+    line_balance.turn_back(ctx, VOUCHER, plan.bill["id"], plan.when)
+    if (plan.bill.get("currency") or ctx.currency) == ctx.currency:
+        line_balance.settle(ctx, [ln["order_line_id"] for ln in _bill_lines_for_cancel(ctx, plan.bill["id"])],
+                            VOUCHER + ":reversal", plan.bill["id"], plan.when)
     bill_goods.recompute_orders(ctx, bill_goods.order_ids_of_bill(ctx, plan.bill["id"]))
     audit(ctx, "cancel_bill", "purchase_bill", plan.bill["id"],
           detail={"number": plan.bill["number"]})

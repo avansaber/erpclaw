@@ -14,7 +14,7 @@ import pytest
 from erpclaw_core import ledger, masters
 from erpclaw_core.common import Refusal
 from erpclaw_core.contracts import Shown
-from erpclaw_purchases import bill_goods
+from erpclaw_purchases import bill_goods, line_balance
 from erpclaw_purchases import match as matchbox
 from erpclaw_purchases.bill_goods import PickedLine
 
@@ -98,14 +98,10 @@ def books(monkeypatch):
                             key=lambda row: (str(row["receipt_number"]), row["line_no"])))
     monkeypatch.setattr(bill_goods, "billed_on_order_line",
                         lambda ctx, line_id: fake.billed_order.get(line_id, D("0")))
-    monkeypatch.setattr(bill_goods, "billed_on_receipt_line",
-                        lambda ctx, line_id: fake.billed_receipt.get(line_id, D("0")))
-    monkeypatch.setattr(bill_goods, "cleared_on_receipt_line",
-                        lambda ctx, line_id: fake.cleared_receipt.get(line_id, D("0")))
     monkeypatch.setattr(bill_goods, "is_service_order_line",
                         lambda ctx, line: bool(line.get("account_id")))
     monkeypatch.setattr(matchbox, "read_settings", lambda ctx: dict(fake.settings))
-    monkeypatch.setattr(bill_goods, "_returns_value", lambda ctx, line, currency: D("0"))
+    monkeypatch.setattr(line_balance, "read", lambda ctx, ids: {})
     monkeypatch.setattr(ledger, "account_by_type", lambda ctx, role: dict(ACCOUNTS[role]))
     return fake, ctx
 
@@ -124,7 +120,7 @@ def _pick(**fields):
     return PickedLine(**base)
 
 
-def test_two_lines_share_one_receipt_line_cumulative_total(books):
+def test_two_lines_share_one_receipt_line_cumulative_total(books, monkeypatch):
     fake, ctx = books
     fake.order("PO-2026-00001")
     line = fake.order_line("PO-2026-00001", ITEM, "3", "10.00")
@@ -134,7 +130,9 @@ def test_two_lines_share_one_receipt_line_cumulative_total(books):
            "receipt": None, "dimensions": None}
     picks, _pairs = bill_goods.resolve_all(
         ctx, SUPPLIER, [dict(req, line_no=1), dict(req, line_no=2)], "USD")
-    assert bill_goods.clear_picks(ctx, picks, "USD") == [D("3.33"), D("3.34")]
+    rows = line_balance.LineRows((line_balance.ReceiptRow(picks[0].receipt_line_id, D("3"), D("10.00")),))
+    monkeypatch.setattr(line_balance, "read", lambda ctx, ids: {line["id"]: rows})
+    assert bill_goods.clear_lines(ctx, picks, "USD")[0] == [D("3.33"), D("3.34")]
 
 
 def test_goods_posting_has_one_leg_for_each_account(books):

@@ -7,6 +7,7 @@ the card path, and each posting is read back line by line.
 from __future__ import annotations
 
 from decimal import Decimal
+from itertools import permutations
 
 import pytest
 from sqlalchemy import select
@@ -15,6 +16,7 @@ from conftest import drop_everything, empty_books
 from erpclaw_core import db, door, setup
 from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
+from erpclaw_purchases import order_tables as ot
 from erpclaw_purchases import tables as t
 from erpclaw_purchases.match import read_settings
 from erpclaw_stock import service as stock
@@ -363,6 +365,13 @@ def _us_in_price(number, named="INCL10") -> str:
             "bill at the order's rate.")
 
 
+def _make_older(books, number) -> None:
+    """Make an order as the books made it before its lines kept their tax ids."""
+    with books.engine.begin() as conn:
+        conn.execute(ot.purchase_order_line.update().where(ot.purchase_order_line.c.order_id.in_(
+            select(ot.purchase_order.c.id).where(ot.purchase_order.c.number == number))).values(taxes=None))
+
+
 def _us_received(books, *taxes) -> str:
     number = books.order("10", *taxes)
     books.receive(number)
@@ -396,12 +405,13 @@ def test_us_books_say_only_the_added_tax_goes_on_a_second_line(us_books):
 def test_us_books_say_they_cannot_tell_whether_a_switched_off_pair_adds_tax(us_books):
     us_books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
     number = _us_received(us_books, "INCL10", "VAT10")
+    _make_older(us_books, number)
     us_books.play("change_tax_rate", tax="INCL10", active=False)
 
     card = us_books.bill_card(number)
 
     assert card["warnings"] == [
-        f"The tax on {number} line 1 (INCL10, VAT10) is not used on a US bill. The books cannot tell if any of it "
+        f"The tax on {number} line 1 is not used on a US bill. The books cannot tell if any of it "
         "was added on top of the order's price. Only a tax added on top goes on a second line, on an expense "
         "account."]
 
@@ -416,13 +426,15 @@ def test_us_books_that_bill_only_from_orders_are_not_sent_to_a_second_line(us_bo
     us_books.play("add_tax_rate", name="VAT10", kind="purchase", rate="10")
     number = _us_received(us_books, *taxes)
     if off:
+        _make_older(us_books, number)
         us_books.play("change_tax_rate", tax="INCL10", active=False)
     us_books.play("set_match_tolerances", bill_needs_order=True)
 
     card = us_books.bill_card(number)
 
+    named = "" if off else f" ({', '.join(taxes)})"
     assert card["warnings"] == [
-        f"The tax on {number} line 1 ({', '.join(taxes)}) is not used on a US bill. These books bill only from "
+        f"The tax on {number} line 1{named} is not used on a US bill. These books bill only from "
         f"orders, so no second line. {said}"]
     refused = door.act(us_books.engine, "record_bill", {"supplier": SUPPLIER, "lines": [
         {"item": ROD, "quantity": "10", "order": number}, {"account": "Office Supplies", "amount": "10.00"}]},
@@ -502,3 +514,145 @@ def test_the_warning_fits_a_card_with_five_of_the_longest_tax_names(request, cou
     named = f"({names[0]} and 4 more)"
     assert len(card["warnings"]) == 1 and named in card["warnings"][0], card["warnings"]
     assert books.balance(RECEIVED) == books.balance(VARIANCE) == 0
+
+
+# What a US bill says about the taxes of an order line, by the tax rows and not by the amounts. A tax is
+# (name, in the price, rate on the order's day, rate on the bill's day, switched off before the bill).
+IN, ADD = True, False
+ADDED_ONLY = "If charged, put it in the order line's price, with no tax, before goods arrive."
+PART_ONLY = "Part is in the price. Put the rest, if charged, in the order price before goods arrive."
+UNKNOWN_ONLY = "The books cannot tell if any was added. If so, put it in the order price before goods arrive."
+
+
+def _words(kind, number, named, orders_only) -> str:
+    where = f"{number} line 1 ({named})" if named else f"{number} line 1"
+    if kind == "in-price":
+        return (f"The tax on {where} is in the order's price already, so there is nothing to add: bill at the "
+                "order's rate.")
+    if orders_only:
+        said = {"second-line": ADDED_ONLY, "part": PART_ONLY, "cannot-tell": UNKNOWN_ONLY}[kind]
+        return (f"The tax on {where} is not used on a US bill. These books bill only from orders, so no second "
+                f"line. {said}")
+    if kind == "second-line":
+        return (f"The tax on {where} is not used: on a US bill sales tax is part of the cost. If the supplier "
+                "charged it, add a second line to this bill: an expense account with the tax as its amount.")
+    said = {"part": "Part of it is in the order's price already. If the supplier charged the rest, add only that "
+                    "as a second line: an expense account with it as its amount.",
+            "cannot-tell": "The books cannot tell if any of it was added on top of the order's price. Only a tax "
+                           "added on top goes on a second line, on an expense account."}[kind]
+    return f"The tax on {where} is not used on a US bill. {said}"
+
+
+def _tax_cases():
+    inp, add = ("INP", IN), ("ADD", ADD)
+
+    def one(spec, then="10", now=None, off=False):
+        return (spec[0], spec[1], then, now or then, off)
+
+    return [
+        ("in price 10%", [one(inp)], False, "in-price"),
+        ("in price 10%", [one(inp)], True, "in-price"),
+        ("in price 0% then 10%", [one(inp, "0", "10")], False, "in-price"),
+        ("in price 0% then 10%", [one(inp, "0", "10")], True, "cannot-tell"),
+        ("in price 0%", [one(inp, "0")], False, "in-price"),
+        ("in price 0%", [one(inp, "0")], True, "cannot-tell"),
+        ("added 10%", [one(add)], False, "second-line"),
+        ("added 10%", [one(add)], True, "second-line"),
+        ("added 0% then 10%", [one(add, "0", "10")], False, "second-line"),
+        ("added 0% then 10%", [one(add, "0", "10")], True, "cannot-tell"),
+        ("both 10%", [one(inp), one(add)], False, "part"),
+        ("both 10%", [one(inp), one(add)], True, "part"),
+        ("in price 0% then 10% and added 10%", [one(inp, "0", "10"), one(add)], False, "part"),
+        ("in price 0% then 10% and added 10%", [one(inp, "0", "10"), one(add)], True, "cannot-tell"),
+        ("in price 10% and added 0% then 10%", [one(inp), one(add, "0", "10")], False, "part"),
+        ("in price 10% and added 0% then 10%", [one(inp), one(add, "0", "10")], True, "cannot-tell"),
+        ("in price 10%, switched off", [one(inp, off=True)], False, "in-price"),
+        ("in price 10%, switched off", [one(inp, off=True)], True, "cannot-tell"),
+        ("in price 10% switched off, and added 10%", [one(inp, off=True), one(add)], False, "part"),
+        ("in price 10% switched off, and added 10%", [one(inp, off=True), one(add)], True, "cannot-tell"),
+        ("added 10%, switched off", [one(add, off=True)], False, "second-line"),
+        ("added 10%, switched off", [one(add, off=True)], True, "cannot-tell"),
+        ("both switched off", [one(inp, off=True), one(add, off=True)], False, "part"),
+        ("both switched off", [one(inp, off=True), one(add, off=True)], True, "cannot-tell"),
+    ]
+
+
+@pytest.mark.parametrize("label, taxes, older, kind", [
+    pytest.param(label, taxes, older, kind, id=f"{label}-{'older' if older else 'normal'}")
+    for label, taxes, older, kind in _tax_cases()])
+def test_us_books_ask_the_tax_rows_whether_each_tax_is_in_the_price_or_on_top(us_books, monkeypatch, label,
+                                                                                taxes, older, kind):
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
+    for name, included, then, now, off in taxes:
+        us_books.play("add_tax_rate", name=name, kind="purchase", rate=then, price_included=included)
+    number = _us_received(us_books, *[tax[0] for tax in taxes])
+    if older:
+        _make_older(us_books, number)
+    for name, included, then, now, off in taxes:
+        if now != then:
+            us_books.play("change_tax_rate", tax=name, rate=now, start="2026-11-20")
+        if off:
+            us_books.play("change_tax_rate", tax=name, active=False)
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-25")
+    # An older order's names come from its card, and only while all its taxes can still be used.
+    unnamed = older and any(tax[4] for tax in taxes)
+    spellings = [""] if unnamed else [", ".join(p) for p in permutations([tax[0] for tax in taxes])]
+
+    normal = us_books.bill_card(number)
+    us_books.play("set_match_tolerances", bill_needs_order=True)
+    only_orders = us_books.bill_card(number)
+
+    assert normal["warnings"] in [[_words(kind, number, named, False)] for named in spellings]
+    assert only_orders["warnings"] in [[_words(kind, number, named, True)] for named in spellings]
+
+
+@pytest.mark.parametrize("orders_only", [False, True], ids=["normal", "orders-only"])
+def test_us_books_say_a_tax_in_the_price_with_a_rate_set_after_the_order_is_in_the_price(us_books, monkeypatch,
+                                                                                         orders_only):
+    us_books.play("add_tax_rate", name="RED", kind="purchase", rate="0", price_included=True)
+    number = _us_received(us_books, "RED")
+    us_books.play("change_tax_rate", tax="RED", rate="10", start="2026-11-20")
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-25")
+    if orders_only:
+        us_books.play("set_match_tolerances", bill_needs_order=True)
+    us_books.play("set_policy_limit", amount="500.00")
+
+    card = us_books.bill(number)
+
+    assert card["warnings"] == [_us_in_price(number, "RED")]
+    posted = us_books.posted("supplier_bill")
+    assert posted == sorted([(RECEIVED, "debit", "110.00"), (_payable(posted), "credit", "110.00")])
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["normal", "older"])
+def test_us_warnings_with_the_longest_tax_names_stay_in_the_card(us_books, monkeypatch, older):
+    names = [f"{n} " + "long name " * 5 + "of a tax" for n in range(1, 6)]
+    for n, name in enumerate(names):
+        rate = "0" if older and n == 1 else "1"  # an older order cannot tell a tax with no rate
+        us_books.play("add_tax_rate", name=name, kind="purchase", rate=rate, price_included=n == 0)
+    number = _us_received(us_books, *names)
+    if older:
+        _make_older(us_books, number)
+    named = f"({names[0]} and 4 more)"
+
+    normal = us_books.bill_card(number)["warnings"]
+    us_books.play("set_match_tolerances", bill_needs_order=True)
+    only_orders = us_books.bill_card(number)["warnings"]
+
+    for warnings in (normal, only_orders):
+        assert len(warnings) == 1 and named in warnings[0] and len(warnings[0]) <= 300, warnings
+    assert ("cannot tell" in normal[0]) == older and ("cannot tell" in only_orders[0]) == older
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["normal", "older"])
+@pytest.mark.parametrize("orders_only", [False, True], ids=["normal-books", "orders-only-books"])
+def test_us_books_say_nothing_about_tax_for_an_order_that_had_none(us_books, older, orders_only):
+    number = _us_received(us_books)
+    if older:
+        _make_older(us_books, number)
+    if orders_only:
+        us_books.play("set_match_tolerances", bill_needs_order=True)
+
+    card = us_books.bill_card(number)
+
+    assert card["warnings"] == []

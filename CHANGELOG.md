@@ -2,6 +2,35 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.14.7 (2026-12-23)
+
+### Added
+
+- You can now record a supplier credit against a bill that carries tax. The credit gives back its share of each tax of the bill line, in the price or on top, and the card shows each tax and the total credit. A tax on top is added to the credit's total.
+- A credit keeps its own tax rows, so the tax report counts it, and when you credit a whole bill line, each tax account goes back to where it was before the bill. A credit on a bill that is paid stays open, and the next bill takes it.
+- When the units received on a purchase order line (less returns) equal the units billed (less credits) and some amount is still held in Stock Received Not Billed, your books now move it to Purchase Price Variance. This happens after a receipt, a bill, a return, a credit, or the cancel of a bill or a receipt. The line then shows 0.00 in the received not billed report.
+- The card says what it moves. Up to 5 of the smallest units of your currency (0.05 in dollars) shows as "Rounding on PO-2026-00001 line 1: 0.01 to Purchase Price Variance". More than that shows as "Rest of ... : 1.20 to Purchase Price Variance, because the bills cleared another amount than the goods received were worth".
+- When you cancel the bill or the receipt, your books turn that amount back first, and the card says so. A cancel is refused at its card, with nothing saved, if its date is before that amount or if the Purchase Price Variance account was archived since.
+
+### Changed
+
+- A bill line for a purchase order now passes the price check when its rate is within your tolerance of the order line's price, or of its rate less its discount, or when its amount is exactly the amount the order gives for those units. A bill at the order's own price therefore passes at a tolerance of 0%. The refusal names the price the order has. A bill line is now checked against the order, not against the receipt, so a rate that was rounded from a receipt can be refused on a large quantity.
+- Books of an earlier release are updated with no row changed. Nothing moves at the update. A line that was all billed and still holds 0.01 keeps it until the next event that leaves the line all billed again: a receipt with every unit rejected. A line that is finished keeps its 0.01 for now.
+- In US books, the words on a bill for a purchase order now read each tax's own mark: in the price, or added on top. This holds also for a tax that was given its rate after the order. The card says there is nothing to add when the tax is in the price, and to add a second line when it was charged on top or, in books that bill only from orders, to put it in the order's price.
+- For an older order, your books cannot tell, and say so, when any of its taxes came out at 0% on the order's day or is switched off now. The bill's amount does not change, and a bill from an order with no tax gets no tax words.
+- With the Payroll import app, when every pay run is reversed, the cash-basis profit and loss is refused, by the entry's name, for a period that holds an entry that takes an amount off an account where a reversed run owed wages, or puts an amount on it from a bank or cash account. Your books cannot tell whether that entry paid the run. Wages booked by hand as a cost, an opening balance, an entry with its reversal in the period and an entry more than 92 days before the run's first pay date are not refused. The month end guide says how to book wages so that the cash basis works again.
+- Limit: a receipt or a return that has to move a closing amount to Purchase Price Variance, or the cancel that turns one back, is refused at its card, with nothing saved, when a tag of the order line was frozen since. Unfreeze the tag, then record it.
+- Limit: a purchase order line that is billed above the units received (inside your quantity tolerance, or with bills allowed before receipts) is not closed. Its rest stays in Stock Received Not Billed, and the received not billed report shows it, until the rest comes in or is credited.
+- Limit: when you name a tax that is included in the price on a bill for goods from an order, your books claim the tax and also show the same amount as a price difference, which counts as a gain. The goods stay in stock at the price with the tax.
+- Ask your accountant about that price difference. A journal entry can correct its account, but it cannot change the value of your stock.
+
+### Fixed
+
+- A supplier credit against a bill with tax is no longer refused. Before, it said that a credit on a taxed bill was not in ERPClaw yet.
+- A credit against a bill with tax is still refused when the Tax app is switched off, and nothing is saved. Switch the Tax app on, then record it. A credit in another currency than your books' is still refused.
+- An order line whose received and billed units are equal no longer keeps a cent of rounding in Stock Received Not Billed after part bills, returns, credits and cancels.
+- In US books, a tax that is in the order's price and was given its rate after the order is now said to be in the price, and not to be added on a second line.
+
 ## 3.14.6 (2026-12-21)
 
 ### Added
