@@ -222,8 +222,9 @@ def test_the_worked_example_gives_every_figure_and_turns_the_bill_back_exactly(b
         assert posted["data"]["total"] == total
         assert books.credit_tax_rows(f"PCN-2026-{n:05d}") == {
             "INCL10": (f"-{base}", f"-{ten}"), "INCL5": (f"-{base}", f"-{five}"), "ADD3": (f"-{base}", f"-{three}")}
-        # the goods came in at 10.01 (the tax in the price is in the stock value): the cleared share is of 10.01
-        cleared = (Decimal("10.01") * done / 7).quantize(Decimal("0.01")) - cleared_before
+        # the goods came in at 8.70 (the tax in the price is left out of the stock value): the cleared share is
+        # of 8.70
+        cleared = (Decimal("8.70") * done / 7).quantize(Decimal("0.01")) - cleared_before
         cleared_before += cleared
         gap = Decimal(line) - Decimal(ten) - Decimal(five) - cleared
         want = {(RECEIVED, "credit", str(cleared)), (tax_account("INCL10"), "credit", ten),
@@ -357,9 +358,9 @@ def test_a_tax_stored_below_zero_gives_a_share_below_zero_on_the_other_side(book
     assert (tax_account(below), "debit", "0.01") in posted
     for name in names:
         assert books.balance(tax_account(name)) == books.stored_tax(name) == Decimal("0.50")
-    # the pin's goods hold its 1.50 of tax in their price, so the claimed tax shows as a price difference
+    # the pin's goods came in without its 1.50 of tax in their price, so the claimed tax leaves no price difference
     assert books.balance(RECEIVED) == 0
-    assert books.balance(VARIANCE) == Decimal("-1.50")
+    assert books.balance(VARIANCE) == 0
     assert books.supplier() == Decimal("11.50")
 
 
@@ -413,10 +414,10 @@ def test_undo_by_crediting_the_rest_then_act_again(books):
 
     for name, left in (("INCL10", "0.52"), ("ADD3", "0.15")):
         assert books.balance(tax_account(name)) == books.stored_tax(name) == Decimal(left)
-    # three units are in and not billed; the goods hold the tax in their price, so the claimed tax that stands
-    # (0.52) shows as a price difference
-    assert books.balance(RECEIVED) == Decimal("-4.29")
-    assert books.balance(VARIANCE) == Decimal("-0.52")
+    # three units are in and not billed, at their price less the tax in it (4.29 less 0.39); the goods came in
+    # without the tax, so the claimed tax that stands leaves no price difference
+    assert books.balance(RECEIVED) == Decimal("-3.90")
+    assert books.balance(VARIANCE) == 0
 
 
 # The worked example on a covered service line: the bill debits the expense account at the base (8.70). A credit

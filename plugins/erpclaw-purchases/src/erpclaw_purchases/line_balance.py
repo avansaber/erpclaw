@@ -144,8 +144,10 @@ def changed(rows: LineRows, *, receipts: tuple = (), bills: tuple = (), returned
     return LineRows(tuple(kept) + tuple(receipts), tuple(rows.bills) + tuple(bills), rows.settled + settled)
 
 
-def clears(rows: LineRows, receipt_line_id: str | None, quantity: Decimal, rate: Decimal, currency: str) -> Decimal:
-    """What one bill line clears, after the rows (which hold the earlier lines of the same bill)."""
+def clears(rows: LineRows, receipt_line_id: str | None, quantity: Decimal, rate: Decimal, currency: str,
+           worth=None) -> Decimal:
+    """What one bill line clears, after the rows (which hold the earlier lines of the same bill). Units not in yet
+    clear at `worth` of their quantity (the order's price less the taxes this bill claims), else at the rate."""
     qty = to_decimal(quantity)
     now_ = figures(rows)
     here = min(qty, max(now_.u, ZERO))
@@ -155,12 +157,45 @@ def clears(rows: LineRows, receipt_line_id: str | None, quantity: Decimal, rate:
     elif here > 0:
         after = changed(rows, bills=(BillRow(receipt_line_id, qty, ZERO),))
         out = quantize(taken(after), currency) - quantize(taken(rows), currency)
-    if qty > here:
-        with localcontext() as context:
-            context.prec = 60
-            out += quantize((qty - here) * to_decimal(rate), currency)
+    if qty > here and worth is not None:
+        out += worth(qty - here)
+    elif qty > here:
+        out += price_of(qty - here, rate, currency)
     out = quantize(out, currency)
     return out if out > 0 else quantize(ZERO, currency)
+
+
+def price_of(quantity: Decimal, rate: Decimal, currency: str) -> Decimal:
+    """Units at the order line's net rate, rounded once."""
+    with localcontext() as context:
+        context.prec = 60
+        return quantize(to_decimal(quantity) * to_decimal(rate), currency)
+
+
+def first_free(rows: LineRows) -> str | None:
+    """The oldest receipt line with units that no bill has taken, by the count of `takes`; None when all are
+    taken."""
+    took = takes(rows)
+    for r in rows.receipts:
+        if r.accepted - r.returned > took[r.id]:
+            return r.id
+    return None
+
+
+def ahead_value(*, own: Decimal, price: Decimal, ahead: Decimal, figures_: Figures, other: list,
+                currency: str) -> Decimal:
+    """The value of `ahead` units that were billed before they came, when standing bill lines with units left
+    claim another tax in the price than the order line has now (`other`: their (amount, untaxed) pairs): the lower
+    of their normal value `own` and what the bills cleared for them, never below the share of their price that
+    the most taxed of those lines leaves. With no such line: the normal value."""
+    if not other:
+        return own
+    with localcontext() as context:
+        context.prec = 60
+        low = min([own] + [quantize(price * base / amount, currency) for amount, base in other if amount > 0])
+        u, o = figures_.u, figures_.o
+        cleared = -o if ahead == -u else quantize(-o * ahead / -u, currency)
+    return min(max(cleared, low), own)
 
 
 def closing(rows: LineRows) -> Decimal:

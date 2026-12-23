@@ -10,7 +10,7 @@ any price gap to the price variance account. Amounts here are before tax.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import Decimal, localcontext
 import json
 
 from sqlalchemy import select
@@ -276,15 +276,66 @@ def pick_order_line(ctx: Ctx, *, line_no: int, item_name: str, item_id: str, sup
                   "Name the order, or record the receipt first.", "goods_line_no_order", field=field)
 
 
+def _taken_by(ctx: Ctx, order_line_id: str, earlier: tuple, this: "line_balance.BillRow") -> tuple[dict, dict]:
+    """The units one bill line takes of each receipt line, by the count of the line balance before and after it
+    (submitted bills, drafts and the earlier lines of the same bill), and each receipt line's accepted units."""
+    rows = line_balance.read(ctx, [order_line_id]).get(order_line_id, line_balance.LineRows())
+    if not rows.receipts:
+        return {}, {}
+    rows = line_balance.changed(rows, bills=_draft_rows(ctx, order_line_id) + tuple(earlier))
+    before = line_balance.takes(rows)
+    after = line_balance.takes(line_balance.changed(rows, bills=(this,)))
+    took = {i: after[i] - before.get(i, Decimal(0)) for i in after if after[i] > before.get(i, Decimal(0))}
+    return took, {r.id: r.accepted for r in rows.receipts}
+
+
+def _mixed_old(ctx: Ctx, order_line_id: str, earlier: tuple,
+               this: "line_balance.BillRow") -> tuple[Decimal, Decimal, tuple]:
+    """Of the units one bill line takes: those of receipt lines that hold the tax in their value (from before it
+    was left out, or with nothing left out on their day), when it also takes units of receipt lines that left it
+    out, else 0; the share of the tax its receipt lines left out, each at its stored `tax_left_out` over its
+    accepted units, not rounded; and the ids of the receipt lines it takes."""
+    took, accepted = _taken_by(ctx, order_line_id, earlier, this)
+    if not took:
+        return Decimal(0), Decimal(0), ()
+    held = dict(ctx.conn.execute(select(ot.purchase_receipt_line.c.id, ot.purchase_receipt_line.c.tax_left_out).where(
+        ot.purchase_receipt_line.c.company_id == ctx.company_id,
+        ot.purchase_receipt_line.c.id.in_(list(took)))).all())
+    share = Decimal(0)
+    with localcontext() as context:
+        context.prec = 60
+        for i, q in took.items():
+            left = to_decimal(held[i]) if held.get(i) is not None else Decimal(0)
+            if left > 0 and accepted.get(i, Decimal(0)) > 0:
+                share += left if q == accepted[i] else left * q / accepted[i]
+    new = sum((q for i, q in took.items() if held.get(i) is not None and to_decimal(held[i]) > 0), Decimal(0))
+    old = sum(took.values(), Decimal(0)) - new
+    return (old if old > 0 and new > 0 and len(took) > 1 else Decimal(0)), share, tuple(took)
+
+
+def _draft_rows(ctx: Ctx, order_line_id: str) -> tuple:
+    """The goods lines of draft bills on one order line, as bill rows that clear nothing: a draft counts for the
+    pick of a receipt."""
+    rows = ctx.conn.execute(select(t.purchase_bill_line.c.receipt_line_id, t.purchase_bill_line.c.quantity).join(
+        t.purchase_bill, (t.purchase_bill.c.company_id == t.purchase_bill_line.c.company_id)
+        & (t.purchase_bill.c.id == t.purchase_bill_line.c.bill_id)).where(
+        t.purchase_bill_line.c.company_id == ctx.company_id,
+        t.purchase_bill_line.c.order_line_id == order_line_id,
+        t.purchase_bill.c.status == "draft")).all()
+    return tuple(line_balance.BillRow(r[0], to_decimal(r[1]), Decimal(0)) for r in rows if r[1] is not None)
+
+
 def pick_receipt_line(ctx: Ctx, *, line_no: int, order_line: dict, said: str | None,
-                      needs_receipt: bool) -> tuple[dict | None, list[dict]]:
+                      needs_receipt: bool, earlier: tuple = ()) -> tuple[dict | None, list[dict]]:
     """The receipt line one stock goods line bills, with its filled in pairs.
 
     A named receipt must be a receipt of that order with a line of that
     order line, and it fills in no pair. An unnamed receipt is the oldest
-    receipt line of that order line that is not fully billed. With nothing
-    received, a bill that needs a receipt is refused; else the line bills
-    on what was ordered.
+    receipt line of that order line with units that no bill has taken, by the
+    count of the line balance: submitted bills, drafts, and the `earlier`
+    lines of the same bill. When no receipt line has free units, none is
+    taken: the line bills as units not in yet. With nothing received, a bill
+    that needs a receipt is refused; else the line bills on what was ordered.
     """
     order_number = str(order_line.get("order_number"))
     line_ref = order_line.get("line_no")
@@ -308,12 +359,20 @@ def pick_receipt_line(ctx: Ctx, *, line_no: int, order_line: dict, said: str | N
                           "Receive it first, or record the bill without a receipt.",
                           "receipt_required", field=line_path(line_no, "receipt"))
         return None, []
-    open_lines = []
-    for row in lines:
-        totals = receipt_line_totals(ctx, row["id"])
-        if to_decimal(totals["rest"]) > 0:
-            open_lines.append(row)
-    chosen = (open_lines or lines)[0]
+    rows = line_balance.read(ctx, [order_line["id"]]).get(order_line["id"], line_balance.LineRows())
+    if rows.receipts:
+        rows = line_balance.changed(rows, bills=_draft_rows(ctx, order_line["id"]) + tuple(earlier))
+        free = line_balance.first_free(rows)
+        if free is None:
+            return None, []
+        chosen = next(row for row in lines if row["id"] == free)
+    else:
+        open_lines = []
+        for row in lines:
+            totals = receipt_line_totals(ctx, row["id"])
+            if to_decimal(totals["rest"]) > 0:
+                open_lines.append(row)
+        chosen = (open_lines or lines)[0]
     pairs = [_filled(line_path(line_no, "receipt"), str(chosen.get("receipt_number")),
                      "oldest_open_receipt",
                      f"{chosen.get('receipt_number')}: you did not send receipt, so the oldest open "
@@ -356,6 +415,9 @@ class PickedLine:
     tags: tuple = ()
     verdict: str = ""
     own_rate: Decimal | None = None
+    mixed_old: Decimal = Decimal(0)  # units it takes of receipts that hold the tax, beside units of ones that left it out
+    left_out_share: Decimal = Decimal(0)  # the tax its receipt lines left out, of the units it takes
+    taken_lines: tuple = ()  # the receipt lines whose units it takes, when they left a tax out
 
 
 def tags_for_set(ctx: Ctx, set_id: str | None) -> dict:
@@ -481,6 +543,7 @@ def resolve_all(ctx: Ctx, supplier: dict, requests: list[dict], currency: str) -
     settings = matchbox.read_settings(ctx)
     prelims: list[PickedLine] = []
     pairs: list[dict] = []
+    earlier: dict[str, list] = {}
     for req in requests:
         item = masters.find_item(ctx, req["item"])
         qty = parse_qty(req["quantity"])
@@ -490,6 +553,8 @@ def resolve_all(ctx: Ctx, supplier: dict, requests: list[dict], currency: str) -
         pairs += order_pairs
         service = is_service_order_line(ctx, order_line)
         receipt_line: dict | None = None
+        mixed = left_out = Decimal(0)
+        taken: tuple = ()
         if service:
             if req.get("receipt") is not None and str(req["receipt"]).strip():
                 raise Refusal(f"{item['name']} on {order_line['order_number']} is a service line, "
@@ -498,13 +563,21 @@ def resolve_all(ctx: Ctx, supplier: dict, requests: list[dict], currency: str) -
         else:
             receipt_line, receipt_pairs = pick_receipt_line(
                 ctx, line_no=req["line_no"], order_line=order_line, said=req.get("receipt"),
-                needs_receipt=settings["needs_receipt"])
+                needs_receipt=settings["needs_receipt"], earlier=tuple(earlier.get(order_line["id"], ())))
             pairs += receipt_pairs
+            this_row = line_balance.BillRow(receipt_line["id"] if receipt_line else None, qty, Decimal(0))
+            mixed, left_out, taken = _mixed_old(ctx, order_line["id"], tuple(earlier.get(order_line["id"], ())),
+                                                this_row)
+            earlier.setdefault(order_line["id"], []).append(this_row)
         sent_rate = parse_rate(req["rate"]) if req.get("rate") is not None else None
         pick, rate_pairs = _prelim(
             ctx, line_no=req["line_no"], item_id=item["id"], item_name=item["name"], quantity=qty,
             rate=sent_rate, order_line=order_line, receipt_line=receipt_line, service=service,
             dimensions_sent=req.get("dimensions"), currency=currency)
+        if not service and mixed > 0:
+            pick = replace(pick, mixed_old=mixed)
+        if not service and left_out > 0:
+            pick = replace(pick, left_out_share=quantize(left_out, ctx.currency), taken_lines=taken)
         pairs += rate_pairs
         prelims.append(pick)
     return _check_all(ctx, prelims, settings, currency), pairs
@@ -568,21 +641,27 @@ def recheck_all(ctx: Ctx, stored: list[dict], currency: str) -> list[PickedLine]
     return _check_all(ctx, prelims, settings, currency)
 
 
-def clear_lines(ctx: Ctx, picks: list[PickedLine], currency: str) -> tuple[list[Decimal], dict]:
+def clear_lines(ctx: Ctx, picks: list[PickedLine], currency: str, claims=None,
+                when=None) -> tuple[list[Decimal], dict]:
     """What each pick clears, in bill order, and the rows of each order line after the bill.
 
     The rule is the line balance's: two lines of one bill on one order line see each other, as each one is added
-    to the rows before the next one clears.
+    to the rows before the next one clears. Units not in yet clear at the order's price less the taxes that the
+    line claims (`claims`, one tuple of tax names for each pick, on the bill's day `when`).
     """
+    from . import receipt_value
+
     after = line_balance.read(ctx, [pick.order_line_id for pick in picks if not pick.service])
     out: list[Decimal] = []
-    for pick in picks:
+    for n, pick in enumerate(picks):
         if pick.service:
             out.append(quantize(Decimal(0), currency))
             continue
         rows = after.get(pick.order_line_id, line_balance.LineRows())
         rate = net_rate({"amount": pick.ordered_amount, "quantity": pick.ordered_qty})
-        cleared = line_balance.clears(rows, pick.receipt_line_id, pick.quantity, rate, currency)
+        names = tuple(claims[n]) if claims is not None else ()
+        worth = receipt_value.worth(ctx, rate, names, when, currency) if names and when is not None else None
+        cleared = line_balance.clears(rows, pick.receipt_line_id, pick.quantity, rate, currency, worth)
         after[pick.order_line_id] = line_balance.changed(
             rows, bills=(line_balance.BillRow(pick.receipt_line_id, pick.quantity, cleared),))
         out.append(cleared)

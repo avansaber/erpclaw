@@ -177,6 +177,9 @@ purchase_receipt_line = Table(
     Column("amount", MoneyText, nullable=False),
     Column("reason", Text, nullable=True),
     Column("stock_entry_id", String(36), nullable=True),
+    # the taxes in the order's price that its value leaves out; empty on a line from before they were left out,
+    # or when the order line's taxes are not known: its value then holds the full price
+    Column("tax_left_out", MoneyText, nullable=True),
     ForeignKeyConstraint(["company_id", "receipt_id", "currency"],
                          ["purchase_receipt.company_id", "purchase_receipt.id", "purchase_receipt.currency"],
                          name="fk_purchase_receipt_line_receipt"),
@@ -191,6 +194,7 @@ purchase_receipt_line = Table(
                     name="ck_purchase_receipt_line_accepted_math"),
     CheckConstraint(rate_check("rate"), name="ck_purchase_receipt_line_rate"),
     *_amount("purchase_receipt_line", "amount", "not_negative"),
+    *_amount("purchase_receipt_line", "tax_left_out", "not_negative"),
 )
 
 purchase_return = Table(

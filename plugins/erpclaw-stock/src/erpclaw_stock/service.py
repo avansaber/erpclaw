@@ -22,7 +22,7 @@ from sqlalchemy import func, select
 from erpclaw_core import accounts, ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, new_id, now
-from erpclaw_core.money import MINOR_UNITS, MoneyError, canonical, fmt_qty, quantize, to_amount
+from erpclaw_core.money import MINOR_UNITS, MoneyError, canonical, fmt_qty, quantize, to_amount, to_decimal
 
 from . import tables as t
 from .setup_names import warehouse_name
@@ -1180,6 +1180,18 @@ def issue(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, line
 
 # ---------------------------------------------------------------- receipts for another plugin's document (the goods-in pair)
 
+def _stated_value(said: object, most: Decimal, currency: str, line_no: int) -> Decimal:
+    """A receipt line's stated value: exact money above zero and not above the quantity times the rate."""
+    try:
+        value = to_decimal(said)
+    except Exception:
+        value = None
+    if value is None or not value.is_finite() or quantize(value, currency) != value or value <= 0 or value > most:
+        raise Refusal(f"Line {line_no}: the stated value {said} must be above zero and at most "
+                      f"{money_text(most, currency)}, the quantity times the rate.", "bad_value", line=line_no)
+    return value
+
+
 def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: bool,
                    first_line: int = 1) -> list[Move]:
     """Receipt lines as `_receipt_move` values them, over all the lines with one shared map of pairs (as
@@ -1204,6 +1216,8 @@ def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: boo
         if value == 0:
             raise Refusal(f"That receipt is worth less than {smallest_unit(ctx.currency)} at that rate.",
                           "receipt_below_minor_unit", unit=smallest_unit(ctx.currency))
+        if line.get("value") is not None:
+            value = _stated_value(line["value"], value, ctx.currency, n)
         marks = lotmod.item_marks(ctx, line["item"])
         res = lotmod.resolve_receipt_lot(
             ctx, line["item"], item_row["name"], marks, line.get("lot"),

@@ -25,7 +25,7 @@ from erpclaw_core.accounts import SPECIAL_LEAVES
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.dates import display_day
-from erpclaw_core.money import MAX_INTEGER_DIGITS, MoneyError, canonical, fmt, quantize, to_amount, to_decimal, upper_code
+from erpclaw_core.money import MAX_INTEGER_DIGITS, fmt_qty, MoneyError, canonical, fmt, quantize, to_amount, to_decimal, upper_code
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugin_text import say
 from erpclaw_core.plugins import call_service, is_enabled, pack_for_country
@@ -35,7 +35,7 @@ from . import credits, submit
 from . import tables as t
 from .bill_tax import input_tax_lines
 from .match import read_settings as _read_settings
-from .order_taxes import LineTax, check_usable, of_order_line, tax_kinds, zero_tax_names
+from .order_taxes import LineTax, _choices, check_usable, of_order_line, tax_kinds, zero_tax_names
 from .suppliers import refuse_if_blocked
 
 NAME = "record_bill"
@@ -118,21 +118,45 @@ def _order_line_taxes(ctx: Ctx, pick, bill_date: date, n: int) -> tuple[tuple[st
     if us_books:
         kept = zero_tax_names(ctx, order, line, kept)
     if kept.names == []:
-        return (), None
+        return (), _no_tax_named(ctx, pick, bill_date, n)
     if us_books:
         return (), _us_tax_words(ctx, order, line, kept, where)
     if kept.names is None:
         return (), (f"{pick.order_number} has tax on it, but the books do not say which tax line "
                     f"{pick.order_line_no} has, so no tax is added. Name the taxes for this line, or [] for none.")
-    # Goods go into stock at the order's price, so a tax in that price is never taken over by itself: claiming it
-    # leaves the same amount as a price difference, which the owner has to ask for.
+    # A receipt that left nothing out (one from before the tax was left out, or with no tax in the price on its
+    # day) holds the whole price in its value, so a tax in the price on the bill's day is not taken over by itself:
+    # claiming it leaves the same amount as a price difference, which the owner has to ask for. Goods that came in
+    # without a tax, or that are not in yet, take the tax in the price on the bill's day. The rate on the order's
+    # day plays no part.
     not_filled = (f"The order's tax on {where} ({_named(kept.names)}) is not filled in: the price includes tax, and "
                   "the goods go into stock at that price. Should this bill claim it? Then name it for this line; it "
                   "shows as a price difference.")
-    if not pick.service and kept.holds_tax(to_decimal(line["amount"])):
+    left_out = _left_out_of(ctx, pick)
+    if not pick.service and left_out is not None:
+        # With the Tax app off this is refused, as a tax on top is: the receipt left a tax out that no bill claims.
+        check_usable(ctx, kept.names, bill_date, pick.order_number, pick.order_line_no,
+                     bill_goods.line_path(n, "taxes"))
+        from .orders import OrderTaxLine, compute_order_tax
+
+        on_bill = compute_order_tax(ctx, [OrderTaxLine(pick.amount, pick.quantity, tuple(kept.names))], bill_date,
+                                    ctx.currency)
+        claimed = pick.amount - on_bill.untaxed
+        share = _left_out_share(ctx, pick)
+        if left_out > 0 and share != claimed and _rate_moved(ctx, pick, kept.names, claimed):
+            return tuple(kept.names), (
+                f"The price includes {_named(kept.names)}. The goods came in without {fmt(share, ctx.currency)} of "
+                f"tax, and this bill claims {fmt(claimed, ctx.currency)} by the rate of its day, so the "
+                f"{fmt(abs(claimed - share), ctx.currency)} between them shows as a price difference.")
+        if claimed > 0 and left_out > 0:
+            return tuple(kept.names), (f"The price includes {_named(kept.names)}. The goods came in without it, so "
+                                       f"this bill claims {fmt(claimed, ctx.currency)}.")
+        return tuple(kept.names), None
+    if not pick.service and _choices(ctx, bill_date) is None and kept.holds_tax(to_decimal(line["amount"])):
+        # The Tax app is off: the goods came in at the full price, and the bill asks as it always did.
         return (), not_filled
     check_usable(ctx, kept.names, bill_date, pick.order_number, pick.order_line_no, bill_goods.line_path(n, "taxes"))
-    # A tax in the price can get a rate after the order was made, so the bill line is worked out on its own day too.
+    # The question stays only when the bill's day has a tax in the price.
     if not pick.service:
         from .orders import OrderTaxLine, compute_order_tax
 
@@ -141,6 +165,137 @@ def _order_line_taxes(ctx: Ctx, pick, bill_date: date, n: int) -> tuple[tuple[st
         if on_bill.untaxed != pick.amount:
             return (), not_filled
     return tuple(kept.names), None
+
+
+def _left_out_of(ctx: Ctx, pick) -> Decimal | None:
+    """What the receipt a goods line bills left out of its value, as stored on the receipt line, also with the Tax
+    app off: None for a receipt from before the tax was left out, or one that left out nothing (the present
+    question stays); for a line with no goods in yet, 0.00 when the order line has a tax that its receipts leave
+    out (with the Tax app on)."""
+    from . import receipt_value
+    from .order_tables import purchase_receipt_line
+
+    if pick.service:
+        return None
+    if pick.receipt_line_id is None:
+        if _choices(ctx, ctx.today) is None:
+            return None
+        return Decimal(0) if receipt_value.terms(ctx, {"id": pick.order_line_id}).names else None
+    held = ctx.conn.execute(select(purchase_receipt_line.c.tax_left_out).where(
+        purchase_receipt_line.c.company_id == ctx.company_id,
+        purchase_receipt_line.c.id == pick.receipt_line_id)).scalar_one_or_none()
+    if held is None or to_decimal(held) == 0:
+        return None
+    return to_decimal(held)
+
+
+def _rate_moved(ctx: Ctx, pick, names, claimed: Decimal) -> bool:
+    """Whether the tax in a goods line's price was another one on the day of a receipt whose units it takes than on
+    the bill's day: what the line would claim on that receipt's day is not what it claims. A day that cannot be
+    told counts as the same."""
+    from . import receipt_value
+    from .order_tables import purchase_receipt, purchase_receipt_line
+
+    if pick.taken_lines:
+        days = ctx.conn.execute(select(purchase_receipt.c.receipt_date).distinct().join(
+            purchase_receipt_line, (purchase_receipt_line.c.company_id == purchase_receipt.c.company_id)
+            & (purchase_receipt_line.c.receipt_id == purchase_receipt.c.id)).where(
+            purchase_receipt.c.company_id == ctx.company_id,
+            purchase_receipt_line.c.id.in_(list(pick.taken_lines)))).scalars().all()
+    elif pick.receipt_id is not None:
+        days = ctx.conn.execute(select(purchase_receipt.c.receipt_date).where(
+            purchase_receipt.c.company_id == ctx.company_id,
+            purchase_receipt.c.id == pick.receipt_id)).scalars().all()
+    else:
+        days = []
+    for day in days:
+        untaxed = receipt_value.untaxed(ctx, pick.amount, pick.quantity, tuple(names), day, ctx.currency)
+        if untaxed is not None and pick.amount - untaxed != claimed:
+            return True
+    return False
+
+
+def _left_out_share(ctx: Ctx, pick) -> Decimal:
+    """The share of the tax its receipt lines left out that the units of one goods line take, over each receipt
+    line it takes by the count of the line balance: the stored amounts, not a new split, so that it is what the
+    bill leaves in price variance when it does not claim it."""
+    share = getattr(pick, "left_out_share", None) or Decimal(0)
+    return quantize(share if share > 0 else Decimal(0), ctx.currency)
+
+
+def _not_claimed(ctx: Ctx, pick, taxes: tuple, day: date) -> str | None:
+    """The note on a goods line that names no tax while its receipts left one out: the stored share of its units
+    goes to price variance."""
+    if taxes or pick.service:
+        return None
+    gap = _left_out_share(ctx, pick)
+    if gap <= 0:
+        return None
+    return (f"The goods came in without the tax in their price ({fmt(gap, ctx.currency)}). This bill does not claim "
+            f"it, so {fmt(gap, ctx.currency)} goes to Purchase Price Variance as a cost.")
+
+
+def _no_tax_named(ctx: Ctx, pick, bill_date: date, n: int) -> str | None:
+    """A goods line whose order line names no tax, while its receipts left a tax out (an earlier bill claimed one):
+    with the Tax app off it is refused, as a tax the order names is; else the card says the tax goes to price
+    variance."""
+    if pick.service or _left_out_share(ctx, pick) <= 0:
+        return None
+    if _choices(ctx, bill_date) is None:
+        names = _claimed_names(ctx, pick.order_line_id)
+        field = bill_goods.line_path(n, "taxes")
+        if names:
+            check_usable(ctx, names, bill_date, pick.order_number, pick.order_line_no, field)
+        raise Refusal(f"{pick.order_number} line {pick.order_line_no} has a tax in the price, and the Tax app is "
+                      "switched off. Switch the Tax app on, or say the line has no tax.", "order_tax_app_off",
+                      field=field)
+    return _not_claimed(ctx, pick, (), bill_date)
+
+
+def _claimed_names(ctx: Ctx, order_line_id: str) -> list[str]:
+    """The taxes in the price that bills of an order line claimed, by name, as their stored tax rows hold them."""
+    from .receipt_value import BILL_VOUCHER
+
+    bills = sorted({r[0] for r in ctx.conn.execute(select(t.purchase_bill_line.c.bill_id).where(
+        t.purchase_bill_line.c.company_id == ctx.company_id,
+        t.purchase_bill_line.c.order_line_id == order_line_id)).all()})
+    if not bills:
+        return []
+    try:
+        rows = call_service(ctx, "purchases", "tax.stored_lines_batch", {"vouchers": [
+            {"voucher_type": BILL_VOUCHER, "voucher_id": bill_id} for bill_id in bills]})["rows"]
+    except Refusal:
+        return []
+    lines = {(r[0], r[1]) for r in ctx.conn.execute(select(t.purchase_bill_line.c.bill_id, t.purchase_bill_line.c.line_no)
+                                                    .where(t.purchase_bill_line.c.company_id == ctx.company_id,
+                                                           t.purchase_bill_line.c.order_line_id == order_line_id))}
+    return list(dict.fromkeys(row["name"] for row in rows
+                              if row["kind"] == "tax" and row["price_included"]
+                              and (row["voucher_id"], row["line_no"]) in lines))
+
+
+def _not_on_order(ctx: Ctx, pick, taxes: tuple, day: date) -> str | None:
+    """The note on a goods line that claims a tax in the price that its order line does not name: its goods came in
+    at the full price, so the tax shows as a price difference."""
+    from . import receipt_value
+
+    if not taxes or pick.service or pick.receipt_line_id is None:
+        return None
+    if receipt_value.terms(ctx, {"id": pick.order_line_id}).names != ():
+        return None
+    untaxed = receipt_value.untaxed(ctx, pick.amount, pick.quantity, taxes, day, ctx.currency)
+    if untaxed is None or untaxed == pick.amount:
+        return None
+    from .order_tables import purchase_receipt_line
+
+    held = ctx.conn.execute(select(purchase_receipt_line.c.tax_left_out).where(
+        purchase_receipt_line.c.company_id == ctx.company_id,
+        purchase_receipt_line.c.id == pick.receipt_line_id)).scalar_one_or_none()
+    if held is not None and to_decimal(held) > 0:
+        return None
+    gap = fmt(pick.amount - untaxed, ctx.currency)
+    return (f"The order did not name this tax, so the goods came in at the full price. {gap} shows as a price "
+            "difference. If nothing is billed yet, cancel the receipt, put the tax on the order, and receive again.")
 
 
 def refuse_blank_line_taxes(lines: list | None, key: str = "lines") -> None:
@@ -185,8 +340,8 @@ class BillLineInput(ContractInput):
     taxes: list[str] | None = Field(
         default=None, max_length=5,
         description=("The taxes on this line, each exactly as the owner said it. Leave out when the owner named "
-                     "no tax: a line billed against an order then takes that order line's taxes, but goods never "
-                     "a tax that is in the price. [] for none."))
+                     "no tax: a line billed against an order then takes that order line's taxes; goods take a tax "
+                     "that is in the price only when they came in without it or are not in yet. [] for none."))
     dimensions: dict[str, str] | None = Field(
         default=None, description=("The tags for this line, kind name to value name, at most 5. "
                                    "Leave out on a goods line for the order line tags."))
@@ -499,6 +654,13 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
         sent_tags = dict(line.dimensions) if line.dimensions else None
         if kind == "goods":
             pick = goods_picks[n]
+            if line.taxes is not None:
+                warning = _not_claimed(ctx, pick, taxes, bill_date) or _not_on_order(ctx, pick, taxes, bill_date)
+                if warning:
+                    notes.append(warning)
+            if pick.mixed_old > 0:
+                notes.append(f"{fmt_qty(pick.mixed_old)} of these {fmt_qty(pick.quantity)} came in with the tax in "
+                             "their value. Use two lines, one for each receipt.")
             if line.taxes is None:
                 taxes, warning = _order_line_taxes(ctx, pick, bill_date, n)
                 if warning:
@@ -668,7 +830,8 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
         goods_legs: list = []
         if goods_idx:
             picks = [planned[n].pick for n in goods_idx]
-            clearings, after = bill_goods.clear_lines(ctx, picks, bill_currency)
+            clearings, after = bill_goods.clear_lines(ctx, picks, bill_currency,
+                                                      [request.lines[n].taxes for n in goods_idx], request.bill_date)
             if request.submit:
                 closings = tuple(line_balance.planned(ctx, request.bill_date, after, rows))
             for n, clearing in zip(goods_idx, clearings):
@@ -1243,6 +1406,7 @@ class BillCancelPlan:
     read_set: list[tuple[str, str]]
     turned: tuple = ()  # the closing rows of this bill that the cancel turns back
     closings: tuple = ()  # the closing amounts the cancel itself makes
+    warnings: tuple = ()  # goods that came in lower because this bill claimed a tax the order does not have
 
 
 def _bill_lines_for_cancel(ctx: Ctx, bill_id: str) -> list[dict]:
@@ -1442,8 +1606,10 @@ def plan_bill_cancel(ctx: Ctx, bill: dict, when: date, *, lock: bool = False) ->
             raise Refusal(f"I can't find an account called '{line.account_id}'.", "account_unknown")
         accounts[line.account_id] = dict(row)
         rows.add(("account", line.account_id))
+    from . import receipt_value
+
     return BillCancelPlan(bill, supplier, when, original, mirror, payable, accounts, sorted(rows), turned,
-                          closings)
+                          closings, tuple(receipt_value.cancel_words(ctx, bill["id"], own_lines)))
 
 
 def _cancel_result(ctx: Ctx, bill: dict) -> Result:

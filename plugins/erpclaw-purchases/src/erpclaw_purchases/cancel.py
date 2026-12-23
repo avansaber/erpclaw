@@ -118,6 +118,8 @@ def preview_cancel(ctx: Ctx, inp: CancelBillInput) -> Preview:
         sh.line("Payable", f"{fmt(outstanding, bill_currency)} {bill_currency} outstanding becomes "
                            f"{fmt(Decimal(0), bill_currency)} {bill_currency}; status reversed.")
     _mirror_books(sh, ctx, plan)
+    for words in plan.warnings:
+        sh.warning(words)
     sh.book(f"The original entries stay; reversing entries are added on {plan.when:%d %b %Y}.")
     line_balance.show_back(sh, ctx, list(plan.turned), ctx.currency)
     line_balance.show(sh, list(plan.closings), ctx.currency)

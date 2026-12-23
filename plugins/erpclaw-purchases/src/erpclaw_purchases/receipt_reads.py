@@ -108,14 +108,18 @@ def _purchase_detail(ctx: Ctx, receipt_id: str, currency: str) -> list[dict]:
     for ln in lines:
         totals = receipt_line_totals(ctx, ln["id"])
         item_id = order_lines[ln["order_line_id"]]
-        detail.append({"line": ln["line_no"], "item": item_names[item_id],
-                       "received": fmt_qty(to_decimal(ln["received"])),
-                       "accepted": fmt_qty(to_decimal(ln["accepted"])),
-                       "rejected": fmt_qty(to_decimal(ln["rejected"])),
-                       "rate": _rate_spelling(totals["rate"], currency),
-                       "value": _money(ln["amount"], currency),
-                       "reason": ln["reason"], "returned": fmt_qty(totals["returned"]),
-                       "_value": to_decimal(ln["amount"])})
+        one = {"line": ln["line_no"], "item": item_names[item_id],
+               "received": fmt_qty(to_decimal(ln["received"])),
+               "accepted": fmt_qty(to_decimal(ln["accepted"])),
+               "rejected": fmt_qty(to_decimal(ln["rejected"])),
+               "rate": _rate_spelling(totals["rate"], currency),
+               "value": _money(ln["amount"], currency),
+               "reason": ln["reason"], "returned": fmt_qty(totals["returned"]),
+               "_value": to_decimal(ln["amount"])}
+        if ln.get("tax_left_out") is not None and to_decimal(ln["tax_left_out"]) > 0:
+            # the taxes in the order's price that the value leaves out: the bill claims them
+            one["tax_left_out"] = _money(ln["tax_left_out"], currency)
+        detail.append(one)
     return detail
 
 
@@ -183,6 +187,8 @@ def run_get(ctx: Ctx, inp: GetGoodsReceipt) -> Result:
         value_text = f"{sh.amount(ln['_value'], 'line_value', str(ln['line']))} {currency}"
         row = (f"  Line {ln['line']}: {ln['item']}, received {ln['received']}, accepted {ln['accepted']}, "
                f"rejected {ln['rejected']}, rate {ln['rate']}, value {value_text}")
+        if ln.get("tax_left_out"):
+            row += f" ({ln['tax_left_out']} tax in the price left out)"
         if ln.get("reason"):
             row += f", {ln['reason']}"
         if "returned" in ln:

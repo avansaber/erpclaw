@@ -28,11 +28,11 @@ from erpclaw_core import units as core_units
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import (Amount, Input as ContractInput, Preview, Result, Shown, WriteContract)
 from erpclaw_core.declarations import PostingType, ToolPlace
-from erpclaw_core.money import fmt_qty, quantize, to_decimal
+from erpclaw_core.money import fmt, fmt_qty, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service
 
-from . import line_balance
+from . import line_balance, receipt_value
 from .order_tables import purchase_order, purchase_receipt, purchase_receipt_line
 from .progress import (find_order, line_of, line_progress, lock_order, net_rate, order_lines,
                           recompute_status)
@@ -130,6 +130,8 @@ class PlannedLine:
     warehouse_id: str | None
     warehouse_name: str | None
     card_rows: list
+    worth: object = None  # receipt_value.LineValue of an accepted line
+    terms: object = None  # receipt_value.Terms of its order line
 
 
 @dataclass
@@ -391,20 +393,54 @@ def _request(ctx: Ctx, inp: ReceivePurchaseOrderInput) -> ReceiptRequest:
                           warehouse_name, tuple(filled))
 
 
-def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
-    order = request.order
-    period = dict(ledger.open_period(ctx, request.receipt_date))
-    srnb = ledger.account_by_type(ctx, "stock_received_not_billed")
+def _line_values(ctx: Ctx, request: ReceiptRequest) -> list:
+    """Each accepted line's value (`receipt_value.line_value`), after the earlier lines of the same receipt; None
+    for a line with nothing accepted."""
+    keys = [resolved.order_line["id"] for resolved in request.lines]
+    after = line_balance.read(ctx, keys)
+    found: dict = {}
+    out: list = []
+    for index, resolved in enumerate(request.lines):
+        key = resolved.order_line["id"]
+        if resolved.accepted <= 0:
+            out.append(None)
+            continue
+        if key not in found:
+            found[key] = receipt_value.terms(ctx, resolved.order_line)
+        got = receipt_value.line_value(ctx, resolved.order_line, resolved.accepted, resolved.rate,
+                                       request.receipt_date, after[key], ctx.currency, found[key])
+        if got.value <= 0:
+            raise Refusal(f"{resolved.item['name']}: these units come in at {fmt(got.value, ctx.currency)}, so "
+                          "they can't be received. Cancel the bill that took them first.", "receipt_value_not_positive")
+        after[key] = line_balance.changed(after[key], receipts=(
+            line_balance.ReceiptRow(f"new-{index}", resolved.accepted, got.value),))
+        out.append((got, found[key]))
+    return out
+
+
+def _stock_in(request: ReceiptRequest, values: list) -> list[dict]:
+    """The stock lines of a receipt: each accepted line with its stated value."""
     stock_in: list[dict] = []
-    for resolved in request.lines:
+    for resolved, got in zip(request.lines, values):
         if resolved.accepted > 0:
             one: dict = {"item": resolved.order_line["item_id"], "qty": fmt_qty(resolved.accepted),
                          "rate": format(resolved.rate, "f")}
+            if got is not None and got[0].value != got[0].price:
+                one["value"] = format(got[0].value, "f")
             line_warehouse = request.warehouse_id or resolved.order_line.get("warehouse_id")
             if line_warehouse is not None:
                 one["warehouse"] = line_warehouse
             one.update(resolved.passed)
             stock_in.append(one)
+    return stock_in
+
+
+def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
+    order = request.order
+    period = dict(ledger.open_period(ctx, request.receipt_date))
+    srnb = ledger.account_by_type(ctx, "stock_received_not_billed")
+    values = _line_values(ctx, request)
+    stock_in = _stock_in(request, values)
     stock_lines: list = [None] * len(request.lines)
     ledger_lines: list = []
     stock_read: list[tuple[str, str]] = []
@@ -433,6 +469,7 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
         defaulted = _default_warehouse(ctx, request)
         rejected_wid, rejected_wname = defaulted["id"], defaulted["value"]
     planned: list[PlannedLine] = []
+    line_values = values
     values: list[Decimal] = []
     for index, resolved in enumerate(request.lines):
         if resolved.accepted > 0 and stock_lines[index] is not None:
@@ -445,7 +482,9 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
         with localcontext() as precision:
             precision.prec = 60
             rejected_value = quantize(resolved.rejected * resolved.rate, ctx.currency)
-        planned.append(PlannedLine(value, rejected_value, wid, wname, cards))
+        got = line_values[index]
+        planned.append(PlannedLine(value, rejected_value, wid, wname, cards,
+                                   got[0] if got is not None else None, got[1] if got is not None else None))
         values.append(value)
     total = quantize(sum(values, Decimal(0)), ctx.currency)
     posting = list(ledger_lines)
@@ -556,7 +595,12 @@ def preview_receipt(ctx: Ctx, request: ReceiptRequest) -> Preview:
             said.received - said.rejected, resolved.accepted)
         rejected_words = fmt_qty(resolved.rejected) if said is None else said.words(
             said.rejected, resolved.rejected)
-        sh.line(resolved.item["name"], f"{accepted_words} accepted at {rate_text} = {value_text}")
+        if planned.worth is not None:
+            for label, text in receipt_value.words(resolved.item["name"], accepted_words, rate_text, planned.worth,
+                                                   planned.terms, ctx.currency, value_text):
+                sh.line(label, text)
+        else:
+            sh.line(resolved.item["name"], f"{accepted_words} accepted at {rate_text} = {value_text}")
         if resolved.rejected > 0:
             rejected_text = sh.amount(planned.rejected_value)
             if resolved.reason:
@@ -615,16 +659,8 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
     locked = lock_order(ctx, hint["id"])
     request = _request(ctx, inp)
     plan = plan_receipt(ctx, request)
-    stock_in: list[dict] = []
-    for resolved in request.lines:
-        if resolved.accepted > 0:
-            one: dict = {"item": resolved.order_line["item_id"], "qty": fmt_qty(resolved.accepted),
-                         "rate": format(resolved.rate, "f")}
-            line_warehouse = request.warehouse_id or resolved.order_line.get("warehouse_id")
-            if line_warehouse is not None:
-                one["warehouse"] = line_warehouse
-            one.update(resolved.passed)
-            stock_in.append(one)
+    stock_in = _stock_in(request, [(line.worth, line.terms) if line.worth is not None else None
+                                   for line in plan.lines])
     receipt_id = new_id()
     entry_ids: list[str] = []
     if stock_in:
@@ -663,7 +699,7 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
             order_line_id=resolved.order_line["id"], currency=ctx.currency, line_no=position,
             received=resolved.received, rejected=resolved.rejected, accepted=resolved.accepted,
             rate=resolved.rate, amount=plan.lines[position - 1].value, reason=resolved.reason,
-            stock_entry_id=entry_id))
+            stock_entry_id=entry_id, tax_left_out=_left_out(plan.lines[position - 1], ctx.currency)))
     if plan.posting:
         ledger.post(ctx, request.receipt_date, VOUCHER, receipt_id, plan.posting,
                     operation_key=operation_key)
@@ -676,6 +712,15 @@ def commit_receipt(ctx: Ctx, inp: ReceivePurchaseOrderInput, operation_key: str)
     audit(ctx, "receive_purchase_order", "purchase_receipt", receipt_id,
           detail={"number": number, "total": str(plan.total)})
     return _result(ctx, number, request.order["number"], status, plan.total)
+
+
+def _left_out(line: PlannedLine, currency: str) -> Decimal | None:
+    """What a receipt line keeps as the tax its value leaves out: empty when its value holds the full price because
+    its taxes are not known; 0.00 for a line with nothing accepted."""
+    if line.worth is None:
+        return quantize(Decimal(0), currency)
+    left = line.worth.left_out
+    return None if left is None else quantize(left, currency)
 
 
 def find_receipt_by_key(ctx: Ctx, key: str) -> Result | None:
