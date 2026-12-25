@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.15.0 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.15.1 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -90,7 +90,7 @@ ERPClaw works with models that opencode supports with tool calling. With your bo
 
 ## New in 3.15
 
-ERPClaw 3.15.0, which this guide installs, adds these since 3.14.8. The full list is in the [changelog](CHANGELOG.md).
+ERPClaw 3.15, which this guide installs, adds these since 3.14.8. The newest release, 3.15.1, repairs three faults. The full list is in the [changelog](CHANGELOG.md).
 
 - **The tax of an item.** An item holds its tax for sales and, outside US books, for purchases, and your books can have a normal tax. An invoice, the invoice of an order or a quote, a service visit bill and a time bill take the item's tax, else the normal tax; a counter sale takes the item's tax, else the till's tax. A card that adds no tax where one is due asks for your Yes, also within a posting limit.
 - **An invoice date.** An invoice takes a date and a due date, also a past day in an open month.

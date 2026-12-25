@@ -213,8 +213,10 @@ def get_delivery_note_document(ctx: Ctx, inp: DeliveryNoteDocument) -> Result:
     model = delivery_document_model(data)
     number = data["number"]
     sh = Shown(data["currency"])
-    figures = [sh.quantity(ln["quantity"], "quantity", f"line {ln['line']}") for ln in data["lines"]]
+    figures = []
     for ln in data["lines"]:
+        # Line by line, as the text reads: the quantity of a line, then what was taken back from it.
+        figures.append(sh.quantity(ln["quantity"], "quantity", f"line {ln['line']}"))
         if "returned" in ln:
             sh.quantity(ln["returned"], "returned", f"line {ln['line']}")
     shown = ", ".join(

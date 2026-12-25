@@ -155,22 +155,25 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
         if row["lot"] is not None:
             where += f" lot {row['lot']}"
         ordered = promised.get((row["item_id"], row["warehouse_id"]))
-        orders_text = ""
+        orders_text = held_text = free_text = ""
         if ordered is not None:
             # Open customer orders hold stock that no reservation covers: say it, and what is free after them.
             held_text = fmt_qty(ordered)
             free_text = fmt_qty(max(ZERO, free - ordered))
             orders_text = f", {held_text} due on open orders, {free_text} free after them"
+        lines.append(f"{where}: {on_hand} {row['unit']} on hand, {reserved} reserved, "
+                     f"{available} available{orders_text}, {value} {currency}")
+        # The figures stand in the order of the line's text: the order check reads them in that order.
+        figures += [on_hand, reserved, available]
+        amounts += [Amount("on_hand", where, on_hand, currency, kind=QUANTITY),
+                    Amount("reserved", where, reserved, currency, kind=QUANTITY),
+                    Amount("available", where, available, currency, kind=QUANTITY)]
+        if ordered is not None:
             figures += [held_text, free_text]
             amounts += [Amount("on_orders", where, held_text, currency, kind=QUANTITY),
                         Amount("free_after_orders", where, free_text, currency, kind=QUANTITY)]
-        lines.append(f"{where}: {on_hand} {row['unit']} on hand, {reserved} reserved, "
-                     f"{available} available{orders_text}, {value} {currency}")
-        figures += [on_hand, reserved, available, value]
-        amounts += [Amount("on_hand", where, on_hand, currency, kind=QUANTITY),
-                    Amount("reserved", where, reserved, currency, kind=QUANTITY),
-                    Amount("available", where, available, currency, kind=QUANTITY),
-                    Amount("value", where, money_text(row["value"], currency), currency)]
+        figures.append(value)
+        amounts.append(Amount("value", where, money_text(row["value"], currency), currency))
     if inp.page * PAGE_SIZE < count:
         lines.append(f"Page {inp.page} of {(count + PAGE_SIZE - 1) // PAGE_SIZE}; ask for page {inp.page + 1} "
                      "to see more")

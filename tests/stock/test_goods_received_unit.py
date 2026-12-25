@@ -145,7 +145,7 @@ def test_si1_paid_receipt_card_and_amount_without_payable(world):
 
 
 def test_si2_owed_receipt_and_actual_outstanding_card(world):
-    world.c.owed=[dict(id="old",source_number="GR-2026-00000",posting_date=DAY,amount=D(50),outstanding=D(50),status="open")]
+    world.c.owed=[dict(id="old",source_number="GR-2026-00000",posting_date=DAY,amount=D(50),outstanding=D(50),functional_outstanding=D(50),status="open")]
     req=request("still_owed",lines=(g.ReceiptLine("item",200,"7.25"),))
     plan=g.plan_goods_received(world.ctx,req)
     assert plan.total==D("1450.00") and plan.owed_after==D("1500.00")
@@ -274,7 +274,7 @@ def test_actual_card_changes_for_destination_codes_and_owed_total(world,monkeypa
     external=g.preview_goods_received(world.ctx,req).card.as_dict()
     assert {row for row in g.goods_received_read_set(world.ctx,req) if row[0]=="account_map"}=={("account_map","map-inventory"),("account_map","map-ap")}
     codes["ap"]="A2";changed=g.preview_goods_received(world.ctx,req).card.as_dict()
-    world.c.owed=[dict(id="old",source_number="GR-old",posting_date=DAY,outstanding=D(50))]
+    world.c.owed=[dict(id="old",source_number="GR-old",posting_date=DAY,outstanding=D(50),functional_outstanding=D(50))]
     owing=g.preview_goods_received(world.ctx,req).card.as_dict()
     monkeypatch.setattr(g.integration,"system_of_record",lambda *a:("external","ERP Two"))
     destination=g.preview_goods_received(world.ctx,req).card.as_dict()
