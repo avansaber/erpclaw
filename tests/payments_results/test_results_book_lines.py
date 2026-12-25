@@ -150,8 +150,8 @@ def test_a_foreign_payment_card_shows_each_line_at_what_posts(stage, monkeypatch
 
 
 def test_refund_cards_show_each_line_at_what_posts(stage, monkeypatch):
-    """The payment, the refund from the payment's credit and the refund that reverses the payment and pays
-    the rest again: each card's lines are the posted lines, in books money as before."""
+    """The payment, the refund from the payment's credit and the refund that stands on the invoice the payment
+    paid: each card's lines are the posted lines, in books money as before."""
     engine, owner = stage
     add_customer(engine, owner, "Hooli", monkeypatch)
     add_item(engine, owner, "Widget", "45.00", monkeypatch)
@@ -173,9 +173,7 @@ def test_refund_cards_show_each_line_at_what_posts(stage, monkeypatch):
     assert [entry["text"] for entry in card["books"]] == [
         "1200 Accounts Receivable: debit 10.00 USD (Hooli)",
         "1195 Stripe Clearing: credit 10.00 USD",
-        "1195 Stripe Clearing: credit 135.00 USD",
-        "1200 Accounts Receivable: debit 135.00 USD (Hooli)",
-        "1195 Stripe Clearing: debit 100.00 USD",
-        "1200 Accounts Receivable: credit 100.00 USD (Hooli)"]
+        "1200 Accounts Receivable: debit 35.00 USD (Hooli)",
+        "1195 Stripe Clearing: credit 35.00 USD"]
     posted = _approve_matching(engine, owner, card)
     assert posted["data"] == {"posted": 2, "pending": []}, posted["data"]

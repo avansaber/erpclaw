@@ -11,8 +11,8 @@ import pytest
 import erpclaw_move_in
 from erpclaw_core.plugins import REGISTRY, Registry, load_plugins
 
-# The plugin's own reads: the header read of a held file and the status of the imports.
-READS = {"movein_file_header": "read", "movein_status": "read"}
+# The plugin's own reads: the files held, the header read of a held file and the status of the imports.
+READS = {"movein_files": "read", "movein_file_header": "read", "movein_status": "read"}
 
 
 @pytest.fixture(autouse=True)

@@ -111,7 +111,7 @@ def world(monkeypatch):
     counter = {"id": "equity", "number": "3900", "name": "Opening Balance Equity", "frozen": False}
     year = {"id": "fy", "start_date": START}
     period = {"id": "period", "status": "open", "fiscal_year_id": "fy"}
-    monkeypatch.setattr(o, "_books_start", lambda ctx: (year, period))
+    monkeypatch.setattr(o, "_books_start", lambda ctx: (START, year, period))
     monkeypatch.setattr(masters, "find_item", lambda ctx, said: masters._match([item], said, "item", plural=True))
     monkeypatch.setattr(s, "warehouses", lambda ctx: [wh])
     monkeypatch.setattr(s, "head", lambda *a, **kw: None)
@@ -298,16 +298,19 @@ def test_books_start_query_is_company_scoped_and_ordered(monkeypatch):
         queries.append(stmt)
         return ReadResult({"id": "first", "start_date": START})
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=execute), company_id="co")
+    monkeypatch.setattr(o, "books_start", lambda ctx: START)
     monkeypatch.setattr(ledger, "open_period", lambda ctx, date: {"id": "p", "date": date})
-    year, period = o._books_start(ctx)
-    assert year["start_date"] == period["date"] == START
-    sql = str(queries[0]); assert "fiscal_year.company_id =" in sql and "ORDER BY fiscal_year.start_date" in sql and "LIMIT" in sql
+    when, year, period = o._books_start(ctx)
+    assert when == year["start_date"] == period["date"] == START
+    sql = str(queries[0]); assert "fiscal_year.company_id =" in sql and "fiscal_year.start_date <=" in sql
+    assert "fiscal_year.end_date >=" in sql and "ORDER BY fiscal_year.start_date" in sql and "LIMIT" in sql
     assert "co" in queries[0].compile().params.values()
 
 
 @pytest.mark.parametrize("code,expected", [("period_closed", "opening_period_closed"), ("no_period", "no_period")])
 def test_books_start_period_refusal_is_actionable(monkeypatch, code, expected):
     ctx = SimpleNamespace(conn=SimpleNamespace(execute=lambda q: ReadResult({"id": "fy", "start_date": START})), company_id="co")
+    monkeypatch.setattr(o, "books_start", lambda ctx: START)
     def refuse(*a): raise Refusal("Period unavailable.", code)
     monkeypatch.setattr(ledger, "open_period", refuse)
     with pytest.raises(Refusal) as exc: o._books_start(ctx)

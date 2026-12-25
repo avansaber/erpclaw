@@ -140,14 +140,16 @@ def test_downgrade_protects_drawer_history(engine):
     from sqlalchemy import inspect
     from erpclaw_pos.migrations.versions import pos_0001_tills as migration
 
-    from erpclaw_pos.migrations.versions import pos_0002_returns as returns
+    from erpclaw_pos.migrations.versions import pos_0002_returns as returns, pos_0003_return_session as paying
 
     with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        paying.downgrade()
         returns.downgrade()
         migration.downgrade()
         assert not inspect(conn).has_table("pos_till")
         migration.upgrade()
         returns.upgrade()
+        paying.upgrade()
         assert set(migration.creates) <= set(inspect(conn).get_table_names())
     c = Counter(engine).start(opened=False)
 

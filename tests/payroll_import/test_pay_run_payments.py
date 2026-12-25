@@ -275,9 +275,10 @@ def test_a_link_holds_the_run_and_the_entry_until_it_is_taken_back(engine):
     code, words = _refused(b, "reverse_pay_run", run=RUN)
     assert (code, words) == ("held_by_payment", f"{RUN} is paid by {entry}, so it cannot be reversed. Take back "
                              f"the link of {entry} first, then reverse the pay run.")
-    code, words = _refused(b, "reverse_journal", journal=entry)
-    assert (code, words) == ("held_by_pay_run", f"{entry} is linked as a payment of pay run {RUN}, so it cannot "
-                             f"be undone. Take back the link to {RUN} first, then undo the journal.")
+    undo = _propose(b, "reverse_journal", {"journal": entry})  # the answer ends with the undo: the card says so
+    assert undo.status == "card", undo.text
+    assert (f"Wages: {entry} paid {RUN}. From 26 Oct 2026 this pay run owes 3,911.37 again."
+            in _card_text(undo)), _card_text(undo)
     for line in (1, 2):
         code, words = _refused(b, "recategorize_transaction", voucher=entry, line=line, account="2130")
         assert (code, words) == ("held_by_pay_run", f"Line {line} of {entry} belongs to a payment linked to pay "
@@ -288,9 +289,10 @@ def test_a_link_holds_the_run_and_the_entry_until_it_is_taken_back(engine):
     assert "Open after: 3,911.37" in _card_text(taken), _card_text(taken)
     assert approvals.approve(b.engine, taken.approval_id, taken.digest).status == "committed"
     assert _states(b)["2120"] == ("0.00", "3911.37", "open")
-    _do(b, "reverse_journal", journal=entry)
-    code, words = _refused(b, "link_pay_run_payment", run=RUN, entry=entry, account="2120", amount="1.00")
-    assert (code, words) == ("pay_entry_reversed", f"{entry} is reversed, so it pays nothing. Link the entry "
+    same_day = _entry(b, day="2026-10-26")
+    _do(b, "reverse_journal", journal=same_day)
+    code, words = _refused(b, "link_pay_run_payment", run=RUN, entry=same_day, account="2120", amount="1.00")
+    assert (code, words) == ("pay_entry_reversed", f"{same_day} is reversed, so it pays nothing. Link the entry "
                              "that replaced it.")
     other = _entry(b)
     _do(b, "reverse_pay_run", run=RUN)
@@ -373,9 +375,10 @@ def test_books_with_the_app_off_still_undo_an_entry(engine):
 def _older_books(b: Books) -> None:
     """The books as the first payroll migration left them: no link table, the branch at its first revision."""
     with b.engine.begin() as conn:
+        conn.execute(text("DROP TABLE wage_payment"))
         conn.execute(text("DROP TABLE pay_run_payment"))
         conn.execute(text("UPDATE alembic_version SET version_num = 'pay_0001_runs' "
-                          "WHERE version_num = 'pay_0002_payments'"))
+                          "WHERE version_num = 'pay_0003_wage_answers'"))
 
 
 def test_update_of_older_books_adds_the_links_and_keeps_the_runs(request, engine):

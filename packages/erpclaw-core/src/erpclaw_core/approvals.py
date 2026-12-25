@@ -48,6 +48,7 @@ from importlib.metadata import version
 from packaging.version import InvalidVersion, Version
 from collections.abc import Callable
 
+from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
 
@@ -238,6 +239,58 @@ def check_date_source(ctx, contract: Contract, inp, source: dict, owner_words: s
         raise bad
 
 
+#: Where the name finders leave their notes (`masters.match_noted`): the card takes them out.
+READ_AS = "read_as"
+#: Free text fields: a name the card read is never looked for in them.
+FREE_TEXT_FIELDS = frozenset({"note", "memo", "reason", "description"})
+#: A field named after a kind of record, with the kinds of note it may carry: a supplier's note never stands on
+#: a customer field.
+KIND_FIELDS = {"customer": {"customer"}, "supplier": {"supplier"}, "party": {"customer", "supplier"},
+               "item": {"item"}, "account": {"account"}, "tax": {"tax"}, "warehouse": {"warehouse"}}
+
+
+def _text_fields(value, path: str = ""):
+    """(dotted path, text) for each text of a request's fields, free text left out; list members by index."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if str(key) not in FREE_TEXT_FIELDS:
+                yield from _text_fields(inner, f"{path}.{key}" if path else str(key))
+    elif isinstance(value, (list, tuple)):
+        for index, inner in enumerate(value):
+            yield from _text_fields(inner, f"{path}.{index}" if path else str(index))
+    elif isinstance(value, str) and path:
+        yield path, value
+
+
+def _read_as_rows(inp, notes: list[dict], filled: list[dict]) -> list[dict]:
+    """One `filled_in` row (why `read_as`) for each note, on the fields of the request that hold its text, so the
+    card says "You said Smith. In the books: Smith & Sons." A field whose name is the kind of the note goes first;
+    a field named after another kind of record never takes it; a field the card already explains as read is left
+    as it is. A request that is no input model, or a name the contract looked up for itself, makes no row."""
+    if not notes or not isinstance(inp, BaseModel):
+        return []
+    try:
+        texts = list(_text_fields(inp.model_dump(mode="json")))
+    except Exception:
+        return []
+    taken = {row.get("field") for row in filled if row.get("why") == "read_as"}
+    rows, seen = [], set()
+    for note in notes:
+        key = (note["what"], note["said"], note["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        said = note["said"].strip()
+        paths = [p for p, text in texts if text.strip() == said and p not in taken
+                 and note["what"] in KIND_FIELDS.get(p.split(".")[-1], {note["what"]})]
+        own = [p for p in paths if p.split(".")[-1] == note["what"]]
+        for path in own or paths:
+            taken.add(path)
+        if own or paths:  # one row for the note, on its first field: the card stays small
+            rows.append({"field": (own or paths)[0], "value": note["name"], "why": "read_as", "text": note["text"]})
+    return rows
+
+
 #: The Company line of a card made while the company is still in setup (the hosted-model consent card).
 PENDING_COMPANY_LINE = "Not set up yet"
 
@@ -248,8 +301,13 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     and its date's source last among its lines when the assistant drafted it. With a preparer, a repeat of a
     change that posted for them in the last 30 minutes is noted as a warning, inside the digest. When the preview
     states what its approver needs, the card keeps it under `needs`, inside the digest."""
+    ctx.extra.pop(READ_AS, None)  # a note of an earlier lookup is never this card's
     preview = contract.preview(ctx, inp)
+    notes = ctx.extra.pop(READ_AS, [])
     card = preview.card.as_dict()
+    read_as = _read_as_rows(inp, notes, card.get("filled_in") or [])
+    if read_as:
+        card["filled_in"] = [*(card.get("filled_in") or []), *read_as]
     if (contract.name == "switch_off_plugin"
             and plugin_switch.books_view_needed(ctx.conn, contract.name, inp.model_dump())):
         preparer_id = ctx.extra.get("preparer_id")
@@ -272,6 +330,8 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
                                               contract_name=contract.name, inp=inp)
         except Exception:
             note = None
+        finally:
+            ctx.extra.pop(READ_AS, None)  # the lookups of an old card make no note on this one
         if note:
             card["warnings"] = [*card.get("warnings", []), note]
     check_card_amounts(card)  # a card whose amounts disagree with what the owner reads is never stored or shown

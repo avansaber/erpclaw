@@ -33,20 +33,35 @@ from . import addresses as ad
 from . import attachments as at
 from . import discounts as d
 from . import price_lists
+from . import tax_words
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
 
 from .invoices import (InvoiceItem, NO_TAX_NOTICE, Number, StockLineFields, _label, _money, _period,
-                       _stock_books, _stock_lines)
+                       _stock_books, _stock_lines, refuse_excessive_rate)
 
 
 # ---------- create_sales_order ----------
 
+class OrderItem(InvoiceItem):
+    rate: Number | None = Field(
+        default=None, exclude_if=ss.not_named,
+        description="Only when the owner said a price: that unit price, as decimal text, "
+                    "e.g. 120.00. Else leave it out; the customer's price list or the item's own price is used.")
+
+    @field_validator("rate")
+    @classmethod
+    def _rate_scale(cls, value):
+        if value is not None and value.as_tuple().exponent < -4:
+            raise ValueError("a stated rate can have at most four decimal places")
+        return value
+
+
 class CreateSalesOrder(Input):
     customer: str = Field(description="Customer name exactly as the owner said it.",
                           max_length=200)
-    items: list[InvoiceItem] = Field(min_length=1, max_length=20)
+    items: list[OrderItem] = Field(min_length=1, max_length=20)
     delivery_date: dt.date | None = Field(
         default=None, description="When the customer wants it (ISO). Leave this out unless the person names it; "
                                   "the books use the order date.")
@@ -64,9 +79,12 @@ def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
         item_allows(ctx, item, "sell", field=f"items.{n}.item")
         lines.append((item, li.quantity))
     ss.guard(ctx, [item for item, _ in lines])
-    # each line at the customer's list rate when its list prices it, else at the item's rate; the discount
-    # lowers the total only
-    priced, net = s.price_lines(ctx, lines, customer_id=cust["id"])
+    for li, (item, _) in zip(inp.items, lines):
+        if li.rate is not None:
+            refuse_excessive_rate(ctx, li.rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0])
+    # each line at the rate said, else at the customer's list rate when its list prices it, else at the item's
+    # rate (the rule of `price_lines`, the same for every sales document); the discount lowers the total only
+    priced, net = s.price_lines(ctx, lines, [li.rate for li in inp.items], customer_id=cust["id"])
     dpct, damt, total = d.creation_discount(ctx, net, inp.discount_percent, inp.discount_amount)
     avail = [ss.available(ctx, p.item) if ss.is_stock(p.item) else None for p in priced]
     return cust, priced, net, dpct, damt, total, avail, ad.shipping_row(ctx, cust["id"])
@@ -87,10 +105,7 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
         sh.line("Ship to", ad.address_text(ship))
     for k, (p, a) in enumerate(zip(priced, avail)):
         sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}")
-        if p.price_list is not None:  # a line at the standard rate names no list
-            sh.filled(f"items.{k}.price_list", p.price_list, "customer_price_list",
-                      f"{p.price_list}: you did not send items.{k}.price_list, and {cust['name']} is on the "
-                      f"{p.price_list} price list.")
+        price_lists.card_list_filled(sh, k, p.price_list, cust["name"])  # a line at the standard rate names none
         if a is not None:  # the shortfall is stated before approval; the order keeps the full quantity
             gap = p.quantity - a
             sh.line("Stock", f"{fmt_qty(a)} available, {fmt_qty(gap)} short" if gap > 0 else f"{fmt_qty(a)} available")
@@ -102,18 +117,26 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
         sh.filled("delivery_date", delivery.isoformat(), "order_date",
                   f"{delivery.isoformat()}: you did not send delivery_date, so the order date is used.")
     sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX_NOTICE)
+    words = tax_words.kept_tax_words(ctx, cust["id"], [_kept_line(p) for p in priced])
+    for word in words:
+        sh.line("Tax note", word)
     sh.book("Nothing posts to the books: an order moves no stock and reserves none.")
     sh.title("Create a sales order")
     return Preview(sh.card(), state_token(cust["id"], delivery, s.tax_on(ctx), dpct, damt,
-                                     ship["id"] if ship is not None else None,
+                                     ship["id"] if ship is not None else None, *words,
                                      *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]),
                   needs=ApprovalNeeds(amount=total))
+
+
+def _kept_line(p) -> dict:
+    """A priced line of a new order as the tax words read it: its item, its rate and where the rate came from."""
+    return {"item_id": p.item["id"], "rate": format(p.rate, "f"), "listed": ss.listed_flag(p.price_list)}
 
 
 def read_set_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> list[tuple[str, str]]:
     cust, priced, _, _, _, _, _, ship = _order_plan(ctx, inp)
     rows = [("company", ctx.company_id), ("party", cust["id"]), _period(ctx, ctx.today),
-            *[("item", p.item["id"]) for p in priced]]
+            *[("item", p.item["id"]) for p in priced], *tax_words.read_rows(ctx, cust["id"], [p.item["id"] for p in priced])]
     if ship is not None:
         rows.append(("sales_customer_address", ship["id"]))
     return rows + price_lists.price_read_rows(ctx, cust["id"], [p.item["id"] for p in priced])

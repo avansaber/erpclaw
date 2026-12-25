@@ -1,8 +1,10 @@
 """The proof that a move ties: each account against its source row.
 
-Every balance is read as of the first day of the books, so entries posted
-later never change the answer. The source figures come from the one balances
-file; the open-item and stock ties come from the files and the hand position.
+Every balance is the balance that the move gave the account: the postings of
+the move itself (opening, opening stock, old open items and the sign-off), by
+their kind, with their undos, on any day. Other entries never change the
+answer. The source figures come from the one balances file; the open-item and
+stock ties come from the files and the hand position.
 """
 from __future__ import annotations
 
@@ -10,11 +12,11 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from erpclaw_core import ledger
 from erpclaw_core import models as m
-from erpclaw_core.common import Ctx
+from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Shown
 from erpclaw_core.money import quantize, to_decimal
 from erpclaw_core.payable_tables import supplier_payable
@@ -61,16 +63,149 @@ class Proof:
     rows: list[ProofRow] = field(default_factory=list)
     matches: bool = False
     failures: list[str] = field(default_factory=list)
+    source_net_debit: Decimal | None = None
+    source_net_credit: Decimal | None = None
+    equity_by_hand: Decimal = ZERO
+    equity_number: str = ""
+    equity_name: str = ""
+    undone_invoices: Decimal = ZERO
+    undone_bills: Decimal = ZERO
+    net: dict[str, Decimal] = field(default_factory=dict)
+    # Per account that does not agree: what deliveries and bills entered by hand hold on it, when that is all
+    # the difference (account number, debit less credit).
+    by_hand: list[tuple[str, Decimal]] = field(default_factory=list)
 
 
-def _role_balance(ctx: Ctx, role: str, start: date) -> Decimal:
-    total = ZERO
-    ids = ctx.conn.execute(select(m.account.c.id).where(
+ALWAYS = (ledger.OPENING, ledger.STOCK_OPENING)
+WITH_CLEARING = ("sales_invoice", "supplier_bill", "journal")
+REVERSAL = ":reversal"
+
+
+@dataclass
+class MovePosting:
+    """One posting of the move: its kind, whether it is an undo, and its net per account."""
+    kind: str
+    undo: bool
+    voucher_id: str
+    lines: dict[str, Decimal]
+
+
+def _account_ids(ctx: Ctx, role: str) -> list[str]:
+    return list(ctx.conn.execute(select(m.account.c.id).where(
         m.account.c.company_id == ctx.company_id, m.account.c.account_type == role,
-        m.account.c.is_group.is_(False))).scalars().all()
-    for account_id in ids:
-        total += ledger.balance(ctx, account_id, start)
-    return total
+        m.account.c.is_group.is_(False))).scalars().all())
+
+
+def _with_clearing(ctx: Ctx, clearing_ids: list[str]):
+    """The ids of the postings that have a line on the clearing account."""
+    le = m.ledger_entry
+    return select(le.c.posting_id).where(le.c.company_id == ctx.company_id,
+                                         le.c.account_id.in_(clearing_ids))
+
+
+def move_postings(ctx: Ctx) -> list[MovePosting]:
+    """The postings of the move itself, by their kind, with their undos, on any day.
+
+    Opening and opening stock always count. An invoice, a bill and a journal count when the posting has a line
+    on the clearing account: a sale never has one, and the undo of a posting has the same accounts as the
+    posting. No day and no time decides."""
+    p, le = m.posting, m.ledger_entry
+    kinds = list(ALWAYS) + [k + REVERSAL for k in ALWAYS]
+    with_clearing = list(WITH_CLEARING) + [k + REVERSAL for k in WITH_CLEARING]
+    clearing_ids = _account_ids(ctx, "opening_clearing")
+    counts = p.c.voucher_type.in_(kinds)
+    if clearing_ids:
+        counts = or_(counts, and_(p.c.voucher_type.in_(with_clearing),
+                                  p.c.id.in_(_with_clearing(ctx, clearing_ids))))
+    rows = ctx.conn.execute(select(
+        p.c.id, p.c.voucher_type, p.c.voucher_id, le.c.account_id, le.c.functional_debit,
+        le.c.functional_credit).join(le, le.c.posting_id == p.c.id).where(
+        p.c.company_id == ctx.company_id, le.c.company_id == ctx.company_id, counts)
+        .order_by(p.c.id)).all()
+    found: dict[str, MovePosting] = {}
+    for row in rows:
+        undo = row.voucher_type.endswith(REVERSAL)
+        entry = found.setdefault(row.id, MovePosting(
+            row.voucher_type.removesuffix(REVERSAL), undo, row.voucher_id, {}))
+        entry.lines[row.account_id] = (entry.lines.get(row.account_id, ZERO)
+                                       + row.functional_debit - row.functional_credit)
+    return list(found.values())
+
+
+def _held(ctx: Ctx, account_ids: list[str]) -> Decimal:
+    """All that the accounts hold today, of any kind and on any day."""
+    if not account_ids:
+        return ZERO
+    le = m.ledger_entry
+    rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit).where(
+        le.c.company_id == ctx.company_id, le.c.account_id.in_(account_ids))).all()
+    return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
+
+
+def clearing_held(ctx: Ctx, account_id: str) -> Decimal:
+    """What the clearing account holds: the sign-off moves all of it."""
+    return _held(ctx, [account_id])
+
+
+def _by_hand(ctx: Ctx, equity_ids: list[str], clearing_ids: list[str]) -> Decimal:
+    """Debit less credit on the equity account from entries by hand: a journal and its undo without a line
+    on the clearing account."""
+    if not equity_ids:
+        return ZERO
+    p, le = m.posting, m.ledger_entry
+    kinds = ["journal", "journal" + REVERSAL]
+    where = [p.c.company_id == ctx.company_id, le.c.company_id == ctx.company_id,
+             p.c.voucher_type.in_(kinds), le.c.account_id.in_(equity_ids)]
+    if clearing_ids:
+        where.append(p.c.id.notin_(_with_clearing(ctx, clearing_ids)))
+    rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit).join(
+        p, le.c.posting_id == p.c.id).where(*where)).all()
+    return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
+
+
+# The kinds that an owner posts by hand and that are a delivery or a bill: a receipt against an order, a delivery
+# from record_goods_received (it posts under its own kind), and a supplier bill. Not in the list, on purpose:
+# a count, a write-off, a move between warehouses and an opening change the quantity or the start, they are not a
+# delivery or a bill; a return to a supplier, a credit note and a supplier payment only lower what a delivery or a
+# bill raised, and the sentence names deliveries and bills. An account that only these hold stays unexplained, so
+# the check names nothing rather than a wrong kind.
+HAND_KINDS = ("purchase_receipt", "stock_goods_received", "supplier_bill")
+
+
+def _hand_documents(ctx: Ctx, account_id: str, clearing_ids: list[str]) -> Decimal:
+    """Debit less credit on one account from deliveries and bills entered by hand, with their undos: the postings
+    of those kinds that the move does not hold, which have no line on the clearing account."""
+    p, le = m.posting, m.ledger_entry
+    kinds = list(HAND_KINDS) + [k + REVERSAL for k in HAND_KINDS]
+    where = [p.c.company_id == ctx.company_id, le.c.company_id == ctx.company_id,
+             p.c.voucher_type.in_(kinds), le.c.account_id == account_id]
+    if clearing_ids:
+        where.append(p.c.id.notin_(_with_clearing(ctx, clearing_ids)))
+    rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit).join(
+        p, le.c.posting_id == p.c.id).where(*where)).all()
+    return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
+
+
+def _role_balance(ctx: Ctx, role: str, net: dict[str, Decimal]) -> Decimal:
+    """Debit less credit on the accounts of a role, from the postings of the move."""
+    return sum((net.get(account_id, ZERO) for account_id in _account_ids(ctx, role)), ZERO)
+
+
+def _undone(ctx: Ctx, postings: list[MovePosting], kind: str, role: str) -> Decimal:
+    """What the undone old items of one kind come to: the lines of their undos on the accounts of a role."""
+    ids = set(_account_ids(ctx, role))
+    return abs(sum((v for post in postings if post.undo and post.kind == kind
+                    for account_id, v in post.lines.items() if account_id in ids), ZERO))
+
+
+def sides(amounts) -> tuple[Decimal, Decimal]:
+    debit, credit = ZERO, ZERO
+    for amount in amounts:
+        if amount > 0:
+            debit += amount
+        elif amount < 0:
+            credit -= amount
+    return debit, credit
 
 
 def _text(value) -> Decimal:
@@ -78,13 +213,25 @@ def _text(value) -> Decimal:
 
 
 def compute_proof(ctx: Ctx) -> Proof:
-    """Every figure of the proof, from the books as of their first day."""
+    """Every figure of the proof, from the postings of the move itself."""
     start = books_start(ctx)
     batches = [dict(r) for r in ctx.conn.execute(select(batch).where(
         batch.c.company_id == ctx.company_id, batch.c.state == "committed")
         .order_by(batch.c.number)).mappings()]
     # At most one balances batch is ever committed: a second balances file refuses.
     source = find_batch(ctx, "balances")
+
+    postings = move_postings(ctx)
+    clearing_ids = _account_ids(ctx, "opening_clearing")
+    net: dict[str, Decimal] = {}
+    for posting in postings:
+        for account_id, value in posting.lines.items():
+            net[account_id] = net.get(account_id, ZERO) + value
+    clearing_account = ledger.account_by_type(ctx, "opening_clearing")
+    # The clearing account is read whole: money that came on it by any kind of entry is not tied yet.
+    for account_id in clearing_ids:
+        net[account_id] = _held(ctx, [account_id])
+    clearing = net.get(clearing_account["id"], ZERO)
 
     rows: list[ProofRow] = []
     folded = ZERO
@@ -106,7 +253,7 @@ def compute_proof(ctx: Ctx) -> Proof:
                 continue
             if stored_row["row_role"] == "check" and account["account_type"] == "stock":
                 stock += signed
-            books = ledger.balance(ctx, account["id"], start)
+            books = net.get(account["id"], ZERO)
             rows.append(ProofRow(account["id"], account["number"], account["name"],
                                  signed, books, books - signed))
         stock_source = stock
@@ -114,24 +261,17 @@ def compute_proof(ctx: Ctx) -> Proof:
             equity = ledger.account_by_type(ctx, "opening_balance")
             own = next((r for r in rows if r.account_id == equity["id"]), None)
             if own is None:
-                books = ledger.balance(ctx, equity["id"], start)
+                books = net.get(equity["id"], ZERO)
                 rows.append(ProofRow(equity["id"], equity["number"], equity["name"],
                                      folded, books, books - folded))
             else:
                 own.source += folded
                 own.diff = own.books - own.source
 
-    clearing_account = ledger.account_by_type(ctx, "opening_clearing")
-    clearing = ledger.balance(ctx, clearing_account["id"], start)
-    books_debit, books_credit = ZERO, ZERO
-    for account_id in ctx.conn.execute(select(m.account.c.id).where(
-            m.account.c.company_id == ctx.company_id,
-            m.account.c.is_group.is_(False))).scalars():
-        balance = ledger.balance(ctx, account_id, start)
-        if balance > 0:
-            books_debit += balance
-        elif balance < 0:
-            books_credit -= balance
+    books_debit, books_credit = sides(net.values())
+    source_net_debit, source_net_credit = None, None
+    if source is not None:
+        source_net_debit, source_net_credit = sides(r.source for r in rows)
     hand_customers = sum((_text(v) for v in ctx.conn.execute(select(
         customer_opening_receivable.c.amount).where(
         customer_opening_receivable.c.company_id == ctx.company_id)).scalars()), ZERO)
@@ -143,25 +283,36 @@ def compute_proof(ctx: Ctx) -> Proof:
                         ZERO) + hand_customers
     open_bills = sum((_text(b["total"]) for b in batches if b["kind"] == "open_bills"),
                      ZERO) + hand_suppliers
-    receivables = _role_balance(ctx, "receivable", start)
-    payables = -_role_balance(ctx, "payable", start)
-    stock_books = _role_balance(ctx, "stock", start)
+    undone_invoices = _undone(ctx, postings, "sales_invoice", "receivable")
+    undone_bills = _undone(ctx, postings, "supplier_bill", "payable")
+    receivables = _role_balance(ctx, "receivable", net)
+    payables = -_role_balance(ctx, "payable", net)
+    stock_books = _role_balance(ctx, "stock", net)
+    equity_ids = _account_ids(ctx, "opening_balance")
+    equity_by_hand = -_by_hand(ctx, equity_ids, clearing_ids)
+    try:
+        equity_account = ledger.account_by_type(ctx, "opening_balance")
+    except Refusal:
+        equity_account = {"number": "", "name": ""}
 
     failures: list[str] = []
     if clearing != 0:
         failures.append("clearing")
-    if open_invoices != receivables:
+    if open_invoices - undone_invoices != receivables:
         failures.append("invoices")
-    if open_bills != payables:
+    if open_bills - undone_bills != payables:
         failures.append("bills")
     if stock_source is not None and stock_source != stock_books:
         failures.append("stock")
-    if source is not None and (_text(source["debit"]) != books_debit
-                               or _text(source["credit"]) != books_credit):
+    if source is not None and (source_net_debit != books_debit or source_net_credit != books_credit):
         failures.append("totals")
+    by_hand: list[tuple[str, Decimal]] = []
     for proof_row in rows:
         if proof_row.diff != 0:
             failures.append(f"account:{proof_row.number}")
+            held = _hand_documents(ctx, proof_row.account_id, clearing_ids)
+            if held != 0 and held == -proof_row.diff:
+                by_hand.append((proof_row.number, held))
     return Proof(
         start=start, batches=len(batches),
         source_debit=_text(source["debit"]) if source is not None else None,
@@ -171,7 +322,11 @@ def compute_proof(ctx: Ctx) -> Proof:
         clearing_name=clearing_account["name"], open_invoices=open_invoices,
         receivables=receivables, open_bills=open_bills, payables=payables,
         stock_source=stock_source, stock_books=stock_books, rows=rows,
-        matches=not failures, failures=failures)
+        matches=not failures, failures=failures,
+        source_net_debit=source_net_debit, source_net_credit=source_net_credit,
+        equity_by_hand=equity_by_hand, equity_number=equity_account["number"],
+        equity_name=equity_account["name"], undone_invoices=undone_invoices,
+        undone_bills=undone_bills, net=net, by_hand=by_hand)
 
 
 def _failing_sentence(proof: Proof, failure: str) -> str:
@@ -210,6 +365,12 @@ def render_proof(proof: Proof, currency: str) -> Result:
         figures += [shown_debit, shown_credit, shown_books_debit, shown_books_credit]
         parts.append(f"The source file totals {shown_debit} debit and {shown_credit} credit; "
                      f"the books total {shown_books_debit} debit and {shown_books_credit} credit.")
+        if proof.source_net_debit is not None and proof.source_net_credit is not None:
+            shown_net_debit = sh.amount(proof.source_net_debit, "source_net_debit")
+            shown_net_credit = sh.amount(proof.source_net_credit, "source_net_credit")
+            figures += [shown_net_debit, shown_net_credit]
+            parts.append(f"With the sales and costs of the file in {proof.equity_number}, the file totals "
+                         f"{shown_net_debit} debit and {shown_net_credit} credit.")
     else:
         shown_books_debit = sh.amount(proof.books_debit, "books_debit")
         shown_books_credit = sh.amount(proof.books_credit, "books_credit")
@@ -220,12 +381,26 @@ def render_proof(proof: Proof, currency: str) -> Result:
     figures.append(shown_clearing)
     parts.append(f"{proof.clearing_number} {proof.clearing_name} is at {shown_clearing}.")
     shown_invoices = sh.amount(proof.open_invoices, "open_invoices")
+    figures.append(shown_invoices)
+    invoices_text = f"Open invoices total {shown_invoices}"
+    if proof.undone_invoices != 0:
+        shown_undone_invoices = sh.amount(proof.undone_invoices, "undone_invoices")
+        figures.append(shown_undone_invoices)
+        invoices_text += f", less {shown_undone_invoices} undone,"
     shown_receivables = sh.amount(proof.receivables, "receivables")
+    figures.append(shown_receivables)
+    invoices_text += f" against receivables of {shown_receivables}"
     shown_bills = sh.amount(proof.open_bills, "open_bills")
+    figures.append(shown_bills)
+    bills_text = f"open bills total {shown_bills}"
+    if proof.undone_bills != 0:
+        shown_undone_bills = sh.amount(proof.undone_bills, "undone_bills")
+        figures.append(shown_undone_bills)
+        bills_text += f", less {shown_undone_bills} undone,"
     shown_payables = sh.amount(proof.payables, "payables")
-    figures += [shown_invoices, shown_receivables, shown_bills, shown_payables]
-    parts.append(f"Open invoices total {shown_invoices} against receivables of {shown_receivables}; "
-                 f"open bills total {shown_bills} against payables of {shown_payables}.")
+    figures.append(shown_payables)
+    bills_text += f" against payables of {shown_payables}"
+    parts.append(f"{invoices_text}; {bills_text}.")
     if proof.stock_source is not None:
         shown_stock_source = sh.amount(proof.stock_source, "stock_source")
         shown_stock_books = sh.amount(proof.stock_books, "stock_books")
@@ -240,7 +415,20 @@ def render_proof(proof: Proof, currency: str) -> Result:
         shown_books = sh.amount(proof_row.books, "books", proof_row.number)
         figures += [shown_source, shown_books]
         parts.append(f"{proof_row.number} {proof_row.name}: source {shown_source}, books {shown_books}.")
-    parts.append("This holds for a move on the first day of a year.")
+    if proof.equity_by_hand != 0:
+        side = "credit" if proof.equity_by_hand > 0 else "debit"
+        shown_hand = sh.amount(abs(proof.equity_by_hand), "equity_by_hand")
+        figures.append(shown_hand)
+        parts.append(f"{proof.equity_number} {proof.equity_name} also holds {shown_hand} {side} "
+                     "from entries by hand; they are not part of the move.")
+    if proof.by_hand:
+        shown_hand_amounts = [sh.amount(abs(amount), "by_hand", number) for number, amount in proof.by_hand]
+        figures += shown_hand_amounts
+        named = ", ".join(f"{shown} on {number}" for shown, (number, _) in zip(shown_hand_amounts, proof.by_hand))
+        parts.append("Deliveries and bills that you entered by hand are not part of the move, so they are "
+                     f"not counted here: {named}.")
+    parts.append("This counts the entries of the move only: opening, opening stock, old open items "
+                 "and sign-off. Other entries do not change it.")
 
     def text(value: Decimal | None) -> str | None:
         return format(quantize(value, currency), "f") if value is not None else None
@@ -251,9 +439,15 @@ def render_proof(proof: Proof, currency: str) -> Result:
             "open_invoices": text(proof.open_invoices), "receivables": text(proof.receivables),
             "open_bills": text(proof.open_bills), "payables": text(proof.payables),
             "stock_source": text(proof.stock_source), "stock_books": text(proof.stock_books),
+            "source_net_debit": text(proof.source_net_debit),
+            "source_net_credit": text(proof.source_net_credit),
+            "equity_by_hand": text(proof.equity_by_hand),
+            "undone_invoices": text(proof.undone_invoices), "undone_bills": text(proof.undone_bills),
             "matches": proof.matches,
             "accounts": [{"account": r.number, "source": text(r.source), "books": text(r.books),
                           "diff": text(r.diff)} for r in proof.rows]}
+    if proof.by_hand:
+        data["by_hand"] = [{"account": number, "amount": text(abs(amount))} for number, amount in proof.by_hand]
     return Result(" ".join(parts), data, figures, sh.amounts)
 
 
@@ -263,13 +457,14 @@ def run_verify(ctx: Ctx, inp: MoveinVerify) -> Result:
 
 CONTRACT = Contract(
     "movein_verify", "move_in", "read",
-    "Prove the move ties: each account's balance as of the books' start against the balances file, "
+    "Prove the move ties: the balance that the move gave each account against the balances file, "
     "the open invoices and bills against the receivable and the payable, the stock against the stock "
     "rows, and the clearing account. Reads only; answers at once.",
     MoveinVerify, run=run_verify,
     amounts=("source_debit", "source_credit", "books_debit", "books_credit", "clearing",
              "open_invoices", "receivables", "open_bills", "payables", "stock_source",
-             "stock_books", "source", "books"))
+             "stock_books", "source", "books", "source_net_debit", "source_net_credit",
+             "equity_by_hand", "undone_invoices", "undone_bills", "by_hand"))
 CONTRACTS = [CONTRACT]
 DECLARES = {
     "tool_areas": {"movein_verify": {"area": "move_in", "place": 90}},

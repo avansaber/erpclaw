@@ -71,6 +71,11 @@ FORMAT_KEY_ORDER: dict[str, tuple[str, ...]] = {
     "outbox_attempt": ("id", "company_id", "outbox_id", "started_at", "lease_until", "data_at", "finished_at",
                        "code", "result", "text"),
     "outbox_attachment": ("id", "company_id", "outbox_id", "name", "media_type", "sha256", "file_id"),
+    # bank_0005 appended `start_day`, `start_at` and `lines_to` at the physical end; the model has them before
+    # `operation_key`.
+    "bank_reconcile_run": ("id", "company_id", "account_id", "statement_id", "currency", "statement_date",
+                           "closing_balance", "difference", "start_day", "start_at", "lines_to", "operation_key",
+                           "created_at"),
 }
 
 

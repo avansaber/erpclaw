@@ -35,6 +35,7 @@ from erpclaw_core.numbering import next_number
 
 from . import service as s, tables as t
 from .bins import UNASSIGNED, bin_quantities
+from .lots import lots_on_hand
 
 NAME = "plan_stock_count"
 SERIES = "CP"
@@ -115,26 +116,15 @@ def _plan_tables():
 
 
 def _lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str) -> list[LotOnHand]:
-    """Each lot the pair holds above zero, with its entries' value, by expiry:
-    dated lots first, then lots with no expiry, then by making, then by number."""
+    """Each lot the pair holds above zero, with its value (its part of the stock value of the pair, the same
+    figure that the stock list shows), by expiry: dated lots first, then lots with no expiry, then by making,
+    then by number."""
     lots = metadata.tables["stock_lot"]
-    entry = t.entry
-    rows = ctx.conn.execute(select(entry.c.lot_id, entry.c.direction, entry.c.qty, entry.c.value).where(
-        entry.c.company_id == ctx.company_id, entry.c.item_id == item_id,
-        entry.c.warehouse_id == warehouse_id, entry.c.lot_id.is_not(None))).all()
-    held: dict[str, list[Decimal]] = {}
-    for lot_id, direction, qty, value in rows:
-        pair = held.setdefault(lot_id, [ZERO, ZERO])
-        sign = 1 if direction == "in" else -1
-        pair[0] += sign * qty
-        pair[1] += sign * value
     out = []
-    for lot_id, (qty, value) in held.items():
-        if qty <= 0:
-            continue
+    for hand in lots_on_hand(ctx, item_id, warehouse_id):
         lot = ctx.conn.execute(select(lots).where(
-            lots.c.company_id == ctx.company_id, lots.c.id == lot_id)).mappings().one()
-        out.append(LotOnHand(dict(lot), qty, value))
+            lots.c.company_id == ctx.company_id, lots.c.id == hand.lot_id)).mappings().one()
+        out.append(LotOnHand(dict(lot), hand.qty, hand.value))
     out.sort(key=lambda row: (row.lot["expiry_date"] is None, row.lot["expiry_date"] or dt.date.max,
                               row.lot["created_at"], row.lot["number"]))
     return out
@@ -199,7 +189,7 @@ def _place_lines(ctx: Ctx, item: dict, warehouse: dict, head: dict, number: int,
 
 
 def plan_count_plan(ctx: Ctx, inp: PlanStockCount, *, lock: bool = False) -> PlanDraft:
-    warehouse = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    warehouse = masters.match_noted(ctx, s.warehouses(ctx), inp.warehouse, "warehouse")
     when = inp.date or ctx.today
     if when < ctx.today:
         raise Refusal(f"The count's day {when.isoformat()} is past; plan for today or later.", PLAN_DATE_PAST,

@@ -105,8 +105,10 @@ def test_card_of_a_call_that_cannot_show_it_lives_the_waiting_life(engine, monke
         # Once the owner sets a posting limit, a routine entry within it from a run posts at once: no card waits.
         limit = door.act(engine, "set_policy_limit", {"amount": "500.00"}, owner)
         assert door.approve(engine, limit["card_id"], limit["digest"], owner)["kind"] == "posted"
+        # (an invoice unlike the one posted above: the same one again within 30 minutes asks for a Yes)
+        other = {"customer": "Acme Corporation", "items": [{"item": "Copper Wire", "quantity": "3"}]}
         async with Client(built.mcp_server, mode="legacy") as client:
-            posted = tool_payload(await client.call_tool("create_invoice", dict(INVOICE), meta=meta("s-life-limit")))
+            posted = tool_payload(await client.call_tool("create_invoice", other, meta=meta("s-life-limit")))
         assert posted["kind"] == "posted", posted
         assert "Posted within the owner's limit. Rechecked before saving." in posted["text"], posted
         assert approval_status_of(engine, posted["card_id"]) == "consumed"

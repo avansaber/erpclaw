@@ -88,7 +88,6 @@ def test_reconcile_reads_the_lines_of_merged_accounts(engine, monkeypatch):
     data = explained["data"]
     assert (data["start"], data["books_total"], data["closing"], data["difference"], data["unmatched"]) == (
         "1000.00", "11730.00", "12730.00", "0.00", []), data
-    assert ("2026-10-20", "500.00") in [(c["date"], c["amount"]) for c in data["candidates"]], data["candidates"]
     card = _card(engine, owner, "reconcile_account", {
         "account": "1110", "statement": "october.csv", "statement_date": "2026-10-31",
         "closing_balance": "12730.00"})
@@ -98,8 +97,8 @@ def test_reconcile_reads_the_lines_of_merged_accounts(engine, monkeypatch):
     assert rows["Statement total"] == ["+500.00, 1 line"], card["rows"]
     assert rows["Closing"] == ["12,730.00"], card["rows"]
     assert rows["Difference"] == ["0.00"], card["rows"]
-    assert rows["Match"] == [f"Line 1 +500.00 with books line {paid_ref}, allocate 500.00"], card["rows"]
-    assert "Unmatched" not in rows, card["rows"]
+    assert [r.split(" (")[-1] for r in rows["Pair"]] == [f"{paid_ref})"], card["rows"]
+    assert "Open line" not in rows, card["rows"]
     posted = _approve(engine, owner, card)
     assert (posted["data"]["difference"], posted["data"]["unmatched"]) == ("0.00", 0), posted
 
@@ -124,8 +123,8 @@ def test_reconcile_reads_the_lines_of_merged_accounts(engine, monkeypatch):
     assert rows["Books total"] == ["+900.00, 2 lines"], card["rows"]
     assert rows["Statement total"] == ["+900.00, 2 lines"], card["rows"]
     assert rows["Difference"] == ["0.00"], card["rows"]
-    assert rows["Match"] == [f"Line 1 +540.00 with books line {cheque_ref}, allocate 540.00",
-                             f"Line 2 +360.00 with books line {initech_ref}, allocate 360.00"], card["rows"]
-    assert "Unmatched" not in rows, card["rows"]
+    assert [r.split(" with ")[0] + " " + r.split(" (")[-1] for r in rows["Pair"]] == [
+        f"Line 1 +540.00 {cheque_ref})", f"Line 2 +360.00 {initech_ref})"], card["rows"]
+    assert "Open line" not in rows, card["rows"]
     posted = _approve(engine, owner, card)
     assert (posted["data"]["difference"], posted["data"]["unmatched"]) == ("0.00", 0), posted

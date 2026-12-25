@@ -6,9 +6,10 @@ while the first card waits, then makes a second card for the same request.
 Approving both posts a double document.
 
 The fix: the books server keeps the call id of each tools/call for the
-conversation (the JSON-RPC request id, with the person and the
-conversation), and a repeated call id returns the first result and makes
-no new card. A new id behaves as today.
+conversation (the JSON-RPC request id, with the person, the conversation,
+the connection, the tool name and the fields), and a repeated call returns
+the first result and makes no new card. A new id behaves as today, and so
+does the same id on another connection or with other fields.
 """
 from __future__ import annotations
 
@@ -42,6 +43,58 @@ async def _raw_call(client: Client, name: str, arguments: dict,
 
 
 def test_repeated_call_id_returns_first_result_and_makes_no_second_card(engine):
+    """On one connection a call id is in flight once (the client refuses a
+    second), so the repeat comes after the first call ended."""
+    async def scenario():
+        owner = door.person(engine)
+        built = build_open(engine, owner)
+        elicit1 = Elicitation("accept")
+        async with Client(built.mcp_server, mode="legacy",
+                          elicitation_callback=elicit1) as client1:
+            first = asyncio.ensure_future(_raw_call(
+                client1, "create_invoice", dict(INVOICE),
+                "s-repeat", "repeat-1"))
+            try:
+                await wait_for(lambda: elicit1.requests)
+                assert len(built.store._cards) == 1 and len(elicit1.requests) == 1
+                card = newest_card(built, "s-repeat")
+                assert card is not None
+                status, answered = await asgi_json(
+                    built.app, "POST", f"/api/cards/{card.page_token}/yes",
+                    {"version": card.version})
+                assert status == 200 and answered["state"] == "posted"
+
+                out1 = await asyncio.wait_for(first, 15)
+                assert out1["kind"] == "posted"
+                assert out1["action"] == "create_invoice"
+                number = out1["data"]["number"]
+
+                out2 = await asyncio.wait_for(_raw_call(
+                    client1, "create_invoice", dict(INVOICE),
+                    "s-repeat", "repeat-1"), 15)
+                assert len(elicit1.requests) == 1, (
+                    "the repeated call asked for a second link: "
+                    "it made a second card")
+                assert len(built.store._cards) == 1, (
+                    "the repeated call made a second card")
+                assert out2["kind"] == "posted"
+                assert out2["data"]["number"] == number
+                assert out2 == out1
+                assert "http://127.0.0.1:8001/a/" not in json.dumps(out2)
+            finally:
+                if not first.done():
+                    first.cancel()
+                    try:
+                        await first
+                    except BaseException:
+                        pass
+
+    asyncio.run(scenario())
+
+
+def test_the_same_call_id_on_another_connection_is_a_new_call(engine):
+    """A program that connects again counts its call ids from the start, so
+    the same id on another connection is a new call with its own card."""
     async def scenario():
         owner = door.person(engine)
         built = build_open(engine, owner)
@@ -61,35 +114,16 @@ def test_repeated_call_id_returns_first_result_and_makes_no_second_card(engine):
                     try:
                         await asyncio.sleep(0.5)
                         assert not first.done() and not second.done()
-                        assert len(built.store._cards) == 1
-                        assert len(elicit1.requests) == 1
-                        assert len(elicit2.requests) == 0
-
                         card = newest_card(built, "s-repeat")
-                        assert card is not None
                         status, answered = await asgi_json(
                             built.app, "POST", f"/api/cards/{card.page_token}/yes",
                             {"version": card.version})
                         assert status == 200 and answered["state"] == "posted"
-
                         out1 = await asyncio.wait_for(first, 15)
                         assert out1["kind"] == "posted"
-                        assert out1["action"] == "create_invoice"
-                        number = out1["data"]["number"]
-
-                        await wait_for(
-                            lambda: second.done() or len(elicit2.requests) == 1)
-                        assert len(elicit2.requests) == 0, (
-                            "the repeated call asked for a second link: "
-                            "it made a second card")
-                        assert len(built.store._cards) == 1, (
-                            "the repeated call made a second card")
-                        assert second.done(), "the repeated call did not return"
-                        out2 = second.result()
-                        assert out2["kind"] == "posted"
-                        assert out2["data"]["number"] == number
-                        assert out2 == out1
-                        assert "http://127.0.0.1:8001/a/" not in json.dumps(out2)
+                        await wait_for(lambda: len(elicit2.requests) == 1)
+                        assert len(built.store._cards) == 2
+                        assert not second.done()
                     finally:
                         if not second.done():
                             second.cancel()

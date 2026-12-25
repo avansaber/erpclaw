@@ -1,4 +1,4 @@
-"""A lot-tracked item's return goes back into the lot it left from; naming the lot is refused."""
+"""A lot-tracked item's return goes back into the lot it left from, and a return that names the lot goes there."""
 from __future__ import annotations
 
 import sys
@@ -52,7 +52,7 @@ def test_a_lot_item_returns_into_its_lot(engine, monkeypatch):
     assert out.status == "committed", out.text
     assert out.data == {"number": "SR-2026-00001", "total": "10.00"}, out.text
     labels = [label for label, _ in card.card["lines"]]
-    assert "Lot A-1" in labels, labels
+    assert "Lot A-1, expires 31 Mar 2027" in labels, labels
     with books["engine"].connect() as conn:
         ctx = ctx_of(conn, books)
         from erpclaw_stock import service as stock
@@ -62,7 +62,7 @@ def test_a_lot_item_returns_into_its_lot(engine, monkeypatch):
         assert (head["qty"], head["value"]) == (D("14"), D("70.00"))
 
 
-def test_naming_the_lot_on_a_return_is_refused(engine, monkeypatch):
+def test_naming_the_lot_on_a_return_takes_the_goods_back_into_it(engine, monkeypatch):
     from lot_support import setup_schema
 
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
@@ -76,10 +76,13 @@ def test_naming_the_lot_on_a_return_is_refused(engine, monkeypatch):
     assert so.status == "committed", so.text
     _, dl = _run(books, "deliver_order", order=so.data["number"])
     assert dl.status == "committed", dl.text
-    with pytest.raises(Refusal) as caught:
+    card, out = _run(books, "record_sales_return", delivery=dl.data["number"],
+                     items=[{"item": "Glass Jar", "quantity": "2", "lot": "A-1"}])
+    assert out.status == "committed", out.text
+    assert "Lot A-1, expires 31 Mar 2027" in [label for label, _ in card.card["lines"]]
+    with pytest.raises(Refusal) as caught:  # a lot that the goods did not leave from
         approvals.propose(books["engine"], REGISTRY.contracts["record_sales_return"],
                           {"delivery": dl.data["number"],
-                           "items": [{"item": "Glass Jar", "quantity": "2", "lot": "A-1"}]},
+                           "items": [{"item": "Glass Jar", "quantity": "1", "lot": "Z-9"}]},
                           company_id=books["company"])
-    assert caught.value.code == "stock_field_unsupported", caught.value.message
-    assert caught.value.data == {"field": "lot"}
+    assert caught.value.code == "lot_not_on_line", caught.value.message

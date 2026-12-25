@@ -95,15 +95,6 @@ def test_open_invoices_service_names_each_rows_currency_and_books_figure(books):
     assert (usd["currency"], usd["outstanding"], usd["functional_outstanding"]) == ("USD", "850.00", "850.00")
 
 
-def test_income_service_rows_are_books_money(books):
-    """Income per customer adds books totals, and names the books currency."""
-    eng, _, _ = books
-    rows = _service(eng, "sales.income_by_customer", {"start": "2026-01-01", "end": "2026-12-31"})["rows"]
-    by = {r["customer"]: r for r in rows}
-    assert (by["Berlin Dental"]["invoiced"], by["Berlin Dental"]["currency"]) == ("868.00", "USD")
-    assert (by["Acme Corporation"]["invoiced"], by["Acme Corporation"]["currency"]) == ("850.00", "USD")
-
-
 def test_aged_receivables_totals_books_money(books):
     """The receivables total is what the receivable account holds: 868.00 + 850.00."""
     eng, owner, numbers = books
@@ -135,7 +126,7 @@ def test_income_by_customer_ranks_and_totals_books_money(books):
     assert [(r["customer"], r["invoiced"], r["net"]) for r in data["rows"]] == [
         ("Berlin Dental", "868.00", "868.00"), ("Acme Corporation", "850.00", "850.00")]
     assert res["text"].startswith(
-        "1,718.00 income in 2026 from 2 customers; best is Berlin Dental at 868.00."), res["text"]
+        "1,718.00 income in 2026 from 2 customers, without sales tax; best is Berlin Dental at 868.00."), res["text"]
     pnl = _report(eng, owner, report="profit_and_loss", period={"kind": "year", "year": 2026})
     income = next(a for a in pnl["amounts"] if (a["what"], a["of"]) == ("total", "income"))
     assert income["value"] == data["total"]

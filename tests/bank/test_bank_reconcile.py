@@ -118,29 +118,22 @@ def test_first_run_card_approve_links_and_no_posting(fresh):
     assert rows["Closing"]["amounts"] == ["5008.00"]
     assert rows["Difference"]["value"] == "-12.00"
     assert rows["Difference"]["amounts"] == ["-12.00"]
-    matches = _by_label(card, "Match")
-    assert len(matches) == 2
-    assert "Line 1 +270.00" in matches[0]["value"]
-    assert "allocate 270.00" in matches[0]["value"]
-    assert matches[0]["amounts"] == ["270.00", "270.00"]
-    assert "Line 2 -250.00" in matches[1]["value"]
-    assert "allocate -250.00" in matches[1]["value"]
-    assert matches[1]["amounts"] == ["-250.00", "-250.00"]
-    assert _by_label(card, "Kept") == []
-    unmatched = _by_label(card, "Unmatched")
-    assert len(unmatched) == 1
-    assert unmatched[0]["value"] == (
-        "Line 3 -12.00 Monthly fee: no match \u2014 categorise under transactions")
-    assert unmatched[0]["amounts"] == ["-12.00"]
+    pairs = _by_label(card, "Pair")
+    assert len(pairs) == 2
+    assert pairs[0]["value"].startswith("Line 1 +270.00 with PAY-")
+    assert pairs[0]["amounts"] == ["270.00"]
+    assert pairs[1]["value"].startswith("Line 2 -250.00 with SPAY-")
+    assert pairs[1]["amounts"] == ["-250.00"]
+    assert _by_label(card, "Open line") == [{
+        "label": "Open line", "amounts": ["-12.00"],
+        "value": "Line 3 -12.00: nothing in the books has this amount. Make the entry from this line"}]
     assert card["books"] == [{
         "text": "No ledger lines post; matching only links lines and stores the checkpoint.",
         "amount": None}]
     posted = door.approve(engine, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
     assert posted["text"] == (
-        "1120 Savings \u00b7\u00b74421 reconciled to 2026-01-31. "
-        "Closing 5008.00, difference -12.00. 1 line still unmatched.")
-    assert posted["text"].endswith("difference -12.00. 1 line still unmatched.")
+        "1120 Savings \u00b7\u00b74421 stays open: difference -12.00, 1 bank line without a pair")
     assert posted["ledger"] == []
     assert _posting_count(engine) == before
     links = _links(engine)
@@ -175,18 +168,15 @@ def test_second_run_keeps_and_checkpoints_at_zero(fresh):
     rows = _rows(card)
     assert rows["Difference"]["value"] == "0.00"
     assert rows["Difference"]["amounts"] == ["0.00"]
-    kept = _by_label(card, "Kept")
-    assert len(kept) == 2
-    matches = _by_label(card, "Match")
-    assert len(matches) == 1
-    assert "Line 3 -12.00" in matches[0]["value"]
-    assert "allocate -12.00" in matches[0]["value"]
-    assert _by_label(card, "Unmatched") == []
+    pairs = _by_label(card, "Pair")
+    assert len(pairs) == 3  # the pairs of the engine are made again on each card; line 3 pairs the payment
+    assert pairs[2]["value"].startswith("Line 3 -12.00 with SPAY-")
+    assert pairs[2]["amounts"] == ["-12.00"]
+    assert _by_label(card, "Open line") == []
     posted = door.approve(engine, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
     assert posted["text"] == (
-        "1120 Savings \u00b7\u00b74421 reconciled to 2026-01-31. "
-        "Closing 5008.00, difference 0.00.")
+        "1120 Savings \u00b7\u00b74421 closed to 31 Jan 2026. Not at the bank yet: 0 lines, 0.00")
     assert len(_links(engine)) == 3
     runs = _runs(engine)
     assert len(runs) == 1
@@ -280,38 +270,32 @@ def test_match_unknown_refuses(fresh):
     assert refused["text"] == f"Line 3 cannot be matched to books line {ref_270}."
 
 
-def test_explain_difference_names_figures_and_candidates(fresh):
+def test_explain_difference_names_figures_and_open_lines(fresh):
     engine, owner = fresh
     _setup(engine, owner)
     answered = door.act(engine, "explain_difference", {
         "account": "1120", "statement": "january.csv",
         "closing_balance": "5008.00"}, owner)
     assert answered["kind"] == "read", answered
-    assert [a["of"] for a in answered["amounts"]] == [
+    assert [a["of"] for a in answered["amounts"]][:5] == [
         "start", "books_total", "statement_total", "closing", "difference"]
-    assert [a["what"] for a in answered["amounts"]] == ["value"] * 5
-    assert [a["value"] for a in answered["amounts"]] == [
+    assert {a["what"] for a in answered["amounts"]} == {"value"}
+    assert [a["value"] for a in answered["amounts"]][:5] == [
         "5000.00", "20.00", "8.00", "5008.00", "-12.00"]
     text = answered["text"]
+    assert text.startswith("1120 Savings \u00b7\u00b74421 against january.csv on 31 Jan 2026: it stays open.")
     order = ["5,000.00", "20.00", "8.00", "5,008.00", "-12.00"]
     at = 0
     for figure in order:
         found = text.find(figure, at)
         assert found >= 0, (figure, text)
         at = found + len(figure)
-    assert "line 3 -12.00 Monthly fee" in text
+    assert "Line 3 -12.00: nothing in the books has this amount. Make the entry from this line" in text
     data = answered["data"]
+    assert data["statement_date"] == "2026-01-31"
     assert (data["start"], data["books_total"], data["statement_total"],
             data["closing"], data["difference"]) == (
         "5000.00", "20.00", "8.00", "5008.00", "-12.00")
-    assert data["unmatched"] == [{"line_no": 3, "date": "2026-01-31",
+    assert data["unmatched"] == [{"line_no": 3, "statement": "january.csv", "date": "2026-01-31",
                                   "amount": "-12.00", "description": "Monthly fee"}]
-    assert len(data["candidates"]) == 2
-    for cand in data["candidates"]:
-        assert "." in cand["ref"]
-        seq, line_no = cand["ref"].split(".")
-        assert seq.isdigit() and line_no.isdigit()
-        assert cand["voucher"] in ("sales_payment", "supplier_payment")
-    by_ref = {cand["ref"]: cand for cand in data["candidates"]}
-    assert sorted(by_ref) == sorted(by_ref, key=lambda ref: (
-        by_ref[ref]["date"], ref))
+    assert data["not_at_the_bank_yet"] == []

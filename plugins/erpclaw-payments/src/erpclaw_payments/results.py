@@ -26,11 +26,10 @@ hand refund, its number and date, on a "Possible repeat" line, and still
 posts it when approved. A refund another staged row of the provider posted
 is the provider's own and is never named.
 
-A part refund of a payment applied in full reverses the payment and records
-the rest as a new payment. The payment's staged row then names the new one,
-so a later refund of the same payment posts against it. Two refunds of one
-payment post on two cards, one after the other: the second one's figures
-depend on the first, so it waits on the card with words.
+A refund takes the payment's own credit first, then stands on the invoice it
+names, which owes that part again; the payment itself stays as it is. Two
+refunds of one payment post on two cards, one after the other: the second
+one's figures depend on the first, so it waits on the card with words.
 
 A pay link made before the currency fix that still asks Stripe for the
 wrong amount (`old_links`) is named on the card with its words, and in
@@ -228,6 +227,9 @@ class _Refund:
     read: list[tuple[str, str]]
     paid_row: str | None = None  # the charge's paid row, which names the payment
     repeats: list[dict] = field(default_factory=list)  # the hand refunds it may repeat (`_repeats`)
+    fields: dict = field(default_factory=dict)  # the refund service's input, the same for the preview and the post
+    invoice: str | None = None  # the invoice a part of the refund stands on, with what it owes after
+    owes_after: str | None = None
 
 
 @dataclass
@@ -351,11 +353,14 @@ def _payment_fields(finding: dict, customer_id: str, clearing: dict, mode: str) 
     return fields
 
 
-def _refund_fields(finding: dict, pay_number: str, clearing: dict) -> dict:
-    return {"payment": pay_number,
-            "amount": _money(_scaled(finding["amount"], finding["currency"]), finding["currency"]),
-            "date": finding["occurred_on"].isoformat(), "account_id": clearing["id"], "method": METHOD,
-            "reference": finding["object_id"]}
+def _refund_fields(finding: dict, pay_number: str, clearing: dict, invoice: str | None = None) -> dict:
+    fields = {"payment": pay_number,
+              "amount": _money(_scaled(finding["amount"], finding["currency"]), finding["currency"]),
+              "date": finding["occurred_on"].isoformat(), "account_id": clearing["id"], "method": METHOD,
+              "reference": finding["object_id"]}
+    if invoice:
+        fields["invoice"] = invoice
+    return fields
 
 
 def _payout_fields(ctx: Ctx, finding: dict, clearing: dict, bank: dict) -> dict:
@@ -664,6 +669,16 @@ def _undone_refund(finding: dict, gone: undone.Undone) -> _Entry:
                         "refund closes.")
 
 
+def before_payment_words(exc: Refusal, refunded_on) -> str:
+    """The words for a provider's refund dated before the payment it comes off: the provider gave the day, so the
+    payment's own day is the one that is wrong, and the way on is to record the payment again with its true day."""
+    number, paid_on = exc.data["payment"], exc.data["payment_date"]
+    if isinstance(paid_on, str):
+        paid_on = _dt.date.fromisoformat(paid_on)
+    return (f"{number} is dated {paid_on:%d %b}, the provider gave the money back on {refunded_on:%d %b}. Undo "
+            f"{number} and record it with its true day.")
+
+
 def _refund_entry(ctx: Ctx, finding: dict, clearing: dict, refunding: dict[str, str]) -> _Entry:
     """A staged refund: against its posted payment, waiting while the payment is not posted, or left out
     when the invoice was paid by hand, or when it names no invoice and no paid result of its charge stands.
@@ -689,13 +704,24 @@ def _refund_entry(ctx: Ctx, finding: dict, clearing: dict, refunding: dict[str, 
         amount = _text(_scaled(finding["amount"], finding["currency"]), finding["currency"])
         what = _invoice_of(finding) or f"{amount} {finding['currency']}"
         return _Entry(finding, "waiting", label="Refund", words=f"{what}: waits for its payment.")
+    fields = _refund_fields(finding, pay_number, clearing, _invoice_of(finding))
     try:
-        out = call_service(ctx, CALLER, SALES_PREVIEW_REFUND, _refund_fields(finding, pay_number, clearing))
+        try:
+            out = call_service(ctx, CALLER, SALES_PREVIEW_REFUND, fields)
+        except Refusal as exc:
+            if exc.code != "refund_wrong_invoice":
+                raise
+            # the payment did not pay the invoice the provider names: the refund comes off the payment alone
+            fields = _refund_fields(finding, pay_number, clearing)
+            out = call_service(ctx, CALLER, SALES_PREVIEW_REFUND, fields)
     except Refusal as exc:
+        if exc.code == "refund_before_payment":
+            return _left_out(finding, before_payment_words(exc, finding["occurred_on"]))
         return _left_out(finding, exc.message)
     return _Entry(finding, "refund", refund=_Refund(clearing, pay_number, out.get("status_after"),
                                                     _book_lines(out), _read_rows(out), paid["id"],
-                                                    _repeats(ctx, out)))
+                                                    _repeats(ctx, out), fields, out.get("invoice"),
+                                                    out.get("owes_after")))
 
 
 def _lost_entry(ctx: Ctx, finding: dict, clearing: dict) -> _Entry:
@@ -1016,7 +1042,8 @@ def _result_token(ctx: Ctx, inp: PostProviderResults, entries: list[_Entry], set
         if entry.lost is not None:
             parts += [entry.lost.fee, entry.lost.fee_currency, entry.lost.fee_rate]
         if entry.refund is not None:
-            parts += [entry.refund.pay_number, entry.refund.status_after]
+            parts += [entry.refund.pay_number, entry.refund.status_after, entry.refund.invoice,
+                      entry.refund.owes_after]
             parts += [_line_part(line) for line in entry.refund.lines]
             parts += [repeat["number"] for repeat in entry.refund.repeats]
         if entry.payout is not None:
@@ -1043,7 +1070,7 @@ def _currency_refusal(ctx: Ctx, entry: _Entry) -> Refusal:
                    choices=[{"label": label, "ref": entry.target["number"]}])
 
 
-_STATUS_WORDS = {"submitted": "open", "partly_paid": "partly paid", "paid": "paid"}
+_STATUS_WORDS = {"submitted": "open", "partly_paid": "partly paid", "paid": "paid", "credited": "credited"}
 
 
 def _book_text(line: BookLine, currency: str, sh: Shown) -> str:
@@ -1167,7 +1194,10 @@ def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
             words = _STATUS_WORDS.get(refund.status_after or "", refund.status_after or "")
             shown = _shown(sh, ctx, _scaled(finding["amount"], finding["currency"]), finding["currency"], None)
             text = f"{invoice or refund.pay_number}: {shown}"
-            sh.line("Refund", f"{text}, now {words}" if words else text)
+            if refund.invoice and refund.owes_after is not None:
+                owes = sh.amount(to_decimal(refund.owes_after))
+                text += f", {refund.invoice} owes {owes} again"
+            sh.line("Refund", f"{text}, {words}" if words else text)
             for repeat in refund.repeats:
                 sh.line("Possible repeat", f"{invoice or refund.pay_number}: {_repeat_text(repeat)}. "
                                            "Post this refund only if it is a second one.")
@@ -1220,8 +1250,8 @@ def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
     for paid in plan.undone:
         sh.line("Pay link", undone.words(paid))
     for bank in plan.banks:
-        sh.filled("payout_account", _label(bank), "payout_account",
-                  f"{_label(bank)}: the account this card's payouts go to.")
+        sh.filled("payout_account", _label(bank), "read_as" if "Read_as" in bank else "payout_account",
+                  bank.get("Read_as") or f"{_label(bank)}: the account this card's payouts go to.")
     budget = _budget_preview(ctx, plan)
     for row in budget["rows"]:
         sh.line("Budget left", row["text"])
@@ -1269,9 +1299,8 @@ def commit_post(ctx: Ctx, inp: PostProviderResults, key: str) -> Result:
                                _payment_fields(finding, paid.customer["id"], paid.clearing, paid.mode))
             own_ref = out["number"]
         elif entry.refund is not None:
-            out = call_service(ctx, CALLER, SALES_MAKE_REFUND,
-                               _refund_fields(finding, entry.refund.pay_number, entry.refund.clearing))
-            _mark_posted(ctx, finding, out.get("refund_number") or out.get("reversed") or "")
+            out = call_service(ctx, CALLER, SALES_MAKE_REFUND, entry.refund.fields)
+            _mark_posted(ctx, finding, out.get("refund_number") or "")
             _follow_payment(ctx, finding, entry.refund.pay_number, out)
         elif entry.lost is not None:
             own_ref = finding["id"]

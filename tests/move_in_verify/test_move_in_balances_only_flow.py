@@ -34,6 +34,8 @@ def test_balances_only_then_a_zero_sign_off(move_books):
         "books_debit": "10660.00", "books_credit": "10660.00", "clearing": "0.00",
         "open_invoices": "0.00", "receivables": "0.00", "open_bills": "0.00",
         "payables": "0.00", "stock_source": "660.00", "stock_books": "660.00",
+        "source_net_debit": "10660.00", "source_net_credit": "10660.00", "equity_by_hand": "0.00",
+        "undone_invoices": "0.00", "undone_bills": "0.00",
         "matches": True, "accounts": expected_accounts}
     read = verify(eng, owner)
     assert read["data"] == expected_data

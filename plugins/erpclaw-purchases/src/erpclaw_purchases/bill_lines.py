@@ -4,16 +4,20 @@ Stock's landed cost spreads a freight charge over receipts and credits the
 bill's freight expense account; it reads the bill through this service, never
 the purchases tables. The service finds the bill with the submit path's own
 finder and answers the bill's number, state and currency with each expense
-line's account and amount. A line tied to an ordered item is a goods line,
-never an expense line.
+line's account and amount, and what the line posted in the books currency
+(`books_amount`: the debit of its ledger line, without a tax inside the
+price; none for a bill not posted). An expense line that was moved to another
+account since (`transactions.line_moves`) is named on the account where it is
+now. A line tied to an ordered item is a goods line, never an expense line.
 """
 from __future__ import annotations
 
 from sqlalchemy import select
 
 from erpclaw_core import models as m
-from erpclaw_core.common import Ctx
+from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Service, ServiceModel
+from erpclaw_core.plugins import call_service
 from erpclaw_core.money import to_decimal
 
 from .submit import bill_lines, find_bill
@@ -31,6 +35,7 @@ class BillExpenseLineOut(ServiceModel):
     number: str
     name: str
     amount: str
+    books_amount: str | None = None
 
 
 class BillExpenseLinesOut(ServiceModel):
@@ -57,17 +62,58 @@ def _summary(ctx, bill, lines):
             "currency": bill.get("currency") or ctx.currency, "lines": lines}
 
 
+def _books_debits(ctx: Ctx, bill_id: str) -> dict:
+    """The functional debit of each ledger line of the bill's posting, by line position and account."""
+    entry, posting = m.ledger_entry, m.posting
+    rows = ctx.conn.execute(select(entry.c.line_no, entry.c.account_id, entry.c.functional_debit)
+        .join(posting, entry.c.posting_id == posting.c.id).where(
+            posting.c.company_id == ctx.company_id, posting.c.voucher_type == "supplier_bill",
+            posting.c.voucher_id == bill_id))
+    return {(row.line_no, row.account_id): row.functional_debit for row in rows if row.functional_debit > 0}
+
+
+def _posting_id(ctx: Ctx, bill_id: str) -> str | None:
+    """The bill's own posting, not a reversal of it; none for a bill not posted."""
+    return ctx.conn.execute(select(m.posting.c.id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == "supplier_bill",
+        m.posting.c.voucher_id == bill_id, m.posting.c.reverses_posting_id.is_(None))
+        .order_by(m.posting.c.seq)).scalars().first()
+
+
+def _account_now(ctx: Ctx, posting_id: str, position: int, account: dict) -> dict:
+    """The account a ledger line of the bill is on now: the last standing move took it there. As posted when the
+    transactions app is off in these books."""
+    try:
+        moves = call_service(ctx, "purchases", "transactions.line_moves",
+                             {"posting_id": posting_id, "line": position})["moves"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "transactions":
+            raise
+        return account
+    if not moves:
+        return account
+    return dict(ctx.conn.execute(select(m.account).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.id == moves[-1]["account_id"])).mappings().one())
+
+
 def bill_expense_lines(ctx: Ctx, inp: BillExpenseLinesIn) -> dict:
     bill = find_bill(ctx, inp.bill, STATES)
-    lines = [{"account": acc["id"], "number": acc["number"], "name": acc["name"], "amount": amount}
-             for _, _, acc, amount in account_lines(ctx, bill["id"]) if acc["account_type"] != "fixed_asset"]
+    debits = _books_debits(ctx, bill["id"])
+    posting_id = _posting_id(ctx, bill["id"]) if debits else None
+    lines = []
+    for _, position, posted_on, amount in account_lines(ctx, bill["id"]):
+        if posted_on["account_type"] == "fixed_asset":
+            continue
+        debit = debits.get((position, posted_on["id"]))
+        acc = posted_on if debit is None or posting_id is None else _account_now(ctx, posting_id, position, posted_on)
+        lines.append({"account": acc["id"], "number": acc["number"], "name": acc["name"], "amount": amount,
+                      "books_amount": format(debit, "f") if debit is not None else None})
     return _summary(ctx, bill, lines)
 
 
 class BillAssetLine(BillExpenseLineOut):
     line: int
     ledger_line: int | None
-    books_amount: str | None
 
 
 class BillAssetLinesOut(BillExpenseLinesOut):
@@ -76,12 +122,7 @@ class BillAssetLinesOut(BillExpenseLinesOut):
 
 def bill_asset_lines(ctx: Ctx, inp: BillExpenseLinesIn) -> dict:
     bill = find_bill(ctx, inp.bill, STATES)
-    entry, posting = m.ledger_entry, m.posting
-    rows = ctx.conn.execute(select(entry.c.line_no, entry.c.account_id, entry.c.functional_debit)
-        .join(posting, entry.c.posting_id == posting.c.id).where(
-            posting.c.company_id == ctx.company_id, posting.c.voucher_type == "supplier_bill",
-            posting.c.voucher_id == bill["id"]))
-    debits = {(row.line_no, row.account_id): row.functional_debit for row in rows if row.functional_debit > 0}
+    debits = _books_debits(ctx, bill["id"])
     lines = []
     for number, position, account, amount in account_lines(ctx, bill["id"]):
         if account["account_type"] == "fixed_asset":

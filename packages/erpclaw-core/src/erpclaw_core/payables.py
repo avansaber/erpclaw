@@ -187,9 +187,11 @@ def payable_account(ctx: Ctx) -> dict:
 def paying_account(ctx: Ctx, said: str | None, field: str = "pay_from", *, use_default: bool = False) -> dict:
     """Resolve the bank or cash account to pay from: the default when none is named and one is marked (only when
     the caller opts in with `use_default`), else the only bank one; the named one when one is named, by whole
-    name, number or "number name" first, then by the said words, then by the rule that drops each said word
-    no row holds and fits the words left. A word fit carries `Read_as`, the sentence the card shows."""
-    from .masters import _core_list, _fits, _norm, _word_match
+    name, number or "number name" first, then by the said words, each a word of the name letter for letter, then
+    by the rule that drops each said word that comes near no word of any name and holds the words left letter for
+    letter. A word that is only like a name ("Amex" beside Apex Bank) is a question. A word fit carries
+    `Read_as`, the sentence the card shows."""
+    from .masters import _core_list, _fits, _holds, _norm, _word_match
 
     bank_rows = [dict(row) for row in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id, m.account.c.account_type == "bank",
@@ -240,24 +242,32 @@ def paying_account(ctx: Ctx, said: str | None, field: str = "pay_from", *, use_d
         if matched[0]["frozen"]:
             raise _frozen(matched[0])
         return matched[0]
-    want = _core_list(said)
-    names = {row["id"]: _core_list(row["name"]) for row in rows}
-    fits = [row for row in rows if _fits(want, names[row["id"]], False)]
+    # No row is named by its whole name or number: each sent word must be a word of one name, letter for letter
+    # (an accent may be left out). Words that come near no word of any name are dropped first ("my savings").
+    # A word that comes near a name without being it ("Amex" beside Apex Bank) is a question, never a landing.
+    fits = [row for row in rows if _holds(said, row["name"], False)]
     if len(fits) == 1:
         if fits[0]["frozen"]:
             raise _frozen(fits[0])
         return _read(fits[0])
     if len(fits) > 1:
         raise _ambiguous(fits)
+    want = _core_list(said)
+    names = {row["id"]: _core_list(row["name"]) for row in rows}
+    near = [row for row in rows if _fits(want, names[row["id"]], False)]
+    if near:
+        raise _ambiguous(near)
     kept = [w for w in want if any(
         any(_word_match(w, h, False) for h in names[row["id"]]) or w == _norm(row["number"]) for row in rows)]
-    again = [row for row in rows if _fits(kept, names[row["id"]], False)]
-    if len(again) == 1:
-        if again[0]["frozen"]:
-            raise _frozen(again[0])
-        return _read(again[0])
-    if len(again) > 1:
-        raise _ambiguous(again)
+    if kept:
+        again = [row for row in rows if _holds(" ".join(kept), row["name"], False)]
+        if len(again) == 1:
+            if again[0]["frozen"]:
+                raise _frozen(again[0])
+            return _read(again[0])
+        close = again or [row for row in rows if _fits(kept, names[row["id"]], False)]
+        if close:
+            raise _ambiguous(close)
     raise Refusal(f"Which account did you mean by '{said}'? {', '.join(labels)}", "account_unknown",
                   options=labels, field=field, choices=choices)
 

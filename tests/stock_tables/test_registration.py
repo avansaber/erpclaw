@@ -15,7 +15,7 @@ from erpclaw_core.module_registry import Joined, join_modules
 
 KNOWN_SERVICES = {"plan_position_stock", "write_position_stock", "preview_opening_stock",
                   "make_opening_stock", "stock_on_hand", "stock_items", "choose_warehouse",
-                  "preview_issue", "issue", "preview_return", "return_in", "preview_reverse", "reverse_movements",
+                  "preview_issue", "issue", "preview_return", "return_in", "returnable", "preview_reverse", "reverse_movements",
                   "list_warehouses", "preview_create_warehouse", "create_warehouse", "preview_make_stock_item",
                   "make_stock_item", "voucher_numbers", "preview_receive", "receive_in", "preview_return_out",
                   "return_out", "goods_receipts", "receipt_of_voucher", "move_note_model", "entry_marks"}
@@ -152,7 +152,7 @@ def test_today_inventory_joins_unchanged():
     assert stock.MANIFEST.rights == collected["rights"] == stock._BASE_RIGHTS | LANDED_REVERSAL_RIGHTS
     assert stock.MANIFEST.uses == collected["uses"] == ["warehouse.package_by_barcode?",
                                                               "purchases.bill_expense_lines?", "sales.order_states?",
-                                                              "sales.voucher_numbers?",
+                                                              "sales.open_order_lines?", "sales.voucher_numbers?",
                                                               "purchases.voucher_numbers?"]
     assert stock.MANIFEST.approval_amounts == collected["approval_amounts"] == [
         *stock._BASE_APPROVAL_AMOUNTS, "record_count_sheet", "add_landed_cost", "reverse_landed_cost", "move_stock"]

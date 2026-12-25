@@ -1,9 +1,8 @@
 """Read services the reports plugin calls through the core.
 
 Aged receivables needs the invoice number, due date and open amount of each
-open invoice; income by customer needs the invoiced and credited totals per
-customer with the sales-side rules (submitted, credited). The ledger does not
-hold those fields, so the sales plugin offers them here as read services.
+open invoice. The ledger does not hold those fields, so the sales plugin
+offers them here as read services.
 
 Book money reads the functional columns: every row names its
 currency and carries its books figure, and every total adds books figures only.
@@ -26,7 +25,6 @@ from . import tables as t
 from .service import convert_to_books
 
 ZERO = Decimal("0")
-OPEN_INCOME = ("submitted", "partly_paid", "paid")
 
 
 class OpenInvoicesIn(ServiceModel):
@@ -121,16 +119,39 @@ def _payments(ctx: Ctx, as_of: dt.date, customer_id: str | None) -> tuple[dict[s
 
 
 def _refunded(ctx: Ctx, as_of: dt.date, customer_id: str | None, payments: dict) -> dict[str, Decimal]:
-    """Per payment, the credit that refunds dated on or before the date paid back; a refund reversed on or before
-    the date gave its credit back."""
+    """Per payment, the money ahead that refunds dated on or before the date paid back: only the rows that stand on
+    no invoice (a row on an invoice lowers what that invoice shows as paid, see `_refunds_on_invoices`). A refund
+    reversed on or before the date gave its credit back."""
     undone = _undone(ctx, "sales_refund", as_of)
     query = _of_payments(ctx, t.refund_allocation, as_of, customer_id, t.refund_allocation.c.payment_id,
                          t.refund_allocation.c.amount, t.refund.c.id.label("refund_id")).join(
         t.refund, (t.refund.c.id == t.refund_allocation.c.refund_id)
-        & (t.refund.c.company_id == t.refund_allocation.c.company_id)).where(t.refund.c.posting_date <= as_of)
+        & (t.refund.c.company_id == t.refund_allocation.c.company_id)).where(
+        t.refund.c.posting_date <= as_of, t.refund_allocation.c.invoice_id.is_(None))
     rows = [r for r in ctx.conn.execute(query).mappings()
             if r["refund_id"] not in undone and r["payment_id"] in payments]
     return {pid: sums[0] for pid, sums in _by(rows, "payment_id", "amount").items()}
+
+
+def _refunds_on_invoices(ctx: Ctx, as_of: dt.date, customer_id: str | None = None,
+                         invoice_id: str | None = None) -> list[dict]:
+    """The money given back on invoices that stood on the date: each part of a refund that stands on an invoice,
+    dated on or before the date and not reversed on or before it, with its invoice, its payment, its refund's number
+    and its day. A refund has the day of its own, never the day of its payment; and it stands whether or not its
+    payment was undone since (the invoice owes the money again either way)."""
+    a, r = t.refund_allocation, t.refund
+    undone = _undone(ctx, "sales_refund", as_of)
+    posted = _posted(ctx, "sales_refund", as_of)
+    query = select(a.c.invoice_id, a.c.payment_id, a.c.amount, r.c.id.label("refund_id"), r.c.number,
+                   r.c.posting_date).select_from(a.join(
+        r, (r.c.company_id == a.c.company_id) & (r.c.id == a.c.refund_id))).where(
+        a.c.company_id == ctx.company_id, a.c.invoice_id.is_not(None), r.c.posting_date <= as_of)
+    if customer_id is not None:
+        query = query.where(r.c.customer_id == customer_id)
+    if invoice_id is not None:
+        query = query.where(a.c.invoice_id == invoice_id)
+    return [dict(row) for row in ctx.conn.execute(query.order_by(r.c.posting_date, r.c.number)).mappings()
+            if row["refund_id"] in posted and row["refund_id"] not in undone]
 
 
 def _by(rows, key: str, *columns: str) -> dict[str, list[Decimal]]:
@@ -143,12 +164,20 @@ def _by(rows, key: str, *columns: str) -> dict[str, list[Decimal]]:
     return out
 
 
-def _sums(invoice_ids, allocations: list[dict]) -> dict[str, dict]:
-    """Per invoice, what the allocations paid on it, with nothing yet taken off."""
+def _sums(invoice_ids, allocations: list[dict], refunds: list[dict] = ()) -> dict[str, dict]:
+    """Per invoice, what the allocations paid on it less the money given back on it (below zero when its payment
+    was undone while its refund stands), with nothing yet taken off. `gross` is what the payments paid and
+    `given_back` what the refunds took, each by itself."""
     paid = _by([a for a in allocations if a["invoice_id"] in invoice_ids], "invoice_id", "amount",
                "functional_amount")
-    return {i: {"paid": paid.get(i, [ZERO, ZERO])[0], "functional_paid": paid.get(i, [ZERO, ZERO])[1],
-                "credited": ZERO, "discounted": ZERO, "written_off": ZERO} for i in invoice_ids}
+    back = _by([r for r in refunds if r["invoice_id"] in invoice_ids], "invoice_id", "amount")
+    out = {}
+    for i in invoice_ids:
+        got, functional = paid.get(i, [ZERO, ZERO])
+        gave = back.get(i, [ZERO])[0]
+        out[i] = {"paid": got - gave, "functional_paid": functional - gave, "gross": got, "given_back": gave,
+                  "credited": ZERO, "discounted": ZERO, "written_off": ZERO}
+    return out
 
 
 def _take_off(ctx: Ctx, as_of: dt.date, sums: dict[str, dict], only: str | None = None) -> dict[str, list[dict]]:
@@ -190,10 +219,12 @@ def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
     An invoice counts when it posted on or before the date and no cancel dated
     on or before it undid it. Its open amount is its total less what stood
     against it on the date: allocations of payments received and not reversed
-    by then, and credit notes, discounts and write-offs dated by then; in the
+    by then, plus the money given back on it by refunds dated by then and not
+    reversed by then (each on its own day), and less credit notes, discounts
+    and write-offs dated by then; in the
     invoice's currency and in books money (an allocation carries both). A
     payment's unallocated credit is a row of its own; refunds dated by
-    then lower it. Opening receivables
+    then that took no invoice's money lower it. Opening receivables
     stay with the caller, which reads them from core: `opening_settled` says
     how much of each the standing payments had settled on the date.
     """
@@ -225,7 +256,7 @@ def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
     allocations = [dict(r) for r in ctx.conn.execute(_of_payments(
         ctx, a, as_of, inp.customer_id, a.c.payment_id, a.c.invoice_id, a.c.amount,
         a.c.functional_amount)).mappings() if r["payment_id"] in live]
-    stood = _sums({r["id"] for r in invoices}, allocations)
+    stood = _sums({r["id"] for r in invoices}, allocations, _refunds_on_invoices(ctx, as_of, inp.customer_id))
     _take_off(ctx, as_of, stood)
 
     out = []
@@ -288,104 +319,6 @@ def open_invoices_fn(ctx: Ctx, inp: OpenInvoicesIn) -> dict:
                                 for rid, amount in sorted(settled.items())]}
 
 
-class IncomeIn(ServiceModel):
-    start: dt.date
-    end: dt.date
-    customer_id: str | None = Field(default=None)
-
-
-class IncomeRow(ServiceModel):
-    customer_id: str
-    customer: str
-    currency: str  # the books currency: `invoiced` and `credit_notes` are books money
-    invoiced: str
-    credit_notes: str
-
-
-class IncomeOut(ServiceModel):
-    rows: list[IncomeRow]
-
-
-def income_by_customer_fn(ctx: Ctx, inp: IncomeIn) -> dict:
-    """Income per customer in a period, with the sales-side rules, in books money.
-
-    Invoiced counts submitted, partly paid and paid invoices in the period at
-    their books totals (a foreign invoice at its functional total); a credited
-    invoice stays out of invoiced, and an opening invoice is no income of the
-    period. Credit notes in the period count in full
-    (they are in books money); a credit note's reversal counts back in its own
-    period, so a period that holds both counts neither. Customers with neither
-    stay out. A deposit invoice is no income (it posts to a liability), so it
-    stays out; a final invoice that takes deposits off counts its total with each
-    deposit's total back on it.
-    """
-    from . import deposits as dp
-
-    inv = (
-        select(t.invoice.c.id, t.invoice.c.customer_id, t.invoice.c.functional_total.label("total"),
-               m.party.c.name)
-        .join(m.party, m.party.c.id == t.invoice.c.customer_id)
-        .where(
-            t.invoice.c.company_id == ctx.company_id,
-            t.invoice.c.status.in_(OPEN_INCOME),
-            t.invoice.c.opening.is_(False),
-            t.invoice.c.posting_date >= inp.start,
-            t.invoice.c.posting_date <= inp.end,
-        )
-    )
-    reversal = m.posting.alias("note_reversal")
-    note = (
-        select(t.credit_note.c.customer_id, t.credit_note.c.total, m.party.c.name, t.credit_note.c.posting_date,
-               reversal.c.posting_date.label("reversed_on"))
-        .join(m.party, m.party.c.id == t.credit_note.c.customer_id)
-        .outerjoin(reversal, (reversal.c.company_id == t.credit_note.c.company_id)
-                   & (reversal.c.voucher_type == "sales_credit_note:reversal")
-                   & (reversal.c.voucher_id == t.credit_note.c.id))
-        .where(
-            t.credit_note.c.company_id == ctx.company_id,
-            ((t.credit_note.c.posting_date >= inp.start) & (t.credit_note.c.posting_date <= inp.end))
-            | ((reversal.c.posting_date >= inp.start) & (reversal.c.posting_date <= inp.end)),
-        )
-    )
-    if inp.customer_id is not None:
-        inv = inv.where(t.invoice.c.customer_id == inp.customer_id)
-        note = note.where(t.credit_note.c.customer_id == inp.customer_id)
-    names: dict[str, str] = {}
-    invoiced: dict[str, Decimal] = {}
-    found = ctx.conn.execute(inv).all()
-    ids = [row.id for row in found]
-    deposits = dp.deposit_invoice_ids(ctx, ids)
-    netted = dp.netted_deposits(ctx, ids)
-    for row in found:
-        if row.id in deposits:
-            continue
-        back = sum((d["functional_total"] for d in netted.get(row.id, [])), ZERO)
-        names[row.customer_id] = row.name
-        invoiced[row.customer_id] = invoiced.get(row.customer_id, ZERO) + row.total + back
-    notes: dict[str, Decimal] = {}
-    for row in ctx.conn.execute(note).all():
-        names[row.customer_id] = row.name
-        sign = (1 if inp.start <= row.posting_date <= inp.end else 0) - (
-            1 if row.reversed_on is not None and inp.start <= row.reversed_on <= inp.end else 0)
-        notes[row.customer_id] = notes.get(row.customer_id, ZERO) + sign * to_decimal(row.total)
-    rows = []
-    for cid, name in names.items():
-        inv_total = invoiced.get(cid, ZERO)
-        cn_total = notes.get(cid, ZERO)
-        if inv_total == 0 and cn_total == 0:
-            continue
-        rows.append(
-            {
-                "customer_id": cid,
-                "customer": name,
-                "currency": ctx.currency,
-                "invoiced": format(inv_total, "f"),
-                "credit_notes": format(cn_total, "f"),
-            }
-        )
-    return {"rows": rows}
-
-
 class DraftInvoicesIn(ServiceModel):
     start: dt.date | None = Field(default=None)
     end: dt.date | None = Field(default=None)
@@ -419,8 +352,77 @@ def draft_invoices_fn(ctx: Ctx, inp: DraftInvoicesIn) -> dict:
                       "posting_date": r["posting_date"].isoformat()} for r in ctx.conn.execute(q).mappings()]}
 
 
+class UntaggedInvoicesIn(ServiceModel):
+    customer_id: str
+    kind: str  # the name of the tag kind a job is, for example "Project"
+    start: dt.date | None = Field(default=None)
+    end: dt.date | None = Field(default=None)
+
+
+class UntaggedInvoiceRow(ServiceModel):
+    invoice: str
+    amount: str  # before tax, in books money, less the credit notes on those lines
+
+
+class UntaggedInvoicesOut(ServiceModel):
+    invoices: list[UntaggedInvoiceRow]
+    total: str
+
+
+def untagged_invoices_fn(ctx: Ctx, inp: UntaggedInvoicesIn) -> dict:
+    """The lines of one customer's invoices that carry no tag of the given kind (no job), less the credit notes
+    on those lines, as one amount before tax for each invoice. An invoice whose lines without the tag come to
+    nothing is left out; a draft, a cancelled invoice and a credit note that was undone count for nothing. A
+    deposit invoice is no sale on no job, and the lines that take a deposit off a final invoice are no goods
+    line: both are left out. With `start` or `end`, only the invoices dated within them."""
+    from erpclaw_core import dimensions
+
+    from .deposits import deposit_invoice_ids
+
+    q = select(t.invoice.c.id, t.invoice.c.number, t.invoice.c.currency, t.invoice.c.rate).where(
+        t.invoice.c.company_id == ctx.company_id, t.invoice.c.customer_id == inp.customer_id,
+        t.invoice.c.status.notin_(("draft", "cancelled")))
+    if inp.start is not None:
+        q = q.where(t.invoice.c.posting_date >= inp.start)
+    if inp.end is not None:
+        q = q.where(t.invoice.c.posting_date <= inp.end)
+    gone = _undone(ctx, "sales_invoice", dt.date.max)
+    invoices = {r["id"]: dict(r) for r in ctx.conn.execute(q).mappings() if r["id"] not in gone}
+    for deposit in deposit_invoice_ids(ctx, sorted(invoices)):
+        del invoices[deposit]
+    lines = [dict(r) for r in ctx.conn.execute(select(
+        t.invoice_line.c.id, t.invoice_line.c.invoice_id, t.invoice_line.c.amount, t.invoice_line.c.dimension_set_id
+    ).where(t.invoice_line.c.company_id == ctx.company_id,
+            t.invoice_line.c.deposit_invoice_id.is_(None),
+            t.invoice_line.c.invoice_id.in_(sorted(invoices)))).mappings()] if invoices else []
+    named = dimensions.names_of(ctx, [ln["dimension_set_id"] for ln in lines])
+    open_lines = {ln["id"]: ln for ln in lines if inp.kind not in named.get(ln["dimension_set_id"], {})}
+    net: dict[str, Decimal] = {}
+    for ln in open_lines.values():
+        net[ln["invoice_id"]] = net.get(ln["invoice_id"], ZERO) + to_decimal(ln["amount"])
+    if open_lines:
+        undone = _undone(ctx, "sales_credit_note", dt.date.max)
+        credit = t.credit_note_line
+        for row in ctx.conn.execute(select(credit.c.invoice_line_id, credit.c.credit_note_id, credit.c.amount).where(
+                credit.c.company_id == ctx.company_id, credit.c.invoice_line_id.in_(sorted(open_lines)))).mappings():
+            if row["credit_note_id"] not in undone:
+                invoice_id = open_lines[row["invoice_line_id"]]["invoice_id"]
+                net[invoice_id] -= to_decimal(row["amount"])
+    rows, total = [], ZERO
+    for invoice_id, amount in sorted(net.items(), key=lambda kv: invoices[kv[0]]["number"]):
+        if amount == 0:
+            continue
+        invoice = invoices[invoice_id]
+        if invoice["currency"] != ctx.currency and invoice["rate"] is not None:
+            amount = convert_to_books(ctx, abs(amount), invoice["currency"], format(to_decimal(invoice["rate"]), "f")
+                                      ) * (1 if amount > 0 else -1)
+        rows.append({"invoice": invoice["number"], "amount": format(amount, "f")})
+        total += amount
+    return {"invoices": rows, "total": format(total, "f")}
+
+
 SERVICES = [
     Service("open_invoices", "read", OpenInvoicesIn, OpenInvoicesOut, open_invoices_fn),
     Service("draft_invoices", "read", DraftInvoicesIn, DraftInvoicesOut, draft_invoices_fn),
-    Service("income_by_customer", "read", IncomeIn, IncomeOut, income_by_customer_fn),
+    Service("untagged_invoices", "read", UntaggedInvoicesIn, UntaggedInvoicesOut, untagged_invoices_fn),
 ]

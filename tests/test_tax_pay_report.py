@@ -1,9 +1,8 @@
 """Tax payments and the tax owed report.
 
-Fresh made-up books. OH-ST-6 at 6% is seeded through the rate actions, plain
-invoices go through the sales actions, and their tax rows are seeded through
-tax.store with the posted voucher ids. No test posts a taxed invoice: this
-suite does not wait for the report work.
+Fresh made-up books. OH-ST-6 at 6% is seeded through the rate actions and
+the invoices go through the sales actions with the tax on their lines, so the
+tax account holds what the report says.
 """
 from decimal import Decimal
 
@@ -17,8 +16,6 @@ from erpclaw_core.core_contracts import GetMetric, get_metric
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_core.principals import rights_to_approve
 from erpclaw_sales import tables as st
-from erpclaw_tax.compute import StoreIn, store_fn
-from erpclaw_tax import tables_rates as rt
 
 OCT = {"kind": "from_to", "start": "2026-10-01", "end": "2026-10-31"}
 
@@ -34,16 +31,11 @@ def add_ohst6(engine):
     return out
 
 
-def tax_version_id(engine):
-    with engine.connect() as conn:
-        return conn.execute(select(rt.tax_rate.c.id).where(
-            rt.tax_rate.c.name == "OH-ST-6")).scalar_one()
-
-
 def post_invoice(engine, customer, lines):
-    """A plain invoice through the sales action; returns (number, id, posting_date)."""
+    """An invoice with OH-ST-6 on each line, through the sales action; returns (number, id, posting_date)."""
     card, out = approve_write(engine, "create_invoice", customer=customer,
-                              items=[{"item": item, "quantity": qty} for item, qty in lines])
+                              items=[{"item": item, "quantity": qty, "taxes": ["OH-ST-6"]}
+                                     for item, qty in lines])
     assert out.status == "committed", out.text
     with engine.connect() as conn:
         inv = conn.execute(select(st.invoice).where(
@@ -51,42 +43,11 @@ def post_invoice(engine, customer, lines):
     return inv["number"], inv["id"], inv["posting_date"]
 
 
-def invoice_lines(engine, inv_id):
-    with engine.connect() as conn:
-        return [dict(r) for r in conn.execute(select(st.invoice_line).where(
-            st.invoice_line.c.invoice_id == inv_id).order_by(st.invoice_line.c.line_no)).mappings()]
-
-
-def store_tax(engine, voucher_type, voucher_id, posting_date, rows, direction="out",
-              owner="sales_invoice_line"):
-    """Seed tax rows through tax.store: rows is [(line_id, line_no, base, amount)]."""
-    version = tax_version_id(engine)
-    with engine.begin() as conn:
-        return store_fn(company_ctx(conn), StoreIn(
-            voucher_type=voucher_type, voucher_id=voucher_id, posting_date=posting_date,
-            direction=direction,
-            lines=[{"line_no": no, "line_id": lid, "owner_type": owner,
-                    "taxes": [{"tax_id": version, "base": base, "amount": amount}]}
-                   for lid, no, base, amount in rows]))
-
-
-def store_line_taxes(engine, inv_id, posting_date, rate=Decimal("6")):
-    """Each invoice line's tax rows at `rate` percent, through tax.store."""
-    rows = []
-    for ln in invoice_lines(engine, inv_id):
-        base = ln["amount"]
-        amount = (base * rate / 100).quantize(Decimal("0.01"))
-        rows.append((ln["id"], ln["line_no"], format(base, "f"), format(amount, "f")))
-    return store_tax(engine, "sales_invoice", inv_id, posting_date, rows)
-
-
 def seed_20500(engine):
-    """Invoices base 20,500.00 with 6% tax rows: 1,230.00 collected."""
+    """Invoices base 20,500.00 with 6% tax: 1,230.00 collected."""
     add_ohst6(engine)
-    _, inv1, d1 = post_invoice(engine, "Hooli", [("Copper Wire", 125), ("Circuit Board", 200)])
-    _, inv2, d2 = post_invoice(engine, "Initech", [("Copper Wire", 200), ("Motor Housing Unit", 20)])
-    store_line_taxes(engine, inv1, d1)
-    store_line_taxes(engine, inv2, d2)
+    post_invoice(engine, "Hooli", [("Copper Wire", 125), ("Circuit Board", 200)])
+    post_invoice(engine, "Initech", [("Copper Wire", 200), ("Motor Housing Unit", 20)])
 
 
 def owed(engine, period=OCT):
@@ -225,19 +186,29 @@ def test_empty_period_answers_zeros(engine):
 
 def test_credit_note_lowers_collected(engine):
     add_ohst6(engine)
-    number, inv_id, day = post_invoice(engine, "Hooli", [("Copper Wire", 10)])
-    store_line_taxes(engine, inv_id, day)
+    number, _, _ = post_invoice(engine, "Hooli", [("Copper Wire", 10)])
     assert owed(engine).data["value"] == "16.80"
     _, cn = approve_write(engine, "create_credit_note", invoice=number, everything=True)
     assert cn.status == "committed", cn.text
-    with engine.connect() as conn:
-        note = conn.execute(select(st.credit_note).where(
-            st.credit_note.c.operation_key == cn.operation_key)).mappings().one()
-        line = conn.execute(select(st.credit_note_line).where(
-            st.credit_note_line.c.credit_note_id == note["id"])).mappings().one()
-    store_tax(engine, "sales_credit_note", note["id"], note["posting_date"],
-              [(line["id"], line["line_no"], "-280.00", "-16.80")],
-              owner="sales_credit_note_line")
     r = owed(engine)
     assert r.data["value"] == "0.00"
     assert "collected 0.00 on base 0.00" in r.text
+
+
+def test_the_card_warns_only_when_a_payment_is_more_than_the_balance(engine):
+    seed_20500(engine)
+    contract = REGISTRY.contracts["record_tax_payment"]
+    equal = approvals.propose(engine, contract, {"tax": "OH-ST-6", "amount": "1230.00"})
+    assert equal.status == "card", equal.text
+    assert equal.card["warnings"] == [], equal.card["warnings"]
+    over = approvals.propose(engine, contract, {"tax": "OH-ST-6", "amount": "1230.01"})
+    assert over.card["warnings"] == ["This leaves a credit of 0.01 with the office."], over.card["warnings"]
+    refund = approvals.propose(engine, REGISTRY.contracts["record_tax_refund"],
+                               {"tax": "OH-ST-6", "amount": "5.00"})
+    assert refund.status == "card", refund.text
+    assert refund.card["warnings"] == [], refund.card["warnings"]
+    # a refund of an overpaid tax leaves a credit that still counts: no warning for the refund itself
+    approve_write(engine, "record_tax_payment", tax="OH-ST-6", amount="1300.00")
+    refund = approvals.propose(engine, REGISTRY.contracts["record_tax_refund"],
+                               {"tax": "OH-ST-6", "amount": "20.00"})
+    assert refund.card["warnings"] == [], refund.card["warnings"]

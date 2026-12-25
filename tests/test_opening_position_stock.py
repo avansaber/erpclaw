@@ -145,7 +145,7 @@ def test_stock_plan_maps_closed_period_to_opening_period_closed(engine):
     _, _, name = pair(engine)
     with engine.begin() as conn:
         ctx = company_ctx(conn)
-        _, period = _books_start(ctx)
+        _, _, period = _books_start(ctx)
         ledger.set_period_status(ctx, period['id'], 'locked')
     with engine.connect() as conn:
         before = snapshot(engine)
@@ -182,7 +182,7 @@ def test_outer_stock_maps_closed_period(engine):
     _, _, name = pair(engine)
     with engine.begin() as conn:
         ctx = company_ctx(conn)
-        _, period = _books_start(ctx)
+        _, _, period = _books_start(ctx)
         ledger.set_period_status(ctx, period['id'], 'locked')
     before = snapshot(engine)
     with pytest.raises(Refusal) as exc:

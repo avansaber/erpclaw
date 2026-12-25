@@ -44,7 +44,8 @@ def test_add_percent_sale_tax_takes_2210(engine):
     assert row["fixed_amount"] is None and row["price_included"] is False and row["active"] is True
     assert row["liability_account_id"] == acct["id"]
     assert listed(engine).data["rows"] == [{"name": "OH-ST-6", "rate": "6", "kind": "sale", "account": "2210",
-                                            "active": True, "checked": "not checked"}]
+                                            "active": True, "checked": "not checked", "items": 0,
+                                            "normal": False}]
 
 
 def test_add_fixed_purchase_tax_takes_2211(engine):

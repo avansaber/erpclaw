@@ -15,7 +15,7 @@ from pydantic import Field, WithJsonSchema
 from erpclaw_core.common import Ctx
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.declarations import ToolPlace
-from erpclaw_core.masters import find_item, match
+from erpclaw_core.masters import find_item, match_noted
 from erpclaw_core.money import to_decimal
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
@@ -36,7 +36,7 @@ def _stock(ctx: Ctx, service: str, **inp) -> dict:
 def _warehouse(ctx: Ctx, said: str) -> dict:
     """The warehouse the owner named, from stock's list, by the core's name rules."""
     rows = [{"id": w["warehouse"], "name": w["name"]} for w in _stock(ctx, "list_warehouses")["warehouses"]]
-    return match(rows, said, "warehouse")
+    return match_noted(ctx, rows, said, "warehouse")
 
 
 def _bin(ctx: Ctx, warehouse: dict, said: str | None) -> dict | None:

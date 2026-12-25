@@ -3,8 +3,8 @@
 Through the door on made-up books: the owner records the invoice's payment by hand into the bank, so no
 paid result of the card payment is ever staged. The provider's refund of that charge is planted staged.
 `record_hand_paid_refund` takes it off the hand payment, out of the account that payment went into, through
-the sales refund service: the payment is reversed so the invoice owes the refund again, and any rest is
-recorded as a new payment. The row is then posted and never shows on the results card again.
+the sales refund service: the refund stands on the invoice, which owes it again, and the payment stays as it
+is. The row is then posted and never shows on the results card again.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _values(card: dict, label: str) -> list[str]:
     return [row["value"] for row in card["rows"] if row["label"] == label]
 
 
-def test_a_whole_refund_reverses_the_hand_payment_out_of_its_own_account(stage, monkeypatch):
+def test_a_whole_refund_stands_on_the_invoice_out_of_the_payments_own_account(stage, monkeypatch):
     engine, owner = stage
     _books(engine, owner, monkeypatch)
     number, payment = _paid_by_hand(engine, owner, monkeypatch)
@@ -60,34 +60,30 @@ def test_a_whole_refund_reverses_the_hand_payment_out_of_its_own_account(stage, 
     text = " ".join(row["value"] for row in card["rows"])
     assert number in text and payment in text and "1100" in text and "re_401" in text, card["rows"]
     assert "15 Nov 2026" in " ".join(_values(card, "Date")), card["rows"]
-    assert _values(card, "Payment reversed"), card["rows"]
+    assert _values(card, "Effect") == [f"{number} owes 135.00 again."], card["rows"]
     assert sorted(ledger_lines(posted)) == [("1100", "credit", "135.00", None),
                                             ("1200", "debit", "135.00", "Hooli")]
     invoice = invoice_row(engine, number)
     assert (invoice["status"], str(invoice["outstanding"])) == ("submitted", "135.00")
     row = finding_row(engine, refund_id)
-    assert (row["state"], row["posted_ref"]) == ("posted", payment), row
-    assert posted["data"]["reversed"] == payment
+    refund = posted["data"]["refund_number"]
+    assert (row["state"], row["posted_ref"]) == ("posted", refund), row
+    assert "reversed" not in posted["data"] and "new_payment" not in posted["data"]
+    assert posted["text"] == f"Recorded refund re_401 of 135.00 USD on {number}. {number} owes 135.00, open."
 
 
-def test_a_part_refund_records_the_rest_again_into_the_same_account(stage, monkeypatch):
+def test_a_part_refund_stands_on_the_invoice_and_the_payment_stays(stage, monkeypatch):
     engine, owner = stage
     _books(engine, owner, monkeypatch)
     number, payment = _paid_by_hand(engine, owner, monkeypatch)
     refund_id = plant_finding(engine, "stripe", "refund", "re_401", "35.00", charge="ch_401", invoice=number)
     card, posted = _record(engine, owner, {"invoice": number})
-    assert any("100.00" in value for value in _values(card, "Recorded again")), card["rows"]
-    lines = ledger_lines(posted)
-    net: dict[str, int] = {}
-    for account, side, amount, _party in lines:
-        cents = int(amount.replace(".", ""))
-        net[account] = net.get(account, 0) + (cents if side == "debit" else -cents)
-    assert {k: v for k, v in net.items() if v} == {"1200": 3500, "1100": -3500}, lines
-    assert ("1100", "debit", "100.00", None) in lines, lines
+    assert _values(card, "Effect") == [f"{number} owes 35.00 again."], card["rows"]
+    assert sorted(ledger_lines(posted)) == [("1100", "credit", "35.00", None), ("1200", "debit", "35.00", "Hooli")]
     invoice = invoice_row(engine, number)
     assert (invoice["status"], str(invoice["outstanding"])) == ("partly_paid", "35.00")
-    new_payment = posted["data"]["new_payment"]
-    assert new_payment != payment
+    assert "new_payment" not in posted["data"]
+    assert posted["data"]["invoice_status"] == "partly_paid"
     assert finding_row(engine, refund_id)["state"] == "posted"
 
 
@@ -147,7 +143,7 @@ def test_two_staged_refunds_and_none_named_ask_which(stage, monkeypatch):
     assert refused["code"] == "refund_ambiguous", refused
     assert [choice["fields"] for choice in refused["choices"]] == [{"refund": "re_401"}, {"refund": "re_402"}]
     _, posted = _record(engine, owner, {"invoice": number, "refund": "re_402"})
-    assert sorted(ledger_lines(posted))[-1] == ("1200", "debit", "135.00", "Hooli")
+    assert sorted(ledger_lines(posted)) == [("1100", "credit", "20.00", None), ("1200", "debit", "20.00", "Hooli")]
 
 
 def test_two_payments_and_none_named_ask_which(stage, monkeypatch):
@@ -165,7 +161,7 @@ def test_two_payments_and_none_named_ask_which(stage, monkeypatch):
     assert refused["code"] == "payment_ambiguous", refused
     assert [choice["fields"] for choice in refused["choices"]] == [{"payment": n} for n in numbers]
     _, posted = _record(engine, owner, {"invoice": number, "payment": numbers[1]})
-    assert posted["data"]["reversed"] == numbers[1]
+    assert posted["data"]["payment"] == numbers[1] and "reversed" not in posted["data"]
     assert sorted(ledger_lines(posted)) == [("1100", "credit", "35.00", None),
                                             ("1200", "debit", "35.00", "Hooli")]
 

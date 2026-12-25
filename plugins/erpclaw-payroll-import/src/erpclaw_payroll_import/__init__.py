@@ -4,14 +4,15 @@ from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, PostingType
 from erpclaw_core.plugins import Plugin
 
 from .contracts import CONTRACTS
+from .map_reads import SERVICES as MAP_SERVICES
 from .numbers import SERVICES as NUMBER_SERVICES
 from .services import SERVICES as LINK_SERVICES
 from .tables import TABLES
 
-SERVICES = [*NUMBER_SERVICES, *LINK_SERVICES]
+SERVICES = [*NUMBER_SERVICES, *LINK_SERVICES, *MAP_SERVICES]
 
 MANIFEST = Manifest(
-    name="payroll_import", version="0.0.2", publisher=PUBLISHER, distribution="erpclaw-payroll-import",
+    name="payroll_import", version="0.0.3", publisher=PUBLISHER, distribution="erpclaw-payroll-import",
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0040", depends={}, conflicts=[],
     owned_tables=[table.name for table in TABLES],

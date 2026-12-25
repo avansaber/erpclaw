@@ -208,9 +208,11 @@ def test_every_table_declares_a_runtime_policy():
 def test_the_policy_grants_exactly_what_the_code_updates_deletes_and_locks():
     """The declared column privileges cover every runtime write found by the source scanner."""
     found, unknown = engine_writes()
-    # DELETE is granted on bank_line_link, bank_reconcile_run, bank_statement and bank_statement_line only.
+    # DELETE is granted on bank_line_link, bank_reconcile_run, bank_set_against, bank_statement and
+    # bank_statement_line only: an undo leaves a closing alone, and only the action that opens a closing again
+    # deletes bank_reconcile_run.
     assert {entry[1] for entry in found if entry[0] == "delete" and entry[1].startswith("bank_")} == {
-        "bank_line_link", "bank_reconcile_run", "bank_statement", "bank_statement_line"}
+        "bank_line_link", "bank_reconcile_run", "bank_set_against", "bank_statement", "bank_statement_line"}
     assert unknown == []
     # Anti-vacuity: the scanner sees the writes found by review.
     assert {("update", "sales_invoice", "cancel_operation_key"), ("update", "posting_chain_head", "last_hash"),

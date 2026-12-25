@@ -13,7 +13,7 @@ def test_contracts_have_their_names_effects_and_amounts():
     from erpclaw_stock import stock_views as views
 
     assert [(c.name, c.effect) for c in views.CONTRACTS] == [("list_stock", "read"), ("stock_vs_books", "read")]
-    assert views.LIST_STOCK.amounts == ("on_hand", "reserved", "available", "value")
+    assert views.LIST_STOCK.amounts == ("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value")
     assert views.STOCK_VS_BOOKS.amounts == ("ledger", "stock_value", "gap")
     assert _original(views.LIST_STOCK.run) is views.list_stock
     assert _original(views.STOCK_VS_BOOKS.run) is views.stock_vs_books

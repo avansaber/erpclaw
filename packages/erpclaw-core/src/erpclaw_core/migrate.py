@@ -63,7 +63,9 @@ CORE_TABLES = ("currency", "company", "fiscal_year", "fiscal_period", "account",
                # revision 0045: the owner's posting limit
                "policy_limit",
                # revision 0050: one person's approval of an outside app's exact files
-               "app_approval")
+               "app_approval",
+               # revision 0051: the answer about the earlier books, and what it says of each old item
+               "earlier_books", "earlier_books_item")
 
 
 def config(connection: Connection | None = None, *, plugins: bool = True,

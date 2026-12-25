@@ -1,11 +1,12 @@
 """A second landed cost counts no unit on hand that an earlier receipt line already holds.
 
-Two receipts of one item in one warehouse, most of it sold: the units still
-on hand go to every receipt line of the item and warehouse, newest first, not
-only to the lines one card names. So a card over the older receipt alone finds
-nothing on hand there, and a card over the newer receipt alone takes the units
-left. The two cards together send to stock what one card over both receipts
-sends, in either order, under moving average and under FIFO.
+Two receipts of one item in one warehouse, most of it sold: the stock entries
+are read again unit by unit, and the sale took the oldest units first, so the
+units still held belong to the newer receipt, whichever lines one card names.
+A card over the older receipt alone finds nothing held there, and a card over
+the newer receipt alone takes the units left. The two cards together send to
+stock what one card over both receipts sends, in either order, under moving
+average and under FIFO; the rest goes to cost of goods.
 """
 from __future__ import annotations
 
@@ -17,12 +18,13 @@ from landed_cost_books import (check_ok, company, figures, head_of, landed_posti
                                record_bill, receive_gr, sell, setup_books)
 
 OLDER, NEWER = "GR-2026-00001", "GR-2026-00002"
-# One card of 20.00 over both receipts, by value: 5.00 to stock, 15.00 stays in freight.
+# One card of 20.00 over both receipts, by value: 5.00 to stock, 15.00 to cost of goods.
 WHOLE_TO_STOCK, WHOLE_STAYS, WHOLE_HEAD = "5.00", "15.00", ("5", "55.00")
-# Each receipt's own card of 10.00: received, on hand, share, to stock, stays in freight.
+# Each receipt's own card of 10.00: received, on hand, share, to stock, to cost of goods.
 OWN_CARD = {OLDER: ["10", "0", "10.00", "0.00", "10.00"],
             NEWER: ["10", "5", "10.00", "5.00", "5.00"]}
-POSTED = {OLDER: [], NEWER: [("1300", "debit", "5.00"), ("6010", "credit", "5.00")]}
+POSTED = {OLDER: [("5100", "debit", "10.00"), ("6010", "credit", "10.00")],
+          NEWER: [("1300", "debit", "5.00"), ("5100", "debit", "5.00"), ("6010", "credit", "10.00")]}
 
 
 def two_receipts_most_sold(engine, method: str) -> str:
@@ -44,7 +46,7 @@ def test_one_card_over_both_receipts(engine, method):
     card = propose(engine, cid, args)
     assert card.status == "card", card.text
     assert figures(card, "To stock") == [WHOLE_TO_STOCK]
-    assert figures(card, "Stays in freight") == [WHOLE_STAYS]
+    assert figures(card, "To cost of goods") == [WHOLE_STAYS]
     play(engine, cid, args)
     assert head_of(engine, cid, "Widget", "Main Warehouse") == WHOLE_HEAD
     check_ok(engine, cid)
@@ -63,7 +65,7 @@ def test_a_card_for_each_receipt_counts_each_unit_once(engine, method, order):
         assert card.status == "card", card.text
         assert figures(card, f"Widget ({receipt} line 1)") == OWN_CARD[receipt], receipt
         to_stock += figures(card, "To stock")
-        stays += figures(card, "Stays in freight")
+        stays += figures(card, "To cost of goods")
         out = play(engine, cid, args)[1]
         voucher = f"LC-2026-{number:05d}"
         assert out.data["number"] == voucher

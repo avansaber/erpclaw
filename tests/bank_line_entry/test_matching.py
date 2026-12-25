@@ -1,6 +1,8 @@
 """A rule proposal fills the card, and the line stays matched afterwards."""
 from __future__ import annotations
 
+from decimal import Decimal
+
 from sqlalchemy import select
 
 from erpclaw_bank import tables as t
@@ -95,9 +97,14 @@ def test_reconcile_counts_line_as_matched(books, monkeypatch):
         "account": "1100", "statement": "november.csv",
         "statement_date": "2026-11-30", "closing_balance": "-12.00"}, owner)
     assert card["kind"] == "card", card
-    kept = [row for row in card["rows"] if row["label"] == "Kept"]
-    assert len(kept) == 1
-    assert "Line 1 -12.00" in kept[0]["value"]
+    rows = {row["label"]: row["value"] for row in card["rows"]}
+    assert rows["Difference"] == "0.00", card
+    # the pair of the entry is a person's pair: it stays as it is, so the card neither makes it again nor asks
+    assert "Pair" not in rows and "Open line" not in rows, card
+    approve(engine, owner, card)
+    with engine.connect() as conn:
+        links = list(conn.execute(select(t.link)).mappings())
+    assert [(x["pair_kind"], Decimal(x["allocated_amount"])) for x in links] == [("entry", Decimal("-12.00"))]
 
 
 def test_reconciled_statement_refuses(books, monkeypatch):
@@ -111,15 +118,17 @@ def test_reconciled_statement_refuses(books, monkeypatch):
         "account": "1100", "statement": "november.csv", "line_no": 1,
         "entry_kind": "expense", "to_account": "6300"}, owner))
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-30")
+    # closed on 8 Nov: line 2 of 10 Nov is after the day, so it does not stop the closing
     approve(engine, owner, door.act(engine, "reconcile_account", {
         "account": "1100", "statement": "november.csv",
-        "statement_date": "2026-11-30", "closing_balance": "-12.00"}, owner))
+        "statement_date": "2026-11-08", "closing_balance": "-12.00"}, owner))
     with engine.connect() as conn:
         statement = dict(conn.execute(select(t.statement).where(
             t.statement.c.name == "november.csv")).mappings().one())
         assert statement["status"] == "reconciled"
     refused = door.act(engine, "post_line_entry", {
-        "account": "1100", "statement": "november.csv", "line_no": 2,
+        "account": "1100", "statement": "november.csv", "line_no": 1,
         "entry_kind": "expense", "to_account": "6300"}, owner)
-    assert (refused["kind"], refused["code"]) == ("refusal", "statement_already_reconciled"), refused
-    assert refused["text"] == "november.csv is reconciled and stays closed; enter this line by hand."
+    assert (refused["kind"], refused["code"]) == ("refusal", "line_counted"), refused
+    assert refused["text"] == ("A closing of 8 Nov 2026 counts line 1 of november.csv. "
+                               "Open it again first with reopen_statement, then make the entry.")

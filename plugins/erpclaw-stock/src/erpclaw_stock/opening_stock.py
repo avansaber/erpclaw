@@ -22,6 +22,7 @@ from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.numbering import next_number
 from erpclaw_core.previews import CardRow, PostingLine, PreviewBase
+from erpclaw_core.setup import books_start
 
 from . import service as s, tables as t
 from .entry_posting import EntryPostingError, entry_posting_lines
@@ -93,14 +94,16 @@ class OpeningPlan:
     codes: dict[str, str]
 
 
-def _books_start(ctx: Ctx) -> tuple[dict, dict]:
+def _books_start(ctx: Ctx) -> tuple[dt.date, dict, dict]:
+    """The day the books start, with the fiscal year and the open period that hold it."""
+    when = books_start(ctx)
     year = ctx.conn.execute(select(m.fiscal_year).where(
-        m.fiscal_year.c.company_id == ctx.company_id
+        m.fiscal_year.c.company_id == ctx.company_id, m.fiscal_year.c.start_date <= when,
+        m.fiscal_year.c.end_date >= when
     ).order_by(m.fiscal_year.c.start_date, m.fiscal_year.c.id).limit(1)).mappings().first()
     if year is None:
-        raise Refusal("These books have no first fiscal year; set up the books before opening stock.",
+        raise Refusal("These books have no fiscal year for their first day; set up the books before opening stock.",
                       "no_fiscal_year")
-    when = year["start_date"]
     try:
         period = ledger.open_period(ctx, when)
     except Refusal as exc:
@@ -108,13 +111,13 @@ def _books_start(ctx: Ctx) -> tuple[dict, dict]:
             raise
         raise Refusal(f"Opening stock is dated {when.day} {when:%b %Y}, when these books start, "
                       "and that period is closed; record a count instead.", "opening_period_closed") from None
-    return dict(year), dict(period)
+    return when, dict(year), dict(period)
 
 
 def _warehouse(ctx: Ctx, said: str) -> dict:
     # Core's existing raw/exact/ambiguous/near-name rules, without choosing a
     # partial name or silently using the item's/company's default warehouse.
-    return masters.match(s.warehouses(ctx), said, "warehouse")
+    return masters.match_noted(ctx, s.warehouses(ctx), said, "warehouse")
 
 
 def _never_moved(ctx: Ctx, item: dict, wh: dict, *, lock: bool) -> None:
@@ -138,8 +141,7 @@ def plan_opening(ctx: Ctx, inp: RecordOpeningStock, *, lock: bool = False) -> Op
     if opening_stock_way(ctx) == "file":
         raise Refusal("Opening stock came from a file in this move; add this one by file too.",
                       "open_items_by_import")
-    year, period = _books_start(ctx)
-    when = year["start_date"]
+    when, year, period = _books_start(ctx)
     counter = ledger.account_by_type(ctx, "opening_balance")
     accounts = {counter["id"]: counter}
     rows = {("company", ctx.company_id), ("fiscal_year", year["id"]),
@@ -312,8 +314,7 @@ def plan_file_opening(ctx: Ctx, inp: OpeningFileInput, *, lock: bool = False) ->
     if opening_stock_way(ctx) == "hand":
         raise Refusal("The opening position already holds stock; import the rest by hand or wipe the books first.",
                       "open_items_by_opening")
-    year, period = _books_start(ctx)
-    when = year["start_date"]
+    when, year, period = _books_start(ctx)
     counter = ledger.account_by_type(ctx, "opening_clearing")
     accounts = {counter["id"]: counter}
     rows = {("company", ctx.company_id), ("fiscal_year", year["id"]),

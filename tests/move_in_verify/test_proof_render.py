@@ -36,7 +36,9 @@ def before_proof() -> Proof:
               row("1300", "Inventory", "1500.00", "1500.00", "0.00"),
               row("2100", "Accounts Payable", "-1080.75", "-1080.75", "0.00"),
               row("3900", "Opening Balance Equity", "-22869.75", "-20000.00", "2869.75")],
-        matches=False, failures=["clearing", "account:3900"])
+        matches=False, failures=["clearing", "account:3900"],
+        source_net_debit=Decimal("23950.50"), source_net_credit=Decimal("23950.50"),
+        equity_number="3900", equity_name="Opening Balance Equity")
 
 
 def test_proof_answer_before_sign_off(open_names):
@@ -46,7 +48,8 @@ def test_proof_answer_before_sign_off(open_names):
         "books_debit": "23950.50", "books_credit": "23950.50", "clearing": "-2869.75",
         "open_invoices": "2450.50", "receivables": "2450.50", "open_bills": "1080.75",
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
-        "matches": False,
+        "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
+        "undone_invoices": "0.00", "undone_bills": "0.00", "matches": False,
         "accounts": [
             {"account": "1100", "source": "20000.00", "books": "20000.00", "diff": "0.00"},
             {"account": "1200", "source": "2450.50", "books": "2450.50", "diff": "0.00"},
@@ -59,6 +62,7 @@ def test_proof_answer_before_sign_off(open_names):
         "3900 Opening Balance Equity differs from the source. "
         "The source file totals 23,950.50 debit and 23,950.50 credit; "
         "the books total 23,950.50 debit and 23,950.50 credit. "
+        "With the sales and costs of the file in 3900, the file totals 23,950.50 debit and 23,950.50 credit. "
         "1910 Temporary Opening is at -2,869.75. "
         "Open invoices total 2,450.50 against receivables of 2,450.50; "
         "open bills total 1,080.75 against payables of 1,080.75. "
@@ -68,12 +72,15 @@ def test_proof_answer_before_sign_off(open_names):
         "1300 Inventory: source 1,500.00, books 1,500.00. "
         "2100 Accounts Payable: source -1,080.75, books -1,080.75. "
         "3900 Opening Balance Equity: source -22,869.75, books -20,000.00. "
-        "This holds for a move on the first day of a year.")
+        "This counts the entries of the move only: opening, opening stock, old open items "
+        "and sign-off. Other entries do not change it.")
     assert contracts.check_answer(verify.CONTRACT, result) == [
         {"what": "source_debit", "of": None, "value": "23950.50", "currency": "USD"},
         {"what": "source_credit", "of": None, "value": "23950.50", "currency": "USD"},
         {"what": "books_debit", "of": None, "value": "23950.50", "currency": "USD"},
         {"what": "books_credit", "of": None, "value": "23950.50", "currency": "USD"},
+        {"what": "source_net_debit", "of": None, "value": "23950.50", "currency": "USD"},
+        {"what": "source_net_credit", "of": None, "value": "23950.50", "currency": "USD"},
         {"what": "clearing", "of": "1910", "value": "-2869.75", "currency": "USD"},
         {"what": "open_invoices", "of": None, "value": "2450.50", "currency": "USD"},
         {"what": "receivables", "of": None, "value": "2450.50", "currency": "USD"},
@@ -105,7 +112,8 @@ def test_proof_answer_after_sign_off(open_names):
     assert result.text.startswith(
         "The balance of each account equals the source's, the open items equal the receivable "
         "and the payable, the stock equals the stock rows, and 1910 Temporary Opening is at 0.00.")
-    assert result.text.endswith("This holds for a move on the first day of a year.")
+    assert result.text.endswith("This counts the entries of the move only: opening, opening stock, old open items "
+        "and sign-off. Other entries do not change it.")
     contracts.check_answer(verify.CONTRACT, result)
 
 

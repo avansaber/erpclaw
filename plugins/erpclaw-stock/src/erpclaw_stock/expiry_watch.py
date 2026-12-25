@@ -39,7 +39,7 @@ def _held_lots(ctx: Ctx) -> list[dict]:
     for h in s.stock_heads(ctx):
         if h["qty"] <= 0 or h["warehouse_id"] not in warehouses:
             continue
-        for hand in lots_on_hand(ctx, h["item_id"], h["warehouse_id"]):
+        for hand in lots_on_hand(ctx, h["item_id"], h["warehouse_id"], valued=False):
             if hand.qty <= 0:
                 continue
             lot = {"id": hand.lot_id, "number": hand.number, "expiry_date": hand.expiry,

@@ -8,22 +8,32 @@ rates back. Lists live in the books currency only, so no card takes a
 currency, and setting a rate or a link posts nothing.
 
 The rate pick is one function, `list_rate`: the customer's list rate for the
-item, else the item's standard rate. Order lines price through it; an invoice
-from an order bills the order's rates, and a converted estimate keeps its
-quoted rates.
+item, else the item's standard rate. Every sales document that prices a line
+the person gave no rate for asks it (through `s.price_lines`): orders,
+invoices, quotes, repeating invoices, the till and a service visit. An invoice
+from an order bills the order's rates, a converted estimate keeps its quoted
+rates, and a repeating invoice that exists keeps the rate it stored.
+
+The books keep no old list prices: a rate set again replaces the old one and
+notes the day. A document with a past date therefore uses the price of today,
+and `price_change_words` tells the person when that price changed after the
+date.
 """
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from pydantic import BeforeValidator, Field
 from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
-from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from erpclaw_core.contracts import (Contract, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract,
+                                    state_token)
 from erpclaw_core.db import Runtime
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import customer_label, find_customer, find_item
@@ -135,6 +145,96 @@ def list_rate(ctx: Ctx, customer_id: str, item_id: str) -> tuple[Decimal, str | 
     if item is None:
         raise Refusal(f"{ctx.company_name} has no such item.", "item_unknown", item=item_id)
     return to_decimal(item["standard_rate"]), None
+
+
+def list_name_words(price_list: str, customer_name: str) -> str:
+    """The card's words for a list that priced a line the person gave no rate for."""
+    return f"{price_list}: {customer_name} is on the {price_list} price list."
+
+
+def card_list_filled(sh: Shown, k: int, price_list: str | None, customer_name: str) -> None:
+    """The one `filled` entry that names the list on a card (order, invoice, quote or repeating invoice): line
+    `k` was priced by the customer's list. A line at the item's own rate names no list."""
+    if price_list is not None:
+        sh.filled(f"items.{k}.price_list", price_list, "customer_price_list",
+                  list_name_words(price_list, customer_name))
+
+
+def company_day(ctx: Ctx, stamp: dt.datetime) -> dt.date:
+    """The calendar day of a stored moment in the company's time zone (a moment with no zone is UTC)."""
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=dt.timezone.utc)
+    zone = (ctx.extra or {}).get("time_zone")
+    return stamp.astimezone(ZoneInfo(zone) if zone else dt.timezone.utc).date()
+
+
+def changed_on(ctx: Ctx, customer_id: str, item_id: str, day: dt.date) -> dt.date | None:
+    """The day the customer's list rate for the item was set, when that day is after `day`; else None. The
+    books keep no old rates, so this is the only trace of a rate that moved after the document's date. A line
+    at the item's own rate has none."""
+    link = ctx.conn.execute(select(t.customer_price.c.price_list_id).where(
+        t.customer_price.c.company_id == ctx.company_id,
+        t.customer_price.c.customer_id == customer_id)).scalar_one_or_none()
+    if link is None:
+        return None
+    stamp = ctx.conn.execute(select(t.item_price.c.updated_at).where(
+        t.item_price.c.company_id == ctx.company_id, t.item_price.c.price_list_id == link,
+        t.item_price.c.item_id == item_id)).scalar_one_or_none()
+    if stamp is None:
+        return None
+    moved = company_day(ctx, stamp)
+    return moved if moved > day else None
+
+
+def price_change_words(sh: Shown, price_list: str, item_name: str, moved: dt.date, rate: Decimal) -> str:
+    """The warning for a line that takes the price of today although the document is dated before the price
+    changed. The rate is a figure of the card."""
+    return (f"The {price_list} price of {item_name} changed on {moved:%d %b %Y}. The books use the price of "
+            f"today, {sh.unit_price(rate)}. Say the price if it was different.")
+
+
+def card_price_changes(sh: Shown, ctx: Ctx, customer_id: str, priced: list, day: dt.date | None) -> None:
+    """One warning for each line priced by the customer's list whose rate was set after `day`. A document with
+    no date the person gave has no day to be before, so it gets no warning."""
+    if day is None:
+        return
+    for p in priced:
+        if p.item is None or p.price_list is None:
+            continue
+        moved = changed_on(ctx, customer_id, p.item["id"], day)
+        if moved is not None:
+            sh.warning(price_change_words(sh, p.price_list, p.item["name"], moved, p.rate))
+
+
+def keeps_its_price(ctx: Ctx, customer_id: str,
+                    list_id: str | None) -> list[tuple[str, str, Decimal, str]]:
+    """The repeating invoices of the customer that are not ended and hold a line whose stored rate differs from
+    what the customer would pay at `list_id` (None: no list, the item's own rate): (number, item, stored rate,
+    currency). A list holds rates in the books currency only and never prices a repeating invoice in another
+    currency, so each line of such an invoice is named, whatever its rate."""
+    from . import recurring as rec
+    out: list[tuple[str, str, Decimal, str]] = []
+    schedules = ctx.conn.execute(select(rec.recurring.c.id, rec.recurring.c.number,
+                                        rec.recurring.c.currency).where(
+        rec.recurring.c.company_id == ctx.company_id, rec.recurring.c.customer_id == customer_id,
+        rec.recurring.c.state != "ended").order_by(rec.recurring.c.number)).mappings().all()
+    for sched in schedules:
+        foreign = sched["currency"] != ctx.currency
+        for ln in rec.schedule_lines(ctx, sched["id"]):
+            now_rate = None
+            if list_id is not None:
+                now_rate = ctx.conn.execute(select(t.item_price.c.rate).where(
+                    t.item_price.c.company_id == ctx.company_id, t.item_price.c.price_list_id == list_id,
+                    t.item_price.c.item_id == ln["item_id"])).scalar_one_or_none()
+            item = ctx.conn.execute(select(m.item.c.name, m.item.c.standard_rate).where(
+                m.item.c.company_id == ctx.company_id, m.item.c.id == ln["item_id"])).mappings().first()
+            if item is None:
+                continue
+            if now_rate is None:
+                now_rate = item["standard_rate"]
+            if foreign or to_decimal(now_rate) != to_decimal(ln["rate"]):
+                out.append((sched["number"], item["name"], to_decimal(ln["rate"]), sched["currency"]))
+    return out
 
 
 def price_read_rows(ctx: Ctx, customer_id: str, item_ids: list[str]) -> list[tuple[str, str]]:
@@ -331,6 +431,15 @@ def preview_customer_price(ctx: Ctx, inp: SetCustomerPriceList) -> Preview:
         if plan.old_name is not None and plan.old_name != plan.name:
             sh.line("Was", plan.old_name)
         title = f"Set the price list of {plan.customer['name']}"
+    for number, item_name, stored, currency in keeps_its_price(
+            ctx, plan.customer["id"], plan.price_list["id"] if plan.price_list is not None else None):
+        books_currency, sh.currency = sh.currency, currency
+        try:
+            rate = sh.unit_price(stored) + ("" if currency == books_currency else f" {currency}")
+            sh.line("Keeps its price", f"{number}: {item_name} at {rate}; a repeating invoice "
+                                       "keeps the rates it stored")
+        finally:
+            sh.currency = books_currency
     sh.book("Nothing is posted.")
     sh.title(title)
     return Preview(sh.card(), state_token(ctx.company_id, plan.customer["id"], plan.clear,
@@ -439,3 +548,35 @@ CONTRACTS = [SET_ITEM_PRICE, SET_CUSTOMER_PRICE_LIST, LIST_ITEM_PRICES]
 DECLARES = {"tool_areas": {"set_item_price": ToolPlace(area="quotes_orders", place=140),
                            "set_customer_price_list": ToolPlace(area="customers_items", place=50),
                            "list_item_prices": ToolPlace(area="quotes_orders", place=150)}}
+
+
+# ---------- the read other apps ask: sales.list_prices ----------
+
+class ListPricesIn(ServiceModel):
+    """The prices a customer pays for items: by ids, as another app holds them."""
+    customer_id: str
+    item_ids: list[str]
+
+
+class ListPriceRow(ServiceModel):
+    item_id: str
+    rate: str  # exact decimal text, up to four places
+    price_list: str | None = None  # the list that prices it; none for the item's own rate
+
+
+class ListPricesOut(ServiceModel):
+    rows: list[ListPriceRow]
+    read_rows: list[list[str]]  # the price rows a card that uses these rates depends on
+
+
+def list_prices_fn(ctx: Ctx, inp: ListPricesIn) -> dict:
+    """Each item at the customer's list rate, else at its own rate: the answer of `list_rate`, one row for each
+    item asked, in the order asked, with the price rows a card must read."""
+    rows = []
+    for item_id in inp.item_ids:
+        rate, name = list_rate(ctx, inp.customer_id, item_id)
+        rows.append({"item_id": item_id, "rate": format(rate, "f"), "price_list": name})
+    return {"rows": rows, "read_rows": [list(r) for r in price_read_rows(ctx, inp.customer_id, inp.item_ids)]}
+
+
+SERVICES = [Service("list_prices", "read", ListPricesIn, ListPricesOut, list_prices_fn)]

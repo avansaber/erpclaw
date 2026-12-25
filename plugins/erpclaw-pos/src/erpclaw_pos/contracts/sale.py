@@ -17,7 +17,7 @@ from erpclaw_core.money import quantize
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
-from erpclaw_core.previews import require_bank_or_clearing
+from erpclaw_core.previews import answer_tax_words, require_bank_or_clearing, show_tax_words
 
 from .. import tables as t
 from .session import account, by_number, difference_legs, show_legs
@@ -72,7 +72,14 @@ def discount_figure(name, said):
                       "bad_discount", field=name) from None
 
 
-def resolve_line(ctx, number, line, till):
+def shown_price(ctx, customer_id, item):
+    """The price the invoice will take for a line with no rate said: the customer's price list rate, else the
+    item's own. The sales app answers it, the one place that knows the lists, as it does for the invoice."""
+    rows = call_service(ctx, "pos", "sales.list_prices", {"customer_id": customer_id, "item_ids": [item["id"]]})
+    return rows["rows"][0]["rate"]
+
+
+def resolve_line(ctx, number, line, till, customer_id):
     quantity = line_figure(number, "quantity", line.quantity)
     rate = None if line.rate is None else line_figure(number, "rate", line.rate)
     if line.scanned_code:
@@ -90,17 +97,19 @@ def resolve_line(ctx, number, line, till):
             raise Refusal(f"Enter the quantity of {item['name']} in {item['unit']}.", "pos_scan_unit")
     else:
         item = find_item(ctx, line.item)
-    taxes = json.loads(till["default_taxes"]) if line.taxes is None else line.taxes
-    fields = {"item_id": item["id"], "quantity": quantity, "rate": rate, "taxes": taxes}
+    # Nothing said: the tax of the item, else the till's own. An empty list is the person's "no tax". The tax app
+    # chooses, so the till names none of its own on the line.
+    fields = {"item_id": item["id"], "quantity": quantity, "rate": rate, "taxes": line.taxes or None,
+              "no_tax": line.taxes == []}
     if item["kind"] == "stock":
         fields["warehouse_id"] = till["warehouse_id"]
-    price = str(item["standard_rate"]) if rate is None else rate
+    price = rate if rate is not None else shown_price(ctx, customer_id, item)
     amount = quantize(Decimal(quantity) * Decimal(price), ctx.currency)
     if not amount:
         raise Refusal(f"Line {number}: {quantity} at {price} comes to nothing; raise the quantity or the rate.",
                       "bad_rate", field=f"lines.{number}.rate")
     return fields, {"item_id": item["id"], "item": item["name"], "unit": item["unit"], "quantity": quantity,
-                    "rate": price, "taxes": taxes, "amount": money(ctx, amount)}
+                    "rate": price, "taxes": line.taxes or [], "amount": money(ctx, amount)}
 
 
 @dataclass
@@ -122,11 +131,15 @@ def plan(ctx, inp, lock=False):
     if not session:
         raise Refusal(f"Till {till['name']} has no open session; open one first.", "pos_no_session")
     customer_id = find_customer(ctx, inp.customer)["id"] if inp.customer else till["customer_id"]
-    fields, lines = zip(*(resolve_line(ctx, number, line, till) for number, line in enumerate(inp.lines, 1)))
+    fields, lines = zip(*(resolve_line(ctx, number, line, till, customer_id)
+                           for number, line in enumerate(inp.lines, 1)))
     invoice_input = {"customer_id": customer_id, "lines": list(fields), "posting_date": ctx.today.isoformat(),
+                     "place": "till", "place_taxes": json.loads(till["default_taxes"]),
                      "discount_amount": discount_figure("discount_amount", inp.discount_amount),
                      "discount_percent": discount_figure("discount_percent", inp.discount_percent)}
     invoice = call_service(ctx, "pos", "sales.preview_make_invoice", invoice_input)
+    for line, names in zip(lines, invoice["line_taxes"], strict=True):
+        line["taxes"] = names  # the taxes the line took: the person's, the item's or the till's
     total = Decimal(invoice["total"])
     card = nonnegative(ctx, inp.card_amount, "card_amount")
     if card > total:
@@ -181,6 +194,7 @@ def preview_sale(ctx, inp):
                            f"at {shown.unit_price(line['rate'])} = {shown.amount(line['amount'])} {ctx.currency}")
     for row in p.invoice["card_rows"]:
         shown.line(row["label"], row["value"])
+    show_tax_words(shown, p.invoice["ask"], p.invoice["tell"])
     for key in ("card_amount", "cash_due", "rounding", "cash_tendered", "change"):
         shown.line(key.replace("_", " ").capitalize(), f"{shown.amount(p.figures[key])} {ctx.currency}")
     for legs in [p.invoice["lines"], *(legs for _, _, _, legs in p.payments)]:
@@ -189,8 +203,10 @@ def preview_sale(ctx, inp):
             shown.book(f"{side.capitalize()} {leg['account_number']} {leg['account_name']} "
                        f"{shown.amount(leg[side])} {ctx.currency}")
     show_legs(ctx, shown, p.rounding_legs)
-    return Preview(shown.card(), state_token(p.session["id"], p.lines, p.invoice_input, p.figures),
-                   needs=ApprovalNeeds(amount=Decimal(p.figures["total"])))
+    return Preview(shown.card(), state_token(p.session["id"], p.lines, p.invoice_input, p.figures,
+                                             p.invoice["ask"], p.invoice["tell"]),
+                   needs=ApprovalNeeds(amount=Decimal(p.figures["total"])),
+                   policy_class="ask" if p.invoice["ask"] else None)
 
 
 def save_sale(ctx, inp, key):
@@ -220,8 +236,13 @@ def save_sale(ctx, inp, key):
     shown = Shown(ctx.currency)
     total = shown.amount(p.figures["total"], "total", number)
     change = shown.amount(p.figures["change"], "change", number)
-    return Result(f"Recorded {number} for {total} {ctx.currency}. Change {change} {ctx.currency}.",
-                  sale_detail(ctx, number), amounts=shown.amounts)
+    text = f"Recorded {number} for {total} {ctx.currency}. Change {change} {ctx.currency}."
+    data = sale_detail(ctx, number)
+    words, figures = answer_tax_words(shown, invoice["tell"], number)
+    if words:  # what the books chose for a line, in the answer
+        text += f" {words}"
+        data["tax_notes"] = [word["text"] for word in invoice["tell"]]
+    return Result(text, data, figures, amounts=shown.amounts)
 
 
 class SaleNumber(Input):
@@ -304,7 +325,7 @@ CONTRACTS = [
     WriteContract("record_counter_sale", "pos", "write", "Sell items at an open till and take payment.", Sale,
                   preview=preview_sale, commit=save_sale, read_set=lambda ctx, inp: plan(ctx, inp).reads,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="record_counter_sale"),
-                  moves_money=True, policy_class="routine", amounts=("total", "change")),
+                  moves_money=True, policy_class="routine", amounts=("total", "change", "tax_note")),
     Contract("list_counter_sales", "pos", "read", "List the newest sales for a session or day.", Sales, run=list_sales,
              amounts=("total", "tender", "refund")),
     Contract("get_counter_sale", "pos", "read", "Read a counter sale and its tenders.", SaleNumber,
@@ -322,6 +343,7 @@ class ReturnItem(Input):
 
 class ReturnSale(SaleNumber):
     tender: Literal["cash", "card"]
+    session: str | None = None
     items: list[ReturnItem] | None = Field(default=None, max_length=20)
     everything: bool = False
 
@@ -335,6 +357,9 @@ class ReturnSale(SaleNumber):
 @dataclass
 class ReturnPlan:
     sale: dict
+    sale_session: dict
+    session: dict
+    till: dict
     tender: dict
     credit_input: dict
     preview: dict
@@ -344,30 +369,65 @@ class ReturnPlan:
     reads: list
 
 
+def day_words(day):
+    return f"{day.day} {day:%b}"
+
+
+def paying_session(ctx, inp, sale_session, *, lock=False):
+    """The session whose drawer and card count carry a return: the one named, else the open session of the sale's
+    till, else the one session that is open. Money never goes back into a closed session."""
+    if inp.session:
+        named = by_number(ctx, inp.session, lock=lock)
+        if named["closed_at"]:
+            raise Refusal(f"Session {named['number']} is closed. Name a session that is open, or leave it out.",
+                          "pos_session_closed", field="session")
+        return named
+    statement = select(t.session).where(t.session.c.company_id == ctx.company_id,
+                                        t.session.c.till_id == sale_session["till_id"],
+                                        t.session.c.closed_at.is_(None))
+    own = ctx.conn.execute(ledger.for_update(ctx, statement) if lock else statement).mappings().one_or_none()
+    if own:
+        return own
+    statement = select(t.session).where(t.session.c.company_id == ctx.company_id,
+                                        t.session.c.closed_at.is_(None)).order_by(t.session.c.number)
+    opened = ctx.conn.execute(ledger.for_update(ctx, statement) if lock else statement).mappings().all()
+    if not opened:
+        raise Refusal("Open a till session first.", "pos_no_session")
+    if len(opened) > 1:
+        numbers = [row["number"] for row in opened]
+        raise Refusal(f"More than one till session is open: {', '.join(numbers)}. Which one pays out the return?",
+                      "pos_return_session_ambiguous", options=numbers, field="session",
+                      choices=[{"label": number, "ref": {"session": number}} for number in numbers])
+    return opened[0]
+
+
 def return_plan(ctx, inp, *, key=None, lock=False):
     sale = ctx.conn.execute(query(ctx, t.sale).where(t.sale.c.number == inp.sale.upper())).mappings().one_or_none()
     if sale is None:
         raise Refusal(f"There is no counter sale {inp.sale}.", "pos_sale_unknown")
-    session_query = select(t.session).where(t.session.c.company_id == ctx.company_id,
-                                            t.session.c.id == sale["session_id"])
-    session = ctx.conn.execute(ledger.for_update(ctx, session_query) if lock else session_query).mappings().one()
-    if session["closed_at"]:
-        raise Refusal(f"Session {session['number']} is closed. Credit the invoice with create_credit_note "
-                      "and refund the customer with refund_customer.", "pos_return_session_closed")
-    if sale["date"] != ctx.today:
-        raise Refusal("Only today's counter sales can be returned at the till.", "pos_return_date")
-    till = ctx.conn.execute(query(ctx, t.till).where(t.till.c.id == session["till_id"])).mappings().one()
+    sale_session = ctx.conn.execute(query(ctx, t.session).where(t.session.c.id == sale["session_id"])).mappings().one()
     tender = ctx.conn.execute(query(ctx, t.tender).where(t.tender.c.sale_id == sale["id"],
                                                         t.tender.c.kind == inp.tender)).mappings().one_or_none()
     prior = ctx.conn.execute(query(ctx, t.sale_return).where(t.sale_return.c.sale_id == sale["id"])).mappings().all()
     if not tender or not tender["standing_payment"]:
         raise Refusal(f"There is no {inp.tender} payment left to refund on this sale.", "pos_refund_over_tender")
+    # The session is found now, and refused after the credit is checked: its words come last, so that a return that
+    # the tender cannot bear never names a step that refuses.
+    paying, unfit = None, None
+    try:
+        paying = paying_session(ctx, inp, sale_session, lock=lock)
+    except Refusal as exc:
+        unfit = exc
+    till_id = (paying or sale_session)["till_id"]
+    till = ctx.conn.execute(query(ctx, t.till).where(t.till.c.id == till_id)).mappings().one()
+    # Cash leaves the drawer that is open now; card money goes back on the card account of the sale.
+    refund_account = till["cash_account"] if inp.tender == "cash" else tender["account_id"]
     items = [{**li.model_dump(exclude={"item"}, exclude_none=True), "item_id": find_item(ctx, li.item)["id"]}
              for li in inp.items or []]
     if key is None:
         key = "preview-" + state_token(sale["id"], tender["standing_payment"], items, len(prior))[:48]
     args = dict(invoice=sale["invoice"], items=items or None, everything=inp.everything, date=ctx.today.isoformat(),
-                operation_key=key, refund=dict(payment=tender["standing_payment"], account_id=tender["account_id"],
+                operation_key=key, refund=dict(payment=tender["standing_payment"], account_id=refund_account,
                                                method=inp.tender, reference=sale["number"]))
     try:
         credit = call_service(ctx, "pos", "sales.preview_make_credit_note", args)
@@ -378,6 +438,8 @@ def return_plan(ctx, inp, *, key=None, lock=False):
         spent = "" if paid == left else f", with {left} left to refund"
         raise Refusal(f"The {inp.tender} paid {paid} on this sale{spent}; the return comes to {exc.data['amount']}.",
                       "pos_refund_over_tender") from None
+    if unfit:
+        raise unfit
     exact = Decimal(credit["total"])
     payout = exact
     if inp.tender == "cash" and till["cash_step"]:
@@ -389,10 +451,11 @@ def return_plan(ctx, inp, *, key=None, lock=False):
     if legs:
         check_account(role, account(ctx, till[role]))
         ledger.check_post(ctx, ctx.today, "pos_rounding", None, legs)
-    reads = [("pos_sale", sale["id"]), ("pos_session", session["id"]), ("pos_till", till["id"]),
-             ("pos_sale_tender", tender["id"]), *(("pos_sale_return", row["id"]) for row in prior),
+    reads = [("pos_sale", sale["id"]), ("pos_session", paying["id"]),
+             ("pos_till", till["id"]), ("pos_sale_tender", tender["id"]),
+             *(("pos_sale_return", row["id"]) for row in prior),
              *(("account", leg.account_id) for leg in legs), *map(tuple, credit["read_set"])]
-    return ReturnPlan(sale, tender, args, credit, payout, prior, legs, reads)
+    return ReturnPlan(sale, sale_session, paying, till, tender, args, credit, payout, prior, legs, reads)
 
 
 def preview_return(ctx, inp):
@@ -400,6 +463,8 @@ def preview_return(ctx, inp):
     sh = Shown(ctx.currency)
     sh.title("Return a counter sale")
     sh.line("Sale", plan.sale["number"])
+    sh.line("Session", f"Sale of {day_words(plan.sale['date'])}, session {plan.sale_session['number']}. "
+                       f"Money leaves session {plan.session['number']}.")
     for row in plan.preview["card_rows"]:
         if "no payment or refund is recorded" in row["value"]:
             continue
@@ -412,7 +477,7 @@ def preview_return(ctx, inp):
         side = "debit" if Decimal(leg["debit"]) else "credit"
         sh.book(f"{side.capitalize()} {leg['account_number']} {leg['account_name']} {sh.amount(leg[side])} {ctx.currency}")
     show_legs(ctx, sh, plan.legs)
-    return Preview(sh.card(), state_token(plan.credit_input, plan.preview, plan.payout),
+    return Preview(sh.card(), state_token(plan.credit_input, plan.preview, plan.payout, plan.session["id"]),
                    needs=ApprovalNeeds(amount=exact))
 
 
@@ -423,19 +488,18 @@ def save_return(ctx, inp, key):
         raise Refusal("The refund changed. Review a fresh return card.", "conflict")
     identifier = new_id()
     receipt = f"{p.sale['number']}-R{len(p.prior) + 1}"
+    account_number = p.tender["account"] if inp.tender == "card" else account(ctx, p.till["cash_account"])["number"]
     data = dict(sale=p.sale["number"], receipt=receipt, credit_note=credit["number"], refund=credit["total"],
                 payout=money(ctx, p.payout), rounding=money(ctx, p.payout - Decimal(credit["total"])),
-                tender=inp.tender, payment=p.tender["standing_payment"], account=p.tender["account"],
+                tender=inp.tender, payment=p.tender["standing_payment"], account=account_number,
+                session=p.session["number"], till=p.till["name"], date=ctx.today.isoformat(),
                 rows=[row for row in credit["card_rows"] if "no payment or refund is recorded" not in row["value"]],
                 lines=credit["returned"])
-    data.update({k: credit[k] for k in ("refund_number", "reversed", "new_payment") if k in credit})
-    if "reversed" in credit:
-        ctx.conn.execute(t.tender.update().where(t.tender.c.company_id == ctx.company_id,
-                                                t.tender.c.id == p.tender["id"])
-                         .values(standing_payment=credit.get("new_payment")))
+    data.update({k: credit[k] for k in ("refund_number",) if k in credit})
     ctx.conn.execute(t.sale_return.insert().values(company_id=ctx.company_id, id=identifier, sale_id=p.sale["id"],
                                                    tender_id=p.tender["id"], number=receipt, operation_key=key,
-                                                   returned_at=now(), details=json.dumps(data)))
+                                                   returned_at=now(), details=json.dumps(data),
+                                                   session_id=p.session["id"]))
     if p.legs:
         ledger.post(ctx, ctx.today, "pos_rounding", identifier, p.legs, operation_key=key)
     audit(ctx, "return_counter_sale", "pos_sale_return", identifier, detail={"credit_note": credit["number"]})

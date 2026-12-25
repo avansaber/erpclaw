@@ -81,7 +81,8 @@ def test_no_balances_batch_leaves_the_source_figures_null(move_books):
     whats = {entry["what"] for entry in read["amounts"]}
     assert whats.isdisjoint({"source_debit", "source_credit", "stock_source"})
     assert "1910 Temporary Opening is not at zero." in read["text"]
-    assert read["text"].endswith("This holds for a move on the first day of a year.")
+    assert read["text"].endswith("This counts the entries of the move only: opening, opening stock, "
+                                 "old open items and sign-off. Other entries do not change it.")
 
 
 def test_masters_only_matches_with_no_balances_batch(move_books):
@@ -107,14 +108,19 @@ def test_income_rows_fold_into_the_equity_source_and_warn_on_the_card(move_books
     assert read["data"]["accounts"] == [
         {"account": "1100", "source": "12000.00", "books": "12000.00", "diff": "0.00"},
         {"account": "3900", "source": "-12000.00", "books": "-12000.00", "diff": "0.00"}]
-    assert read["data"]["matches"] is False
-    assert "The source totals do not equal the books totals." in read["text"]
+    # The sales and costs of the file sit in 3900 in the books: net is compared with net.
+    assert read["data"]["matches"] is True
+    assert read["data"]["source_debit"] == read["data"]["source_credit"] == "13000.00"
+    assert read["data"]["source_net_debit"] == read["data"]["source_net_credit"] == "12000.00"
+    assert read["data"]["books_debit"] == read["data"]["books_credit"] == "12000.00"
+    assert "The source totals do not equal the books totals." not in read["text"]
+    assert ("With the sales and costs of the file in 3900, the file totals 12,000.00 debit "
+            "and 12,000.00 credit.") in read["text"]
     card = door.act(eng, "movein_sign_off", {}, owner)
     assert card["kind"] == "card", card
     assert card_amounts(card, "Clearing") == ["0.00"]
     assert books_amounts(card) == []
-    assert len(card["warnings"]) == 1
-    assert "source totals of 13,000.00 and 13,000.00" in card["warnings"][0]
+    assert card["warnings"] == []
     posted = door.approve(eng, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
     assert posted["data"] == {"number": None, "moved": "0.00"}

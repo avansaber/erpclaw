@@ -86,9 +86,18 @@ def _lines(engine, statement_id):
 
 
 def _reconcile(engine, owner, statement, day):
+    """Close the statement: each of its lines is booked first, by a transfer with cash, because a statement closes
+    only when no bank line up to its day is open."""
+    _approve(engine, owner, door.act(engine, "add_cash_account", {}, owner))
+    lines = _lines(engine, _statements(engine)[statement]["id"])
+    for _, line_date, amount, _, _ in lines:
+        source, destination = ("1110", "1100") if amount > 0 else ("1100", "1110")
+        _approve(engine, owner, door.act(engine, "record_transfer", {
+            "source": source, "destination": destination, "amount": format(abs(amount), "f"),
+            "date": line_date.isoformat()}, owner))
     _approve(engine, owner, door.act(engine, "reconcile_account", {
         "account": "1100", "statement": statement, "statement_date": day,
-        "closing_balance": "0.00"}, owner))
+        "closing_balance": format(sum(amount for _, _, amount, _, _ in lines), "f")}, owner))
 
 
 def test_fed_lines_after_a_csv_statement_make_one_draft_statement_of_three_lines(books):

@@ -953,7 +953,7 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
         if refusal.code == "supplier_unknown" and not refusal.options:
             raise Refusal(say("supplier_missing_for_payment", name=inp.supplier), "supplier_unknown") from None
         raise
-    warehouse = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
+    warehouse = masters.match_noted(ctx, s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
     bank_row = payables.paying_account(ctx, inp.paid_from, field="paid_from") \
         if inp.paid_from or inp.settlement == "paid_now" else None
     bank = bank_row["id"] if bank_row is not None else None

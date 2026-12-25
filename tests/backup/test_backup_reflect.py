@@ -120,6 +120,21 @@ def test_the_catalog_gives_every_table_its_format_column_order(books):
             assert br.key_order(table) == [c.name for c in metadata.tables[name].columns], name
 
 
+def test_books_where_a_migration_added_columns_at_the_end_give_the_models_order():
+    """On PostgreSQL the bank migration appends the closing's start and limit columns after `created_at`; the model
+    has them before `operation_key`. The catalog's order with the format's pin is the model's order, on books that
+    have those columns, and the plain ordinal order on books that have not."""
+    model = [c.name for c in metadata.tables["bank_reconcile_run"].columns]
+    added = ["start_day", "start_at", "lines_to"]
+    physical = [n for n in model if n not in added] + added
+    assert physical != model
+    scratch = MetaData()
+    from sqlalchemy import Column, String, Table
+    assert br.key_order(Table("bank_reconcile_run", scratch, *[Column(n, String) for n in physical])) == model
+    older = [n for n in physical if n not in added]
+    assert br.key_order(Table("bank_reconcile_run", MetaData(), *[Column(n, String) for n in older])) == older
+
+
 # --- byte identity -------------------------------------------------------------------------------------------------
 
 def test_the_reflecting_export_is_byte_identical_to_the_engines_file_by_file(books, tmp_path, pinned_clock):

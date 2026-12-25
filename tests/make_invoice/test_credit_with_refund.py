@@ -34,7 +34,8 @@ def paid(books, split=False, pay="32.40"):
 
 @pytest.mark.parametrize("split", [False, True])
 def test_paid_invoice_credited_and_refunded_once(books, split):
-    """1 and 4. Tax and original cost follow the goods, and only one tender is reversed."""
+    """1 and 4. Tax and original cost follow the goods, and the money goes back on the invoice: no payment is
+    reversed or recorded again."""
     credit, payments = paid(books, split)
     def counts():
         with books.engine.connect() as conn:
@@ -49,7 +50,7 @@ def test_paid_invoice_credited_and_refunded_once(books, split):
     _, posted = _credit(books, credit)
     result, = posted.data["outs"]
     assert result["total"] == "10.80" and result["outstanding"] == "0.00"
-    assert result["reversed"] == payments[-1] and result["new_payment"]
+    assert result["refund_number"].startswith("REF-") and "reversed" not in result and "new_payment" not in result
     assert _returns(books, result["credit_note_id"]) == [(Decimal(1), Decimal(4))]
     assert any(row["label"] == "Tax" and "0.80" in row["value"] for row in result["card_rows"])
     assert "no payment or refund is recorded" not in str(result)
@@ -61,17 +62,16 @@ def test_paid_invoice_credited_and_refunded_once(books, split):
                                  .order_by(t.payment.c.number)).all())
     before = state()
     _, replay = _credit(books, credit)
-    assert {k: replay.data["outs"][0][k] for k in ("number", "reversed", "new_payment")} == {
-        k: result[k] for k in ("number", "reversed", "new_payment")}
+    assert {k: replay.data["outs"][0][k] for k in ("number", "refund_number")} == {
+        k: result[k] for k in ("number", "refund_number")}
     assert state() == before
-    assert all(balance == 0 for _, _, balance in before[1])
-    if split:
-        assert (payments[0], "submitted", 0) in before[1]
-    else:
-        again = {**credit, "operation_key": "second-return",
-                 "refund": {**credit["refund"], "payment": result["new_payment"]}}
+    assert all(balance == 0 and status == "submitted" for _, status, balance in before[1])
+    assert [number for number, _, _ in before[1]] == payments
+    if not split:
+        again = {**credit, "operation_key": "second-return"}
         _, later = _credit(books, again)
-        assert later.data["outs"][0]["reversed"] == result["new_payment"]
+        assert later.data["outs"][0]["refund_number"] != result["refund_number"]
+        assert books.invoice(credit["invoice"])["status"] == "paid"
         after = state()
         _, replay = _credit(books, credit)
         assert replay.data["outs"] == [result]
@@ -90,24 +90,24 @@ def test_without_the_refund_part_as_today(books):
     assert error.value.message in response["text"]
 
 
-def test_overpaid_named_payment_on_paid_invoice_refused(books):
-    """A named payment carrying spare credit does not fund a combined credit on the paid invoice."""
+def test_overpaid_named_payment_gives_back_on_the_invoice_and_keeps_its_credit(books):
+    """A named payment with money ahead: the money of the credit note goes back on the invoice of the note, from
+    what the payment paid there; the money ahead stays."""
     credit, payments = paid(books, pay="50.00")
     with books.engine.connect() as conn:
         payrow = conn.execute(select(t.payment.c.status, t.payment.c.unallocated).where(
             t.payment.c.number == payments[-1])).one()
-        before = (conn.scalar(select(func.count()).select_from(models.posting)),
-                  conn.scalar(select(func.count()).select_from(t.credit_note)))
     assert (payrow.status, payrow.unallocated) == ("submitted", Decimal("17.60"))
-    with pytest.raises(Refusal) as error:
-        _credit(books, credit)
-    assert error.value.code == "refund_not_available"
+    _, posted = _credit(books, credit)
+    result, = posted.data["outs"]
+    assert (result["total"], result["outstanding"]) == ("10.80", "0.00")
     with books.engine.connect() as conn:
-        assert (conn.scalar(select(func.count()).select_from(models.posting)),
-                conn.scalar(select(func.count()).select_from(t.credit_note))) == before
         after = conn.execute(select(t.payment.c.status, t.payment.c.unallocated).where(
             t.payment.c.number == payments[-1])).one()
+        rows = conn.execute(select(t.refund_allocation.c.amount, t.refund_allocation.c.invoice_id)).all()
     assert tuple(after) == tuple(payrow)
+    assert rows == [(Decimal("10.80"), books.invoice(credit["invoice"])["id"])]
+    assert books.invoice(credit["invoice"])["status"] == "paid"
 
 
 def test_refund_of_another_invoices_payment_refused(books):

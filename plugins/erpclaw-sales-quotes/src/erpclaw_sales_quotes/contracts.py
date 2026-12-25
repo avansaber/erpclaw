@@ -101,14 +101,14 @@ def _resolve_create(ctx: Ctx, inp: CreateEstimate) -> CreatePlan:
 
 def _estimate_plan(ctx, customer, items, inputs, valid_days, valid_till) -> CreatePlan:
     lines = [(item, line.quantity) for item, line in zip(items, inputs, strict=True)]
-    priced, total = _price_estimate_lines(ctx, lines, [line.rate for line in inputs])
+    priced, total = _price_estimate_lines(ctx, lines, [line.rate for line in inputs], customer["id"])
     until = s.resolve_validity(ctx.today, ctx.today, valid_days, valid_till,
                                ctx.today + timedelta(days=s.DEFAULT_VALID_DAYS))
     return CreatePlan(customer, priced, total, until)
 
 
-def _price_estimate_lines(ctx, lines, rates):
-    priced, total = s.price_lines(ctx, lines, rates=rates)
+def _price_estimate_lines(ctx, lines, rates, customer_id):
+    priced, total = s.price_lines(ctx, lines, rates=rates, customer_id=customer_id)
     for index, line in enumerate(priced):
         if line.amount <= 0:
             raise Refusal(f"The amount for {line.item['name']} must be more than zero in {ctx.currency}.",
@@ -116,12 +116,26 @@ def _price_estimate_lines(ctx, lines, rates):
     return priced, total
 
 
+def _list_filled(sh: Shown, k: int, line, customer_name: str) -> None:
+    """The entry that names the customer's list on a line it priced: the same field, value and reason as the
+    order card gives. A line at the item's own rate or at a said rate names no list."""
+    if line.price_list is not None:
+        sh.filled(f"items.{k}.price_list", line.price_list, "customer_price_list",
+                  f"{line.price_list}: {customer_name} is on the {line.price_list} price list.")
+
+
+def _price_rows(ctx: Ctx, customer_id: str, priced: list) -> list[tuple[str, str]]:
+    """The price rows a card that took the customer's list rates depends on: a new rate makes it old."""
+    return s.list_prices(ctx, customer_id, [p.item for p in priced])[1]
+
+
 def preview_create(ctx: Ctx, inp: CreateEstimate) -> Preview:
     plan = _resolve_create(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, plan.customer))
-    for p in plan.priced:
+    for k, p in enumerate(plan.priced):
         _item_line(sh, p.quantity, p.item["name"], p.rate, p.amount)
+        _list_filled(sh, k, p, plan.customer["name"])
     sh.line("Total", _money(sh, plan.total))
     sh.line("Date", f"{ctx.today:%d %b %Y}")
     sh.line("Valid till", f"{plan.valid_till:%d %b %Y}")
@@ -131,9 +145,12 @@ def preview_create(ctx: Ctx, inp: CreateEstimate) -> Preview:
         iso = plan.valid_till.isoformat()
         sh.filled("valid_till", iso, "standard",
                   f"{iso}: you did not send valid_days or valid_till, so {s.DEFAULT_VALID_DAYS} days is used.")
+    words = s.priced_words(ctx, plan.customer["id"], plan.priced)[0]
+    for word in words:
+        sh.line("Tax note", word)
     sh.book("Nothing is posted.")
     sh.title("Create an estimate")
-    token = state_token(plan.customer["id"], ctx.today, plan.valid_till,
+    token = state_token(plan.customer["id"], ctx.today, plan.valid_till, *words,
                    *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
     return Preview(sh.card(), token)
 
@@ -142,7 +159,8 @@ def read_set_create(ctx: Ctx, inp: CreateEstimate) -> list[tuple[str, str]]:
     plan = _resolve_create(ctx, inp)
     return [("company", ctx.company_id), ("party", plan.customer["id"]),
             ("fiscal_period", ledger.find_period(ctx, ctx.today)["id"]),
-            *[("item", p.item["id"]) for p in plan.priced]]
+            *[("item", p.item["id"]) for p in plan.priced], *_price_rows(ctx, plan.customer["id"], plan.priced),
+            *s.priced_words(ctx, plan.customer["id"], plan.priced)[1]]
 
 
 def _created_result(ctx: Ctx, number: str, customer: str, total: Decimal, valid_till: dt.date) -> Result:
@@ -211,11 +229,18 @@ def _resolve_change(ctx: Ctx, inp: ChangeEstimate) -> ChangePlan:
             item = find_item(ctx, li.item)
             item_allows(ctx, item, "sell", field=f"items.{n}.item")
             lines.append((item, li.quantity))
-        priced, total = _price_estimate_lines(ctx, lines, [li.rate for li in inp.items])
+        priced, total = _price_estimate_lines(ctx, lines, [li.rate for li in inp.items], cust["id"])
     else:
         total = est["total"]
     till = s.resolve_validity(ctx.today, ctx.today, inp.valid_days, inp.valid_till, est["valid_till"])
     return ChangePlan(est, cust, priced, total, till, inp.status or "open")
+
+
+def _change_words(ctx: Ctx, plan: ChangePlan) -> tuple[list[str], list[tuple[str, str]]]:
+    """The words of the tax for the quote as it will stand: the new lines, else the stored ones."""
+    if plan.priced is not None:
+        return s.priced_words(ctx, plan.customer["id"], plan.priced)
+    return s.stored_words(ctx, plan.customer["id"], s.estimate_lines(ctx, plan.est["id"]))
 
 
 def preview_change(ctx: Ctx, inp: ChangeEstimate) -> Preview:
@@ -223,8 +248,9 @@ def preview_change(ctx: Ctx, inp: ChangeEstimate) -> Preview:
     est, sh = plan.est, Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, plan.customer))
     if plan.priced is not None:
-        for p in plan.priced:
+        for k, p in enumerate(plan.priced):
             _item_line(sh, p.quantity, p.item["name"], p.rate, p.amount)
+            _list_filled(sh, k, p, plan.customer["name"])
         covered = [(p.item["id"], p.rate, p.quantity) for p in plan.priced]
     else:
         stored = s.estimate_lines(ctx, est["id"])
@@ -237,10 +263,13 @@ def preview_change(ctx: Ctx, inp: ChangeEstimate) -> Preview:
     sh.line("Valid till", f"{plan.valid_till:%d %b %Y}")
     if inp.notes:
         sh.line("Notes", inp.notes)
+    words = _change_words(ctx, plan)[0]
+    for word in words:
+        sh.line("Tax note", word)
     sh.book("Nothing is posted.")
     sh.title(f"Change estimate {est['number']}")
     token = state_token(est["id"], est["status"], est["total"], est["valid_till"], plan.customer["id"],
-                   plan.valid_till, plan.status, *covered)
+                   plan.valid_till, plan.status, *words, *covered)
     return Preview(sh.card(), token)
 
 
@@ -248,10 +277,11 @@ def read_set_change(ctx: Ctx, inp: ChangeEstimate) -> list[tuple[str, str]]:
     plan = _resolve_change(ctx, inp)
     stored = s.estimate_lines(ctx, plan.est["id"])
     items = [p.item["id"] for p in plan.priced] if plan.priced is not None else [ln["item_id"] for ln in stored]
+    prices = _price_rows(ctx, plan.customer["id"], plan.priced) if plan.priced is not None else []
     return [("company", ctx.company_id), ("party", plan.customer["id"]),
             ("sales_estimate", plan.est["id"]),
             *[("sales_estimate_line", ln["id"]) for ln in stored],
-            *[("item", item_id) for item_id in items]]
+            *[("item", item_id) for item_id in items], *prices, *_change_words(ctx, plan)[1]]
 
 
 def _changed_result(ctx: Ctx, est: dict) -> Result:
@@ -521,6 +551,7 @@ class EstimateLineOut(ServiceModel):
     quantity: str
     rate: str
     amount: str
+    listed: str | None = None  # "yes" or "no": whether the customer's price list gave the rate; none on an old line
 
 
 class GetEstimateOut(ServiceModel):

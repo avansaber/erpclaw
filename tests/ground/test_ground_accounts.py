@@ -28,9 +28,10 @@ def test_find_account_returns_6000_for_its_number_and_its_name(books):
         assert accounts.find_account(ctx, "6000")["number"] == "6000"
         assert accounts.find_account(ctx, "Expenses")["number"] == "6000"
         assert accounts.find_account(ctx, "  6000  ")["number"] == "6000"
+        assert accounts.find_account(ctx, "6000 Expenses")["number"] == "6000"  # its number and its name
 
 
-@pytest.mark.parametrize("said", ["6000 Expenses", "Zzz"])
+@pytest.mark.parametrize("said", ["6000 Zzz", "Zzz"])
 def test_find_account_refuses_unknown_names_with_choices(books, said):
     with books.connect() as conn:
         ctx = company_ctx(conn)

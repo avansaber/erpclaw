@@ -295,6 +295,7 @@ class SupplierCreditTaken(ServiceModel):
 
 class SupplierCreditRow(ServiceModel):
     number: str
+    credit_id: str | None = None  # the voucher id its posting carries
     supplier_id: str
     supplier: str
     credit_date: dt.date
@@ -338,6 +339,7 @@ def supplier_credits(ctx: Ctx, inp: SupplierCreditsIn) -> dict:
         takes.sort(key=lambda e: e["payable_id"])
     return {"credits": [{
         "number": r["number"],
+        "credit_id": r["id"],
         "supplier_id": r["supplier_id"],
         "supplier": r["supplier_name"],
         "credit_date": r["credit_date"].isoformat(),

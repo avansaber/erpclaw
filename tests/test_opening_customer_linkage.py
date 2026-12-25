@@ -178,7 +178,7 @@ def test_refused_second_opening_keeps_the_number_series_gapless(engine):
         before = conn.execute(select(m.number_series).where(m.number_series.c.series == 'OP')).mappings().all()
     with pytest.raises(Refusal) as exc:
         approvals.propose(engine, REGISTRY.contracts['record_opening_position'], {
-            'customer_lines': [{'customer': 'Customer A', 'amount': '200.00'}]})
+            'bank_lines': [{'account': 'Bank', 'amount': '200.00'}]})
     assert exc.value.code == 'opening_already_exists'
     with engine.connect() as conn:
         after = conn.execute(select(m.number_series).where(m.number_series.c.series == 'OP')).mappings().all()

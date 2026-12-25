@@ -254,7 +254,7 @@ def test_a_paid_link_whose_payment_was_undone_says_so_and_each_way_on_works(book
         assert _due(engine) == {"count": 1, "summary": "1 payment result to post."}
 
         card = _act(engine, POST, {})
-        assert _rows(card) == [("Refund", f"{number}: 10.00 USD, now partly paid")], card["rows"]
+        assert _rows(card) == [("Refund", f"{number}: 10.00 USD, {number} owes 10.00 again, partly paid")], card["rows"]
         _approve(engine, card)
         assert _invoice(engine, number) == ("partly_paid", "10.00")
         nothing = _act(engine, POST, {"invoice": number})

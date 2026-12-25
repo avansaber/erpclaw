@@ -101,9 +101,9 @@ def test_foreign_document_names_its_currency(books, monkeypatch):
     assert f"{number}, dated 15 Nov 2026, due 15 Dec 2026. Amounts in EUR. " in text, text
     assert "Total 100.00." in text and "USD" not in text, text
     assert [(a["what"], a["value"], a["currency"]) for a in out["amounts"]] == [
-        ("total", "100.00", "EUR"), ("outstanding", "100.00", "EUR")]
+        ("total", "100.00", "EUR"), ("paid", "0.00", "EUR"), ("outstanding", "100.00", "EUR")]
     html = _document(eng, owner, monkeypatch, number, "html")
-    assert html["text"] == f"Invoice {number} as HTML. Total 100.00 EUR, outstanding 100.00 EUR."
+    assert html["text"] == f"Invoice {number} as HTML. Total 100.00 EUR, paid 0.00 EUR, outstanding 100.00 EUR."
     assert "<p>Amounts in EUR.</p>" in html["data"]["html"], html["data"]["html"]
     assert "USD" not in html["data"]["html"]
 

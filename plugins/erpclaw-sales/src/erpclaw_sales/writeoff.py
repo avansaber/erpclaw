@@ -131,7 +131,8 @@ def plan_writeoff(ctx: Ctx, said: str, amount, when: date) -> WriteOffPlan:
     after = owed - money
     customer = dict(ctx.conn.execute(select(m.party).where(m.party.c.company_id == ctx.company_id,
                                                            m.party.c.id == inv["customer_id"])).mappings().one())
-    plan = WriteOffPlan(inv, customer, when, money, owed, after, "written_off" if after == 0 else "partly_paid")
+    plan = WriteOffPlan(inv, customer, when, money, owed, after,
+                        s.invoice_status(ctx, inv, after, "write_off", cuts=money))
     # no card for a posting the books would refuse
     ledger.check_post(ctx, when, VOUCHER, None, plan.posting_lines(ctx))
     return plan

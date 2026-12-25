@@ -135,5 +135,5 @@ def test_the_deduction_keeps_the_deposits_tax_version(books, monkeypatch):
         (vat, "debit", D("80.00"), None)])
 
     assert _owed(eng, owner, monkeypatch, NOVEMBER, "2026-12-01") == "80.00"
-    assert _owed(eng, owner, monkeypatch, DECEMBER, "2026-12-01") == "-80.00"
+    assert _owed(eng, owner, monkeypatch, DECEMBER, "2026-12-01") == "0.00"
     assert _owed(eng, owner, monkeypatch, BOTH, "2026-12-01") == "0.00"

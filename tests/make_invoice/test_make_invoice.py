@@ -62,8 +62,8 @@ def test_normal_invoice_with_item_and_account_lines(ready: Books):
         state = call_service(ctx, "invoice_maker", "sales.invoice_state", {"invoice_id": inv["id"]})
     assert state == {"number": "INV-2026-00001", "status": "submitted", "total": "230.00",
                      "outstanding": "230.00", "opening": False, "made_by": "invoice_maker",
-                     "paid": "0.00", "credited": "0.00", "discounted": "0.00", "written_off": "0.00",
-                     "payments": [], "credit_notes": [], "discounts": [], "write_offs": []}
+                     "paid": "0.00", "given_back": "0.00", "credited": "0.00", "discounted": "0.00",
+                     "written_off": "0.00", "payments": [], "refunds": [], "credit_notes": [], "discounts": [], "write_offs": []}
 
 
 def test_given_rate_and_sent_dates(ready: Books):

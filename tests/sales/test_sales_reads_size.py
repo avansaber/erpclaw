@@ -159,8 +159,6 @@ def _figures(shop: Shop, n: dict[str, str]) -> dict:
         got = shop.read("reports", "sales.paid_on_invoices", {"start": start, "end": end})
         out[key] = [(r["invoice"], r["functional_total"], r["paid_before"], r["paid_by_end"])
                     for r in got["rows"]]
-    got = shop.read("reports", "sales.income_by_customer", {"start": "2026-01-01", "end": "2026-12-31"})
-    out["income"] = sorted((r["customer"], r["invoiced"], r["credit_notes"]) for r in got["rows"])
     with shop.engine.connect() as conn:
         out["reminders"] = [(inv["number"], cust["name"]) for inv, cust in
                             reminders._open_invoices(company_ctx(conn))]
@@ -171,6 +169,18 @@ def test_the_sales_reads_answer_the_same_figures(shop):
     """Reversed payments, part allocations, a refund, a credit note, an opening item and another currency."""
     n = _story(shop)
     assert _figures(shop, n) == EXPECTED
+
+
+def test_income_by_customer_after_a_cancel_a_credit_note_and_a_reversal(shop):
+    """The same books as the reads above; the report reads the ledger, so a cancelled invoice nets to nothing."""
+    _story(shop)
+    got = door.act(shop.engine, "get_report", {"report": "income_by_customer", "period": {
+        "kind": "from_to", "start": "2026-01-01", "end": "2026-12-31"}}, shop.owner)
+    assert got["kind"] == "read", got
+    assert [(r["customer"], r["invoiced"], r["credit_notes"], r["net"]) for r in got["data"]["rows"]] == [
+        ("Berlin Dental", "880.00", "0", "880.00"),
+        ("Acme Corporation", "700.00", "130.00", "570.00")]
+    assert "no_customer" not in got["data"] and got["data"]["total"] == "1450.00"
 
 
 def test_paid_on_invoices_with_the_start_after_the_end_names_the_same_invoices(shop):
@@ -218,8 +228,6 @@ READS = {
     "invoice_state": lambda shop, n: shop.read("payments", "sales.invoice_state", {"number": n["i1"]}),
     "paid_on_invoices": lambda shop, n: shop.read("reports", "sales.paid_on_invoices",
                                                   {"start": "2026-10-01", "end": "2026-10-31"}),
-    "income_by_customer": lambda shop, n: shop.read("reports", "sales.income_by_customer",
-                                                    {"start": "2026-01-01", "end": "2026-12-31"}),
 }
 
 
@@ -279,11 +287,12 @@ EXPECTED = {
     "i4": {"figures": ("partly_paid", "800.00", "500.00", "300.00", "0.00", "0.00", "0.00"),
            "payments": [("PAY-2026-00004", "2026-10-06", "300.00", "EUR", "1.1", "1100")],
            "documents": [[], [], []]},
+    # INV-2026-00003 was cancelled on 11 Oct, in both periods: a cancel in the period is a change, with nothing paid.
     "paid_october": [("INV-2026-00001", "500.00", "0.00", "120.00"), ("INV-2026-00002", "200.00", "0.00", "200.00"),
-                     ("INV-2026-00004", "880.00", "0.00", "330.00")],
+                     ("INV-2026-00003", "300.00", "0.00", "0.00"), ("INV-2026-00004", "880.00", "0.00", "330.00")],
     "paid_around_reversal": [("INV-2026-00001", "500.00", "170.00", "120.00"),
                              ("INV-2026-00002", "200.00", "0.00", "200.00"),
+                             ("INV-2026-00003", "300.00", "0.00", "0.00"),
                              ("INV-2026-00004", "880.00", "0.00", "330.00")],
-    "income": [("Acme Corporation", "700.00", "100.00"), ("Berlin Dental", "880.00", "0")],
     "reminders": [("INV-2026-00001", "Acme Corporation"), ("INV-2026-00004", "Berlin Dental")],
 }

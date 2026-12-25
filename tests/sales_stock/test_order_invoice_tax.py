@@ -345,9 +345,12 @@ def test_a_tax_for_one_item_only_is_a_named_tax(books):
     _rates(eng, owner, "Service Tax")
     number, _ = _delivered(eng, owner, Steel_Beam=2, Consulting=2)
     _limit(eng, owner, "1000.00")
-    billed = _within(eng, owner, "create_invoice",
-                     _bill(number, item_taxes=[{"item": "Consulting", "taxes": ["Service Tax"]}]))
-    assert billed["data"]["total"] == "415.00"
+    # the Steel Beam has no tax, and the Consulting line has one: the invoice asks, also within the limit
+    card = _card(eng, owner, "create_invoice",
+                 _bill(number, item_taxes=[{"item": "Consulting", "taxes": ["Service Tax"]}]))
+    assert _warnings(card) == ["No tax on Steel Beam (line 1). If tax is due, name it and ask for a new card."]
+    assert _invoices(eng) == 0
+    assert _approve(eng, owner, card)["data"]["total"] == "415.00"
 
 
 def test_the_posting_limit_counts_the_tax(books):
@@ -387,7 +390,8 @@ def test_an_exempt_customer_and_an_ignored_tax_add_none(books, more):
     _exempt(eng, owner, True)
     again = door.approve(eng, card["card_id"], card["digest"], owner)
     assert again["kind"] == "card", again
-    assert _warnings(again) == []
+    # the customer is exempt, so the tax is left out, and the card says so: the owner is asked
+    assert _warnings(again) == [f"{ACME} is exempt: VAT left out. To charge it, clear the exemption first."]
     assert ["Total", "200.00 USD"] in _rows(again)
     assert _approve(eng, owner, again)["data"]["total"] == "200.00"
 

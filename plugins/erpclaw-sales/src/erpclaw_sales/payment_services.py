@@ -10,9 +10,10 @@ its manifest's `uses`; every refusal reaches the caller unchanged.
 A payment names the account the money went into (a bank or clearing account),
 and either a single invoice, the oldest open invoices first, or no invoice at
 all: then the whole amount stays as credit on the customer. A refund names the
-sales payment the provider refunded: when the amount fits the payment's own
-credit it is today's refund of that credit, else the payment is reversed so
-the invoice owes its share again, and the rest is recorded as a new payment.
+sales payment the provider refunded, and the invoice when the caller knows it:
+it takes the payment's own credit first, then stands on the invoices the
+payment paid, which owe that part again. The payment, its bank line and its
+statement never change.
 The refund's preview names each standing refund of the same payment and the
 same amount (`possible_repeats`), for the caller's card: a refund recorded by
 hand may be the provider's one recorded twice.
@@ -108,7 +109,8 @@ class MakePaymentOut(ServiceModel):
 
 class CustomerRefundIn(ServiceModel):
     """A customer refund as the caller sends it: the number of the sales payment the provider refunded, the
-    amount in the books currency, and the account the money leaves."""
+    amount in the books currency, the account the money leaves, and the invoice it is for when the caller knows
+    it (a payment that paid two invoices needs it for a part)."""
 
     payment: str
     amount: Money
@@ -116,6 +118,7 @@ class CustomerRefundIn(ServiceModel):
     account_id: str
     method: str | None = Field(default=None, max_length=60)
     reference: str | None = Field(default=None, max_length=140)
+    invoice: str | None = Field(default=None, max_length=30)
 
 
 class RefundRepeat(ServiceModel):
@@ -125,20 +128,34 @@ class RefundRepeat(ServiceModel):
     payment: str
 
 
-class PreviewRefundOut(_Omitting, PreviewBase):
-    path: Literal["credit", "reversal"]
+class RefundRowOut(_Omitting):
+    """One part of a refund: the invoice it stands on (none: from the payment's money ahead), its amount, and what
+    that invoice owes after the refund with its status then."""
     invoice: str | None = None
+    amount: str
+    owes_after: str | None = None
     status_after: str | None = None
-    rest: str | None = None
+
+
+class PreviewRefundOut(_Omitting, PreviewBase):
+    path: Literal["credit", "invoice"]
+    invoice: str | None = None
+    owes_after: str | None = None
+    status_after: str | None = None
+    rows: list[RefundRowOut] = []
     lines: list[BookLineOut] = []
     possible_repeats: list[RefundRepeat] | None = None
 
 
 class MakeRefundOut(_Omitting):
+    """`reversed` and `new_payment` stay empty: a refund no longer undoes its payment."""
     refund_number: str | None = None
     reversed: str | None = None
     new_payment: str | None = None
+    invoice: str | None = None
+    owes_after: str | None = None
     invoice_status: str | None = None
+    rows: list[RefundRowOut] = []
     lines: list[BookLineOut]
 
 
@@ -309,9 +326,10 @@ def make_customer_payment(ctx: Ctx, inp: CustomerPaymentIn) -> dict:
 
 @dataclass
 class _RefundPlan:
-    """Everything a refund of a sales payment writes: the payment's own credit (`credit`), or the payment reversed
-    so its invoice owes its share again, with a new payment of the rest (`reversal` and `rest_plan`)."""
-    path: str
+    """Everything a refund of a sales payment writes: one refund document with one posting, and one row for each
+    part. A part comes from the payment's money ahead, or stands on an invoice the payment paid, which then owes it
+    again. The payment itself, its bank line and its statement never change."""
+    path: str                 # "credit": all from the money ahead; "invoice": a part stands on an invoice
     pay: dict
     customer: dict
     account: dict
@@ -320,11 +338,13 @@ class _RefundPlan:
     amount: Decimal
     method: str | None
     reference: str | None
-    credit: rf.RefundPlan | None = None
-    reversal: s.Reversal | None = None
-    invoice_after: dict | None = None
-    rest_plan: s.PaymentPlan | None = None
-    status_after: str | None = None
+    credit: rf.RefundPlan
+
+    @property
+    def rows(self) -> list[tuple[dict | None, Decimal]]:
+        """Each part in plan order: (the invoice, or None for the money ahead, amount)."""
+        return [*((None, take) for _, take in self.credit.allocations),
+                *((inv, take) for _, inv, take in self.credit.on_invoices)]
 
 
 def _refund_standing(ctx: Ctx):
@@ -334,6 +354,7 @@ def _refund_standing(ctx: Ctx):
 
 
 def _earlier_refunds(ctx: Ctx, payment_id: str) -> Decimal:
+    """All money given back from the payment that stands: from its money ahead and on its invoices alike."""
     rows = ctx.conn.execute(select(t.refund_allocation.c.amount).where(
         t.refund_allocation.c.company_id == ctx.company_id,
         t.refund_allocation.c.payment_id == payment_id, _refund_standing(ctx))).scalars().all()
@@ -354,9 +375,85 @@ def _customer_refundable(ctx: Ctx, customer_id: str) -> Decimal:
     return total
 
 
-def _refund_plan(ctx: Ctx, inp: CustomerRefundIn) -> _RefundPlan:
-    """What refunding the named sales payment writes: from its own credit when the amount fits, else by reversing
-    it and recording the rest again. Everything is planned before anything is written."""
+def paid_invoices(ctx: Ctx, pay: dict) -> list[tuple[dict, Decimal]]:
+    """Each invoice the payment paid, oldest first by date then number, with what this payment still has on it
+    (paid less given back from it there)."""
+    rows = ctx.conn.execute(select(t.invoice).join(
+        t.allocation, (t.allocation.c.company_id == t.invoice.c.company_id)
+        & (t.allocation.c.invoice_id == t.invoice.c.id)).where(
+        t.allocation.c.company_id == ctx.company_id, t.allocation.c.payment_id == pay["id"])
+        .order_by(t.invoice.c.posting_date, t.invoice.c.number)).mappings().all()
+    seen = {r["id"]: dict(r) for r in rows}
+    return [(inv, s.paid_on(ctx, inv["id"], pay["id"])) for inv in seen.values()]
+
+
+def _old_item_words(ctx: Ctx, pay: dict, customer: dict, kept: Decimal) -> str | None:
+    """The way on for money that a payment paid on an old item from the move: it can not stand on an invoice."""
+    item = ctx.conn.execute(select(m.customer_opening_receivable.c.source_number).join(
+        t.opening_allocation, (t.opening_allocation.c.company_id == m.customer_opening_receivable.c.company_id)
+        & (t.opening_allocation.c.receivable_id == m.customer_opening_receivable.c.id)).where(
+        t.opening_allocation.c.company_id == ctx.company_id,
+        t.opening_allocation.c.payment_id == pay["id"])).scalar()
+    if item is None:
+        return None
+    return (f"{pay['number']} paid the old item {item}. Undo {pay['number']}, then record the "
+            f"{fmt(kept, ctx.currency)} that you kept as a payment from {customer['name']}.")
+
+
+def _which_invoice(ctx: Ctx, pay: dict, holds: list[tuple[dict, Decimal]], money: Decimal) -> Refusal:
+    names = " and ".join(inv["number"] for inv, _ in holds) if len(holds) == 2 else \
+        ", ".join(inv["number"] for inv, _ in holds)
+    labels = [f"{inv['number']} ({fmt(left, ctx.currency)} paid by {pay['number']})" for inv, left in holds]
+    return Refusal(f"{pay['number']} paid {names}. Which one is the refund for?", "refund_which_invoice",
+                   options=labels, field="invoice",
+                   choices=[{"label": label, "ref": {"invoice": inv["number"]}}
+                            for label, (inv, _) in zip(labels, holds)])
+
+
+def split_refund(ctx: Ctx, pay: dict, money: Decimal, named: dict | None, *, note_invoice: dict | None = None
+                 ) -> tuple[Decimal, list[tuple[dict, Decimal]]]:
+    """Where a refund of the payment comes from: (from its money ahead, [(invoice, amount)]). A refund alone takes
+    the money ahead first, then the named invoice, then the payment's other invoices by date; when a part is left
+    that two invoices could take and none is named, it asks. The refund of a credit note stands only on the
+    invoice of the note, at most what the payment paid there."""
+    holds = [(inv, left) for inv, left in paid_invoices(ctx, pay) if left > 0]
+    if note_invoice is not None:
+        there = next((left for inv, left in holds if inv["id"] == note_invoice["id"]), Decimal(0))
+        there = min(there, max(s.paid_on(ctx, note_invoice["id"]), Decimal(0)))  # a bounced payment's refund counts
+        if money > there:
+            raise Refusal(f"{pay['number']} has {fmt(there, ctx.currency)} {ctx.currency} paid on "
+                          f"{note_invoice['number']} that can go back, less than {fmt(money, ctx.currency)}.",
+                          "refund_exceeds_payment")
+        return Decimal(0), [(next(inv for inv, _ in holds if inv["id"] == note_invoice["id"]), money)]
+    ahead = min(money, to_decimal(pay["unallocated"]))
+    left = money - ahead
+    if named is not None and not any(inv["id"] == named["id"] for inv, _ in paid_invoices(ctx, pay)):
+        numbers = [inv["number"] for inv, _ in holds]
+        raise Refusal(f"{pay['number']} did not pay {named['number']}.", "refund_wrong_invoice", field="invoice",
+                      options=numbers, choices=[{"label": n, "ref": {"invoice": n}} for n in numbers])
+    if named is not None and not any(inv["id"] == named["id"] for inv, _ in holds):
+        named = None  # its part of the payment went back already: the others take the refund
+    if named is None and left > 0 and len(holds) > 1 and left < sum((x for _, x in holds), Decimal(0)):
+        raise _which_invoice(ctx, pay, holds, money)
+    parts = []
+    for inv, there in sorted(holds, key=lambda h: named is None or h[0]["id"] != named["id"]):
+        take = min(left, there)
+        if take > 0:
+            parts.append((inv, take))
+            left -= take
+    if left > 0:
+        customer = _customer(ctx, pay["customer_id"])
+        kept = to_decimal(pay["amount"]) - _earlier_refunds(ctx, pay["id"]) - money
+        words = _old_item_words(ctx, pay, customer, kept)
+        raise Refusal(words or f"{pay['number']} has only {fmt(money - left, ctx.currency)} {ctx.currency} that can "
+                      "go back.", "refund_old_item" if words else "refund_exceeds_payment")
+    return ahead, parts
+
+
+def _refund_plan(ctx: Ctx, inp: CustomerRefundIn, *, note_invoice: dict | None = None) -> _RefundPlan:
+    """What refunding the named sales payment writes: one refund, its parts from the payment's money ahead and on
+    the invoices it paid (a refund alone takes the money ahead first; the refund of a credit note stands only on
+    the note's invoice). Checks in this order: the invoice, a write-off, the day. Nothing is written."""
     pay = s.find_payment(ctx, inp.payment)
     if inp.amount.currency != ctx.currency:
         raise Refusal("A refund of credit in a foreign currency is not in ERPClaw yet.",
@@ -378,79 +475,45 @@ def _refund_plan(ctx: Ctx, inp: CustomerRefundIn) -> _RefundPlan:
         raise Refusal(f"The refund of {fmt(money, ctx.currency)} {ctx.currency} is more than "
                       f"{pay['number']}'s {fmt(left, ctx.currency)} {ctx.currency} left to refund.",
                       "refund_exceeds_payment")
-    if money <= to_decimal(pay["unallocated"]):
-        plan = rf.RefundPlan(customer, money, inp.date, account, receivable, [(pay, money)],
-                             _customer_refundable(ctx, customer["id"]), inp.method, inp.reference)
-        ledger.check_post(ctx, inp.date, rf.VOUCHER, None, plan.posting_lines())
-        return _RefundPlan("credit", pay, customer, account, receivable, inp.date, money, inp.method,
-                           inp.reference, credit=plan)
-    applied = ctx.conn.execute(select(t.allocation.c.invoice_id).where(
-        t.allocation.c.company_id == ctx.company_id,
-        t.allocation.c.payment_id == pay["id"]).distinct()).scalars().all()
-    touches_opening = ctx.conn.execute(select(t.opening_allocation.c.id).where(
-        t.opening_allocation.c.company_id == ctx.company_id,
-        t.opening_allocation.c.payment_id == pay["id"]).limit(1)).first() is not None
-    refunded_before = ctx.conn.execute(select(t.refund_allocation.c.id).where(
-        t.refund_allocation.c.company_id == ctx.company_id,
-        t.refund_allocation.c.payment_id == pay["id"], _refund_standing(ctx)).limit(1)).first() is not None
-    if len(applied) > 1 or touches_opening or refunded_before:
-        raise Refusal(f"{pay['number']} paid more than one invoice, or was refunded before; "
-                      "record this refund by hand.", "refund_needs_review")
-    reversal = s.plan_reverse_payment(ctx, pay, inp.date)
-    rest = to_decimal(pay["amount"]) - money
-    simulated: dict | None = None
-    rest_plan: s.PaymentPlan | None = None
-    status_after: str | None = None
-    if rest > 0:
-        if reversal.invoices:
-            inv, share = reversal.invoices[0]
-            bloc = ctx.conn.execute(select(t.allocation.c.functional_amount).where(
-                t.allocation.c.company_id == ctx.company_id, t.allocation.c.payment_id == pay["id"],
-                t.allocation.c.invoice_id == inv["id"])).scalar_one()
-            out_after = to_decimal(inv["outstanding"]) + share
-            others = [a for a in s.live_allocations(ctx, inv["id"]) if a["payment_id"] != pay["id"]]
-            simulated = {**inv, "outstanding": out_after,
-                         "functional_outstanding": to_decimal(inv["functional_outstanding"]) + to_decimal(bloc),
-                         "status": s.new_status(to_decimal(inv["total"]), out_after, paid=bool(others))}
-            rest_plan = s.plan_payment(ctx, customer, rest, inp.date, invoice=simulated,
-                                       method=inp.method, reference=inp.reference, currency=pay_ccy,
-                                       rate=None, debit_account=account)
-            applied = sum((amt for _, amt in rest_plan.allocations), Decimal("0"))
-            final_out = out_after - applied
-            status_after = s.new_status(to_decimal(inv["total"]), final_out,
-                                        paid=bool(others or rest_plan.allocations))
-        else:
-            rest_plan = s.plan_payment(ctx, customer, rest, inp.date, method=inp.method,
-                                       reference=inp.reference,
-                                       currency=pay_ccy if pay_ccy != ctx.currency else None, rate=None,
-                                       debit_account=account, on_account=True)
-    elif reversal.invoices:
-        inv, share = reversal.invoices[0]
-        out_after = to_decimal(inv["outstanding"]) + share
-        others = [a for a in s.live_allocations(ctx, inv["id"]) if a["payment_id"] != pay["id"]]
-        simulated = {**inv, "outstanding": out_after,
-                     "status": s.new_status(to_decimal(inv["total"]), out_after, paid=bool(others))}
-        status_after = simulated["status"]
-    return _RefundPlan("reversal", pay, customer, account, receivable, inp.date, money, inp.method,
-                       inp.reference, reversal=reversal, invoice_after=simulated, rest_plan=rest_plan,
-                       status_after=status_after)
+    named = s.find_invoice(ctx, inp.invoice) if (inp.invoice or "").strip() else None
+    ahead, parts = split_refund(ctx, pay, money, named, note_invoice=note_invoice)
+    shut = next((inv for inv, _ in parts if inv["status"] == "written_off"), None)
+    if shut is not None:
+        raise Refusal(s.written_off_words(shut), "is_written_off", next_action="reverse_write_off")
+    rf.refuse_before_payment(ctx, inp.date, [pay])
+    plan = rf.RefundPlan(customer, money, inp.date, account, receivable, [(pay, ahead)] if ahead > 0 else [],
+                         _customer_refundable(ctx, customer["id"]), inp.method, inp.reference,
+                         on_invoices=[(pay, inv, take) for inv, take in parts])
+    ledger.check_post(ctx, inp.date, rf.VOUCHER, None, plan.posting_lines())
+    return _RefundPlan("invoice" if parts else "credit", pay, customer, account, receivable, inp.date, money,
+                       inp.method, inp.reference, plan)
 
 
 def _refund_read_set(ctx: Ctx, plan: _RefundPlan) -> list[tuple[str, str]]:
-    """The rows the caller's card binds: the payment, its invoice, the customer, the accounts, the period."""
+    """The rows the caller's card binds: the payment, each invoice a part stands on, the customer, the accounts,
+    the period."""
     rows: list[tuple[str, str]] = [
         ("company", ctx.company_id), ("party", plan.customer["id"]),
         ("fiscal_period", ledger.find_period(ctx, plan.when)["id"]),
         ("account", plan.account["id"]), ("account", plan.receivable["id"]),
         ("sales_payment", plan.pay["id"])]
-    if plan.invoice_after is not None:
-        rows.append(("sales_invoice", plan.invoice_after["id"]))
+    rows += [("sales_invoice", inv["id"]) for inv in {i["id"]: i for _, i, _ in plan.credit.on_invoices}.values()]
     return rows
 
 
-def _reversal_lines(plan: _RefundPlan) -> list:
-    assert plan.reversal is not None
-    return [*plan.reversal.mirror, *(plan.rest_plan.posting_lines() if plan.rest_plan is not None else [])]
+def refund_rows_out(ctx: Ctx, plan: _RefundPlan) -> tuple[list[dict], dict | None]:
+    """Each part as the caller's card shows it, with what its invoice owes after and its status then; and the first
+    invoice with its figures (the one the refund is for), or None when all came from the money ahead."""
+    after = {inv["id"]: (owed, status) for inv, owed, status in plan.credit.invoices_after(ctx)}
+    rows, first = [], None
+    for inv, take in plan.rows:
+        row: dict = {"invoice": None, "amount": format(to_decimal(take), "f")}
+        if inv is not None:
+            owed, status = after[inv["id"]]
+            row.update(invoice=inv["number"], owes_after=format(owed, "f"), status_after=status)
+            first = first or row
+        rows.append(row)
+    return rows, first
 
 
 def preview_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:
@@ -458,47 +521,33 @@ def preview_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:
     plan = _refund_plan(ctx, inp)
     repeats = [{"number": repeat.number, "date": repeat.when.isoformat(), "payment": repeat.payment}
                for repeat in rf.possible_repeats(ctx, [plan.pay], plan.amount)] or None
-    if plan.path == "credit":
-        assert plan.credit is not None
-        return {"path": "credit", "lines": _lines_out(ctx, plan.credit.posting_lines()),
-                "read_set": _rows(_refund_read_set(ctx, plan)), "possible_repeats": repeats}
-    return {"path": "reversal",
-            "invoice": plan.invoice_after["number"] if plan.invoice_after is not None else None,
-            "status_after": plan.status_after,
-            "rest": format(to_decimal(plan.rest_plan.amount), "f") if plan.rest_plan is not None else None,
-            "lines": _lines_out(ctx, _reversal_lines(plan)),
-            "read_set": _rows(_refund_read_set(ctx, plan)), "possible_repeats": repeats}
+    rows, first = refund_rows_out(ctx, plan)
+    out = {"path": plan.path, "rows": rows, "lines": _lines_out(ctx, plan.credit.posting_lines()),
+           "read_set": _rows(_refund_read_set(ctx, plan)), "possible_repeats": repeats}
+    if first is not None:
+        out.update(invoice=first["invoice"], owes_after=first["owes_after"], status_after=first["status_after"])
+    return out
 
 
 def make_customer_refund(ctx: Ctx, inp: CustomerRefundIn) -> dict:
-    """Write the planned refund inside the caller's approved card: one refund posting from the payment's credit,
-    or the payment reversed with the rest recorded again."""
+    """Write the planned refund inside the caller's approved card: one refund posting, its parts from the payment's
+    money ahead and on its invoices. The payment stays as it is."""
     return write_refund_plan(ctx, _refund_plan(ctx, inp), None)
 
 
 def write_refund_plan(ctx: Ctx, plan: _RefundPlan, key: str | None) -> dict:
-    """Apply a checked refund and link any replacement payment to the operation."""
-    if plan.path == "credit":
-        assert plan.credit is not None
-        made = rf.apply_refund(ctx, plan.credit, key)
-        audit(ctx, "make_customer_refund", "sales_refund", made["id"],
-              detail={"number": made["number"], "calling_plugin": card_plugin(ctx)})
-        return {"refund_number": made["number"], "lines": _lines_out(ctx, plan.credit.posting_lines())}
-    assert plan.reversal is not None
-    s.reverse_payment(ctx, plan.reversal, key)
-    audit(ctx, "make_customer_refund", "sales_payment", plan.pay["id"],
-          detail={"number": plan.pay["number"], "calling_plugin": card_plugin(ctx)})
-    out: dict = {"reversed": plan.pay["number"]}
-    if plan.rest_plan is not None:
-        made = s.record_payment(ctx, plan.rest_plan, key)
-        audit(ctx, "make_customer_refund", "sales_payment", made["id"],
-              detail={"number": made["number"], "calling_plugin": card_plugin(ctx)})
-        out["new_payment"] = made["number"]
-    if plan.invoice_after is not None:
-        fresh = ctx.conn.execute(select(t.invoice).where(
-            t.invoice.c.company_id == ctx.company_id, t.invoice.c.id == plan.invoice_after["id"])).mappings().one()
-        out["invoice_status"] = dict(fresh)["status"]
-    out["lines"] = _lines_out(ctx, _reversal_lines(plan))
+    """Apply a checked refund: the answer names each part, and each invoice with what it owes and its status."""
+    rows, first = refund_rows_out(ctx, plan)
+    made = rf.apply_refund(ctx, plan.credit, key)
+    audit(ctx, "make_customer_refund", "sales_refund", made["id"],
+          detail={"number": made["number"], "calling_plugin": card_plugin(ctx)})
+    out: dict = {"refund_number": made["number"], "rows": rows,
+                 "lines": _lines_out(ctx, plan.credit.posting_lines())}
+    if first is not None:
+        fresh = ctx.conn.execute(select(t.invoice.c.status, t.invoice.c.outstanding).where(
+            t.invoice.c.company_id == ctx.company_id, t.invoice.c.number == first["invoice"])).one()
+        out.update(invoice=first["invoice"], owes_after=format(to_decimal(fresh.outstanding), "f"),
+                   invoice_status=fresh.status)
     return out
 
 

@@ -1,5 +1,5 @@
-"""The undo of a sales document leaves its bank line, as the undo of a payment, a journal entry, an expense or a
-transfer does.
+"""The undo of a sales document leaves its bank line only in an open month, as the undo of a payment, a journal
+entry, an expense or a transfer does.
 
 On the demo books (Stark Manufacturing, today 26 Oct 2026), 1100 Bank holds the six demo payments:
 2,800.00 + 2,100.00 + 1,800.00 + 1,400.00 + 2,130.00 + 1,000.00 = 11,230.00. Hooli pays 300.00 into it on 5 Oct
@@ -7,9 +7,10 @@ and is refunded 120.00 from it on 12 Oct, so October's statement (+300.00, -120.
 11,230.00 + 300.00 - 120.00 = 11,410.00, each line matched to its document.
 
 A credit note, a discount and a write-off (no bank line matches them) are undone as before: no bank row moves.
-The refund's undo card names the bank line; after the undo its statement line is unmatched again, its link is
-gone and kept in the audit log with the refund's number, and the reconciled statement is back to draft with its
-run removed. The payment's line stays matched.
+The refund's undo card says what an undo does to a bank line. The October statement is closed, so a closing counts
+the refund's line: the pair, the statement and its closing stay, and nothing is deleted. A draft statement that
+the refund is paired in is different: its pair goes and the line is open again, the deleted row is kept in the
+audit log with the refund's number. The payment's line stays matched.
 """
 from __future__ import annotations
 
@@ -99,36 +100,51 @@ def test_an_undone_refund_unmatches_its_bank_line_and_the_other_undos_touch_none
     # No bank line matches a write-off, a discount or a credit note: each undo leaves every bank row as it was.
     for action in ("reverse_write_off", "reverse_discount"):
         card, _ = _play(engine, owner, action, {"invoice": invoice})
-        assert "goes back to unmatched" in _rows(card)["Bank line"], card
+        assert "A closed statement stays closed" in _rows(card)["Bank line"], card
         assert _bank(engine) == before, action
     _play(engine, owner, "reverse_credit_note", {"credit_note": credited["data"]["number"]})
     assert _bank(engine) == before
     inv = _one(engine, t.invoice, invoice)
     assert (inv["outstanding"], inv["status"]) == (Decimal("280.00"), "submitted")
 
-    # The refund is matched to statement line 2: its undo card names the bank line, and its commit unlinks it.
-    refund_row = _one(engine, t.refund, refund)
-    refund_posting = _posting_id(engine, "sales_refund", refund_row["id"])
-    line_of = {ln["id"]: ln["line_no"] for ln in before["lines"]}
-    gone = [ln for ln in before["links"] if ln["posting_id"] == refund_posting]
-    kept = [ln for ln in before["links"] if ln["posting_id"] != refund_posting]
-    assert [line_of[ln["statement_line_id"]] for ln in gone] == [2]
+    # The refund is paired with statement line 2 in a closed statement: the undo card says so, and the commit
+    # leaves every bank row as it was.
     card, _ = _play(engine, owner, "reverse_refund", {"refund": refund})
     rows = _rows(card)
     assert rows["Refund"] == refund
-    assert rows["Bank line"] == ("If a bank statement line is matched to it, that line goes back to unmatched, "
-                                 "and a reconciled statement reopens.")
+    assert rows["Bank line"] == ("If a bank line is paired with it: in an open month that line is open again. "
+                                 "A closed statement stays closed, and this undo waits on the list.")
+    assert _bank(engine) == before
+    # The undo itself is as before: the payment has its credit back.
+    assert _one(engine, t.payment, payment)["unallocated"] == Decimal("300.00")
 
+
+def test_an_undone_refund_in_a_draft_statement_leaves_its_bank_line(engine):
+    """No closing counts the line of a draft statement: the pair goes, the line is open again with its rest."""
+    owner = door.person(engine)
+    _play(engine, owner, "record_payment",
+          {"customer": "Hooli", "amount": "300.00", "date": "2026-10-05", "account": "1100"})
+    _, refunded = _play(engine, owner, "refund_customer",
+                        {"customer": "Hooli", "amount": "120.00", "date": "2026-10-12", "account": "1100"})
+    refund = refunded["data"]["number"]
+    _play(engine, owner, "import_statement", {"account": "1100", "file_name": "october.csv", "content": OCTOBER})
+    # A closing balance that does not fit leaves the statement a draft, with its pairs.
+    _, reconciled = _play(engine, owner, "reconcile_account", {
+        "account": "1100", "statement": "october.csv", "statement_date": "2026-10-26",
+        "closing_balance": "11400.00"})
+    assert reconciled["data"]["difference"] != "0.00", reconciled
+    before = _bank(engine)
+    assert before["statement"]["status"] == "draft" and before["runs"] == []
+    assert [ln["status"] for ln in before["lines"]] == ["matched", "matched"]
+    refund_posting = _posting_id(engine, "sales_refund", _one(engine, t.refund, refund)["id"])
+    gone = [ln for ln in before["links"] if ln["posting_id"] == refund_posting]
+    kept = [ln for ln in before["links"] if ln["posting_id"] != refund_posting]
+    assert len(gone) == 1
+    _play(engine, owner, "reverse_refund", {"refund": refund})
     after = _bank(engine)
     assert after["links"] == kept
     assert [ln["status"] for ln in after["lines"]] == ["matched", "unmatched"]
-    assert after["statement"]["status"] == "draft"
-    assert after["runs"] == []
-    by_type = {a["document_type"]: a for a in after["audits"]}
-    assert set(by_type) == {"bank_line_link", "bank_reconcile_run"} and len(after["audits"]) == 2
-    assert by_type["bank_line_link"]["document_id"] == gone[0]["id"]
-    assert by_type["bank_reconcile_run"]["document_id"] == before["runs"][0]["id"]
-    for audit in after["audits"]:
-        assert json.loads(audit["detail"])["number"] == refund
-    # The undo itself is as before: the payment has its credit back.
-    assert _one(engine, t.payment, payment)["unallocated"] == Decimal("300.00")
+    assert after["statement"]["status"] == "draft" and after["runs"] == []
+    assert len(after["audits"]) == 1 and after["audits"][0]["document_type"] == "bank_line_link"
+    assert after["audits"][0]["document_id"] == gone[0]["id"]
+    assert json.loads(after["audits"][0]["detail"])["number"] == refund

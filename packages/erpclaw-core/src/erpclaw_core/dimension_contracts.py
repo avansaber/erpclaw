@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import Field, create_model, field_validator
 from sqlalchemy import select
 
-from . import dimensions, models as m
+from . import dimensions, document_numbers, models as m
 from .accounts import find_account, merged_ids
 from .common import Ctx, Refusal, audit, new_id, now
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
@@ -400,7 +400,7 @@ def run_list_tagged_lines(ctx: Ctx, inp: ListTaggedLines) -> Result:
             raise
     le, p, a, ds = m.ledger_entry, m.posting, m.account, m.dimension_set
     q = (select(le.c.line_no, le.c.functional_debit, le.c.functional_credit, ds.c.content,
-               p.c.posting_date, p.c.seq, p.c.voucher_id, a.c.number, a.c.name)
+               p.c.posting_date, p.c.seq, p.c.voucher_type, p.c.voucher_id, a.c.number, a.c.name, a.c.root_type)
          .join(p, p.c.id == le.c.posting_id).join(a, a.c.id == le.c.account_id)
          .join(ds, (ds.c.id == le.c.dimension_set_id) & (ds.c.company_id == ctx.company_id))
          .where(le.c.company_id == ctx.company_id, p.c.company_id == ctx.company_id)
@@ -427,48 +427,108 @@ def run_list_tagged_lines(ctx: Ctx, inp: ListTaggedLines) -> Result:
     if want:
         names = dict(ctx.conn.execute(select(m.dimension_value.c.id, m.dimension_value.c.name).where(
             m.dimension_value.c.company_id == ctx.company_id, m.dimension_value.c.id.in_(want))).all())
+    # A document shows its number, never the internal id it posts under; a voucher with no number keeps its id.
+    numbers = document_numbers.numbers_for(
+        ctx, "core", {(row["voucher_type"], row["voucher_id"]) for row, _ in kept if row["voucher_id"]})
     lines = []
     for row, content in kept:
         tags = {name: names[vid] for name, vid in content.items()}
+        shown_voucher = numbers.get((row["voucher_type"], row["voucher_id"])) or row["voucher_id"]
         lines.append({"date": row["posting_date"].isoformat(), "seq": row["seq"],
-                      "voucher": row["voucher_id"] or f"posting {row['seq']}", "account": row["number"],
+                      "voucher": shown_voucher or f"posting {row['seq']}", "account": row["number"],
                       "debit": format(row["functional_debit"], "f"), "credit": format(row["functional_credit"], "f"),
                       "tags": dimensions.card_tags(tags)})
     sh = Shown(ctx.currency)
-    grand_debit = sum((r["functional_debit"] for r, _ in kept), Decimal("0"))
+    # Debit less credit over income and cost accounts only; with an account in the question, that account alone.
+    # A tagged line on any other account stands on a line of its own, outside the total.
+    counted = [(row, content) for row, content in kept
+               if account is not None or row["root_type"] in ("income", "expense")]
+    others = [row for row, _ in kept if account is None and row["root_type"] not in ("income", "expense")]
+    zero = Decimal("0")
+    grand_debit = sum((r["functional_debit"] for r, _ in counted), zero)
+    grand_credit = sum((r["functional_credit"] for r, _ in counted), zero)
+    other_net = sum((r["functional_debit"] - r["functional_credit"] for r in others), zero)
+
+    def other_line() -> list[str]:
+        if not others:
+            return []
+        return [f"  Lines on other accounts: {sh.amount(other_net, 'row', 'other accounts')}, not in the total"]
+
+    def other_data() -> dict:
+        return {"other_accounts": {"count": len(others), "net": format(quantize(other_net, ctx.currency), "f")}} \
+            if others else {}
+
     if inp.group_by == "kind":
         groups: dict[tuple[str, str], dict] = {}
-        for (row, content), line in zip(kept, lines):
+        for row, content in counted:
             for name, vid in content.items():
                 key = (name, names[vid])
-                g = groups.setdefault(key, {"debit": Decimal("0"), "credit": Decimal("0")})
+                g = groups.setdefault(key, {"debit": zero, "credit": zero, "costs": zero, "income": zero,
+                                            "has_costs": False, "has_income": False})
                 g["debit"] += row["functional_debit"]
                 g["credit"] += row["functional_credit"]
+                if row["root_type"] == "expense":
+                    g["costs"] += row["functional_debit"] - row["functional_credit"]
+                    g["has_costs"] = True
+                elif row["root_type"] == "income":
+                    g["income"] += row["functional_credit"] - row["functional_debit"]
+                    g["has_income"] = True
         text = [f"Tagged lines: {len(lines)}. By tag value:"]
         data_groups = []
         for (name, label) in groups:  # first appearance in the selected lines, never re-sorted
             g = groups[(name, label)]
-            text.append(f"  {label}: debit {sh.amount(g['debit'], 'row', label)}")
-            data_groups.append({"value": label, "debit": format(g["debit"], "f"),
-                                "credit": format(g["credit"], "f")})
-        text.append(f"  Total debit: {sh.amount(grand_debit, 'value')}")
-        return Result("\n".join(text), {"count": len(lines), "groups": data_groups, "lines": lines},
+            net = g["debit"] - g["credit"]
+            data = {"value": label, "debit": format(quantize(g["debit"], ctx.currency), "f"),
+                    "credit": format(quantize(g["credit"], ctx.currency), "f"),
+                    "net": format(quantize(net, ctx.currency), "f")}
+            if g["has_costs"] and g["has_income"]:
+                # A tag with costs and income shows both sides and what is left: costs less income.
+                text.append(f"  {label}: costs {sh.amount(g['costs'], 'row', f'{label} costs')}, "
+                            f"income {sh.amount(g['income'], 'row', f'{label} income')}, "
+                            f"difference {sh.amount(net, 'row', label)}")
+                data["costs"] = format(quantize(g["costs"], ctx.currency), "f")
+                data["income"] = format(quantize(g["income"], ctx.currency), "f")
+            else:
+                text.append(f"  {label}: {sh.amount(net, 'row', label)}")
+            data_groups.append(data)
+        text += other_line()
+        text.append(f"  Total: {sh.amount(grand_debit - grand_credit, 'value')}, debits less credits")
+        return Result("\n".join(text), {"count": len(lines), "groups": data_groups, "lines": lines,
+                                        **other_data()},
                       amounts=sh.amounts)
     text = [f"Tagged lines: {len(lines)}."]
     for (row, _), line in zip(kept, lines):
         side = "debit" if row["functional_debit"] > 0 else "credit"
         text.append(f"  {line['date']} {line['voucher']} {row['number']} {row['name']} {side}; tags {line['tags']}")
-    text.append(f"  Total debit: {sh.amount(grand_debit, 'value')}")
-    grand_credit = sum((r["functional_credit"] for r, _ in kept), Decimal("0"))
+    text += other_line()
+    # A question about one tag (kind and value): a tag with costs and income shows both sides and the difference,
+    # by the same rule as the grouped answer.
+    sides: dict = {}
+    cost_rows = [r for r, _ in counted if r["root_type"] == "expense"]
+    income_rows = [r for r, _ in counted if r["root_type"] == "income"]
+    if value is not None and cost_rows and income_rows:
+        costs = sum((r["functional_debit"] - r["functional_credit"] for r in cost_rows), zero)
+        income = sum((r["functional_credit"] - r["functional_debit"] for r in income_rows), zero)
+        label = value["name"]
+        text.append(f"  {label}: costs {sh.amount(costs, 'row', f'{label} costs')}, "
+                    f"income {sh.amount(income, 'row', f'{label} income')}, "
+                    f"difference {sh.amount(grand_debit - grand_credit, 'row', label)}")
+        sides = {"costs": format(quantize(costs, ctx.currency), "f"),
+                 "income": format(quantize(income, ctx.currency), "f")}
+    text.append(f"  Total: {sh.amount(grand_debit - grand_credit, 'value')}, debits less credits")
     return Result("\n".join(text), {"count": len(lines), "lines": lines,
                                     "debit": format(quantize(grand_debit, ctx.currency), "f"),
-                                    "credit": format(quantize(grand_credit, ctx.currency), "f")},
+                                    "credit": format(quantize(grand_credit, ctx.currency), "f"),
+                                    "net": format(quantize(grand_debit - grand_credit, ctx.currency), "f"),
+                                    **sides, **other_data()},
                   amounts=sh.amounts)
 
 
 LIST_TAGGED_LINES = Contract(
     "list_tagged_lines", "core", "read",
     "Read the ledger lines that carry tags, filtered by tag kind, tag value, account and dates, grouped by tag "
-    "value when asked. Debit totals are the answer's figures; credit sums ride in the data.",
+    "value when asked. The figures are debit less credit over income and cost accounts (all lines of the account "
+    "when one is named); tagged lines on other accounts stand on a line of their own. A tag value with costs and "
+    "income shows both and the difference. Debit and credit sums ride in the data.",
     ListTaggedLines, run=run_list_tagged_lines, amounts=("value", "row"),
     plain="read tagged lines", planned_name="reading tagged lines")

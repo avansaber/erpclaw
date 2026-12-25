@@ -7,7 +7,9 @@ quote. The conversion of the quote (`quote_convert`) takes each deposit that sta
 off the final invoice, one deduction line each, mirroring the deposit's stored line and tax rows exactly.
 
 A deposit is not discounted or written off (it would leave the netting with its money still held), and a
-deposit a standing final invoice takes off is not cancelled before that final is.
+deposit a standing final invoice takes off is not cancelled before that final is. A deposit goes back as a whole by
+a credit note, while no final invoice takes it off: then no conversion takes it off any more. A credit of the whole
+final invoice puts its deposit lines back, so the deposit stands on its account again.
 """
 from __future__ import annotations
 
@@ -28,10 +30,12 @@ from erpclaw_core.money import MoneyError, fmt, fmt_qty, quantize, to_amount, to
 
 from . import quote_convert as qc
 from . import service as s
+from . import stock_sales as ss
 from . import tables as t
 from .discounts import DiscountText, Percent
 
 STAYS_OPEN = "{estimate} stays open; converting it takes this deposit off."
+NO_TAX_ON_DEPOSIT = "No tax on this deposit. If tax is due now, name it."
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -41,14 +45,17 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
 # ---------------------------------------------------------------- the deposits of a quote
 
 def standing_deposits(ctx: Ctx, estimate_id: str) -> list[dict]:
-    """The deposit invoices of a quote that stand (not cancelled), in the order they were asked: each its
-    invoice row with the deposit row's `percent`."""
+    """The deposit invoices of a quote that stand (not cancelled, and not given back by a credit note that
+    stands), in the order they were asked: each its invoice row with the deposit row's `percent`."""
+    given_back = select(t.credit_note.c.id).where(
+        t.credit_note.c.company_id == ctx.company_id, t.credit_note.c.invoice_id == t.invoice.c.id,
+        s.note_standing(ctx, t.credit_note.c.id)).exists()
     rows = ctx.conn.execute(select(t.invoice, t.invoice_deposit.c.percent,
                                    t.invoice_deposit.c.created_at.label("asked_at")).select_from(
         t.invoice_deposit.join(t.invoice, (t.invoice.c.company_id == t.invoice_deposit.c.company_id)
                                & (t.invoice.c.id == t.invoice_deposit.c.invoice_id))).where(
         t.invoice_deposit.c.company_id == ctx.company_id, t.invoice_deposit.c.estimate_id == estimate_id,
-        t.invoice.c.status != "cancelled")).mappings()
+        t.invoice.c.status != "cancelled", ~given_back)).mappings()
     return sorted((dict(r) for r in rows), key=lambda r: (r["asked_at"], r["number"]))
 
 
@@ -78,7 +85,36 @@ def refuse_deposit(ctx: Ctx, inv: dict) -> None:
     row = deposit_row(ctx, inv["id"])
     if row is not None:
         raise Refusal(f"{inv['number']} is a deposit on {estimate_number(ctx, row['estimate_id'])}. "
-                      "To drop it, reverse its payments and cancel it.", "deposit_invoice")
+                      "Credit it to give it back.", "deposit_invoice")
+
+
+def given_back_words(ctx: Ctx, sh: Shown, inv: dict, rows: list[tuple[str | None, Decimal, dict]],
+                     figures: list[str] | None = None) -> list[str]:
+    """What a credit note does to deposits, one sentence each: a deposit that goes back, or the deposits that a
+    whole credit of a final invoice puts back on their account. `rows` are the note's lines without an item: the
+    deposit invoice a line puts back (or None), its amount, its account. For an answer (`figures`) each figure is
+    a figure of its text, and is added to the list."""
+    def money(v: Decimal, of: str) -> str:
+        if figures is None:
+            return sh.amount(v)
+        figures.append(sh.amount(v, "deposit", of))
+        return figures[-1]
+
+    out = []
+    row = deposit_row(ctx, inv["id"])
+    if row is not None and rows:
+        account = rows[0][2]
+        out.append(f"Deposit {inv['number']}, {money(sum((a for _, a, _ in rows), Decimal(0)), inv['number'])}, "
+                   f"back from {_label(account)}. {estimate_number(ctx, row['estimate_id'])} will not take it off "
+                   "any more.")
+    for deposit_id, amount, account in rows:
+        if deposit_id is None:
+            continue
+        number = ctx.conn.execute(select(t.invoice.c.number).where(
+            t.invoice.c.company_id == ctx.company_id, t.invoice.c.id == deposit_id)).scalar_one()
+        out.append(f"Deposit {number} stands again: {money(-amount, number)} on {_label(account)}. "
+                   f"Credit {number} to give it back.")
+    return out
 
 
 @dataclass
@@ -272,6 +308,8 @@ def preview_deposit(ctx: Ctx, inp: RequestDeposit) -> Preview:
     sh.line("Deposit", deposit)
     for item in plan.tax.by_tax:
         sh.line("Tax", f"{item['name']} on {sh.amount(item['base'])} = {sh.amount(item['amount'])}")
+    if not s.has_tax_rows(plan.tax) and ss.sales_tax_left_out(ctx, cust["id"]):
+        sh.warning(NO_TAX_ON_DEPOSIT)  # the books charge a tax and this deposit names none
     sh.line("Total", _money(sh, plan.total))
     sh.line("Account", _label(plan.account))
     due = s.invoice_due_date(cust, ctx.today)

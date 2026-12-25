@@ -217,6 +217,26 @@ def order(ctx, host, order_id):
         raise Unread(answered=True) from None
 
 
+def given(line, key, currency):
+    """A figure of a refund line without its sign, or None when the shop did not give it."""
+    if not isinstance(line, dict):
+        raise unreadable()
+    value = line.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise unreadable()
+    return format(abs(to_amount(value, currency, allow_negative=True)), "f")
+
+
+def added(figures):
+    """What the figures add up to as text, or None when one of them is missing."""
+    figures = list(figures)
+    if any(figure is None for figure in figures):
+        return None
+    return format(sum(map(Decimal, figures), Decimal(0)), "f")
+
+
 def refund(ctx, host, source):
     order_id, refund_id = source["order_id"], source["id"]
     raw = read(ctx, host, f"{ORDER_PATH}/{order_id}/refunds/{refund_id}", gone=NO_SUCH_REFUND)
@@ -231,9 +251,20 @@ def refund(ctx, host, source):
         for line in raw["line_items"]:
             quantity = line["quantity"]
             if quantity:
-                items.append({"sku": sku(line["sku"]), "quantity": identifier(abs(quantity))})
+                items.append({"sku": sku(line["sku"]), "quantity": identifier(abs(quantity)),
+                              "net": given(line, "total", currency), "tax": given(line, "total_tax", currency)})
+        details = {"host": host, "order_id": order_id, "items": items}
+        # The shop's own figures for postage and fees, as it gives them. A reply with no postage line says nothing.
+        postage = [{"net": given(line, "total", currency), "tax": given(line, "total_tax", currency)}
+                   for line in raw.get("shipping_lines") or []]
+        if postage:
+            details["postage"] = {"net": added(line["net"] for line in postage),
+                                  "tax": added(line["tax"] for line in postage)}
+        fees = [{"net": given(line, "total", currency), "tax": given(line, "total_tax", currency)}
+                for line in raw.get("fee_lines") or []]
+        if fees:
+            details["fees"] = {"net": added(line["net"] for line in fees), "tax": added(line["tax"] for line in fees)}
         return storable({"shop_id": refund_id, "day": books_day(raw["date_created_gmt"], books_zone(ctx)),
-                         "currency": currency, "shop_total": total,
-                         "details": {"host": host, "order_id": order_id, "items": items}})
+                         "currency": currency, "shop_total": total, "details": details})
     except BROKEN:
         raise Unread(answered=True) from None

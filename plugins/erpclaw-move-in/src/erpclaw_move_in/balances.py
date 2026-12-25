@@ -119,7 +119,7 @@ def _resolve_account(ctx: Ctx, said: str, number: int) -> dict:
     except Refusal as exc:
         if exc.code == "account_unknown":
             raise Refusal(f"Row {number}: {said} is not an account of these books. "
-                          "A total row of an export is not an account: take it out of the file.",
+                          "If it is an account of yours, add it first. If it is a total row, take it out of the file.",
                           "import_row") from None
         if exc.code == "account_missing":
             raise Refusal(f"Row {number}: the row names no account.", "import_row") from None

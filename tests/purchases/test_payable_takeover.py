@@ -73,7 +73,7 @@ def test_takeover_leaves_one_payable_and_posts_nothing(engine):
         "lines": [{"account": "Electricity", "amount": "300.00"}],
         "date": BILL_DATE, "goods_received": gr_number}, owner)
     assert card["kind"] == "card", card
-    assert card["warnings"] == []
+    assert card["warnings"] == ["This bill cannot be cancelled later. Compare it with the supplier's paper first."]
     assert len(card["books"]) == 1 and card["books"][0]["amount"] is None
     assert gr_number in card["books"][0]["text"]
     goods_row = next(r for r in card["rows"] if r["label"] == "Goods received")

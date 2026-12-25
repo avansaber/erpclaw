@@ -142,7 +142,7 @@ class TaxRow(ServiceModel):
 
 
 class MoneyBlock(ServiceModel):
-    """The money block: subtotal, one discount row, taxes, total, paid, due."""
+    """The money block: subtotal, one discount row, taxes, total, paid, one row of money given back, due."""
 
     subtotal: str = Field(min_length=1, max_length=40)
     discount: str | None = Field(default=None, min_length=1, max_length=40)
@@ -150,9 +150,10 @@ class MoneyBlock(ServiceModel):
     tax_currency: str = Field(min_length=3, max_length=3, pattern=_CURRENCY.pattern)
     total: str = Field(min_length=1, max_length=40)
     paid: str | None = Field(default=None, min_length=1, max_length=40)
+    given_back: str | None = Field(default=None, min_length=1, max_length=40)
     due: str | None = Field(default=None, min_length=1, max_length=40)
 
-    @field_validator("subtotal", "discount", "total", "paid", "due", mode="before")
+    @field_validator("subtotal", "discount", "total", "paid", "given_back", "due", mode="before")
     @classmethod
     def _amounts(cls, value):
         if value is None:

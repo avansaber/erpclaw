@@ -196,6 +196,8 @@ def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
     sh.book(f"Your chart of accounts: {chart_count} accounts for a small business (bank, receivables, sales, cost of "
             "goods, and the rest); more are added when you need them.")
     sh.book(NOTHING_POSTED)
+    if country is None:
+        sh.warning(f"No country: the time zone is {zone} and the chart of accounts is the short one.")
     if inp.fiscal_year_start_month is None:
         sh.filled("fiscal_year_start_month", str(month), "standard",
                   f"{month}: you did not send fiscal_year_start_month, and the standard value is {month}.")
@@ -378,7 +380,8 @@ GET_COMPANY_PROFILE = Contract("get_company_profile", "core", "read",
 
 SET_UP_COMPANY = WriteContract(SETUP, "core", "write",
               "Set up the owner's new books: the business name and the 3-letter currency code. "
-              "Missing values use standard defaults shown on the card.",
+              "Ask the owner for the country before you call this: without it the chart of accounts is the short "
+              "one. Missing values use standard defaults shown on the card.",
               SetUpCompany, preview=preview_set_up, commit=commit_set_up,
               find_by_operation_key=_committed, read_set=read_set_set_up,
               plain="set up your books", planned_name="setting up your books", moves_money=False,

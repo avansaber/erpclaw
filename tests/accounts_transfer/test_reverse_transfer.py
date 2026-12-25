@@ -75,7 +75,7 @@ def test_the_card_shows_the_mirror_dated_today_by_default(books):
     assert rows["Dated"] == "10 Nov 2026"
     assert rows["Amount"] == "250.00 USD"
     assert rows["Reversal date"] == "17 Nov 2026"
-    assert "a reconciled statement reopens" in rows["Bank line"]
+    assert "A closed statement stays closed" in rows["Bank line"]
     books_text = [b["text"] for b in card["books"]]
     assert books_text[1] == "1100 Bank: debit 250.00 USD"
     assert books_text[0].endswith("Cash on Hand: credit 250.00 USD")

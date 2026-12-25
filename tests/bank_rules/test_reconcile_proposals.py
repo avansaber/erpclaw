@@ -44,7 +44,7 @@ def test_without_rule_card_holds_no_proposal(books):
     card = _reconcile(engine, owner)
     assert card["kind"] == "card", card
     assert not [row for row in card["rows"] if row["label"].startswith("Rule ")]
-    assert [row for row in card["rows"] if row["label"] == "Unmatched"]
+    assert [row for row in card["rows"] if row["label"] == "Open line"]
 
 
 def test_with_rule_card_proposes(books):

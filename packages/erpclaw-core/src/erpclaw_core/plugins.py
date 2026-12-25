@@ -1668,13 +1668,15 @@ def _known_currencies(ctx: Ctx, model: BaseModel, what: str) -> None:
 
 def _service_uses(caller: str) -> list[tuple[str, bool]]:
     """The parsed uses of a loaded plugin; nothing for any other caller, but the core: a service that a loaded plugin
-    declares as a document model counts as an optional use of the core."""
+    declares as a document model, and its number lookup, count as optional uses of the core."""
     p = REGISTRY.plugins.get(caller)
     out = [parse_use(u) for u in p.manifest.uses] if p is not None else []
     if caller == "core":
         for plugin in REGISTRY.plugins.values():
             for doc in plugin.manifest.documents:
                 out.append((f"{plugin.name}.{doc.model}", True))
+            if f"{plugin.name}.voucher_numbers" in REGISTRY.services:  # the core names a document by its number
+                out.append((f"{plugin.name}.voucher_numbers", True))
     return out
 
 

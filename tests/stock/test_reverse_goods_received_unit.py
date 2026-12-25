@@ -109,6 +109,10 @@ class Recording:
             row = self.head
         elif table == "stock_ledger_entry":
             if "reverses_entry_id_1" in q: return Rows([("reverse",)] if self.stock_reversed else [])
+            if "seq_1" in q:  # the movements after the receipt: one of another document when the head moved on
+                later = q["seq_1"] < self.head["last_seq"]
+                return Rows([dict(id="later", direction="out", voucher_type="stock_write_off", voucher_id="other",
+                                  reverses_entry_id=None)] if later else [])
             assert q["company_id_1"] == "co" and q["voucher_type_1"] == r.VOUCHER and q["voucher_id_1"] == "gr"
             return Rows(self.entries)
         elif table == "stock_layer":
@@ -129,6 +133,9 @@ class Recording:
             return Rows(["map-" + key for key in q["account_id_1"]])
         elif table == "stock_bin":  # the warehouse has no bins, so the reversal's bin check finds none
             assert q["company_id_1"] == "co" and q["warehouse_id_1"] == "wh"
+            return Rows([])
+        elif table == "stock_landed_cost_line":  # no freight names a receipt entry, so none stands in the way
+            assert q["company_id_1"] == "co"
             return Rows([])
         elif table == "stock_entry_bin":  # no receipt entry went into a bin, so no mirror follows one
             assert q["company_id_1"] == "co"

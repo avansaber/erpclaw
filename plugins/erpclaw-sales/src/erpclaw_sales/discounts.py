@@ -108,13 +108,25 @@ def creation_discount(ctx: Ctx, net: Decimal, percent: Decimal | None,
     return None, fixed, net - fixed
 
 
-def card_net_discount(sh: Shown, net: Decimal, percent: Decimal | None, money: Decimal) -> None:
-    """Net and Discount rows above Total, for a creation or submission card (and the after-submit card's own net)."""
-    sh.line("Net", f"{sh.amount(net)} {sh.currency}")
+def card_net_discount(sh: Shown, net: Decimal, percent: Decimal | None, money: Decimal,
+                      before: str = "Net") -> None:
+    """Net and Discount rows above Total, for a creation or submission card. The card of a discount after the
+    invoice is made names the first row "Owed before the discount" (`before`): it is what the customer owes with
+    the tax in it, not a net."""
+    sh.line(before, f"{sh.amount(net)} {sh.currency}")
     text = f"{sh.amount(money)} {sh.currency}"
     if percent is not None:
         text += f" ({fmt_qty(percent)}%)"
     sh.line("Discount", text)
+
+
+def tax_stays_words(sh: Shown, ctx: Ctx, invoice: dict) -> None:
+    """A discount after the invoice does not lower its tax. The card says so with the tax that stands, and the
+    way to lower it too. Nothing for an invoice with no tax."""
+    stored = s.read_stored_tax(ctx, "sales_invoice", invoice["id"], invoice["total"])
+    owed = sum((item["amount"] for item in stored.by_tax), Decimal(0)) if stored is not None else Decimal(0)
+    if owed != 0:
+        sh.line("Tax note", f"The tax of this invoice stays {sh.amount(owed)}. To lower it too, use a credit note.")
 
 
 def discount_posting_lines(ctx: Ctx, customer_id: str, discount: Decimal) -> list:
@@ -199,7 +211,8 @@ def plan_discount(ctx: Ctx, said: str, percent: Decimal | None, amount,
     after = owed - money
     customer = dict(ctx.conn.execute(select(m.party).where(m.party.c.company_id == ctx.company_id,
                                                            m.party.c.id == inv["customer_id"])).mappings().one())
-    plan = DiscountPlan(inv, customer, when, p, money, owed, after, "paid" if after == 0 else "partly_paid")
+    plan = DiscountPlan(inv, customer, when, p, money, owed, after,
+                        s.invoice_status(ctx, inv, after, "discount", cuts=money))
     # no card for a posting the books would refuse
     ledger.check_post(ctx, when, VOUCHER, None, plan.posting_lines(ctx))
     return plan
@@ -248,8 +261,9 @@ def preview_discount(ctx: Ctx, inp: ApplyInvoiceDiscount) -> Preview:
     sh = Shown(ctx.currency)
     sh.line("Invoice", plan.invoice["number"])
     sh.line("Customer", customer_label(ctx, plan.customer))
-    card_net_discount(sh, plan.owed, plan.percent, plan.discount)
+    card_net_discount(sh, plan.owed, plan.percent, plan.discount, "Owed before the discount")
     sh.line("New outstanding", _money(sh, plan.outstanding))
+    tax_stays_words(sh, ctx, plan.invoice)
     if inp.reason:
         sh.line("Reason", inp.reason)
     if inp.date is not None:

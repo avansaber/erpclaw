@@ -110,7 +110,7 @@ def test_taxed_takeover_posts_only_its_tax_and_opens_two_items(engine):
         "lines": [{"account": "Electricity", "amount": "920.00", "taxes": ["INPUT10"]}],
         "date": BILL_DATE, "goods_received": gr_number}, owner)
     assert card["kind"] == "card", card
-    assert card["warnings"] == []
+    assert card["warnings"] == ["This bill cannot be cancelled later. Compare it with the supplier's paper first."]
     rows = _rows(card)
     assert rows["Total"]["value"] == "1,012.00 USD"
     assert rows["Untaxed"]["value"] == "920.00 USD"

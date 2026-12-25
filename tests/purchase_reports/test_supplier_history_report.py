@@ -51,7 +51,7 @@ def test_the_supplier_filter_keeps_one_row(books):
     assert amounts(out) == [("ordered", CITY, "72.00"), ("billed", CITY, "72.00"), ("paid", CITY, "0.00")]
 
 
-def test_an_opening_bill_and_what_is_paid_on_it_are_left_out(books):
+def test_an_opening_bill_is_not_billed_but_what_is_paid_on_it_is_paid(books):
     eng, owner = books
     hold_csv(eng, "owner", "bills.csv", OPEN_BILLS.encode())
     made = posted(eng, owner, "import_movein_open_bills", {
@@ -62,7 +62,9 @@ def test_an_opening_bill_and_what_is_paid_on_it_are_left_out(books):
     bill(eng, owner, ELM, [(BOARD, "10", "30.00", number, receipt)])
     pay(eng, owner, ELM, "150.00")  # oldest first: 100.00 on the opening bill, 50.00 on the order's bill
     out = report(eng, owner, "supplier_purchase_history")
-    assert out["data"]["rows"] == [{"supplier": ELM, "ordered": "300.00", "billed": "300.00", "paid": "50.00"}]
+    assert out["data"]["rows"] == [{"supplier": ELM, "ordered": "300.00", "billed": "300.00", "paid": "150.00",
+                                    "paid_on_old_bills": "100.00"}]
+    assert "    of it 100.00 on old bills" in out["text"]
     status = report(eng, owner, "purchase_order_status", order=number)
     assert status["data"]["rows"][0]["paid_value"] == "50.00"
 

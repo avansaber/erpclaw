@@ -12,6 +12,7 @@ from erpclaw_core.common import Refusal
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import quantize
 from erpclaw_core.outcomes import committed_result
+from erpclaw_core.previews import show_tax_words
 from erpclaw_core.plugins import call_service
 
 from .. import tables as t
@@ -66,6 +67,7 @@ class PlannedRow:
     lines: list = field(default_factory=list)
     ledger_lines: list = field(default_factory=list)
     books_total: Decimal | None = None
+    words: dict = field(default_factory=lambda: {"ask": [], "tell": []})  # what the books chose for the tax of a line
     reason: str | None = None
     message: str | None = None
 
@@ -143,12 +145,13 @@ def posting_card(name, title, noun, description, table, plan_row, write_row, hol
                 shown.line(row["shop_id"], shown.amount(row["shop_total"]))
                 for line in planned.lines:
                     shown.line(line["label"], line["value"])
+                show_tax_words(shown, planned.words["ask"], planned.words["tell"])
                 for line in planned.ledger_lines:
                     debit = Decimal(line["debit"])
                     side, amount = ("Debit", debit) if debit else ("Credit", Decimal(line["credit"]))
                     shown.book(f"{side} {line['account_number']} {line['account_name']} {shown.amount(amount)}")
         shown.line("Total to post", shown.amount(total))
-        return Preview(shown.card(), state_token([(p.row["id"], p.fields, p.payment, p.reason, p.ledger_lines)
+        return Preview(shown.card(), state_token([(p.row["id"], p.fields, p.payment, p.reason, p.ledger_lines, p.words)
                                                   for p in rows]),
                        needs=ApprovalNeeds(amount=total))
 
@@ -186,6 +189,8 @@ def item(ctx, sku):
 
 
 def mapped(line, settings):
+    """The taxes the shop charged on a line, as the books name them. A line on which the shop names none says "no
+    tax" in its own field: an empty list says nothing, and the tax of the item is not asked for it."""
     names = []
     for label in line["taxes"]:
         if label not in settings["tax_map"]:
@@ -229,28 +234,35 @@ def plan_order(ctx, settings, planned):
     line_discount = sum((Decimal(line["subtotal"]) - Decimal(line["net"]) for line in data["items"]), Decimal(0))
     if Decimal(data["discount"]) != line_discount or not 0 <= discount <= line_discount:
         raise Refusal("The shop's discounts cannot be matched to its order lines.")
-    mixed = 0 < discount < line_discount
+    # With postage, the lines carry the price after the coupon and the document has no discount: a discount on the
+    # document would lower the postage too, and the shop does not. Without postage the coupon stays on the document.
+    after_coupon = bool(discount) and any(Decimal(line["amount"]) for line in data["shipping"])
+    mixed = 0 < discount < line_discount and not after_coupon
     if mixed and len(data["items"]) != 1:
         raise Refusal("The shop did not identify the part of each line discount that came from its coupons.")
     for line in data["items"]:
         item_id = item(ctx, line["sku"])
         planned.read.append(("item", item_id))
-        if mixed:
+        if after_coupon:
+            base = Decimal(line["net"])
+        elif mixed:
             base = Decimal(line["net"]) + discount
         else:
             base = Decimal(line["subtotal"] if discount else line["net"])
+        names = mapped(line, settings)
         lines.append({"item_id": item_id, "quantity": line["quantity"], "rate": unit_rate(ctx, line, base),
-                      "taxes": mapped(line, settings)})
+                      "taxes": names, "no_tax": not names})
     for line in data["shipping"]:
         if Decimal(line["amount"]):
+            names = mapped(line, settings)
             lines.append({"account_id": settings["shipping_id"], "note": "Shipping", "amount": line["amount"],
-                          "taxes": mapped(line, settings)})
+                          "taxes": names, "no_tax": not names})
     # One invoice takes 20 lines, or 20 item lines and one account line.
     if len(lines) > 20 and not (len(lines) == 21 and len(data["items"]) == 20):
         raise Refusal("This order has more lines than one invoice takes. Record it by hand.", "shop_too_many_lines")
     fields = {"customer_id": settings["customer_id"], "lines": lines, "posting_date": row["day"].isoformat(),
-              "outside_order_id": f"shop:{row['shop_id']}"}
-    if discount:
+              "outside_order_id": f"shop:{row['shop_id']}", "place": "shop"}
+    if discount and not after_coupon:
         fields["discount_amount"] = format(discount, "f")
     invoice = service(ctx, "sales.preview_make_invoice", fields)
     planned.read.extend(invoice["read_set"])
@@ -260,6 +272,7 @@ def plan_order(ctx, settings, planned):
         return
     planned.fields = fields
     planned.lines.extend(invoice["card_rows"])
+    planned.words = {"ask": invoice["ask"], "tell": invoice["tell"]}
     paid = {"customer_id": settings["customer_id"], "account_id": settings["clearing_id"],
             "amount": {"currency": ctx.currency, "value": data["paid"]}, "date": data["paid_day"],
             "reference": fields["outside_order_id"]}

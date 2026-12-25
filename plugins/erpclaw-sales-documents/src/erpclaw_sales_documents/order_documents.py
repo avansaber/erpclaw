@@ -62,6 +62,7 @@ def order_data(ctx: Ctx, payload: dict) -> dict:
             "lines": [{"line": ln["line"], "item": ln["item"], "unit": ln["unit"],
                        "quantity": to_decimal(ln["quantity"]), "rate": to_decimal(ln["rate"]),
                        "amount": to_decimal(ln["amount"])} for ln in payload["lines"]],
+            "tax_words": list(payload.get("tax_words") or []),
             "net": to_decimal(payload["net"]),
             "discount": to_decimal(payload["discount"]) if payload["discount"] is not None else None,
             "total": to_decimal(payload["total"])}
@@ -85,7 +86,7 @@ def order_document_model(data: dict) -> DocumentModel:
                        discount=format(discount, "f") if discount is not None else None,
                        taxes=[], tax_currency=data["currency"], total=format(data["total"], "f"))
     references = [f"{data['number']}, dated {data['posting_date']:%d %b %Y}, revision {data['revision']}.",
-                  f"Deliver by {data['delivery_date']:%d %b %Y}."]
+                  f"Deliver by {data['delivery_date']:%d %b %Y}.", *data.get("tax_words", [])]
     return DocumentModel(kind="sales_order", template=ORDER_TEMPLATE, title="Sales Order",
                          number=data["number"], date=data["posting_date"], currency=data["currency"],
                          file_word="Sales-Order", mark="Cancelled" if data["status"] == "cancelled" else None,
@@ -192,6 +193,8 @@ def get_sales_order_document(ctx: Ctx, inp: SalesOrderDocument) -> Result:
            "discount": format(discount, "f"), "total": format(data["total"], "f"),
            "bill_to": address_text(data["billing"]), "ship_to": address_text(data["ship_to"]),
            "lines": lines, "parties": party_data(model)}
+    if data.get("tax_words"):
+        out["tax_words"] = data["tax_words"]
     figures_text = f"net {net_text}, discount {discount_text}, total {total_text} {currency}."
     if inp.format == "html":
         out["html"] = render_html(model, branding(ctx))

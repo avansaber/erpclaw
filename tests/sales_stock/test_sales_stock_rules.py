@@ -297,7 +297,7 @@ def test_a_credit_beyond_what_the_invoice_still_owes_is_refused_no_refund(engine
     b.run("record_payment", customer="Acme Corporation", amount="100.00", invoice=inv.data["number"])
     with pytest.raises(Refusal) as caught:  # 299.88 credited, 199.88 still owed
         b.run("create_credit_note", invoice=inv.data["number"], everything=True)
-    assert caught.value.code == "refund_not_available" and "a refund is not available" in caught.value.message
+    assert caught.value.code == "refund_not_available" and "send refund_from with the bank account" in caught.value.message
     with pytest.raises(Refusal) as caught:  # 8 x 24.99 = 199.92, a cent more than is owed
         b.run("create_credit_note", invoice=inv.data["number"], items=[{"item": "Circuit Board", "quantity": 8}])
     assert caught.value.code == "refund_not_available"

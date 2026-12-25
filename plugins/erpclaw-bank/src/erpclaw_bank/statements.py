@@ -463,18 +463,19 @@ def read_set_import_statement(ctx: Ctx, inp: ImportStatement) -> list[tuple[str,
 def commit_import_statement(ctx: Ctx, inp: ImportStatement, key: str) -> Result:
     plan = _plan(ctx, inp)
     sid = new_id()
+    moment = now()
     ctx.conn.execute(t.statement.insert().values(
         id=sid, company_id=ctx.company_id, account_id=plan.account["id"], name=plan.file_name,
         format=plan.format, currency=ctx.currency, statement_date=plan.statement_date,
         start_balance=plan.start, end_balance=plan.end, total_amount=plan.total,
         line_count=len(plan.imported), file_sha256=plan.sha, status="draft",
-        operation_key=key, created_at=now()))
+        operation_key=key, created_at=moment))
     for line in plan.imported:
         ctx.conn.execute(t.statement_line.insert().values(
             id=new_id(), company_id=ctx.company_id, statement_id=sid, currency=ctx.currency,
             line_no=line.position, line_date=line.day, amount=line.amount,
             description=line.description, number=line.number, reference=line.reference,
-            party_id=None, status="unmatched", ofx_info=line.info_text))
+            party_id=None, status="unmatched", ofx_info=line.info_text, added_at=moment))
     audit(ctx, "import_statement", "bank_statement", sid, detail={"name": plan.file_name})
     total_text = f"{plan.total:f}"
     return Result(_posted_text(plan.file_name, len(plan.imported), total_text,

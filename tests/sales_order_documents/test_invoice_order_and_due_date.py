@@ -70,7 +70,7 @@ def test_the_due_date_follows_the_customers_payment_days(books):
     _, number = _invoice_from_order(eng, owner)
     out = read(eng, owner, "get_invoice_document", {"invoice": number})
     assert out["data"]["due_date"] == "2026-11-29", out["data"]
-    assert [(a["what"], a["value"]) for a in out["amounts"]] == [("total", "56.00"), ("outstanding", "56.00")]
+    assert [(a["what"], a["value"]) for a in out["amounts"]] == [("total", "56.00"), ("paid", "0.00"), ("outstanding", "56.00")]
 
 
 def test_a_credit_note_has_no_due_date(books):

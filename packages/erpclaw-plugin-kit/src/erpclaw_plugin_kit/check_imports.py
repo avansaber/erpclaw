@@ -65,6 +65,10 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "branding branding_from_dict font_sha256 model_text party_data pdf_name pdf_url render_html "
         "render_pdf render_text"
     ),
+    "earlier_books": (
+        "Answer EarlierFields OldWages Plan QUESTION_CODE card_rows earlier_books old_items old_wages plan_answer "
+        "question standing_line token_parts totals"
+    ),
     "export_rows": "money reversal_dates stood_at",
     "files": "PDF_TYPE check_pdf csv_text put sniff_media_type",
     "integration": "account_codes link_external system_of_record",
@@ -73,7 +77,7 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
     "journal_export": "HEADER cell journal_query",
     "ledger": (
         "CHAIN_BROKEN CLOSING EARLIER_YEAR_OPEN Line NO_NEXT_YEAR NO_YEAR OPENING "
-        "RETAINED_EARNINGS_BAD RETAINED_EARNINGS_NONE ROLE_WORDS TRIAL_BALANCE ZERO "
+        "RETAINED_EARNINGS_BAD RETAINED_EARNINGS_NONE ROLE_WORDS STOCK_OPENING TRIAL_BALANCE ZERO "
         "account_by_number account_by_type balance check_post check_reverse close_year find_period "
         "for_update lock_chain lock_through open_period periods_not_locked_words post "
         "posting_for_voucher reverse trial_balance_difference verify_chain year_closed_words"
@@ -82,8 +86,8 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
     "manifest": "Capabilities Events Manifest PUBLISHER ServiceDecl SlotDecl Source",
     "masters": (
         "create_item create_party customer_label customers filter_matches find_customer find_item "
-        "find_person find_supplier mark_stock_item match near normalise_name regular_plural "
-        "same_name suppliers"
+        "find_person find_supplier mark_stock_item match match_noted near normalise_name only_similar "
+        "regular_plural same_name similar_refusal suppliers"
     ),
     "metrics": "Metric MetricResult MetricRow",
     "models": (
@@ -97,6 +101,7 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "MAX_INTEGER_DIGITS MINOR_UNITS MoneyError PLAIN books_amount canonical fmt fmt_qty "
         "fmt_rate quantize share_of to_amount to_decimal upper_code"
     ),
+    "number_lookup": "ends_with fitting",
     "numbering": "next_journal_entry_number next_number",
     "opening_position": (
         "BALANCES_ALREADY_IMPORTED_TEXT BALANCES_CHECK_ROLES opening_ways "

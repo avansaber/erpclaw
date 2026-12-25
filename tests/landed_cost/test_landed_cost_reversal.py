@@ -27,18 +27,18 @@ def test_reversal_takes_back_the_stored_share(engine, method):
     spread(engine, cid, method)
     card = propose(engine, cid, BACK, "reverse_landed_cost")
     assert card.status == "card", card.text
-    assert figures(card, "Widget (GR-2026-00001 line 1)") == ["6", "6", "36.00"]
-    assert figures(card, "Back to freight") == ["36.00"]
-    assert sorted(book_figures(card)) == ["36.00", "36.00"]
+    assert figures(card, "Widget (GR-2026-00001 line 1)") == ["6", "36.00", "24.00"]
+    assert figures(card, "Back to freight") == ["60.00"]
+    assert sorted(book_figures(card)) == ["24.00", "36.00", "60.00"]
     books = card.card["books"]
-    assert "6010 Freight In: debit 36.00 USD" in books, books
+    assert "6010 Freight In: debit 60.00 USD" in books, books
     assert [said for said in books if said.startswith("1300 ")][0].endswith(": credit 36.00 USD"), books
     out = approvals.approve(engine, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text, out.data)
-    assert out.text == "Reversed LC-2026-00001: 36.00 USD goes back from stock to freight.", out.text
+    assert out.text == "Reversed LC-2026-00001: 60.00 USD goes back to freight.", out.text
     assert head_of(engine, cid, *WIDGET) == ("6", "72.00")
-    assert reversal_posting(engine, cid, "LC-2026-00001") == [("1300", "credit", "36.00"),
-                                                              ("6010", "debit", "36.00")]
+    assert reversal_posting(engine, cid, "LC-2026-00001") == [("1300", "credit", "36.00"), ("5100", "credit", "24.00"),
+                                                              ("6010", "debit", "60.00")]
     assert balance(engine, cid, "6010") == "60.00"
     check_ok(engine, cid)
     _, sold = sell(engine, cid, "Widget", "6", "20.00")
@@ -59,36 +59,36 @@ def test_a_corrected_landed_cost_after_the_reversal(engine, method):
     out = approvals.approve(engine, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text)
     assert out.data["number"] == "LC-2026-00002"
-    assert landed_posting(engine, cid, "LC-2026-00002") == [("1300", "debit", "30.00"),
-                                                            ("6010", "credit", "30.00")]
+    assert landed_posting(engine, cid, "LC-2026-00002") == [("1300", "debit", "30.00"), ("5100", "debit", "20.00"),
+                                                            ("6010", "credit", "50.00")]
     assert head_of(engine, cid, *WIDGET) == ("6", "102.00")
-    assert balance(engine, cid, "6010") == "30.00"
+    assert balance(engine, cid, "6010") == "10.00"
     listed = read_landed(engine, cid)
     assert listed.text.splitlines() == [
-        "LC-2026-00001 | GR-2026-00001 line 1: share 60.00, 36.00 to stock, 24.00 stays in freight, "
+        "LC-2026-00001 | GR-2026-00001 line 1: share 60.00, 36.00 to stock, 24.00 to cost of goods, "
         "reversed on 26 Oct 2026",
-        "LC-2026-00002 | GR-2026-00001 line 1: share 50.00, 30.00 to stock, 20.00 stays in freight"], listed.text
+        "LC-2026-00002 | GR-2026-00001 line 1: share 50.00, 30.00 to stock, 20.00 to cost of goods"], listed.text
     check_ok(engine, cid)
 
 
-def test_an_all_sold_landed_cost_reverses_with_nothing_to_post(engine):
+def test_an_all_sold_landed_cost_reverses_out_of_cost_of_goods(engine):
     cid = company(engine)
     setup_books(engine, cid, method="fifo")
     receive_gr(engine, cid, [{"item": "Gizmo", "quantity": "10", "rate": "40.00"}])
     sell(engine, cid, "Gizmo", "10", "60.00")
     record_bill(engine, cid, [{"account": "6010", "amount": "60.00"}])
     play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "60.00", "bill": "BILL-2026-00001"})
-    assert landed_posting(engine, cid, "LC-2026-00001") == []
+    assert landed_posting(engine, cid, "LC-2026-00001") == [("5100", "debit", "60.00"), ("6010", "credit", "60.00")]
     card = propose(engine, cid, BACK, "reverse_landed_cost")
     assert card.status == "card", card.text
-    assert card.card["books"] == ["Nothing posts: the landed cost put nothing into stock."]
-    assert figures(card, "Back to freight") == ["0.00"]
+    assert figures(card, "Gizmo (GR-2026-00001 line 1)") == ["0", "0.00", "60.00"]
+    assert figures(card, "Back to freight") == ["60.00"]
     entries, postings, marks = stock_rows(engine, cid)
     out = approvals.approve(engine, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text, out.data)
-    assert out.text == "Reversed LC-2026-00001. Nothing posts: the landed cost put nothing into stock."
-    assert stock_rows(engine, cid) == (entries, postings, marks + 1)
-    assert reversal_posting(engine, cid, "LC-2026-00001") == []
+    assert out.text == "Reversed LC-2026-00001: 60.00 USD goes back to freight."
+    assert stock_rows(engine, cid) == (entries, postings + 1, marks + 1)
+    assert reversal_posting(engine, cid, "LC-2026-00001") == [("5100", "credit", "60.00"), ("6010", "debit", "60.00")]
     with engine.connect() as conn:
         found = call_service(company_ctx(conn, company_id=cid), "purchases", "stock.landed_costs_of_bill",
                              {"bill": "BILL-2026-00001"})

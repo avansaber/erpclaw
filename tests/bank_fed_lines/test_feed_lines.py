@@ -255,9 +255,13 @@ def test_after_reconcile_next_take_makes_second_statement(fresh):
         {"line_id": "c1", "date": "2026-10-12", "amount": "-9.99",
          "description": "Late fee", "reference": None},
     ])
+    # the fee is booked first: a statement closes only when no bank line up to its day is open
+    _approve(engine, owner, door.act(engine, "add_cash_account", {}, owner))
+    _approve(engine, owner, door.act(engine, "record_transfer", {
+        "source": "1100", "destination": "1110", "amount": "9.99", "date": "2026-10-12"}, owner))
     _approve(engine, owner, door.act(engine, "reconcile_account", {
         "account": "1100", "statement": "feed-1100-1",
-        "statement_date": "2026-10-15", "closing_balance": "0.00"}, owner))
+        "statement_date": "2026-10-15", "closing_balance": "-9.99"}, owner))
     before = {st["name"]: st for st in _statements(engine)}
     assert before["feed-1100-1"]["status"] == "reconciled"
     posted, _ = _take(engine, owner, "1100", "Checking", [

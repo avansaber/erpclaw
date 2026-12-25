@@ -20,7 +20,7 @@ from erpclaw_core import accounts
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
-from erpclaw_core.masters import customer_label, find_customer, match
+from erpclaw_core.masters import customer_label, find_customer, match_noted
 
 from . import tables_lines as lt
 from . import tables_rates as t
@@ -190,8 +190,10 @@ def commit_add_tax_rate(ctx: Ctx, inp: AddTaxRate, key: str) -> Result:
     audit(ctx, "add_tax_rate", "tax_rate", rid, detail={"name": inp.name, "account": number})
     on = {"sale": "sales", "purchase": "purchases", "both": "sales and purchases"}[inp.kind]
     shown = _shown_rate(plan["type"], plan["rate"], plan["fixed"])
-    return Result(f"Added tax {inp.name}: {shown} on {on}. Account {number} {ACCOUNT_PREFIX}{inp.name}.",
-                  {"name": inp.name, "account": number})
+    from . import item_tax
+    hint = item_tax.hint_words(ctx) if item_tax.sale_taxes_live(ctx) >= 2 else ""
+    return Result(f"Added tax {inp.name}: {shown} on {on}. Account {number} {ACCOUNT_PREFIX}{inp.name}."
+                  + (f" {hint}" if hint else ""), {"name": inp.name, "account": number})
 
 
 def read_set_add_tax_rate(ctx: Ctx, inp: AddTaxRate) -> list[tuple[str, str]]:
@@ -215,6 +217,9 @@ class ChangeTaxRate(Input):
     start: date | None = Field(default=None, description="First date the new rate applies (ISO).")
     end: date | None = Field(default=None, description="New last date (ISO).")
     active: bool | None = Field(default=None, description="false only to switch the tax off.")
+    only_this_one: bool = Field(
+        default=False, description="true only when a new rate is for this form alone. By default a new rate "
+                                    "changes both forms of a tax that has two (in the price, on top).")
 
     @model_validator(mode="after")
     def _start_needs_a_new_rate(self):
@@ -234,6 +239,11 @@ class ChangePlan:
     new_type: str | None  # "percent"/"fixed" with a new rate, else None
     new_rate: str | None
     new_fixed: str | None
+    other: list[dict] | None = None  # every version of the other form, when a new rate changes both forms
+    kept: dict | None = None  # the latest version of the other form that keeps its rate (only_this_one)
+    holding: int = 0  # items that hold the tax for sales, when it is switched off
+    holding_purchase: int = 0  # items that hold the tax for purchases, when it is switched off
+    normal: bool = False  # the tax is the normal tax of the books, when it is switched off
 
     @property
     def current(self) -> dict:
@@ -242,7 +252,7 @@ class ChangePlan:
 
 def _plan_change(ctx: Ctx, inp: ChangeTaxRate) -> ChangePlan:
     rows = _company_rates(ctx)
-    matched = match(_latest_versions(rows), inp.tax, "tax")
+    matched = match_noted(ctx, _latest_versions(rows), inp.tax, "tax")
     versions = sorted([r for r in rows if r["name"].casefold() == matched["name"].casefold()], key=_start_key)
     current = versions[-1]
     if inp.rate is not None and inp.fixed is not None:
@@ -271,7 +281,60 @@ def _plan_change(ctx: Ctx, inp: ChangeTaxRate) -> ChangePlan:
                       "change_missing")
     if inp.active is False and _tax_in_use(ctx, [v["id"] for v in versions]):
         raise Refusal("That tax is on a draft invoice or bill; finish or cancel the draft first.", "tax_in_use")
-    return ChangePlan(versions, new_name, new_type, new_rate, new_fixed)
+    plan = ChangePlan(versions, new_name, new_type, new_rate, new_fixed)
+    from . import item_tax
+    if new_type is not None:
+        partner = item_tax.known_partners(ctx).get(current["name"].casefold())
+        if partner is not None:
+            theirs = sorted([r for r in rows if r["name"].casefold() == partner], key=_start_key)
+            if new_type == "fixed" or inp.only_this_one:
+                plan.kept = theirs[-1]
+            elif theirs[-1]["type"] == "percent" and theirs[-1]["active"]:
+                if theirs[-1]["start_date"] is not None and theirs[-1]["start_date"] >= inp.start:
+                    raise Refusal(f"{theirs[-1]['name']} has a rate from {theirs[-1]['start_date']:%d %b %Y} "
+                                  "already, so both forms cannot start on that day. Choose another start, or "
+                                  "send only_this_one.", "tax_rate_other_form")
+                plan.other = theirs
+            else:
+                plan.kept = theirs[-1]
+    if inp.active is False:
+        name = current["name"].casefold()
+        held = item_tax.holders(ctx, (item_tax.SIDE,)).get(name, set())
+        plan.holding = len({i for i in held if i is not None})
+        plan.normal = None in held
+        plan.holding_purchase = len(item_tax.holders(ctx, (item_tax.PURCHASE,)).get(name, set()) - {None})
+    return plan
+
+
+def _both_words(plan: ChangePlan, start: date) -> str:
+    """The sentence of a new rate that reaches both forms of a tax."""
+    one, two = plan.current, plan.other[-1]
+    new = f"{plan.new_rate}%"
+    if one["rate"] == two["rate"]:
+        change = f"from {one['rate']}% to {new}"
+    else:
+        change = f"{one['name']} from {one['rate']}% and {two['name']} from {two['rate']}%, both to {new}"
+    return f"Both forms change on {start:%d %b %Y}: {one['name']} and {two['name']}, {change}."
+
+
+def _kept_words(plan: ChangePlan) -> str:
+    kept = plan.kept
+    return f"{kept['name']} keeps {_shown_rate(kept['type'], kept['rate'], kept['fixed_amount'])}."
+
+
+def _holding_words(n: int) -> str:
+    if n == 1:
+        return "1 item holds this tax. Its sales stop until it gets another one."
+    return f"{n} items hold this tax. Their sales stop until they get another one."
+
+
+def _holding_purchase_words(n: int) -> str:
+    if n == 1:
+        return "1 item holds this tax for purchases. Its purchase orders stop until it gets another one."
+    return f"{n} items hold this tax for purchases. Their purchase orders stop until they get another one."
+
+
+NORMAL_WORDS = "It is the normal tax of these books."
 
 
 def _end_text(end: date | None) -> str:
@@ -301,12 +364,25 @@ def preview_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate) -> Preview:
         sh.line("Status", f"{status_now} \u2192 {'active' if inp.active else 'switched off'}")
     else:
         sh.line("Status", status_now)
+    if plan.other is not None:
+        sh.line("Both forms", _both_words(plan, inp.start))
+    if plan.kept is not None:
+        sh.warning(_kept_words(plan))
+    if plan.holding:
+        sh.warning(_holding_words(plan.holding))
+    if plan.holding_purchase:
+        sh.warning(_holding_purchase_words(plan.holding_purchase))
+    if plan.normal:
+        sh.warning(NORMAL_WORDS)
     sh.book("Nothing posts to the books.")
     sh.title("Change a tax rate")
     return Preview(sh.card(), state_token("change", current["id"], current["name"], current["type"], current["rate"],
                                      current["fixed_amount"], current["start_date"], current["end_date"],
                                      current["active"], inp.name, plan.new_type, plan.new_rate, plan.new_fixed,
-                                     inp.start, inp.end, inp.active))
+                                     inp.start, inp.end, inp.active,
+                                     plan.other[-1]["id"] if plan.other else None,
+                                     plan.kept["id"] if plan.kept else None, plan.holding, plan.normal,
+                                     plan.holding_purchase))
 
 
 def commit_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate, key: str) -> Result:
@@ -331,6 +407,18 @@ def commit_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate, key: str) -> Result:
             rate=plan.new_rate, fixed_amount=plan.new_fixed, price_included=current["price_included"],
             start_date=inp.start, end_date=inp.end, active=True,
             liability_account_id=current["liability_account_id"], source=None, checked_on=None))
+        if plan.other is not None:
+            theirs = plan.other[-1]
+            close = inp.start - timedelta(days=1)
+            if theirs["end_date"] is not None and theirs["end_date"] < close:
+                close = theirs["end_date"]
+            ctx.conn.execute(t.tax_rate.update().where(
+                t.tax_rate.c.company_id == ctx.company_id, t.tax_rate.c.id == theirs["id"]).values(end_date=close))
+            ctx.conn.execute(t.tax_rate.insert().values(
+                id=new_id(), company_id=ctx.company_id, name=theirs["name"], kind=theirs["kind"], type="percent",
+                rate=plan.new_rate, fixed_amount=None, price_included=theirs["price_included"],
+                start_date=inp.start, end_date=inp.end, active=True,
+                liability_account_id=theirs["liability_account_id"], source=None, checked_on=None))
     elif inp.end is not None:
         ctx.conn.execute(t.tax_rate.update().where(
             t.tax_rate.c.company_id == ctx.company_id, t.tax_rate.c.id == current["id"]).values(end_date=inp.end))
@@ -352,12 +440,24 @@ def commit_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate, key: str) -> Result:
         parts.append(f"ends {_end_text(current['end_date'])} \u2192 {_end_text(inp.end)}")
     if inp.active is not None:
         parts.append("switched on" if inp.active else "switched off")
-    return Result(f"Changed tax {name}: " + "; ".join(parts) + ".", {"name": name})
+    text = f"Changed tax {name}: " + "; ".join(parts) + "."
+    if plan.other is not None:
+        text += " " + _both_words(plan, inp.start)
+    if plan.kept is not None:
+        text += " " + _kept_words(plan)
+    if plan.holding:
+        text += " " + _holding_words(plan.holding)
+    if plan.holding_purchase:
+        text += " " + _holding_purchase_words(plan.holding_purchase)
+    if plan.normal:
+        text += " " + NORMAL_WORDS
+    return Result(text, {"name": name})
 
 
 def read_set_change_tax_rate(ctx: Ctx, inp: ChangeTaxRate) -> list[tuple[str, str]]:
     plan = _plan_change(ctx, inp)
-    out = [("company", ctx.company_id), *(("tax_rate", v["id"]) for v in plan.versions)]
+    out = [("company", ctx.company_id), *(("tax_rate", v["id"]) for v in plan.versions),
+           *(("tax_rate", v["id"]) for v in (plan.other or ([plan.kept] if plan.kept else [])))]
     table = lt.tax_line
     ids = ctx.conn.execute(select(table.c.id).where(
         table.c.company_id == ctx.company_id,
@@ -381,17 +481,30 @@ def run_list_tax_rates(ctx: Ctx, inp: ListTaxRates) -> Result:
         return Result("Tax rates: none.", {"rows": []})
     numbers = dict(ctx.conn.execute(select(m.account.c.id, m.account.c.number).where(
         m.account.c.company_id == ctx.company_id)).all())
+    from . import item_tax
+    held = item_tax.holders(ctx)
     rows, bits = [], []
     for r in latest:
         number = numbers[r["liability_account_id"]]
+        holding = len({i for i in held.get(r["name"].casefold(), set()) if i is not None})
+        normal = None in held.get(r["name"].casefold(), set())
         rows.append({"name": r["name"], "rate": r["rate"] if r["type"] == "percent" else r["fixed_amount"],
                      "kind": r["kind"], "account": number, "active": r["active"],
-                     "checked": r["source"] or "not checked"})
-        bits.append(f"{r['name']} {_shown_rate(r['type'], r['rate'], r['fixed_amount'])} ({r['kind']}, {number})")
+                     "checked": r["source"] or "not checked", "items": holding, "normal": normal})
+        more = ""
+        if holding:
+            more += f", held by {holding} {'item' if holding == 1 else 'items'}"
+        if normal:
+            more += ", the normal tax of the books"
+        bits.append(f"{r['name']} {_shown_rate(r['type'], r['rate'], r['fixed_amount'])} "
+                    f"({r['kind']}, {number}{more})")
     return Result("Tax rates: " + "; ".join(bits) + ".", {"rows": rows})
 
 
 # ---------- set_customer_tax_exempt ----------
+
+EXEMPT_WORDS = ("All later invoices to this customer have no tax, until you clear it. "
+                "For one job, send no_tax on that invoice.")
 
 class SetCustomerTaxExempt(Input):
     customer: str = Field(min_length=1, max_length=200, description="The customer name as the owner said it.")
@@ -407,6 +520,8 @@ def preview_set_customer_tax_exempt(ctx: Ctx, inp: SetCustomerTaxExempt) -> Prev
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, cust))
     sh.line("Exempt", "exempt" if inp.exempt else "not exempt")
+    if inp.exempt:
+        sh.warning(EXEMPT_WORDS)
     sh.book("Nothing posts to the books.")
     sh.title("Set a customer's tax exemption")
     return Preview(sh.card(), state_token("exempt", cust["id"], inp.exempt))

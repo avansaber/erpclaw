@@ -215,6 +215,7 @@ def test_stored_lines_keep_the_stored_rows(books, documents, monkeypatch):
     ])
     credit_rows = _check_rows(books, credit, [
         (1, "Local", "base", "-28.00", "-28.00"), (1, "Local", "tax", "-28.00", "-3.50"),
+        (1, "Zero", "base", "-28.00", "-28.00"), (1, "Zero", "tax", "-28.00", "0.00"),
     ])
     plain = books.play("record_bill", supplier=SUPPLIER, submit=False,
                        lines=[{"account": "Electricity", "amount": "9.00"}])

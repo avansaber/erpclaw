@@ -34,7 +34,7 @@ def test_submitted_bill_with_one_expense_line(engine):
     assert found["state"] == "submitted"
     assert found["currency"] == "USD"
     assert found["lines"] == [{"account": _account_id(engine, cid, "6010"), "number": "6010",
-                               "name": "Freight In", "amount": "60.00"}]
+                               "name": "Freight In", "amount": "60.00", "books_amount": "60.00"}]
 
 
 def test_draft_bill_answers_with_its_state(engine):

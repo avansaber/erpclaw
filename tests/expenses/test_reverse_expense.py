@@ -80,7 +80,7 @@ def test_the_card_shows_the_mirror_dated_today_by_default(books):
     assert rows["Amount"] == "120.00 USD"
     assert rows["Dated"] == "10 Nov 2026"
     assert rows["Reversal date"] == "17 Nov 2026"
-    assert "goes back to unmatched" in rows["Bank line"]
+    assert "A closed statement stays closed" in rows["Bank line"]
     books_text = [b["text"] for b in card["books"]]
     assert books_text[:2] == ["6100 Rent: credit 120.00 USD", "1100 Bank: debit 120.00 USD"]
     assert [f["field"] for f in card["filled_in"]] == ["date"]

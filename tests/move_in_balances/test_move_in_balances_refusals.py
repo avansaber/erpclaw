@@ -53,12 +53,13 @@ def test_trading_rows_refuse_without_the_tick(books):
     assert stored_batches(books) == []
 
 
-def test_unknown_account_names_the_total_row(books):
+def test_unknown_account_names_both_ways_on(books):
     hold(books, "total.csv", "Account,Debit,Credit\n1100,100.00,\nTOTAL,,100.00\n")
     exc = _refused(books, _args("total.csv", FULL_MAP))
     assert exc.code == "import_row"
     assert str(exc) == ("Row 3: TOTAL is not an account of these books. "
-                        "A total row of an export is not an account: take it out of the file.")
+                        "If it is an account of yours, add it first. "
+                        "If it is a total row, take it out of the file.")
 
 
 def test_group_account_must_be_split(books):

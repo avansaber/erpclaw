@@ -349,6 +349,16 @@ def test_the_cancel_card_of_a_made_bill_names_its_maker_and_asks_it(books):
     assert reversal and _bill(books, out["number"])["status"] == "cancelled"
 
 
+def test_an_old_number_of_a_cancelled_opening_bill_is_free_again(books):
+    out, = _make(books, _opening(books, INITECH, "860.00", B771))
+    card = _cancel_card(books, out["number"])
+    assert approvals.approve(books, card.approval_id, card.digest).status == "committed"
+    again, = _make(books, _opening(books, INITECH, "680.00", B771))
+    assert again["number"] != out["number"]
+    assert (_bill(books, out["number"])["status"], _bill(books, again["number"])["old_number"]) == (
+        "cancelled", "B-771")
+
+
 def test_a_maker_that_says_no_refuses_the_cancel(books):
     out, = _make(books, _opening(books, INITECH, "860.00", B771))
     maker.ANSWER.update(allow=False, text="Undo the move-in batch first.")

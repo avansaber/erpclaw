@@ -11,6 +11,9 @@ It brings opening stock and opening balances from files.
 You drop a customer file in the chat.
 You ask to import it and say which column is which.
 You check the move, then sign it off.
+When old invoices or old bills were open at the start, the sign-off also asks whether your earlier books counted money on the day it came in or went out (the cash basis).
+You say yes, no, or I do not know.
+When the opening balance owes wages on an account of your payroll map, it also asks for the cost account of those wages.
 
 ## What you ask the chat
 
@@ -18,11 +21,14 @@ You check the move, then sign it off.
 - "Import the open invoices from this file."
 - "Show the move-in status."
 - "Prove the move ties."
+- "Sign off the move. Our earlier books were on the cash basis: old invoices count on Rent income, old bills on Repairs."
+- "Say that our earlier books were not on the cash basis."
 
 ## What the card shows
 
 Each file has one card.
 The card shows what the file will add or post.
+On an open order, open purchase order or opening position card, a name that is not the name in your books is shown as read: "You said Smith. In the books: Smith & Sons."
 Nothing is saved until you click Yes, go ahead.
 Read it. Click Yes, go ahead only if it is right.
 
@@ -41,5 +47,7 @@ Enter that order by hand.
 Income and expense rows in a balances file are refused,
 unless the card puts them into opening balance equity.
 Proving the move reads only. It changes nothing.
+An old invoice from the move that you cancel keeps its old number.
+Give the right one another old number, such as 1043-B.
 
 This app is on when books start.

@@ -18,7 +18,7 @@ from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.core_contracts import NOTHING_POSTED, say
 from erpclaw_core.declarations import AreaDecl, ToolPlace
-from erpclaw_core.masters import match, normalise_name
+from erpclaw_core.masters import match_noted, normalise_name
 from erpclaw_core.money import quantize
 
 from . import service as s
@@ -65,7 +65,7 @@ def _resolve_account(ctx: Ctx, said: str | None) -> dict | None:
     for row in rows:
         if row["number"] == text:
             return row
-    return match(_stock_accounts(ctx), text, "account")
+    return match_noted(ctx, _stock_accounts(ctx), text, "account")
 
 
 # --- add_warehouse -----------------------------------------------------
@@ -154,7 +154,7 @@ class ChangeWarehouse(Input):
 def _change_plan(ctx: Ctx, inp: ChangeWarehouse) -> tuple[dict, str | None, bool, dict | None]:
     """The warehouse row, the new name (None when unchanged), whether the
     default moves to it, and the old default (None when none or unchanged)."""
-    row = match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    row = match_noted(ctx, s.warehouses(ctx), inp.warehouse, "warehouse")
     new_name = None
     if inp.name is not None:
         cleaned = warehouse_name(inp.name)

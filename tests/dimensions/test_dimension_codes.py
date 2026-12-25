@@ -266,9 +266,10 @@ def test_posting_with_coded_tags_changes_no_posting(books):
                                               ("4100", "credit", "500.00")]
     grouped = door.act(eng, "list_tagged_lines", {"group_by": "kind"}, owner)
     assert grouped["kind"] == "read", grouped
-    assert grouped["data"]["groups"] == [{"value": "Sales", "debit": "500.00", "credit": "500.00"}]
-    assert grouped["text"] == ("Tagged lines: 2. By tag value:\n  Sales: debit 500.00\n"
-                               "  Total debit: 500.00")
+    assert grouped["data"]["groups"] == [{"value": "Sales", "debit": "0.00", "credit": "500.00", "net": "-500.00"}]
+    assert grouped["text"] == ("Tagged lines: 2. By tag value:\n  Sales: -500.00\n"
+                               "  Lines on other accounts: 500.00, not in the total\n"
+                               "  Total: -500.00, debits less credits")
 
 
 def test_a_tag_is_named_by_its_name_never_its_code(books):

@@ -5,7 +5,7 @@ Staged lines come only from the fetch, answering with replies written here in th
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import select
 
@@ -117,6 +117,33 @@ def statements(engine) -> dict:
 
     with engine.connect() as conn:
         return {row["name"]: dict(row) for row in conn.execute(select(t.statement)).mappings()}
+
+
+def close_statement(engine, statement: str) -> None:
+    """Book each line of the statement by a transfer with cash, then close it on the bank's balance: a statement
+    closes only when no bank line up to its day is open."""
+    from erpclaw_bank import tables as t
+    from erpclaw_core import models as m
+
+    with engine.connect() as conn:
+        has_cash = conn.execute(select(m.account.c.id).where(m.account.c.number == "1110")).first() is not None
+        sid = conn.execute(select(t.statement.c.id).where(t.statement.c.name == statement)).scalar_one()
+        lines = conn.execute(select(t.statement_line.c.line_date, t.statement_line.c.amount).where(
+            t.statement_line.c.statement_id == sid)).all()
+    if not has_cash:
+        approve(engine, propose(engine, "add_cash_account", {}))
+    for line_date, amount in lines:
+        source, destination = ("1110", "1100") if amount > 0 else ("1100", "1110")
+        approve(engine, propose(engine, "record_transfer", {
+            "source": source, "destination": destination, "amount": format(abs(amount), "f"),
+            "date": line_date.isoformat()}))
+    with engine.connect() as conn:
+        bank = conn.execute(select(t.statement_line.c.amount).join(
+            t.statement, t.statement.c.id == t.statement_line.c.statement_id).where(
+            t.statement_line.c.line_date <= date.fromisoformat(TODAY))).scalars().all()
+    approve(engine, propose(engine, "reconcile_account", {
+        "account": "1100", "statement": statement, "statement_date": TODAY,
+        "closing_balance": format(sum(bank), "f")}))
 
 
 def card_lines(card) -> dict:

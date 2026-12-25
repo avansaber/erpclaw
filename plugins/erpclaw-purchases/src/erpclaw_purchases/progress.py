@@ -16,7 +16,8 @@ from sqlalchemy import select
 from erpclaw_core import ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
+from erpclaw_core.plugins import call_service
+from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
 
 from . import order_tables as ot
 from .tables import purchase_bill, purchase_bill_line
@@ -167,6 +168,33 @@ def _items_by_id(ctx: Ctx, ids) -> dict[str, dict]:
         m.item.c.company_id == ctx.company_id, m.item.c.id.in_(ids))).mappings()}
 
 
+def _tax_shares(ctx: Ctx, picked: list[dict], doc_key: str, voucher: str) -> dict[str, Decimal]:
+    """The tax on top that each picked line of a bill or a supplier credit carries, from the stored tax rows of its
+    own line (a tax in the price is inside the line's amount and adds nothing). A credit stores its rows below zero,
+    so they are turned round to count with the line's amount. When the Tax app is not loaded at all no document
+    holds tax, and nothing is added."""
+    out: dict[str, Decimal] = {}
+    ids = sorted({row[doc_key] for row in picked})
+    if not ids:
+        return out
+    try:
+        rows = call_service(ctx, "purchases", "tax.stored_lines_batch", {"vouchers": [
+            {"voucher_type": voucher, "voucher_id": i} for i in ids]})["rows"]
+    except Refusal:
+        return out
+    sign = -1 if voucher != "supplier_bill" else 1
+    held: dict[tuple[str, int], Decimal] = {}
+    for row in rows:
+        if row["kind"] == "tax" and not row["price_included"] and row["voucher_type"] == voucher:
+            key = (row["voucher_id"], row["line_no"])
+            held[key] = held.get(key, ZERO) + sign * to_decimal(row["amount"])
+    for row in picked:
+        tax = held.get((row[doc_key], row["line_no"]), ZERO)
+        if tax != 0:
+            out[row["id"]] = tax
+    return out
+
+
 def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
     """Each line's progress from the rows only, in line order: ordered,
     received (accepted on receipts not cancelled, less returned), rejected,
@@ -208,9 +236,12 @@ def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
         credits = [dict(r) for r in ctx.conn.execute(select(ot.supplier_credit_line).where(
             ot.supplier_credit_line.c.company_id == ctx.company_id,
             ot.supplier_credit_line.c.bill_line_id.in_(bline_ids))).mappings()]
+    bill_tax = _tax_shares(ctx, blines, "bill_id", "supplier_bill") if blines else {}
+    credit_tax = (_tax_shares(ctx, credits, "credit_id", "supplier_credit")
+                  if credits else {})
     by_order_line: dict[str, dict] = {ln["id"]: {
         "accepted": ZERO, "rejected": ZERO, "returned": ZERO, "receipt_value": ZERO, "return_value": ZERO,
-        "billed_qty": ZERO, "billed_value": ZERO, "cleared": ZERO,
+        "billed_qty": ZERO, "billed_value": ZERO, "cleared": ZERO, "billed_tax": ZERO, "credited_tax": ZERO,
         "credited_qty": ZERO, "credited_value": ZERO, "clearing": ZERO} for ln in lines}
     rline_order = {r["id"]: r["order_line_id"] for r in rlines}
     for r in rlines:
@@ -229,6 +260,7 @@ def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
         slot = by_order_line[b["order_line_id"]]
         slot["billed_qty"] += to_decimal(b["quantity"])
         slot["billed_value"] += to_decimal(b["amount"])
+        slot["billed_tax"] += bill_tax.get(b["id"], ZERO)
         if b["cleared"] is not None:
             slot["cleared"] += to_decimal(b["cleared"])
     for c in credits:
@@ -237,6 +269,7 @@ def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
             continue
         slot["credited_qty"] += to_decimal(c["quantity"])
         slot["credited_value"] += to_decimal(c["amount"])
+        slot["credited_tax"] += credit_tax.get(c["id"], ZERO)
         if c["clearing"] is not None:
             slot["clearing"] += to_decimal(c["clearing"])
     if line_ids:
@@ -263,17 +296,21 @@ def line_progress(ctx: Ctx, order_id: str) -> list[dict]:
             "to_bill": (received - billed) if stock else (ordered - billed),
             "received_value": received_value, "billed_value": slot["billed_value"],
             "credited_value": slot["credited_value"], "cleared": cleared,
+            "billed_tax": slot["billed_tax"], "credited_tax": slot["credited_tax"],
             "rest": received_value - cleared if stock else ZERO})
     return out
 
 
 def order_figures(ctx: Ctx, order: dict) -> dict:
     """The order's summed progress, its total, and its open value: total less
-    billed value plus credited value. Pure figures: the status plays no part."""
+    billed value plus credited value, each with the tax it carries, as the total does. Pure figures: the status
+    plays no part."""
     entries = line_progress(ctx, order["id"])
     total = to_decimal(order["total"])
     billed_value = sum((e["billed_value"] for e in entries), ZERO)
     credited_value = sum((e["credited_value"] for e in entries), ZERO)
+    billed_tax = sum((e["billed_tax"] for e in entries), ZERO)
+    credited_tax = sum((e["credited_tax"] for e in entries), ZERO)
     return {
         "ordered": sum((e["ordered"] for e in entries), ZERO),
         "received": sum((e["received"] for e in entries), ZERO),
@@ -289,7 +326,7 @@ def order_figures(ctx: Ctx, order: dict) -> dict:
         "cleared": sum((e["cleared"] for e in entries), ZERO),
         "rest": sum((e["rest"] for e in entries), ZERO),
         "total": total,
-        "open_value": total - billed_value + credited_value}
+        "open_value": total - (billed_value + billed_tax) + (credited_value + credited_tax)}
 
 
 def _status_from(ctx: Ctx, order: dict) -> str:

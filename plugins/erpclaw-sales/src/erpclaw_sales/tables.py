@@ -114,8 +114,7 @@ invoice = Table(
         ("ck_sales_invoice_paid_owes_nothing", "status <> 'paid' OR outstanding::numeric = 0"),
         ("ck_sales_invoice_partly_paid_between",
          "status <> 'partly_paid' OR (outstanding::numeric > 0 AND outstanding::numeric < total::numeric)"),
-        ("ck_sales_invoice_submitted_owes",
-         "status <> 'submitted' OR (outstanding::numeric > 0 AND outstanding::numeric <= total::numeric)"),
+        ("ck_sales_invoice_submitted_owes", "status <> 'submitted' OR outstanding::numeric > 0"),
         ("ck_sales_invoice_credited_owes_nothing", "status <> 'credited' OR outstanding::numeric = 0"),
         ("ck_sales_invoice_written_off_owes_nothing", "status <> 'written_off' OR outstanding::numeric = 0"),
         ("ck_sales_invoice_cancelled_owes_nothing", "status <> 'cancelled' OR outstanding::numeric = 0"))],
@@ -130,6 +129,9 @@ def _deduction_or(plain: str, below_zero: str) -> str:
 LINE_RATE_CHECK = _deduction_or(
     rate_check("rate"), "rate ~ '^-(0|[1-9][0-9]*)(\\.[0-9]{1,4})?$' AND rate ~ '[1-9]'")
 LINE_AMOUNT_SIGN_CHECK = _deduction_or(_sign("amount", "positive"), "amount ~ '^-' AND amount ~ '[1-9]'")
+# a credit line keeps its amount at zero or above, except the mirror of a deduction line, which is below zero
+CREDIT_LINE_RATE_CHECK = LINE_RATE_CHECK
+CREDIT_LINE_AMOUNT_SIGN_CHECK = _deduction_or(_sign("amount", "not_negative"), "amount ~ '^-' AND amount ~ '[1-9]'")
 
 invoice_line = Table(
     "sales_invoice_line", metadata,
@@ -299,6 +301,8 @@ order_line = Table(
     Column("amount", MoneyText, nullable=False),
     Column("revision", Integer, nullable=False, server_default="1"),
     Column("delivered_before_move", Qty, nullable=False, server_default="0"),
+    # whether the customer's price list gave the rate: "yes", "no", or empty on a line made before the mark (sales_0025)
+    Column("listed", String(3), nullable=True),
     ForeignKeyConstraint(["company_id", "order_id", "currency"],
                          ["sales_order.company_id", "sales_order.id", "sales_order.currency"],
                          name="fk_sales_order_line_order"),
@@ -308,6 +312,7 @@ order_line = Table(
     CheckConstraint(rate_check("quantity"), name="ck_sales_order_line_quantity"),
     CheckConstraint(rate_check("rate"), name="ck_sales_order_line_rate"),
     CheckConstraint("revision >= 1", name="ck_sales_order_line_revision"),
+    CheckConstraint("listed IS NULL OR listed IN ('yes', 'no')", name="ck_sales_order_line_listed"),
     CheckConstraint(_qty0_check("delivered_before_move"), name="ck_sales_order_line_pre_move_shape"),
     CheckConstraint(_sign("delivered_before_move", "not_negative"),
                     name="ck_sales_order_line_pre_move_sign"),
@@ -388,21 +393,32 @@ credit_note_line = Table(
     Column("currency", String(3), nullable=False),
     Column("line_no", Integer, nullable=False),
     Column("invoice_line_id", String(36), nullable=False),
-    Column("item_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=True),  # none on a line that goes back by amount to its own account
     Column("quantity", Qty, nullable=False),
     Column("rate", Money, nullable=False),
     Column("amount", MoneyText, nullable=False),
+    Column("account_id", String(36), nullable=True),  # a line with no item goes back to this account (sales_0024)
+    Column("note", Text, nullable=True),  # a line with no item carries its text here (sales_0024)
+    # the mirror of a deduction line: names the deposit invoice it puts back; its rate and amount are below zero
+    Column("deposit_invoice_id", String(36), nullable=True),
     ForeignKeyConstraint(["company_id", "credit_note_id", "currency"],
                          ["sales_credit_note.company_id", "sales_credit_note.id", "sales_credit_note.currency"],
                          name="fk_sales_credit_note_line_note"),
     _line_key("sales_credit_note_line", "invoice_line_id", "sales_invoice_line"),
     ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"],
                          name="fk_sales_credit_note_line_item"),
+    ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
+                         name="fk_sales_credit_note_line_account"),
+    ForeignKeyConstraint(["company_id", "deposit_invoice_id"], ["sales_invoice.company_id", "sales_invoice.id"],
+                         name="fk_sales_credit_note_line_deposit_invoice"),
     UniqueConstraint("company_id", "id", name="uq_sales_credit_note_line_company_id"),
     UniqueConstraint("credit_note_id", "line_no", name="uq_sales_credit_note_line_no"),
     CheckConstraint(rate_check("quantity"), name="ck_sales_credit_note_line_quantity"),
-    CheckConstraint(rate_check("rate"), name="ck_sales_credit_note_line_rate"),
-    *_amount("sales_credit_note_line", "amount", "not_negative"),
+    CheckConstraint(CREDIT_LINE_RATE_CHECK, name="ck_sales_credit_note_line_rate"),
+    CheckConstraint(scale_check("amount", "currency"), name="ck_sales_credit_note_line_amount_scale"),
+    CheckConstraint(CREDIT_LINE_AMOUNT_SIGN_CHECK, name="ck_sales_credit_note_line_amount_sign"),
+    CheckConstraint("item_id IS NOT NULL OR account_id IS NOT NULL",
+                    name="ck_sales_credit_note_line_item_or_account"),
 )
 
 credit_note_return = Table(  # each part of a credit line's stock, against the issue it came from, at that cost
@@ -624,14 +640,18 @@ refund_allocation = Table(
     Column("payment_id", String(36), nullable=False),
     Column("currency", String(3), nullable=False),
     Column("amount", MoneyText, nullable=False),
+    Column("invoice_id", String(36), nullable=True),  # the invoice this part stands on; none = from money ahead
     ForeignKeyConstraint(["company_id", "refund_id", "currency"],
                          ["sales_refund.company_id", "sales_refund.id", "sales_refund.currency"],
                          name="fk_sales_refund_allocation_refund"),
     ForeignKeyConstraint(["company_id", "payment_id", "currency"],
                          ["sales_payment.company_id", "sales_payment.id", "sales_payment.currency"],
                          name="fk_sales_refund_allocation_payment"),
+    ForeignKeyConstraint(["company_id", "invoice_id"], ["sales_invoice.company_id", "sales_invoice.id"],
+                         name="fk_sales_refund_allocation_invoice"),
     UniqueConstraint("company_id", "id", name="uq_sales_refund_allocation_company_id"),
-    UniqueConstraint("refund_id", "payment_id", name="uq_sales_refund_allocation_item"),
+    UniqueConstraint("refund_id", "payment_id", "invoice_id", name="uq_sales_refund_allocation_item",
+                     postgresql_nulls_not_distinct=True),
     *_amount("sales_refund_allocation", "amount", "positive"),
     info={"owner": "sales", "runtime": APPEND},
 )

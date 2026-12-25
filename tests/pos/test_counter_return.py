@@ -20,12 +20,14 @@ def test_same_day_return_refunds_once_in_cash(engine, goods):
     c = Counter(engine).start(with_goods=goods)
     item = "Mug" if goods else "Gift Wrap"
     sale = c.approve(c.sale(lines=[dict(item=item, quantity="3", rate="10")]))["data"]
-    from erpclaw_pos.migrations.versions import pos_0002_returns as returns
+    from erpclaw_pos.migrations.versions import pos_0002_returns as returns, pos_0003_return_session as paying
     if not goods:
         # Upgrade an existing tender, including its original payment.
         with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+            paying.downgrade()
             returns.downgrade()
             returns.upgrade()
+            paying.upgrade()
     fields = dict(sale=sale["number"], items=[dict(item=item, quantity="1")], tender="cash")
     first_card = c.act("return_counter_sale", **fields)
     assert "no payment or refund is recorded" not in json.dumps(first_card)
@@ -52,7 +54,7 @@ def test_same_day_return_refunds_once_in_cash(engine, goods):
             assert balances["Shop Front"][0] == 18 and balances["Main"][0] == 5
     assert c.act("return_counter_sale", **(fields | {"items": [dict(item=item, quantity="3")]}))["code"] == "over_credit"
     second = c.play("return_counter_sale", **fields)
-    assert second["payment"] == first["new_payment"]
+    assert second["payment"] == first["payment"]  # the money goes back on the invoice: the payment stays
     assert c.read("get_counter_receipt", sale=first["receipt"])["pdf_url"].endswith(f"/{first['receipt']}.pdf")
     with engine.connect() as conn:
         count = conn.scalar(select(func.count()).select_from(models.posting))
@@ -67,7 +69,9 @@ def test_same_day_return_refunds_once_in_cash(engine, goods):
     close = c.play("close_till_session", session=c.session, counted_cash="110.80")
     assert (close["cash_refunds"], close["expected"]) == ("21.60", "110.80")
     assert door.approve(engine, pending["card_id"], pending["digest"], c.owner)["kind"] != "posted"
-    assert c.act("return_counter_sale", **fields)["code"] == "pos_return_session_closed"
+    # The session of the sale is closed and no other is open: the return has no drawer to leave from.
+    shut = c.act("return_counter_sale", **fields)
+    assert (shut["code"], shut["text"]) == ("pos_no_session", "Open a till session first.")
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(models.posting)) == count
 
@@ -252,7 +256,8 @@ def test_untaxed_return_receipt_carries_no_tax_row(engine):
 
 
 def test_full_cash_return_leaves_no_standing_payment(engine):
-    """Returning a sale in full reverses its only payment, credits the invoice and leaves no tender to reuse."""
+    """Returning a sale in full gives the money back on the invoice and credits it: the payment stays, and
+    nothing is left to return."""
     from erpclaw_pos import tables as pt
     from erpclaw_sales import tables as st
 
@@ -262,28 +267,28 @@ def test_full_cash_return_leaves_no_standing_payment(engine):
     assert "no payment or refund is recorded" not in json.dumps(card)
     first = c.approve(card)["data"]
     assert (first["refund"], first["payout"]) == ("10.80", "10.80")
-    assert first["reversed"] == sale["tenders"][0]["payment"]
-    assert "new_payment" not in first and "refund_number" not in first
+    assert first["refund_number"].startswith("REF-") and first["payment"] == sale["tenders"][0]["payment"]
+    assert "new_payment" not in first and "reversed" not in first
     assert c.approve(card)["data"] == first
     with engine.connect() as conn:
-        assert conn.scalar(select(pt.tender.c.standing_payment)) is None
-        inv = conn.execute(select(st.invoice.c.status, st.invoice.c.outstanding).where(
+        assert conn.scalar(select(pt.tender.c.standing_payment)) == first["payment"]
+        inv = conn.execute(select(st.invoice.c.number, st.invoice.c.status, st.invoice.c.outstanding).where(
             st.invoice.c.id == sale["invoice_id"])).one()
         assert (inv.status, str(inv.outstanding)) == ("credited", "0.00")
         receipt = resolve(company_ctx(conn), first["receipt"])
         assert receipt.title == "Return"
-        assert first["reversed"] in receipt.model_dump_json()
+        assert first["refund_number"] in receipt.model_dump_json()
         assert "no payment or refund is recorded" not in receipt.model_dump_json()
         count = conn.scalar(select(func.count()).select_from(models.posting))
     again = c.act("return_counter_sale", sale=sale["number"], everything=True, tender="cash")
-    assert again["code"] == "pos_refund_over_tender"
-    assert again["text"] == "There is no cash payment left to refund on this sale."
+    assert (again["code"], again["text"]) == (
+        "nothing_to_credit", f"Everything on {inv.number} has already been credited.")
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(models.posting)) == count
 
 
-def test_return_of_yesterdays_sale_refused(engine):
-    """A sale from an earlier books date is not returned at the till, even in an open session."""
+def test_return_of_yesterdays_sale_goes_back_in_the_open_session(engine):
+    """A sale from an earlier books date is returned at the till: the money leaves the open session."""
     from erpclaw_pos import tables as pt
 
     c = Counter(engine).start()
@@ -291,11 +296,10 @@ def test_return_of_yesterdays_sale_refused(engine):
     yesterday = date.fromisoformat(sale["date"]) - timedelta(days=1)
     with engine.begin() as conn:
         conn.execute(pt.sale.update().where(pt.sale.c.number == sale["number"]).values(date=yesterday))
-        count = conn.scalar(select(func.count()).select_from(models.posting))
-    out = c.act("return_counter_sale", sale=sale["number"], everything=True, tender="cash")
-    assert out["code"] == "pos_return_date"
-    with engine.connect() as conn:
-        assert conn.scalar(select(func.count()).select_from(models.posting)) == count
+    returned = c.play("return_counter_sale", sale=sale["number"], everything=True, tender="cash")
+    assert (returned["refund"], returned["payout"]) == ("10.80", "10.80")
+    close = c.play("close_till_session", session=c.session, counted_cash="100.00")
+    assert (close["cash_sales"], close["cash_refunds"], close["expected"]) == ("10.80", "10.80", "100.00")
 
 
 def test_receipt_unknown_numbers_keep_the_sale_refusal(engine):

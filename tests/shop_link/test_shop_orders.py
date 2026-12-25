@@ -1,5 +1,6 @@
 """Online shop cards on the demo books, using replies from the shop host."""
 import asyncio
+import json
 from datetime import date
 from decimal import Decimal
 
@@ -299,12 +300,13 @@ def test_a_refund_once(shop, tmp_path):
     assert "10.26" in str(card["rows"])
     approve(shop, card)
     after = counts(shop)
-    # Sales takes part of a payment back by reversing it and recording what stays paid as a new one.
+    # The refund stands on the invoice: the payment stays, and a credit note and a refund are added.
     added = tuple(a - b for a, b in zip(after, before))
-    assert (added[1], added[2], added[4]) == (1, 1, 1)
+    assert (added[1], added[2], added[3], added[4]) == (0, 1, 1, 1)
     clearing = act(shop, "list_transactions", account="1250")["data"]
     assert clearing["closing"] == "10.26"
-    assert [r["credit"] for r in clearing["rows"] if r["credit"] != "0.00"] == ["20.52"]
+    # The payment of 20.52 stays; the refund takes 10.26 out of clearing.
+    assert [r["credit"] for r in clearing["rows"] if r["credit"] != "0.00"] == ["10.26"]
     assert fetch(shop, tmp_path, [order], n=2)["staged"] == 0
     approve(shop, card)
     assert act(shop, "post_shop_refunds", shop_id="81")["code"] == "nothing_to_post"
@@ -482,20 +484,199 @@ def test_another_shop_host_drops_the_waiting_refunds(shop, tmp_path):
     assert (fetched["kind"], fetched["data"]) == ("read", {"staged": 0}), fetched
 
 
-def test_a_refund_of_an_order_with_shipping_is_held(shop, tmp_path):
+def give_back(shop, tmp_path, identifier, amount, *, postage=None, quantity=-1, goods=None, extra=None, staged=1):
+    """A refund of mugs of the order with a coupon and shipping, as the shop would answer it. With `postage`
+    the reply names a shipping line, as the shop's own figures: its net and its tax. `goods` gives the net and
+    the tax of the mug line when the shop says other figures, `extra` more fields of the reply."""
+    net, tax = goods or (format(Decimal(8.5) * -quantity, ".2f"), format(Decimal("0.68") * -quantity, ".2f"))
+    reply = {"id": identifier, "date_created_gmt": "2026-11-15T13:00:00", "amount": amount,
+             "line_items": [{"sku": "MUG", "quantity": quantity, "total": "-" + net, "total_tax": "-" + tax}]
+             if quantity else []}
+    if postage:
+        reply["shipping_lines"] = [{"total": "-" + postage[0], "total_tax": "-" + postage[1]}]
+    reply.update(extra or {})
+    write_reply(tmp_path, HOST, "GET", ORDERS + f"/71/refunds/{identifier}", reply)
+    result = act(shop, "fetch_shop_orders")
+    assert result["kind"] == "read" and result["data"]["staged"] == staged, result
+
+
+def order_with_coupon_and_shipping(shop, tmp_path, *refund_ids):
     order, = recorded()
-    order["refunds"] = [{"id": 81}]
+    order["refunds"] = [{"id": identifier} for identifier in refund_ids]
     fetch(shop, tmp_path, [order])
-    fetch_refund(shop, tmp_path, 81)
+
+
+def closing(shop, number):
+    return act(shop, "list_transactions", account=number)["data"]["closing"]
+
+
+def test_an_order_with_a_coupon_keeps_the_postage_the_shop_says(shop, tmp_path):
+    """After a coupon the lines carry the price after it, the document has no discount and the postage is 5.00."""
+    from erpclaw_sales import tables as sales
+
+    sales_before = Decimal(closing(shop, "4100"))
+    fetch(shop, tmp_path, recorded())
+    approve(shop, act(shop, "post_shop_orders"))
+    with shop.connect() as conn:
+        invoice = conn.execute(select(sales.invoice).where(sales.invoice.c.outside_order_id == "shop:71")).mappings().one()
+        lines = conn.execute(select(sales.invoice_line).where(
+            sales.invoice_line.c.invoice_id == invoice["id"]).order_by(sales.invoice_line.c.line_no)).mappings().all()
+    assert invoice["total"] == Decimal("23.76") and not Decimal(invoice["discount_amount"] or 0)
+    assert [(Decimal(line["amount"]), Decimal(line["rate"])) for line in lines][:2] == [
+        (Decimal("17.00"), Decimal("8.50")), (Decimal("5.00"), Decimal("5.00"))]
+    # Income has a credit balance, so it reads below zero.
+    assert closing(shop, "4300") == "-5.00" and Decimal(closing(shop, "4100")) == sales_before - Decimal("17.00")
+
+
+def test_a_refund_with_a_postage_line_gives_back_the_postage_the_shop_names(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 83)
+    give_back(shop, tmp_path, 83, "14.58", postage=("5.00", "0.40"))
+    sales_before = Decimal(closing(shop, "4100"))
+    approve(shop, act(shop, "post_shop_orders"))
+    before = counts(shop)
+    card = act(shop, "post_shop_refunds")
+    assert "14.58" in str(card["rows"]) and "Shipping" in str(card["rows"]), card["rows"]
+    approve(shop, card)
+    added = tuple(a - b for a, b in zip(counts(shop), before))
+    assert (added[1], added[2], added[3]) == (0, 1, 1)
+    assert by_id(shop)["83"]["state"] == "posted"
+    assert closing(shop, "4300") == "0.00" and Decimal(closing(shop, "4100")) == sales_before - Decimal("8.50")
+    assert closing(shop, "1250") == "9.18"
+
+
+def test_a_refund_without_a_postage_line_gives_back_the_rest_when_it_is_all_the_postage_that_is_left(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 84)
+    give_back(shop, tmp_path, 84, "14.58")
+    approve(shop, act(shop, "post_shop_orders"))
+    approve(shop, act(shop, "post_shop_refunds"))
+    assert by_id(shop)["84"]["state"] == "posted"
+    assert closing(shop, "4300") == "0.00" and closing(shop, "1250") == "9.18"
+
+
+def test_a_refund_with_a_wrong_rest_is_held_with_both_figures(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 85)
+    give_back(shop, tmp_path, 85, "12.00")
     approve(shop, act(shop, "post_shop_orders"))
     before = counts(shop)
     approve(shop, act(shop, "post_shop_refunds"))
-    held = by_id(shop)["81"]
-    assert (held["state"], held["reason"], held["message"]) == (
-        "held", "shop_refund_shipping", "This order has shipping. Record this refund by hand.")
+    held = by_id(shop)["85"]
+    assert (held["state"], held["reason"]) == ("held", "shop_total_differs")
+    assert held["message"] == ("Shop refund 12.00, books credit 9.18. The rest, 2.82, is not all of the postage "
+                               "that is left (5.40).")
+    assert counts(shop) == before
+    assert closing(shop, "4300") == "-5.00"
+
+
+def test_two_refunds_give_back_all_the_postage_once(shop, tmp_path):
+    """A refund of both mugs with its postage, after a refund of one mug alone: nothing is left on any account."""
+    order_with_coupon_and_shipping(shop, tmp_path, 86, 87)
+    give_back(shop, tmp_path, 86, "9.18")
+    give_back(shop, tmp_path, 87, "14.58", postage=("5.00", "0.40"))
+    sales_before = closing(shop, "4100")
+    approve(shop, act(shop, "post_shop_orders"))
+    approve(shop, act(shop, "post_shop_refunds", shop_id="86"))
+    approve(shop, act(shop, "post_shop_refunds", shop_id="87"))
+    assert [by_id(shop)[key]["state"] for key in ("86", "87")] == ["posted", "posted"]
+    assert (closing(shop, "4300"), closing(shop, "4100"), closing(shop, "1250")) == ("0.00", sales_before, "0.00")
+    # Nothing is left waiting.
+    assert act(shop, "post_shop_refunds")["code"] == "nothing_to_post"
+
+
+def test_a_refund_whose_goods_figure_covers_the_postage_is_held(shop, tmp_path):
+    """The shop gave back goods of 13.50 and no postage: the books would credit a mug and all the postage."""
+    order_with_coupon_and_shipping(shop, tmp_path, 90)
+    give_back(shop, tmp_path, 90, "14.58", goods=("13.50", "1.08"))
+    approve(shop, act(shop, "post_shop_orders"))
+    before = counts(shop)
+    approve(shop, act(shop, "post_shop_refunds"))
+    held = by_id(shop)["90"]
+    assert (held["state"], held["reason"]) == ("held", "shop_total_differs")
+    assert "goods: shop 13.50, books 8.50." in held["message"], held["message"]
+    assert counts(shop) == before and closing(shop, "4300") == "-5.00"
+
+
+def test_a_refund_whose_split_between_goods_tax_and_postage_tax_is_other_is_held(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 91)
+    give_back(shop, tmp_path, 91, "14.58", postage=("5.00", "0.50"), goods=("8.50", "0.58"))
+    approve(shop, act(shop, "post_shop_orders"))
+    before = counts(shop)
+    approve(shop, act(shop, "post_shop_refunds"))
+    held = by_id(shop)["91"]
+    assert (held["state"], held["reason"]) == ("held", "shop_total_differs")
+    assert held["message"] == ("Shop refund 14.58, books credit 14.58. goods tax: shop 0.58, books 0.68. "
+                               "postage tax: shop 0.50, books 0.40.")
+    assert counts(shop) == before
+
+
+def test_a_refund_with_a_rest_below_zero_says_only_the_two_figures(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 92)
+    give_back(shop, tmp_path, 92, "10.00", quantity=-2)
+    approve(shop, act(shop, "post_shop_orders"))
+    approve(shop, act(shop, "post_shop_refunds"))
+    held = by_id(shop)["92"]
+    assert held["reason"] == "shop_total_differs"
+    assert held["message"] == "Shop refund 10.00, books credit 18.36."
+
+
+def test_a_refund_that_gives_back_a_fee_is_held(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 93)
+    give_back(shop, tmp_path, 93, "10.18", extra={"fee_lines": [{"total": "-1.00", "total_tax": "0.00"}]})
+    approve(shop, act(shop, "post_shop_orders"))
+    before = counts(shop)
+    approve(shop, act(shop, "post_shop_refunds"))
+    held = by_id(shop)["93"]
+    assert (held["state"], held["reason"]) == ("held", "shop_refund_fee")
+    assert held["message"] == "This refund gives back a fee. Record it by hand."
+    assert counts(shop) == before
+
+
+def test_a_refund_with_a_shipping_line_that_is_no_object_is_set_aside_as_unread(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 94)
+    give_back(shop, tmp_path, 94, "9.18", extra={"shipping_lines": ["x"]}, staged=0)
+    assert not [row for row in rows(shop) if row["kind"] == "refund"]
+
+
+def test_a_refund_held_before_the_shop_figures_were_kept_posts(shop, tmp_path):
+    """A row held as a refund with shipping has no figures of the shop: the rest of the postage decides."""
+    from erpclaw_shop_link import tables as shop_tables
+
+    order_with_coupon_and_shipping(shop, tmp_path, 95)
+    give_back(shop, tmp_path, 95, "14.58")
+    approve(shop, act(shop, "post_shop_orders"))
+    with shop.begin() as conn:
+        row = conn.execute(select(shop_tables.refund).where(shop_tables.refund.c.shop_id == "95")).mappings().one()
+        details = json.loads(row["details"]) if isinstance(row["details"], str) else dict(row["details"])
+        details.pop("postage", None), details.pop("fees", None)
+        details["items"] = [{"sku": line["sku"], "quantity": line["quantity"]} for line in details["items"]]
+        conn.execute(shop_tables.refund.update().where(shop_tables.refund.c.id == row["id"]).values(
+            details=json.dumps(details) if isinstance(row["details"], str) else details,
+            state="held", reason="shop_refund_shipping", message="Held before."))
+    approve(shop, act(shop, "post_shop_refunds"))
+    assert by_id(shop)["95"]["state"] == "posted"
+    assert closing(shop, "4300") == "0.00"
+
+
+def test_a_refund_of_postage_only_with_a_shipping_line_posts(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 96)
+    give_back(shop, tmp_path, 96, "5.40", postage=("5.00", "0.40"), quantity=0)
+    approve(shop, act(shop, "post_shop_orders"))
+    approve(shop, act(shop, "post_shop_refunds"))
+    assert by_id(shop)["96"]["state"] == "posted"
+    assert closing(shop, "4300") == "0.00" and closing(shop, "1250") == "18.36"
+
+
+def test_a_refund_of_an_amount_only_stays_held(shop, tmp_path):
+    order_with_coupon_and_shipping(shop, tmp_path, 88)
+    give_back(shop, tmp_path, 88, "5.40", quantity=0)
+    approve(shop, act(shop, "post_shop_orders"))
+    before = counts(shop)
+    approve(shop, act(shop, "post_shop_refunds"))
+    held = by_id(shop)["88"]
+    assert (held["state"], held["reason"]) == ("held", "shop_refund_no_goods")
     assert counts(shop) == before
     card = act(shop, "set_up_shop", **SETUP)
-    assert "This app does not post a refund of an order with shipping. Record it yourself." in str(card["rows"])
+    assert ("A refund posts its goods and the postage the shop names. A refund of an amount only, or of a fee, "
+            "is not posted. Record it yourself.") in str(card["rows"])
 
 
 def test_a_refund_after_the_clearing_account_changed_is_held(shop, tmp_path):

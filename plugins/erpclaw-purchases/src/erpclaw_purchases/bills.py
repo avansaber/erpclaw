@@ -449,6 +449,7 @@ class BillPlan:
     goods_books: tuple = ()
     credit_takes: tuple = ()  # what the supplier's open credits give this bill, oldest first
     closings: tuple = ()  # the closing amounts of the order lines this bill brings to all billed
+    zero_by_tax: tuple = ()  # the taxes that come to 0.00: kept with their lines, shown, never posted
 
 
 def _check_expense(account: dict) -> None:
@@ -573,7 +574,8 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
     kinds = [bill_goods.line_kind(line) for line in inp.lines]
     said = inp.goods_received.strip() if isinstance(inp.goods_received, str) else None
     if said and "goods" in kinds:
-        raise Refusal("A bill that takes over a goods receipt takes no goods line.",
+        raise Refusal("A bill that takes over a goods receipt takes no goods line. Give each of its lines as an "
+                      "account and an amount, as the supplier's paper shows them.",
                       "bill_line_mixed", field="goods_received")
     receipt = _resolve_receipt(ctx, supplier, said, inp.submit) if said else None
     checked = []
@@ -727,7 +729,7 @@ def _compute_bill_tax(ctx: Ctx, request: BillRequest) -> dict | None:
     try:
         return call_service(ctx, "purchases", "tax.compute", {
             "customer_id": None, "document": "bill", "date": request.bill_date.isoformat(),
-            "currency": request.currency or ctx.currency,
+            "currency": request.currency or ctx.currency, "keep_zero": True,
             "lines": [{"line": n, "net": format(line.amount, "f"),
                        "quantity": "1" if line.pick is None else format(line.pick.quantity, "f"),
                        "taxes": list(line.taxes)} for n, line in enumerate(request.lines, 1)]})
@@ -788,6 +790,7 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
     by_tax: list = []
     untaxed: Decimal | None = None
     tax_functionals: list = []
+    zero_by_tax: list = []
     if tax_out is not None and any(out["taxes"] for out in tax_out["lines"]):
         for out in tax_out["lines"]:
             line_taxes.append({
@@ -796,6 +799,9 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                                 "base": quantize(to_decimal(item["base"]), bill_currency),
                                 "amount": quantize(to_decimal(item["amount"]), bill_currency)}
                                for item in out["taxes"])})
+        # A tax that comes to 0.00 (a 0% rate) is kept with its line, so the report knows the line is taxed, and it
+        # shows on the card. It posts no ledger line (the ledger takes no line without a side), so it is not in
+        # `by_tax`, which is what posts.
         agg: dict[str, dict] = {}
         for slot in line_taxes:
             for item in slot["taxes"]:
@@ -803,9 +809,11 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                                                      "base": Decimal(0), "amount": Decimal(0)})
                 row["base"] += item["base"]
                 row["amount"] += item["amount"]
-        by_tax = [agg[key] for key in sorted(agg, key=lambda key: agg[key]["name"])]
+        every = [agg[key] for key in sorted(agg, key=lambda key: agg[key]["name"])]
+        by_tax = [row for row in every if row["amount"] != 0]
+        zero_by_tax = [row for row in every if row["amount"] == 0]
         untaxed = sum((slot["base"] for slot in line_taxes), Decimal(0))
-        for item in by_tax:
+        for item in every:
             rows.add(("tax_rate", item["tax_id"]))
     if by_tax:
         assert untaxed is not None
@@ -949,7 +957,7 @@ def plan_bill(ctx: Ctx, request: BillRequest) -> BillPlan:
                     sorted(rows), bill_currency, request.rate, request.rate_spelling,
                     request.rate_date, request.custom_rate, functional_total, exchange,
                     tuple(line_taxes), tuple(by_tax), untaxed, tax_out is not None,
-                    tuple(tax_functionals), tags, goods_books, takes, closings)
+                    tuple(tax_functionals), tags, goods_books, takes, closings, tuple(zero_by_tax))
 
 
 def _budget_preview(ctx, when, posting):
@@ -992,7 +1000,8 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
             shown = sh.amount(line.amount)
             if plan.line_taxes:
                 for item in plan.line_taxes[num]["taxes"]:
-                    shown += f" plus {item['name']} {sh.amount(item['amount'])}"
+                    if item["amount"] != 0:
+                        shown += f" plus {item['name']} {sh.amount(item['amount'])}"
             value = f"{shown}, {line.note}" if line.note else shown
             tag = plan.tags[num]
             if tag:
@@ -1005,6 +1014,8 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
                 base_shown = sh.amount(item["base"])
                 amount_shown = sh.amount(item["amount"])
                 sh.line("Tax", f"{item['name']} on {base_shown} = {amount_shown}")
+        for item in plan.zero_by_tax:
+            sh.line("Tax", f"{item['name']} on {sh.amount(item['base'])} = {sh.amount(item['amount'])}")
         sh.line("Total", f"{sh.amount(plan.total)} {ctx.currency}")
     else:
         for num, line in enumerate(plan.lines):
@@ -1013,7 +1024,8 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
             value = f"{foreign_text} {plan.currency} = {functional_text} {ctx.currency}"
             if plan.line_taxes:
                 for item in plan.line_taxes[num]["taxes"]:
-                    value += f" plus {item['name']} {fmt(item['amount'], plan.currency)}"
+                    if item["amount"] != 0:
+                        value += f" plus {item['name']} {fmt(item['amount'], plan.currency)}"
             value = f"{value}, {line.note}" if line.note else value
             tag = plan.tags[num]
             if tag:
@@ -1027,6 +1039,9 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
             for item, func in zip(plan.by_tax, plan.tax_functionals):
                 sh.line("Tax", f"{item['name']} on {fmt(item['base'], plan.currency)} "
                                f"{plan.currency} = {sh.amount(func)} {ctx.currency}")
+        for item in plan.zero_by_tax:
+            sh.line("Tax", f"{item['name']} on {fmt(item['base'], plan.currency)} {plan.currency} = "
+                           f"{sh.amount(quantize(Decimal(0), ctx.currency))} {ctx.currency}")
         foreign_total = fmt(plan.total, plan.currency)
         functional_total = sh.amount(plan.functional_total or Decimal(0))
         sh.line("Total", f"{foreign_total} {plan.currency} = {functional_total} {ctx.currency}")
@@ -1034,10 +1049,11 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
         sh.line("Goods received",
                 f"{request.receipt['number']}: this bill takes over the "
                 f"{sh.amount(to_decimal(request.receipt['outstanding']))} {ctx.currency} still owed on it.")
+        sh.warning("This bill cannot be cancelled later. Compare it with the supplier's paper first.")
     for take in plan.credit_takes:
         sh.line(f"Credit {take.number} applied", f"{sh.amount(take.amount)} {ctx.currency}")
     sh.line(f"Owed to {plan.supplier['name']} after this bill", f"{sh.amount(plan.owed_after)} {ctx.currency}")
-    if not plan.by_tax:
+    if not plan.by_tax and not plan.zero_by_tax:
         sh.line("Tax", NO_LINE_TAX if plan.tax_on else NO_TAX_NOTICE)
     if plan.duplicate is not None:
         sh.warning(f"{plan.supplier['name']} already has a bill with reference {request.reference} "
@@ -1175,9 +1191,9 @@ def _bill_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, outs
 def _store_bill_tax(ctx: Ctx, plan: BillPlan, bill_id: str, line_ids: list[str]) -> None:
     """The link and report rows for this bill's taxes, through `tax.store`: once
     per bill, in the commit, after the posting. Nothing to store means no call."""
-    if not plan.by_tax:
+    if not plan.line_taxes:
         return
-    assert plan.line_taxes and len(plan.line_taxes) == len(line_ids)
+    assert len(plan.line_taxes) == len(line_ids)
     call_service(ctx, "purchases", "tax.store", {
         "voucher_type": VOUCHER, "voucher_id": bill_id,
         "posting_date": plan.request.bill_date.isoformat(), "direction": "in",

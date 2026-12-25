@@ -61,6 +61,8 @@ estimate_line = Table(
     Column("quantity", Qty, nullable=False),
     Column("rate", Money, nullable=False),
     Column("amount", MoneyText, nullable=False),
+    # whether the customer's price list gave the rate: "yes", "no", or empty on a line made before the mark (sq_0004)
+    Column("listed", String(3), nullable=True),
     ForeignKeyConstraint(["company_id", "estimate_id", "currency"],
                          ["sales_estimate.company_id", "sales_estimate.id", "sales_estimate.currency"],
                          name="fk_sales_estimate_line_estimate"),
@@ -70,6 +72,7 @@ estimate_line = Table(
     UniqueConstraint("estimate_id", "line_no", name="uq_sales_estimate_line_no"),
     CheckConstraint(rate_check("quantity"), name="ck_sales_estimate_line_quantity"),
     CheckConstraint(rate_check("rate"), name="ck_sales_estimate_line_rate"),
+    CheckConstraint("listed IS NULL OR listed IN ('yes', 'no')", name="ck_sales_estimate_line_listed"),
     *_amount("sales_estimate_line", "amount", "positive"),
 )
 

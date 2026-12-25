@@ -591,7 +591,8 @@ SET_REORDER_LEVEL = WriteContract(
 
 LIST_REORDER_PROPOSALS = Contract(
     READ_NAME, "purchases", "read",
-    "List the items at or under their reorder level, with what is available and what to order.",
+    "What is short, and what to buy: for the open customer orders, for the parts of products to make, "
+    "and for the reorder levels. Use this for any question about what is short.",
     ListReorderProposals, run=run_proposals,
     amounts=("available", "level", "suggested", "daily_demand", "days_cover", "demand"))
 
@@ -601,7 +602,9 @@ SERVICES = [REORDER_DUE_WORK]
 
 DECLARES = {
     "areas": [AreaDecl(key="reorder",
-                       words="Reorder levels, the items at or under them and the purchase orders that refill them.",
+                       words=("What is short, and what to buy: for the open customer orders, for the parts of products "
+                              "to make, and for the reorder levels. Use this for any question about "
+                              "what is short."),
                        place=67)],
     "tool_areas": {NAME: ToolPlace(area="reorder", place=10),
                    READ_NAME: ToolPlace(area="reorder", place=20)},

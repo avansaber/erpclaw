@@ -4,10 +4,10 @@ from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl
 from erpclaw_core.plugins import Plugin
 
 from .contracts import CONTRACTS
-from . import numbers, receipt, reports
+from . import numbers, receipt, reports, till_taxes
 from .tables import TABLES
 
-SERVICES = [receipt.SERVICE, numbers.SERVICE]
+SERVICES = [receipt.SERVICE, numbers.SERVICE, till_taxes.SERVICE]
 MANIFEST = Manifest(
     name="pos", version="0.0.2", publisher=PUBLISHER, distribution="erpclaw-pos",
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
@@ -15,9 +15,9 @@ MANIFEST = Manifest(
     owned_tables=[table.name for table in TABLES], contracts={c.name: c.effect for c in CONTRACTS}, calls=[],
     slots={}, voucher_types=["pos_rounding", "pos_session_close"], capabilities=Capabilities(network=[], files=[]),
     metrics=[], uses=["sales.preview_make_invoice", "sales.make_invoice", "sales.preview_customer_payment",
-                      "sales.make_customer_payment", "stock.resolve_barcode?", "stock.list_warehouses?",
-                      "stock.issue?", "sales.preview_make_credit_note", "sales.make_credit_note", "stock.return_in?",
-                      "tax.compute?"],
+                      "sales.make_customer_payment", "sales.list_prices", "stock.resolve_barcode?",
+                      "stock.list_warehouses?", "stock.issue?", "sales.preview_make_credit_note", "sales.make_credit_note", "stock.return_in?",
+                      "tax.compute?", "tax.items_without_tax?", "*.voucher_numbers?"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
     plugin_contract="plugin/6", tier="optional", series=["PS", "CS"], documents=[receipt.DOCUMENT],
     reports=[reports.REPORT.name], approval_amounts=["record_counter_sale", "close_till_session", "return_counter_sale"],

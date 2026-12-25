@@ -176,7 +176,8 @@ def test_fixed_discount_after_submit_cuts_the_outstanding(books, monkeypatch):
                          monkeypatch)
     assert card["title"] == "Grant an invoice discount"
     figures = _rows(card)
-    assert figures["Net"] == ["500.00"], figures
+    assert figures["Owed before the discount"] == ["500.00"], figures
+    assert "Net" not in figures, figures
     assert figures["Discount"] == ["50.00"], figures
     assert figures["New outstanding"] == ["450.00"], figures
     assert [b["text"] for b in card["books"]] == [

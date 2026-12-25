@@ -32,6 +32,7 @@ AFTER_ACCOUNTS = [
 def base_amounts(clearing: str) -> list:
     return [amt("source_debit", None, "23950.50"), amt("source_credit", None, "23950.50"),
             amt("books_debit", None, "23950.50"), amt("books_credit", None, "23950.50"),
+            amt("source_net_debit", None, "23950.50"), amt("source_net_credit", None, "23950.50"),
             amt("clearing", "1910", clearing), amt("open_invoices", None, "2450.50"),
             amt("receivables", None, "2450.50"), amt("open_bills", None, "1080.75"),
             amt("payables", None, "1080.75"), amt("stock_source", None, "1500.00"),
@@ -88,6 +89,8 @@ def test_proof_before_sign_off_lists_every_figure(move_books):
         "books_debit": "23950.50", "books_credit": "23950.50", "clearing": "-2869.75",
         "open_invoices": "2450.50", "receivables": "2450.50", "open_bills": "1080.75",
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
+        "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
+        "undone_invoices": "0.00", "undone_bills": "0.00",
         "matches": False, "accounts": BEFORE_ACCOUNTS}
     assert read["amounts"] == base_amounts("-2869.75") + account_amounts(BEFORE_ACCOUNTS)
     assert read["source"] is None
@@ -96,6 +99,7 @@ def test_proof_before_sign_off_lists_every_figure(move_books):
         "3900 Opening Balance Equity differs from the source. "
         "The source file totals 23,950.50 debit and 23,950.50 credit; "
         "the books total 23,950.50 debit and 23,950.50 credit. "
+        "With the sales and costs of the file in 3900, the file totals 23,950.50 debit and 23,950.50 credit. "
         "1910 Temporary Opening is at -2,869.75. "
         "Open invoices total 2,450.50 against receivables of 2,450.50; "
         "open bills total 1,080.75 against payables of 1,080.75. "
@@ -105,7 +109,8 @@ def test_proof_before_sign_off_lists_every_figure(move_books):
         "1300 Inventory: source 1,500.00, books 1,500.00. "
         "2100 Accounts Payable: source -1,080.75, books -1,080.75. "
         "3900 Opening Balance Equity: source -22,869.75, books -20,000.00. "
-        "This holds for a move on the first day of a year.")
+        "This counts the entries of the move only: opening, opening stock, old open items "
+        "and sign-off. Other entries do not change it.")
 
 
 def test_sign_off_posts_the_clearing_journal_and_proof_turns_true(move_books):
@@ -137,6 +142,8 @@ def test_sign_off_posts_the_clearing_journal_and_proof_turns_true(move_books):
         "books_debit": "23950.50", "books_credit": "23950.50", "clearing": "0.00",
         "open_invoices": "2450.50", "receivables": "2450.50", "open_bills": "1080.75",
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
+        "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
+        "undone_invoices": "0.00", "undone_bills": "0.00",
         "matches": True, "accounts": AFTER_ACCOUNTS}
     assert read["amounts"] == base_amounts("0.00") + account_amounts(AFTER_ACCOUNTS)
     assert read["text"] == (
@@ -144,6 +151,7 @@ def test_sign_off_posts_the_clearing_journal_and_proof_turns_true(move_books):
         "and the payable, the stock equals the stock rows, and 1910 Temporary Opening is at 0.00. "
         "The source file totals 23,950.50 debit and 23,950.50 credit; "
         "the books total 23,950.50 debit and 23,950.50 credit. "
+        "With the sales and costs of the file in 3900, the file totals 23,950.50 debit and 23,950.50 credit. "
         "1910 Temporary Opening is at 0.00. "
         "Open invoices total 2,450.50 against receivables of 2,450.50; "
         "open bills total 1,080.75 against payables of 1,080.75. "
@@ -153,7 +161,8 @@ def test_sign_off_posts_the_clearing_journal_and_proof_turns_true(move_books):
         "1300 Inventory: source 1,500.00, books 1,500.00. "
         "2100 Accounts Payable: source -1,080.75, books -1,080.75. "
         "3900 Opening Balance Equity: source -22,869.75, books -22,869.75. "
-        "This holds for a move on the first day of a year.")
+        "This counts the entries of the move only: opening, opening stock, old open items "
+        "and sign-off. Other entries do not change it.")
 
 
 def test_second_sign_off_is_refused(move_books):

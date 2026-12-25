@@ -46,7 +46,10 @@ def build(ctx: Ctx, inp) -> Result:
             return pair[0] - pair[1]
         return pair
 
-    flipped: dict[str, Decimal] = {a["id"]: shared.flip(a["root_type"], net_of(a["id"])) for a in accounts}
+    # the sign comes from the account's own normal side: a credit-side asset (wear) and a debit-side equity
+    # account (dividends) show as a positive balance on their own side, like every other account
+    flipped: dict[str, Decimal] = {
+        a["id"]: net_of(a["id"]) if a["normal_side"] == "debit" else -net_of(a["id"]) for a in accounts}
     d = shared.depths(accounts)
 
     target = None
@@ -87,7 +90,8 @@ def build(ctx: Ctx, inp) -> Result:
         if capped and asked is not None:
             text = f"{text} Asked {asked:%d %b %Y}, answered as of today {as_of:%d %b %Y}."
         data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
-                "debit_total": format(ZERO, "f"), "credit_total": format(ZERO, "f"), "rows": []}
+                "debit_total": format(ZERO, "f"), "credit_total": format(ZERO, "f"),
+                "unclosed_profit": format(ZERO, "f"), "rows": []}
         return Result(text, data)
 
     debit_total = sum((flipped.get(a["id"], ZERO) for a in leaf_scope if a["normal_side"] == "debit"), ZERO)
@@ -104,6 +108,19 @@ def build(ctx: Ctx, inp) -> Result:
         head = (f"Account balances as of {as_of:%d %b %Y}: "
                 f"total debits {debit_shown}, total credits {credit_shown}.")
     lines = [head]
+    unclosed = ZERO
+    if inp.account is None and inp.root_type is None:
+        profit, open_years = shared.unclosed(ctx, pl_ids, fy_start)
+        # only an earlier year not closed makes the two totals differ on balanced books, and by exactly its profit
+        if open_years and profit != 0 and debit_total - credit_total == profit:
+            unclosed = profit
+            side = "profit" if profit > 0 else "loss"
+            shown = sh.amount(abs(profit), "total", f"unclosed {side}")
+            figures.append(shown)
+            years, its = shared.years_not_closed(open_years)
+            more, less = ("debits", "credits") if profit > 0 else ("credits", "debits")
+            lines.append(f"{years} not closed: {its} {side} of {shown} is not in the income and expense "
+                         f"balances, which is why total {more} exceed total {less}.")
     visible = shown_accounts[:8]
     for a in visible:
         balance = flipped.get(a["id"], ZERO)
@@ -122,7 +139,7 @@ def build(ctx: Ctx, inp) -> Result:
              "balance": format(flipped.get(a["id"], ZERO), "f")} for a in shown_accounts]
     data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
             "debit_total": format(debit_total, "f"), "credit_total": format(credit_total, "f"),
-            "rows": rows}
+            "unclosed_profit": format(unclosed, "f"), "rows": rows}
     return Result("\n".join(lines), data, figures, sh.amounts)
 
 

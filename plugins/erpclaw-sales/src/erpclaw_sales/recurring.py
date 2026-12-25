@@ -26,7 +26,7 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -48,6 +48,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service
 
 from . import discounts as d
+from . import price_lists
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -286,14 +287,17 @@ def _run_tax_words(item_name: str, name: str, day: date) -> str:
 
 
 def _kept_tax_names(ctx: Ctx, customer_id: str, stored: list[dict], lines: list[tuple], items: list,
-                    day: date) -> tuple[list, list]:
-    """Each new line's tax names, and the lines whose names are kept: those named, and for a line that names none
-    the taxes of the schedule's lines of the same item. When those differ the books cannot say which the new line
-    takes, so it is asked. An item new to the schedule keeps nothing."""
-    out, kept = [], []
+                    day: date) -> tuple[list, list, list]:
+    """Each new line's tax names, the lines whose names are kept, and for each line whether its words are "no tax":
+    those named, and for a line that names none the taxes of the schedule's lines of the same item. When those
+    differ the books cannot say which the new line takes, so it is asked. An item new to the schedule keeps
+    nothing, so its tax is chosen as when a schedule is made. A kept line that stored "no tax" with a known reason
+    keeps it; one that stored nothing, and nobody knows why, is chosen again."""
+    out, kept, no_tax = [], [], []
     for k, ((item, _), sent) in enumerate(zip(lines, items)):
         if sent.taxes is not None:
             out.append([n.strip() for n in sent.taxes if n.strip()])
+            no_tax.append(sent.taxes == [])
             continue
         was = [ln for ln in stored if ln["item_id"] == item["id"]]
         held = [sorted(_tax_names(ctx, ln["taxes"], day)) for ln in was]
@@ -303,24 +307,112 @@ def _kept_tax_names(ctx: Ctx, customer_id: str, stored: list[dict], lines: list[
                           "line, or [] for none.", "taxes_ambiguous", field=f"items.{k}.taxes")
         if not was:
             out.append([])
+            no_tax.append(False)
             continue
         name = _unusable_tax(ctx, customer_id, was[0]["taxes"], day)
         if name is not None:
             raise Refusal(f"The {item['name']} line has the tax {_unusable_words(name, day)}. Name the taxes for "
                           "this line, or [] for none.", "kept_tax_unusable", field=f"items.{k}.taxes")
         out.append(_tax_names(ctx, was[0]["taxes"], day))
+        no_tax.append(not out[-1] and _no_tax_known(was[0]["taxes"]))
         if out[-1]:
             kept.append(k)
-    return out, kept
+    return out, kept, no_tax
 
 
-def _tax_text(names: list[str] | None, slot=None) -> str | None:
-    """A line's taxes as stored: the ids of the taxes worked out for it, or the names when none were (an exempt
-    customer)."""
+def _no_tax_known(raw) -> bool:
+    """Whether a stored line says "no tax" with a reason the books know: the empty list. A line that stored nothing
+    is a line whose reason nobody knows (a schedule from before the books kept reasons, or no tax was chosen)."""
+    return raw is not None and raw.strip() != "" and not _stored_taxes(raw)
+
+
+# where an empty tax comes from, when the books know why: the words were "no tax", the item holds no tax, or the
+# normal tax of the books is "no tax". Any other empty tax has no reason that anybody knows.
+KNOWN_NO_TAX = ("no_tax", "item", "books")
+
+
+def _tax_text(names: list[str] | None, slot=None, source: str | None = None) -> str | None:
+    """A line's taxes as stored: the ids of the taxes worked out for it, or the names when none were. When no tax
+    stands, "[]" says "no tax" and is kept only for a reason that is known (`source`); else nothing is stored, and
+    a run says that nobody knows why."""
     if slot is not None and slot.taxes:
         return json.dumps([{"id": item["tax_id"]} for item in slot.taxes])
     cleaned = [n.strip() for n in (names or []) if isinstance(n, str) and n.strip()]
-    return json.dumps(cleaned) if cleaned else None
+    if cleaned:
+        return json.dumps(cleaned)
+    return "[]" if source in KNOWN_NO_TAX else None
+
+
+@dataclass
+class KeptTax:
+    """The tax of a schedule's lines as its card shows it, and as each line stores it. A customer who is exempt
+    pays no tax now, but the lines store the tax that would hold without the exemption (`later`, by name), so a
+    run after the exemption ends charges it."""
+    tax: s.InvoiceTax
+    stored: list
+    later: list[str]
+    holding: s.InvoiceTax | None = None  # for an exempt customer: the tax that the lines store, with its words
+
+
+def _hold_for_nobody(ctx: Ctx, priced: list, day: date, discounted: list, names: list[list[str]], currency: str,
+                     facts: s.TaxFacts | None) -> s.InvoiceTax:
+    """The tax that would hold without the exemption. When one tax cannot be used, the lines are planned one by
+    one: a line whose tax cannot be used keeps what was named for it, as a schedule of an exempt customer always
+    has, and the other lines keep the tax that they would take."""
+    try:
+        return s.plan_invoice_tax(ctx, None, priced, day, discounted, names, currency, facts)
+    except Refusal:
+        pass
+    by_no: dict = {}
+    ask: list = []
+    tell: list = []
+    rows: list = []
+    sources: list = []
+    for k, (one, net, line_names) in enumerate(zip(priced, discounted, names)):
+        alone = None if facts is None else s.TaxFacts([facts.no_tax[k]], [facts.price_from[k]], facts.kept_from)
+        try:
+            plan = s.plan_invoice_tax(ctx, None, [one], day, [net], [line_names], currency, alone)
+        except Refusal:
+            sources.append(None)
+            continue
+        by_no[k + 1] = plan.by_no.get(1) or s.TaxedLine(Decimal(0), [])
+        if plan.notes is not None:
+            ask += [w for w in plan.notes.ask if w not in ask]
+            tell += [w for w in plan.notes.tell if w not in tell]
+            rows += [r for r in plan.notes.rows if r not in rows]
+            sources += plan.notes.sources
+        else:
+            sources.append(None)
+    return s.InvoiceTax(by_no, [], Decimal(0), Decimal(0), Decimal(0), True, [], [],
+                        s.TaxNotes(ask, tell, rows, sources))
+
+
+def _plan_kept_tax(ctx: Ctx, customer: dict, priced: list, day: date, discounted: list, names: list[list[str]],
+                   currency: str, facts: s.TaxFacts | None, kept_lines: tuple | list = ()) -> KeptTax:
+    """The tax of the lines through the one function of the invoices, and the text each line stores. For an
+    exempt customer the card has no tax, and the lines store what the books would choose for nobody; the words of
+    that choice are heard too, and a tax that cannot be used refuses as it does for a customer who is not exempt.
+    A kept line was not named by the person, so the exemption does not answer it."""
+    tax = s.plan_invoice_tax(ctx, customer["id"], priced, day, discounted, names, currency, facts)
+    exempt = tax.notes is not None and "exempt" in tax.notes.sources
+    holding, later = tax, []
+    if exempt:
+        if kept_lines:
+            sent = [[] if k in kept_lines else line_names for k, line_names in enumerate(names)]
+            tax = s.plan_invoice_tax(ctx, customer["id"], priced, day, discounted, sent, currency, facts)
+        holding = _hold_for_nobody(ctx, priced, day, discounted, names, currency, facts)
+        later = sorted({item["name"] for slot in holding.by_no.values() for item in slot.taxes})
+    stored = []
+    sources = holding.notes.sources if holding.notes is not None else []
+    for pos, line_names in enumerate(names, 1):
+        stored.append(_tax_text(line_names, holding.by_no.get(pos), sources[pos - 1] if pos <= len(sources) else None))
+    return KeptTax(tax, stored, later, holding if exempt else None)
+
+
+def _tax_word_texts(tax: s.InvoiceTax | None) -> list[str]:
+    """The words about the choice of the tax, for the state a card was made from."""
+    notes = tax.notes if tax is not None else None
+    return [] if notes is None else [w["text"] for w in (*notes.ask, *notes.tell)] + [r[1] for r in notes.rows]
 
 
 def find_recurring(ctx: Ctx, said: str) -> dict:
@@ -543,6 +635,7 @@ class RecurringPlan:
     filled_rates: list[bool] | None = None
     filled_customer: bool = False
     start_date: date | None = None
+    kept: KeptTax | None = None
 
 
 def _create_start(ctx: Ctx, inp: CreateRecurring) -> date:
@@ -611,7 +704,9 @@ def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
     if source is not None:
         lines, rates, tax_names = _copy_lines(ctx, source)
         filled_rates = [False] * len(lines)
+        listed = [None] * len(lines)  # a copy keeps the rates of the invoice it copies
     else:
+        listed = []
         assert inp.items is not None
         lines = [(find_item(ctx, li.item), to_decimal(li.quantity)) for li in inp.items]
         rates, filled_rates, tax_names = [], [], []
@@ -622,17 +717,20 @@ def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
                     k = len(rates)
                     raise Refusal(f"Name the rate for {item['name']} in {inv_ccy}.", "rate_missing",
                                   field=f"items.{k}.rate")
-                rates.append(to_decimal(item["standard_rate"]))
+                rate, by = price_lists.list_rate(ctx, cust["id"], item["id"])  # the one rule of price_lines
+                rates.append(rate)
+                listed.append(by)
                 filled_rates.append(True)
             else:
                 rates.append(to_decimal(li.rate))
+                listed.append(None)
                 filled_rates.append(False)
             tax_names.append([n.strip() for n in (li.taxes or []) if n.strip()])
     ss.guard(ctx, [item for item, _ in lines])
     if home and source is None:
         shown = Shown(ctx.currency)
         for (item, _), rate in zip(lines, rates):
-            list_rate = to_decimal(item["standard_rate"])
+            list_rate = price_lists.list_rate(ctx, cust["id"], item["id"])[0]
             if rate > STATED_RATE_CEILING:
                 raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted ceiling of "
                               f"{shown.unit_price(STATED_RATE_CEILING)}; the list rate is "
@@ -641,20 +739,32 @@ def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
                 raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted limit for the "
                               f"list rate {shown.unit_price(list_rate)}.", "rate_excessive")
     priced, net = s.price_lines(ctx, lines, rates, inv_ccy)
+    for p, by in zip(priced, listed):
+        p.price_list = by  # the list that gave a filled rate: the card names it
     if home:
         dpct, damt, total = d.creation_discount(ctx, net, inp.discount_percent, inp.discount_amount)
     else:
         dpct, damt, total = s.creation_discount_ccy(ctx, net, inp.discount_percent, inp.discount_amount, inv_ccy)
     discounted = [p.amount - share for p, share in zip(
         priced, s.split_discount(ctx, [p.amount for p in priced], damt or Decimal(0), inv_ccy))]
-    tax = s.plan_invoice_tax(ctx, cust["id"], priced, start, discounted, tax_names, inv_ccy)
+    # a new schedule chooses the tax of each line as an invoice does: the words, else the item, else the books. A
+    # copy names the taxes its invoice charged, and its rates are stated
+    if source is not None:
+        facts = s.TaxFacts([False] * len(priced), ["said"] * len(priced))
+    else:
+        assert inp.items is not None
+        facts = s.TaxFacts([li.taxes == [] for li in inp.items],
+                           ["said" if li.rate is not None else ("listed" if p.price_list else "own")
+                            for li, p in zip(inp.items, priced)])
+    kept = _plan_kept_tax(ctx, cust, priced, start, discounted, tax_names, inv_ccy, facts)
+    tax = kept.tax
     if tax.by_tax:
         total = tax.total
     if inp.email and not cust["email"]:
         raise Refusal(f"{cust['name']} has no email address on file.", "email_missing",
                       next_action="change_customer")
     return RecurringPlan(cust, lines, rates, priced, net, dpct, damt, total, tax, inv_ccy, discounted, source,
-                         filled_rates, filled_customer, start)
+                         filled_rates, filled_customer, start, kept)
 
 
 def _first_dates(inp=None, sched_like: dict | None = None, start=None, unit=None, interval=None,
@@ -694,14 +804,33 @@ def _freq_text(unit: str, interval: int, month_end: bool = False) -> str:
 
 
 def _tax_rows(sh: Shown, tax, home: bool, currency: str) -> None:
-    if not tax.by_tax:
-        return
-    for item in tax.by_tax:
+    """The taxes of the card, a tax of 0% too, and the words of the choice: what asks as a warning, what is told
+    and the reason of a line without a tax as rows."""
+    rows = s.by_tax_rows(tax) if tax.by_no else []
+    for item in rows:
         if home:
             sh.line("Tax", f"{item['name']} on {sh.amount(item['base'])} = {sh.amount(item['amount'])}")
         else:
             sh.line("Tax", f"{item['name']} on {fmt(item['base'], currency)} = {fmt(item['amount'], currency)}")
-    sh.line("Tax note", "Tax is computed again at each run.")
+    s.show_tax_asks(sh, tax.notes, home=home, currency=currency)
+    s.show_tax_notes(sh, tax.notes, home=home, currency=currency)
+    if rows:
+        sh.line("Tax note", "Tax is computed again at each run.")
+
+
+def _kept_for_later(sh: Shown, kept: KeptTax | None, customer: str, home: bool = True,
+                    currency: str | None = None) -> None:
+    """A customer who is exempt: the taxes that the lines keep are not charged until the exemption ends, and the
+    words of the choice of those taxes are heard as they are for a customer who is not exempt."""
+    if kept is None or kept.holding is None:
+        return
+    if kept.later:
+        names = s._and_list(kept.later)
+        one = len(kept.later) == 1
+        sh.line("Tax note", f"{names} {'is' if one else 'are'} kept for later. {'It is' if one else 'They are'} not "
+                            f"charged while {customer} is exempt.")
+    s.show_tax_asks(sh, kept.holding.notes, home=home, currency=currency)
+    s.show_tax_notes(sh, kept.holding.notes, home=home, currency=currency)
 
 
 def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
@@ -722,7 +851,9 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
         if plan.filled_rates and plan.filled_rates[k]:
             rate = fmt_rate(p.rate, ctx.currency).replace(",", "")
             sh.filled(f"items.{k}.rate", rate, "list_price",
-                      f"{rate}: you did not send items.{k}.rate, and the list price is {rate}.")
+                      f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price "
+                      f"is {rate}.")
+            price_lists.card_list_filled(sh, k, p.price_list, cust["name"])
     if plan.discount_amount:
         if home:
             d.card_net_discount(sh, plan.net, plan.discount_percent, plan.discount_amount)
@@ -738,6 +869,7 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
         sh.line("Total", f"{fmt(total, inv_ccy)} {inv_ccy}")
         sh.line("Rate", "Looked up again at each run.")
     _tax_rows(sh, plan.tax, home, inv_ccy)
+    _kept_for_later(sh, plan.kept, cust["name"], home, inv_ccy)
     sh.line("Frequency", _freq_text(inp.unit, inp.interval, inp.month_end))
     start = plan.start_date or ctx.today
     sh.line("Start", f"{start:%d %b %Y}")
@@ -777,8 +909,21 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
                    *[(p.item["id"], p.rate, p.quantity) for p in priced],
                    *[(n, item["tax_id"], item["base"], item["amount"])
                      for n, slot in sorted(plan.tax.by_no.items()) for item in slot.taxes],
+                   *_tax_word_texts(plan.tax), *_tax_word_texts(plan.kept.holding), *plan.kept.later,
                    plan.source_invoice["id"] if plan.source_invoice else None)
     return Preview(sh.card(), token)
+
+
+def _tax_rows_read(ctx: Ctx, tax: s.InvoiceTax, customer_id: str, item_ids: list[str]) -> list[tuple[str, str]]:
+    """What decides the tax of a line that names none: the customer's exemption, and the rows that hold the tax of
+    its item and the normal tax of the books. A card that waits ends when one of them changes."""
+    if not tax.on:
+        return []
+    rows = []
+    exempt = s.exempt_row_id(ctx, customer_id)
+    if exempt is not None:
+        rows.append(("tax_exempt_party", exempt))
+    return rows + s.item_tax_row_ids(ctx, item_ids)
 
 
 def read_set_create(ctx: Ctx, inp: CreateRecurring) -> list[tuple[str, str]]:
@@ -786,7 +931,10 @@ def read_set_create(ctx: Ctx, inp: CreateRecurring) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = [("company", ctx.company_id), ("party", plan.customer["id"]),
                                    ("fiscal_period", ledger.find_period(ctx, ctx.today)["id"]),
                                    *[("item", item["id"]) for item, _ in plan.lines],
-                                   *[("tax_rate", tid) for tid in plan.tax.rate_ids]]
+                                   *[("tax_rate", tid) for tid in plan.tax.rate_ids],
+                                   *price_lists.price_read_rows(ctx, plan.customer["id"],
+                                                                [item["id"] for item, _ in plan.lines])]
+    rows += _tax_rows_read(ctx, plan.tax, plan.customer["id"], [item["id"] for item, _ in plan.lines])
     if plan.source_invoice is not None:
         rows += [("sales_invoice", plan.source_invoice["id"]),
                  *[("sales_invoice_line", ln["id"]) for ln in s.invoice_lines(ctx, plan.source_invoice["id"])]]
@@ -833,17 +981,12 @@ def commit_create(ctx: Ctx, inp: CreateRecurring, key: str) -> Result:
         unit=inp.unit, interval=inp.interval, start_date=start, end_date=inp.end_date,
         max_count=inp.max_count, month_end=inp.month_end, submit=inp.submit, email=inp.email,
         attach_files=inp.attach_files, state="active", operation_key=key, created_at=now()))
-    tax_names: list[list[str]]
-    if plan.source_invoice is not None:
-        _, _, tax_names = _copy_lines(ctx, plan.source_invoice)
-    else:
-        assert inp.items is not None
-        tax_names = [[n.strip() for n in (li.taxes or []) if n.strip()] for li in inp.items]
-    for pos, (p, names) in enumerate(zip(plan.priced, tax_names), 1):
+    assert plan.kept is not None
+    for pos, (p, stored) in enumerate(zip(plan.priced, plan.kept.stored), 1):
         ctx.conn.execute(recurring_line.insert().values(
             id=new_id(), company_id=ctx.company_id, recurring_id=rid, currency=plan.currency,
             item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount,
-            taxes=_tax_text(names, plan.tax.by_no.get(pos)), position=pos))
+            taxes=stored, position=pos))
     audit(ctx, "create_recurring_invoice", "sales_recurring", rid,
           detail={"number": number, "total": str(plan.total)})
     first = _first_dates(start=start, unit=inp.unit, interval=inp.interval, month_end=inp.month_end,
@@ -922,6 +1065,7 @@ class ChangePlan:
     tax_names: list[list[str]]
     filled_rates: list[bool]
     kept_taxes: list[int]
+    kept: KeptTax | None = None
 
 
 def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
@@ -943,21 +1087,25 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
     nxt = next_run(sched, run_records(ctx, sched["id"]))
     tax_day = nxt[1] if nxt else sched["start_date"]
     kept_taxes: list[int] = []
+    no_tax: list[bool] = []
     if inp.items is not None:
         lines = [(find_item(ctx, li.item), to_decimal(li.quantity)) for li in inp.items]
-        rates, filled = [], []
-        tax_names, kept_taxes = _kept_tax_names(ctx, cust["id"], schedule_lines(ctx, sched["id"]), lines,
-                                                inp.items, tax_day)
+        rates, filled, listed = [], [], []
+        tax_names, kept_taxes, no_tax = _kept_tax_names(ctx, cust["id"], schedule_lines(ctx, sched["id"]), lines,
+                                                        inp.items, tax_day)
         for (item, _), li in zip(lines, inp.items):
             if li.rate is None:
                 if not home:
                     k = len(rates)
                     raise Refusal(f"Name the rate for {item['name']} in {inv_ccy}.", "rate_missing",
                                   field=f"items.{k}.rate")
-                rates.append(to_decimal(item["standard_rate"]))
+                rate, by = price_lists.list_rate(ctx, cust["id"], item["id"])  # the one rule of price_lines
+                rates.append(rate)
+                listed.append(by)
                 filled.append(True)
             else:
                 rates.append(to_decimal(li.rate))
+                listed.append(None)
                 filled.append(False)
     else:
         stored = schedule_lines(ctx, sched["id"])
@@ -965,12 +1113,14 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
         items = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.item).where(
             m.item.c.company_id == ctx.company_id, m.item.c.id.in_(item_ids))).mappings()} if item_ids else {}
         lines, rates, filled, tax_names = [], [], [], []
+        listed = []  # a schedule that exists keeps the rates it stored
         for ln in stored:
             item = items.get(ln["item_id"])
             if item is None:
                 raise Refusal("An item on this schedule no longer exists.", "item_unknown")
             lines.append((item, to_decimal(ln["quantity"])))
             rates.append(to_decimal(ln["rate"]))
+            listed.append(None)
             filled.append(False)
             name = _unusable_tax(ctx, cust["id"], ln["taxes"], tax_day)
             if name is not None:
@@ -982,7 +1132,7 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
     if home and inp.items is not None:
         shown = Shown(ctx.currency)
         for (item, _), rate in zip(lines, rates):
-            list_rate = to_decimal(item["standard_rate"])
+            list_rate = price_lists.list_rate(ctx, cust["id"], item["id"])[0]
             if rate > STATED_RATE_CEILING:
                 raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted ceiling of "
                               f"{shown.unit_price(STATED_RATE_CEILING)}; the list rate is "
@@ -991,6 +1141,8 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
                 raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted limit for the "
                               f"list rate {shown.unit_price(list_rate)}.", "rate_excessive")
     priced, net = s.price_lines(ctx, lines, rates, inv_ccy)
+    for p, by in zip(priced, listed):
+        p.price_list = by
     if inp.no_discount:
         dpct, damt, total = None, None, net
     elif inp.discount_percent is not None or inp.discount_amount is not None:
@@ -1007,7 +1159,14 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
         total = net - (damt or Decimal(0))
     discounted = [p.amount - share for p, share in zip(
         priced, s.split_discount(ctx, [p.amount for p in priced], damt or Decimal(0), inv_ccy))]
-    tax = s.plan_invoice_tax(ctx, cust["id"], priced, tax_day, discounted, tax_names, inv_ccy)
+    facts = None
+    if inp.items is not None:
+        # lines that are sent are chosen as an invoice's lines are: an item new to the schedule takes the tax of
+        # its item or of the books, and a line that was kept stays as it was stored
+        facts = s.TaxFacts(no_tax, ["said" if li.rate is not None else ("listed" if p.price_list else "own")
+                                    for li, p in zip(inp.items, priced)])
+    kept = _plan_kept_tax(ctx, cust, priced, tax_day, discounted, tax_names, inv_ccy, facts, kept_taxes)
+    tax = kept.tax
     if tax.by_tax:
         total = tax.total
     if inp.clear_end:
@@ -1028,7 +1187,7 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
         raise Refusal(f"{cust['name']} has no email address on file.", "email_missing",
                       next_action="change_customer")
     return ChangePlan(sched, cust, lines, rates, priced, net, dpct, damt, total, tax, inv_ccy, discounted,
-                      end_date, max_count, submit, email, attach, tax_names, filled, kept_taxes)
+                      end_date, max_count, submit, email, attach, tax_names, filled, kept_taxes, kept)
 
 
 def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
@@ -1048,7 +1207,9 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
         if plan.filled_rates[k]:
             rate = fmt_rate(p.rate, ctx.currency).replace(",", "")
             sh.filled(f"items.{k}.rate", rate, "list_price",
-                      f"{rate}: you did not send items.{k}.rate, and the list price is {rate}.")
+                      f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price "
+                      f"is {rate}.")
+            price_lists.card_list_filled(sh, k, p.price_list, plan.customer["name"])
     if plan.discount_amount:
         if home:
             d.card_net_discount(sh, plan.net, plan.discount_percent, plan.discount_amount)
@@ -1063,6 +1224,7 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
     else:
         sh.line("Total", f"{fmt(total, inv_ccy)} {inv_ccy}")
     _tax_rows(sh, plan.tax, home, inv_ccy)
+    _kept_for_later(sh, plan.kept, plan.customer["name"], home, inv_ccy)
     for k in plan.kept_taxes:
         said = ", ".join(plan.tax_names[k])
         sh.filled(f"items.{k}.taxes", said, "kept_taxes",
@@ -1088,7 +1250,8 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
                                      plan.discount_amount, plan.end_date, plan.max_count, plan.submit, plan.email,
                                      plan.attach_files, *[(p.item["id"], p.rate, p.quantity) for p in priced],
                                      *[(n, item["tax_id"], item["base"], item["amount"])
-                                       for n, slot in sorted(plan.tax.by_no.items()) for item in slot.taxes]))
+                                       for n, slot in sorted(plan.tax.by_no.items()) for item in slot.taxes],
+                                     *_tax_word_texts(plan.tax), *_tax_word_texts(plan.kept.holding), *plan.kept.later))
 
 
 def read_set_change(ctx: Ctx, inp: ChangeRecurring) -> list[tuple[str, str]]:
@@ -1097,7 +1260,9 @@ def read_set_change(ctx: Ctx, inp: ChangeRecurring) -> list[tuple[str, str]]:
             ("sales_recurring", plan.sched["id"]),
             *[("sales_recurring_line", ln["id"]) for ln in schedule_lines(ctx, plan.sched["id"])],
             *[("item", item["id"]) for item, _ in plan.lines],
-            *[("tax_rate", tid) for tid in plan.tax.rate_ids]]
+            *[("tax_rate", tid) for tid in plan.tax.rate_ids],
+            *price_lists.price_read_rows(ctx, plan.customer["id"], [item["id"] for item, _ in plan.lines]),
+            *_tax_rows_read(ctx, plan.tax, plan.customer["id"], [item["id"] for item, _ in plan.lines])]
 
 
 def _stopped_by_tax(ctx: Ctx, sched: dict, day: date) -> str | None:
@@ -1156,11 +1321,12 @@ def commit_change(ctx: Ctx, inp: ChangeRecurring, key: str) -> Result:
     if inp.items is not None:
         ctx.conn.execute(delete(recurring_line).where(
             recurring_line.c.company_id == ctx.company_id, recurring_line.c.recurring_id == sched["id"]))
-        for pos, (p, names) in enumerate(zip(plan.priced, plan.tax_names), 1):
+        assert plan.kept is not None
+        for pos, (p, stored) in enumerate(zip(plan.priced, plan.kept.stored), 1):
             ctx.conn.execute(recurring_line.insert().values(
                 id=new_id(), company_id=ctx.company_id, recurring_id=sched["id"], currency=plan.currency,
                 item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount,
-                taxes=_tax_text(names, plan.tax.by_no.get(pos)), position=pos))
+                taxes=stored, position=pos))
     else:
         # the discount may change without new lines; lines keep their amounts
         pass
@@ -1621,6 +1787,32 @@ class RunPlan:
     files: list | None = None
     files_total: int = 0
     discount: Decimal = Decimal(0)
+    unknown: list = field(default_factory=list)  # the items whose line has no tax, and nobody knows why
+
+
+def _unknown_tax_items(ctx: Ctx, customer_id: str, stored: list[dict], items: dict, day: date) -> list[str]:
+    """The items on lines that store no tax and no reason for it, when these books charge a tax and the customer
+    is not exempt: a schedule from before the books kept reasons, or one made when nothing said why. A line that
+    stores "no tax" (the empty list) has its reason; so has a line whose customer is exempt."""
+    lacking = [items[ln["item_id"]]["name"] for ln in stored
+               if (ln["taxes"] is None or not ln["taxes"].strip()) and ln["item_id"] in items]
+    if not lacking or not _usable_names(ctx, day):
+        return []
+    try:
+        probe = call_service(ctx, "sales", "tax.compute", {
+            "customer_id": customer_id, "document": "invoice", "date": day.isoformat(), "place": "invoice",
+            "lines": [{"line": 1, "net": "0", "quantity": "1", "no_tax": True}]})
+    except Refusal:
+        return lacking
+    return [] if probe["lines"][0].get("source") == "exempt" else lacking
+
+
+def _unknown_words(plan: RunPlan) -> list[str]:
+    """The card's words for a run with a line whose reason for no tax nobody knows, one for each item."""
+    words = [{"code": "unknown", "figures": [],
+              "text": f"{name} has no tax, and the books do not know why. Change the repeating invoice to set one."}
+             for name in plan.unknown]
+    return [w["text"] for w in s._capped(words)]
 
 
 def _run_discount(sched: dict) -> tuple[Decimal | None, Decimal | None]:
@@ -1735,7 +1927,8 @@ def _plan_run(ctx: Ctx, due: DueRow, email_state) -> RunPlan:
     if sched["attach_files"]:
         files = core_attachments.files_for(ctx, "sales_recurring", sched["id"])
     plan = RunPlan(due, priced, net, total, tax, rate_spelling, stock, email_to, email_note, None, posting,
-                   files, sum(f["size"] for f in files), discount=damt)
+                   files, sum(f["size"] for f in files), discount=damt,
+                   unknown=_unknown_tax_items(ctx, cust["id"], stored, items, post_day))
     return plan
 
 
@@ -1926,12 +2119,18 @@ def preview_make(ctx: Ctx, inp: MakeDue) -> Preview:
         if plan.cannot is None and plan.email_note == "no address":
             sh.warning(f"{plan.due.sched['number']} run {plan.due.run_no}: the customer has no email address, "
                        "so nothing is emailed.")
+    said: set[str] = set()
+    for plan in made:
+        for words in _unknown_words(plan):
+            if words not in said:  # the same item on two schedules is named once
+                said.add(words)
+                sh.warning(words)
     sh.title("Make due recurring invoices")
     smtp_ok, sender, folder_ok = email_state
     token = state_token(as_of, smtp_ok, sender and (
         sender.from_address, sender.from_name, sender.reply_to), folder_ok,
         *[(p.due.sched["id"], p.due.run_no, p.due.run_day, p.due.post_day, p.total, p.cannot,
-           p.email_to, p.email_note) for p in chosen], left,
+           p.email_to, p.email_note, *p.unknown) for p in chosen], left,
         *[(f["id"], f["file_id"], f["sha256"]) for p in chosen for f in (p.files or [])])
     # the approval amount: every invoice this card makes, at its books total; a draft at the total it would post
     books_total = Decimal(0)
@@ -1982,6 +2181,10 @@ def read_set_make(ctx: Ctx, inp: MakeDue) -> list[tuple[str, str]]:
                 rows.append(("fiscal_period", pid))
         if plan.tax is not None:
             rows.extend([("tax_rate", tid) for tid in plan.tax.rate_ids])
+            if plan.tax.on:  # an exemption decides if the stored tax is charged, and the words of the run
+                exempt = s.exempt_row_id(ctx, r.customer["id"])
+                if exempt is not None:
+                    rows.append(("tax_exempt_party", exempt))
         if plan.rate_spelling is not None and r.post_day is not None:
             try:
                 found = call_service(ctx, "sales", "currency.lookup_rate",
@@ -2195,6 +2398,42 @@ def due_work_fn(ctx: Ctx, inp: DueWorkIn) -> dict:
 DUE_WORK = Service("due_work", "read", DueWorkIn, DueWorkOut, due_work_fn)
 
 
+class RecurringTaxesIn(ServiceModel):
+    item_ids: list[str]
+
+
+class RecurringTaxRow(ServiceModel):
+    number: str
+    customer: str
+    item_id: str
+    taxes: list[str]
+
+
+class RecurringTaxesOut(ServiceModel):
+    rows: list[RecurringTaxRow]
+
+
+def recurring_taxes_fn(ctx: Ctx, inp: RecurringTaxesIn) -> dict:
+    """The lines of the repeating invoices that are not ended and bill one of the items, each with the names of
+    the taxes it keeps (none: an empty list). The tax app reads this to name those that keep another tax."""
+    wanted = set(inp.item_ids)
+    if not wanted:
+        return {"rows": []}
+    rows = []
+    schedules = ctx.conn.execute(select(recurring.c.id, recurring.c.number, recurring.c.customer_id).where(
+        recurring.c.company_id == ctx.company_id, recurring.c.state != "ended").order_by(
+        recurring.c.number)).mappings().all()
+    for sched in schedules:
+        for ln in schedule_lines(ctx, sched["id"]):
+            if ln["item_id"] in wanted:
+                rows.append({"number": sched["number"], "customer": _customer_name(ctx, sched["customer_id"]),
+                             "item_id": ln["item_id"], "taxes": _tax_names(ctx, ln["taxes"], ctx.today)})
+    return {"rows": rows}
+
+
+RECURRING_TAXES = Service("recurring_taxes", "read", RecurringTaxesIn, RecurringTaxesOut, recurring_taxes_fn)
+
+
 # ---------------------------------------------------------------- contracts
 CREATE_CONTRACT = WriteContract(
     "create_recurring_invoice", "sales", "write",
@@ -2259,4 +2498,4 @@ MAKE_CONTRACT = WriteContract(
 
 CONTRACTS = [CREATE_CONTRACT, CHANGE_CONTRACT, PAUSE_CONTRACT, RESUME_CONTRACT, END_CONTRACT,
              SKIP_CONTRACT, LIST_CONTRACT, DUE_CONTRACT, MAKE_CONTRACT]
-SERVICES = [DUE_WORK]
+SERVICES = [DUE_WORK, RECURRING_TAXES]

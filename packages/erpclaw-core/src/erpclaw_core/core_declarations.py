@@ -38,6 +38,7 @@ TOOL_AREAS = {
     "set_company_logo": ToolPlace(area="company", place=25),
     "add_person": ToolPlace(area="company", place=30),
     "record_opening_position": ToolPlace(area="company", place=40),
+    "set_earlier_books": ToolPlace(area="company", place=45),
     "list_persons": ToolPlace(area="company", place=50),
     "list_audit": ToolPlace(area="company", place=60),
     "change_person": ToolPlace(area="company", place=70),
@@ -81,4 +82,5 @@ SERVICES = [ServiceDecl(name="preview_dimension_value", effect="read"),
             ServiceDecl(name="preview_supplier_payment", effect="read"),
             ServiceDecl(name="make_supplier_payment", effect="write"),
             ServiceDecl(name="preview_opening_balances", effect="read"),
-            ServiceDecl(name="make_opening_balances", effect="write")]
+            ServiceDecl(name="make_opening_balances", effect="write"),
+            ServiceDecl(name="write_earlier_books", effect="write")]

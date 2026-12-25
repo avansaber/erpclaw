@@ -205,14 +205,14 @@ def render_invoice(*, title: str, company_name: str, customer_name: str, number:
                    original_invoice: str | None, lines: list[dict], subtotal: Decimal,
                    discount: Decimal | None, taxes: list[dict], tax_currency: str,
                    total: Decimal, paid: Decimal,
-                   outstanding: Decimal, currency: str) -> str:
+                   outstanding: Decimal, currency: str, given_back: Decimal | None = None) -> str:
     """The invoice or credit note as text through the hub: the same rows
     always give the same bytes."""
     model = _keyword_model("invoice" if original_invoice is None else "credit_note", customer_name,
                            title=title, number=number, posting_date=posting_date, due_date=due_date,
                            original_invoice=original_invoice, lines=lines, subtotal=subtotal,
                            discount=discount, taxes=taxes, tax_currency=tax_currency, total=total,
-                           paid=paid, outstanding=outstanding, currency=currency)
+                           paid=paid, given_back=given_back, outstanding=outstanding, currency=currency)
     return hub_render_text(model, branding_from_dict(company_name, {}))
 
 
@@ -221,13 +221,13 @@ def render_invoice_html(*, title: str, company_name: str, customer_name: str, nu
                         original_invoice: str | None, lines: list[dict], subtotal: Decimal,
                         discount: Decimal | None, taxes: list[dict], tax_currency: str,
                         total: Decimal, paid: Decimal,
-                        outstanding: Decimal, currency: str) -> str:
+                        outstanding: Decimal, currency: str, given_back: Decimal | None = None) -> str:
     """The invoice or credit note as one self-contained page through the hub."""
     model = _keyword_model("invoice" if original_invoice is None else "credit_note", customer_name,
                            title=title, number=number, posting_date=posting_date, due_date=due_date,
                            original_invoice=original_invoice, lines=lines, subtotal=subtotal,
                            discount=discount, taxes=taxes, tax_currency=tax_currency, total=total,
-                           paid=paid, outstanding=outstanding, currency=currency)
+                           paid=paid, given_back=given_back, outstanding=outstanding, currency=currency)
     return hub_render_html(model, branding_from_dict(company_name, {}))
 
 
@@ -373,10 +373,13 @@ def get_invoice_model(ctx: Ctx, said: str) -> dict:
                 "number": invoice["number"],
                 "posting_date": dt.date.fromisoformat(invoice["posting_date"]),
                 "due_date": dt.date.fromisoformat(invoice["due_date"]) if invoice["due_date"] else None,
+                "issued": dt.date.fromisoformat(invoice["issued"]) if invoice.get("issued") else None,
                 "valid_till": None, "original_invoice": None, "order": invoice["order"],
                 "opening": invoice["opening"], "lines": lines, "subtotal": subtotal,
                 "discount": discount, "taxes": taxes, "tax_currency": tax_currency,
                 "total": _q(currency, invoice["total"]), "paid": _q(currency, invoice["paid"]),
+                "given_back": (_q(currency, invoice["given_back"])
+                               if to_decimal(invoice["given_back"] or "0") != 0 else None),
                 "outstanding": _q(currency, invoice["outstanding"]), "currency": currency}
     assert note is not None
     currency = note["currency"]
@@ -394,7 +397,7 @@ def get_invoice_model(ctx: Ctx, said: str) -> dict:
             "due_date": None, "valid_till": None, "original_invoice": note["original_invoice"],
             "undone_on": dt.date.fromisoformat(note["undone_on"]) if note["undone_on"] else None,
             "lines": lines, "subtotal": subtotal, "discount": None, "taxes": taxes,
-            "tax_currency": tax_currency, "total": total, "paid": total,
+            "tax_currency": tax_currency, "total": total, "paid": total, "given_back": None,
             "outstanding": _q(currency, ZERO), "currency": currency}
 
 
@@ -414,7 +417,11 @@ def get_estimate_model(ctx: Ctx, said: str) -> dict:
              for ln in out["lines"]]
     subtotal = _q(currency, sum((ln["amount"] for ln in lines), ZERO))
     total = _q(currency, out["total"])
-    return {"kind": "estimate", "title": "Quote", "company_name": ctx.company_name,
+    words = call_service(ctx, "sales_documents", "sales.tax_words", {
+        "customer_id": out["customer_id"],
+        "lines": [{"item_id": ln["item_id"], "rate": ln["rate"], "listed": ln.get("listed")}
+                  for ln in out["lines"]]})["words"]
+    return {"kind": "estimate", "title": "Quote", "company_name": ctx.company_name, "tax_words": words,
             "profile": company_profile(ctx), "customer": _customer_row(ctx, out["customer_id"]),
             "customer_name": out["customer"],
             "billing": _address_dict(call_service(ctx, "sales_documents", "sales.estimate_billing",
@@ -445,10 +452,12 @@ def to_document_model(data: dict, link: Link | None = None) -> DocumentModel:
                   city=_set(customer.get("city")), address=address)
     if kind == "estimate":
         references = [f"{data['number']}, dated {data['posting_date']:%d %b %Y}, "
-                      f"valid until {data['valid_till']:%d %b %Y}."]
+                      f"valid until {data['valid_till']:%d %b %Y}.", *data.get("tax_words", [])]
     else:
         references = [_invoice_reference(data["number"], data["posting_date"], data["due_date"],
                                          data["original_invoice"])]
+        if data.get("issued") is not None:
+            references.append(f"Issued {data['issued']:%d %b %Y}.")
         if data.get("order") is not None:
             references.append(f"Order {data['order']}.")
     terms = (terms_line(data["posting_date"], data["due_date"], bool(data.get("opening", False)))
@@ -466,6 +475,8 @@ def to_document_model(data: dict, link: Link | None = None) -> DocumentModel:
                            taxes=_hub_taxes(data["taxes"]), tax_currency=data["tax_currency"],
                            total=format(to_decimal(data["total"]), "f"),
                            paid=format(to_decimal(data["paid"]), "f"),
+                           given_back=(format(to_decimal(data["given_back"]), "f")
+                                       if data.get("given_back") is not None else None),
                            due=format(to_decimal(data["outstanding"]), "f"))
     return DocumentModel(kind=kind, template=template, title=data["title"], number=data["number"],
                          date=data["posting_date"], currency=data["currency"], file_word=_FILE_WORDS[kind],
@@ -497,9 +508,28 @@ def get_document_model(ctx: Ctx, said: str) -> dict:
 
 _INVOICE_KEYS = ("title", "company_name", "customer_name", "number", "posting_date", "due_date",
                  "original_invoice", "lines", "subtotal", "discount", "taxes", "tax_currency", "total",
-                 "paid", "outstanding", "currency")
+                 "paid", "given_back", "outstanding", "currency")
 _ESTIMATE_KEYS = ("title", "company_name", "customer_name", "number", "posting_date", "valid_till",
                   "lines", "subtotal", "total", "currency")
+
+
+def _invoice_figures(sh: Shown, stored: dict) -> tuple[list[str], str]:
+    """The figures of an invoice's answer, recorded in the order of the text: total, paid (an invoice
+    only), given back (only when the page shows the row), outstanding. The second value is the words
+    the html summary adds between total and outstanding."""
+    number = stored["number"]
+    figures = [sh.amount(stored["total"], "total", number)]
+    words = ""
+    if stored.get("paid") is not None:
+        paid_text = sh.amount(stored["paid"], "paid", number)
+        figures.append(paid_text)
+        words += f"paid {paid_text} {sh.currency}, "
+    if stored.get("given_back") is not None:
+        back_text = sh.amount(stored["given_back"], "given_back", number)
+        figures.append(back_text)
+        words += f"given back {back_text} {sh.currency}, "
+    figures.append(sh.amount(stored["outstanding"], "outstanding", number))
+    return figures, words
 
 
 def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
@@ -511,20 +541,17 @@ def get_invoice_document(ctx: Ctx, inp: InvoiceDocument) -> Result:
     due_date = stored["due_date"].isoformat() if stored["due_date"] is not None else None
     if inp.format == "html":
         body = hub_render_html(model, brand)
-        total_text = sh.amount(stored["total"], "total", stored["number"])
-        outstanding_text = sh.amount(stored["outstanding"], "outstanding", stored["number"])
-        figures = [total_text, outstanding_text]
+        figures, paid_words = _invoice_figures(sh, stored)
+        total_text, outstanding_text = figures[0], figures[-1]
         text = (f"{stored['title']} {stored['number']} as HTML. Total {total_text} {sh.currency}, "
-                f"outstanding {outstanding_text} {sh.currency}.")
+                f"{paid_words}outstanding {outstanding_text} {sh.currency}.")
         data = {"number": stored["number"], "total": format(stored["total"], "f"),
                 "outstanding": format(stored["outstanding"], "f"), "due_date": due_date,
                 "parties": parties, "html": body}
         _add_pay_link(ctx, stored, data)
         return Result(_with_note(ctx, stored, text, data), data, figures, sh.amounts)
     text = hub_render_text(model, brand)
-    total_text = sh.amount(stored["total"], "total", stored["number"])
-    outstanding_text = sh.amount(stored["outstanding"], "outstanding", stored["number"])
-    figures = [total_text, outstanding_text]
+    figures, _ = _invoice_figures(sh, stored)
     data = {"number": stored["number"], "total": format(stored["total"], "f"),
             "outstanding": format(stored["outstanding"], "f"), "due_date": due_date, "parties": parties}
     _add_pay_link(ctx, stored, data)
@@ -549,12 +576,16 @@ def get_estimate_document(ctx: Ctx, inp: EstimateDocument) -> Result:
                 f"valid until {stored['valid_till']:%d %b %Y}.")
         data = {"number": stored["number"], "total": format(stored["total"], "f"),
                 "valid_till": stored["valid_till"].isoformat(), "parties": parties, "html": body}
+        if stored["tax_words"]:
+            data["tax_words"] = stored["tax_words"]
         return Result(text, data, figures, sh.amounts)
     text = hub_render_text(model, brand)
     total_text = sh.amount(stored["total"], "total", stored["number"])
     figures = [total_text]
     data = {"number": stored["number"], "total": format(stored["total"], "f"),
             "valid_till": stored["valid_till"].isoformat(), "parties": parties}
+    if stored["tax_words"]:
+        data["tax_words"] = stored["tax_words"]
     if inp.format == "pdf":
         link = pdf_url(stored["number"])
         text = f"{text} PDF: {link}."
@@ -565,7 +596,7 @@ def get_estimate_document(ctx: Ctx, inp: EstimateDocument) -> Result:
 CONTRACT = Contract(
     "get_invoice_document", "sales_documents", "read",
     "Show one invoice or credit note as a document, in text, self-contained html, or a PDF link.",
-    InvoiceDocument, run=get_invoice_document, amounts=("total", "outstanding"))
+    InvoiceDocument, run=get_invoice_document, amounts=("total", "paid", "given_back", "outstanding"))
 
 ESTIMATE_CONTRACT = Contract(
     "get_estimate_document", "sales_documents", "read",

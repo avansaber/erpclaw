@@ -29,7 +29,7 @@ def test_full_refund_reopens_the_invoice(stage, monkeypatch):
     refund_id = plant_finding(engine, "stripe", "refund", "re_104", "135.00", charge="ch_104",
                               invoice=number)
     card, posted = post_results(engine, owner)
-    assert figures(card)["Refund"] == ["135.00"]
+    assert figures(card)["Refund"] == ["135.00", "135.00"]
     assert sorted(books_amounts(card)) == ["135.00", "135.00"]
     assert posted["data"] == {"posted": 1, "pending": []}
     assert sorted(ledger_lines(posted)) == [("1195", "credit", "135.00", None),

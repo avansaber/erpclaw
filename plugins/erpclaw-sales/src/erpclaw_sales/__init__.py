@@ -189,10 +189,10 @@ _BASE_USES = (["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_
               # optional: sales loads, and sells services, without the stock plugin (a stock item then gets the
               # planned reply)
               + [f"stock.{name}?" for name in ("choose_warehouse", "preview_issue", "issue",
-                                                "preview_return", "return_in", "preview_reverse",
-                                                "reverse_movements")]
+                                                "preview_return", "return_in", "returnable",
+                                                "preview_reverse", "reverse_movements")]
               + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "tax.rates_by_id?", "tax.stored_lines?",
-                 "tax.stored_lines_batch?", "tax.exempt_row?", "tax.choices_on?", "currency.lookup_rate?",
+                 "tax.stored_lines_batch?", "tax.exempt_row?", "tax.item_rows?", "tax.choices_on?", "currency.lookup_rate?",
                  "currency.convert?",
                  "bank.default_account?", "bank.unlink_voucher?",
                  "payments.preview_switch_off_link?", "payments.switch_off_link?", "payments.document_undone?", "payments.pay_link_note?",
@@ -326,7 +326,7 @@ def _collect(gathered: Joined | None = None) -> dict:
         metrics_by_name["invoice_count"],
         OPEN_INVOICE_COUNT,
     ], list(metrics_by_name.values()), "metric")
-    services = _joined_parts([*REPORT_SERVICES, s.INVOICE_TAX, *rem.SERVICES, VOUCHER_NUMBERS,
+    services = _joined_parts([*REPORT_SERVICES, s.INVOICE_TAX, s.SALE_TOTALS, *rem.SERVICES, rec.RECURRING_TAXES, VOUCHER_NUMBERS,
                               mi.PREVIEW_MAKE_INVOICE, mi.MAKE_INVOICE, mi.INVOICE_STATE, *ps.SERVICES],
                              joined.services, "service")
     effects = dict(_BASE_CONTRACT_EFFECTS)

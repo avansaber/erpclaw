@@ -1,14 +1,15 @@
 """Sales tax report: per tax for a period, sales, tax collected, tax on bills,
-paid to the office and owed, with what was owed before and at the end.
+paid to the office, other entries and owed, with what was owed before and at the end.
 
-Every figure comes from `owed_by_tax` in this package: one call for the
-period, one to its start (the day before) for owed before, and one to its end
-for owed at the end. No tax figure is worked out here and no tax row or ledger
-line is read. The basis is accrual, as the shared math is.
+Every tax figure comes from one call of `owed_by_tax` in this package. The owed at
+the end is the balance of the tax account; owed before, the period's owed and
+the end add up. No tax figure is worked out here and no tax row or ledger
+line is read. The basis is accrual, as the shared math is. One more line, the
+sales that no tax row holds, comes from `sales_without_tax` in the same module, and the purchases that none
+holds from `purchases_without_tax`.
 """
 from __future__ import annotations
 
-import datetime as dt
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -20,7 +21,7 @@ from erpclaw_core.declarations import Report
 from erpclaw_core.money import quantize
 from erpclaw_core.periods import Period, fiscal_year_bounds, fiscal_year_of, period_for
 
-from .report import owed_by_tax
+from .report import owed_by_tax, purchases_without_tax, sales_without_tax
 
 FILTERS = ("customer", "supplier", "party", "account", "order", "requester",
            "old_days", "root_type")
@@ -50,7 +51,8 @@ def _period(ctx: Ctx, inp) -> Period:
 
 def build(ctx: Ctx, inp) -> Result:
     """One row per tax for the period, in name order, with the owed balance
-    before the period and at its end, and the check lines for foreign
+    before the period and at its end (the balance of the tax account), the
+    entries that no tax document made, and the check lines for foreign
     vouchers whose rows and posting differ."""
     if getattr(inp, "as_of", None) is not None:
         raise Refusal("The sales tax report covers a period: send a period, not a date.",
@@ -69,15 +71,8 @@ def build(ctx: Ctx, inp) -> Result:
                       {**data_head, "rows": [], "total": None, "total_at_end": None},
                       [], [])
     zero = quantize(Decimal(0), ctx.currency)
-    try:
-        before_day = period.start - dt.timedelta(days=1)
-    except OverflowError:
-        before = {}
-    else:
-        before = {p.name: p.owed for p in owed_by_tax(ctx, None, before_day)}
-    at_end = {p.name: p.owed for p in owed_by_tax(ctx, None, period.end)}
     total = sum((p.owed for p in per), zero)
-    total_end = sum((at_end.get(p.name, zero) for p in per), zero)
+    total_end = sum((p.at_end for p in per), zero)
     sh = Shown(ctx.currency)
     figures: list[str] = []
     head_total = sh.amount(total, "total", "owed for the period")
@@ -89,19 +84,34 @@ def build(ctx: Ctx, inp) -> Result:
              f"{head_end} owed at {period.end:%d %b %Y}."]
     rows = []
     for p in per:
-        owed_before = before.get(p.name, zero)
-        owed_end = at_end.get(p.name, zero)
         shown = []
         for value, column in ((p.base, "base"), (p.collected, "collected"),
-                              (p.on_bills, "on_bills"), (p.to_office, "paid"),
-                              (p.owed, "owed"), (owed_before, "owed_before"),
-                              (owed_end, "owed_at_end")):
+                              (p.on_bills, "on_bills"), (p.to_office, "paid")):
             figure = sh.amount(value, "row", f"{p.name} {column}")
             figures.append(figure)
             shown.append(figure)
+        other_text = ""
+        if p.other != zero:
+            figure = sh.amount(p.other, "row", f"{p.name} other")
+            figures.append(figure)
+            other_text = f", other entries {figure}"
+        # the amounts are added in the order the text reads them
+        tail = []
+        for value, column in ((p.owed, "owed"), (p.before, "owed_before")):
+            figure = sh.amount(value, "row", f"{p.name} {column}")
+            figures.append(figure)
+            tail.append(figure)
+        from_move = ""
+        if p.before_move != zero:
+            figure = sh.amount(p.before_move, "row", f"{p.name} before the move")
+            figures.append(figure)
+            from_move = f" ({figure} of it from before the move)"
+        figure = sh.amount(p.at_end, "row", f"{p.name} owed_at_end")
+        figures.append(figure)
+        tail.append(figure)
         lines.append(f"  {p.name}: sales {shown[0]}, tax collected {shown[1]}, "
-                     f"on bills {shown[2]}, paid to the office {shown[3]}, owed {shown[4]}; "
-                     f"owed before {shown[5]}, owed at the end {shown[6]}.")
+                     f"on bills {shown[2]}, paid to the office {shown[3]}{other_text}, owed {tail[0]}; "
+                     f"owed before {tail[1]}{from_move}, owed at the end {tail[2]}.")
         checks = []
         for check in p.checks:
             rows_figure = sh.amount(check.rows, "row", f"{p.name} rows")
@@ -117,15 +127,33 @@ def build(ctx: Ctx, inp) -> Result:
                      "collected": _money(p.collected, ctx.currency),
                      "on_bills": _money(p.on_bills, ctx.currency),
                      "paid": _money(p.to_office, ctx.currency),
+                     "other": _money(p.other, ctx.currency),
                      "owed": _money(p.owed, ctx.currency),
-                     "owed_before": _money(owed_before, ctx.currency),
-                     "owed_at_end": _money(owed_end, ctx.currency),
+                     "owed_before": _money(p.before, ctx.currency),
+                     "before_move": _money(p.before_move, ctx.currency),
+                     "owed_at_end": _money(p.at_end, ctx.currency),
                      "checks": checks})
+    # the sales and purchases that no tax row holds: with the base of the taxed lines they make all of them before tax
+    without = sales_without_tax(ctx, period.start, period.end)
+    bought = purchases_without_tax(ctx, period.start, period.end)
+    if without is not None:
+        figure = sh.amount(without, "row", "sales without a tax")
+        figures.append(figure)
+        lines.append(f"Sales without a tax: {figure}." + (
+            " Purchases without a tax are not in this report." if bought is None else ""))
+        lines.append("Not in it: income typed in without an invoice, and the sale of an asset.")
+    if bought is not None:
+        figure = sh.amount(bought, "row", "purchases without a tax")
+        figures.append(figure)
+        lines.append(f"Purchases without a tax: {figure}. Not in it: goods received without a bill, and costs "
+                     "booked from a bank line.")
     data = {**data_head, "rows": rows, "total": _money(total, ctx.currency),
-            "total_at_end": _money(total_end, ctx.currency)}
+            "total_at_end": _money(total_end, ctx.currency),
+            "sales_without_tax": None if without is None else _money(without, ctx.currency),
+            "purchases_without_tax": None if bought is None else _money(bought, ctx.currency)}
     return Result("\n".join(lines), data, figures, sh.amounts)
 
 
 REPORT = Report("sales_tax",
-                "Sales tax: collected, on bills, paid to the office and owed, per tax",
+                "Sales tax: collected, on bills, paid to the office, other entries and owed, per tax",
                 build)

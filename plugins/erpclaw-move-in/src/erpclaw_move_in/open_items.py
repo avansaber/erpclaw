@@ -337,6 +337,8 @@ def _resolve_party(ctx: Ctx, spec: dict, party_name: str, number: int, create_mi
         except Refusal as exc:
             if exc.code == f"{spec['party']}_unknown" and create_missing:
                 return Resolved()
+            if exc.code == f"{spec['party']}_ambiguous" and len(exc.options) == 1:  # one similar name: near
+                return Resolved(near=exc.options[0])
             raise Refusal(_row_text(number, exc.message), "import_row", field="file") from None
         if text_key(party["name"]) == key:  # one of several equal names, the file's exactly
             return Resolved(party=party)

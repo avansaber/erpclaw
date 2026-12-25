@@ -32,7 +32,7 @@ from . import order_tables as ot
 from . import progress as pg
 from . import tables as t
 from .bills import refuse_blank_line_taxes
-from .order_taxes import check_usable, encoded, line_taxes, tax_names
+from .order_taxes import check_usable, encoded, held_taxes, held_words, line_taxes, tax_names
 from .orders import (PLANNED_STOCK, Discount, Number, OrderTaxLine, PurchaseOrderLineInput,
                      check_line_account, compute_order_tax, line_amount, resolve_line_warehouse)
 
@@ -187,6 +187,8 @@ class AddedLine:
     warehouse_id: str | None = None
     warehouse_name: str | None = None
     warn_no_warehouse: bool = False
+    held_names: list[str] | None = None  # the taxes the item holds for purchases, when the line named none
+    tax_row_id: str | None = None
 
 
 @dataclass
@@ -308,6 +310,8 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
             found.append(item)
         if any(item.get("kind") == "stock" for item in found) and not is_enabled(ctx.conn, "stock"):
             raise Refusal(PLANNED_STOCK, "planned", capability="planned.stock")
+        held = held_taxes(ctx, [item["id"] for line, item in zip(inp.add_lines, found) if line.taxes is None],
+                          order["order_date"])
         for n, (line, item) in enumerate(zip(inp.add_lines, found)):
             account = check_line_account(ctx, item, line.account, f"add_lines.{n}.account")
             warehouse_id, warehouse_name, warn = resolve_line_warehouse(
@@ -331,7 +335,9 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
                                    line.expected_date or order["delivery_date"],
                                    _kept_text(line.description),
                                    dict(line.dimensions) if line.dimensions else None, tags, filled_rate,
-                                   line.expected_date is None, n, warehouse_id, warehouse_name, warn))
+                                   line.expected_date is None, n, warehouse_id, warehouse_name, warn,
+                                   held[item["id"]].names if line.taxes is None and item["id"] in held else None,
+                                   held[item["id"]].row_id if line.taxes is None and item["id"] in held else None))
     kept_nos = [n for n in sorted(by_no) if n not in removed]
     if not kept_nos and not added:
         raise Refusal(f"{number} keeps at least one line.", "order_needs_line")
@@ -358,8 +364,8 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
                           "quantity": line.quantity, "rate": line.rate, "discount": line.discount,
                           "discount_spelling": line.discount_spelling, "amount": line.amount,
                           "expected_date": line.expected_date, "description": line.description,
-                          "added": line, "taxes": tax_names(ctx, inp.add_lines[line.index].taxes,
-                                                            order["order_date"])})
+                          "added": line, "taxes": line.held_names if line.held_names is not None else tax_names(
+                              ctx, inp.add_lines[line.index].taxes, order["order_date"])})
     # A date or a note changes no amount. Else each line is taxed again, as when the order was made.
     moved = bool(removed or added) or any(
         slot.get("quantity", to_decimal(by_no[n]["quantity"])) != to_decimal(by_no[n]["quantity"])
@@ -389,6 +395,7 @@ def _resolve_change(ctx: Ctx, inp: ChangePurchaseOrder) -> ChangePlan:
     rows = {("company", ctx.company_id), ("party", order["supplier_id"]), ("purchase_order", order["id"])}
     rows |= {("purchase_order_line", ln["id"]) for ln in stored}
     rows |= {("item", ln["item_id"]) for ln in new_lines} | {("item", ln["item_id"]) for ln in stored}
+    rows |= {("tax_item", line.tax_row_id) for line in added if line.tax_row_id is not None}
     rows |= {("tax_rate", tax_id) for ln in new_lines for tax_id in ln.get("tax_ids", ())}
     for line in added:
         if line.account_id is not None:
@@ -583,6 +590,11 @@ def preview_change(ctx: Ctx, inp: ChangePurchaseOrder) -> Preview:
             iso = line.expected_date.isoformat()
             sh.filled(f"add_lines.{line.index}.expected_date", iso, "delivery_date",
                       f"{iso}: you did not send add_lines.{line.index}.expected_date, so the delivery date is used.")
+        if line.tax_row_id is not None:
+            shown = held_words(line.held_names or [])
+            sh.filled(f"add_lines.{line.index}.taxes", shown, "item_tax",
+                      f"{shown}: you did not send add_lines.{line.index}.taxes, so the tax that "
+                      f"{line.item['name']} holds for purchases is used.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()

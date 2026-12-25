@@ -24,7 +24,7 @@ MANIFEST = Manifest(
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],
     uses=["sales.invoice_tax", "sales.invoice_document", "sales.credit_note_document",
-              "sales.estimate_billing", "sales.order_document", "sales.delivery_document",
+              "sales.estimate_billing", "sales.order_document", "sales.tax_words", "sales.delivery_document",
               "sales.statement_rows", "sales_quotes.get_estimate", "payments.pay_link_note?"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],
     plugin_contract="plugin/6", tier="default",

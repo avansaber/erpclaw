@@ -187,6 +187,37 @@ def free_quantity(ctx: Ctx, item_id: str, warehouse_id: str | None = None) -> di
     return {"warehouses": rows, "read_set": read_set}
 
 
+def order_holds(ctx: Ctx) -> dict[tuple[str, str], Decimal]:
+    """What open customer orders still have to deliver and no reservation covers, by item and warehouse (the
+    warehouse that the order line would take from). Only pairs with something held are in it. With the sales
+    plugin off it is empty."""
+    try:
+        lines = call_service(ctx, "stock", "sales.open_order_lines", {})["lines"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {}
+    due: dict[tuple[str, str], Decimal] = {}
+    numbers: dict[tuple[str, str], set[str]] = {}
+    for line in lines:
+        if line["warehouse_id"] is None:
+            continue
+        key = (line["item_id"], line["warehouse_id"])
+        due[key] = due.get(key, ZERO) + Decimal(line["due"])
+        numbers.setdefault(key, set()).add(line["number"])
+    out = {}
+    for key, wanted in due.items():
+        reservations = _reservations(ctx, key[0], key[1])
+        orders = _matched_orders(ctx, {r["order_number"] for r in reservations if r["order_number"]})
+        rests = _open_rests(ctx, reservations, orders)
+        said = {n for n, hit in orders.items() if hit is not None and hit[0] in numbers[key]}
+        covered = sum((rests.get(r["id"], ZERO) for r in reservations if r["order_number"] in said), ZERO)
+        held = wanted - covered
+        if held > 0:
+            out[key] = held
+    return out
+
+
 def _default_warehouse(ctx: Ctx, stock_item: dict) -> dict:
     """The warehouse a reserve takes when none is named: the item's own default, else the company's."""
     if stock_item["default_warehouse_id"] is not None:
@@ -484,5 +515,5 @@ SERVICES = [FREE_QUANTITY, OPEN_RESERVATIONS]
 DECLARES = {
     "tool_areas": {"reserve_stock": ToolPlace(area="stock", place=120),
                    "release_reservation": ToolPlace(area="stock", place=130)},
-    "uses": ["sales.order_states?"],
+    "uses": ["sales.order_states?", "sales.open_order_lines?"],
 }

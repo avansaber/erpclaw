@@ -217,7 +217,7 @@ def build(ctx: Ctx, inp) -> Result:
         )
 
     if not items:
-        text = shared.zero_text()
+        text = shared.nobody_owes_text()
         if capped and asked is not None:
             text = f"{text} Asked {asked:%d %b %Y}, answered as of today {as_of:%d %b %Y}."
         if sales_off:

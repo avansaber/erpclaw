@@ -125,7 +125,7 @@ def test_2_partly_paid_bill_shows_outstanding(books):
     res = _report(eng, owner, as_of=AS_OF)
     assert res["data"]["rows"] == []
     assert res["data"]["total"] == "0.00"
-    assert res["text"] == "No entries in that period."
+    assert res["text"] == "Nobody owes anything."
 
 
 def test_3_opening_and_delivery_beside_bills(books):
@@ -154,19 +154,21 @@ def test_3_opening_and_delivery_beside_bills(books):
 
     res = _report(eng, owner, as_of=AS_OF)
     assert res["data"]["total"] == "370.00"
+    # The delivery has no bill yet: it is expected 30 days after its day (the supplier has no days), so on
+    # 31 Mar it is not late. Its due day stays empty.
     assert res["data"]["buckets"] == {
-        "current": "0.00", "1_30": "250.00", "31_60": "0.00",
+        "current": "200.00", "1_30": "50.00", "31_60": "0.00",
         "61_90": "0.00", "over_90": "120.00"}
     assert res["data"]["rows"] == [
         {"supplier": "North Wind", "bill": opening_number, "source_type": "opening",
          "due_date": None, "posting_date": "2025-01-01",
          "age_days": 454, "outstanding": "120.00", "bucket": "over_90"},
-        {"supplier": SUPPLIER, "bill": gr_number, "source_type": "stock_goods_received",
-         "due_date": None, "posting_date": "2026-03-05",
-         "age_days": 26, "outstanding": "200.00", "bucket": "1_30"},
         {"supplier": SUPPLIER, "bill": bill_number, "source_type": "supplier_bill",
          "due_date": "2026-03-20", "posting_date": "2026-03-01",
          "age_days": 11, "outstanding": "50.00", "bucket": "1_30"},
+        {"supplier": SUPPLIER, "bill": gr_number, "source_type": "stock_goods_received",
+         "due_date": None, "expected_date": "2026-04-04", "posting_date": "2026-03-05",
+         "age_days": -4, "outstanding": "200.00", "bucket": "current"},
     ]
     assert res["data"]["subtotals"] == [
         {"supplier": SUPPLIER, "total": "250.00"},
@@ -188,10 +190,10 @@ def test_4_unknown_supplier_refuses(books):
     assert res["code"] == "supplier_unknown"
 
 
-def test_5_nothing_owed_answers_no_entries(books):
+def test_5_nothing_owed_says_nobody_owes(books):
     eng, owner = books
     _record_bill(eng, owner, SUPPLIER, "100.00", "2026-03-01", "2026-03-20", submit=False)
     res = _report(eng, owner, as_of=AS_OF)
     assert res["data"]["rows"] == []
     assert res["data"]["total"] == "0.00"
-    assert res["text"] == "No entries in that period."
+    assert res["text"] == "Nobody owes anything."

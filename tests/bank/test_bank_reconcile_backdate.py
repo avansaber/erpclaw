@@ -1,9 +1,9 @@
-"""A reconciliation counts every books line on or before the statement date.
+"""A closing counts every books line on or before the statement date.
 
-A bank posting dated on or before the last reconciliation checkpoint but entered
-after it must still count: the run reconciles against the books balance at the
-statement date, from every line on or before it. Fresh made-up books, through
-the door.
+A bank posting dated on or before the last closing but entered after it still
+counts: the books balance at the statement date holds every line on or before
+it, and a line that the bank has not shown is on the list "not at the bank
+yet". Fresh made-up books, through the door.
 """
 from __future__ import annotations
 
@@ -66,10 +66,9 @@ def _rows(card):
     return {row["label"]: row for row in card["rows"]}
 
 
-def test_backdated_line_counts_in_next_run_difference(fresh):
-    engine, owner = fresh
+def _february(engine, owner) -> None:
     _setup_january(engine, owner)
-    # Entered after the January checkpoint, dated on or before it.
+    # Entered after the January closing, dated before it; the bank never showed it.
     _approve(engine, owner, door.act(engine, "record_payment", {
         "customer": "Bright Dental", "amount": "200.00",
         "date": "2026-01-28", "account": "1120"}, owner))
@@ -78,40 +77,39 @@ def test_backdated_line_counts_in_next_run_difference(fresh):
         "date": "2026-02-10", "account": "1120"}, owner))
     _approve(engine, owner, door.act(engine, "import_statement", {
         "account": "1120", "file_name": "february.csv", "content": FEB_CSV}, owner))
+
+
+def test_backdated_line_is_on_the_list_of_the_next_closing(fresh):
+    engine, owner = fresh
+    _february(engine, owner)
     card = door.act(engine, "reconcile_account", {
         "account": "1120", "statement": "february.csv",
         "statement_date": "2026-02-28", "closing_balance": "6100.00"}, owner)
     assert card["kind"] == "card", card
     rows = _rows(card)
-    # Books balance at 28 Feb is 5000 + 100 + 200 + 1000 = 6300; closing 6100.
+    # Books balance at 28 Feb is 5000 + 100 + 200 + 1000 = 6300; the bank has not shown the 200.00: 6100.
     assert rows["Start"]["value"] == "5,100.00", card["rows"]
     assert rows["Books total"]["value"] == "+1,200.00, 2 lines", card["rows"]
-    assert rows["Difference"]["value"] == "-200.00", card["rows"]
+    assert rows["Difference"]["value"] == "0.00", card["rows"]
+    # a deposit not at the bank after 10 days stands under a heading of its own
+    assert [row for row in card["rows"] if row["label"] == "Not at the bank yet"] == []
+    [listed] = [row["value"] for row in card["rows"] if row["label"] == "Look at these"]
+    assert listed.startswith("28 Jan PAY-") and listed.endswith(" +200.00, 31 days"), listed
+    assert rows["Total of the list"]["value"] == "+200.00, 1 line", card["rows"]
     posted = _approve(engine, owner, card)
-    assert posted["data"]["difference"] == "-200.00", posted
+    assert (posted["data"]["difference"], posted["data"]["closed"]) == ("0.00", True), posted
 
 
 def test_explain_difference_lists_backdated_line(fresh):
     engine, owner = fresh
-    _setup_january(engine, owner)
-    _approve(engine, owner, door.act(engine, "record_payment", {
-        "customer": "Bright Dental", "amount": "200.00",
-        "date": "2026-01-28", "account": "1120"}, owner))
-    _approve(engine, owner, door.act(engine, "record_payment", {
-        "customer": "Bright Dental", "amount": "1000.00",
-        "date": "2026-02-10", "account": "1120"}, owner))
-    _approve(engine, owner, door.act(engine, "import_statement", {
-        "account": "1120", "file_name": "february.csv", "content": FEB_CSV}, owner))
+    _february(engine, owner)
     answered = door.act(engine, "explain_difference", {
         "account": "1120", "statement": "february.csv",
         "closing_balance": "6100.00"}, owner)
     assert answered["kind"] == "read", answered
     data = answered["data"]
-    assert (data["start"], data["books_total"], data["closing"],
-            data["difference"]) == ("5100.00", "1200.00", "6100.00", "-200.00"), data
-    assert data["books_total"] == format(Decimal("1200.00"), "f")
+    assert (data["statement_date"], data["start"], data["books_total"], data["closing"],
+            data["difference"]) == ("2026-02-28", "5100.00", "1200.00", "6100.00", "0.00"), data
     amounts = [(a["of"], a["value"]) for a in answered["amounts"]]
-    assert ("difference", "-200.00") in amounts, answered["amounts"]
-    backdated = [c for c in data["candidates"]
-                 if c["date"] == "2026-01-28" and c["amount"] == "200.00"]
-    assert len(backdated) == 1, data["candidates"]
+    assert ("difference", "0.00") in amounts, answered["amounts"]
+    assert [(x["date"], x["amount"]) for x in data["not_at_the_bank_yet"]] == [("2026-01-28", "200.00")], data

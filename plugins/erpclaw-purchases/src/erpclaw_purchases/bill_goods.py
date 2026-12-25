@@ -273,7 +273,9 @@ def pick_order_line(ctx: Ctx, *, line_no: int, item_name: str, item_id: str, sup
                       options=labels, field=field,
                       choices=[{"label": label, "ref": label} for label in labels])
     raise Refusal(f"{item_name} is on no open order of {supplier['name']}. "
-                  "Name the order, or record the receipt first.", "goods_line_no_order", field=field)
+                  "Name the order. If the goods came with a delivery and no order, send goods_received with that "
+                  "delivery's number, and give the bill's lines as an account and an amount.",
+                  "goods_line_no_order", field=field)
 
 
 def _taken_by(ctx: Ctx, order_line_id: str, earlier: tuple, this: "line_balance.BillRow") -> tuple[dict, dict]:

@@ -95,6 +95,9 @@ class Boundary:
         elif table == "supplier_payable": return Rows(self.owed)
         elif table == "account_map": return Rows(["map-"+a for a in q["account_id_1"]])
         elif table == "stock_default_bin": return Rows()  # no default bin: a line with no bin stays outside bins
+        elif table == "stock_ledger_entry" and q.get("voucher_type_1") == "stock_landed_cost":
+            return Rows()  # no freight ever: a receipt at a group's rate may join it
+        elif table == "stock_landed_cost_line": return Rows()
         else: raise AssertionError((table,q))
         return Rows([] if row is None else [row])
 

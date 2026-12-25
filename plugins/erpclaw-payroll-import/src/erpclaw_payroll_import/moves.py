@@ -30,7 +30,9 @@ class Moves:
     journals: set[str] = field(default_factory=set)  # the postings that are move journals themselves
 
 
-def kept_moves(ctx: Ctx) -> Moves:
+def every_move(ctx: Ctx) -> list[dict]:
+    """Each move journal, first to last: its posting, number and posting number, the posting whose line it took,
+    that line (a ledger entry), and whether the move journal is reversed."""
     approval, outcome, p = m.approval, m.operation_outcome, m.posting
     rows = ctx.conn.execute(select(approval.c.read_set_json, p.c.id, p.c.voucher_id, p.c.seq)
         .join(outcome, outcome.c.approval_id == approval.c.id)
@@ -40,12 +42,21 @@ def kept_moves(ctx: Ctx) -> Moves:
         .order_by(p.c.seq)).all()
     undone = set(ctx.conn.execute(select(p.c.reverses_posting_id).where(
         p.c.company_id == ctx.company_id, p.c.reverses_posting_id.is_not(None))).scalars())
-    moves = Moves()
+    found = []
     for read_set, journal_id, number, seq in rows:
-        moves.journals.add(journal_id)
-        if journal_id in undone:
+        pairs = [pair[:2] for pair in json.loads(read_set)]
+        found.append({"journal": journal_id, "number": number, "seq": seq, "undone": journal_id in undone,
+                      "sources": [row_id for kind, row_id in pairs if kind == "posting"],
+                      "lines": [row_id for kind, row_id in pairs if kind == "ledger_entry"]})
+    return found
+
+
+def kept_moves(ctx: Ctx) -> Moves:
+    moves = Moves()
+    for move in every_move(ctx):
+        moves.journals.add(move["journal"])
+        if move["undone"]:
             continue
-        for kind, row_id in (pair[:2] for pair in json.loads(read_set)):
-            if kind == "posting":
-                moves.of_entry.setdefault(row_id, []).append(Move(number, journal_id, seq))
+        for row_id in move["sources"]:
+            moves.of_entry.setdefault(row_id, []).append(Move(move["number"], move["journal"], move["seq"]))
     return moves

@@ -242,5 +242,6 @@ def test_list_amounts_and_data(engine, monkeypatch):
     assert out["data"]["steps"] == [3]
     assert out["data"]["date"] == "2026-12-04"
     assert out["amounts"] == [{"what": "total", "of": number, "value": "56.00", "currency": "USD"},
+                              {"what": "paid", "of": number, "value": "0.00", "currency": "USD"},
                               {"what": "outstanding", "of": number, "value": "56.00", "currency": "USD"}]
     assert "total 56.00 USD, paid 0.00, still to pay 56.00 USD" in out["text"]

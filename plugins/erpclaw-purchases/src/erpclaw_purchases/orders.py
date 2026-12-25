@@ -33,7 +33,7 @@ from erpclaw_core.plugins import call_service, is_enabled
 
 from . import order_tables as ot
 from .bills import NO_TAX_NOTICE, refuse_blank_line_taxes
-from .order_taxes import encoded
+from .order_taxes import encoded, held_taxes, held_words
 from .suppliers import is_supplier_blocked as is_held, refuse_if_blocked
 
 NAME = "create_purchase_order"
@@ -117,6 +117,7 @@ class ResolvedLine:
     warehouse_id: str | None = None
     warehouse_name: str | None = None
     warn_no_warehouse: bool = False
+    tax_row_id: str | None = None  # set when the line took the taxes its item holds for purchases
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ class PlannedLine:
     warehouse_id: str | None = None
     warehouse_name: str | None = None
     warn_no_warehouse: bool = False
+    tax_row_id: str | None = None
 
 
 @dataclass
@@ -324,6 +326,8 @@ def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
     supplier = masters.find_supplier(ctx, inp.supplier)
     checked = check_order(ctx, supplier, inp.lines, lambda n, line: _named_item(ctx, n, line))
     resolved = []
+    held = held_taxes(ctx, [found.item["id"] for line, found in zip(inp.lines, checked) if line.taxes is None],
+                      ctx.today)
     for n, (line, found) in enumerate(zip(inp.lines, checked)):
         item = found.item
         discount = spelling = None
@@ -334,13 +338,17 @@ def _request(ctx: Ctx, inp: CreatePurchaseOrder) -> OrderRequest:
         else:
             rate, filled_rate = to_decimal(item["standard_rate"]), True
         taxes = tuple(name.strip() for name in (line.taxes or []) if name.strip())
+        tax_row_id = None
+        if line.taxes is None and item["id"] in held:  # nothing said: the item's own tax for purchases
+            taxes, tax_row_id = tuple(held[item["id"]].names), held[item["id"]].row_id
         resolved.append(ResolvedLine(
             item["id"], to_decimal(line.quantity), rate, discount, spelling,
             found.account["id"] if found.account is not None else None,
             line.expected_date or inp.delivery_date,
             line.description.strip() if line.description else None,
             dict(line.dimensions) if line.dimensions else None, taxes, filled_rate,
-            line.expected_date is None, found.warehouse_id, found.warehouse_name, found.warn_no_warehouse))
+            line.expected_date is None, found.warehouse_id, found.warehouse_name, found.warn_no_warehouse,
+            tax_row_id))
     return OrderRequest(supplier["id"], inp.delivery_date, tuple(resolved),
                         _kept(inp.terms_note), _kept(inp.delivery_note), _kept(inp.requester),
                         _kept(inp.supplier_ref))
@@ -450,9 +458,11 @@ def plan_order(ctx: Ctx, request: OrderRequest) -> OrderPlan:
         planned.append(PlannedLine(item, to_decimal(line.quantity), to_decimal(line.rate), line.discount,
                                    line.discount_spelling, gross, amount, account, line.expected_date,
                                    line.description, tags, line.taxes, line.filled_rate, line.filled_expected,
-                                   line.warehouse_id, line.warehouse_name, line.warn_no_warehouse))
+                                   line.warehouse_id, line.warehouse_name, line.warn_no_warehouse, line.tax_row_id))
         if line.warehouse_id is not None:
             rows.add(("stock_warehouse", line.warehouse_id))
+        if line.tax_row_id is not None:
+            rows.add(("tax_item", line.tax_row_id))
     taxed = compute_order_tax(
         ctx, [OrderTaxLine(line.amount, line.quantity, line.taxes) for line in planned],
         order_date, currency)
@@ -512,6 +522,11 @@ def preview_order(ctx: Ctx, request: OrderRequest) -> Preview:
             iso = line.expected_date.isoformat()
             sh.filled(f"lines.{n}.expected_date", iso, "delivery_date",
                       f"{iso}: you did not send lines.{n}.expected_date, so the delivery date is used.")
+        if line.tax_row_id is not None:
+            shown = held_words(list(line.taxes))
+            sh.filled(f"lines.{n}.taxes", shown, "item_tax",
+                      f"{shown}: you did not send lines.{n}.taxes, so the tax that {line.item['name']} holds "
+                      "for purchases is used.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()
                            ).hexdigest()

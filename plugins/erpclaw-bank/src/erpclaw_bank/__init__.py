@@ -31,7 +31,7 @@ _OWN_DECLARES: dict = {
                    "list_statements": ToolPlace(area="bank", place=40),
                    "reconcile_account": ToolPlace(area="bank", place=50),
                    "explain_difference": ToolPlace(area="bank", place=60)},
-    "uses": [],
+    "uses": ["*.voucher_numbers?"],
     "approval_amounts": [],
     "rights": {},
 }
@@ -79,7 +79,8 @@ MANIFEST = Manifest(
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0001", depends={}, conflicts=[],
     owned_tables=["bank_account_detail", "bank_statement", "bank_statement_line",
-                  "bank_line_link", "bank_reconcile_run", "bank_rule"],
+                  "bank_line_link", "bank_reconcile_run", "bank_rule", "bank_old_item",
+                  "bank_set_against"],
     contracts={c.name: c.effect for c in _CONTRACTS}, calls=[],
     slots={}, voucher_types=[],
     capabilities=Capabilities(network=[], files=[]), metrics=[],

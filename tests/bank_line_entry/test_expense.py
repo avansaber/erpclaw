@@ -193,3 +193,17 @@ def test_missing_kind_refuses(books):
         "account": "1100", "statement": "november.csv", "line_no": 1}, owner)
     assert (refused["kind"], refused["code"]) == ("refusal", "entry_kind_needed"), refused
     assert refused["text"] == "Say which entry this line makes: an expense, a transfer or a payment."
+
+
+def test_account_read_from_words_has_the_note_on_the_card(books):
+    engine, owner = books
+    approve(engine, owner, door.act(engine, "add_bank_account", {
+        "name": "Savings 4421", "bank": "First Bank", "account_no": "4421"}, owner))
+    approve(engine, owner, door.act(engine, "import_statement", {
+        "account": "1110", "file_name": "november.csv", "content": CSV}, owner))
+    card = door.act(engine, "post_line_entry", {
+        "account": "savings", "statement": "november.csv", "line_no": 1,
+        "entry_kind": "expense", "to_account": "6300"}, owner)
+    assert card["kind"] == "card", card
+    assert [(p["field"], p["value"], p["text"]) for p in card.get("filled_in", []) if p["why"] == "read_as"] == [
+        ("account", "1110 Savings 4421", "'savings' was read as 1110 Savings 4421.")]

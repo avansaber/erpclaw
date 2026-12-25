@@ -43,7 +43,6 @@ DRAFT_WORDS = ("A draft invoice cannot keep a lot, a serial number, the expired-
 
 NOT_TRACKED_WORDS = "Copper Wire is not tracked by lot, so it takes no lot number (B-12)."
 SERIAL_NOT_TRACKED_WORDS = "Copper Wire is not tracked by serial number, so it takes none (S-1)."
-CREDIT_LOT_REFUSAL = "Lot numbers on customer returns are not in ERPClaw yet."
 
 
 @pytest.fixture
@@ -204,13 +203,13 @@ def test_a_credit_note_line_serial_on_an_item_without_serials_is_refused_and_wri
     assert refused.data == {"item": "Copper Wire", "serial": "S-1"}  # the return refuses
 
 
-def test_a_credit_note_line_lot_is_refused_and_writes_nothing(stocked):
+def test_a_credit_note_line_lot_on_an_item_without_lots_is_refused_and_writes_nothing(stocked):
     number = _invoice(stocked, [{"item": "Copper Wire", "quantity": 2}])
     refused = _refused(stocked, "create_credit_note",
                        {"invoice": number, "items": [{"item": "Copper Wire", "quantity": 1, "lot": "B-12"}]})
-    assert refused.code == "stock_field_unsupported"
-    assert refused.message == CREDIT_LOT_REFUSAL
-    assert refused.data == {"field": "lot"}  # the return refuses
+    assert refused.code == "lot_not_tracked"
+    assert refused.message == NOT_TRACKED_WORDS
+    assert refused.data == {"item": "Copper Wire", "lot": "B-12"}  # the return refuses
 
 
 # ---------------------------------------------------------------- a field where no stock moves

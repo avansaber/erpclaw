@@ -110,8 +110,8 @@ def _row(out, name):
 
 def _zero_row(name):
     return {"tax": name, "base": "0.00", "collected": "0.00", "on_bills": "0.00",
-            "paid": "0.00", "owed": "0.00", "owed_before": "0.00",
-            "owed_at_end": "0.00", "checks": []}
+            "paid": "0.00", "other": "0.00", "owed": "0.00", "owed_before": "0.00",
+            "before_move": "0.00", "owed_at_end": "0.00", "checks": []}
 
 
 def test_each_tax_for_a_period(books, monkeypatch):
@@ -124,12 +124,12 @@ def test_each_tax_for_a_period(books, monkeypatch):
     assert [r["tax"] for r in data["rows"]] == ["EXEMPT0", "INPUT0", "INPUT6", "VAT", "VAT21"]
     assert _row(out, "VAT") == {
         "tax": "VAT", "base": "500.00", "collected": "100.00", "on_bills": "0.00",
-        "paid": "60.00", "owed": "40.00", "owed_before": "0.00",
-        "owed_at_end": "40.00", "checks": []}
+        "paid": "60.00", "other": "0.00", "owed": "40.00", "owed_before": "0.00",
+        "before_move": "0.00", "owed_at_end": "40.00", "checks": []}
     assert _row(out, "INPUT6") == {
         "tax": "INPUT6", "base": "0.00", "collected": "0.00", "on_bills": "15.00",
-        "paid": "0.00", "owed": "-15.00", "owed_before": "0.00",
-        "owed_at_end": "-15.00", "checks": []}
+        "paid": "0.00", "other": "0.00", "owed": "-15.00", "owed_before": "0.00",
+        "before_move": "0.00", "owed_at_end": "-15.00", "checks": []}
     for name in ("EXEMPT0", "INPUT0", "VAT21"):
         assert _row(out, name) == _zero_row(name), name
     assert (data["total"], data["total_at_end"]) == ("25.00", "25.00")
@@ -152,8 +152,8 @@ def test_the_report_equals_the_tax_owed_figure(books, monkeypatch):
         metric = _metric(eng, owner, period)
         by_name = {r["name"]: r["value"] for r in metric["data"]["rows"]}
         for row in report["data"]["rows"]:
-            assert Decimal(row["owed"]) == Decimal(by_name[row["tax"]]), (period, row)
-        assert Decimal(report["data"]["total"]) == Decimal(metric["data"]["value"]), period
+            assert Decimal(row["owed_at_end"]) == Decimal(by_name[row["tax"]]), (period, row)
+        assert Decimal(report["data"]["total_at_end"]) == Decimal(metric["data"]["value"]), period
         assert (report["data"]["from"], report["data"]["to"]) == (
             metric["data"]["from"], metric["data"]["to"]), period
     november = _report(eng, owner, NOVEMBER)
@@ -288,6 +288,7 @@ def foreign_books(monkeypatch, tmp_path):
 
 def _upgrade_tax_rows(eng):
     with eng.begin() as conn:
+        conn.execute(text("DROP TABLE tax_item"))  # books of that age have no table of items' taxes: tax_0007 makes it
         assert conn.execute(text("UPDATE alembic_version SET version_num = 'tax_0003' "
                                  "WHERE version_num LIKE 'tax\\_%'")).rowcount == 1
         migrate.upgrade_plugin(conn, "tax")

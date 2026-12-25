@@ -36,7 +36,7 @@ from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, Sh
 from erpclaw_core.dates import display_day
 from erpclaw_core.db import APPEND, MoneyText, Runtime, metadata, scale_check, sign_check
 from erpclaw_core.masters import customer_label, find_customer
-from erpclaw_core.money import fmt, to_decimal
+from erpclaw_core.money import fmt, quantize, to_decimal
 
 from . import mail_setup
 from . import recurring as rec
@@ -248,6 +248,12 @@ def _open_invoices(ctx: Ctx) -> list[tuple[dict, dict]]:
     return [(i, custs[i["customer_id"]]) for i in invs if i["customer_id"] in custs]
 
 
+def _paid(ctx: Ctx, inv: dict) -> Decimal:
+    """What is paid on the invoice: the payments that stand less the money given back on it, in its currency's
+    scale. Not the total less what is owed: a credit note and a discount lower what is owed and pay nothing."""
+    return quantize(s.paid_on(ctx, inv["id"]), inv["currency"] or ctx.currency)
+
+
 def _due(ctx: Ctx, as_of: date) -> tuple[list[DueReminder], list[DueReminder]]:
     """The reminders due on `as_of`: (mailable, cannot). The highest due step
     only; the lower due steps are named so the commit can mark them skipped."""
@@ -268,7 +274,7 @@ def _due(ctx: Ctx, as_of: date) -> tuple[list[DueReminder], list[DueReminder]]:
         top = max(avail)
         total, out = to_decimal(inv["total"]), to_decimal(inv["outstanding"])
         row = DueReminder(inv, cust, late, top, sorted(x for x in avail if x < top),
-                          total, total - out, out)
+                          total, _paid(ctx, inv), out)
         (cannot if not cust["email"] else due).append(row)
     return due, cannot
 
@@ -545,9 +551,9 @@ def list_due(ctx: Ctx, inp: ListDueReminders) -> Result:
         ccy = r.invoice["currency"]
         sh = Shown(ctx.currency) if ccy == ctx.currency else Shown(ccy)
         total_text = sh.amount(r.total, "total", r.invoice["number"])
+        paid_text = sh.amount(r.paid, "paid", r.invoice["number"])
         out_text = sh.amount(r.outstanding, "outstanding", r.invoice["number"])
         shown_amounts.extend(sh.amounts)
-        paid_text = fmt(r.paid, ccy)
         lines.append(f"  {r.invoice['number']}  {r.customer['name']:<18}  due {display_day(r.invoice['due_date'])}, "
                      f"{_late_text(r.days_late)}, step {_step_tag(r.step_days)}  "
                      f"total {total_text} {ccy}, paid {paid_text}, still to pay {out_text} {ccy}")
@@ -851,7 +857,7 @@ def _resolve_one(ctx: Ctx, said: str) -> OnePlan:
     mail_setup.check_reminder_sendable(ctx, state)
     smtp_ok, sender, folder_ok = state
     total, out = to_decimal(inv["total"]), to_decimal(inv["outstanding"])
-    return OnePlan(inv, cust, (ctx.today - inv["due_date"]).days, total, total - out, out,
+    return OnePlan(inv, cust, (ctx.today - inv["due_date"]).days, total, _paid(ctx, inv), out,
                    smtp_ok, sender, folder_ok)
 
 
@@ -1003,7 +1009,7 @@ RESUME_CONTRACT = WriteContract(
 LIST_DUE_CONTRACT = Contract(
     "list_due_reminders", "sales", "read",
     "List the payment reminders due on or before a date, with the invoices that cannot get one.",
-    ListDueReminders, run=list_due, amounts=("total", "outstanding"))
+    ListDueReminders, run=list_due, amounts=("total", "paid", "outstanding"))
 
 SEND_DUE_CONTRACT = WriteContract(
     "send_due_reminders", "sales", "write",

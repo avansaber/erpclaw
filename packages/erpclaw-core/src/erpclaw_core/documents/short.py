@@ -72,6 +72,8 @@ def render_text(model: DocumentModel, branding: Branding) -> str:
         parts.append(f"Total {fmt(to_decimal(money.total), model.currency)}.")
         if money.paid is not None:
             parts.append(f"Paid {fmt(to_decimal(money.paid), model.currency)}.")
+        if money.given_back is not None:
+            parts.append(f"Given back {fmt(to_decimal(money.given_back), model.currency)}.")
         if money.due is not None:
             parts.append(f"Outstanding {fmt(to_decimal(money.due), model.currency)}.")
     if model.link is not None:
@@ -106,6 +108,8 @@ def _money_html(model: DocumentModel) -> str:
     out.append(f"<p>Total {esc(fmt(to_decimal(money.total), model.currency))}.</p>")
     if money.paid is not None:
         out.append(f"<p>Paid {esc(fmt(to_decimal(money.paid), model.currency))}.</p>")
+    if money.given_back is not None:
+        out.append(f"<p>Given back {esc(fmt(to_decimal(money.given_back), model.currency))}.</p>")
     if money.due is not None:
         out.append(f"<p>Outstanding {esc(fmt(to_decimal(money.due), model.currency))}.</p>")
     return "".join(out)
