@@ -612,7 +612,8 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
         if request.settlement == "still_owed":
             items = payables.open_items(ctx, supplier["id"])
             rows.update(("supplier_payable", row["id"]) for row in items)
-            owed_after = sum((to_amount(row["outstanding"], ctx.currency) for row in items), total)
+            # "Owed in total" is books money: each open item at its books figure, not at the figure of its bill.
+            owed_after = sum((to_amount(row["functional_outstanding"], ctx.currency) for row in items), total)
     ledger.check_post(ctx, request.posting_date, VOUCHER, None, posting)
     mode, external = integration.system_of_record(ctx, "accounting")
     codes = {}

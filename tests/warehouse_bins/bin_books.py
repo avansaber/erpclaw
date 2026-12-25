@@ -17,6 +17,7 @@ from sqlalchemy import func, select  # noqa: E402
 from erpclaw_core import approvals  # noqa: E402
 from erpclaw_core import models as m  # noqa: E402
 from erpclaw_core.common import company_ctx  # noqa: E402
+from erpclaw_core.contracts import check_answer  # noqa: E402
 from erpclaw_core.plugins import REGISTRY  # noqa: E402
 
 DAY = date(2026, 1, 1)
@@ -47,10 +48,13 @@ def approved(b: Books, contract: str, **fields):
 
 
 def read(b: Books, contract: str, **fields):
-    """A read contract's result on the company's books."""
+    """A read contract's result on the company's books; the answer passes the check of the contract's amounts, as at
+    the door."""
     c = REGISTRY.contracts[contract]
     with b.engine.connect() as conn:
-        return c.run(company_ctx(conn, company_id=b.company), c.input_model.model_validate(fields))
+        out = c.run(company_ctx(conn, company_id=b.company), c.input_model.model_validate(fields))
+    check_answer(c, out)
+    return out
 
 
 def ledger_lines(b: Books) -> int:

@@ -5,6 +5,7 @@ from sqlalchemy import select
 
 from erpclaw_core import approvals
 from erpclaw_core.common import company_ctx, new_id, now
+from erpclaw_core.contracts import check_answer
 from erpclaw_core.plugins import REGISTRY
 from erpclaw_stock import stock_views as views
 from erpclaw_stock import tables as t
@@ -14,7 +15,9 @@ from reservation_books import DAY, figures, fresh, refused, release, reserve
 
 def _read(b, **fields):
     with b.engine.connect() as conn:
-        return views.list_stock(company_ctx(conn, company_id=b.company), views.ListStock(**fields))
+        out = views.list_stock(company_ctx(conn, company_id=b.company), views.ListStock(**fields))
+    check_answer(views.LIST_STOCK, out)  # the amounts stand in the order of the text, as the door asks
+    return out
 
 
 def _pair_figures(b):

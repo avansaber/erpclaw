@@ -2,6 +2,14 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.15.1 (2026-12-25)
+
+### Fixed
+
+- The stock list shows again when an item has goods due on an open customer order. It was refused with "That answer's amounts do not match its text; nothing was shown." as soon as one item in it had such an order. Now the whole list shows, with what the orders hold and what is free after them.
+- A delivery note shown as a web page is no longer refused ("That answer's amounts do not match its text") when a delivery of two or more lines has a part taken back on a line that is not the last.
+- The card of a goods receipt that is still owed to the supplier now says what the supplier will be owed in total in the money of your books. Before, an open bill in another money counted at its own figure: with an open bill of 148,000.00 MXN, booked at 8,066.00 USD, and a receipt of 29,370.00 USD, the card said 177,370.00 USD in total. Now it says 37,436.00 USD.
+
 ## 3.15.0 (2026-12-25)
 
 ### Added

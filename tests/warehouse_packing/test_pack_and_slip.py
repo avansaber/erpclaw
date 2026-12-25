@@ -30,10 +30,10 @@ def test_a_confirmed_pick_packed_into_a_closed_box_and_its_slip(engine):
     assert stock_figures(b) == stock  # and changes no stock figure
     shown_stock = [a for a in stock if a[2] != "0"]  # the worked example leaves out the zero reserved
     # The stock read also gives the quantity on open sales orders (the 30 of the order that was picked) and the
-    # quantity free after them, beside the quantity on hand.
+    # quantity free after them, after the available quantity, as its text does.
     assert shown_stock == [
-        ("on_orders", "Widget @ Main Warehouse", "30"), ("free_after_orders", "Widget @ Main Warehouse", "70"),
         ("on_hand", "Widget @ Main Warehouse", "100"), ("available", "Widget @ Main Warehouse", "100"),
+        ("on_orders", "Widget @ Main Warehouse", "30"), ("free_after_orders", "Widget @ Main Warehouse", "70"),
         ("value", "Widget @ Main Warehouse", "1200.00"), ("on_hand", "TOTAL", "100"), ("value", "TOTAL", "1200.00")]
     assert b.head("Widget", "Main Warehouse") == (Decimal(100), Decimal("1200.00"))
 

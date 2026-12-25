@@ -61,10 +61,13 @@ def sell(engine, cid, customer, item, qty, warehouse=None):
 
 
 def read_list_stock(engine, cid, **fields):
+    from erpclaw_core.contracts import check_answer
     from erpclaw_stock import stock_views as views
 
     with engine.connect() as conn:
-        return views.list_stock(company_ctx(conn, company_id=cid), views.ListStock(**fields))
+        out = views.list_stock(company_ctx(conn, company_id=cid), views.ListStock(**fields))
+    check_answer(views.LIST_STOCK, out)  # the amounts stand in the order of the text, as the door asks
+    return out
 
 
 def read_vs_books(engine, cid):

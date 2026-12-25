@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 
 from erpclaw_core.common import Refusal, company_ctx
+from erpclaw_core.contracts import check_answer
 from erpclaw_core.plugins import Plugin, call_service
 from erpclaw_stock import reservations as rsv
 from erpclaw_stock import stock_views as views
@@ -14,7 +15,9 @@ from reservation_books import DAY, fresh, reserve, second_store
 
 def _read(b, **fields):
     with b.engine.connect() as conn:
-        return views.list_stock(company_ctx(conn, company_id=b.company), views.ListStock(**fields))
+        out = views.list_stock(company_ctx(conn, company_id=b.company), views.ListStock(**fields))
+    check_answer(views.LIST_STOCK, out)  # the amounts stand in the order of the text, as the door asks
+    return out
 
 
 def _caller(name: str, uses: list) -> Plugin:

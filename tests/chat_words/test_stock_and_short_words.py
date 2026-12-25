@@ -10,6 +10,7 @@ sys.path.insert(0, str(TESTS / "stock_reservations"))
 from reservation_books import fresh, reserve  # noqa: E402
 
 from erpclaw_core.common import company_ctx  # noqa: E402
+from erpclaw_core.contracts import check_answer  # noqa: E402
 from erpclaw_core.plugins import REGISTRY  # noqa: E402
 from erpclaw_stock import stock_views as views  # noqa: E402
 
@@ -19,7 +20,9 @@ SHORT = ("What is short, and what to buy: for the open customer orders, for the 
 
 def _read(b):
     with b.engine.connect() as conn:
-        return views.list_stock(company_ctx(conn, company_id=b.company), views.ListStock())
+        out = views.list_stock(company_ctx(conn, company_id=b.company), views.ListStock())
+    check_answer(views.LIST_STOCK, out)  # the amounts stand in the order of the text, as the door asks
+    return out
 
 
 def _order(b, quantity):
