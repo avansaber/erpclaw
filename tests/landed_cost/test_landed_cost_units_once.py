@@ -1,10 +1,11 @@
 """Each unit on hand counts once over the receipts of one landed cost.
 
-Two receipts of one item in one warehouse, most of it sold: the units still
-on hand go to the newest receipt first, up to what it received, and an older
-receipt takes only what is left. A line's stock share is its share times its
-units on hand over what it received; the rest stays in freight. The figures
-are the same under moving average and under FIFO.
+Two receipts of one item in one warehouse, most of it sold: a sale takes the
+oldest units first, so the units still on hand belong to the newest receipt,
+up to what it received, and an older receipt holds only what is left. A
+line's stock share is its share times its units on hand over what it
+received; the rest goes to cost of goods. The figures are the same under
+moving average and under FIFO.
 """
 from __future__ import annotations
 
@@ -31,11 +32,11 @@ def test_units_on_hand_go_to_the_newest_receipt_once(engine, method):
     assert figures(card, "Widget (GR-2026-00001 line 1)") == ["10", "0", "10.00", "0.00", "10.00"]
     assert figures(card, "Widget (GR-2026-00002 line 1)") == ["10", "5", "10.00", "5.00", "5.00"]
     assert figures(card, "To stock") == ["5.00"]
-    assert figures(card, "Stays in freight") == ["15.00"]
+    assert figures(card, "To cost of goods") == ["15.00"]
     out = play(engine, cid, args)[1]
     assert out.data["number"] == "LC-2026-00001"
-    assert landed_posting(engine, cid, "LC-2026-00001") == [("1300", "debit", "5.00"),
-                                                            ("6010", "credit", "5.00")]
+    assert landed_posting(engine, cid, "LC-2026-00001") == [("1300", "debit", "5.00"), ("5100", "debit", "15.00"),
+                                                            ("6010", "credit", "20.00")]
     assert head_of(engine, cid, "Widget", "Main Warehouse") == ("5", "55.00")
     check_ok(engine, cid)
 
@@ -54,7 +55,7 @@ def test_the_newest_receipt_first_whatever_the_card_order(engine, method):
     assert figures(card, "Widget (GR-2026-00002 line 1)") == ["10", "8", "10.00", "8.00", "2.00"]
     assert figures(card, "Widget (GR-2026-00001 line 1)") == ["10", "0", "10.00", "0.00", "10.00"]
     assert figures(card, "To stock") == ["8.00"]
-    assert figures(card, "Stays in freight") == ["12.00"]
+    assert figures(card, "To cost of goods") == ["12.00"]
     play(engine, cid, args)
     assert head_of(engine, cid, "Widget", "Main Warehouse") == ("8", "88.00")
     check_ok(engine, cid)

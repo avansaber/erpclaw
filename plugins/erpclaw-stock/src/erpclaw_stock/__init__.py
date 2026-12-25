@@ -207,6 +207,26 @@ class ReturnOut(Omitting):
     card_rows: list[CardRow] | None = None
 
 
+class ReturnableRow(Omitting):
+    """One issue entry of a document line: what it issued and what can still come back, with the lot and the
+    serial it moved when it moved any."""
+
+    entry: str
+    qty: str
+    left: str
+    lot: str | None = None
+    lot_id: str | None = None
+    expiry: str | None = None
+    serial: str | None = None
+    serial_id: str | None = None
+
+
+class ReturnableOut(Omitting):
+    item: str | None = None
+    unit: str | None = None
+    rows: list[ReturnableRow]
+
+
 class Voucher(ServiceModel):
     voucher_type: str
     voucher: str
@@ -376,16 +396,20 @@ def issue(ctx, inp: IssueIn) -> dict:
 
 
 def preview_return(ctx, inp: ReturnIn) -> dict:
-    refuse_unfilled(inp.model_dump(), ())
+    refuse_unfilled(inp.model_dump(), ("lot",))
     out = service.preview_return(ctx, inp.posting_date, inp.original.voucher, inp.original.line, inp.qty,
-                                 serial=inp.serial)
+                                 lot=inp.lot, serial=inp.serial)
     return {**out, "read_set": _rows(out["read_set"])}
 
 
 def return_in(ctx, inp: ReturnIn) -> dict:
-    refuse_unfilled(inp.model_dump(), ())
+    refuse_unfilled(inp.model_dump(), ("lot",))
     return service.return_in(ctx, inp.voucher_type, inp.voucher, inp.posting_date, inp.original.voucher,
-                             inp.original.line, inp.qty, serial=inp.serial)
+                             inp.original.line, inp.qty, lot=inp.lot, serial=inp.serial)
+
+
+def returnable(ctx, inp: OriginalLine) -> dict:
+    return service.returnable(ctx, inp.voucher, inp.line)
 
 
 def preview_reverse(ctx, inp: PreviewReverseIn) -> dict:
@@ -513,6 +537,7 @@ _BASE_SERVICES = [
     Service("issue", "write", IssueIn, IssueOut, issue),
     Service("preview_return", "read", ReturnIn, PreviewReturnOut, preview_return),
     Service("return_in", "write", ReturnIn, ReturnOut, return_in),
+    Service("returnable", "read", OriginalLine, ReturnableOut, returnable),
     Service("preview_reverse", "read", PreviewReverseIn, PreviewReverseOut, preview_reverse),
     Service("reverse_movements", "write", ReverseIn, ReverseOut, reverse_movements),
     Service("list_warehouses", "read", NoInput, WarehousesOut, list_warehouses),

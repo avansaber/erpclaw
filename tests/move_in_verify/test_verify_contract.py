@@ -34,7 +34,8 @@ def test_sign_off_registers_a_dateless_write_with_its_area_and_uses():
     schema = sign_off.CONTRACT.tool_schema()
     assert schema["function"]["name"] == "movein_sign_off"
     assert sign_off.DECLARES["tool_areas"] == {"movein_sign_off": {"area": "move_in", "place": 100}}
-    assert sign_off.DECLARES["uses"] == ["journal.preview_entry?", "journal.make_entry?"]
+    assert sign_off.DECLARES["uses"] == ["journal.preview_entry?", "journal.make_entry?", "sales.old_invoices?",
+                                         "payroll_import.map_accounts?", "core.write_earlier_books?"]
     assert sign_off.DECLARES["approval_amounts"] == ["movein_sign_off"]
     assert no_date_reason_problem(sign_off.CONTRACT) is None
 
@@ -43,7 +44,8 @@ def test_verify_amount_names_follow_the_name_rule():
     assert verify.CONTRACT.amounts == (
         "source_debit", "source_credit", "books_debit", "books_credit", "clearing",
         "open_invoices", "receivables", "open_bills", "payables", "stock_source",
-        "stock_books", "source", "books")
+        "stock_books", "source", "books", "source_net_debit", "source_net_credit",
+        "equity_by_hand", "undone_invoices", "undone_bills", "by_hand")
     for name in verify.CONTRACT.amounts:
         assert NAME_RULE.match(name), name
     # Listed in approval_amounts, so it declares the amount its card can require approval for.

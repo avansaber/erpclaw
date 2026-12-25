@@ -58,12 +58,14 @@ def return_model(ctx, number, returned):
     discount = discount_row(sale, lines)
     if discount:
         rows.append(discount)
+    # A return made the old way kept its undone and new payment numbers; they show as they were.
     rows.extend({"label": "Total" if field == "refund" else field.replace("_", " ").capitalize(), "value": data[field]}
                 for field in ("refund", "tender", "rounding", "payout", "payment", "reversed", "new_payment",
                               "refund_number") if field in data)
     return DocumentModel(kind="counter_receipt", template="counter-receipt/1", title="Return", number=number,
-                         date=sale["date"], currency=ctx.currency, file_word="Return", currency_line=True, lines=lines,
-                         references=[sale["till"], data["sale"], sale["invoice"], data["credit_note"],
+                         date=data.get("date", sale["date"]), currency=ctx.currency, file_word="Return",
+                         currency_line=True, lines=lines,
+                         references=[data.get("till", sale["till"]), data["sale"], sale["invoice"], data["credit_note"],
                                      company_time(ctx, returned["returned_at"])],
                          table=Table(columns=[TableColumn(key="label", title="Return"),
                                               TableColumn(key="value", title="Details")], rows=rows),

@@ -17,7 +17,7 @@ MANIFEST = Manifest(
     licence="GPL-3.0-only", source=Source(repository="workspace", commit="workspace"),
     engine=">=0.0.2", after_core_revision="0026", depends={}, conflicts=[],
     owned_tables=["sales_estimate", "sales_estimate_line", "sales_estimate_conversion"],  # the conversion record
-    contracts={c.name: c.effect for c in CONTRACTS}, calls=[], uses=["sales.invoice_state?"],
+    contracts={c.name: c.effect for c in CONTRACTS}, calls=[], uses=["sales.invoice_state?", "sales.list_prices?", "sales.tax_words?"],
     slots={}, voucher_types=[],
     attachment_types=["sales_estimate"],
     capabilities=Capabilities(network=[], files=[]), metrics=[],

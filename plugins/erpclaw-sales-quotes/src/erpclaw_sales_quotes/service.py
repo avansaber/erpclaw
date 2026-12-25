@@ -31,20 +31,74 @@ class PricedLine:
     quantity: Decimal
     rate: Decimal
     amount: Decimal
+    price_list: str | None = None  # the customer's list that priced the line, else None
+
+
+def listed_flag(price_list: str | None) -> str:
+    """What a quote line keeps of where its rate came from: "yes" when the customer's price list gave it, "no" when
+    it was said or is the item's own. The invoice of the quote reads it to choose the tax."""
+    return "no" if price_list is None else "yes"
+
+
+def list_prices(ctx: Ctx, customer_id: str, items: list[dict]) -> tuple[dict[str, tuple[Decimal, str | None]],
+                                                                       list[tuple[str, str]]]:
+    """What the customer pays for each item: its rate and the list that gives it, with the price rows a card
+    that uses them must read. Asked of the sales app, the one place that knows the lists; without the sales app
+    a quote takes the item's rate and names no list."""
+    try:
+        got = call_service(ctx, "sales_quotes", "sales.list_prices",
+                           {"customer_id": customer_id, "item_ids": [item["id"] for item in items]})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {item["id"]: (to_decimal(item["standard_rate"]), None) for item in items}, []
+    return ({row["item_id"]: (to_decimal(row["rate"]), row["price_list"]) for row in got["rows"]},
+            [tuple(row) for row in got["read_rows"]])
+
+
+def tax_words(ctx: Ctx, customer_id: str, lines: list[dict]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Where the tax of the invoice of these lines would come, in words (each line `{"item_id", "rate", "listed"}`),
+    with the rows that card depends on. Asked of the sales app, the one place that knows the tax of an item; without
+    the sales app a quote says nothing of tax."""
+    try:
+        got = call_service(ctx, "sales_quotes", "sales.tax_words", {"customer_id": customer_id, "lines": lines})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return [], []
+    return list(got["words"]), [tuple(row) for row in got["read_rows"]]
+
+
+def priced_words(ctx: Ctx, customer_id: str, priced: list[PricedLine]) -> tuple[list[str], list[tuple[str, str]]]:
+    """The words for lines just priced: each rate with whether the customer's list gave it."""
+    return tax_words(ctx, customer_id, [{"item_id": p.item["id"], "rate": format(p.rate, "f"),
+                                         "listed": listed_flag(p.price_list)} for p in priced])
+
+
+def stored_words(ctx: Ctx, customer_id: str, stored: list[dict]) -> tuple[list[str], list[tuple[str, str]]]:
+    """The words for the lines a quote stores, each with the mark it kept (an old line has none)."""
+    return tax_words(ctx, customer_id, [{"item_id": ln["item_id"], "rate": format(ln["rate"], "f"),
+                                         "listed": ln["listed"]} for ln in stored])
 
 
 def price_lines(ctx: Ctx, lines: list[tuple[dict, Decimal]],
-                rates: list[Decimal | None] | None = None) -> tuple[list[PricedLine], Decimal]:
-    """Each line at the rate the owner stated, else at the item's list rate, rounded to the books
-    currency; the total is the sum."""
+                rates: list[Decimal | None] | None = None,
+                customer_id: str | None = None) -> tuple[list[PricedLine], Decimal]:
+    """Each line at the rate the owner stated, else at the customer's price list rate, else at the item's rate,
+    rounded to the books currency (the rule of every sales document); the total is the sum."""
+    listed = list_prices(ctx, customer_id, [item for item, _ in lines])[0] if customer_id is not None else {}
     out = []
     for n, (item, qty) in enumerate(lines):
         q = to_decimal(qty)
         if q <= 0:
             raise Refusal(f"The quantity for {item['name']} must be more than zero.", "bad_quantity")
-        rate = to_decimal(rates[n] if rates is not None and rates[n] is not None
-                          else item["standard_rate"])
-        out.append(PricedLine(item, q, rate, quantize(q * rate, ctx.currency)))
+        if rates is not None and rates[n] is not None:
+            rate, by = to_decimal(rates[n]), None
+        elif item["id"] in listed:
+            rate, by = listed[item["id"]]
+        else:
+            rate, by = to_decimal(item["standard_rate"]), None
+        out.append(PricedLine(item, q, rate, quantize(q * rate, ctx.currency), by))
     return out, sum((x.amount for x in out), Decimal("0"))
 
 
@@ -159,7 +213,8 @@ def create_estimate(ctx: Ctx, customer: dict, priced: list[PricedLine], total: D
     for n, p in enumerate(priced):
         ctx.conn.execute(t.estimate_line.insert().values(
             id=new_id(), company_id=ctx.company_id, estimate_id=est_id, currency=ctx.currency, line_no=n + 1,
-            item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount))
+            item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount,
+            listed=listed_flag(p.price_list)))
     audit(ctx, "create_estimate", "sales_estimate", est_id, detail={"number": number, "total": str(total)})
     return {"id": est_id, "number": number, "total": total}
 
@@ -179,7 +234,8 @@ def apply_change(ctx: Ctx, est: dict, *, total: Decimal, valid_till: date, statu
         for n, p in enumerate(priced):
             ctx.conn.execute(t.estimate_line.insert().values(
                 id=new_id(), company_id=ctx.company_id, estimate_id=est["id"], currency=ctx.currency,
-                line_no=n + 1, item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount))
+                line_no=n + 1, item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount,
+                listed=listed_flag(p.price_list)))
     audit(ctx, "change_estimate", "sales_estimate", est["id"],
           detail={"number": est["number"], "total": str(total), "status": status})
 
@@ -214,7 +270,7 @@ def get_estimate_data(ctx: Ctx, est: dict) -> dict:
         "lines": [{
             "id": ln["id"], "line_no": ln["line_no"], "item_id": ln["item_id"],
             "item": names[ln["item_id"]], "quantity": format(ln["quantity"], "f"),
-            "rate": format(ln["rate"], "f"), "amount": str(ln["amount"]),
+            "rate": format(ln["rate"], "f"), "amount": str(ln["amount"]), "listed": ln["listed"],
         } for ln in lines],
     }
 

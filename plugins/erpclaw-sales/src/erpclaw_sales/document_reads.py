@@ -9,6 +9,7 @@ anything but the stored rows.
 from __future__ import annotations
 
 import datetime as dt
+import json
 from decimal import Decimal
 
 from pydantic import Field
@@ -21,7 +22,11 @@ from erpclaw_core.money import fmt_qty, quantize, to_decimal
 
 from . import tables as t
 from .addresses import customer_address as _address_table
+from .service import live_refunds
+from .tax_words import kept_tax_words
 
+# The audit row of an invoice made on another day than its date: its detail holds the day of making.
+ISSUED_ON = "invoice_made_on"
 ZERO = Decimal(0)
 _ADDRESS = ("address_line1", "address_line2", "city", "postcode", "country")
 STATEMENT_INVOICE = ("submitted", "partly_paid", "paid", "credited", "written_off")
@@ -127,7 +132,8 @@ def _invoice_lines(ctx: Ctx, invoice_id: str) -> list[dict]:
 
 
 def _paid_to_date(ctx: Ctx, invoice_id: str, currency: str) -> Decimal:
-    """Payments applied to the invoice and still standing, at the invoice currency's scale."""
+    """Payments applied to the invoice and still standing (what they paid, before any money given back), at the
+    invoice currency's scale."""
     rows = ctx.conn.execute(select(t.allocation.c.amount).join(
         t.payment, (t.payment.c.company_id == t.allocation.c.company_id)
         & (t.payment.c.id == t.allocation.c.payment_id)).where(
@@ -135,6 +141,12 @@ def _paid_to_date(ctx: Ctx, invoice_id: str, currency: str) -> Decimal:
         t.allocation.c.invoice_id == invoice_id,
         t.payment.c.status == "submitted")).scalars().all()
     return _q(currency, sum((to_decimal(x) for x in rows), ZERO))
+
+
+def _given_back(ctx: Ctx, invoice_id: str, currency: str) -> Decimal:
+    """The money given back on the invoice by refunds that stand (an undone refund is history), at the invoice
+    currency's scale. It is shown beside what is paid, never taken off it."""
+    return _q(currency, sum((to_decimal(r["amount"]) for r in live_refunds(ctx, invoice_id)), ZERO))
 
 
 def _order_of_invoice(ctx: Ctx, invoice_id: str) -> str | None:
@@ -164,6 +176,7 @@ class InvoiceDocumentOut(ServiceModel):
     status: str | None = None
     posting_date: str | None = None
     due_date: str | None = None
+    issued: str | None = None
     discount_amount: str | None = None
     total: str | None = None
     outstanding: str | None = None
@@ -171,10 +184,23 @@ class InvoiceDocumentOut(ServiceModel):
     customer_id: str | None = None
     lines: list[DocumentLineOut] = Field(default_factory=list)
     paid: str | None = None
+    given_back: str | None = None
     order: str | None = None
     billing: AddressOut | None = None
     choices: list[DocumentChoiceOut] = Field(default_factory=list)
     tail_numbers: list[str] = Field(default_factory=list)
+
+
+def _issued(ctx: Ctx, invoice: dict) -> str | None:
+    """The company day the invoice was made, when that is not the invoice date. The card that made it recorded
+    that day; an invoice made on its own date has none."""
+    detail = ctx.conn.execute(select(m.audit_log.c.detail).where(
+        m.audit_log.c.company_id == ctx.company_id, m.audit_log.c.action == ISSUED_ON,
+        m.audit_log.c.document_type == "sales_invoice", m.audit_log.c.document_id == invoice["id"]
+    ).order_by(m.audit_log.c.at.desc()).limit(1)).scalar_one_or_none()
+    if not detail:
+        return None
+    return json.loads(detail)["issued"]
 
 
 def invoice_document_fn(ctx: Ctx, inp: InvoiceDocumentIn) -> dict:
@@ -189,7 +215,7 @@ def invoice_document_fn(ctx: Ctx, inp: InvoiceDocumentIn) -> dict:
                 "tail_numbers": _tail_numbers([r["number"] for r in rows], inp.number)}
     return {"found": True, "id": row["id"], "number": row["number"], "currency": row["currency"],
             "status": row["status"], "posting_date": _day(row["posting_date"]),
-            "due_date": _day(row["due_date"]),
+            "due_date": _day(row["due_date"]), "issued": _issued(ctx, row),
             "discount_amount": _dec(row["discount_amount"]) if row["discount_amount"] is not None else None,
             "total": _dec(row["total"]), "outstanding": _dec(row["outstanding"]),
             "opening": bool(row["opening"]), "customer_id": row["customer_id"],
@@ -197,21 +223,26 @@ def invoice_document_fn(ctx: Ctx, inp: InvoiceDocumentIn) -> dict:
                        "rate": _dec(ln["rate"]), "amount": _dec(ln["amount"])}
                       for ln in _invoice_lines(ctx, row["id"])],
             "paid": _dec(_paid_to_date(ctx, row["id"], row["currency"])),
+            "given_back": _dec(_given_back(ctx, row["id"], row["currency"])),
             "order": _order_of_invoice(ctx, row["id"]),
             "billing": _billing_row(ctx, row["customer_id"])}
 
 
 def _credit_lines(ctx: Ctx, credit_id: str) -> list[dict]:
     line = t.credit_note_line
-    q = (select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"))
-         .join(m.item, (m.item.c.company_id == line.c.company_id)
-               & (m.item.c.id == line.c.item_id))
+    q = (select(line, m.item.c.name.label("item_name"), m.item.c.unit.label("item_unit"),
+                m.account.c.name.label("account_name"))
+         .outerjoin(m.item, (m.item.c.company_id == line.c.company_id)
+                    & (m.item.c.id == line.c.item_id))
+         .outerjoin(m.account, (m.account.c.company_id == line.c.company_id)
+                    & (m.account.c.id == line.c.account_id))
          .where(line.c.company_id == ctx.company_id,
                 line.c.credit_note_id == credit_id)
          .order_by(line.c.line_no, line.c.id))
     out = []
     for r in ctx.conn.execute(q).mappings():
-        out.append({"quantity": to_decimal(r["quantity"]), "item": r["item_name"],
+        out.append({"quantity": to_decimal(r["quantity"]),
+                    "item": r["item_name"] if r["item_id"] is not None else (r["note"] or r["account_name"]),
                     "unit": r["item_unit"] or "unit",
                     "rate": to_decimal(r["rate"]), "amount": to_decimal(r["amount"])})
     return out
@@ -320,6 +351,7 @@ class OrderDocumentOut(ServiceModel):
     discount: str | None = None
     total: str
     revisions: list[int] = Field(default_factory=list)
+    tax_words: list[str] = Field(default_factory=list)  # where the tax comes when the order is invoiced
 
 
 def order_document_fn(ctx: Ctx, inp: OrderDocumentIn) -> dict:
@@ -343,10 +375,12 @@ def order_document_fn(ctx: Ctx, inp: OrderDocumentIn) -> dict:
               & (m.item.c.id == t.order_line.c.item_id))
         .where(t.order_line.c.company_id == ctx.company_id, t.order_line.c.order_id == order["id"],
                t.order_line.c.revision == revision)
-        .order_by(t.order_line.c.line_no)).mappings()
+        .order_by(t.order_line.c.line_no)).mappings().all()
     lines = [{"line": r["line_no"], "item": r["item_name"], "unit": r["item_unit"] or "unit",
               "quantity": _dec(r["quantity"]), "rate": _dec(r["rate"]),
               "amount": _dec(_q(currency, r["amount"]))} for r in rows]
+    words = kept_tax_words(ctx, order["customer_id"], [{"item_id": r["item_id"], "rate": _dec(r["rate"]),
+                                                        "listed": r["listed"]} for r in rows])
     old = ctx.conn.execute(select(t.order_revision.c.revision).where(
         t.order_revision.c.company_id == ctx.company_id,
         t.order_revision.c.order_id == order["id"])).scalars().all()
@@ -360,7 +394,7 @@ def order_document_fn(ctx: Ctx, inp: OrderDocumentIn) -> dict:
             "net": _dec(_q(currency, sum((_q(currency, ln["amount"]) for ln in lines), ZERO))),
             "discount": _dec(_q(currency, stored)) if stored is not None else None,
             "total": _dec(_q(currency, header["total"])),
-            "revisions": sorted({*old, order["revision"]})}
+            "revisions": sorted({*old, order["revision"]}), "tax_words": words}
 
 
 class DeliveryLineOut(ServiceModel):

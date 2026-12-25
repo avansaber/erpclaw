@@ -3,9 +3,8 @@
 The provider check stages the refund, but no paid result of its charge ever posts, so the results card
 cannot post it. This card records it once, against the payment the owner recorded, out of the account that
 payment went into, through the same sales refund service the results card uses: the payment's own credit
-when the refund fits it, else the payment is reversed so the invoice owes its share again, and the rest is
-recorded as a new payment into the same account. The staged row is then marked posted, so it never posts
-again from the staged results. A refund of the same payment and amount the owner already recorded by hand is
+first, then the invoice, which owes that part again. The payment itself stays as it is. The staged row is
+then marked posted, so it never posts again from the staged results. A refund of the same payment and amount the owner already recorded by hand is
 named on a "Possible repeat" line: it may be this one, recorded twice. The card still records it when approved.
 """
 from __future__ import annotations
@@ -23,7 +22,7 @@ from .links import issued_number
 from .staged import staged
 
 NAME = "record_hand_paid_refund"
-_STATUS_WORDS = {"submitted": "open", "partly_paid": "partly paid", "paid": "paid"}
+_STATUS_WORDS = {"submitted": "open", "partly_paid": "partly paid", "paid": "paid", "credited": "credited"}
 
 
 class RecordHandPaidRefund(Input):
@@ -97,16 +96,22 @@ def _the_refund(ctx: Ctx, invoice: str, said: str | None) -> dict:
 
 
 def _the_payment(invoice: str, state: dict, said: str | None) -> dict:
-    standing = state.get("payments") or []
+    paid = state.get("payments") or []
+    standing = [row for row in paid if to_decimal(row.get("left", "1")) > 0]  # a payment with nothing left is not offered
     if said is not None and said.strip():
         want = issued_number(said)
-        found = [row for row in standing if row["number"] == want]
+        found = [row for row in paid if row["number"] == want]
         if not found:
-            numbers = [row["number"] for row in standing]
+            numbers = [row["number"] for row in paid]
             raise Refusal(f"Payment {want} does not stand on {invoice}; the payments that do: "
                           f"{', '.join(numbers)}.", "payment_unknown", options=numbers, field="payment",
                           choices=[{"label": n, "ref": {"payment": n}} for n in numbers])
         return found[0]
+    if not standing:
+        numbers = ", ".join(row["number"] for row in paid)
+        raise Refusal(f"No payment of {invoice} has anything left to give back: all of {numbers} went back "
+                      "already.",
+                      "refund_exceeds_payment", field="payment")
     if len(standing) > 1:
         numbers = [row["number"] for row in standing]
         raise Refusal(f"{len(standing)} payments stand on {invoice}: {', '.join(numbers)}. "
@@ -115,28 +120,27 @@ def _the_payment(invoice: str, state: dict, said: str | None) -> dict:
     return standing[0]
 
 
-def _fields(finding: dict, payment: dict) -> dict:
-    """The refund service's input: the provider's amount and day, out of the payment's own account."""
+def _fields(finding: dict, payment: dict, invoice: str) -> dict:
+    """The refund service's input: the provider's amount and day, out of the payment's own account, for the
+    invoice the provider's refund names."""
     return {"payment": payment["number"],
             "amount": r._money(r._scaled(finding["amount"], finding["currency"]), finding["currency"]),
             "date": finding["occurred_on"].isoformat(), "account_id": payment["account_id"],
-            "method": r.METHOD, "reference": finding["object_id"]}
+            "method": r.METHOD, "reference": finding["object_id"], "invoice": invoice}
 
 
-def _needs_review(payment: dict, invoice: str) -> Refusal:
-    number = payment["number"]
-    return Refusal(f"{number} paid more than one invoice, or was refunded before, so this card cannot take "
-                   f"the refund off it. Reverse {number} with reverse_payment, then record each invoice's "
-                   f"payment again with record_payment, one payment per invoice, and record the refund on "
-                   f"{invoice}'s payment.", "refund_needs_review")
+def _before_payment(finding: dict, payment: dict, exc: Refusal) -> Refusal:
+    """The provider gives the day of a refund: when it is before the payment's own day, the payment's day is the
+    one that is wrong, and the way on is to record the payment again with its true day."""
+    return Refusal(r.before_payment_words(exc, finding["occurred_on"]), exc.code, next_action="reverse_payment")
 
 
-def _preview_refund(ctx: Ctx, fields: dict, payment: dict, invoice: str) -> dict:
+def _preview_refund(ctx: Ctx, fields: dict, finding: dict, payment: dict) -> dict:
     try:
         return call_service(ctx, r.CALLER, r.SALES_PREVIEW_REFUND, fields)
     except Refusal as exc:
-        if exc.code == "refund_needs_review":
-            raise _needs_review(payment, invoice) from None
+        if exc.code == "refund_before_payment":
+            raise _before_payment(finding, payment, exc) from None
         raise
 
 
@@ -150,8 +154,8 @@ def _plan(ctx: Ctx, inp: RecordHandPaidRefund) -> _Plan:
         raise Refusal(r._closed_words(ctx, finding, "refund", state), "no_standing_payment", field="invoice")
     payment = _the_payment(invoice, state, inp.payment)
     account = r._account(ctx, payment["account_id"])
-    fields = _fields(finding, payment)
-    out = _preview_refund(ctx, fields, payment, invoice)
+    fields = _fields(finding, payment, invoice)
+    out = _preview_refund(ctx, fields, finding, payment)
     return _Plan(invoice, finding, payment, account, fields, out, r._repeats(ctx, out))
 
 
@@ -167,10 +171,28 @@ def _refund_token(inp: RecordHandPaidRefund, plan: _Plan) -> str:
     parts = [inp.invoice, inp.refund or "", inp.payment or "", finding["id"], finding["amount"],
              finding["currency"], finding["occurred_on"], finding["object_id"], plan.payment["number"],
              plan.payment["amount"], plan.account["id"], plan.out.get("path"), plan.out.get("status_after"),
-             plan.out.get("rest")]
+             plan.out.get("owes_after")]
+    parts += [(row.get("invoice") or "", row["amount"]) for row in plan.out.get("rows") or []]
     parts += [r._line_part(line) for line in plan.lines]
     parts += [repeat["number"] for repeat in plan.repeats]
     return state_token(*parts)
+
+
+def _effect_words(sh: Shown, out: dict, payment: str, invoice: str) -> str:
+    """What the refund does: the part off the payment's credit, the part off each invoice, and what each invoice
+    owes again. The payment itself stays as it is."""
+    rows = out.get("rows") or []
+    ahead = [row for row in rows if not row.get("invoice")]
+    on = [row for row in rows if row.get("invoice")]
+    if not on:
+        return f"The refund comes off {payment}'s credit; {invoice} stays as it is."
+    parts = [f"{sh.amount(to_decimal(row['amount']))} comes off {payment}'s credit" for row in ahead]
+    if parts:
+        parts += [f"{sh.amount(to_decimal(row['amount']))} off {row['invoice']}" for row in on]
+        text = ", ".join(parts) + ". "
+    else:
+        text = ""
+    return text + " ".join(f"{row['invoice']} owes {sh.amount(to_decimal(row['owes_after']))} again." for row in on)
 
 
 def _card(ctx: Ctx, plan: _Plan, token: str) -> Preview:
@@ -186,15 +208,7 @@ def _card(ctx: Ctx, plan: _Plan, token: str) -> Preview:
     sh.line("From payment", f"{payment['number']} ({sh.amount(to_decimal(payment['amount']))} "
                             f"{payment['currency']}), paid into {account}")
     sh.line("Paid out of", account)
-    if out.get("path") == "reversal":
-        status = _STATUS_WORDS.get(out.get("status_after") or "", out.get("status_after") or "")
-        text = f"{payment['number']} is reversed, so {plan.invoice} owes its share again"
-        sh.line("Payment reversed", f"{text}, now {status}" if status else text)
-        if out.get("rest"):
-            sh.line("Recorded again", f"{sh.amount(to_decimal(out['rest']))} {currency} of {payment['number']} "
-                                      f"is recorded again as a new payment into {account}")
-    else:
-        sh.line("From credit", f"The refund comes off {payment['number']}'s credit; {plan.invoice} stays as it is")
+    sh.line("Effect", _effect_words(sh, out, payment["number"], plan.invoice))
     for repeat in plan.repeats:
         text = r._repeat_text(repeat)
         sh.line("Possible repeat", f"{text[0].upper()}{text[1:]}. Record this refund only if it is a second one.")
@@ -218,27 +232,24 @@ def commit_record(ctx: Ctx, inp: RecordHandPaidRefund, key: str) -> Result:
     try:
         out = call_service(ctx, r.CALLER, r.SALES_MAKE_REFUND, plan.fields)
     except Refusal as exc:
-        if exc.code == "refund_needs_review":
-            raise _needs_review(plan.payment, plan.invoice) from None
+        if exc.code == "refund_before_payment":
+            raise _before_payment(plan.finding, plan.payment, exc) from None
         raise
-    ref = out.get("refund_number") or out.get("reversed") or ""
+    ref = out.get("refund_number") or ""
     r._mark_posted(ctx, plan.finding, ref)
     sh = Shown(ctx.currency)
     finding = plan.finding
     shown = f"{sh.amount(plan.amount, 'refund', plan.invoice)} {finding['currency']}"
     text = f"Recorded refund {finding['object_id']} of {shown} on {plan.invoice}"
-    if out.get("reversed"):
-        text += f": {out['reversed']} is reversed"
-        if out.get("new_payment"):
-            text += f" and {out['new_payment']} records the rest"
+    if out.get("invoice"):
         status = _STATUS_WORDS.get(out.get("invoice_status") or "", out.get("invoice_status") or "")
-        if status:
-            text += f"; {plan.invoice} is now {status}"
+        owes = sh.amount(to_decimal(out["owes_after"]), "outstanding", out["invoice"])
+        text += f". {out['invoice']} owes {owes}" + (f", {status}" if status else "")
     else:
         text += f", from {plan.payment['number']}'s credit"
     data = {"invoice": plan.invoice, "refund": finding["object_id"], "payment": plan.payment["number"],
             "account": plan.account["number"], "posted_ref": ref}
-    for name in ("refund_number", "reversed", "new_payment", "invoice_status"):
+    for name in ("refund_number", "owes_after", "invoice_status"):
         if out.get(name):
             data[name] = out[name]
     return Result(text + ".", data, [shown], sh.amounts)
@@ -249,7 +260,7 @@ CONTRACT = WriteContract(
     ("Record a staged card refund of an invoice whose payment was recorded by hand: it comes off that "
      "payment, out of the account the payment went into."),
     RecordHandPaidRefund, preview=preview_record, commit=commit_record, read_set=read_set_record,
-    find_by_operation_key=r.results_by_key, moves_money=True, policy_class="money_out", amounts=("refund",),
+    find_by_operation_key=r.results_by_key, moves_money=True, policy_class="money_out", amounts=("refund", "outstanding"),
     no_date_reason={"en": "The refund uses the date the provider reported."})
 
 CONTRACTS = [CONTRACT]

@@ -31,8 +31,7 @@ def _import_card(engine, skip=None):
 
 
 def _reconcile(engine, statement):
-    return helper.approve(engine, helper.propose(engine, "reconcile_account", {
-        "account": "1100", "statement": statement, "statement_date": helper.TODAY, "closing_balance": "0.00"}))
+    helper.close_statement(engine, statement)
 
 
 def _statement_list(engine) -> list:

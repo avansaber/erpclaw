@@ -17,7 +17,7 @@ from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import (ApprovalNeeds, Contract, Input, Preview, Result, Shown,
                                     WriteContract, state_token)
 from erpclaw_core.integration import link_external, payload as staged_payload, stage_inbound
-from erpclaw_core.money import canonical, quantize, to_decimal
+from erpclaw_core.money import canonical, fmt, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
@@ -52,6 +52,7 @@ class Plan:
     digest: str = ""
     net_pay: dict | None = None
     code_account: dict[str, str] = field(default_factory=dict)
+    near: list[dict] = field(default_factory=list)  # standing runs of this time, under any name
 
 
 class TypedLine(Input):
@@ -72,6 +73,8 @@ class ImportPayRun(Input):
     credit_column: str | None = None
     lines: list[TypedLine] = Field(default_factory=list, max_length=200,
                                    description="Typed lines when no file is named.")
+    another_run: bool = Field(default=False, description="Send true when this run has the same pay day, period "
+                              "and total as a run in the books but is another group of people.")
 
 
 def _amount(ctx: Ctx, text: str | None, number: int) -> Decimal:
@@ -152,6 +155,48 @@ def _existing(ctx: Ctx, provider: str, run_id: str) -> dict | None:
     return dict(row) if row is not None else None
 
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+NEAR_DAYS = 3  # a period whose two ends are each at most this far from the run's ends is the same time
+SHOWN_NEAR = 5
+
+
+def _day(day: date) -> str:
+    return f"{day.day} {MONTHS[day.month - 1]} {day.year}"
+
+
+def _period(start: date, end: date) -> str:
+    if (start.year, start.month) == (end.year, end.month):
+        return f"{start.day} to {end.day} {MONTHS[end.month - 1]}"
+    if start.year == end.year:
+        return f"{start.day} {MONTHS[start.month - 1]} to {end.day} {MONTHS[end.month - 1]}"
+    return f"{_day(start)} to {_day(end)}"
+
+
+def _near_runs(ctx: Ctx, inp: ImportPayRun, total: Decimal) -> list[dict]:
+    """The standing runs of this time under any provider: the same pay day, or a period whose two ends are each
+    at most three days away. A run that was taken back does not count. The same pay day, period and total is
+    refused unless the caller says it is another run."""
+    near = []
+    for row in ctx.conn.execute(select(t.pay_run).where(
+            t.pay_run.c.company_id == ctx.company_id, t.pay_run.c.status == "posted")
+            .order_by(t.pay_run.c.pay_date, t.pay_run.c.number)).mappings():
+        same_day = row["pay_date"] == inp.pay_date
+        close = (abs((row["period_start"] - inp.period_start).days) <= NEAR_DAYS
+                 and abs((row["period_end"] - inp.period_end).days) <= NEAR_DAYS)
+        if not (same_day or close):
+            continue
+        run = dict(row)
+        if (same_day and row["period_start"] == inp.period_start and row["period_end"] == inp.period_end
+                and to_decimal(row["total"]) == total and not inp.another_run):
+            raise Refusal(
+                f"This run is in the books already: {row['number']} of {row['provider']}, pay day "
+                f"{_day(row['pay_date'])}, period {_period(row['period_start'], row['period_end'])}, "
+                f"total {fmt(total, ctx.currency)}. If it is another group of people, send another_run.",
+                "pay_run_in_books", field="another_run")
+        near.append(run)
+    return near
+
+
 def _check_repeat(ctx: Ctx, inp: ImportPayRun, digest: str) -> None:
     existing = _existing(ctx, inp.provider, inp.run_id)
     if existing is None:
@@ -161,6 +206,9 @@ def _check_repeat(ctx: Ctx, inp: ImportPayRun, digest: str) -> None:
     kept = _canonical_digest(body["pay_date"], body["period_start"], body["period_end"], [
         [code, *(_spelled(ctx, Decimal(side)) if side else "" for side in sides)]
         for code, *sides in body["lines"]])
+    if existing["status"] == "reversed":  # the run id stays used
+        raise Refusal(f"{existing['number']} was taken back. Import it again under a new run number.",
+                      "pay_run_exists" if kept == digest else "pay_run_changed")
     if kept == digest:
         raise Refusal(f"{inp.provider} run {inp.run_id} is already imported as {existing['number']}; "
                       f"nothing was changed.", "pay_run_exists")
@@ -196,6 +244,7 @@ def _plan(ctx: Ctx, inp: ImportPayRun) -> Plan:
     if debit_total != credit_total:
         raise Refusal(f"The run does not balance: debits {canonical(debit_total, ctx.currency)}, "
                       f"credits {canonical(credit_total, ctx.currency)}.", "pay_not_balanced")
+    near = _near_runs(ctx, inp, debit_total)
     map_row = _current_map(ctx, inp.provider)
     mapping: dict[str, dict] = {}
     if map_row is not None:
@@ -206,8 +255,11 @@ def _plan(ctx: Ctx, inp: ImportPayRun) -> Plan:
                    t.pay_map_line.c.map_id == map_row["id"])).mappings()}
     missing = sorted({ln.code.strip() for ln in lines if ln.code.strip() not in mapping})
     if missing:
+        has_map = [r[0] for r in ctx.conn.execute(select(t.pay_map.c.provider).where(
+            t.pay_map.c.company_id == ctx.company_id).distinct().order_by(t.pay_map.c.provider)).all()]
+        where = (f" These books have a map for: {', '.join(has_map)}." if map_row is None and has_map else "")
         raise Refusal(f"Codes {', '.join(missing)} are not in the {inp.provider} map; "
-                      f"add them with set_payroll_map first.", "pay_unmapped")
+                      f"add them with set_payroll_map first.{where}", "pay_unmapped")
     summed: dict[str, dict] = {}
     order: list[str] = []
     code_account: dict[str, str] = {}
@@ -231,7 +283,7 @@ def _plan(ctx: Ctx, inp: ImportPayRun) -> Plan:
     return Plan(provider=inp.provider, run_id=inp.run_id, pay_date=inp.pay_date,
                 period_start=inp.period_start, period_end=inp.period_end, lines=lines,
                 accounts=accounts, debit_total=debit_total, credit_total=credit_total,
-                map_row=map_row, digest=digest, net_pay=net_pay, code_account=code_account)
+                map_row=map_row, digest=digest, net_pay=net_pay, code_account=code_account, near=near)
 
 
 def _ledger_lines(plan: Plan) -> list[ledger.Line]:
@@ -272,6 +324,11 @@ def preview_import(ctx: Ctx, inp: ImportPayRun) -> Preview:
                    f"debit {canonical(account['debit'], ctx.currency)}, "
                    f"credit {canonical(account['credit'], ctx.currency)}")
     shown.line("Total", shown.amount(plan.debit_total, "total"))
+    for run in plan.near[:SHOWN_NEAR]:
+        shown.line("Pay run", f"In the books for this time: {run['number']} of {run['provider']}, pay day "
+                              f"{_day(run['pay_date'])}, {shown.amount(to_decimal(run['total']))}.")
+    if len(plan.near) > SHOWN_NEAR:
+        shown.line("Pay run", f"and {len(plan.near) - SHOWN_NEAR} more")
     if plan.net_pay is not None:
         shown.line("Next step", f"When the provider's bank debit comes in, enter it against "
                                 f"{plan.net_pay['number']} {plan.net_pay['name']}, so wages count once. "
@@ -296,6 +353,7 @@ def read_set_import(ctx: Ctx, inp: ImportPayRun) -> list[tuple[str, str]]:
     rows += [("account", a["account_id"]) for a in plan.accounts]
     rows += [("pay_run", str(r[0])) for r in ctx.conn.execute(select(t.pay_run.c.id).where(
         t.pay_run.c.company_id == ctx.company_id, t.pay_run.c.provider == inp.provider)).all()]
+    rows += [("pay_run", run["id"]) for run in plan.near if run["provider"] != inp.provider]
     rows.extend(map(tuple, _budget_preview(ctx, plan)["read_set"]))
     return rows
 
@@ -355,6 +413,21 @@ def _run_summary(run: dict) -> dict:
             "status": run["status"]}
 
 
+def _empty_list(ctx: Ctx, inp: ListPayRuns) -> str:
+    """An empty list says whose runs these books have, so a wrong company name is seen."""
+    named = [r[0] for r in ctx.conn.execute(select(t.pay_run.c.provider).where(
+        t.pay_run.c.company_id == ctx.company_id).distinct().order_by(t.pay_run.c.provider)).all()]
+    if not inp.provider:
+        if not named:
+            return "These books have no pay runs yet."
+        return f"No pay runs with status {inp.status}. These books have runs from: {', '.join(named)}."
+    if not named:
+        return f"No pay runs from {inp.provider}. These books have no pay runs yet."
+    if inp.provider in named:
+        return f"No pay runs from {inp.provider} with status {inp.status}. Pay runs shown: 0."
+    return f"No pay runs from {inp.provider}. These books have runs from: {', '.join(named)}."
+
+
 def run_list_runs(ctx: Ctx, inp: ListPayRuns) -> Result:
     query = select(t.pay_run).where(t.pay_run.c.company_id == ctx.company_id)
     if inp.provider:
@@ -374,6 +447,8 @@ def run_list_runs(ctx: Ctx, inp: ListPayRuns) -> Result:
         runs.append(run)
     of_all = f" of {total}, the newest" if total > len(runs) else ""
     lines = [f"Pay runs shown: {len(runs)}{of_all}."]
+    if total == 0:
+        lines = [_empty_list(ctx, inp)]
     lines += [f"{r['number']} {r['provider']} run {r['run_id']}, pay date {r['pay_date']}, "
               f"period {r['period_start']} to {r['period_end']}, total {r['total']}, {r['status']}"
               + "".join(f", {a['account']} {a['state']}" for a in r.get("accounts", []))
@@ -447,8 +522,9 @@ def _reversal_date(ctx: Ctx, run: dict, asked: date | None) -> date:
 
 
 def _check_links(ctx: Ctx, run: dict) -> None:
-    """Refuse while an entry is linked as a payment of the run: the link names a run that would be gone."""
-    entries = list(dict.fromkeys(r["entry"] for r in settlement.paying(ctx, run["id"])))
+    """Refuse while an entry is linked as a payment of the run, also an entry that is undone since: the link still
+    names the run for the days the entry stood, and would name a run that is gone."""
+    entries = list(dict.fromkeys(r["entry"] for r in settlement.links(ctx, t.pay_run_payment.c.run_pk == run["id"])))
     if entries:
         names = ", ".join(entries)
         links = "link" if len(entries) == 1 else "links"

@@ -22,7 +22,7 @@ from erpclaw_core import ledger
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
-from erpclaw_core.masters import match, normalise_name
+from erpclaw_core.masters import match_noted, normalise_name
 from erpclaw_core.money import MoneyError, quantize, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
 
@@ -51,7 +51,7 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
 def _match_tax(ctx: Ctx, said: str) -> tuple[dict, list[dict]]:
     """The latest-start version of the named tax, with every version of it."""
     rows = _company_rates(ctx)
-    matched = match(_latest_versions(rows), said, "tax")
+    matched = match_noted(ctx, _latest_versions(rows), said, "tax")
     versions = [r for r in rows if r["name"].casefold() == matched["name"].casefold()]
     return matched, versions
 
@@ -104,10 +104,10 @@ def _payment_amount(ctx: Ctx, value) -> Decimal:
 
 
 def _owed_now(ctx: Ctx, name: str) -> Decimal:
-    """The lifetime owed for one tax, through the shared servicing query."""
-    for p in owed_by_tax(ctx):
+    """What is owed for one tax today: the balance of its account, through the shared servicing query."""
+    for p in owed_by_tax(ctx, None, ctx.today):
         if p.name == name:
-            return p.owed
+            return p.at_end
     return quantize(Decimal(0), ctx.currency)
 
 
@@ -217,7 +217,7 @@ def _preview_record(ctx: Ctx, inp: RecordTaxPayment | RecordTaxRefund, kind: Kin
     else:
         sh.book(f"{plan.bank['name']} +{sh.amount(plan.amount)}")
         sh.book(f"{ACCOUNT_PREFIX}{name} +{sh.amount(plan.amount)}")
-    if plan.owed_after < 0:
+    if kind == "payment" and plan.owed_after < 0:
         sh.warning(f"This leaves a credit of {sh.amount(-plan.owed_after)} with the office.")
     sh.title("Record a tax payment" if kind == "payment" else "Record a tax refund")
     return Preview(sh.card(), state_token(kind, plan.tax["id"], plan.amount, plan.when, plan.bank["id"],

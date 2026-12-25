@@ -22,6 +22,7 @@ The supplier bill comes in and you record it.
 ## What the card shows
 
 The card shows the supplier, lines, amounts and due date.
+A purchase order line that names no tax takes the tax its item holds for purchases, and the card says so. A bill takes the tax the supplier charged: a tax at 0% shows as a row of 0.00.
 A receipt card shows what came in and any rejects.
 Rejected goods stay out of stock.
 Read the card. Click Yes, go ahead only if it is right.
@@ -39,5 +40,6 @@ This app does not pay suppliers.
 Paying a supplier is a different ask in the chat.
 A return to a supplier and the supplier credit for it are two cards.
 A held bill is skipped by payments. Its posting stays.
+A bill that takes over what is still owed on a goods receipt cannot be cancelled or credited later. Compare it with the supplier's paper before your Yes.
 
 This app is on when books start.

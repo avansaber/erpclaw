@@ -129,6 +129,7 @@ def world(monkeypatch):
                    voucher_id="voucher",reverses_posting_id=None,ledger="general")
     db.tables = {
         "stock_voucher": [voucher], "stock_voucher_line": [], "stock_ledger_entry": [entry()],
+        "stock_landed_cost_line": [],  # no freight names an entry here
         "posting": [posting],
         "ledger_entry": [dict(id="le1",company_id="co",posting_id="posting",line_no=1,account_id="writeoff",debit=D(8),credit=D(0),party_id=None),
                          dict(id="le2",company_id="co",posting_id="posting",line_no=2,account_id="inv",debit=D(0),credit=D(8),party_id=None)],
@@ -305,7 +306,9 @@ def test_original_reversal_refusals_before_effects(world,case,code):
         extra=entry("mirror");extra.update(voucher_type="stock_write_off:reversal",reverses_entry_id="entry")
         world.db.tables["stock_ledger_entry"].append(extra)
     if case=="posting_repeated":world.db.tables["posting"].append(dict(world.posting,id="mirror",voucher_type="stock_write_off:reversal",reverses_posting_id="posting"))
-    if case=="later":world.db.tables["stock_head"][0]["last_seq"]=4
+    if case=="later":  # a later movement of another document, as the head says
+        world.db.tables["stock_head"][0]["last_seq"]=4
+        world.db.tables["stock_ledger_entry"].append(dict(entry("later",seq=4),voucher_id="other"))
     if case=="noncontiguous":world.db.tables["stock_ledger_entry"].append(entry("earlier",seq=1,line=2))
     if case=="empty":world.db.tables["stock_ledger_entry"].clear()
     with pytest.raises(Refusal) as exc:o.plan_cancellation(world.ctx,inputs())
@@ -315,6 +318,8 @@ def test_original_reversal_refusals_before_effects(world,case,code):
 
 def test_each_pair_must_be_latest(world):
     inp=k8(world);world.db.tables["stock_head"][1]["last_seq"]=4
+    world.db.tables["stock_ledger_entry"].append(dict(entry("later",world.db.tables["stock_head"][1]["item_id"],seq=4),
+                                                      voucher_id="other"))
     with pytest.raises(Refusal) as exc:o.plan_cancellation(world.ctx,inp)
     assert exc.value.code=="not_latest" and exc.value.data["item"]=="fuse"
 

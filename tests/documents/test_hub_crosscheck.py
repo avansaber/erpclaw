@@ -248,6 +248,7 @@ def test_trailing_zeros_direct():
         "tax_currency": "USD",
         "total": Decimal("120.00"),
         "paid": Decimal("0"),
+        "given_back": None,
         "outstanding": Decimal("120.00"),
         "currency": "USD",
     }

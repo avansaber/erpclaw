@@ -21,7 +21,7 @@ from erpclaw_core.money import fmt, fmt_qty
 
 from . import service as s
 from .lots import find_lot, lots_on_hand, normalize
-from .reservations import free_quantity
+from .reservations import free_quantity, order_holds
 from .service import money_text
 
 PAGE_SIZE = 50
@@ -134,9 +134,11 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
     if inp.lot is not None:
         rows = _lot_rows(ctx, items, by_warehouse, wanted_items, wanted_warehouse, inp.lot)
         held: dict[tuple[str, str], dict] = {}
+        promised: dict[tuple[str, str], Decimal] = {}
     else:
         rows = _head_rows(ctx, items, by_warehouse, wanted_items, wanted_warehouse)
         held = _free_map(ctx, {r["item_id"] for r in rows})
+        promised = order_holds(ctx)
     rows.sort(key=lambda r: (r["item_name"], by_warehouse[r["warehouse_id"]]["position"], r["lot"] or ""))
     count = len(rows)
     if count == 0:
@@ -152,8 +154,18 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
         where = f"{row['item_name']} @ {row['warehouse_name']}"
         if row["lot"] is not None:
             where += f" lot {row['lot']}"
+        ordered = promised.get((row["item_id"], row["warehouse_id"]))
+        orders_text = ""
+        if ordered is not None:
+            # Open customer orders hold stock that no reservation covers: say it, and what is free after them.
+            held_text = fmt_qty(ordered)
+            free_text = fmt_qty(max(ZERO, free - ordered))
+            orders_text = f", {held_text} due on open orders, {free_text} free after them"
+            figures += [held_text, free_text]
+            amounts += [Amount("on_orders", where, held_text, currency, kind=QUANTITY),
+                        Amount("free_after_orders", where, free_text, currency, kind=QUANTITY)]
         lines.append(f"{where}: {on_hand} {row['unit']} on hand, {reserved} reserved, "
-                     f"{available} available, {value} {currency}")
+                     f"{available} available{orders_text}, {value} {currency}")
         figures += [on_hand, reserved, available, value]
         amounts += [Amount("on_hand", where, on_hand, currency, kind=QUANTITY),
                     Amount("reserved", where, reserved, currency, kind=QUANTITY),
@@ -188,47 +200,54 @@ def stock_vs_books(ctx: Ctx, inp: StockVsBooks) -> Result:
     worth: dict[str, Decimal] = {}
     for h in s.stock_heads(ctx):
         worth[h["warehouse_id"]] = worth.get(h["warehouse_id"], ZERO) + h["value"]
-    lines, figures, amounts = [], [], []
-    for w in warehouses:
-        stock_value = worth.get(w["id"], ZERO)
-        balance = _followed_balance(ctx, w["account_id"])
-        gap = balance - stock_value
-        shown_ledger, shown_value, shown_gap = (fmt(balance, currency), fmt(stock_value, currency),
-                                               fmt(gap, currency))
-        lines.append(f"{w['name']}: ledger {shown_ledger} {currency}, stock value {shown_value} {currency}, "
-                     f"gap {shown_gap} {currency}")
-        figures += [shown_ledger, shown_value, shown_gap]
-        amounts += [Amount("ledger", w["name"], money_text(balance, currency), currency),
-                    Amount("stock_value", w["name"], money_text(stock_value, currency), currency),
-                    Amount("gap", w["name"], money_text(gap, currency), currency)]
+    # One comparison for each account: its ledger balance against the stock value of all its places.
     by_account: dict[str, list[dict]] = {}
     for w in warehouses:
         by_account.setdefault(w["account_id"], []).append(w)
+    lines, figures, amounts = [], [], []
     for account_id, group in by_account.items():
-        if len(group) < 2:
-            continue
-        account = dict(ctx.conn.execute(select(m.account).where(
-            m.account.c.company_id == ctx.company_id, m.account.c.id == account_id)).mappings().one())
         balance = _followed_balance(ctx, account_id)
-        combined = sum((worth.get(w["id"], ZERO) for w in group), ZERO)
-        gap = balance - combined
-        names = ", ".join(w["name"] for w in group)
-        lines.append(f"Account {account['number']} {account['name']} ({names}): ledger {fmt(balance, currency)} "
-                     f"{currency}, stock value {fmt(combined, currency)} {currency}, gap {fmt(gap, currency)} "
-                     f"{currency}")
-        figures += [fmt(balance, currency), fmt(combined, currency), fmt(gap, currency)]
+        stock_value = sum((worth.get(w["id"], ZERO) for w in group), ZERO)
+        gap = balance - stock_value
+        shown_ledger, shown_value, shown_gap = (fmt(balance, currency), fmt(stock_value, currency),
+                                               fmt(gap, currency))
+        if len(group) == 1:
+            # A place that stands alone on its account keeps its line and its names.
+            name = group[0]["name"]
+            lines.append(f"{name}: ledger {shown_ledger} {currency}, stock value {shown_value} {currency}, "
+                         f"gap {shown_gap} {currency}")
+        else:
+            account = dict(ctx.conn.execute(select(m.account).where(
+                m.account.c.company_id == ctx.company_id, m.account.c.id == account_id)).mappings().one())
+            name = f"{account['number']} {account['name']}"
+            lines.append(f"{name}: ledger {shown_ledger}, stock value {shown_value}, gap {shown_gap}")
+        figures += [shown_ledger, shown_value, shown_gap]
+        amounts += [Amount("ledger", name, money_text(balance, currency), currency),
+                    Amount("stock_value", name, money_text(stock_value, currency), currency),
+                    Amount("gap", name, money_text(gap, currency), currency)]
+        if len(group) == 1:
+            continue
+        for w in group:
+            place_value = worth.get(w["id"], ZERO)
+            shown_place = fmt(place_value, currency)
+            lines.append(f"{w['name']} {shown_place}")
+            figures.append(shown_place)
+            amounts.append(Amount("stock_value", w["name"], money_text(place_value, currency), currency))
     return Result("\n".join(lines), {"count": len(warehouses)}, figures, amounts)
 
 
 LIST_STOCK = Contract(
     "list_stock", "stock", "read",
-    "Show stock on hand by item and warehouse, with reserved, available and value. "
-    "Filter by item text, warehouse or lot.",
-    ListStock, run=list_stock, amounts=("on_hand", "reserved", "available", "value"))
+    "Show stock on hand by item and warehouse, with reserved, available (the free quantity: on hand less "
+    "what is reserved), what open customer orders still hold, and value. Check the free quantity here "
+    "before you offer stock to a customer. Filter by item text, warehouse or lot.",
+    ListStock, run=list_stock,
+    amounts=("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value"))
 
 STOCK_VS_BOOKS = Contract(
     "stock_vs_books", "stock", "read",
-    "Set each warehouse's stock value beside the balance of its inventory account.",
+    "Set the stock value of each inventory account beside its balance. When more than one warehouse "
+    "holds an account, the account has one line and each warehouse's stock value stands under it.",
     StockVsBooks, run=stock_vs_books, amounts=("ledger", "stock_value", "gap"))
 
 CONTRACTS = [LIST_STOCK, STOCK_VS_BOOKS]

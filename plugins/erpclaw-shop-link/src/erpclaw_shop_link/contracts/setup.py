@@ -83,7 +83,8 @@ def preview(ctx, inp):
     shown.line("First order date", inp.first_order_date.isoformat())
     for label, name in inp.tax_map.items():
         shown.line(label, name)
-    shown.line("Refunds", "This app does not post a refund of an order with shipping. Record it yourself.")
+    shown.line("Refunds", "A refund posts its goods and the postage the shop names. A refund of an amount only, "
+               "or of a fee, is not posted. Record it yourself.")
     shown.line("Earlier orders", "Refunds already waiting are still read. New refunds of orders before the "
                "first order date are not fetched. Record them yourself.")
     shown.line("Payouts", "This app does not post the shop's payouts or fees. Record them yourself.")

@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from erpclaw_sales import tables as sales_t
 from erpclaw_sales.recurring import recurring, recurring_line
 
-from tests.sales_stock.test_bill_delivered_order import (ACME, _approve, _by_item, _card, _post, _refused,
+from tests.sales_stock.test_bill_delivered_order import (ACME, _approve, _by_item, _card, _post, _refused, _warnings,
                                                          books)  # noqa: F401 (the books fixture)
 from tests.sales_stock.test_order_invoice_tax import (_beams_of_an_order_with_wire_to_come, _bill, _books_of_the_sale,
                                                       _delivered, _nothing_posted, _rates)
@@ -64,9 +64,11 @@ def test_an_orders_invoice_with_no_tax_named_still_takes_none(books, more):
     number, _ = _delivered(eng, owner, Steel_Beam=4, Consulting=1)
     _limit(eng, owner)
 
-    billed = _within(eng, owner, "create_invoice",
-                     _bill(number, item_taxes=[{"item": "Consulting", "taxes": ["VAT"]}], **more))
-    assert billed["data"]["total"] == "365.00"
+    # the Steel Beam takes no tax and the Consulting line takes VAT: the invoice asks, also within the limit
+    card = _card(eng, owner, "create_invoice",
+                 _bill(number, item_taxes=[{"item": "Consulting", "taxes": ["VAT"]}], **more))
+    assert _warnings(card) == ["No tax on Steel Beam (line 1). If tax is due, name it and ask for a new card."]
+    assert _approve(eng, owner, card)["data"]["total"] == "365.00"
 
 
 # ---------------------------------------------------------------- an invoice by item and a sales order
@@ -88,8 +90,10 @@ def test_null_and_an_empty_list_on_a_line_still_name_no_tax(books, names):
     _rates(eng, owner, "VAT")
     _limit(eng, owner)
 
-    billed = _within(eng, owner, "create_invoice", {"customer": ACME, "items": _lines(names, ["VAT"])})
-    assert billed["data"]["total"] == "205.00"
+    # the Consulting line names no tax and the Steel Beam line names VAT: the invoice asks, also within the limit
+    card = _card(eng, owner, "create_invoice", {"customer": ACME, "items": _lines(names, ["VAT"])})
+    assert _warnings(card) == ["No tax on Consulting (line 1). If tax is due, name it and ask for a new card."]
+    assert _approve(eng, owner, card)["data"]["total"] == "205.00"
     assert _books_of_the_sale(eng) == {"receivable": D("205.00"), "sales": D("-200.00"), "tax": D("-5.00")}
 
 
@@ -123,21 +127,26 @@ def test_a_blank_tax_name_in_a_change_to_a_repeating_invoice_is_refused(books):
     _rates(eng, owner, "VAT")
     number = _post(eng, owner, "create_recurring_invoice", _schedule(["VAT"]))["data"]["number"]
     _limit(eng, owner)
+    with eng.connect() as conn:
+        before = conn.execute(select(recurring_line.c.taxes)).scalars().all()
+    assert before and all(before)
 
     _refused_blank(eng, owner, "change_recurring_invoice",
                    {"recurring": number, "items": _schedule([""])["items"]}, "items.0.taxes")
-    with eng.connect() as conn:
-        assert conn.execute(select(recurring_line.c.taxes)).scalars().all() == ['["VAT"]']
+    with eng.connect() as conn:  # the refused change leaves what was stored as it was (the engine stores an id)
+        assert conn.execute(select(recurring_line.c.taxes)).scalars().all() == before
 
 
-@pytest.mark.parametrize("names", [None, []], ids=["null", "empty-list"])
-def test_a_repeating_invoice_still_takes_no_tax_for_null_or_an_empty_list(books, names):
+@pytest.mark.parametrize("names, stored", [(None, None), ([], "[]")], ids=["null", "empty-list"])
+def test_a_repeating_invoice_still_takes_no_tax_for_null_or_an_empty_list(books, names, stored):
+    """No tax is charged either way. An empty list says "no tax" on purpose, and the line stores that reason; a line
+    that names nothing, in books where no item holds a tax, stores nothing (nobody knows why it has no tax)."""
     eng, owner = books
     _rates(eng, owner, "VAT")
 
     _post(eng, owner, "create_recurring_invoice", _schedule(names))
     with eng.connect() as conn:
-        assert conn.execute(select(recurring_line.c.taxes)).scalars().all() == [None]
+        assert conn.execute(select(recurring_line.c.taxes)).scalars().all() == [stored]
 
 
 # ---------------------------------------------------------------- a deposit on a quote

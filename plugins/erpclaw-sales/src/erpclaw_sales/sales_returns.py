@@ -101,6 +101,10 @@ def _asked(ctx: Ctx, delivery: dict, mine: list[dict], items: dict[str, dict], l
         raise Refusal(f"Only {fmt_qty(left)} of the {fmt_qty(delivered)} {item['name']} on {delivery['number']} "
                       f"can come back, not {fmt_qty(need)}: the rest is invoiced or already returned, and invoiced "
                       "goods come back by a credit note.", "return_exceeds_uninvoiced", left=fmt_qty(left))
+    if (li.lot or "").strip():  # a named lot goes first to a delivery that holds it
+        on = sorted(on, key=lambda d: not ss.holds_lot(
+            ctx, ss.Part("sales_delivery", delivery["id"], d["stock_line"], d["warehouse_id"], "", delivery["number"],
+                         ss.ZERO), li.lot))
     taken = []
     for d in on:
         take = min(need, left_of[d["id"]])
@@ -135,6 +139,7 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
     mine = sorted((d for d in state.deliveries if d["delivery_id"] == delivery["id"]),
                   key=lambda d: (line_no[d["order_line_id"]], d["stock_line"] or 0))
     left_of = {d["id"]: state.uninvoiced(d) for d in mine if d["stock_entry_id"] is not None}
+    whole = dict(left_of)  # what each delivery line may still take back, before this return takes any
     picked: list[tuple[dict, Decimal, str | None, str | None]] = []
     if inp.everything:
         picked = [(d, left_of[d["id"]], None, None) for d in mine if left_of.get(d["id"], ss.ZERO) > 0]
@@ -146,10 +151,17 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
             picked += [(d, qty, li.lot or None, li.serial or None)
                        for d, qty in _asked(ctx, delivery, mine, items, left_of, li)]
     ss.guard(ctx, [items[d["order_line_id"]] for d, _, _, _ in picked])
-    lines = [ReturnLine(d, items[d["order_line_id"]],
-                        ss.Part("sales_delivery", delivery["id"], d["stock_line"], d["warehouse_id"], "",
-                                delivery["number"], qty, lot=lot, serial=serial))
-             for d, qty, lot, serial in picked]
+    lines: list[ReturnLine] = []
+    used: dict = {}
+    for d, qty, lot, serial in picked:  # one part for each lot or serial it comes back to
+        item = items[d["order_line_id"]]
+        issue = ss.Part("sales_delivery", delivery["id"], d["stock_line"], d["warehouse_id"], "", delivery["number"],
+                        whole[d["id"]])
+        parts, need = ss.take_parts(ctx, [issue], qty, item["name"], delivery["number"], lot, serial, used)
+        if need > 0:
+            raise Refusal(f"Only {fmt_qty(qty - need)} of {item['name']} on {delivery['number']} can still come "
+                          "back into stock.", "return_exceeds_issue")
+        lines += [ReturnLine(d, item, part) for part in parts]
     stock_lines, read_set = ss.plan_stock_return(ctx, when, [line.part for line in lines],
                                                  voucher_type="sales_return")
     for line in lines:

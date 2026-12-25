@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 
 from sqlalchemy import select
 
-from . import integration, ledger, models as m, payables
+from . import integration, ledger, models as m, number_lookup, payables
 from .common import Ctx, Refusal, audit, new_id, now
 from .contracts import Amount, ApprovalNeeds, Preview, Result, Shown, card_has_room
 from .dates import display_day
@@ -562,6 +562,7 @@ class _Names:
     books names neither: the first is then asked for after `BY_BOOKS`."""
 
     def __init__(self, items: list[Item]):
+        self.items = items
         self.number: dict[str, list[Item]] = {}
         self.position: dict[str, list[Item]] = {}
         self.old: dict[str, list[Item]] = {}
@@ -622,6 +623,10 @@ class _Names:
         for name in said:
             key = name.strip().casefold()
             hits = self._found(key)
+            by_digits = not hits and not key.startswith(BY_BOOKS)
+            if by_digits:  # the last step: the last digits of a number or of an old number
+                hits = [item for item in self.items if number_lookup.ends_with(item.source_number, key)
+                        or number_lookup.ends_with(item.old_number, key)]
             if not hits:
                 raise Refusal(f"{name.strip()} is not an open bill of {supplier['name']}. Nothing was saved.",
                               "bill_unknown")
@@ -631,10 +636,16 @@ class _Names:
             if len(bills) > 1 and not every_start:
                 ways = ", ".join(self.name(item) for item in bills[:5])
                 shown = ", ".join(self.label(item) for item in bills[:5])
-                what = ("is the number of an open bill of {0} and also the old number of another"
+                what = ("ends the number of more than one open bill of {0}" if by_digits
+                        else "is the number of an open bill of {0} and also the old number of another"
                         if self._own(key) else "was the number of more than one open bill of {0}")
+                at = said.index(name)  # only the name that was ambiguous is replaced, not a repeat of it
+                choices = [{"label": self.label(item), "ref": {"bills": [self.name(item) if i == at else n
+                                                                          for i, n in enumerate(said)]}}
+                           for item in bills[:5]]
                 raise Refusal(f"{name.strip()} {what.format(supplier['name'])}: {shown}. Name the bill you mean: "
-                              f"{ways}.", "bill_ambiguous")
+                              f"{ways}.", "bill_ambiguous", options=[self.name(item) for item in bills[:5]],
+                              choices=choices)
             chosen.update(item.id for item in hits)
         return [item for item in items if item.id in chosen]
 
@@ -1184,6 +1195,13 @@ def _approved_plan(ctx: Ctx, request: PaySupplier, operation_key: str) -> Paymen
 
             logging.getLogger(__name__).warning(
                 "pay_supplier_recheck_note_failed: %s: %s", type(exc).__name__, exc)
+        # The request here holds ids only, so the card cannot read the names again: the notes of the names the
+        # shown card read ("You said ... In the books: ...") are carried over, like the repeat note.
+        _filled = list(actual_card.get("filled_in") or [])
+        _read = [row for row in stored_card.get("filled_in") or []
+                 if isinstance(row, dict) and row.get("why") == "read_as" and row not in _filled]
+        if _read:
+            actual_card = {**actual_card, "filled_in": [*_filled, *_read]}
         actual_rows = [[table, key, approvals._row_digest(ctx.conn, table, key)]
                        for table, key in plan.read_set]
         current = {**card, "contract_version": REGISTRY.plugins["core"].version,

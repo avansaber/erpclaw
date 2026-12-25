@@ -24,7 +24,7 @@ def test_split_by_quantity_over_two_receipts(engine):
     assert figures(card, "Widget (GR-2026-00001 line 1)") == ["1", "1", "3.33", "3.33", "0.00"]
     assert figures(card, "Widget (GR-2026-00002 line 1)") == ["2", "2", "6.67", "6.67", "0.00"]
     assert figures(card, "To stock") == ["10.00"]
-    assert figures(card, "Stays in freight") == ["0.00"]
+    assert figures(card, "To cost of goods") == ["0.00"]
     out = play(engine, cid, {"receipts": ["GR-2026-00001", "GR-2026-00002"], "charge": "10.00",
                              "bill": "BILL-2026-00001", "split": "by_qty", "date": DAY})[1]
     assert out.data["number"] == "LC-2026-00001"

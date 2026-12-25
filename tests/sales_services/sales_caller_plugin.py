@@ -41,6 +41,7 @@ class RefundItem(Input):
     account_id: str = Field(max_length=36)
     method: str | None = Field(default=None, max_length=60)
     reference: str | None = Field(default=None, max_length=140)
+    invoice: str | None = Field(default=None, max_length=30)
 
 
 class RepayIn(Input):
@@ -66,6 +67,8 @@ def _refund_input(item: RefundItem) -> dict:
         out["method"] = item.method
     if item.reference is not None:
         out["reference"] = item.reference
+    if item.invoice is not None:
+        out["invoice"] = item.invoice
     return out
 
 
@@ -139,7 +142,7 @@ def commit_repay(ctx: Ctx, inp: RepayIn, key: str) -> Result:
     made = [call_service(ctx, CALLER, "sales.make_customer_refund", _refund_input(item)) for item in inp.items]
     return Result(f"Repaid {len(made)} refund(s).",
                   {"refunds": [{k: m[k] for k in ("refund_number", "reversed", "new_payment",
-                                                                  "invoice_status") if k in m}
+                                                                  "invoice", "owes_after", "invoice_status") if k in m}
                                for m in made]})
 
 

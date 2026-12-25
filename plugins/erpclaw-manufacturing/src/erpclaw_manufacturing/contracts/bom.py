@@ -110,7 +110,7 @@ def warehouse_id(ctx, item: str, said: str) -> str:
     if any(r["id"] == said for r in rows):
         return said
     try:
-        return masters.match(rows, said, "warehouse")["id"]
+        return masters.match_noted(ctx, rows, said, "warehouse")["id"]
     except Refusal as refused:
         if refused.code == "warehouse_unknown":
             return said

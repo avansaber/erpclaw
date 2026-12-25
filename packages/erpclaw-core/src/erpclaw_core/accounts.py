@@ -18,7 +18,7 @@ from . import models as m
 from .common import Ctx, Refusal, new_id
 from .ledger import account_by_number
 from .ledger import ROLE_WORDS
-from .masters import _match
+from .masters import match_noted
 
 ROOTS = ("asset", "liability", "equity", "income", "expense")
 
@@ -36,22 +36,96 @@ def _company_accounts(ctx: Ctx) -> list[dict]:
         select(m.account).where(m.account.c.company_id == ctx.company_id)).mappings()]
 
 
+def _label(row: dict) -> str:
+    return f"{row['number']} {row['name']}"
+
+
+def _labels(rows: list[dict], names: list[str] | None = None) -> list[str]:
+    """Accounts as "number name", the ones that take postings (a live leaf) first, each part in number order. The
+    label can be sent back as it is: `find_account` reads "number name"."""
+    chosen = [r for r in rows if names is None or r["name"] in names]
+    chosen.sort(key=lambda r: (bool(r["is_group"]) or bool(r["frozen"]), r["number"]))
+    return [_label(r) for r in chosen]
+
+
+def _numbered(ctx: Ctx, rows: list[dict], said: str) -> dict | None:
+    """An account named by its number at the start or the end of the words, the other words being words of this
+    account's name ("6100 Rent", "Rent (6100)", "5010 Materials"): the account. The number of one account with the
+    name of another is a question with both, never one of them by half of what was said. None when no first or
+    last word is a number here, or when the rest names no account at all (the plain name match then speaks)."""
+    from .masters import _find, _holds, _strict, _same_text
+
+    words = _strict(said)
+    if len(words) < 2:
+        return None
+    by_number = {r["number"].casefold(): r for r in rows}
+    hit, crossed = None, None
+    for number, rest in ((words[0], words[1:]), (words[-1], words[:-1])):
+        row = by_number.get(number)
+        if row is None:
+            continue
+        if _holds(" ".join(rest), row["name"], True):
+            hit = hit or row
+        elif crossed is None:
+            crossed = (row, " ".join(rest))
+    if hit is not None:
+        shown = said.strip()
+        if not _same_text(shown, hit["name"]):
+            ctx.extra.setdefault("read_as", []).append(
+                {"what": "account", "said": said, "name": hit["name"],
+                 "text": f"You said {shown}. In the books: {hit['name']}."})
+        return hit
+    if crossed is None:
+        return None
+    row, rest = crossed
+    try:
+        others = [_find(rows, rest, "account", True)[0]]
+    except Refusal as exc:
+        if exc.code != "account_ambiguous":
+            return None
+        # Two accounts fit the name, or only a similar one: the number's account and those are a question.
+        others = [r for r in rows if r["name"] in list(exc.options) and r["id"] != row["id"]]
+        # The same order in every set of books: the ones that take postings first, each part by number.
+        others.sort(key=lambda r: (bool(r["is_group"]) or bool(r["frozen"]), r["number"]))
+        if not others:
+            return None
+    if others[0]["id"] == row["id"]:
+        return row
+    named = ", ".join(f"{o['name']} is {o['number']}" for o in others)
+    raise Refusal(f"{row['number']} is {row['name']}, and {named}. Which one?",
+                  "account_ambiguous", options=_labels([row, *others]), field="account",
+                  choices=[{"label": l, "ref": l} for l in _labels([row, *others])])
+
+
 def find_account(ctx: Ctx, said: str) -> dict:
-    """The account the owner named: its number first, else the masters name
-    match over every account, so an unknown name refuses with `account_unknown`
-    and the account names as choices."""
+    """The account the owner named: a number finds its account; else a number with the words of its name, at
+    the start or the end ("6100 Rent", "Rent (6100)"); else the masters name match over every account (the last
+    word may be singular or plural, and a name that is not the account's own leaves a note for the card). The
+    number of one account with the name of another is a question with both. An unknown name refuses with
+    `account_unknown`, and every refusal offers the accounts as "number name", the ones that take postings
+    first."""
     said = said.strip()
     rows = _company_accounts(ctx)
     for row in rows:
         if row["number"] == said:
             return row
+    from .masters import _strict
+
+    if not any(_strict(r["name"]) == _strict(said) for r in rows):  # a name that starts with a number stays a name
+        found = _numbered(ctx, rows, said)
+        if found is not None:
+            return found
     try:
-        return _match(rows, said, "account")
+        return match_noted(ctx, rows, said, "account", plural=True)
     except Refusal as exc:
-        if exc.code != "account_unknown":
+        if exc.code not in ("account_unknown", "account_ambiguous"):
             raise
-        raise Refusal(f"I can't find an account called '{said}'.", exc.code,
-                      options=list(exc.options), capability=exc.capability, **exc.data) from None
+        labels = _labels(rows, None if exc.code == "account_unknown" else list(exc.options))
+        data = dict(exc.data)
+        if "choices" in data:
+            data["choices"] = [{"label": l, "ref": l} for l in labels]
+        message = f"I can't find an account called '{said}'." if exc.code == "account_unknown" else exc.message
+        raise Refusal(message, exc.code, options=labels, capability=exc.capability, **data) from None
 
 
 def next_account_number(ctx: Ctx, low: int, high: int, step: int = 10) -> str:

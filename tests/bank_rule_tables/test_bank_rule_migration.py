@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError
 from conftest import drop_everything
 from erpclaw_bank import tables as t
 from erpclaw_core.common import new_id
-from erpclaw_core.migrate import applied_revisions, branch_scripts, core_head, upgrade, upgrade_plugin
+from erpclaw_core.migrate import applied_revisions, branch_scripts, core_head, upgrade
 from erpclaw_core.plugins import REGISTRY, load_plugins
 from erpclaw_core.setup import create_company
 
@@ -91,7 +91,7 @@ def _line(company_id: str, statement_id: str, no: int, day: date, amount: str, d
 
 def _upgrade_bank(engine) -> None:
     with engine.begin() as conn:
-        upgrade_plugin(conn, "bank")
+        upgrade(conn, BANK_HEAD)
     with engine.connect() as conn:
         assert BANK_HEAD in applied_revisions(conn)
 

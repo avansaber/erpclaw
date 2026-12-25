@@ -1,5 +1,5 @@
-"""A customer refund through another plugin's card: a full refund takes the payment's share off the invoice, a
-part refund records the rest again, and a refund of a payment on account posts one refund."""
+"""A customer refund through another plugin's card: a refund of money on an invoice stands on that invoice, which
+owes it again, and the payment stays as it is; a refund of a payment on account posts one refund from its credit."""
 from __future__ import annotations
 
 import json
@@ -36,60 +36,59 @@ def _item(payment, amount, account_id, **over):
     return item
 
 
-def test_full_refund_takes_share_off_invoice(caller, monkeypatch):
+def test_full_refund_stands_on_the_invoice(caller, monkeypatch):
     eng, owner = caller
     inv, pay = _paid(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "3"}], "135.00")
     clearing, hooli = _account_id(eng, "1195"), _party_id(eng, "Hooli")
     item = _item(pay, "135.00", clearing, method="card", reference="re-104")
     seen = _preview(eng, "sales.preview_customer_refund", _service_input(item))
-    assert seen["path"] == "reversal"
-    assert (seen["invoice"], seen["status_after"]) == (inv, "submitted")
-    assert "rest" not in seen
+    assert seen["path"] == "invoice"
+    assert (seen["invoice"], seen["owes_after"], seen["status_after"]) == (inv, "135.00", "submitted")
+    assert seen["rows"] == [{"invoice": inv, "amount": "135.00", "owes_after": "135.00",
+                             "status_after": "submitted"}]
     assert seen["lines"] == [
-        {"account_number": "1195", "account_name": "Stripe Clearing", "debit": "0.00",
-         "credit": "135.00", "party": ""},
         {"account_number": "1200", "account_name": "Accounts Receivable", "debit": "135.00",
-         "credit": "0.00", "party": "Hooli"}]
+         "credit": "0", "party": "Hooli"},
+        {"account_number": "1195", "account_name": "Stripe Clearing", "debit": "0", "credit": "135.00",
+         "party": ""}]
     rows = {tuple(r) for r in seen["read_set"]}
     inv_row = _invoice(eng, inv)
     assert rows >= {("sales_payment", _payment(eng, pay)["id"]), ("sales_invoice", inv_row["id"]),
                     ("party", hooli), ("account", clearing)}
     _, posted = _repay(eng, owner, monkeypatch, [item])
-    assert posted["data"]["refunds"][0] == {"reversed": pay, "invoice_status": "submitted"}
-    assert len(posted["ledger"]) == 1
-    assert posted["ledger"][0]["voucher_type"] == "sales_payment:reversal"
-    assert [(ln["account"], ln["side"], ln["amount"], ln["party"])
-            for ln in posted["ledger"][0]["lines"]] == [
-        ("1195", "credit", "135.00", None), ("1200", "debit", "135.00", "Hooli")]
+    made = posted["data"]["refunds"][0]
+    assert made["refund_number"].startswith("REF-2026-")
+    assert {k: made[k] for k in ("invoice", "owes_after", "invoice_status")} == {
+        "invoice": inv, "owes_after": "135.00", "invoice_status": "submitted"}
+    assert "reversed" not in made and "new_payment" not in made
+    assert [p["voucher_type"] for p in posted["ledger"]] == ["sales_refund"]
     assert (_invoice(eng, inv)["status"], _invoice(eng, inv)["outstanding"]) == (
         "submitted", Decimal("135.00"))
-    assert _payment(eng, pay)["status"] == "cancelled"
+    assert _payment(eng, pay)["status"] == "submitted"
+    allocs = _refund_allocations(eng, _refund(eng, made["refund_number"])["id"])
+    assert [(a["amount"], a["invoice_id"]) for a in allocs] == [(Decimal("135.00"), inv_row["id"])]
     shown = door.act(eng, "list_invoices", {"customer": "Hooli", "status": "open"}, owner)
     assert shown["kind"] == "read" and shown["data"]["count"] == 1, shown
     assert inv in shown["text"] and "135.00" in shown["text"]
     assert _account_balance(eng, "1195") == Decimal("0")
-    audit = _audit_rows(eng, "make_customer_refund", _payment(eng, pay)["id"])
-    assert len(audit) == 1
-    assert json.loads(audit[0]["detail"]) == {"number": pay, "calling_plugin": CALLER}
 
 
-def test_part_refund_records_rest_again(caller, monkeypatch):
+def test_part_refund_stands_on_the_invoice(caller, monkeypatch):
     eng, owner = caller
     inv, pay = _paid(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "3"}], "135.00")
     clearing = _account_id(eng, "1195")
     item = _item(pay, "50.00", clearing, method="card", reference="re-50")
     seen = _preview(eng, "sales.preview_customer_refund", _service_input(item))
-    assert (seen["path"], seen["invoice"], seen["status_after"], seen["rest"]) == (
-        "reversal", inv, "partly_paid", "85.00")
-    assert len(seen["lines"]) == 4
+    assert (seen["path"], seen["invoice"], seen["owes_after"], seen["status_after"]) == (
+        "invoice", inv, "50.00", "partly_paid")
+    assert "rest" not in seen and len(seen["lines"]) == 2
     _, posted = _repay(eng, owner, monkeypatch, [item])
     made = posted["data"]["refunds"][0]
-    assert made["reversed"] == pay and made["invoice_status"] == "partly_paid"
-    assert made["new_payment"].startswith("PAY-2026-") and made["new_payment"] != pay
-    assert [p["voucher_type"] for p in posted["ledger"]] == ["sales_payment:reversal", "sales_payment"]
+    assert made["invoice_status"] == "partly_paid" and "new_payment" not in made
+    assert [p["voucher_type"] for p in posted["ledger"]] == ["sales_refund"]
     assert (_invoice(eng, inv)["status"], _invoice(eng, inv)["outstanding"]) == (
         "partly_paid", Decimal("50.00"))
-    assert _payment(eng, made["new_payment"])["unallocated"] == Decimal("0.00")
+    assert (_payment(eng, pay)["status"], _payment(eng, pay)["unallocated"]) == ("submitted", Decimal("0.00"))
     assert _account_balance(eng, "1195") == Decimal("85.00")
 
 
@@ -144,10 +143,10 @@ def test_refund_above_payment_refuses(caller, monkeypatch):
     assert exc.value.code == "refund_exceeds_payment"
 
 
-def test_refund_across_two_invoices_needs_review(caller, monkeypatch):
+def test_refund_across_two_invoices_asks_which(caller, monkeypatch):
     eng, owner = caller
-    _invoice_for(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "2"}], "2026-11-01")
-    _invoice_for(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "3"}], "2026-11-05")
+    first = _invoice_for(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "2"}], "2026-11-01")
+    second = _invoice_for(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "3"}], "2026-11-05")
     hooli, clearing = _party_id(eng, "Hooli"), _account_id(eng, "1195")
     _, posted = _collect(eng, owner, monkeypatch, [{
         "customer_id": hooli, "amount": "225.00", "currency": "USD", "date": "2026-11-15",
@@ -157,13 +156,12 @@ def test_refund_across_two_invoices_needs_review(caller, monkeypatch):
     assert _payment(eng, pay)["unallocated"] == Decimal("0.00")
     refused = _refuse(eng, owner, "caller_repay", {"items": [_item(pay, "50.00", clearing)]})
     assert (refused["code"], refused["text"]) == (
-        "refund_needs_review",
-        f"{pay} paid more than one invoice, or was refunded before; record this refund by hand.")
+        "refund_which_invoice", f"{pay} paid {first} and {second}. Which one is the refund for?")
 
 
-def test_refund_after_earlier_refund_needs_review(caller, monkeypatch):
+def test_refund_after_earlier_refund_stands_on_the_invoice(caller, monkeypatch):
     eng, owner = caller
-    _invoice_for(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "2"}])
+    inv = _invoice_for(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "2"}])
     hooli, clearing = _party_id(eng, "Hooli"), _account_id(eng, "1195")
     _, posted = _collect(eng, owner, monkeypatch, [{
         "customer_id": hooli, "amount": "110.00", "currency": "USD", "date": "2026-11-15",
@@ -172,8 +170,9 @@ def test_refund_after_earlier_refund_needs_review(caller, monkeypatch):
     pay = posted["data"]["payments"][0]["number"]
     assert _payment(eng, pay)["unallocated"] == Decimal("20.00")
     _repay(eng, owner, monkeypatch, [_item(pay, "20.00", clearing)])
-    refused = _refuse(eng, owner, "caller_repay", {"items": [_item(pay, "50.00", clearing)]})
-    assert refused["code"] == "refund_needs_review"
+    _, posted = _repay(eng, owner, monkeypatch, [_item(pay, "50.00", clearing)])
+    assert posted["data"]["refunds"][0]["owes_after"] == "50.00"
+    assert (_invoice(eng, inv)["status"], _invoice(eng, inv)["outstanding"]) == ("partly_paid", Decimal("50.00"))
 
 
 def test_foreign_refund_refuses(caller, monkeypatch):
@@ -191,6 +190,7 @@ def test_reversed_payment_refuses_already_reversed(caller, monkeypatch):
     eng, owner = caller
     _, pay = _paid(eng, owner, monkeypatch, "Hooli", [{"item": "Support", "quantity": "3"}], "135.00")
     clearing = _account_id(eng, "1195")
-    _repay(eng, owner, monkeypatch, [_item(pay, "135.00", clearing)])
+    card = door.act(eng, "reverse_payment", {"payment": pay}, owner)
+    assert door.approve(eng, card["card_id"], card["digest"], owner)["kind"] == "posted"
     refused = _refuse(eng, owner, "caller_repay", {"items": [_item(pay, "10.00", clearing)]})
     assert (refused["code"], refused["text"]) == ("already_reversed", f"{pay} is already reversed.")

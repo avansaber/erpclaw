@@ -16,6 +16,7 @@ from . import tables as t, woocommerce
 
 log = logging.getLogger(__name__)
 
+DAILY_FETCHES = 4  # the fetches a person may start in one day
 # The reason kept on a refund the owner closed before it was read. Its amount is not known.
 CLOSED_UNREAD = "shop_refund_unread"
 # The reason kept on an order held because a refund of it was not read.
@@ -360,7 +361,7 @@ def run(ctx, inp):
         if fresh is None:
             if tick:
                 return Result("The shop was already fetched today.", {"staged": 0})
-            spent = conn.execute(t.fetch_day.update().where(day_row, t.fetch_day.c.requests < 4)
+            spent = conn.execute(t.fetch_day.update().where(day_row, t.fetch_day.c.requests < DAILY_FETCHES)
                                  .values(requests=t.fetch_day.c.requests + 1)).rowcount
             if not spent:
                 raise Refusal(f"The shop can be fetched again at 00:00 on {day + timedelta(days=1)}.",
@@ -398,7 +399,29 @@ def run(ctx, inp):
     ctx.conn.execute(t.fetch_day.update().where(day_row).values(position=t.encoded(position)))
     lock_orders(ctx)
     review_held_orders(ctx, host)
-    return Result(f"Fetched {staged} new shop rows.{note}", {"staged": staged})
+    return Result(f"Fetched {staged} new shop rows.{note}{waiting_words(ctx, day_row, position)}",
+                  {"staged": staged})
+
+
+def waiting_words(ctx, day_row, position):
+    """What this fetch left: the refunds listed and not tried yet, and a page of orders that may be left (the shop
+    says only that this page was full, never how many orders are behind it), then how many fetches are left today.
+    Nothing when nothing waits."""
+    refunds = sum(1 for entry in position["refunds"] if not entry.get("order") and "failed" not in entry)
+    more = position.get("until") is not None
+    if not refunds and not more:
+        return ""
+    parts = [f"{refunds} refund{'s' if refunds != 1 else ''} {'wait' if refunds != 1 else 'waits'} to be read"] \
+        if refunds else []
+    if more:
+        parts.append("more orders may wait")
+    said = ", and ".join(parts)
+    left = max(0, DAILY_FETCHES - (ctx.conn.scalar(select(t.fetch_day.c.requests).where(day_row)) or 0))
+    if left == 0:
+        return (f" {said[0].upper() + said[1:]}. "
+                f"The shop can be fetched again at 00:00 on {ctx.today + timedelta(days=1)}.")
+    fetches = "1 fetch is" if left == 1 else f"{left} fetches are"
+    return f" {said[0].upper() + said[1:]}. Fetch again to read; {fetches} left today."
 
 
 def count_refusal(ctx, position, exc):

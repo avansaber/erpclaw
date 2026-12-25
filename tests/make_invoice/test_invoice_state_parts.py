@@ -71,7 +71,8 @@ def test_invoice_state_by_number_names_each_part(parts):
     assert state["status"] == "written_off"
     assert state["payments"] == [{"number": payment_number, "date": day.isoformat(), "amount": "100.00",
                                   "currency": "USD", "rate": None, "account_id": bank_id,
-                                  "account_number": "1100"}]
+                                  "account_number": "1100", "left": "100.00"}]
+    assert (state["given_back"], state["refunds"]) == ("0.00", [])
     assert state["credit_notes"] == [{"number": credit_number, "date": day.isoformat(), "amount": "30.00"}]
     assert state["discounts"] == [{"date": day.isoformat(), "amount": "20.00"}]
     assert state["write_offs"] == [{"date": day.isoformat(), "amount": "120.00"}]

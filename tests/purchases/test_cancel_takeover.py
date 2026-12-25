@@ -2,6 +2,7 @@
 
 1. A taxed takeover bill refuses cancel_bill with took_over_receipt, and the books do not change.
 2. An untaxed takeover bill still refuses cancel_bill with took_over_receipt.
+   A taxed takeover bill takes no supplier credit: its lines are account lines.
 3. A bill without a takeover cancels as before.
 4. list_bills shows a taxed takeover bill's whole open amount (1,012.00 unpaid; the rest and partly paid
    after a part payment); untaxed takeover and plain bills list as before.
@@ -147,6 +148,24 @@ def test_untaxed_takeover_cancel_still_refuses(engine):
     assert out["kind"] == "refusal", out
     assert out["code"] == "took_over_receipt", out
     assert bill_number in out["text"] and gr_number in out["text"], out
+    assert _bill_row(engine, cid, bill_number)["status"] == "submitted"
+
+
+def test_takeover_bill_takes_no_supplier_credit_and_changes_nothing(engine):
+    owner = door.person(engine)
+    cid = _company(engine)
+    _setup(engine, cid)
+    _add_tax(engine, owner)
+    gr_number = _receive(engine, owner)
+    bill_number = _record_taxed_takeover(engine, owner, gr_number)
+    before = snapshot(engine)
+    for line in ({"bill_line": 1, "quantity": "1"}, {"item": ITEM, "quantity": "1"}):
+        out = door.act(engine, "record_supplier_credit", {"bill": bill_number, "lines": [line]}, owner)
+        assert out["kind"] == "refusal", out
+        assert out["code"] == "credit_line_no_item", out
+        assert out["text"] == (f"Line 1 of {bill_number} is an account line with no item, so it cannot be "
+                               "credited in ERPClaw yet."), out
+    assert changes(before, snapshot(engine)) == {}
     assert _bill_row(engine, cid, bill_number)["status"] == "submitted"
 
 

@@ -62,8 +62,28 @@ def _figures(ctx: Ctx, project, period: Period) -> dict:
                    "unbilled_value": quantize(unbilled_value, ctx.currency), "time_cost": time_cost,
                    "margin_after_time": income - costs - time_cost}
         money = {name: canonical(value, ctx.currency) for name, value in amounts.items()}
-    return {"project": project["number"], "name": project["name"], **money, "hours_recorded": hours_text(recorded),
-            "hours_billed": hours_text(billed), "hours_unbilled": hours_text(unbilled)}
+    row = {"project": project["number"], "name": project["name"], **money, "hours_recorded": hours_text(recorded),
+           "hours_billed": hours_text(billed), "hours_unbilled": hours_text(unbilled)}
+    left = _without_job(ctx, project, tag, period)
+    if left is not None:
+        row["without_job"] = left
+    return row
+
+
+def _without_job(ctx: Ctx, project, tag: dict, period: Period) -> dict | None:
+    """What the job's customer was invoiced on lines that carry no job, when there is any: the invoices, and the
+    total before tax, less credit notes. It adds nothing to the job's figures; the sales app is optional here."""
+    if project["customer_id"] is None or not is_enabled(ctx.conn, "sales"):
+        return None
+    out = call_service(ctx, "projects", "sales.untagged_invoices", {
+        "customer_id": project["customer_id"], "kind": tag["kind"],
+        "start": period.start.isoformat(), "end": period.end.isoformat()})
+    if not out["invoices"]:
+        return None
+    customer = ctx.conn.scalar(select(m.party.c.name).where(m.party.c.company_id == ctx.company_id,
+                                                           m.party.c.id == project["customer_id"]))
+    return {"customer": customer, "invoices": [row["invoice"] for row in out["invoices"]],
+            "total": canonical(Decimal(out["total"]), ctx.currency)}
 
 
 def build_job_cost(ctx: Ctx, inp) -> Result:
@@ -96,6 +116,13 @@ def build_job_cost(ctx: Ctx, inp) -> Result:
             f"{hours['hours_unbilled']} billable h unbilled worth {unbilled}.",
             f"Time cost (not posted) {cost}, margin after time cost {after_time}.",
         ])
+        left = row.get("without_job")
+        if left is not None:
+            count = len(left["invoices"])
+            total = shown.amount(left["total"], "row", f"{number} lines without a job")
+            lines.append(f"{count} invoice{'s' if count != 1 else ''} of {left['customer']} "
+                         f"{'have' if count != 1 else 'has'} lines without a job: {', '.join(left['invoices'])}, "
+                         f"{total} before tax. They are not in these figures.")
     if not data:
         lines.append("There are no open projects.")
     return Result("\n".join(lines), {"report": "project_job_cost", "currency": ctx.currency,

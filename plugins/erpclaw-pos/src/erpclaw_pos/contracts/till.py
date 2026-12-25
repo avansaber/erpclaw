@@ -94,6 +94,19 @@ def tax_names(ctx, said):
     return [row["tax"] for row in found], [row["tax_id"] for row in found]
 
 
+def items_without_tax_words(ctx, default_taxes):
+    """When the till has a default tax and an item has no tax of its own: how many, and the action that sets
+    them. Nothing when the tax app is off, or the till has no default tax, or every item has a tax."""
+    if not json.loads(default_taxes):
+        return ""
+    try:
+        return call_service(ctx, "pos", "tax.items_without_tax", {})["words"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return ""
+
+
 def till_plan(ctx, inp, change, lock=False):
     till = find_till(ctx, inp.name, lock=lock, required=change)
     if till and not change:
@@ -202,7 +215,8 @@ def setup_contract(change):
                                           name_key=normalise_name(inp.name), **values)
         made = ctx.conn.execute(stmt.returning(t.till)).mappings().one()
         audit(ctx, name, "pos_till", made["id"], detail={"name": inp.name})
-        return Result(f"Saved till {inp.name}.", display(ctx, made))
+        words = items_without_tax_words(ctx, values["default_taxes"])
+        return Result(f"Saved till {inp.name}." + (f" {words}" if words else ""), display(ctx, made))
 
     return WriteContract(name, "pos", "write", title + ".", TillFields, preview=preview, commit=save,
                          read_set=lambda ctx, inp: till_plan(ctx, inp, change)[2],

@@ -125,6 +125,27 @@ def test_a_routine_entry_within_the_limit_posts_with_no_card(engine):
     asks(engine, owner, "create_invoice", invoice("1.00"))
 
 
+def test_the_same_post_again_within_the_limit_asks_for_a_yes(engine):
+    """At a limit of 500.00 an invoice of 120.00 posts with no card. The same invoice again within 30 minutes
+    makes a card that carries the repeat warning and asks for a Yes: nothing more is posted until the owner
+    approves it. A different invoice within the limit still posts with no card."""
+    owner = door.person(engine)
+    set_limit(engine, owner, "500.00")
+    first = posts(engine, owner, "create_invoice", invoice("120.00"))
+    before = postings(engine)
+    again = asks(engine, owner, "create_invoice", invoice("120.00"))
+    row = card_row(engine, again["card_id"])
+    warnings = json.loads(row["card_json"]).get("warnings", [])
+    assert any(w.startswith("The same ") and " was posted " in w for w in warnings), warnings
+    assert row["status"] == "pending"
+    assert postings(engine) == before
+    posted = door.approve(engine, again["card_id"], again["digest"], owner)
+    assert posted["kind"] == "posted", posted
+    assert postings(engine) == before + 1
+    assert posted["card_id"] != first["card_id"]
+    posts(engine, owner, "create_invoice", invoice("100.00"))
+
+
 @pytest.mark.postgres_only("roles and grants")
 def test_a_bookkeeper_posts_within_the_limit_and_keeps_the_news(engine):
     """Tests 7 and 17: Priya, who may not approve, posts her own invoice of 120.00 within the limit, and the
@@ -303,6 +324,7 @@ def test_named_approvers_ask(engine, monkeypatch):
         "amount": "120.00", "approvers": [owner["id"]], "waits_for": "the owner"}
 
 
+@pytest.mark.postgres_only("a second person: the single-person edition has one")
 def test_a_limit_lowered_after_the_card_is_made_keeps_it_waiting(engine):
     """A routine card made within the limit does not post as a policy post once the limit has been
     lowered below its amount: nothing is saved and the card stays waiting."""

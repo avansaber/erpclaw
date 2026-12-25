@@ -274,7 +274,7 @@ def test_open_reservations_through_the_service_door(engine):
     assert made_plain.status == "committed", made_plain.text
     _, out = b.run("cancel_sales_order", order=cancelled)
     assert out.status == "committed", out.text
-    assert rsv.DECLARES["uses"] == ["sales.order_states?"]
+    assert rsv.DECLARES["uses"] == ["sales.order_states?", "sales.open_order_lines?"]
     with b.engine.connect() as conn:
         ctx = company_ctx(conn, company_id=b.company)
         found = call_service(ctx, "manufacturing", "stock.open_reservations",

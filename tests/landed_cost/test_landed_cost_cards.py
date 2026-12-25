@@ -23,15 +23,15 @@ def test_part_sold_raises_only_the_on_hand_share(engine):
     assert card.card["title"] == "Add landed cost"
     assert figures(card, "Widget (GR-2026-00001 line 1)") == ["10", "6", "60.00", "36.00", "24.00"]
     assert figures(card, "To stock") == ["36.00"]
-    assert figures(card, "Stays in freight") == ["24.00"]
-    assert book_figures(card) == ["36.00", "36.00"]
+    assert figures(card, "To cost of goods") == ["24.00"]
+    assert book_figures(card) == ["36.00", "24.00", "60.00"]
     assert filled(card) == [("date", TODAY)]
     assert card.card["needs"]["amount"] == "60.00"
     out = play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "60.00",
                              "bill": "BILL-2026-00001"})[1]
     assert out.data["number"] == "LC-2026-00001"
-    assert landed_posting(engine, cid, "LC-2026-00001") == [("1300", "debit", "36.00"),
-                                                            ("6010", "credit", "36.00")]
+    assert landed_posting(engine, cid, "LC-2026-00001") == [("1300", "debit", "36.00"), ("5100", "debit", "24.00"),
+                                                            ("6010", "credit", "60.00")]
     assert head_of(engine, cid, "Widget", "Main Warehouse") == ("6", "108.00")
     seen = read_stock(engine, cid, item="Widget")
     assert ("value", "Widget @ Main Warehouse", "108.00") in amount_rows(seen.amounts)
@@ -46,7 +46,7 @@ def test_part_sold_raises_only_the_on_hand_share(engine):
     check_ok(engine, cid)
 
 
-def test_all_sold_posts_nothing_but_keeps_the_voucher(engine):
+def test_all_sold_sends_the_whole_charge_to_cost_of_goods(engine):
     cid = company(engine)
     setup_books(engine, cid)
     receive_gr(engine, cid, [{"item": "Gizmo", "quantity": "10", "rate": "40.00"}])
@@ -57,13 +57,12 @@ def test_all_sold_posts_nothing_but_keeps_the_voucher(engine):
     assert card.status == "card", card.text
     assert figures(card, "Gizmo (GR-2026-00001 line 1)") == ["10", "0", "60.00", "0.00", "60.00"]
     assert figures(card, "To stock") == ["0.00"]
-    assert figures(card, "Stays in freight") == ["60.00"]
-    assert book_figures(card) == []
-    assert card.card["books"] == ["Nothing posts: the goods are all sold."]
+    assert figures(card, "To cost of goods") == ["60.00"]
+    assert book_figures(card) == ["60.00", "60.00"]
     out = play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "60.00",
                              "bill": "BILL-2026-00001"})[1]
     assert out.data["number"] == "LC-2026-00001"
-    assert landed_posting(engine, cid, "LC-2026-00001") == []
+    assert landed_posting(engine, cid, "LC-2026-00001") == [("5100", "debit", "60.00"), ("6010", "credit", "60.00")]
     assert head_of(engine, cid, "Gizmo", "Main Warehouse") == ("0", "0.00")
     landed = read_landed(engine, cid, receipt="GR-2026-00001")
     assert landed.data == {"count": 1}
@@ -86,7 +85,7 @@ def test_split_by_value_leaves_the_leftover_on_the_last_line(engine):
     assert figures(card, "Widget (GR-2026-00001 line 1)") == ["10", "10", "33.33", "33.33", "0.00"]
     assert figures(card, "Gizmo (GR-2026-00001 line 2)") == ["5", "5", "66.67", "66.67", "0.00"]
     assert figures(card, "To stock") == ["100.00"]
-    assert figures(card, "Stays in freight") == ["0.00"]
+    assert figures(card, "To cost of goods") == ["0.00"]
     assert book_figures(card) == ["100.00", "100.00"]
     assert filled(card) == []
     out = play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "100.00",

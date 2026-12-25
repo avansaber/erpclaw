@@ -14,6 +14,7 @@ from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown,
 from erpclaw_core.money import quantize, to_decimal
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service, is_enabled
+from erpclaw_core.previews import answer_tax_words, show_tax_words
 
 from ..numbers import ISSUE_VOUCHER, REVERSAL_VOUCHER
 from ..tables import schedule, visit
@@ -35,6 +36,8 @@ Taxes = Annotated[list[Name], Field(max_length=5)]
 class PartPrice(Input):
     rate: Annotated[Decimal, BeforeValidator(exact), Field(ge=0)] | None = None
     taxes: Taxes | None = None
+    no_tax: bool = Field(default=False, description="true only when the owner said this line has no tax. "
+                                                    "An empty taxes list says nothing.")
     dimensions: Dimensions | None = None
 
 
@@ -43,6 +46,8 @@ class Labour(Input):
     amount: Annotated[Decimal, BeforeValidator(exact), Field(gt=0)]
     note: Note | None = None
     taxes: Taxes | None = None
+    no_tax: bool = Field(default=False, description="true only when the owner said this line has no tax. "
+                                                    "An empty taxes list says nothing.")
     dimensions: Dimensions | None = None
 
 
@@ -88,11 +93,16 @@ def _day(ctx: Ctx, said: dt.date | None) -> dt.date:
     return day
 
 
-def _result(ctx: Ctx, text: str, amount: Decimal, **data) -> Result:
+def _result(ctx: Ctx, text: str, amount: Decimal, tell: list[dict] | None = None, **data) -> Result:
     sh = Shown(ctx.currency)
     shown = sh.amount(amount, "total", data["number"])
-    return Result(f"{text} ({shown} {ctx.currency}).", {**data, "total": format(quantize(amount, ctx.currency), "f")},
-                  [shown], sh.amounts)
+    text = f"{text} ({shown} {ctx.currency})."
+    data = {**data, "total": format(quantize(amount, ctx.currency), "f")}
+    words, figures = answer_tax_words(sh, tell or [], data["number"])
+    if words:  # what the books chose for the tax of a line
+        text += f" {words}"
+        data["tax_notes"] = [word["text"] for word in tell]
+    return Result(text, data, [shown, *figures], sh.amounts)
 
 
 def _account_rows(ctx: Ctx, numbers: set[str]) -> dict:
@@ -132,6 +142,16 @@ class InvoicePlan:
     read_set: list[tuple[str, str]]
 
 
+def _list_rates(ctx: Ctx, customer_id: str, parts: list[dict]) -> dict[str, Decimal]:
+    """What the customer pays for each part's item when no rate is said: the answer of the sales app, which
+    the invoice takes too (the customer's price list rate, else the item's own rate)."""
+    if not parts:
+        return {}
+    got = call_service(ctx, "maintenance", "sales.list_prices",
+                       {"customer_id": customer_id, "item_ids": sorted({part["item_id"] for part in parts})})
+    return {row["item_id"]: to_decimal(row["rate"]) for row in got["rows"]}
+
+
 def _bill_plan(ctx: Ctx, row: dict, inp: BillVisit) -> InvoicePlan:
     _not_billed(row)
     if not is_enabled(ctx.conn, "sales"):
@@ -149,18 +169,20 @@ def _bill_plan(ctx: Ctx, row: dict, inp: BillVisit) -> InvoicePlan:
     if len(prices) != len(included):
         raise Refusal("Give a rate and tax entry for each saved part being billed.", "maint_visit_bill_lines")
     lines, rates = [], []
+    listed = _list_rates(ctx, row["customer_id"], included)
     for part, price in zip(included, prices, strict=True):
         refs.extend(part_read_set([part]))
-        rates.append(price.rate if price.rate is not None else to_decimal(part["standard_rate"]))
+        rates.append(price.rate if price.rate is not None else listed[part["item_id"]])
         lines.append({"item_id": part["item_id"], "quantity": part["quantity"],
                       "warehouse_id": part["warehouse_id"], "lot": part["lot"], "serial": part["serial"],
                       "rate": None if price.rate is None else format(price.rate, "f"), "taxes": price.taxes,
-                      "dimensions": (inp.dimensions or {}) | (price.dimensions or {})})
+                      "no_tax": price.no_tax, "dimensions": (inp.dimensions or {}) | (price.dimensions or {})})
     if inp.labour is not None:
         labour = inp.labour
         account = find_account(ctx, labour.account)
         lines.append({"account_id": account["id"], "amount": format(labour.amount, "f"),
                       "note": labour.note or f"Labour {row['minutes']} minutes", "taxes": labour.taxes,
+                      "no_tax": labour.no_tax, "label": "Labour",
                       "dimensions": (inp.dimensions or {}) | (labour.dimensions or {})})
     if not lines:
         raise Refusal("A service visit invoice needs parts or a labour line.", "maint_visit_bill_lines")
@@ -207,12 +229,13 @@ def _bill_preview(ctx: Ctx, inp: BillVisit) -> Preview:
         elif label == "Total":
             value = f"{sh.amount(plan.output['total'])} {ctx.currency}"
         sh.line(label, value)
+    show_tax_words(sh, plan.output["ask"], plan.output["tell"])
     if plan.parts:
         sh.line("Parts cost", f"{sh.amount(plan.parts_cost)} {ctx.currency}")
     for line in plan.output["lines"]:
         _books(sh, f"{line['account_number']} {line['account_name']}", line["debit"], line["credit"])
     return Preview(sh.card(), state_token(row, plan.inputs, plan.output), needs=ApprovalNeeds(
-        amount=to_decimal(plan.output["total"])))
+        amount=to_decimal(plan.output["total"])), policy_class="ask" if plan.output["ask"] else None)
 
 
 def _bill_read_set(ctx: Ctx, inp: BillVisit) -> list[tuple[str, str]]:
@@ -233,7 +256,7 @@ def _bill_commit(ctx: Ctx, inp: BillVisit, key: str) -> Result:
     ctx.conn.execute(visit.update().where(visit.c.company_id == ctx.company_id, visit.c.id == row["id"]).values(
         status="billed", invoice_id=output["invoice_id"], invoice_number=output["number"]))
     return _result(ctx, f"Billed visit {row['number']} on invoice {output['number']}", to_decimal(output["total"]),
-                   number=row["number"], status="billed", invoice_id=output["invoice_id"],
+                   output["tell"], number=row["number"], status="billed", invoice_id=output["invoice_id"],
                    invoice_number=output["number"])
 
 
@@ -413,7 +436,7 @@ CONTRACTS = [
     WriteContract(BILL, "maintenance", "write", "Bill a service visit with a sales invoice for parts or labour.",
                   BillVisit, preview=_bill_preview, commit=_bill_commit, read_set=_bill_read_set,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=BILL),
-                  policy_class="routine", moves_money=True, amounts=("total",)),
+                  policy_class="routine", moves_money=True, amounts=("total", "tax_note")),
     WriteContract(ISSUE, "maintenance", "write", "Issue the recorded parts of a warranty service visit.", DatedVisit,
                   preview=_issue_preview, commit=_issue_commit, read_set=_issue_read_set,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=ISSUE),

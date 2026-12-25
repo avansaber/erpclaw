@@ -141,6 +141,18 @@ def test_goods_refusals_change_nothing(books):
         assert changes(before, snapshot(eng)) == {}
 
 
+def test_a_goods_line_with_a_goods_receipt_names_the_way_on(books):
+    eng, owner = books
+    before = snapshot(eng)
+    out = door.act(eng, "record_bill", {
+        "supplier": SUPPLIER, "lines": [{"item": ITEM, "quantity": "2"}], "date": BILL_DATE,
+        "goods_received": "GR-2026-00001"}, owner)
+    assert out["kind"] == "refusal" and out["code"] == "bill_line_mixed", out
+    assert out["text"] == ("A bill that takes over a goods receipt takes no goods line. Give each of its lines as "
+                           "an account and an amount, as the supplier's paper shows them."), out
+    assert changes(before, snapshot(eng)) == {}
+
+
 def test_no_open_order_names_item_supplier_and_next_step(books):
     eng, owner = books
     out = door.act(eng, "record_bill", {
@@ -149,7 +161,8 @@ def test_no_open_order_names_item_supplier_and_next_step(books):
     assert out["kind"] == "refusal", out
     assert out["code"] == "goods_line_no_order", out
     assert out["text"] == (f"{ITEM} is on no open order of {SUPPLIER}. "
-                            "Name the order, or record the receipt first."), out
+                            "Name the order. If the goods came with a delivery and no order, send goods_received "
+                            "with that delivery's number, and give the bill's lines as an account and an amount."), out
 
 
 def test_goods_line_in_eur_is_refused_in_books_currency_words(books):

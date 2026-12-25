@@ -232,8 +232,11 @@ def test_a_shortened_run_warning_still_names_the_customer_and_the_runs(books, mo
 
     card = _card(eng, owner, "make_due_invoices", {})
     warnings = _warnings(card)
+    # the schedules were made in books with a sales tax, with no tax for the beam and no word that says why: the card
+    # of the run says so, once for the item
+    unknown = ["Steel Beam has no tax, and the books do not know why. Change the repeating invoice to set one."]
     assert warnings == [_short_run_warning(number, "REC-2026-00001 runs 0, 1; REC-2026-00002 runs 0, 1",
-                                           note=NOTE if taxed else "")]
+                                           note=NOTE if taxed else ""), *(unknown if taxed else [])]
     assert len(warnings[0]) <= 300
 
 
@@ -266,10 +269,13 @@ def test_the_second_issue_warnings_say_to_name_the_tax_on_the_orders_invoice(boo
              f"the goods out of stock again. To bill the delivery instead{NOTE}, do not approve this card and ask to "
              f"invoice sales order {number}.")
 
-    assert _warnings(_card(eng, owner, "create_invoice", _by_item(Steel_Beam=4))) == [plain]
-    assert _warnings(_card(eng, owner, "convert_estimate", {"estimate": quote})) == [plain]
+    # an invoice, a quote's invoice and a draft without a tax, in books with a sales tax, say that they add none:
+    # one warning more
+    no_tax = "This invoice adds no tax. If tax is due, name it and ask for a new card."
+    assert _warnings(_card(eng, owner, "create_invoice", _by_item(Steel_Beam=4))) == [no_tax, plain]
+    assert _warnings(_card(eng, owner, "convert_estimate", {"estimate": quote})) == [no_tax, plain]
     draft = _post_or_within(eng, owner, "create_invoice", {**_by_item(Steel_Beam=4), "submit": False})
-    assert _warnings(_card(eng, owner, "submit_invoice", {"invoice": draft["data"]["number"]})) == [plain]
+    assert _warnings(_card(eng, owner, "submit_invoice", {"invoice": draft["data"]["number"]})) == [no_tax, plain]
 
     _post(eng, owner, "set_customer_tax_exempt", {"customer": ACME, "exempt": True})
     assert _warnings(_card(eng, owner, "create_invoice", _by_item(Steel_Beam=4))) == [

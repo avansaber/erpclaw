@@ -10,12 +10,12 @@ from sqlalchemy import select
 
 from erpclaw_core import approvals, ledger, masters, models as m, opening_position
 from erpclaw_core.common import Refusal, company_ctx, new_id
+from erpclaw_core.payable_tables import supplier_payable
 from erpclaw_core.plugins import REGISTRY
+from erpclaw_core.receivable_tables import customer_opening_receivable
 from erpclaw_core.setup import books_start, create_company
 
 BANK_TEXT = "Opening balances came from a file in this move; correct a bank balance with a journal."
-BILLS_TEXT = "Open bills came from a file in this move; add this one by file too."
-INVOICES_TEXT = "Open invoices came from a file in this move; add this one by file too."
 
 
 @pytest.fixture
@@ -79,9 +79,10 @@ def _refused_at_preview(engine, args) -> Refusal:
 
 SIDES = {
     "ledger": (_balances, {"bank_lines": [{"account": "1100", "amount": "100.00"}]}, BANK_TEXT),
-    "suppliers": (_opening_bill, {"supplier_lines": [{"supplier": "Supplier A", "amount": "300.00"}]}, BILLS_TEXT),
-    "customers": (_opening_invoice_posting, {"customer_lines": [{"customer": "Customer A", "amount": "600.00"}]},
-                  INVOICES_TEXT),
+}
+LATE_SIDES = {
+    "suppliers": (_opening_bill, {"supplier_lines": [{"supplier": "Supplier A", "amount": "300.00"}]}),
+    "customers": (_opening_invoice_posting, {"customer_lines": [{"customer": "Customer A", "amount": "600.00"}]}),
 }
 
 
@@ -107,6 +108,20 @@ def test_a_hand_line_after_its_file_side_refuses_at_commit(books, side):
         hand = conn.execute(select(m.approval.c.operation_key).where(
             m.approval.c.contract == "record_opening_position")).scalars().all()
         assert conn.execute(select(m.posting.c.id).where(m.posting.c.operation_key.in_(hand))).all() == []
+
+
+@pytest.mark.parametrize("side", sorted(LATE_SIDES))
+def test_an_old_item_typed_after_its_file_side_goes_in(books, side):
+    """A forgotten old invoice or bill has no way in by file after the sign-off; the typed card takes it."""
+    make_file, args = LATE_SIDES[side]
+    make_file(books)
+    assert _ways(books)[side] == "file"
+    _commit(books, "record_opening_position", args)
+    assert _ways(books)[side] == "file"
+    table = {"suppliers": supplier_payable, "customers": customer_opening_receivable}[side]
+    with books.connect() as conn:
+        amounts = [Decimal(str(v)) for v in conn.execute(select(table.c.amount)).scalars().all()]
+    assert Decimal("300.00" if side == "suppliers" else "600.00") in amounts
 
 
 def test_supplier_lines_after_a_balances_file_pass(books):

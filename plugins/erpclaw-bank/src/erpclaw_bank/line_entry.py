@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal
 
@@ -29,6 +29,7 @@ from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
 from erpclaw_core.previews import require_bank_or_clearing
 
+from . import outstanding as rule
 from . import repeats
 from . import tables as t
 from . import rule_match
@@ -104,6 +105,58 @@ def _party_choices(ctx: Ctx) -> tuple[list[str], list[dict]]:
     return names, [{"label": n, "ref": n} for n in names]
 
 
+def _closings(ctx: Ctx, account_id: str) -> tuple[rule.Closing, ...]:
+    rows = ctx.conn.execute(select(t.run).where(
+        t.run.c.company_id == ctx.company_id, t.run.c.account_id == account_id).order_by(
+        t.run.c.created_at, t.run.c.id)).mappings().all()
+    return tuple(rule.Closing(r["statement_id"], r["statement_date"], to_decimal(r["closing_balance"]),
+                              r["created_at"], r["lines_to"] is None, None, r["lines_to"]) for r in rows)
+
+
+def _pairs_of(ctx: Ctx, line_id: str) -> list[dict]:
+    rows = ctx.conn.execute(select(t.link).where(
+        t.link.c.company_id == ctx.company_id, t.link.c.statement_line_id == line_id).order_by(
+        t.link.c.id)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def _counted_refusal(statement: dict, line: dict, run_day, closed_name: str | None = None) -> Refusal:
+    """The closing that counts the line may be the closing of another file of the account: then it is named."""
+    day = f"{run_day.day} {run_day:%b %Y}"
+    if closed_name and closed_name != statement["name"]:
+        return Refusal(f"The closing of {closed_name} on {day} counts line {line['line_no']} of "
+                       f"{statement['name']}. Open {closed_name} again first with reopen_statement, then make the "
+                       "entry.", "line_counted", field="line_no")
+    return Refusal(f"A closing of {day} counts line {line['line_no']} of "
+                   f"{statement['name']}. Open it again first with reopen_statement, then make the entry.",
+                   "line_counted", field="line_no")
+
+
+def _rest_of_line(ctx: Ctx, account: dict, statement: dict, line: dict) -> tuple[Decimal, list[dict]]:
+    """What the entry from this line books: the line less the pairs that a person named, and the pairs of the
+    engine that give way. A line that a closing counts is refused. Returns (rest, the pairs that give way)."""
+    closings = _closings(ctx, account["id"])
+    added = line.get("added_at") or statement["created_at"]
+    pairs = _pairs_of(ctx, line["id"])
+    bank = rule.BankLine(line["id"], statement["id"], line["line_no"], line["line_date"],
+                         to_decimal(line["amount"]), added,
+                         tuple(rule.Pair(p["id"], to_decimal(p["allocated_amount"]), p["pair_kind"]) for p in pairs))
+    acc = rule.Account(Decimal(0), line["line_date"], (), (bank,),
+                       (rule.Statement(statement["id"], statement["created_at"],
+                                       statement["status"] == "reconciled"),), closings)
+    if rule.counted(acc, line["id"]):
+        first = min((r for r in closings if r.day >= line["line_date"] and (r.old or added <= r.upto)),
+                    key=lambda r: r.day)
+        name = ctx.conn.execute(select(t.statement.c.name).where(t.statement.c.id == first.statement)).scalar()
+        raise _counted_refusal(statement, line, first.day, name)
+    try:
+        rest, gone = rule.entry_from_line(acc, line["id"])
+    except rule.Refused as err:
+        raise Refusal(err.args[0], err.code, field="line_no") from None
+    by_id = {p["id"]: p for p in pairs}
+    return rest, [by_id[i] for i in gone]
+
+
 @dataclass
 class LinePlan:
     account: dict
@@ -115,8 +168,9 @@ class LinePlan:
     party_row: dict | None
     memo_text: str
     filled: list[dict]
-    signed: Decimal
+    signed: Decimal       # the rest of the line: what this entry books
     absolute: Decimal
+    gone: list[dict] = field(default_factory=list)   # pairs of the engine that give way to the entry
 
 
 def _proposal_filled(ctx: Ctx, inp: PostLineEntry, line: dict) -> tuple[dict | None, list[dict]]:
@@ -229,19 +283,24 @@ def _resolve(ctx: Ctx, inp: PostLineEntry) -> LinePlan:
     if line is None:
         raise Refusal(f"Line {inp.line_no} is not on {statement['name']}.", "statement_line_unknown",
                       field="line_no")
-    if line["status"] == "matched":
+    if statement["status"] == "cancelled" or (
+            statement["status"] == "reconciled" and not any(
+                r.statement == statement["id"] for r in _closings(ctx, account["id"]))):
+        raise Refusal(f"{statement['name']} is not open for entries.", "statement_already_reconciled",
+                      field="statement")
+    signed, gone = _rest_of_line(ctx, account, statement, line)
+    if signed == 0:
         raise Refusal(f"Line {inp.line_no} of {statement['name']} is matched already.",
                       "line_already_matched", field="line_no")
-    if statement["status"] != "draft":
-        raise Refusal(f"{statement['name']} is reconciled and stays closed; enter this line by hand.",
-                      "statement_already_reconciled", field="statement")
     proposal, filled = _proposal_filled(ctx, inp, line)
+    if "Read_as" in account:  # the account was read from words: the card says how
+        filled = [{"field": "account", "value": f"{account['number']} {account['name']}", "why": "read_as",
+                   "text": account["Read_as"]}, *filled]
     proposal = proposal or {}
     kind = inp.entry_kind or proposal.get("entry_kind")
     if kind is None:
         raise Refusal("Say which entry this line makes: an expense, a transfer or a payment.",
                       "entry_kind_needed", field="entry_kind")
-    signed = to_decimal(line["amount"])
     absolute = -signed if signed < 0 else signed
     if kind == "expense" and signed >= 0:
         shown = fmt(absolute, ctx.currency)
@@ -265,7 +324,7 @@ def _resolve(ctx: Ctx, inp: PostLineEntry) -> LinePlan:
             err.data["field"] = "to_account"
             raise err
         return LinePlan(account, statement, line, kind, "out", dest, None, memo_text, filled,
-                        signed, absolute)
+                        signed, absolute, gone)
     if kind == "transfer":
         other = _resolve_to_account(ctx, inp, proposal, "Say which bank account this line moves to.")
         if other["id"] == account["id"]:
@@ -279,11 +338,11 @@ def _resolve(ctx: Ctx, inp: PostLineEntry) -> LinePlan:
             raise
         side = "out" if signed < 0 else "in"
         return LinePlan(account, statement, line, kind, side, other, None, memo_text, filled,
-                        signed, absolute)
+                        signed, absolute, gone)
     side = "customer" if signed >= 0 else "supplier"
     party = _resolve_party_for_payment(ctx, inp.party, side, proposal.get("party"))
     return LinePlan(account, statement, line, kind, side, None, party, memo_text, filled,
-                    signed, absolute)
+                    signed, absolute, gone)
 
 
 def _money(value: Decimal, currency: str) -> dict:
@@ -342,7 +401,7 @@ def _repeat_of(ctx: Ctx, plan: LinePlan) -> str | None:
     for cand in stored:
         if cand.id == plan.line["id"]:
             continue
-        if repeats.may_repeat(plan.line["line_date"], plan.signed, plan.line["description"],
+        if repeats.may_repeat(plan.line["line_date"], to_decimal(plan.line["amount"]), plan.line["description"],
                               cand.day, cand.amount, cand.text):
             return f"{cand.name} line {cand.line_no}"
     return None
@@ -351,6 +410,8 @@ def _repeat_of(ctx: Ctx, plan: LinePlan) -> str | None:
 def _digest_text(ctx: Ctx, plan: LinePlan, service_out: dict, repeat_of: str | None) -> str:
     body = {"account": plan.account["id"], "statement": plan.statement["id"],
             "line": plan.line["id"], "amount": format(plan.signed, "f"), "currency": ctx.currency,
+            "line_amount": format(to_decimal(plan.line["amount"]), "f"),
+            "gives_way": sorted(p["id"] for p in plan.gone),
             "kind": plan.kind, "to_account": plan.to_account["id"] if plan.to_account else None,
             "party": plan.party_row["id"] if plan.party_row else None, "memo": plan.memo_text,
             "repeat_of": repeat_of, "service": service_out}
@@ -368,6 +429,16 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
                    f"{repeat_of}. Post it only if it is a separate bank line.")
     for entry in plan.filled:
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
+    whole = to_decimal(plan.line["amount"])
+    if plan.gone:
+        taken = sum((to_decimal(p["allocated_amount"]) for p in plan.gone), Decimal(0))
+        many = len(plan.gone) > 1
+        sh.warning(f"Line {plan.line['line_no']} of {plan.statement['name']} is paired with "
+                   f"{'books lines' if many else 'a books line'} of {sh.amount(taken)} by the engine. "
+                   f"{'Those pairs give' if many else 'That pair gives'} way to this entry.")
+    if plan.signed != whole:
+        sh.warning(f"Line {plan.line['line_no']} of {plan.statement['name']} is {sh.amount(whole)}; part of it "
+                   f"is paired already. This entry books the rest, {sh.amount(plan.signed)}.")
     if plan.kind in ("expense", "transfer"):
         sh.line("Line amount", sh.amount(plan.signed))
         sh.line("Posted", sh.amount(plan.absolute))
@@ -398,6 +469,7 @@ def read_set_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> list[tuple[str, st
     out = call_service(ctx, CALLER, preview_name, arg)
     rows = [("company", ctx.company_id), ("bank_statement", plan.statement["id"]),
             ("bank_statement_line", plan.line["id"]), ("account", plan.account["id"])]
+    rows.extend(("bank_line_link", p["id"]) for p in _pairs_of(ctx, plan.line["id"]))
     if plan.to_account is not None:
         rows.append(("account", plan.to_account["id"]))
     if plan.party_row is not None:
@@ -412,19 +484,35 @@ def read_set_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> list[tuple[str, st
 
 def link_statement_line(ctx: Ctx, line: dict, *, statement_name: str, posting_id: str,
                         books_line_no: int, allocated_amount: Decimal,
-                        clearance_date) -> None:
+                        clearance_date, pair_kind: str = "entry") -> None:
     """Bind one statement line to one posting line: the link row, then the line matched. The update only
     matches an unmatched line, so a line matched twice refuses instead of linking twice."""
     ctx.conn.execute(t.link.insert().values(
         id=new_id(), company_id=ctx.company_id, statement_line_id=line["id"],
         currency=ctx.currency, posting_id=posting_id, books_line_no=books_line_no,
-        allocated_amount=allocated_amount, clearance_date=clearance_date))
+        allocated_amount=allocated_amount, clearance_date=clearance_date, pair_kind=pair_kind))
     res = ctx.conn.execute(t.statement_line.update().where(
         t.statement_line.c.id == line["id"],
         t.statement_line.c.status == "unmatched").values(status="matched"))
     if res.rowcount != 1:
         raise Refusal(f"Line {line['line_no']} of {statement_name} is matched already.",
                       "line_already_matched")
+
+
+def _give_way(ctx: Ctx, plan: LinePlan) -> None:
+    """Take away the pairs of the engine that the entry replaces, and open the line for its own pair. A pair that
+    is gone already (another approval was first) refuses, so the line is never booked twice."""
+    if not plan.gone:
+        return
+    for pair in plan.gone:
+        res = ctx.conn.execute(t.link.delete().where(
+            t.link.c.id == pair["id"], t.link.c.statement_line_id == plan.line["id"]))
+        if res.rowcount != 1:
+            raise Refusal(f"Line {plan.line['line_no']} of {plan.statement['name']} changed since the card was "
+                          "made. Ask for the card again.", "line_changed")
+    ctx.conn.execute(t.statement_line.update().where(
+        t.statement_line.c.id == plan.line["id"], t.statement_line.c.status == "matched").values(
+        status="unmatched"))
 
 
 def _bank_books_line_no(ctx: Ctx, posting_id: str, plan: LinePlan) -> int:
@@ -459,6 +547,7 @@ def commit_post_line_entry(ctx: Ctx, inp: PostLineEntry, key: str) -> Result:
     else:
         voucher, voucher_id = "supplier_payment", out["id"]
     posting = ledger.posting_for_voucher(ctx, voucher, voucher_id)
+    _give_way(ctx, plan)
     link_statement_line(
         ctx, plan.line, statement_name=plan.statement["name"], posting_id=posting["id"],
         books_line_no=_bank_books_line_no(ctx, posting["id"], plan),

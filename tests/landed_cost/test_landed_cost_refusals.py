@@ -173,13 +173,14 @@ def test_locked_period(engine):
     assert caught.value.code == "period_closed"
 
 
-def test_second_voucher_over_a_line_is_refused(engine):
+def test_second_voucher_from_a_bill_it_used_up_is_refused(engine):
     cid = company(engine)
     _base(engine, cid)
     play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "60.00", "bill": "BILL-2026-00001"})
     with pytest.raises(Refusal) as caught:
         propose(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "10.00", "bill": "BILL-2026-00001"})
-    assert caught.value.code == "landed_cost_exists"
-    assert "GR-2026-00001 line 1" in caught.value.message
+    assert caught.value.code == "bill_freight_used"
+    assert caught.value.message == ("BILL-2026-00001 has 60.00 of freight, and LC-2026-00001 already uses all "
+                                    "of it.")
     assert _landed_count(engine, cid) == 1
     check_ok(engine, cid)

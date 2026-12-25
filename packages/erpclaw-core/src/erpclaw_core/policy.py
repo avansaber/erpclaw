@@ -7,7 +7,8 @@ anyone who may view the books reads it (`list_policy_limits`).
 The check (`within_limit`) answers one question about a card the door has just made: may it post at once? Only
 when every condition holds: the company has a limit; the write's class is routine and so is the card's own class;
 the card states an approval amount; it names no approvers, no extra right and no group to wait for, and the action
-needs no right beyond approve and post; and the stated amount, in the books' currency, is at or below the limit.
+needs no right beyond approve and post; it carries no repeat warning (the same thing posted in the last 30 minutes
+always asks for a Yes); and the stated amount, in the books' currency, is at or below the limit.
 The door then approves that same card through the one approval path, which rechecks it under its locks as it
 rechecks every card. Anything else asks, as today.
 """
@@ -21,7 +22,7 @@ from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
 from typing_extensions import Annotated
 
-from . import approval_needs, models as m
+from . import approval_needs, models as m, repeat_note
 from .common import Ctx, Refusal, now
 from .contracts import (POLICY_CLASSES, POLICY_ROUTINE, Contract, Input, Preview, Result, Shown, WriteContract,
                         policy_class)
@@ -100,6 +101,8 @@ def within_limit(engine: Engine, contract: Contract, approval_id: str) -> bool:
     card = json.loads(row["card_json"])
     if contract.effect != "write" or card_class(contract, card) != POLICY_ROUTINE:
         return False
+    if any(repeat_note.is_repeat_note(w) for w in card.get("warnings") or []):
+        return False  # the same thing posted lately: a person must see the warning and say Yes
     needs = card.get(approval_needs.CARD_KEY)
     if tuple(principals.rights_to_approve(contract.name)) != ("approve", "post"):
         return False  # the action needs a right beyond approve and post

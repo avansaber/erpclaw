@@ -12,8 +12,8 @@ One flow through the door, played on the business days a person would play it:
    names the account (merged into which account, on which day, or archived) or the tag and its state, and says the
    way on, a correcting journal entry by hand. That journal then posts.
 4. A taxed credit note undone gives its tax back to the invoice: the person credits the line again and the new note
-   takes the tax back once more. A refund matched to the bank statement and then undone leaves its statement line,
-   and the reconciled statement reopens; the refund paid again matches the line.
+   takes the tax back once more. A refund paired with a bank line of a closed statement and then undone leaves
+   the statement closed and the pair as it was: the undo waits on the list.
 
 Every expected figure is worked by hand from the demo's documents: Pied Piper owes 2,050.00 (9 Jun) and 1,120.00
 (15 Sep, 40 Copper Wire at 28.00); a credit note of 10 Copper Wire is 280.00.
@@ -99,7 +99,7 @@ def _payment_id(engine, number):
 
 
 def _matches(card):
-    return [row["value"] for row in card["rows"] if row["label"] == "Match"]
+    return [row["value"] for row in card["rows"] if row["label"] == "Pair"]
 
 
 def test_a_credit_note_undone_later_stands_before_its_undo_and_the_customer_pays_after(engine, monkeypatch):
@@ -152,7 +152,8 @@ def test_a_credit_note_undone_later_stands_before_its_undo_and_the_customer_pays
 
 
 def test_an_undone_payment_is_no_match_candidate_and_the_payment_recorded_again_matches(engine, monkeypatch):
-    """Point 4 of the money paths: only standing entries are offered to a bank line; undo, then pay and match."""
+    """Point 4 of the money paths: an undone payment and its undo pair only together; the bank shows one of them, so
+    the card pairs neither and names the undone payment. Undo, then pay and match."""
     owner = door.person(engine)
     _, wrong = _play(engine, owner, "record_payment",
                      {"customer": "Hooli", "amount": "1000.00", "date": "2026-11-05", "account": "1100"},
@@ -175,9 +176,12 @@ def test_an_undone_payment_is_no_match_candidate_and_the_payment_recorded_again_
         engine, "sales_payment:reversal", wrong_id)
     assert len(undone_refs) == 2
     assert _matches(card) == [], card["rows"]
-    assert not any(ref in str(card) for ref in [f"books line {r}," for r in undone_refs])
-    unmatched = [row["value"] for row in card["rows"] if row["label"] == "Unmatched"]
-    assert len(unmatched) == 1 and unmatched[0].startswith("Line 1 "), unmatched
+    unmatched = [row["value"] for row in card["rows"] if row["label"] == "Open line"]
+    assert [row for row in unmatched if row.endswith(  # among what the books have of this amount
+        " +1,000.00 was undone. If the bank paid it, record it again, then pair it. If the bank gives the money "
+        "back, pair line 1 with it")] == [f"{wrong['data']['number']} +1,000.00 was undone. If the bank paid it, "
+                                          "record it again, then pair it. If the bank gives the money back, pair "
+                                          "line 1 with it"], unmatched
     door.decline(engine, card["card_id"], owner)
 
     # Undo, then act again: the payment is recorded for the right customer, and the line matches it.
@@ -188,7 +192,7 @@ def test_an_undone_payment_is_no_match_candidate_and_the_payment_recorded_again_
     right_refs = _bank_refs(engine, "sales_payment", _payment_id(engine, right["data"]["number"]))
     card, _ = _play(engine, owner, "reconcile_account", reconcile, "2026-11-30", monkeypatch)
     matches = _matches(card)
-    assert len(matches) == 1 and f"with books line {right_refs[0]}," in matches[0], matches
+    assert len(matches) == 1 and matches[0].endswith(f" ({right_refs[0]})"), matches
     with engine.connect() as conn:
         links = conn.execute(select(bank_tables.link.c.posting_id)).scalars().all()
         right_posting = conn.execute(select(m.posting.c.id).where(
@@ -271,7 +275,7 @@ def _bank_state(engine):
 def test_a_taxed_credit_undone_is_credited_again_with_its_tax_and_an_undone_refund_leaves_its_bank_line(
         engine, monkeypatch):
     """Undo, then act again on a credit and on a refund: the tax comes back with the second credit note; the bank
-    line of an undone refund is unmatched and its statement reopens; the refund paid again matches it."""
+    line of an undone refund stays paired and its closed statement stays closed."""
     owner = door.person(engine)
     _play(engine, owner, "add_tax_rate", {"name": "VAT10", "kind": "sale", "rate": "10"}, "2026-10-01", monkeypatch)
     _, posted = _play(engine, owner, "create_invoice", {"customer": "Hooli", "items": [
@@ -315,14 +319,12 @@ def test_a_taxed_credit_undone_is_credited_again_with_its_tax_and_an_undone_refu
     assert _bank_state(engine) == ("reconciled", ["matched", "matched"],
                                    sorted([("sales_payment", paid_id), ("sales_refund", refund_id)]))
 
+    before = _bank_state(engine)
     _play(engine, owner, "reverse_refund", {"refund": refunded["data"]["number"]}, "2026-11-30", monkeypatch)
-    assert _bank_state(engine) == ("draft", ["matched", "unmatched"], [("sales_payment", paid_id)])
-
-    # Undo, then act again: the refund paid again, and the line matches the new one.
-    _, refunded = _play(engine, owner, "refund_customer", refund, "2026-11-30", monkeypatch)
+    # A closing counts both lines: the undo changes no closing, so the pair and the statement stay.
+    assert _bank_state(engine) == before
     with engine.connect() as conn:
-        again_id = conn.execute(select(sales_tables.refund.c.id).where(
-            sales_tables.refund.c.number == refunded["data"]["number"])).scalar_one()
-    _play(engine, owner, "reconcile_account", reconcile, "2026-11-30", monkeypatch)
-    assert _bank_state(engine) == ("reconciled", ["matched", "matched"],
-                                   sorted([("sales_payment", paid_id), ("sales_refund", again_id)]))
+        assert conn.execute(select(bank_tables.run.c.id)).all() != []
+    # Act again: the refund paid again is a new line of the books. It takes no pair from the closed line.
+    _play(engine, owner, "refund_customer", refund, "2026-11-30", monkeypatch)
+    assert _bank_state(engine) == before

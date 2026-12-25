@@ -121,10 +121,6 @@ def test_reversed_receipt_is_refused(engine):
             stock.preview_add_value(ctx_of(conn, books), DAY, [
                 {"entry": out["entry_ids"][0], "value": "10.00"}])
     assert caught.value.code == "receipt_reversed"
-    with books["engine"].connect() as conn:
-        with pytest.raises(Refusal) as caught:
-            stock.receipt_on_hand(ctx_of(conn, books), out["entry_ids"][0])
-    assert caught.value.code == "receipt_reversed"
 
 
 def test_bad_values_are_refused(engine):

@@ -19,7 +19,7 @@ from sqlalchemy import select
 
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.masters import match, normalise_name
+from erpclaw_core.masters import match_noted, normalise_name
 from erpclaw_core.money import to_decimal
 from erpclaw_core.plugins import call_service
 
@@ -63,12 +63,40 @@ def tax_names(ctx: Ctx, said, day: dt.date) -> list[str]:
     out: list[str] = []
     for name in names:
         try:
-            name = match([{"name": one} for one in known], name, "tax")["name"]
+            name = match_noted(ctx, [{"name": one} for one in known], name, "tax")["name"]
         except Refusal:
             pass
         if name not in out:
             out.append(name)
     return out
+
+
+@dataclass(frozen=True)
+class HeldTax:
+    """What an item holds for purchases: its taxes by name (none is "no tax") and the id of the row that holds
+    them, which a waiting card reads."""
+
+    names: list[str]
+    row_id: str
+
+
+def held_taxes(ctx: Ctx, item_ids: list[str], day: dt.date) -> dict[str, HeldTax]:
+    """The taxes the items hold for purchases, by item id, as of an order's day; an item that holds nothing is
+    not in it. Empty with the Tax app off. A held tax that cannot be used is refused, naming the item."""
+    ids = sorted(set(item_ids))
+    if not ids:
+        return {}
+    try:
+        found = call_service(ctx, "purchases", "tax.purchase_taxes", {"item_ids": ids, "day": day.isoformat()})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {}
+    return {row["item_id"]: HeldTax(row["names"], row["row_id"]) for row in found["rows"]}
+
+
+def held_words(names: list[str]) -> str:
+    return ", ".join(names) if names else "no tax"
 
 
 def encoded(ids: list[str] | tuple[str, ...]) -> str:

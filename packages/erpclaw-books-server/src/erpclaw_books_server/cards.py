@@ -49,6 +49,15 @@ other.
 """
 
 
+_ANSWERS = 0
+
+
+def answers_seen() -> int:
+    """How many door answers this process has applied to cards. The handshake
+    text is read again when it grows: an answered card can set the books up."""
+    return _ANSWERS
+
+
 def utcnow() -> datetime:
     """The current time as an aware UTC datetime."""
     return datetime.now(timezone.utc)
@@ -209,6 +218,20 @@ class CardStore:
                     best = card
             return best
 
+    def recent_for(self, conversation_id: str | None, now: datetime, *,
+                   preparer_id: object, limit: int = 10) -> list[Card]:
+        """The last ``limit`` kept cards that this person prepared in a
+        conversation, the newest first. The same match as ``newest_for``."""
+        with _LOCK:
+            self.sweep(now)
+            if preparer_id is None or preparer_id is ANY_PERSON:
+                return []
+            found = [card for card in self._cards.values()
+                     if card.conversation_id == conversation_id
+                     and card.preparer.get("id") == preparer_id]
+            found.sort(key=lambda card: card.seq, reverse=True)
+            return found[:limit]
+
     def newest_waiting(self, conversation_id: str | None, now: datetime,
                        exclude_token: str | None = None) -> Card | None:
         """The newest waiting card of a conversation, or None."""
@@ -276,6 +299,65 @@ def status_result(status: str, *, waits_for: str | None = None, outcome: dict | 
     return out
 
 
+#: What the books say of a card, as the words of ``status_card_line``.
+BOOKS_WORDS = {"pending": "waiting", "approved": "approved", "consumed": "approved",
+               "declined": "declined", "expired": "out of date",
+               "superseded": "out of date", "invalidated": "out of date"}
+
+#: The rows of a books card that tell cards of one action apart: who it is
+#: for, and how much. Read from the card the books keep, never from the
+#: fields the model sent.
+PARTY_LABELS = ("customer", "supplier", "vendor", "employee", "party", "name")
+TOTAL_LABELS = ("total", "amount", "grand total")
+ABOUT_LIMIT = 160
+
+
+def card_about(card_json: dict) -> str | None:
+    """The party and the total rows of a books card, as one short text, or
+    None when the card has neither."""
+    rows = card_json.get("lines") if isinstance(card_json, dict) else None
+    found: dict[str, str] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not (isinstance(row, (list, tuple)) and len(row) == 2
+                and all(isinstance(part, str) for part in row)):
+            continue
+        label, value = row
+        key = label.strip().lower()
+        if key in PARTY_LABELS and "party" not in found:
+            found["party"] = f"{label.strip()}: {value.strip()}"
+        elif key in TOTAL_LABELS and "total" not in found:
+            found["total"] = f"{label.strip()}: {value.strip()}"
+    about = ", ".join(found[kind] for kind in ("party", "total") if kind in found)
+    return about[:ABOUT_LIMIT] or None
+
+
+def status_card_line(row: dict, *, now: datetime, waits_for: str | None = None,
+                     refused: bool = False) -> dict:
+    """One card of the status list, from the card the books keep: what it was
+    and what became of it. It holds no card id, no digest, no page token and
+    no link. ``refused``: the server saw the engine refuse the answer. A card
+    the books still hold as waiting but past its time is out of date."""
+    status = row.get("status")
+    state = BOOKS_WORDS.get(status, "out of date")
+    expires = row.get("expires_at")
+    if state == "waiting" and isinstance(expires, datetime):
+        stamp = expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)
+        if stamp <= now:
+            state = "out of date"
+    if refused:
+        state = "refused"
+    card_json = row.get("card") if isinstance(row.get("card"), dict) else {}
+    line = {"action": row.get("contract"),
+            "title": card_json.get("title") or str(row.get("contract") or "").replace("_", " "),
+            "state": state}
+    about = card_about(card_json)
+    if about:
+        line["about"] = about
+    if state == "waiting" and waits_for:
+        line["waits_for"] = waits_for
+    return line
+
+
 def nothing_fits_result(action: str, actions: list[str]) -> dict:
     return {"kind": "nothing_fits", "action": action,
             "text": f"ERPClaw has no action called {action}. Nothing was changed.",
@@ -337,7 +419,9 @@ def apply_door_answer(card: Card, result: dict, *, note: str | None,
     Total: every door kind maps to a state and an outcome, and a fresh card
     replaces the stored one while the wait goes on (no outcome, no event).
     """
+    global _ANSWERS
     with _LOCK:
+        _ANSWERS += 1
         _apply_door_answer(card, result, note=note, valid_for=valid_for, now=now)
         if person is not None and card.state != WAITS and card.answered_by is None:
             # The shown name is screened; the id is what says whose answer this was.

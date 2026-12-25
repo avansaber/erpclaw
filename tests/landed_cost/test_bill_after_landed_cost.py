@@ -10,7 +10,7 @@ cover waits for the reversal, so no credit takes back freight that stock still h
 
 The books: Widget 10 at 12.00 on GR-2026-00001 (still owed 120.00), 4 sold at 20.00, BILL-2026-00001
 of 60.00 to 6010 with reference FRT-881, and LC-2026-00001 spreading 60.00 over GR-2026-00001:
-36.00 to stock (6 of 10 still on hand), 24.00 stays in freight.
+36.00 to stock (6 of 10 still on hand), 24.00 to cost of goods.
 """
 from __future__ import annotations
 
@@ -121,8 +121,11 @@ def test_cancel_names_the_reversal(engine):
 
 def test_cancel_names_every_landed_cost_of_the_bill(engine):
     cid = company(engine)
-    _spread(engine, cid)
+    setup_books(engine, cid)
+    receive_gr(engine, cid, [{"item": "Widget", "quantity": "10", "rate": "12.00"}])
     receive_gr(engine, cid, [{"item": "Gizmo", "quantity": "5", "rate": "40.00"}])
+    record_bill(engine, cid, FREIGHT, reference="FRT-881")
+    play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "40.00", "bill": "BILL-2026-00001"})
     play(engine, cid, {"receipts": ["GR-2026-00002"], "charge": "20.00", "bill": "BILL-2026-00001"})
     refused = _refusal(engine, cid, {"bill": "BILL-2026-00001"}, "cancel_bill")
     assert refused.code == "bill_in_landed_cost"
@@ -163,12 +166,12 @@ def test_corrected_bill_after_the_reversal(engine, method):
     assert stored["status"] == "submitted"
     landed = play(engine, cid, {"receipts": ["GR-2026-00001"], "charge": "50.00", "bill": "BILL-2026-00002"})[1]
     assert landed.data["number"] == "LC-2026-00002", landed.data
-    # 50.00 spreads over the 10 received: 6 still on hand take 30.00 into stock, 20.00 stays in freight.
-    assert landed_posting(engine, cid, "LC-2026-00002") == [("1300", "debit", "30.00"),
-                                                            ("6010", "credit", "30.00")]
+    # 50.00 spreads over the 10 received: 6 still on hand take 30.00 into stock, 20.00 goes to cost of goods.
+    assert landed_posting(engine, cid, "LC-2026-00002") == [("1300", "debit", "30.00"), ("5100", "debit", "20.00"),
+                                                            ("6010", "credit", "50.00")]
     assert head_of(engine, cid, *WIDGET) == ("6", "102.00")
-    # 6010: 60.00 billed, 36.00 to stock, 36.00 back, 60.00 cancelled, 50.00 billed, 30.00 to stock.
-    assert balance(engine, cid, "6010") == "20.00"
+    # 6010: 60.00 billed, 60.00 spread, 60.00 back, 60.00 cancelled, 50.00 billed, 50.00 spread.
+    assert balance(engine, cid, "6010") == "0.00"
     # 2100 for the supplier: the receipt's 120.00 and BILL-2026-00002's 50.00; BILL-2026-00001 is closed.
     assert _owed_in_ledger(engine, cid) == "170.00"
     first = _bill_row(engine, cid, "BILL-2026-00001")

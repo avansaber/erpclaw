@@ -5,13 +5,14 @@ import hashlib
 import json
 from contextvars import ContextVar
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from datetime import date
 from decimal import Decimal
 
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 
-from . import ledger, masters, models as m, payables
+from . import db, ledger, masters, models as m, payables
 from .common import Ctx, Refusal, audit, new_id, now
 from .contracts import Amount, ApprovalNeeds, Input, Money, Preview, Result, Service, ServiceModel, Shown, WriteContract
 from .makers import card_plugin
@@ -19,6 +20,7 @@ from .money import MoneyError, to_amount, to_decimal
 from .numbering import next_number
 from .payable_tables import supplier_payable
 from .previews import PreviewBase
+from .textkey import text_key
 
 NAME = "record_opening_position"
 EQUITY_NAME = "Opening balance (owner's equity)"
@@ -191,20 +193,19 @@ def opening_ways(ctx: Ctx) -> dict[str, str]:
 
 
 def _check_ways(ctx: Ctx, inp: RecordOpeningPosition) -> None:
-    """One way per side: a hand line refuses when its side came by file."""
+    """A bank line refuses when the balances came by file. An old invoice or bill typed on the card is always
+    let in: it is how one that the files left out comes into the books, also after the sign-off."""
     ways = opening_ways(ctx)
-    if inp.customer_lines and ways.get("customers") == "file":
-        raise Refusal("Open invoices came from a file in this move; add this one by file too.",
-                      "open_items_by_import")
-    if inp.supplier_lines and ways.get("suppliers") == "file":
-        raise Refusal("Open bills came from a file in this move; add this one by file too.",
-                      "open_items_by_import")
     if inp.bank_lines and ways.get("ledger") == "file":
         raise Refusal("Opening balances came from a file in this move; correct a bank balance with a journal.",
                       "open_items_by_import")
 
 
-def _check_once(ctx: Ctx) -> None:
+def _check_once(ctx: Ctx, inp: RecordOpeningPosition) -> None:
+    """Bank and stock lines are posted once. A card with only old customer or supplier lines is let in again: it is
+    how an old invoice or bill that was forgotten comes into the books, any time after the first card."""
+    if not inp.bank_lines and not inp.stock_lines:
+        return
     keys = _hand_operation_keys(ctx)
     if not keys:
         return
@@ -214,6 +215,82 @@ def _check_once(ctx: Ctx) -> None:
     ).limit(1)).first():
         raise Refusal("These books already have an opening position. Use a normal journal for bank or equity corrections.",
                       "opening_already_exists")
+
+
+def _opening_stands(ctx: Ctx) -> bool:
+    """Whether these books already hold an opening posting (a card now adds to it, it does not start it)."""
+    return ctx.conn.execute(select(m.posting.c.id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == ledger.OPENING).limit(1)).first() is not None
+
+
+def _live_customer_items(ctx: Ctx, customer_id: str) -> list[dict]:
+    """The live open items of one customer: old items typed on a card and the invoices of the sales app
+    (read only where that app's table is in these books), each with its number, old reference and amounts."""
+    items = [{"number": row["source_number"], "reference": row["old_reference"], "amount": to_decimal(row["amount"]),
+              "owed": to_decimal(row["outstanding"]), "what": "old invoice"}
+             for row in ctx.conn.execute(select(m.customer_opening_receivable).where(
+                 m.customer_opening_receivable.c.company_id == ctx.company_id,
+                 m.customer_opening_receivable.c.customer_id == customer_id,
+                 m.customer_opening_receivable.c.status == "open")).mappings()]
+    invoice = db.metadata.tables.get("sales_invoice")
+    if invoice is not None and inspect(ctx.conn).has_table(invoice.name):
+        items += [{"number": row["number"], "reference": row["old_number"],
+                   "amount": to_decimal(row["functional_total"]), "owed": to_decimal(row["functional_outstanding"]),
+                   "what": "invoice"}
+                  for row in ctx.conn.execute(select(invoice).where(
+                      invoice.c.company_id == ctx.company_id, invoice.c.customer_id == customer_id,
+                      invoice.c.status.in_(("submitted", "partly_paid")))).mappings()
+                  if to_decimal(row["functional_outstanding"]) > 0]
+    return items
+
+
+def _live_supplier_items(ctx: Ctx, supplier_id: str) -> list[dict]:
+    return [{"number": row["source_number"], "reference": row["old_reference"],
+             "amount": to_decimal(row["functional_amount"]), "owed": to_decimal(row["functional_outstanding"]),
+             "what": "old bill" if row["source_type"] == ledger.OPENING else "bill"}
+            for row in ctx.conn.execute(select(supplier_payable).where(
+                supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.supplier_id == supplier_id,
+                supplier_payable.c.status == "open")).mappings()]
+
+
+def _described(item: dict) -> str:
+    text = f"{item['what']} {item['number']}"
+    if item["reference"]:
+        text += f" (old reference {item['reference']})"
+    return text
+
+
+def _repeat_guards(ctx: Ctx, inp: RecordOpeningPosition, plan: "OpeningPlan") -> list[tuple[str, str, Decimal, Decimal]]:
+    """The two guards against entering an old item twice, for each typed customer or supplier line.
+
+    A line with an old reference that is the old reference of a live open item of the same party is refused,
+    naming that item. A line without a reference, for the same party and the same amount as a live open item,
+    goes in, and the card warns; the warnings come back as (party, description, amount of the item, what is
+    still open on it)."""
+    warned: list[tuple[str, str, Decimal, Decimal]] = []
+    sides = ((inp.supplier_lines, plan.suppliers, _live_supplier_items, "A supplier starting figure"),
+             (inp.customer_lines, plan.customers, _live_customer_items, "A customer starting figure"))
+    for lines, parties, live, label in sides:
+        for row, party in zip(lines, parties):
+            if party["id"] is None:
+                continue
+            items = live(ctx, party["id"])
+            reference = text_key(row.old_reference)
+            if reference:
+                for item in items:
+                    if text_key(item["reference"]) == reference:
+                        raise Refusal(
+                            f"{party['name']} already has {_described(item)} open for "
+                            f"{format(to_amount(item['owed'], ctx.currency), 'f')} {ctx.currency}, with the old reference "
+                            f"{row.old_reference.strip()}. If this is the same one, do not enter it twice; "
+                            "if it is another, give it its own reference.", "old_item_already_open")
+                continue
+            value = payables._amount(ctx, row.amount, label)
+            for item in items:
+                if value in (item["owed"], item["amount"]):
+                    warned.append((party["name"], _described(item), item["amount"], item["owed"]))
+                    break
+    return warned
 
 
 def _bank_account(ctx: Ctx, said: str) -> dict:
@@ -262,6 +339,17 @@ class OpeningPlan:
     equity: Decimal
     stock: dict | None
     new_customers: list[str]
+    repeats: list[tuple[str, str, Decimal, Decimal]] = dc_field(default_factory=list)
+
+
+def _one_name_each(customer: dict, said: str, noted: bool, earlier: list[tuple[str, bool]]) -> None:
+    """Two lines of one customer stand as two old invoices when they give the same name; two lines that reach it
+    by two names, one of them read as another ("Smith" and "Smith & Sons"), are refused."""
+    for text, was_noted in earlier:
+        if (noted or was_noted) and not masters._same_text(text, said):
+            raise Refusal(f"{customer['name']} appears twice, as {text.strip()} and as {said.strip()}; give one "
+                          "name for it on each line.", "duplicated_part")
+    earlier.append((said, noted))
 
 
 def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
@@ -323,7 +411,9 @@ def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
     owed = sum((line.credit for line in lines), Decimal(0))
     customers: list[dict] = []
     new_customers: list[str] = []
+    reached: dict[str, list[tuple[str, bool]]] = {}  # customer id: (text of a line, whether a note read it)
     for row in inp.customer_lines:
+        notes = len(ctx.extra.get("read_as", []))
         try:
             customer = masters.find_customer(ctx, row.customer)
         except Refusal as exc:
@@ -337,6 +427,8 @@ def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
             lines.append(ledger.Line(receivable["id"], debit=amount))
             total += amount
             continue
+        noted = len(ctx.extra.get("read_as", [])) > notes
+        _one_name_each(customer, row.customer, noted, reached.setdefault(customer["id"], []))
         amount = payables._amount(ctx, row.amount, "A customer starting figure")
         receivable = ledger.account_by_type(ctx, "receivable")
         customers.append(customer)
@@ -379,8 +471,10 @@ def _plan(ctx: Ctx, inp: RecordOpeningPosition) -> OpeningPlan:
         rows.update(("account_map", key) for key in ctx.conn.execute(select(m.account_map.c.id).where(
             m.account_map.c.company_id == ctx.company_id, m.account_map.c.external_system == external,
             m.account_map.c.account_id.in_([a["id"] for a in accounts]))).scalars())
-    return OpeningPlan(when, accounts, lines, total, sorted(rows), suppliers, customers, owed, starting_equity,
+    plan = OpeningPlan(when, accounts, lines, total, sorted(rows), suppliers, customers, owed, starting_equity,
                        stock, new_customers)
+    plan.repeats = _repeat_guards(ctx, inp, plan)
+    return plan
 
 
 def preview_opening(ctx: Ctx, inp: RecordOpeningPosition) -> Preview:
@@ -388,7 +482,7 @@ def preview_opening(ctx: Ctx, inp: RecordOpeningPosition) -> Preview:
     # A competing opening is a stored business refusal in commit, not a stale card.
     _check_ways(ctx, inp)
     if not ctx.extra.get("approval_recheck"):
-        _check_once(ctx)
+        _check_once(ctx, inp)
     plan = _plan(ctx, inp)
     sh = Shown(ctx.currency)
     sh.title("Record opening position")
@@ -428,8 +522,13 @@ def preview_opening(ctx: Ctx, inp: RecordOpeningPosition) -> Preview:
         sh.line(customer["name"], detail)
     sh.line("Total starting value", f"{sh.amount(plan.total)} {ctx.currency}")
     sh.line("Total owed to suppliers", f"{sh.amount(plan.owed)} {ctx.currency}")
-    sh.line(EQUITY_NAME, "what the business owns minus what it owes, at the start: "
-            f"{sh.amount(plan.equity)} {ctx.currency}")
+    later = _opening_stands(ctx)
+    if later:
+        sh.line(EQUITY_NAME, "change to the opening equity, from what this card adds and what it owes: "
+                f"{sh.amount(plan.equity)} {ctx.currency}")
+    else:
+        sh.line(EQUITY_NAME, "what the business owns minus what it owes, at the start: "
+                f"{sh.amount(plan.equity)} {ctx.currency}")
     parties: list[str | None] = [None] * len(plan.lines)
     at = len(inp.bank_lines) + (len(plan.stock["lines"]) if plan.stock else 0)
     for offset, supplier in enumerate(plan.suppliers):
@@ -445,10 +544,24 @@ def preview_opening(ctx: Ctx, inp: RecordOpeningPosition) -> Preview:
         sh.book(f"{account['number']} {name}: {side} {sh.amount(value)} {ctx.currency}")
     for name in dict.fromkeys(plan.new_customers):
         sh.warning(f"{name} is not a customer yet; approving this card adds it as one.")
+    for party, item, whole, owed in plan.repeats:
+        if owed != whole:
+            sh.warning(f"{party} already has {item} for {sh.amount(whole)} {ctx.currency}, "
+                       f"{sh.amount(owed)} {ctx.currency} still open; if this line is the same one, leave it out, "
+                       "or it is counted twice.")
+        else:
+            sh.warning(f"{party} already has {item} open for {sh.amount(owed)} {ctx.currency}; if this line is the "
+                       "same one, leave it out, or it is counted twice.")
+    if inp.customer_lines or inp.supplier_lines:
+        from . import earlier_books
+
+        late = earlier_books.late_warning(ctx)
+        if late:
+            sh.warning(late)
     sh.warning("You or your accountant can split this into capital and retained earnings later.")
-    if plan.equity < 0:
+    if plan.equity < 0 and not later:
         sh.warning("The business owes more than it has at the start.")
-    sh.footer("The opening position can be posted once. Later bank or equity corrections use a normal journal in an open period. For a wrong supplier amount, pay or reverse against the actual items, or ask your accountant; do not journal the payable account.")
+    sh.footer("The bank and stock figures of the opening position can be posted once. An old invoice or bill that was forgotten can still be added on another card. Later bank or equity corrections use a normal journal in an open period. For a wrong supplier amount, pay or reverse against the actual items, or ask your accountant; do not journal the payable account.")
     card = sh.card()
     # the approval amount: the opening posting's total debit, as its book lines show it
     debit = sum((line.debit for line in plan.lines), Decimal(0))
@@ -485,7 +598,7 @@ def commit_opening(ctx: Ctx, inp: RecordOpeningPosition, key: str) -> Result:
         raise Refusal("An opening position needs its own approved card.", "not_approved")
     ledger.lock_chain(ctx)
     _check_ways(ctx, inp)
-    _check_once(ctx)
+    _check_once(ctx, inp)
     plan = _plan(ctx, inp)
     if plan.new_customers:
         from .core_contracts import AddCustomer, _customer_plan

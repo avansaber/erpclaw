@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.14.8 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.15.0 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -88,9 +88,52 @@ What ERPClaw promises:
 
 ERPClaw works with models that opencode supports with tool calling. With your books, a model that opencode reaches through an add-on called an AI SDK package does not work (step 7), and a `muse` model works only at its own address, `api.meta.ai`. How well ERPClaw reads your words depends on the model.
 
+## New in 3.15
+
+ERPClaw 3.15.0, which this guide installs, adds these since 3.14.8. The full list is in the [changelog](CHANGELOG.md).
+
+- **The tax of an item.** An item holds its tax for sales and, outside US books, for purchases, and your books can have a normal tax. An invoice, the invoice of an order or a quote, a service visit bill and a time bill take the item's tax, else the normal tax; a counter sale takes the item's tax, else the till's tax. A card that adds no tax where one is due asks for your Yes, also within a posting limit.
+- **An invoice date.** An invoice takes a date and a due date, also a past day in an open month.
+- **Price lists on every sale.** An invoice, a quote, a repeating invoice, a counter sale and the parts of a service visit take the rate of the customer's price list, and an order or a quote at the list price keeps whether its tax comes on top.
+- **Tax owed** is the balance of the tax account. The sales tax report also shows the sales and the purchases that no tax holds.
+- **Refunds stand on the invoice.** A refund no longer undoes the payment or changes a closed bank statement. A deposit can be given back, and a credit note can take back postage or a fee.
+- **Bank statements** close with the checks that are not at the bank yet. An old check can be taken off that list, and a closed statement can be opened again.
+- **Freight follows the goods** into another warehouse, back from a customer and into a product; the share of goods that left goes to cost of goods. A delivery takes more than one freight.
+- **Lots.** Goods that a customer sends back go into the lots they left from, and a lot is worth its part of the stock value.
+- **The till** counts the money that came into or left the drawer outside the till, and takes a return on a later day or at another till.
+- **Profit and loss on the cash basis** reads the whole ledger, without sales tax, and names each amount that is not in the profit.
+- **Names.** A name finds a record only when each word you say is a word of its name; a similar name is a question.
+- **The earlier books.** Say once, with set_earlier_books, whether your earlier books counted money on the cash basis; the sign-off of a move asks it when old invoices or old bills were open. With yes, the cash report counts old invoices and old bills on the day they are paid, without the tax inside them.
+- **Wages on the cash basis.** The cash report counts wages on the day they are paid. A payment can say that it paid a pay run, wages of the opening balance, wages booked by hand, or more than was owed, and the report names that rest.
+- **Also:** a pay run is not posted twice, aged payables gives a delivery without a bill the day you can expect to pay, and income by customer is without sales tax. An account can be named by its number and its name. The job cost report names the customer's invoice lines without a job. A shop fetch says what waits. The check of the move names a delivery recorded by hand. A question about one tag shows costs and income. Purchases by supplier counts every payment that stands. The card of a bank statement names another amount only when it is near.
+
+**Limits that are gone.**
+
+- An invoice, a quote, a repeating invoice and a counter sale no longer leave out the customer's price list.
+- A credit note or a sales return can name a lot.
+- The share of a freight on goods that were sold no longer stays in freight expense.
+- A part refund of a card sale no longer undoes the whole payment or opens a closed bank statement.
+- A check that the bank pays in the next month no longer keeps a statement open for ever.
+- A deposit can be given back, and a credit note can take back a line with no item, such as postage.
+- A shop refund of an order with shipping posts.
+- A name with a few letters wrong no longer posts to another customer, supplier or item without a word.
+- The cash basis no longer refuses books that hold a pay run, and an entry that paid a pay run can be undone.
+- Money paid on old invoices and old bills no longer stays out of the cash report when your earlier books were on the cash basis.
+
+**Limits that stay**, each with its way out.
+
+- A bill that took over what was owed on a delivery cannot be cancelled or credited later. Compare it with the supplier's paper before your Yes.
+- An old invoice from the move that you cancel keeps its old number. Give the right one another old number, such as 1043-B.
+- The sale of an asset takes no tax. When tax is due on it, make an invoice for the sale with its tax, and name the income line of that invoice as the money of the sale.
+- A freight is undone only while its goods are still there. The refusal names the document that took them. When it says to cancel that document, cancel it, undo the freight, then make the document again; else the freight stays.
+- An order or a quote line made before 3.15.0 does not know whether its rate came from a price list, so its invoice reads the rate as the item's own price when it is that price, and the answer says so. Name the tax on the invoice when that is not what you meant.
+- A price list keeps only its latest rate, and a repeating invoice keeps the rates it stored. Change the repeating invoice to give it a new rate.
+- A credit note made before 3.15.0 on a sale at 0% leaves that sale in the tax report. Undo the credit note and record it again.
+- The parts of a product that is taken apart come back without their lot. Name the lot by hand.
+
 ## New in 3.14
 
-ERPClaw 3.14.8, which this guide installs, adds these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
+ERPClaw 3.14 added these since 3.6.2. The full list is in the [changelog](CHANGELOG.md).
 
 **Books in one file.**
 
@@ -99,12 +142,12 @@ ERPClaw 3.14.8, which this guide installs, adds these since 3.6.2. The full list
 **Apps.** A card switches each one on.
 
 - **Point of sale** (needs Sales): sell over the counter at a till, take returns, and close each session with your drawer count. A counter sale is a routine entry, so within your posting limit it posts with no card.
-- **Online shop:** bring a WooCommerce shop's orders and refunds into the books through the Sales app, one card for each. The books read the shop once a day and when you ask. The app's key is sent to your shop's host. It posts no payouts, no shop fees and no refund of an order with shipping.
+- **Online shop:** bring a WooCommerce shop's orders and refunds into the books through the Sales app, one card for each. The books read the shop once a day and when you ask. The app's key is sent to your shop's host. It posts no payouts and no shop fees. A refund posts its goods and the postage that the shop names; a refund of an amount only is left to you.
 - **Budgets:** monthly expense budgets, set to warn or to stop. They check bills, expenses, journals, expenses booked from a bank line, recategorizing and the payment provider's fees and chargebacks. On pay runs, depreciation and asset disposals they only warn, even under a stop budget. No other posting is checked.
 - **Projects and time:** projects, tasks and time, and a sales invoice for the time to bill.
 - **Fixed assets:** an asset register, monthly depreciation, and the sale or scrap of an asset.
 - **Ledger file link:** write your postings into a journal file for QuickBooks Online, which you import there yourself.
-- **Payroll import:** bring a payroll provider's totals into the books. It runs no payroll. Link each bank payment to the pay run it pays, and see what is still open. The cash basis cannot show the wages of a pay run: it is refused while the books hold an imported pay run that is not reversed, and for a period that holds a pay run or its reversal. When every pay run is reversed, it is also refused, by the entry's name, for a period that holds an entry that takes an amount off an account where a reversed run owed wages, or puts an amount on it with money into a bank or cash account, because the books cannot tell whether that entry paid the run. Wages booked by hand as a cost, an opening balance that adds to the account, an entry with its reversal in the period and an entry more than 92 days before the run's first pay date are not refused. To get the cash basis for wages again, book the wages by hand on another liability account, and pay them from that account.
+- **Payroll import:** bring a payroll provider's totals into the books. It runs no payroll. Link each bank payment to the pay run it pays, and see what is still open. A payment can also say that it paid wages of the opening balance, wages booked by hand, or more than was owed. The cash basis counts wages when they are paid: the cost of a run or of wages booked by hand by the share that is paid, on the day of the payment, and an undone payment comes off on the day of its undo. If you paid more than the pay run owes, say it on the card. The report names the rest as "Wages paid, more than owed", and it is no cost. Old wages count on their own cost account when your earlier books were on the cash basis; else the report names them. While a part of a payment on a wage account has no answer, the cash basis is refused and names the entry, its day, the open part and the account.
 - **CRM, Quality and Maintenance:** leads and opportunities; inspections and complaints; customers' equipment and service visits.
 - **Manufacturing:** bills of materials, kits, work orders, work centers and operations, planning what to make and buy, and logging actual time.
 - **Approval rules:** amount ranges for a kind of change, such as a bill, for everyone or for one person. Each range starts at its rule's amount and ends just before the next rule's amount in the same set, if there is one. The card uses the preparer's own rules first and checks the rules for everyone if it reaches none of the preparer's rules. Name someone with the right to approve the change. The books refuse approval from anyone without that right.

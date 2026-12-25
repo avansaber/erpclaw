@@ -187,6 +187,7 @@ def take_fed_lines(ctx: Ctx, inp: FeedLinesIn) -> dict:
         return {"statement": plan.statement, "added": 0, "skipped": skipped_count}
     taken_total = sum((fed.amount.value for fed in taken), Decimal(0))
     latest = max(fed.date for fed in taken)
+    moment = now()  # when the lines came in: a closing counts only the lines that had come in by its time
     if plan.open_statement is None:
         sid = new_id()
         first_no = 1
@@ -196,7 +197,7 @@ def take_fed_lines(ctx: Ctx, inp: FeedLinesIn) -> dict:
             statement_date=latest, start_balance=None, end_balance=None,
             total_amount=_plain_zero(taken_total), line_count=len(taken),
             file_sha256=hashlib.sha256(inp.card_key.encode("utf-8")).hexdigest(),
-            status="draft", operation_key=inp.card_key, created_at=now()))
+            status="draft", operation_key=inp.card_key, created_at=moment))
     else:
         sid = plan.open_statement["id"]
         first_no = (ctx.conn.execute(select(func.max(t.statement_line.c.line_no)).where(
@@ -219,7 +220,7 @@ def take_fed_lines(ctx: Ctx, inp: FeedLinesIn) -> dict:
             amount=fed.amount.value, description=fed.description, number=None,
             reference=fed.reference if fed.reference else None,
             feed_line_id=fed.line_id, party_id=None, status="unmatched",
-            ofx_info=None))
+            ofx_info=None, added_at=moment))
     audit(ctx, "take_fed_lines", "bank_statement", sid,
           detail={"name": plan.statement, "source": inp.source,
                   "added": len(taken), "skipped": skipped_count})

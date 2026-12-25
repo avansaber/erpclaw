@@ -43,7 +43,7 @@ class FakeLots:
         row = self.rows.get((item_id, number.strip().casefold()))
         return None if row is None else dict(row)
 
-    def on_hand(self, ctx, item_id, warehouse_id):
+    def on_hand(self, ctx, item_id, warehouse_id, valued=True):
         return [SimpleNamespace(lot_id=h.lot_id, number=h.number, expiry=h.expiry, qty=h.qty)
                 for h in self.hands.get((item_id, warehouse_id), [])]
 

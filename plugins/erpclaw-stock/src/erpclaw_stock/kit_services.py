@@ -256,6 +256,9 @@ def _at_value_plan(ctx: Ctx, inp: AtValueIn, *, lock: bool, line_no: int = 1):
     qty, unit, unit_qty = _stock_qty(ctx, ln.item, ln.qty, ln.unit)
     value = _total(ctx, ln.value)
     p = s._pair(ctx, {}, ln.item, ln.warehouse, inp.posting_date, lock=lock)
+    if p.item["method"] == "fifo" and p.freight_check is not None:  # goods made of parts with freight never join
+        own = p.freight_check
+        p.freight_check = lambda: own() or s.voucher_used_freight(ctx, inp.voucher_type, inp.voucher)
     place = line_bin(ctx, ln.item, ln.warehouse, ln.bin, required=False, into=True, field="bin")
     marks = lotmod.item_marks(ctx, ln.item)
     lot = lotmod.resolve_receipt_lot(ctx, ln.item, item["name"], marks, ln.lot, ln.expiry, inp.posting_date,

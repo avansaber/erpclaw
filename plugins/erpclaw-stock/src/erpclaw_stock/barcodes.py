@@ -259,7 +259,7 @@ def _plan_bin(ctx: Ctx, inp: AddBarcode, code: str) -> dict:
     """The bin a bin's code names, found as every bin field finds it, with its words "bin B1 in Main Warehouse". A
     code that is the code of another bin of that warehouse is refused, naming that bin: a bin field reads bin codes
     before bin barcodes, so the barcode would name that bin."""
-    wh = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")
+    wh = masters.match_noted(ctx, s.warehouses(ctx), inp.warehouse, "warehouse")
     found = find_bin(ctx, wh["id"], inp.bin)
     for other in _bins(ctx, wh["id"]):
         if other["id"] != found["id"] and same_text(other["code"], code):

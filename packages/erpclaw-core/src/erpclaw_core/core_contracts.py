@@ -16,7 +16,7 @@ from pydantic import BeforeValidator, Field, WithJsonSchema, StringConstraints, 
 from sqlalchemy import exists, func, select, union_all
 
 from . import administration, feedback, models as m, opening_position, outbox, people, supplier_payments, supplier_payment_reversals as supplier_reversal
-from . import dimension_service, policy, supplier_payment_service
+from . import dimension_service, earlier_books, policy, supplier_payment_service
 from .payables import paying_account
 from .catalogue import stock_item_creation_on
 from .common import Ctx, Refusal, audit, company_today, validate_time_zone
@@ -894,14 +894,14 @@ MANIFEST = Manifest(
                "add_dimension_value": "write", "freeze_dimension_value": "write", "list_dimensions": "read",
                "list_tagged_lines": "read", "add_unit": "write", "set_item_units": "write",
                feedback.CONSENT: "write", feedback.GIVE: "write", feedback.FILE: "read", feedback.WITHDRAW: "write",
-               policy.SET: "write", policy.LIST: "read"},
+               policy.SET: "write", policy.LIST: "read", earlier_books.SET: "write"},
     calls=[], slots={},
     voucher_types=["journal", "opening", "year_end_close", "supplier_payment"], capabilities=Capabilities(network=[], files=[]),
     metrics=["receivables", "payables", "profit", "unpaid_bill_count"],
     uses=["stock.plan_position_stock?", "stock.write_position_stock?", "stock.list_warehouses?", "stock.preview_create_warehouse?", "stock.create_warehouse?",
           "stock.preview_make_stock_item?", "stock.make_stock_item?", "stock.stock_on_hand?",
           "currency.lookup_rate?", "currency.convert?", "bank.default_account?",
-          "bank.unlink_voucher?"],
+          "bank.unlink_voucher?", "sales.old_invoices?", "payroll_import.map_accounts?"],
     plugin_contract="plugin/6", areas=AREAS, tool_areas={**TOOL_AREAS, **feedback.TOOL_AREAS}, series=SERIES,
     posting_types=POSTING_TYPES, rights={**RIGHTS, **feedback.RIGHTS}, account_roles=ACCOUNT_ROLES,
     owed_sources=OWED_SOURCES, services=SERVICES,
@@ -970,7 +970,9 @@ PLUGIN = Plugin(
                              plain="pay suppliers", planned_name="paying a supplier", moves_money=True,
                              amounts=("amount", "outstanding"), policy_class="money_out"),
                ADD_DIMENSION_KIND, ADD_DIMENSION_VALUE, FREEZE_DIMENSION_VALUE, LIST_DIMENSIONS,
-               LIST_TAGGED_LINES, ADD_UNIT, SET_ITEM_UNITS, *feedback.CONTRACTS, policy.SET_POLICY_LIMIT, policy.LIST_POLICY_LIMITS],
+               LIST_TAGGED_LINES, ADD_UNIT, SET_ITEM_UNITS, *feedback.CONTRACTS, policy.SET_POLICY_LIMIT, policy.LIST_POLICY_LIMITS,
+               earlier_books.SET_EARLIER_BOOKS],
     metrics=[RECEIVABLES, PAYABLES, PROFIT, UNPAID_BILLS],
-    services=[*dimension_service.SERVICES, *supplier_payment_service.SERVICES, *opening_position.SERVICES],
+    services=[*dimension_service.SERVICES, *supplier_payment_service.SERVICES, *opening_position.SERVICES,
+              *earlier_books.SERVICES],
 )

@@ -65,9 +65,9 @@ def test_credit_note_is_refused(made: Books):
     card = door.act(made.engine, "create_credit_note",
                     {"invoice": "INV-2026-00001", "everything": True}, made.owner)
     assert card["kind"] == "refusal", card
-    assert card["code"] == "credit_line_without_item", card
-    assert card["text"] == ("INV-2026-00001 has a line with no item, so a credit note can't take it back; "
-                            "cancel it or write it off instead."), card["text"]
+    assert card["code"] == "credit_line_not_income", card
+    assert card["text"] == ("Line 1 of INV-2026-00001 is not income (it is 1910 Temporary Opening), so a credit "
+                            "note can't take it back. Give a discount or write the invoice off instead."), card["text"]
 
 
 def test_cancel_asks_the_maker_and_reverses(made: Books):
@@ -83,6 +83,27 @@ def test_cancel_asks_the_maker_and_reverses(made: Books):
     assert made.posting("sales_invoice:reversal", inv["id"]) == [
         ("1200", "Acme Corporation", Decimal("0.00"), Decimal("1200.00")),
         ("1910", None, Decimal("1200.00"), Decimal("0.00"))]
+
+
+def test_an_undone_old_invoice_keeps_its_old_number_and_the_right_one_takes_another(made: Books):
+    """The limit: an old invoice that was undone keeps its old number, so the right one is refused under it and
+    goes in under another old number."""
+    maker_plugin.ANSWER.update(allow=True, text="The batch stays balanced.")
+    card = door.act(made.engine, "cancel_invoice", {"invoice": "INV-2026-00001"}, made.owner)
+    posted = door.approve(made.engine, card["card_id"], card["digest"], made.owner)
+    assert posted["kind"] == "posted", posted
+    assert made.invoice("INV-2026-00001")["status"] == "cancelled"
+    right = {"customer_id": made.ids["Acme Corporation"], "due_date": "2026-01-17",
+             "lines": [{"amount": "1100.00"}],
+             "opening": {"original_date": "2025-12-18", "old_number": "QB-101"}}
+    with pytest.raises(Refusal) as exc:
+        made.make([right])
+    assert exc.value.code == "opening_number_taken"
+    assert exc.value.message == "QB-101 is already an opening invoice (INV-2026-00001)."
+    right["opening"]["old_number"] = "QB-101-B"
+    _, out = made.make([right])
+    assert out.status == "committed", out.text
+    assert made.invoice("INV-2026-00002")["old_number"] == "QB-101-B"
 
 
 def test_maker_no_refuses_the_cancel(made: Books):

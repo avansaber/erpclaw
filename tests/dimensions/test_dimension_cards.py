@@ -228,42 +228,98 @@ def test_list_tagged_lines_worked_example(books):
         ("2026-10-16", second["data"]["number"], "1100", "300.00", "0.00", "Department: Ops"),
         ("2026-10-16", second["data"]["number"], "4100", "0.00", "300.00", "Department: Ops")]
     assert [line["seq"] for line in out["data"]["lines"]] == [1, 1, 2, 2]
-    assert out["data"]["credit"] == "800.00"
+    # debit less credit over income and cost accounts: the 4100 credits; the 1100 lines stand on a line of their own
+    assert (out["data"]["debit"], out["data"]["credit"], out["data"]["net"]) == ("0.00", "800.00", "-800.00")
+    assert out["data"]["other_accounts"] == {"count": 2, "net": "800.00"}
     rows = out["text"].split("\n")
-    assert rows[0] == "Tagged lines: 4." and rows[-1] == "  Total debit: 800.00" and len(rows) == 6
-    assert re.findall(r"\d[\d,]*\.\d{2}", out["text"]) == ["800.00"]
-    assert out["amounts"] == [{"what": "value", "of": None, "value": "800.00", "currency": "USD"}]
-    _figures_in_order(out["text"], ["800.00"])
+    assert rows[0] == "Tagged lines: 4." and len(rows) == 7
+    assert rows[-2] == "  Lines on other accounts: 800.00, not in the total"
+    assert rows[-1] == "  Total: -800.00, debits less credits"
+    assert out["amounts"] == [{"what": "row", "of": "other accounts", "value": "800.00", "currency": "USD"},
+                              {"what": "value", "of": None, "value": "-800.00", "currency": "USD"}]
+    _figures_in_order(out["text"], ["800.00", "-800.00"])
     out = door.act(eng, "list_tagged_lines", {"kind": "Department", "value": "Sales"}, owner)
     assert out["kind"] == "read", out
     assert out["data"]["count"] == 2
-    assert out["text"].split("\n")[-1] == "  Total debit: 500.00"
-    assert out["amounts"] == [{"what": "value", "of": None, "value": "500.00", "currency": "USD"}]
+    assert out["text"].split("\n")[-1] == "  Total: -500.00, debits less credits"
+    assert out["amounts"][-1] == {"what": "value", "of": None, "value": "-500.00", "currency": "USD"}
     grouped = door.act(eng, "list_tagged_lines", {"group_by": "kind"}, owner)
     assert grouped["kind"] == "read", grouped
-    assert grouped["text"] == ("Tagged lines: 4. By tag value:\n  Sales: debit 500.00\n  Ops: debit 300.00\n"
-                               "  Total debit: 800.00")
+    assert grouped["text"] == ("Tagged lines: 4. By tag value:\n  Sales: -500.00\n  Ops: -300.00\n"
+                               "  Lines on other accounts: 800.00, not in the total\n"
+                               "  Total: -800.00, debits less credits")
     assert grouped["amounts"] == [
-        {"what": "row", "of": "Sales", "value": "500.00", "currency": "USD"},
-        {"what": "row", "of": "Ops", "value": "300.00", "currency": "USD"},
-        {"what": "value", "of": None, "value": "800.00", "currency": "USD"}]
-    _figures_in_order(grouped["text"], ["500.00", "300.00", "800.00"])
-    assert grouped["data"]["groups"] == [{"value": "Sales", "debit": "500.00", "credit": "500.00"},
-                                         {"value": "Ops", "debit": "300.00", "credit": "300.00"}]
+        {"what": "row", "of": "Sales", "value": "-500.00", "currency": "USD"},
+        {"what": "row", "of": "Ops", "value": "-300.00", "currency": "USD"},
+        {"what": "row", "of": "other accounts", "value": "800.00", "currency": "USD"},
+        {"what": "value", "of": None, "value": "-800.00", "currency": "USD"}]
+    _figures_in_order(grouped["text"], ["-500.00", "-300.00", "800.00", "-800.00"])
+    assert grouped["data"]["groups"] == [{"value": "Sales", "debit": "0.00", "credit": "500.00", "net": "-500.00"},
+                                         {"value": "Ops", "debit": "0.00", "credit": "300.00", "net": "-300.00"}]
     assert len(grouped["data"]["lines"]) == 4
     day = door.act(eng, "list_tagged_lines", {"from": "2026-10-16", "to": "2026-10-16"}, owner)
     assert day["kind"] == "read", day
     assert day["data"]["count"] == 2
-    assert day["text"].split("\n")[-1] == "  Total debit: 300.00"
-    assert day["amounts"] == [{"what": "value", "of": None, "value": "300.00", "currency": "USD"}]
+    assert day["text"].split("\n")[-1] == "  Total: -300.00, debits less credits"
+    assert day["amounts"][-1] == {"what": "value", "of": None, "value": "-300.00", "currency": "USD"}
     legs = door.act(eng, "list_tagged_lines", {"account": "1100"}, owner)
     assert legs["kind"] == "read", legs
     assert legs["data"]["count"] == 2
-    assert legs["text"].split("\n")[-1] == "  Total debit: 800.00"
+    # with an account in the question, that account only: its debits less credits
+    assert legs["text"].split("\n")[-1] == "  Total: 800.00, debits less credits"
+    assert "other accounts" not in legs["text"]
     assert legs["amounts"] == [{"what": "value", "of": None, "value": "800.00", "currency": "USD"}]
+    assert legs["data"]["net"] == "800.00"
     assert legs["data"]["credit"] == "0.00"
     out = door.act(eng, "list_tagged_lines", {"value": "Sales"}, owner)
     assert out["kind"] == "refusal", out
     assert out["code"] == "dimension_kind_missing"
     assert out["text"] == "Name the tag kind too."
     assert changes(before, snapshot(eng)) == {}
+
+
+def test_list_tagged_lines_is_debit_less_credit_and_follows_an_undo(books):
+    """40.00 of rent on Elm, undone, then on Oak: Elm 0.00, Oak 40.00, in total 40.00 (not 80.00)."""
+    eng, owner = books
+    _name_kind(eng, owner, "Property")
+    _name_value(eng, owner, kind="Property", name="Elm")
+    _name_value(eng, owner, kind="Property", name="Oak")
+
+    def rent(day, tag, bank_tag=None):
+        return _approve(eng, owner, "record_journal", {
+            "date": day, "memo": "Rent",
+            "lines": [{"account": "6100", "debit": "40.00", "credit": None, "dimensions": {"Property": tag}},
+                      {"account": "1100", "debit": None, "credit": "40.00",
+                       "dimensions": {"Property": bank_tag} if bank_tag else None}]})
+
+    _, first = rent("2026-10-15", "Elm")
+    _approve(eng, owner, "reverse_journal", {"journal": first["data"]["number"], "date": "2026-10-16"})
+    rent("2026-10-17", "Oak")
+    out = door.act(eng, "list_tagged_lines", {"group_by": "kind"}, owner)
+    assert out["kind"] == "read", out
+    assert out["text"] == ("Tagged lines: 3. By tag value:\n  Elm: 0.00\n  Oak: 40.00\n"
+                           "  Total: 40.00, debits less credits")
+    assert [(g["value"], g["net"]) for g in out["data"]["groups"]] == [("Elm", "0.00"), ("Oak", "40.00")]
+    assert [(a["what"], a["of"], a["value"]) for a in out["amounts"]] == [
+        ("row", "Elm", "0.00"), ("row", "Oak", "40.00"), ("value", None, "40.00")]
+    flat = door.act(eng, "list_tagged_lines", {}, owner)
+    assert flat["data"]["net"] == "40.00"
+    assert flat["text"].split("\n")[-1] == "  Total: 40.00, debits less credits"
+
+
+def test_list_tagged_lines_names_tagged_lines_on_other_accounts_apart(books):
+    """A journal that tags both sides gives 40.00 on the cost, and the bank line stands on a line of its own."""
+    eng, owner = books
+    _name_kind(eng, owner, "Property")
+    _name_value(eng, owner, kind="Property", name="Oak")
+    _approve(eng, owner, "record_journal", {
+        "date": "2026-10-15", "memo": "Repairs",
+        "lines": [{"account": "6300", "debit": "40.00", "credit": None, "dimensions": {"Property": "Oak"}},
+                  {"account": "1100", "debit": None, "credit": "40.00", "dimensions": {"Property": "Oak"}}]})
+    out = door.act(eng, "list_tagged_lines", {"group_by": "kind"}, owner)
+    assert out["text"] == ("Tagged lines: 2. By tag value:\n  Oak: 40.00\n"
+                           "  Lines on other accounts: -40.00, not in the total\n"
+                           "  Total: 40.00, debits less credits")
+    assert out["data"]["other_accounts"] == {"count": 1, "net": "-40.00"}
+    only = door.act(eng, "list_tagged_lines", {"account": "1100", "group_by": "kind"}, owner)
+    assert only["text"] == "Tagged lines: 1. By tag value:\n  Oak: -40.00\n  Total: -40.00, debits less credits"

@@ -8,6 +8,12 @@ only, plus the purchases read of those credits. Nothing posts. With purchases
 off and no supplier credit posted, no credit exists, so the report runs on the
 core tables alone.
 
+A delivery that no bill has taken over yet has no due day. It is read as due on an expected day: the day of
+the delivery plus the days of its supplier, or 30, as a bill is dated when it has no due day of its own. Age
+and bucket count from that day, the row says "no bill yet", and its `due_date` stays empty. The expected day is
+read each time; nothing is stored. A delivery that a bill took over is due on the bill's due day, which the
+purchases app answers. An old open item with no due day at all stays dated by its posting.
+
 Every figure is books money: a bill in another currency counts at its open
 amount in the books (`functional_outstanding`), its own figure named beside
 it, so the total is what the payable account holds.
@@ -19,7 +25,7 @@ from decimal import Decimal
 
 from sqlalchemy import select
 
-from erpclaw_core import masters
+from erpclaw_core import dialect, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
@@ -42,6 +48,9 @@ LABELS = {
     "over_90": "over 90 days",
 }
 OTHER_SOURCES = ("opening", "stock_goods_received")
+DELIVERY = "stock_goods_received"
+DELIVERY_PREFIX = "GR-"  # a delivery's own number; a bill's number on its item means a bill took it over
+DEFAULT_DAYS = 30
 ZERO = Decimal("0")
 
 
@@ -55,6 +64,10 @@ def _bucket(age_days: int) -> str:
     if age_days <= 90:
         return "61_90"
     return "over_90"
+
+
+def _days(count: int) -> str:
+    return f"{count} day" if count == 1 else f"{count} days"
 
 
 def _money(value: Decimal, currency: str) -> str:
@@ -78,6 +91,33 @@ def _posted(ctx: Ctx, voucher_type: str, as_of) -> set[str]:
     return set(ctx.conn.execute(select(p.c.voucher_id).where(
         p.c.company_id == ctx.company_id, p.c.voucher_type == voucher_type,
         p.c.posting_date <= as_of)).scalars())
+
+
+def _bill_dues(ctx: Ctx, numbers: list[str]) -> dict[tuple[str, str], dt.date]:
+    """The due day of each bill that holds one of `numbers`, by supplier and number, through the purchases read.
+    With purchases off no bill can have taken a delivery over, so the answer is empty."""
+    if not numbers:
+        return {}
+    try:
+        found = call_service(ctx, "reports", "purchases.bill_due_dates", {"numbers": numbers})["bills"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {}
+    return {(b["supplier_id"], b["number"]): dt.date.fromisoformat(str(b["due_date"])) for b in found}
+
+
+def _supplier_days(ctx: Ctx, supplier_ids: set[str]) -> dict[str, int]:
+    """The payment days of each supplier that has them; a supplier with none is not in the answer."""
+    if not supplier_ids:
+        return {}
+    days: dict[str, int] = {}
+    for named in dialect.id_filters(ctx.conn, m.party.c.id, sorted(supplier_ids)):
+        for row in ctx.conn.execute(select(m.party.c.id, m.party.c.payment_days).where(
+                m.party.c.company_id == ctx.company_id, named)):
+            if row.payment_days is not None:
+                days[row.id] = row.payment_days
+    return days
 
 
 def _supplier_credits(ctx: Ctx, args: dict) -> list[dict]:
@@ -107,7 +147,7 @@ def build(ctx: Ctx, inp) -> Result:
 
     sp = supplier_payable
     party = m.party
-    cols = (sp.c.id, sp.c.source_id, sp.c.posting_id, sp.c.posting_date, sp.c.due_date,
+    cols = (sp.c.id, sp.c.supplier_id, sp.c.source_id, sp.c.posting_id, sp.c.posting_date, sp.c.due_date,
             sp.c.amount, sp.c.functional_amount, sp.c.currency,
             sp.c.source_type, sp.c.source_number, sp.c.old_reference, party.c.name.label("supplier_name"))
     # No join to the bills table: a "supplier_bill" payable item opens only when
@@ -193,6 +233,14 @@ def build(ctx: Ctx, inp) -> Result:
             sums[0] += to_decimal(r["amount"])
             sums[1] += to_decimal(r["functional_amount"])
 
+    # Deliveries: one that a bill took over (its item holds the bill's number) is due on the bill's due day; one
+    # without a bill is expected on its day plus its supplier's days. Both are read here, once for the report.
+    delivered = [r for r in live_items if r["source_type"] == DELIVERY]
+    bill_dues = _bill_dues(ctx, sorted({r["source_number"] for r in delivered
+                                        if not r["source_number"].startswith(DELIVERY_PREFIX)}))
+    days = _supplier_days(ctx, {r["supplier_id"] for r in delivered
+                                if r["source_number"].startswith(DELIVERY_PREFIX)})
+
     detail = []
     for row in live_items:
         taken, taken_functional = paid.get(row["id"], [ZERO, ZERO])
@@ -201,7 +249,13 @@ def build(ctx: Ctx, inp) -> Result:
         out = to_decimal(row["functional_amount"]) - taken_functional - credit_taken
         if own == 0 and out == 0:
             continue
-        age_date = row["due_date"] or row["posting_date"]
+        due_date, expected = row["due_date"], None
+        if row["source_type"] == DELIVERY:
+            if row["source_number"].startswith(DELIVERY_PREFIX):
+                expected = row["posting_date"] + dt.timedelta(days=days.get(row["supplier_id"], DEFAULT_DAYS))
+            else:
+                due_date = bill_dues.get((row["supplier_id"], row["source_number"]), due_date)
+        age_date = due_date or expected or row["posting_date"]
         age_days = (as_of - age_date).days
         currency = row["currency"] or ctx.currency
         foreign = {}
@@ -216,14 +270,16 @@ def build(ctx: Ctx, inp) -> Result:
             "bill": row["source_number"],
             **old,
             "source_type": row["source_type"],
-            "due_date": row["due_date"].isoformat() if row["due_date"] else None,
+            "due_date": due_date.isoformat() if due_date else None,
+            **({"expected_date": expected.isoformat()} if expected is not None else {}),
             "posting_date": row["posting_date"].isoformat(),
             "age_days": age_days,
             "outstanding": _money(out, ctx.currency),
             "bucket": _bucket(age_days),
             **foreign,
             "_out": out,
-            "_due": row["due_date"],
+            "_due": due_date,
+            "_expected": expected,
             "_posting": row["posting_date"],
         })
     for credit in credits:
@@ -276,7 +332,7 @@ def build(ctx: Ctx, inp) -> Result:
 
     supplier_name = supplier["name"] if supplier is not None else None
     if not detail:
-        text = shared.zero_text()
+        text = shared.nobody_owes_text()
         if capped and asked is not None:
             text = f"{text} Asked {asked:%d %b %Y}, answered as of today {as_of:%d %b %Y}."
         data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,
@@ -314,6 +370,17 @@ def build(ctx: Ctx, inp) -> Result:
         if d.get("kind") == "revaluation":
             lines.append(f"  {d['bill']} {d['supplier']}  {shown} exchange revaluation of {d['_posting']:%d %b %Y}")
             continue
+        if d.get("_expected") is not None:
+            # No bill yet: the day is the expected one, and the words say so.
+            when = f"payment expected {d['_expected']:%d %b %Y}"
+            if d["age_days"] > 0:
+                when += f", {_days(d['age_days'])} ago"
+            elif d["age_days"] == 0:
+                when += " (today)"
+            else:
+                when += f" (in {_days(-d['age_days'])})"
+            lines.append(f"  {d['bill']} {d['supplier']} {shown}, no bill yet, {when}")
+            continue
         if d["age_days"] > 0:
             age_phrase = f"{d['age_days']} days late"
         elif d["age_days"] == 0:
@@ -334,7 +401,7 @@ def build(ctx: Ctx, inp) -> Result:
     for d in detail:
         sub[d["supplier"]] = sub.get(d["supplier"], ZERO) + d["_out"]
     rows = [{k: d[k] for k in ("supplier", "bill", "old_number", "source_type", "kind", "due_date",
-                               "posting_date", "age_days", "outstanding", "bucket",
+                               "expected_date", "posting_date", "age_days", "outstanding", "bucket",
                                "transaction_currency", "transaction_outstanding")
              if k in d} for d in detail]
     data = {"report": REPORT_NAME, "as_of": as_of.isoformat(), "currency": ctx.currency,

@@ -284,11 +284,20 @@ def _person_exists(ctx: Ctx, name: str) -> bool:
     return _have_name(ctx.conn, name)
 
 
+ROLE_WORDS = (
+    "A viewer may look things up, and may not prepare or approve cards, undo, add people or change settings. "
+    "A bookkeeper may prepare cards and look things up, and may not approve, undo, add people or change "
+    "settings. "
+    "A manager may prepare and approve cards, undo, close periods, export and look things up, and may not "
+    "add people or change settings. "
+    "An owner may do everything, and nothing is blocked.")
+
+
 class AddPerson(Input):
     name: str = Field(min_length=1, max_length=100,
                       description="The person's name exactly as the owner wrote it.")
     role: Literal["viewer", "bookkeeper", "manager", "owner"] = Field(
-        description="The person's role: viewer, bookkeeper, manager or owner.")
+        description="The person's role: viewer, bookkeeper, manager or owner. " + ROLE_WORDS)
 
     @field_validator("name", mode="before")
     @classmethod
@@ -341,7 +350,7 @@ def commit_add_person(ctx: Ctx, inp: AddPerson, key: str) -> Result:
 
 
 ADD_PERSON = WriteContract("add_person", "core", "write",
-                           "Add a person with one of four roles: viewer, bookkeeper, manager or owner.",
+                           "Add a person with one of four roles: viewer, bookkeeper, manager or owner. " + ROLE_WORDS,
                            AddPerson, preview=preview_add_person, commit=commit_add_person,
                            find_by_operation_key=find_add_person, read_set=read_set_add_person,
                            moves_money=False, no_date_reason={"en": "adding a person posts nothing."},

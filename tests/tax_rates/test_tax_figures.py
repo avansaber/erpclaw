@@ -127,7 +127,7 @@ def test_a_cancelled_invoice_leaves_the_tax_report_from_the_reversal_date(books,
     october = _owed(eng, owner, OCTOBER)
     assert _row(october, "VAT") == "100.00", october  # before the reversal it stood
     november = _owed(eng, owner, NOVEMBER)
-    assert _row(november, "VAT") == "-100.00", november  # the reversal takes it back on its own date
+    assert _row(november, "VAT") == "0.00", november  # the metric is the balance at the end: nothing is owed
     assert "collected -100.00 on base -500.00" in november["text"], november["text"]
     life = _lifetime(eng)["VAT"]
     assert (life.collected, life.base, life.owed) == (Decimal("0.00"), Decimal("0.00"), Decimal("0.00"))
@@ -144,7 +144,7 @@ def test_a_cancelled_bill_takes_its_input_tax_out_of_tax_owed_from_the_reversal_
     _play(eng, owner, "cancel_bill", {"bill": number}, monkeypatch)
     assert _bill(eng, number)["status"] == "cancelled"
     assert _row(_owed(eng, owner, OCTOBER), "INPUT6") == "-15.00"  # before the reversal it stood
-    assert _row(_owed(eng, owner, NOVEMBER), "INPUT6") == "15.00"
+    assert _row(_owed(eng, owner, NOVEMBER), "INPUT6") == "0.00"  # the balance at the end of November
     life = _lifetime(eng)["INPUT6"]
     assert (life.on_bills, life.owed) == (Decimal("0.00"), Decimal("0.00"))
 

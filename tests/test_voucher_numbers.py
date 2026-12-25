@@ -323,3 +323,14 @@ def test_switched_off_plugin_falls_back_and_says_so_once(books):
     out = door.act(books, "recategorize_transaction",
                    {"voucher": number, "line": 1, "account": "6030"}, door.person(books))
     assert (out["kind"], out.get("code")) == ("refusal", "voucher_unknown"), out
+
+
+def test_the_undo_type_of_a_listed_type_goes_to_the_same_owner(books):
+    """Each type that a manifest lists also asks its owner for the type with ":reversal": the undo of a
+    freight and the undo of a service visit are numbered, and a type that no manifest lists is not."""
+    from erpclaw_core.document_numbers import _owners
+    owners = _owners("transactions")
+    assert owners["stock_landed_cost:reversal"] == owners["stock_landed_cost"] == "stock.voucher_numbers"
+    assert "maint_visit_issue:reversal" in owners
+    assert owners["maint_visit_issue:reversal"] == owners["maint_visit_issue"]
+    assert "no_such_type:reversal" not in owners

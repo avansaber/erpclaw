@@ -889,6 +889,61 @@ feedback_answer = Table(
     Index("ix_feedback_answer_consent", "company_id", "consent_id"),
 )
 
+# The owner's answer about the earlier books: did they count money on the day it came in or went out (basis "cash"),
+# or not ("accrual")? An answer names the income and cost accounts that the old invoices and old bills count on, and
+# optionally the cost account of old wages. Inserted only: the newest answer (the highest `seq`) counts, the older
+# rows stay as the record. "I do not know" is no row.
+earlier_books = Table(
+    "earlier_books",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("seq", Integer, nullable=False),  # the answer's place in the company's order, from 1
+    Column("basis", String(10), nullable=False),
+    Column("income_account_id", String(36), nullable=True),
+    Column("cost_account_id", String(36), nullable=True),
+    Column("wage_account_id", String(36), nullable=True),
+    Column("answered_by", String(100), nullable=False),
+    Column("answered_on", Date, nullable=False),  # the company's business date when it was given
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("card_key", String(36), nullable=False),  # the operation key of the card that gave it
+    _company_fk(["income_account_id"], "account", "fk_earlier_books_income"),
+    _company_fk(["cost_account_id"], "account", "fk_earlier_books_cost"),
+    _company_fk(["wage_account_id"], "account", "fk_earlier_books_wage"),
+    UniqueConstraint("company_id", "id", name="uq_earlier_books_company_id"),
+    UniqueConstraint("company_id", "seq", name="uq_earlier_books_seq"),
+    CheckConstraint("basis in ('cash','accrual')", name="ck_earlier_books_basis"),
+    CheckConstraint("seq > 0", name="ck_earlier_books_seq"),
+    # a cash answer names both accounts; an accrual answer names none
+    CheckConstraint("(basis = 'cash' and income_account_id is not null and cost_account_id is not null) "
+                    "or (basis = 'accrual' and income_account_id is null and cost_account_id is null "
+                    "and wage_account_id is null)", name="ck_earlier_books_accounts"),
+)
+
+# What an answer says about one old item: the sales tax inside it, and whether it is left out (an old bill for goods
+# or machines). Only an item with a tax or left out has a row. The item is an id of the sales app, of the
+# purchases side or of core's old balances, so it has no foreign key.
+earlier_books_item = Table(
+    "earlier_books_item",
+    metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("answer_id", String(36), nullable=False),
+    Column("kind", String(20), nullable=False),
+    Column("item_id", String(36), nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("tax", MoneyText, nullable=False),
+    Column("left_out", Boolean, nullable=False),
+    _company_fk(["answer_id"], "earlier_books", "fk_earlier_books_item_answer"),
+    UniqueConstraint("company_id", "answer_id", "kind", "item_id", name="uq_earlier_books_item"),
+    CheckConstraint("kind in ('invoice','customer_balance','bill','supplier_balance')",
+                    name="ck_earlier_books_item_kind"),
+    CheckConstraint(scale_check("tax", "currency"), name="ck_earlier_books_item_tax_scale"),
+    CheckConstraint(sign_check("tax", "not_negative"), name="ck_earlier_books_item_tax_sign"),
+    CheckConstraint("tax::numeric > 0 or left_out", name="ck_earlier_books_item_says_something"),
+    CheckConstraint("not left_out or kind in ('bill','supplier_balance')", name="ck_earlier_books_item_left_out"),
+)
+
 # Core's tables, a fixed set: the loader checks marks against it, so neither a
 # table registered early nor a changed mark can make a table core's or take
 # one away (plugin interface: ownership is a mark, not import order).
@@ -900,7 +955,8 @@ CORE_TABLES = frozenset({"currency", "company", "fiscal_year", "fiscal_period", 
                          "hosted_books_consent", "feedback_consent", "feedback_answer",
                          "operation_outcome", "conversation_fence", "outbox",
                          "outbox_attempt", "outbox_attachment", "file_object", "upload", "attachment",
-                         "plugin_install", "app_approval", "erpclaw_books", "books_identity", "fiscal_year_close",
+                         "plugin_install", "app_approval", "earlier_books", "earlier_books_item", "erpclaw_books",
+                         "books_identity", "fiscal_year_close",
                          "system_of_record", "external_ref", "account_map", "sync_payload", "sync_journal"})
 from .payable_tables import PAYABLE_TABLES  # noqa: E402  (core's supplier payables tables)
 from .receivable_tables import customer_opening_receivable
@@ -973,6 +1029,8 @@ RUNTIME = {
     "plugin_install": Runtime(update=("status", "person_host"), delete=True),
     # an approval is inserted by its card and never changed or removed
     "app_approval": APPEND,
+    # an answer about the earlier books and what it says of each item are inserted by one card, never changed
+    "earlier_books": APPEND, "earlier_books_item": APPEND,
     "system_of_record": Runtime(insert=True, delete=True),
 }
 for _name, _policy in RUNTIME.items():

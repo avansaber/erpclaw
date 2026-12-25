@@ -78,7 +78,7 @@ def test_short_number_fitting_two_gives_both(books, monkeypatch):
     refused = _refuse(eng, owner, "record_payment",
                       {"invoice": "3", "amount": "10.00"}, monkeypatch)
     assert refused["code"] == "invoice_unknown", refused
-    assert "can't find invoice '3'" in refused["text"], refused
+    assert "More than one invoice ends in '3'" in refused["text"], refused
     expected = ["INV-2026-00003", "INV-2025-00003"]
     assert [c["fields"] for c in refused["choices"]] == [{"invoice": n} for n in expected], refused
     for choice, number in zip(refused["choices"], expected):

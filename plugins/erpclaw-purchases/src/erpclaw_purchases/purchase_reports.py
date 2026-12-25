@@ -3,7 +3,9 @@
 - `open_purchase_orders`: the orders neither cancelled nor closed, oldest first, with what is billed and the
   open value of each;
 - `purchase_order_status`: one order's lines, ordered, received, billed and paid;
-- `supplier_purchase_history`: each supplier's ordered, billed and paid totals;
+- `supplier_purchase_history`: each supplier's ordered, billed and paid totals, paid being every payment to the
+  supplier that stands and every delivery paid at once that stands, with the part of it on old bills and the part on
+  deliveries without a bill as lines of their own;
 - `received_not_billed`: each stock order line whose received goods still wait on 2300 for their bill.
 
 Each reads this plugin's own tables, its shared figures (an order line's progress from the progress
@@ -26,6 +28,7 @@ from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Result, Shown
 from erpclaw_core.declarations import Report
 from erpclaw_core.money import fmt, fmt_qty, quantize, share_of, to_decimal
+from erpclaw_core.plugins import call_service
 from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supplier_payment_allocation
 
 from . import order_tables as ot
@@ -41,6 +44,7 @@ RECEIVED_NOT_BILLED = "received_not_billed"
 FINAL = ("cancelled", "closed")
 TEXT_ROWS = 50
 ZERO = Decimal(0)
+OPENING_ITEM = "opening"  # the source of a payable item that an opening position made
 
 
 # ---------------------------------------------------------------- shared reads
@@ -135,6 +139,68 @@ def _add_paid(rows, paid: dict[tuple[str, str], Decimal], currencies: dict[str, 
         amount = ZERO if r["payment_id"] is None else to_decimal(r["amount"])
         paid[key] = paid.get(key, ZERO) + amount
         currencies[r["id"]] = r["currency"]
+
+
+def _paid_split(ctx: Ctx, supplier_id: str | None) -> tuple[dict[str, Decimal], dict[str, Decimal], dict[str, Decimal]]:
+    """What each supplier was paid, in books money, from every payment that stands (one that was undone counts
+    nothing), whatever it paid: the whole payment, a part of it on account too, and every delivery that was paid at
+    once and stands. Then the part of it that went on old bills (opening items brought from earlier books) and
+    the part on deliveries that no bill took over, those paid at once among them."""
+    pay, alloc, item = supplier_payment, supplier_payment_allocation, supplier_payable
+    query = select(pay.c.supplier_id, pay.c.functional_amount).where(
+        pay.c.company_id == ctx.company_id, pay.c.status == "posted")
+    if supplier_id is not None:
+        query = query.where(pay.c.supplier_id == supplier_id)
+    paid: dict[str, Decimal] = {}
+    for sid, value in ctx.conn.execute(query).all():
+        paid[sid] = paid.get(sid, ZERO) + to_decimal(value)
+    old: dict[str, Decimal] = {}
+    delivered: dict[str, Decimal] = {}
+    on = (select(item.c.supplier_id, item.c.source_type, item.c.source_id, item.c.source_number,
+                 alloc.c.functional_amount)
+          .select_from(alloc.join(pay, (pay.c.company_id == alloc.c.company_id) & (pay.c.id == alloc.c.payment_id))
+                       .join(item, (item.c.company_id == alloc.c.company_id) & (item.c.id == alloc.c.payable_id)))
+          .where(alloc.c.company_id == ctx.company_id, pay.c.status == "posted",
+                 item.c.source_type.in_((OPENING_ITEM, payables.DELIVERY, VOUCHER))))
+    if supplier_id is not None:
+        on = on.where(item.c.supplier_id == supplier_id)
+    taken = {(r.supplier_id, r.number) for r in ctx.conn.execute(select(
+        purchase_bill.c.supplier_id, purchase_bill.c.number).where(
+        purchase_bill.c.company_id == ctx.company_id, purchase_bill.c.status == "submitted"))}
+    opening_bills = set(ctx.conn.execute(select(purchase_bill.c.id).where(
+        purchase_bill.c.company_id == ctx.company_id, purchase_bill.c.opening.is_(True))).scalars())
+    for sid, kind, source, number, value in ctx.conn.execute(on).all():
+        if kind == OPENING_ITEM or (kind == VOUCHER and source in opening_bills):
+            old[sid] = old.get(sid, ZERO) + to_decimal(value)
+        elif kind == payables.DELIVERY and (sid, number) not in taken:
+            delivered[sid] = delivered.get(sid, ZERO) + to_decimal(value)
+    for sid, value in _paid_at_once(ctx, supplier_id).items():
+        paid[sid] = paid.get(sid, ZERO) + value
+        delivered[sid] = delivered.get(sid, ZERO) + value
+    return paid, old, delivered
+
+
+def _paid_at_once(ctx: Ctx, supplier_id: str | None) -> dict[str, Decimal]:
+    """The value of each supplier's deliveries that were paid at once and have not been undone. A delivery makes
+    no supplier payment when it is paid at once, so the stock read of the supplier's receipts is the place."""
+    out: dict[str, Decimal] = {}
+    if ctx.conn.execute(select(m.posting.c.id).where(
+            m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == payables.DELIVERY).limit(1)).first() is None:
+        return out
+    ids = [supplier_id] if supplier_id is not None else sorted(ctx.conn.execute(select(m.party.c.id).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.kind == "supplier")).scalars())
+    for sid in ids:
+        try:
+            got = call_service(ctx, "purchases", "stock.goods_receipts", {"supplier": sid, "paid_now": True})
+        except Refusal as refusal:
+            if refusal.code in ("supplier_unknown", "plugin_not_enabled"):
+                continue
+            raise
+        for receipt in got["receipts"]:
+            if receipt["settlement"] == "paid_now" and not receipt["reversed"]:
+                out[sid] = out.get(sid, ZERO) + to_decimal(receipt["total"])
+    return out
+
 
 
 def _paid_shares(ctx: Ctx, order_line_ids: list[str]) -> dict[str, Decimal]:
@@ -295,9 +361,11 @@ def _credits_by_bill(ctx: Ctx, bills: dict[str, dict], chosen) -> dict[str, Deci
 
 
 def build_supplier_history(ctx: Ctx, inp) -> Result:
-    """One row for each supplier with an order or a bill that counts, by name: ordered (the totals of the
-    orders not cancelled), billed (the submitted bills, never an opening bill, less their supplier credits)
-    and paid (what payments not reversed have paid on those bills)."""
+    """One row for each supplier with an order, a bill or a payment that counts, by name: ordered (the totals of
+    the orders not cancelled), billed (the submitted bills, never an opening bill, less their supplier credits)
+    and paid (every payment to the supplier that stands, and every delivery paid at once that stands, whatever
+    it paid). Two lines of their own say how much of it paid old bills and how much paid deliveries without a
+    bill. The report has no period."""
     _today_only(ctx, inp)
     supplier = _supplier(ctx, inp)
     po = ot.purchase_order
@@ -315,15 +383,14 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
     bills = {r["id"]: dict(r) for r in ctx.conn.execute(bq).mappings()}
     chosen = bq.with_only_columns(purchase_bill.c.id)  # the same bills as a subquery, not one parameter each
     credits = _credits_by_bill(ctx, bills, chosen)
-    paid_on = _paid_by_bill(ctx, bills, chosen)
     billed: dict[str, Decimal] = {}
-    paid: dict[str, Decimal] = {}
     for bill_id, bill in bills.items():
         sid = bill["supplier_id"]
         billed[sid] = billed.get(sid, ZERO) + to_decimal(bill["functional_total"]) - credits.get(bill_id, ZERO)
-        paid[sid] = paid.get(sid, ZERO) + paid_on.get(bill_id, ZERO)
+    paid, on_old, on_deliveries = _paid_split(ctx, supplier["id"] if supplier is not None else None)
     names = _names(ctx)
-    ids = sorted(set(ordered) | set(billed), key=lambda sid: (names.get(sid, sid).casefold(), sid))
+    ids = sorted(set(ordered) | set(billed) | {sid for sid, value in paid.items() if value},
+                 key=lambda sid: (names.get(sid, sid).casefold(), sid))
     sh = Shown(ctx.currency)
     head = "Purchases by supplier" + (f" for {supplier['name']}" if supplier is not None else "")
     text = [f"{head}: {len(ids)} supplier{'s' if len(ids) != 1 else ''}" + ("." if ids else "; none.")]
@@ -331,12 +398,23 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
     for at, sid in enumerate(ids):
         name = names.get(sid, sid)
         values = (ordered.get(sid, ZERO), billed.get(sid, ZERO), paid.get(sid, ZERO))
-        rows.append({"supplier": name, "ordered": _money(values[0], ctx.currency),
-                     "billed": _money(values[1], ctx.currency), "paid": _money(values[2], ctx.currency)})
+        row = {"supplier": name, "ordered": _money(values[0], ctx.currency),
+               "billed": _money(values[1], ctx.currency), "paid": _money(values[2], ctx.currency)}
+        parts = [(key, label, on.get(sid, ZERO)) for key, label, on in (
+            ("paid_on_old_bills", "on old bills", on_old), ("paid_on_deliveries", "on deliveries without a bill",
+                                                            on_deliveries))]
+        for key, _, value in parts:
+            if value:
+                row[key] = _money(value, ctx.currency)
+        rows.append(row)
         if at < TEXT_ROWS:
             shown += [sh.amount(values[0], "ordered", name), sh.amount(values[1], "billed", name),
                       sh.amount(values[2], "paid", name)]
             text.append(f"  {name}: ordered {shown[-3]}, billed {shown[-2]}, paid {shown[-1]}")
+            for key, label, value in parts:
+                if value:
+                    shown.append(sh.amount(value, "paid", f"{name} {label}"))
+                    text.append(f"    of it {shown[-1]} {label}")
     tail = _tail(len(ids), TEXT_ROWS)
     if tail:
         text.append(tail)

@@ -198,7 +198,7 @@ def test_document_example_in_text(books, monkeypatch):
                            "parties": [{"label": "Bill to", "name": "Bright Dental", "email": None,
                                         "city": None, "address": None}]}
     assert [(a["what"], a["value"]) for a in out["amounts"]] == [
-        ("total", "243.00"), ("outstanding", "243.00")]
+        ("total", "243.00"), ("paid", "0.00"), ("outstanding", "243.00")]
 
 
 # --- 5. draft, cancelled and credit note titles ------------------------------------

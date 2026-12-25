@@ -95,6 +95,7 @@ def _upgrade(eng):
     from erpclaw_core.plugins import REGISTRY
 
     with eng.begin() as conn:
+        conn.execute(text("DROP TABLE tax_item"))  # books of that age have no table of items' taxes: tax_0007 makes it
         assert conn.execute(text("UPDATE alembic_version SET version_num = 'tax_0003' "
                                  "WHERE version_num LIKE 'tax\\_%'")).rowcount == 1
         migrate.upgrade_plugin(conn, "tax")

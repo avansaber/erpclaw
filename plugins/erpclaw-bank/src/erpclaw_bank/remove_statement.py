@@ -1,9 +1,10 @@
 """Remove a draft statement, so a file imported wrongly can be imported again.
 
 `remove_statement` takes one draft statement of one bank account. A statement
-with a reconcile run is refused, and so is one holding a line from a bank
-feed: the feed keeps that line as imported into the statement, so removing it
-would lose the bank line for good. The commit writes each full row to
+with a reconcile run is refused, and so is one with a line that the closing of
+another statement counts, or that a line of another file is marked as the same
+as. So is one holding a line from a bank feed: the feed keeps that line as
+imported into the statement, so removing it would lose the bank line for good. The commit writes each full row to
 audit_log before its delete, as the unlink service does, and deletes the
 links, then the lines, then the statement. A posting a line was linked to is
 never touched: it stays in the books and the card names it. Once removed, the
@@ -192,7 +193,32 @@ def _plan(ctx: Ctx, inp: RemoveStatement) -> RemovePlan:
         raise Refusal(f"{name} holds {held} from your bank feed, so it cannot be removed: the feed keeps "
                       f"{kept} as imported and would not bring {back} back. Reconcile {name} as it is instead.",
                       "statement_has_fed_lines", field="statement")
+    _refuse_what_stands(ctx, account, statement, lines)
     return RemovePlan(account, statement, lines, _linked(ctx, lines))
+
+
+def _refuse_what_stands(ctx: Ctx, account: dict, statement: dict, lines: list[dict]) -> None:
+    """A closing that counts a line of the file, or a line of another file marked as the same as one of its lines,
+    stands on the file: it stays until that closing is opened again, or that mark is taken back."""
+    from . import outstanding
+    from .reconcile import read_account
+
+    read = read_account(ctx, account)
+    mine = {line["id"]: line for line in lines}
+    counted = [line for line in lines if outstanding.counted(read.acc, line["id"])]
+    if counted:
+        line = counted[0]
+        day = min(r.day for r in read.acc.closings if r.day >= line["line_date"])
+        raise Refusal(f"Line {line['line_no']} of {statement['name']} is counted by the closing of "
+                      f"{day.isoformat()}, so {statement['name']} cannot be removed. Open that closing again first.",
+                      "statement_counted", field="statement")
+    for other in read.lines.values():
+        if other["id"] not in mine and other["same_as_line_id"] in mine:
+            name = read.statements[other["statement_id"]]["name"]
+            raise Refusal(f"Line {other['line_no']} of {name} is marked as the same as line "
+                          f"{mine[other['same_as_line_id']]['line_no']} of {statement['name']}, so "
+                          f"{statement['name']} cannot be removed. Take that mark back first.",
+                          "statement_line_marked", field="statement")
 
 
 def _posting_text(sh: Shown, item: LinkedPosting) -> str:
@@ -261,6 +287,10 @@ def commit_remove_statement(ctx: Ctx, inp: RemoveStatement, key: str) -> Result:
               detail={**_kept(item.link), "statement": statement["name"]})
         ctx.conn.execute(t.link.delete().where(
             t.link.c.company_id == ctx.company_id, t.link.c.id == item.link["id"]))
+    if any(line["same_as_line_id"] is not None for line in plan.lines):  # a mark between two lines of the file
+        ctx.conn.execute(t.statement_line.update().where(
+            t.statement_line.c.company_id == ctx.company_id, t.statement_line.c.statement_id == statement["id"],
+            t.statement_line.c.same_as_line_id.is_not(None)).values(same_as_line_id=None))
     for line in plan.lines:
         audit(ctx, NAME, "bank_statement_line", line["id"],
               detail={**_kept(line), "statement": statement["name"]})

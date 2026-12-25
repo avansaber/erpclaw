@@ -1,6 +1,7 @@
-"""Names resolve by the fit rule. One fit is used silently, several ask with
-every fit as a choice, none is one sentence with no choices (warehouses and
-accounts carry the given rows as choices)."""
+"""Names resolve by the fit rule: each sent word is a word of the name. One
+fit is used, with a note when the sent text is not the name; several ask with
+every fit as a choice; a similar name asks; none is one sentence with no
+choices (warehouses and accounts carry the given rows as choices)."""
 import sys
 
 import pytest
@@ -42,8 +43,12 @@ def test_hooly_with_two_hoolis_is_ambiguous_with_both(engine):
     assert "Hooli Labs" in r.message
 
 
-def test_hooly_with_one_hooli_finds_hooli(engine):
-    assert resolve(engine, find_customer, "hooly") == "Hooli"
+def test_hooly_with_one_hooli_asks_about_hooli(engine):
+    r = refused(engine, find_customer, "hooly")
+    assert r.code == "customer_ambiguous"
+    assert r.options == ["Hooli"]
+    assert r.message == ("There is no customer called hooly. A similar name is in the books: Hooli. Ask the person "
+                         "which one. Do not choose for them. If it is a new one, add hooly first.")
 
 
 def test_part_of_a_name_fitting_one_record_finds_it(engine):
@@ -88,13 +93,15 @@ def test_ambiguous_names_reach_the_door_with_both_labels(engine):
     assert out["choices"][0]["fields"] == {"customer": out["choices"][0]["label"]}
 
 
-def test_silent_lookup_makes_no_filled_in_entry_and_writes_only_approval(engine):
+def test_part_of_a_name_is_noted_on_the_card_and_writes_only_approval(engine):
     before = snapshot(engine)
     card = approvals.propose(engine, REGISTRY.contracts["change_customer"],
                              {"customer": "Wayne", "city": "York"})
     assert card.status == "card", (card.status, card.text)
     assert ["Customer", "Wayne Enterprises"] in card.card["lines"]
-    assert card.card.get("filled_in", []) == []
+    assert card.card.get("filled_in", []) == [
+        {"field": "customer", "value": "Wayne Enterprises", "why": "read_as",
+         "text": "You said Wayne. In the books: Wayne Enterprises."}]
     diff = changes(before, snapshot(engine))
     assert set(diff) == {"approval"}, diff
     out = approvals.approve(engine, card.approval_id, card.digest)

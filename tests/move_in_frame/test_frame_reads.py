@@ -45,10 +45,12 @@ def _signoff(engine, moved="0.00", number=None):
 
 def test_contracts_and_declarations():
     assert [(contract.name, contract.plugin, contract.effect) for contract in CONTRACTS] == [
-        ("movein_file_header", "move_in", "read"), ("movein_status", "move_in", "read")]
+        ("movein_files", "move_in", "read"), ("movein_file_header", "move_in", "read"),
+        ("movein_status", "move_in", "read")]
     assert set(DECLARES) == {"tool_areas"}
     assert [(name, place.area, place.place) for name, place in
-            DECLARES["tool_areas"].items()] == [("movein_file_header", "move_in", 10),
+            DECLARES["tool_areas"].items()] == [("movein_files", "move_in", 5),
+                                                ("movein_file_header", "move_in", 10),
                                                 ("movein_status", "move_in", 110)]
 
 

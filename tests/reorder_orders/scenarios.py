@@ -21,7 +21,7 @@ def order_from_proposals(request, engine):
     _run(engine, "add_supplier", {"name": "Harbor Paper Supply"})
     _run(engine, "set_reorder_level", {"item": "Proposal Widget", "warehouse": "Main Warehouse", "level": "20",
                                        "quantity": "50", "supplier": "Harbor Paper Supply"})
-    return ({"delivery_date": "2026-11-20"}, "Order what needs reordering, for delivery on 20 Nov.")
+    return ({"delivery_date": "2026-11-20"}, "Order what needs reordering, for delivery on " + "20 Nov" + ".")
 
 
 NO_MONEY_SCENARIOS = {"order_from_proposals": order_from_proposals}

@@ -7,8 +7,8 @@ Each tax gets its own liability account under Liabilities (2000); versions
 of one tax share it. Amounts here are plain text, never the ledger's money
 types: storing a rate moves no money.
 """
-from sqlalchemy import (Boolean, CheckConstraint, Column, Date, ForeignKeyConstraint, String, Table, Text,
-                        UniqueConstraint)
+from sqlalchemy import (Boolean, CheckConstraint, Column, Date, ForeignKeyConstraint, Index, String, Table, Text,
+                        UniqueConstraint, text)
 
 from erpclaw_core.db import Runtime, metadata
 
@@ -60,9 +60,32 @@ tax_exempt_party = Table(
     UniqueConstraint("company_id", "customer_id", name="uq_tax_exempt_party_customer"),
 )
 
+# The tax an item holds for sales (tax_0007): one row for each company, item and side. A row with no item is the
+# normal tax of the books. `taxes` is a JSON list of pairs [held tax id, id of its other form or ""]; the empty
+# list means "no tax". A row is removed to clear it. An empty item is not equal to another empty one in a unique
+# key, so the row of the books has its own partial unique index.
+tax_item = Table(
+    "tax_item", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), nullable=False),
+    Column("item_id", String(36), nullable=True),
+    Column("side", String(8), nullable=False),
+    Column("taxes", Text, nullable=False),
+    Column("set_on", Date, nullable=False),
+    ForeignKeyConstraint(["company_id"], ["company.id"], name="fk_tax_item_company"),
+    ForeignKeyConstraint(["company_id", "item_id"], ["item.company_id", "item.id"], name="fk_tax_item_item"),
+    UniqueConstraint("company_id", "id", name="uq_tax_item_company_id"),
+    UniqueConstraint("company_id", "item_id", "side", name="uq_tax_item_item_side"),
+    CheckConstraint("side in ('sale','purchase')", name="ck_tax_item_side"),
+    Index("uq_tax_item_books_side", "company_id", "side", unique=True, postgresql_where=text("item_id IS NULL")),
+)
+
 # Ownership is a mark on each table (plugin interface: not inferred from import order).
 tax_rate.info["owner"] = "tax"
 # a change writes only these: renames, closing a version, switching off or on
 tax_rate.info["runtime"] = Runtime(insert=True, update=("name", "end_date", "active"))
 tax_exempt_party.info["owner"] = "tax"
 tax_exempt_party.info["runtime"] = Runtime(insert=True, update=("exempt",))
+tax_item.info["owner"] = "tax"
+# a held tax changes by its list and its day; clearing it removes the row
+tax_item.info["runtime"] = Runtime(insert=True, update=("taxes", "set_on"), delete=True)

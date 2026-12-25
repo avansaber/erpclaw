@@ -4,8 +4,6 @@ from __future__ import annotations
 import calendar
 from datetime import date
 
-import pytest
-
 from erpclaw_core import masters
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.setup import books_start
@@ -168,14 +166,14 @@ def test_hand_supplier_position_refuses_the_bills_file(engine):
     assert batches(engine) == []
 
 
-def test_hand_position_after_an_invoices_file_refuses(engine):
+def test_hand_position_after_an_invoices_file_goes_in(engine):
+    """An invoice that the file left out has no way in by file after the sign-off, so the typed card takes it."""
     prepare(engine)
     hold_csv(engine, "owner", "inv.csv", INVOICES_CSV.encode())
     run(engine, INVOICES, _args(file="inv.csv"))
-    with pytest.raises(Refusal) as caught:
-        propose(engine, "record_opening_position",
-                {"customer_lines": [{"customer": "Hooli", "amount": "600.00"}]})
-    assert caught.value.code == "open_items_by_import"
+    card = propose(engine, "record_opening_position",
+                   {"customer_lines": [{"customer": "Hooli", "amount": "600.00"}]})
+    assert card.status == "card", card.text
 
 
 def test_signed_off_move_refuses_both_sides(engine):

@@ -21,7 +21,7 @@ and never refuses.
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 from typing import Annotated
@@ -85,6 +85,17 @@ class RefundPlan:
     refundable: Decimal       # the customer's unallocated credit over submitted payments
     method: str | None
     reference: str | None
+    # the parts that stand on an invoice: (payment as read, invoice as read, amount), the invoice owing it again
+    on_invoices: list[tuple[dict, dict, Decimal]] = field(default_factory=list)
+
+    def invoices_after(self, ctx: Ctx) -> list[tuple[dict, Decimal, str]]:
+        """Each invoice a part stands on, once: what it owes after the refund and its status then."""
+        out = []
+        for inv in {i["id"]: i for _, i, _ in self.on_invoices}.values():
+            back = sum((amt for _, i, amt in self.on_invoices if i["id"] == inv["id"]), Decimal(0))
+            owed = to_decimal(inv["outstanding"]) + back
+            out.append((inv, owed, s.invoice_status(ctx, inv, owed, "refund", kept=-back)))
+        return out
 
     def posting_lines(self) -> list:
         return [ledger.Line(self.receivable["id"], debit=self.amount, party_id=self.customer["id"]),
@@ -138,6 +149,63 @@ def repeat_words(repeat: Repeat) -> str:
             f"{repeat.payment}. Record this refund only if it is a second one.")
 
 
+def first_day(ctx: Ctx, day: date) -> date:
+    """The day itself when its period is open, else the first open day after it."""
+    from .recurring import posting_date
+
+    return posting_date(ctx, day) or day
+
+
+def refuse_before_payment(ctx: Ctx, when: date, payments: list[dict]) -> None:
+    """A refund is dated on the day of each payment it takes from, or later: before it, the list of open invoices
+    and the ledger of the days between would disagree. The refusal names the first day that works."""
+    if not payments:
+        return
+    late = max(payments, key=lambda p: (p["posting_date"], p["number"]))
+    if when >= late["posting_date"]:
+        return
+    first = first_day(ctx, late["posting_date"])
+    raise Refusal(f"{late['number']} came in on {late['posting_date']:%d %b %Y}. The first day for this refund is "
+                  f"{first:%d %b %Y}.", "refund_before_payment", field="date", payment=late["number"],
+                  payment_date=late["posting_date"].isoformat(),
+                  choices=[{"label": f"{first:%d %b %Y}", "ref": {"date": first.isoformat()}}])
+
+
+def money_back_plan(ctx: Ctx, inv: dict, money: Decimal, account: str | None, when: date) -> RefundPlan:
+    """The money of a credit note given back with it: it stands on the invoice of the note, from the payments that
+    stand on it, the newest first, each at most what it paid there. The payments themselves stay as they are."""
+    customer = dict(ctx.conn.execute(select(m.party).where(
+        m.party.c.company_id == ctx.company_id, m.party.c.id == inv["customer_id"])).mappings().one())
+    bank = s.bank_account(ctx, account)
+    receivable = ledger.account_by_number(ctx, RECEIVABLE)
+    ids = list(dict.fromkeys(a["payment_id"] for a in s.live_allocations(ctx, inv["id"])))
+    pays = sorted((dict(r) for r in ctx.conn.execute(select(t.payment).where(
+        t.payment.c.company_id == ctx.company_id, t.payment.c.id.in_(ids))).mappings()),
+        key=lambda p: (p["posting_date"], p["number"]), reverse=True) if ids else []
+    left, rows = money, []
+    for pay in pays:
+        take = min(left, s.paid_on(ctx, inv["id"], pay["id"]))
+        if take > 0:
+            rows.append((pay, inv, take))
+            left -= take
+    # A refund of a payment that bounced later stands on the invoice but on no standing payment: what the invoice
+    # has paid caps the money too, not only each payment's part.
+    paid = min(money - left, max(s.paid_on(ctx, inv["id"]), Decimal(0)))
+    if money > paid:
+        words = (f"{inv['number']} has {fmt(paid, ctx.currency)} {ctx.currency} paid on it that can go back, less "
+                 f"than the {fmt(money, ctx.currency)} {ctx.currency} this credit gives back.")
+        if s._standing_on(ctx, t.discount, "sales_discount", inv["id"]):
+            raise Refusal(f"{words} Undo the discount first.", "refund_exceeds_payment", next_action="reverse_discount")
+        if s._standing_on(ctx, t.writeoff, "sales_write_off", inv["id"]):
+            raise Refusal(f"{words} Undo the write-off first.", "refund_exceeds_payment",
+                          next_action="reverse_write_off")
+        raise Refusal(words, "refund_exceeds_payment")
+    refuse_before_payment(ctx, when, [pay for pay, _, _ in rows])
+    plan = RefundPlan(customer, money, when, bank, receivable, [], Decimal(0), None, inv["number"], on_invoices=rows)
+    ledger.check_post(ctx, when, VOUCHER, None, plan.posting_lines())
+    return plan
+
+
 def plan_refund(ctx: Ctx, said: str, amount, account: str | None, method: str | None,
                 reference: str | None, when: date) -> RefundPlan:
     """What refunding the customer writes: the customer exists, the amount is above zero and at most
@@ -178,6 +246,7 @@ def plan_refund(ctx: Ctx, said: str, amount, account: str | None, method: str | 
     if left != 0 or sum((a for _, a in allocations), Decimal("0")) != money:
         raise Refusal("The refunded amount must equal the consumed credit.", "refund_exceeds_credit",
                       field="amount")
+    refuse_before_payment(ctx, when, [pay for pay, _ in allocations])
     plan = RefundPlan(customer, money, when, bank, receivable, allocations, refundable, method, reference)
     # no card for a posting the books would refuse
     ledger.check_post(ctx, when, VOUCHER, None, plan.posting_lines())
@@ -206,6 +275,21 @@ def apply_refund(ctx: Ctx, plan: RefundPlan, operation_key: str | None = None) -
             unallocated=to_decimal(pay["unallocated"]) - take))
         if res.rowcount != 1:
             raise Refusal("That payment changed while the refund was being saved; nothing was saved.", "conflict")
+    # A part on an invoice leaves its payment as it is: the invoice owes the money again.
+    for pay, inv, take in plan.on_invoices:
+        ctx.conn.execute(t.refund_allocation.insert().values(
+            id=new_id(), company_id=ctx.company_id, refund_id=rid, payment_id=pay["id"],
+            currency=ctx.currency, amount=take, invoice_id=inv["id"]))
+    for inv in {i["id"]: i for _, i, _ in plan.on_invoices}.values():
+        back = sum((amt for _, i, amt in plan.on_invoices if i["id"] == inv["id"]), Decimal(0))
+        owed = to_decimal(inv["outstanding"]) + back
+        res = ctx.conn.execute(t.invoice.update().where(
+            t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],
+            t.invoice.c.functional_outstanding == inv["functional_outstanding"]).values(
+            outstanding=owed, functional_outstanding=to_decimal(inv["functional_outstanding"]) + back,
+            status=s.invoice_status(ctx, inv, owed, "refund")))
+        if res.rowcount != 1:
+            raise Refusal("That invoice changed while the refund was being saved; nothing was saved.", "conflict")
     audit(ctx, "refund_customer", "sales_refund", rid,
           detail={"number": number, "amount": str(plan.amount)})
     return {"id": rid, "number": number}

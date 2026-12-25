@@ -15,7 +15,7 @@ from decimal import Decimal
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import dimensions, ledger, payables
+from erpclaw_core import dimensions, ledger, number_lookup, payables
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
@@ -63,42 +63,41 @@ class SubmitBillInput(ContractInput):
 
 
 def _bill_labels(ctx: Ctx, bills: list[dict]) -> tuple[list[str], list[dict]]:
-    """Each bill as a choice labels it: its number, supplier and total."""
+    """Each bill as a choice labels it: its number, with the old number when it has one, supplier and total."""
     names = dict(ctx.conn.execute(select(m.party.c.id, m.party.c.name).where(
         m.party.c.company_id == ctx.company_id)).all())
     labels = []
     for bill in bills:
         currency = bill.get("currency") or ctx.currency
         supplier = names.get(bill["supplier_id"], bill["supplier_id"])
-        labels.append(f"{bill['number']} ({supplier}, {fmt(bill['total'], currency)} {currency})")
+        old = f"old {bill['old_number']}, " if bill.get("old_number") else ""
+        labels.append(f"{bill['number']} ({old}{supplier}, {fmt(bill['total'], currency)} {currency})")
     return labels, [{"label": lb, "ref": bill["number"]} for lb, bill in zip(labels, bills)]
 
 
 def find_bill(ctx: Ctx, said: str, states: tuple[str, ...]) -> dict:
-    """The bill the owner named: exact (case-insensitive) or the trailing-digits short form. The action decides
-    which states fit (`states`): submit and delete offer drafts, cancel offers submitted. An exact number, and a
-    short number fitting one bill, return that bill whatever its state, so the caller can say why it does not
-    fit. A short number fitting two or more bills, and a number fitting nothing, come back with choices from
-    those states only: the fitting bills of those states, else the newest of those states by date, at most 10.
-    When none of those states exists, there are no choices and the text names the state."""
-    s = said.strip().upper()
+    """The bill the owner named: by its number (case-insensitive), else by its old number (the number it had in
+    earlier books), else by the last digits of either. The action decides which states fit (`states`): submit and
+    delete offer drafts, cancel offers submitted. An exact number, and an old number or last digits fitting one
+    bill, return that bill whatever its state, so the caller can say why it does not fit. An old number or last
+    digits fitting two or more bills, and a number fitting nothing, come back with choices from those states only:
+    the fitting bills of those states, else the newest of those states by date, at most 10. When none of those
+    states exists, there are no choices and the text names the state."""
     rows = [dict(r) for r in ctx.conn.execute(select(t.purchase_bill).where(
         t.purchase_bill.c.company_id == ctx.company_id)).mappings()]
-    exact = [r for r in rows if r["number"].upper() == s]
-    if exact:
-        return exact[0]
-    tail = [r for r in rows if s.isdigit() and r["number"].endswith(f"-{int(s):05d}")]
-    if len(tail) == 1:
-        return tail[0]
-    if len(tail) >= 2:
-        fitting_all = sorted([r for r in tail if r["status"] in states],
+    step, found = number_lookup.fitting(rows, said)
+    if len(found) == 1:
+        return found[0]
+    if len(found) >= 2:
+        fitting_all = sorted([r for r in found if r["status"] in states],
                              key=lambda r: (r["bill_date"], r["number"]), reverse=True)
         if len(fitting_all) == 1:
             return fitting_all[0]
         if len(fitting_all) >= 2:
             fitting = fitting_all[:10]
             labels, choices = _bill_labels(ctx, fitting)
-            raise Refusal(f"More than one bill ends in '{said}': {'; '.join(labels)}. Which one?",
+            what = "has the old number" if step == "old" else "ends in"
+            raise Refusal(f"More than one bill {what} '{said}': {'; '.join(labels)}. Which one?",
                           "bill_unknown", options=labels, field="bill", choices=choices)
     wanted = [r for r in rows if r["status"] in states]
     if not wanted:
@@ -142,6 +141,11 @@ def _stored_taxes(ctx: Ctx, bill_id: str) -> tuple[list[dict], list[str]]:
         if card:
             lines = json.loads(card)["lines"]
             if ["Tax", bills.NO_TAX_NOTICE] in lines or ["Tax", bills.NO_LINE_TAX] in lines:
+                return [], []
+            # a card whose tax rows all came to 0.00 holds no tax that is lost either
+            nothing = fmt(Decimal(0), ctx.currency)
+            shown = [row[1] for row in lines if row[0] == "Tax"]
+            if shown and all(text.endswith((f"= {nothing}", f"= {nothing} {ctx.currency}")) for text in shown):
                 return [], []
         raise Refusal("Ask the books owner to run erpclaw-books-update to restore the tax app, "
                       "then try again to check this bill's saved taxes.", "plugin_not_installed") from None

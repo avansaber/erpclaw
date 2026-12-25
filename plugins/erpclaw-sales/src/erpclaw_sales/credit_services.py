@@ -6,7 +6,8 @@ owner's own `create_credit_note` plan and commit, so a credit through the servic
 same tax taken off, the same stock coming back at the same cost and the same refusals as the tool's. The input
 is the tool's, with each item named by its id: the invoice by number, what comes back (item, quantity, and the
 line, lot and serial when the caller names them) or everything, an optional date, and the caller's operation
-key. A caller can also name the invoice payment to refund for the credit's taxed total.
+key. A caller can also name the invoice payment to refund for the credit's taxed total: the money goes back on
+the invoice of the note, from what that payment paid there, and the payment itself stays as it is.
 
 The key is the caller's, one per credit in the company's books. A credit sent again under a key that already
 made a note answers that note and posts nothing more. A caller whose credited lines came from stock declares
@@ -46,12 +47,29 @@ _KEYS = uuid.uuid5(uuid.NAMESPACE_URL, "erpclaw:sales:make_credit_note")
 
 class CreditItemIn(ServiceModel):
     """One thing that comes back: the item by its id and how many, and the invoice line, the lot and the serial
-    when the caller names them."""
-    item_id: str
-    quantity: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    when the caller names them. A line with no item is named by its number (`line`) or its exact `text`, and
+    goes back by `amount` as on the invoice line, or all that is left of it when no amount is sent."""
+    item_id: str | None = None
+    quantity: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=4)
     line: int | None = Field(default=None, ge=1, le=99)
     lot: str | None = Field(default=None, max_length=140)
     serial: str | None = Field(default=None, max_length=140)
+    text: str | None = Field(default=None, max_length=300)
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=18, decimal_places=4)
+
+    @model_validator(mode="after")
+    def _by_quantity_or_by_amount(self):
+        if self.item_id:
+            if self.quantity is None:
+                raise ValueError("an item that comes back needs a quantity")
+            if self.text or self.amount is not None:
+                raise ValueError("text and amount are for a line with no item; an item comes back by quantity")
+        else:
+            if self.line is None and not self.text:
+                raise ValueError("a line with no item is named by its number or by its exact text")
+            if self.quantity is not None or self.lot or self.serial:
+                raise ValueError("a line with no item goes back by amount, with no quantity, lot or serial")
+        return self
 
 
 class RefundPart(ServiceModel):
@@ -131,7 +149,8 @@ def _tool_input(ctx: Ctx, inp: MakeCreditNoteIn) -> cn.CreateCreditNote:
     """The tool's own input for the same credit: each item by its stored name."""
     items = None if inp.everything else [
         cn.CreditItem(item=_item_name(ctx, n, li.item_id), quantity=li.quantity, line=li.line, lot=li.lot,
-                      serial=li.serial)
+                      serial=li.serial) if li.item_id else
+        cn.CreditItem(line=li.line, text=li.text, amount=li.amount)
         for n, li in enumerate(inp.items or [])]
     return cn.CreateCreditNote(invoice=inp.invoice, items=items, everything=inp.everything, date=inp.date)
 
@@ -199,25 +218,24 @@ def _combined(ctx, inp, tool):
     # Price the quantities at their original rates and taxes before planning the repayment.
     priced = cn._credit_plan(ctx, tool, refunding=to_decimal(inv["total"]))
     try:
+        # the money of a credit note stands on the invoice of the note, never on the payment's money ahead
         refund = payments._refund_plan(ctx, payments.CustomerRefundIn(
-            **inp.refund.model_dump(), date=priced.when, amount={"value": str(priced.total), "currency": ctx.currency}))
+            **inp.refund.model_dump(), date=priced.when, amount={"value": str(priced.total), "currency": ctx.currency}),
+            note_invoice=inv)
     except Refusal as exc:
         if exc.code == "refund_exceeds_payment":
-            available = to_decimal(pay["amount"]) - payments._earlier_refunds(ctx, pay["id"])
-            exc.data.update(amount=str(priced.total), available=str(available))
+            available = min(to_decimal(pay["amount"]) - payments._earlier_refunds(ctx, pay["id"]),
+                            s.paid_on(ctx, inv["id"], pay["id"]), max(s.paid_on(ctx, inv["id"]), Decimal(0)))
+            exc.data.update(amount=str(priced.total), available=str(quantize(available, ctx.currency)))
         raise
-    effect = Decimal(0)
-    if refund.reversal:
-        effect = sum(share for _, share in refund.reversal.invoices)
-        if refund.rest_plan:
-            effect -= sum(share for _, share in refund.rest_plan.allocations)
+    # the refund itself is its effect on the invoice: it owes that money again before the note takes it off
+    effect = sum((take for _, _, take in refund.credit.on_invoices), Decimal(0))
     plan = cn._credit_plan(ctx, tool, refunding=effect)
-    refund_lines = refund.credit.posting_lines() if refund.credit else payments._reversal_lines(refund)
-    legs = [*refund_lines, *_posting(ctx, plan)]
+    legs = [*refund.credit.posting_lines(), *_posting(ctx, plan)]
     reads = [*_read_set(ctx, plan), *payments._refund_read_set(ctx, refund),
              *(("sales_payment_allocation", row["id"]) for row in allocations),
              *(("sales_payment", row["payment_id"]) for row in allocations),
-             *(("account", ln.account_id) for ln in legs), *(("item", cl.item["id"]) for cl in plan.lines)]
+             *(("account", ln.account_id) for ln in legs), *(("item", cl.item["id"]) for cl in plan.lines if cl.item)]
     for allocation in ctx.conn.execute(select(t.refund_allocation).where(
             t.refund_allocation.c.company_id == ctx.company_id, t.refund_allocation.c.payment_id == pay["id"])).mappings():
         reads.extend([(t.refund_allocation.name, allocation["id"]), (t.refund.name, allocation["refund_id"])])
@@ -227,15 +245,15 @@ def _combined(ctx, inp, tool):
         reads.extend([("sales_credit_note", note_id), ("sales_credit_note_line", line_id)])
     rows = [dict(label=k, value=v) for k, v in cn.credit_card(ctx, tool, plan, refunding=True).card.lines
             if "no payment or refund is recorded" not in v]
-    rows.append(dict(label="Refund", value=f"{refund.amount} {ctx.currency} from {pay['number']}"))
-    if refund.rest_plan:
-        rows.append(dict(label="Replacement payment", value=f"{refund.rest_plan.amount} {ctx.currency}"))
+    rows.append(dict(label="Refund", value=f"{refund.amount} {ctx.currency} from {pay['number']}, on {inv['number']}"))
     bound_rows = [[str(name), identifier] for name, identifier in sorted(set(map(tuple, reads)))]
     answer = dict(credit_note_id=None, number=None, invoice=inv["number"], total=str(plan.total),
                   outstanding=str(plan.outstanding), posting_date=plan.when.isoformat(), lines=mi.output_lines(ctx, legs),
                   read_set=bound_rows, card_rows=rows,
-                  returned=[dict(item=cl.item["name"], unit=cl.item["unit"], quantity=fmt_qty(cl.qty),
-                                 rate=fmt_rate(cl.invoice_line["rate"], ctx.currency).replace(",", ""),
+                  returned=[dict(item=cl.label, unit=cl.item["unit"] if cl.item else "unit",
+                                 quantity=fmt_qty(cl.qty),
+                                 rate=fmt_rate(cl.invoice_line["rate"] if cl.item else cl.amount,
+                                               ctx.currency).replace(",", ""),
                                  amount=format(quantize(cl.amount, ctx.currency), "f")) for cl in plan.lines])
     return refund, answer
 
@@ -274,13 +292,11 @@ def make_credit_note(ctx: Ctx, inp: MakeCreditNoteIn) -> dict:
         fresh = cn._credit_plan(ctx, tool)
         if fresh.total != refund.amount or fresh.outstanding != Decimal(answer["outstanding"]):
             raise Refusal("The invoice changed. Review the return again.", "conflict")
-        if fresh.outstanding == 0 and fresh.paid > 0:
-            fresh.status = "paid"
         cn.write_credit_plan(ctx, fresh, key)
         note = ctx.conn.execute(select(t.credit_note.c.id, t.credit_note.c.number).where(
             t.credit_note.c.company_id == ctx.company_id, t.credit_note.c.operation_key == key)).one()
         answer.update(credit_note_id=note.id, number=note.number)
-        answer.update({k: applied[k] for k in ("refund_number", "reversed", "new_payment") if k in applied})
+        answer.update(refund_number=applied["refund_number"])
         audit(ctx, "credit_with_refund", "sales_credit_note", note.id, detail=answer)
         return answer
     plan = cn._credit_plan(ctx, tool)

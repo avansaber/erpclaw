@@ -1,13 +1,14 @@
-"""Reverse a landed cost: take its on-hand share back out of stock and give it back to freight.
+"""Reverse a landed cost: the exact mirror of its value entries and of its posting.
 
-The reversal takes back exactly the share each line put into stock when the landed cost was added, never a
-share worked out again from today's quantities, and gives it back to the bill's expense account the landed
-cost stored. It does so only while every unit the landed cost valued is still on hand and still carries the
-share: a receipt line holding fewer units than it held then is refused, and so is stock whose cost pool an
-issue drew on after the landed cost (under moving average any issue of the item in the warehouse; under FIFO
-an issue that took from the receipt's own layer group). The landed cost and its lines stay as they are; a
-reversal row marks it reversed, the stock gets one mirror for each value entry, and its posting is reversed.
-A reversed landed cost frees its receipt lines for a corrected one, and frees its bill.
+The reversal takes back exactly what the landed cost put into stock at each place, and what it put into cost
+of goods, never a share worked out again from today's quantities, and gives it back to the bill's expense
+account the landed cost stored. It does so only while its goods are still there: no issue drew on a place it
+valued after it (under moving average any issue of the item in that warehouse; under FIFO a take from the cost
+group it valued). A document that was cancelled since counts as nothing, and goods that left before the landed
+cost never stand in the way: their share is in cost of goods, and the mirror takes it out there. The refusal
+names the document that took the goods, and says to cancel it first only when that works now. The landed cost
+and its lines stay as they are; a reversal row marks it reversed, the stock gets one mirror for each value
+entry, and its posting is reversed. A reversed landed cost frees its bill.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from erpclaw_core.outcomes import committed_result
 
 from . import service as s
 from . import tables as t
+from .landed_cost import _sold_share_in_freight
 from .traces import document_numbers
 
 NAME = "reverse_landed_cost"
@@ -56,7 +58,7 @@ class LineBack:
     entry: dict
     stored_qty: Decimal
     on_hand_share: Decimal
-    now_qty: Decimal = ZERO
+    sold_share: Decimal = ZERO
 
 
 @dataclass
@@ -106,26 +108,73 @@ def _value_entries(ctx: Ctx, landed_id: str) -> list[dict]:
         e.c.direction == "adj", e.c.reverses_entry_id.is_(None)).order_by(e.c.line_no)).mappings()]
 
 
-def _check_pool(ctx: Ctx, landed: dict, value: dict, method: str, item: dict, warehouse: dict) -> None:
-    """Refuse when an issue after the value entry drew on the stock it valued: under moving average any issue
-    of the pair, under FIFO a take from the receipt's own layer group."""
+def _standing(ctx: Ctx, rows: list[dict]) -> list[dict]:
+    """The rows that still stand: neither a mirror nor mirrored by one."""
+    e = t.entry
+    ids = [r["id"] for r in rows]
+    mirrored = set(ctx.conn.execute(select(e.c.reverses_entry_id).where(
+        e.c.reverses_entry_id.in_(ids))).scalars()) if ids else set()
+    return [r for r in rows if r["reverses_entry_id"] is None and r["id"] not in mirrored]
+
+
+def _taken_after(ctx: Ctx, value: dict, method: str) -> list[tuple[dict, Decimal]]:
+    """The standing outgoing entries after the value entry that drew on the stock it valued, oldest first, with
+    the quantity each took from it: under moving average any issue of the pair, under FIFO a take from the cost
+    group of the entry it valued."""
     e = t.entry
     if method == "fifo":
         group = ctx.conn.execute(select(t.layer.c.group_id).where(
             t.layer.c.entry_id == value["against_entry_id"])).scalar_one()
-        moved = ctx.conn.execute(select(t.take.c.id).join(e, e.c.id == t.take.c.entry_id).where(
+        rows = [dict(r) for r in ctx.conn.execute(select(e, t.take.c.qty.label("taken")).join(
+            t.take, t.take.c.entry_id == e.c.id).where(
             t.take.c.company_id == ctx.company_id, t.take.c.group_id == group, t.take.c.kind == "take",
-            e.c.seq > value["seq"])).first()
+            e.c.seq > value["seq"]).order_by(e.c.seq)).mappings()]
     else:
-        moved = ctx.conn.execute(select(e.c.id).where(
+        rows = [dict(r) for r in ctx.conn.execute(select(e, e.c.qty.label("taken")).where(
             e.c.company_id == ctx.company_id, e.c.item_id == value["item_id"],
-            e.c.warehouse_id == value["warehouse_id"], e.c.direction == "out", e.c.seq > value["seq"])).first()
-    if moved is not None:
-        number = landed["number"]
-        raise Refusal(f"{item['name']} in {warehouse['name']} was issued after {number} from the stock it valued, "
-                      f"so part of its share is in cost of goods sold. {number} cannot be reversed.",
-                      "landed_cost_stock_moved", landed_cost=number, item=item["name"],
-                      warehouse=warehouse["name"])
+            e.c.warehouse_id == value["warehouse_id"], e.c.direction == "out",
+            e.c.seq > value["seq"]).order_by(e.c.seq)).mappings()]
+    return [(r, r["taken"]) for r in _standing(ctx, rows)]
+
+
+def _has_undo(ctx: Ctx, entry: dict, when: dt.date) -> bool:
+    """Whether the document of the entry can be cancelled now, as stock sees it: not a return to the supplier, not
+    a build or a take-apart (goods out and other goods in, one voucher), and its stock mirror plans without a
+    refusal."""
+    e = t.entry
+    if entry["direction"] == "out" and entry["against_entry_id"] is not None:
+        return False
+    rows = [dict(r) for r in ctx.conn.execute(select(e.c.item_id, e.c.direction).where(
+        e.c.company_id == ctx.company_id, e.c.voucher_type == entry["voucher_type"],
+        e.c.voucher_id == entry["voucher_id"], e.c.reverses_entry_id.is_(None))).mappings()]
+    outs = {r["item_id"] for r in rows if r["direction"] == "out"}
+    ins = {r["item_id"] for r in rows if r["direction"] == "in"}
+    if outs and ins and ins - outs:
+        return False
+    try:
+        s._reverse_moves(ctx, entry["voucher_type"], entry["voucher_id"], when, lock=False)
+    except Refusal:
+        return False
+    return True
+
+
+def _check_pool(ctx: Ctx, landed: dict, value: dict, method: str, when: dt.date) -> None:
+    """Refuse when a standing issue after the value entry drew on the stock it valued, naming the document."""
+    taken = _taken_after(ctx, value, method)
+    if not taken:
+        return
+    first = taken[0][0]
+    pair = (first["voucher_type"], first["voucher_id"])
+    qty = sum((part for r, part in taken if (r["voucher_type"], r["voucher_id"]) == pair), ZERO)
+    document = document_numbers(ctx, [pair])[pair]
+    number = landed["number"]
+    text = (f"{number} can only be undone while its goods are still there. {document} took {fmt_qty(qty)} "
+            f"of them after it.")
+    way = _has_undo(ctx, first, when)
+    if way:
+        text += f" Cancel {document} first."
+    raise Refusal(text, "landed_cost_stock_moved", landed_cost=number, document=document, qty=fmt_qty(qty),
+                  **({"points_to": f"cancel {document}"} if way else {}))
 
 
 def plan_reversal(ctx: Ctx, inp: ReverseLandedCost) -> ReversalPlan:
@@ -154,20 +203,14 @@ def plan_reversal(ctx: Ctx, inp: ReverseLandedCost) -> ReversalPlan:
         t.entry.c.company_id == ctx.company_id,
         t.entry.c.id.in_([r["receipt_entry_id"] for r in rows]))).mappings()}
     numbers = document_numbers(ctx, [(x["voucher_type"], x["voucher_id"]) for x in entries.values()])
-    held = s.receipts_on_hand(ctx, list(entries))
+    sold_back = number not in _sold_share_in_freight(ctx)
     lines = []
     for row in rows:
         entry = entries[row["receipt_entry_id"]]
         lines.append(LineBack(numbers[(entry["voucher_type"], entry["voucher_id"])], entry["line_no"],
                               s.company_item(ctx, entry["item_id"]), s.warehouse(ctx, entry["warehouse_id"]),
-                              entry, row["on_hand_qty"], row["on_hand_share"], held[entry["id"]]))
-    for line in lines:
-        if line.on_hand_share > 0 and line.now_qty < line.stored_qty:
-            raise Refusal(f"{line.receipt} line {line.ordinal} holds {fmt_qty(line.now_qty)} on hand, fewer than the "
-                          f"{fmt_qty(line.stored_qty)} {number} valued: the part sold since carried its share into "
-                          f"cost of goods sold. {number} cannot be reversed.", "landed_cost_units_gone",
-                          landed_cost=number, receipt=line.receipt, line=line.ordinal,
-                          on_hand=fmt_qty(line.now_qty), valued=fmt_qty(line.stored_qty))
+                              entry, row["on_hand_qty"], row["on_hand_share"],
+                              row["sold_share"] if sold_back else ZERO))
     values = _value_entries(ctx, landed["id"])
     methods = {}
     read: set[tuple[str, str]] = {("company", ctx.company_id), ("fiscal_year", period["fiscal_year_id"]),
@@ -178,7 +221,7 @@ def plan_reversal(ctx: Ctx, inp: ReverseLandedCost) -> ReversalPlan:
         item, wh = s.company_item(ctx, value["item_id"]), s.warehouse(ctx, value["warehouse_id"])
         stock_row = s.stock_item(ctx, value["item_id"])
         methods[value["item_id"]] = stock_row["method"]
-        _check_pool(ctx, landed, value, stock_row["method"], item, wh)
+        _check_pool(ctx, landed, value, stock_row["method"], when)
         heads = s.stock_heads(ctx, value["item_id"], value["warehouse_id"])
         s.check_date(ctx, when, heads[0] if heads else None)
         if heads:
@@ -189,7 +232,7 @@ def plan_reversal(ctx: Ctx, inp: ReverseLandedCost) -> ReversalPlan:
                 t.layer.c.entry_id == value["against_entry_id"])).scalar_one()
             read |= {("stock_layer_take", key) for key in ctx.conn.execute(select(t.take.c.id).where(
                 t.take.c.company_id == ctx.company_id, t.take.c.group_id == group)).scalars()}
-    total = sum((line.on_hand_share for line in lines), ZERO)
+    total = sum((line.on_hand_share + line.sold_share for line in lines), ZERO)
     accounts: dict[str, dict] = {}
     if posting is not None:
         read.add(("posting", posting))
@@ -219,10 +262,11 @@ def preview_reversal(ctx: Ctx, inp: ReverseLandedCost) -> Preview:
     sh.line("Reversal date", f"{plan.when.day} {plan.when:%b %Y}")
     sh.line("Bill", plan.landed["bill_number"])
     for line in plan.lines:
-        stored, held = sh.quantity(fmt_qty(line.stored_qty)), sh.quantity(fmt_qty(line.now_qty))
-        back = sh.amount(line.on_hand_share)
-        sh.line(f"{line.item['name']} ({line.receipt} line {line.ordinal})",
-                f"{stored} on hand when added, {held} on hand now; {back} back to freight")
+        stored, from_stock = sh.quantity(fmt_qty(line.stored_qty)), sh.amount(line.on_hand_share)
+        said = f"{stored} on hand when added; {from_stock} back from stock"
+        if line.sold_share:
+            said += f", {sh.amount(line.sold_share)} back from cost of goods"
+        sh.line(f"{line.item['name']} ({line.receipt} line {line.ordinal})", said)
     sh.line("Back to freight", f"{sh.amount(plan.total)} {ctx.currency}")
     if not plan.mirror:
         sh.book(NOTHING_POSTS)
@@ -249,6 +293,16 @@ def reversal_read_set(ctx: Ctx, inp: ReverseLandedCost) -> list[tuple[str, str]]
     return plan_reversal(ctx, inp).read_set
 
 
+def _other_net(ctx: Ctx, plan: ReversalPlan) -> dict[str, Decimal]:
+    """The mirror's net on the accounts that are not the stock lines of the value entries: the cost of goods part
+    and the freight account, so the reversal's posting must carry exactly those too."""
+    if plan.posting_id is None:
+        return {}
+    stock = {s.warehouse(ctx, value["warehouse_id"])["account_id"] for value in _value_entries(ctx, plan.landed["id"])}
+    return {account: -value for account, value in s._posting_net(ctx, plan.posting_id).items()
+            if account not in stock and value != 0}
+
+
 def commit_reversal(ctx: Ctx, inp: ReverseLandedCost, key: str) -> Result:
     s.authorize(ctx, None, NAME)
     plan = plan_reversal(ctx, inp)
@@ -256,15 +310,18 @@ def commit_reversal(ctx: Ctx, inp: ReverseLandedCost, key: str) -> Result:
     ctx.conn.execute(t.landed_cost_reversal.insert().values(
         id=new_id(), company_id=ctx.company_id, landed_cost_id=landed["id"], posting_date=plan.when,
         operation_key=key, created_by=ctx.actor, created_at=now()))
+    other = _other_net(ctx, plan)
     if _value_entries(ctx, landed["id"]):
-        s.take_back_value(ctx, VOUCHER, landed["id"], plan.when)
+        s.take_back_value(ctx, VOUCHER, landed["id"], plan.when, other_net=other)
+    elif plan.posting_id is not None:
+        s.contribute(ctx, ("reversal", VOUCHER, landed["id"], REVERSAL, landed["id"]), other)
     if plan.posting_id is not None:
         ledger.reverse(ctx, plan.posting_id, plan.when)
     sh = Shown(ctx.currency)
     number = landed["number"]
     back = sh.amount(plan.total, "back_to_freight", number)
     if plan.mirror:
-        text = f"Reversed {number}: {back} {ctx.currency} goes back from stock to freight."
+        text = f"Reversed {number}: {back} {ctx.currency} goes back to freight."
     else:
         text = f"Reversed {number}. {NOTHING_POSTS}"
     return Result(text, {"voucher_type": REVERSAL, "voucher_id": landed["id"], "number": number,
@@ -273,8 +330,8 @@ def commit_reversal(ctx: Ctx, inp: ReverseLandedCost, key: str) -> Result:
 
 REVERSE_LANDED_COST = WriteContract(
     NAME, "stock", "write",
-    "Reverse a landed cost: its on-hand share goes back from stock to the freight expense account, while "
-    "the goods it valued are still on hand. Its receipt lines and its bill are then free again.",
+    "Reverse a landed cost while its goods are still there: what it put into stock and into cost of goods goes "
+    "back to the freight expense account. Its bill is then free again.",
     ReverseLandedCost, preview=preview_reversal, commit=commit_reversal,
     find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract=NAME),
     read_set=reversal_read_set, planned=None, amounts=("back_to_freight",), moves_money=True, policy_class="ask")

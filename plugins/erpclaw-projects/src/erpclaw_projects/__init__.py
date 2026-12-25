@@ -15,7 +15,7 @@ MANIFEST = Manifest(
     calls=[], slots={}, voucher_types=[], capabilities=Capabilities(network=[], files=[]), metrics=[],
     plugin_contract="plugin/6", tier="optional", series=["PRJ", "TE", "PB"], planned_areas=["planned.projects"],
     uses=["core.preview_dimension_value?", "core.make_dimension_value?", "sales.preview_make_invoice?",
-          "sales.make_invoice?", "sales.invoice_state?", "reports.account_sums?"],
+          "sales.make_invoice?", "sales.invoice_state?", "sales.untagged_invoices?", "reports.account_sums?"],
     approval_amounts=["bill_project_time"], reports=[JOB_COST.name],
     areas=[AreaDecl(key="projects", words="projects, tasks, time, billing of time and job cost", place=190)],
     tool_areas={

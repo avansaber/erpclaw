@@ -52,6 +52,7 @@ SERVICE_MONEY = {
     "issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "preview_return": ("cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "return_in": ("cost", "ledger_lines[].debit", "ledger_lines[].credit"),
+    "returnable": (),
     "preview_reverse": ("mirror_entries[].value", "mirror_entries[].value_after", "contribution[].net"),
     "reverse_movements": ("contribution[].net",),
     "list_warehouses": (),
@@ -148,7 +149,7 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name for c in PLUGIN.contracts} == set(CONTRACTS)
     assert MANIFEST.contracts == {c.name: c.effect for c in PLUGIN.contracts}
     assert SETUP_SERVICES == {name for name, fields in SERVICE_MONEY.items() if not fields} - {
-        "stock_items", "entry_marks", "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
+        "stock_items", "entry_marks", "returnable", "choose_warehouse", "write_position_stock", "voucher_numbers", "count_sheet_model",
         "move_note_model", "due_work", "free_quantity", "open_reservations", "receipt_warehouse", "receipt_of_voucher",
         "stock_outflow", "resolve_barcode",
         "item_barcodes",
@@ -184,13 +185,14 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in defaults} == {"set_default_bin": False}
     traces = {"trace_lot": ("in", "out"), "get_serial": ("in", "out")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in traces} == traces
-    views = {"list_stock": ("on_hand", "reserved", "available", "value"), "stock_vs_books": ("ledger", "stock_value", "gap")}
+    views = {"list_stock": ("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value"),
+             "stock_vs_books": ("ledger", "stock_value", "gap")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in views} == views
     reservations = {"reserve_stock": (), "release_reservation": ()}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in reservations} == reservations
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in reservations} == {
         "reserve_stock": False, "release_reservation": False}
-    landed = {"add_landed_cost": ("charge", "to_stock", "stays_in_freight"),
+    landed = {"add_landed_cost": ("charge", "to_stock", "to_cost_of_goods"),
               "list_landed_costs": ("share", "on_hand_share", "sold_share"),
               "reverse_landed_cost": ("back_to_freight",)}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in landed} == landed

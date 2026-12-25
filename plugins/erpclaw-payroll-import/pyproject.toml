@@ -1,6 +1,6 @@
 [project]
 name = "erpclaw-payroll-import"
-version = "0.0.2"
+version = "0.0.3"
 description = "ERPClaw Payroll import app: a payroll provider's pay runs and their account map"
 license = "GPL-3.0-only"
 requires-python = ">=3.12,<3.13"

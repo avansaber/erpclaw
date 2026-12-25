@@ -4,7 +4,7 @@ A credit note of a serial item names the serial on its card, with the cost of
 taking that unit back into stock. The approval takes back that same unit: the
 serial is on hand again, and the posting carries the stock legs with the
 credit. A taxed credit of a lot item takes the goods back into the lot the
-sale took, and crediting everything on a serial line asks for the serial.
+sale took, and crediting everything on a serial line takes its one serial back.
 """
 from __future__ import annotations
 
@@ -164,12 +164,17 @@ def test_a_taxed_credit_note_takes_back_into_the_lot_the_sale_took(trace_books):
                                ("in", "CN-2026-00001 in", "10")]
 
 
-def test_everything_on_a_serial_line_asks_for_the_serial(trace_books):
+def test_everything_on_a_serial_line_comes_back_with_its_one_serial(trace_books):
     eng, owner = trace_books
     _pumps(eng, owner)
     _add_tax(eng, owner)
     sold = _sold_one_pump(eng, owner, "250.00")
-    out = door.act(eng, "create_credit_note", {"invoice": sold["data"]["number"], "everything": True}, owner)
-    assert out["kind"] == "refusal" and out["code"] == "serial_required", out
-    assert out["text"] == "Pump is tracked by serial number: give the serial of each unit."
-    assert out["choices"] == [{"label": "Serial B-1"}]
+    inv = sold["data"]["number"]
+    card = _card(eng, owner, "create_credit_note", {"invoice": inv, "everything": True})
+    rows = {row["label"]: row["value"] for row in card["rows"]}
+    assert rows["Back into stock"] == f"1 into Main Warehouse against {inv} at 180.00"
+    assert rows["Serial B-1"] == "1 each, serial B-1"
+    posted = _posted(eng, owner, card)
+    assert posted["data"]["total"] == "275.00"
+    back = serial(eng, owner, serial="B-1")
+    assert back["data"]["status"] == "on_hand", back

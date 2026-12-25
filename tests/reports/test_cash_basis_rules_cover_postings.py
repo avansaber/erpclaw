@@ -6,7 +6,7 @@ type adds its rule (and its reversal's) here, or this test fails.
 from __future__ import annotations
 
 from erpclaw_core.plugins import REGISTRY, load_plugins
-from erpclaw_reports.cash_basis import CASH_RULES, DATED, NO_PAY_RUN, NOTHING, SHARE
+from erpclaw_reports.cash_basis import CASH_RULES, DATED, NOTHING, SHARE, WAGES
 
 
 def _declared() -> set[str]:
@@ -23,8 +23,8 @@ def test_every_declared_posting_type_has_a_cash_rule():
     assert missing == []
     whole = declared | {f"{vt}:reversal" for vt in declared}
     assert sorted(rule for rule in CASH_RULES if rule not in whole) == []
-    assert set(CASH_RULES.values()) <= {SHARE, DATED, NOTHING, NO_PAY_RUN}
-    assert sorted(vt for vt, rule in CASH_RULES.items() if rule == NO_PAY_RUN) == [
+    assert set(CASH_RULES.values()) <= {SHARE, DATED, NOTHING, WAGES}
+    assert sorted(vt for vt, rule in CASH_RULES.items() if rule == WAGES) == [
         "payroll_run", "payroll_run:reversal"]
 
 

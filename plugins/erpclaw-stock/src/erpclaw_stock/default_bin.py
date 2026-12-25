@@ -84,7 +84,7 @@ def _plan(ctx: Ctx, inp: SetDefaultBin) -> DefaultPlan:
         raise Refusal(say("service_item_not_stock", name=item["name"]), "item_not_stock", field="item")
     stock = s.stock_item(ctx, item["id"])
     try:
-        warehouse = masters.match(s.warehouses(ctx), inp.warehouse, "warehouse")
+        warehouse = masters.match_noted(ctx, s.warehouses(ctx), inp.warehouse, "warehouse")
     except Refusal as error:
         error.data["field"] = "warehouse"
         raise

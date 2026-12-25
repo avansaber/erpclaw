@@ -200,7 +200,8 @@ def test_no_open_order_is_refused_with_the_named_sentence(books):
         bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
     assert exc.value.code == "goods_line_no_order"
     assert exc.value.message == (f"{ITEM} is on no open order of Harbor Metals. "
-                                 "Name the order, or record the receipt first.")
+                                 "Name the order. If the goods came with a delivery and no order, send goods_received "
+                                 "with that delivery's number, and give the bill's lines as an account and an amount.")
 
 
 def test_named_order_paths(books):

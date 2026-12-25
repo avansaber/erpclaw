@@ -248,7 +248,11 @@ def test_no_tool_reopens_a_quote_and_the_service_runs_only_in_a_commit(books, mo
     eng, owner = books
     _quote(eng, owner, monkeypatch)
     first = _convert(eng, owner, monkeypatch)
-    assert not [name for name in REGISTRY.contracts if "reopen" in name]
+    # no contract of the sales apps (sales, sales documents, quotes), and none that names a quote or an
+    # estimate, reopens one; a reopening of another record (a bank statement) is not this rule
+    assert not [c.name for c in REGISTRY.contracts.values()
+                if "reopen" in c.name
+                and (str(c.plugin).startswith("sales") or "estimate" in c.name or "quote" in c.name)]
     inv = _invoice(eng, first)
     with eng.connect() as conn:
         with pytest.raises(Refusal) as caught:
@@ -471,12 +475,13 @@ def test_the_migration_records_the_quotes_already_ordered_from_their_link(books,
     with eng.begin() as conn:  # back to sq_0001: no record table (sq_0002 replaces the quote rule again)
         conn.exec_driver_sql("DROP TABLE sales_estimate_conversion")
         conn.exec_driver_sql("DROP FUNCTION erpclaw_sales_estimate_conversion_insert()")
-        conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'sq_0001' WHERE version_num = 'sq_0003'")
+        conn.exec_driver_sql("ALTER TABLE sales_estimate_line DROP COLUMN listed")  # sq_0004 adds it again
+        conn.exec_driver_sql("UPDATE alembic_version SET version_num = 'sq_0001' WHERE version_num = 'sq_0004'")
     with eng.begin() as conn:
         assert "sq_0001" in applied_revisions(conn) and "sq_0002" not in applied_revisions(conn)
         upgrade(conn, "sales_quotes@head")
     with eng.connect() as conn:
-        assert "sq_0003" in applied_revisions(conn)
+        assert "sq_0004" in applied_revisions(conn)  # the head: the stamp holds it alone
     (row,) = _conversions(eng)
     assert (row["company_id"], row["estimate_id"], row["invoice_id"], row["converted_at"]) == (
         est["company_id"], est["id"], inv1["id"], None)

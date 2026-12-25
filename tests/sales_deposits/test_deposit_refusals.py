@@ -1,17 +1,16 @@
 """What a deposit refuses, and what refuses a deposit.
 
 A deposit needs an open quote and a liability account, and the deposits stay below the quote's total. A deposit
-invoice takes no discount, write-off or credit note, a final that nets one cannot be a draft, and a deposit that is
-held lets its quote convert after the validity date. Fresh made-up books, through the door.
+invoice takes no discount or write-off (a credit note gives it back as a whole), a final that nets one cannot be a
+draft, and a deposit that is held lets its quote convert after the validity date. Fresh made-up books, through the door.
 """
 from __future__ import annotations
 
 from deposit_books import books  # noqa: F401 - the fixture
-from deposit_books import (D, QUOTE, TODAY, balance, convert, deposit, deposit_rows, estimate, invoice,
-                           invoice_lines, pay, play, quote, refused)
+from deposit_books import (D, QUOTE, TODAY, act, balance, convert, deposit, deposit_rows, estimate, invoice,
+                           invoice_lines, pay, play, quote, refused, rows)
 
-DEPOSIT_INVOICE_TEXT = ("INV-2026-00001 is a deposit on EST-2026-00001. "
-                        "To drop it, reverse its payments and cancel it.")
+DEPOSIT_INVOICE_TEXT = "INV-2026-00001 is a deposit on EST-2026-00001. Credit it to give it back."
 
 
 # 9. an ordered quote and a lost quote take no deposit, with the conversion's codes
@@ -73,7 +72,7 @@ def test_the_deposit_account_is_a_liability(books, monkeypatch):
     assert deposit_rows(eng) == []
 
 
-# 12. a deposit invoice takes no discount, no write-off and no credit note
+# 12. a deposit invoice takes no discount and no write-off; the credit note that the words name is a card
 def test_a_deposit_takes_no_discount_or_write_off(books, monkeypatch):
     eng, owner = books
     quote(eng, owner, monkeypatch)
@@ -83,9 +82,10 @@ def test_a_deposit_takes_no_discount_or_write_off(books, monkeypatch):
     assert (no["code"], no["text"]) == ("deposit_invoice", DEPOSIT_INVOICE_TEXT), no
     no = refused(eng, owner, "write_off_invoice", {"invoice": "INV-2026-00001"}, TODAY, monkeypatch)
     assert (no["code"], no["text"]) == ("deposit_invoice", DEPOSIT_INVOICE_TEXT), no
-    no = refused(eng, owner, "create_credit_note",
-                 {"invoice": "INV-2026-00001", "everything": True}, TODAY, monkeypatch)
-    assert no["code"] == "credit_line_without_item", no
+    card = act(eng, owner, "create_credit_note", {"invoice": "INV-2026-00001", "everything": True}, TODAY,
+               monkeypatch)
+    assert ("Deposit", "Deposit INV-2026-00001, 400.00, back from 2160 Customer Deposits. EST-2026-00001 will not "
+                       "take it off any more.") in rows(card), rows(card)
     held = invoice(eng, "INV-2026-00001")
     assert (held["outstanding"], held["status"]) == (D("400.00"), "submitted")
 

@@ -1,13 +1,14 @@
 """Name resolution in core: exact stored names first, collisions never silent, regular plurals generated (never
-guessed), customers found by email or city after names, at most five near names, close names told apart on cards."""
+guessed), customers found by email or city after names, a similar spelling only asked about, at most five near
+names, close names told apart on cards."""
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from erpclaw_core import approvals
 from erpclaw_core.common import Refusal, company_ctx
-from erpclaw_core.masters import (_core_list, _fits, _match, _same_name, create_item, create_party, customer_label,
-                                  find_customer, find_item, regular_plural, same_word)
+from erpclaw_core.masters import (_core_list, _fits, _holds, _match, _same_name, _same_words, create_item,
+                                  create_party, customer_label, find_customer, find_item, regular_plural, same_word)
 from erpclaw_core.plugins import REGISTRY
 
 
@@ -79,9 +80,10 @@ def test_a_singular_or_plural_of_a_stored_item_finds_it(engine, stored, said):
 
 @pytest.mark.parametrize(("stored", "said"), [("Capes", "caps"), ("Tapes", "taps"), ("Dyes", "dies"),
                                               ("Caps", "capes")])
-def test_a_spelling_within_a_third_of_the_word_finds_the_item(engine, stored, said):
+def test_a_spelling_within_a_third_of_the_word_asks_about_the_item(engine, stored, said):
     add_items(engine, stored)
-    assert resolve(engine, find_item, said) == stored
+    r = refused(engine, find_item, said)
+    assert r.code == "item_ambiguous" and r.options == [stored]
 
 
 def test_a_tie_between_two_plural_readings_asks(engine):
@@ -97,10 +99,11 @@ WORDS = st.sampled_from(["cap", "cape", "caps", "capes", "tap", "tape", "taps", 
 
 @settings(max_examples=3000, deadline=None, derandomize=True)
 @given(stored=st.lists(WORDS, min_size=1, max_size=4, unique=True), said=WORDS)
-def test_property_a_silent_match_is_the_only_fit(stored, said):
+def test_property_a_match_is_the_only_fit(stored, said):
     rows = [{"name": w.title(), "id": w} for w in stored]
-    named = [w for w in stored if _same_name(said, w.title(), True)]
-    fits = [w for w in stored if _fits(_core_list(said), _core_list(w), True)]
+    named = [w for w in stored if _same_words(said, w.title(), True)]
+    holds = [w for w in stored if _holds(said, w, True)]
+    near = [w for w in stored if _fits(_core_list(said), _core_list(w), True)]
     try:
         got = _match(rows, said, "item", plural=True)["name"].lower()
     except Refusal as r:
@@ -108,15 +111,17 @@ def test_property_a_silent_match_is_the_only_fit(stored, said):
             assert r.code == "item_ambiguous" and set(r.options) == {w.title() for w in named}
         else:
             assert not named
-            if len(fits) > 1:
-                assert r.code == "item_ambiguous" and set(r.options) == {w.title() for w in fits}
+            if len(holds) > 1:
+                assert r.code == "item_ambiguous" and set(r.options) == {w.title() for w in holds}
+            elif near:  # a similar spelling is a question, never a landing
+                assert not holds and r.code == "item_ambiguous" and set(r.options) == {w.title() for w in near}
             else:
-                assert not fits and r.code == "item_unknown" and r.options == []
+                assert not holds and r.code == "item_unknown" and r.options == []
         return
     if len(named) == 1:
         assert got == named[0]
     else:
-        assert not named and fits == [got]  # exactly one fit is used; a collision never resolves silently
+        assert not named and holds == [got]  # exactly one fit is used; a collision never resolves silently
 
 
 def test_email_and_city_find_a_customer_after_names(engine):
@@ -200,11 +205,12 @@ ADJ = st.sampled_from(["glass", "glasses", "steel", "copper", "cap", "caps"])
 @settings(max_examples=3000, deadline=None, derandomize=True)
 @given(stored=st.lists(st.tuples(ADJ, WORDS), min_size=1, max_size=4, unique=True),
        said=st.one_of(st.tuples(ADJ, WORDS), WORDS.map(lambda w: (w,))))
-def test_property_multiword_a_silent_match_is_the_only_fit(stored, said):
+def test_property_multiword_a_match_is_the_only_fit(stored, said):
     rows = [{"name": f"{a} {n}".title(), "id": f"{a} {n}"} for a, n in stored]
     text = " ".join(said)
-    named = [r for r in rows if _same_name(text, r["name"], True)]
-    fits = [r for r in rows if _fits(_core_list(text), _core_list(r["name"]), True)]
+    named = [r for r in rows if _same_words(text, r["name"], True)]
+    holds = [r for r in rows if _holds(text, r["name"], True)]
+    near = [r for r in rows if _fits(_core_list(text), _core_list(r["name"]), True)]
     try:
         got = _match(rows, text, "item", plural=True)
     except Refusal as r:
@@ -212,13 +218,16 @@ def test_property_multiword_a_silent_match_is_the_only_fit(stored, said):
             assert r.code == "item_ambiguous" and set(r.options) == {x["name"] for x in named}
         else:
             assert not named
-            if len(fits) > 1:
-                assert r.code == "item_ambiguous" and set(r.options) == {x["name"] for x in fits}
+            if len(holds) > 1:
+                assert r.code == "item_ambiguous" and set(r.options) == {x["name"] for x in holds}
+                assert r.data["field"] == "item"
+            elif near:  # a similar spelling is a question, never a landing
+                assert not holds and r.code == "item_ambiguous" and set(r.options) == {x["name"] for x in near}
                 assert r.data["field"] == "item"
             else:
-                assert not fits and r.code == "item_unknown" and r.options == []
+                assert not holds and r.code == "item_unknown" and r.options == []
         return
     if len(named) == 1:
         assert got["name"] == named[0]["name"]
     else:
-        assert not named and [x["name"] for x in fits] == [got["name"]]
+        assert not named and [x["name"] for x in holds] == [got["name"]]

@@ -102,6 +102,9 @@ def _hooked(monkeypatch, at: str | None = None, seen: dict | None = None):
 # keeps sales_0021's core 0019;
 # sales_0023 only adds a column and a unique key to the sales invoice, so it
 # keeps sales_0022's core 0019;
+# sales_0024 only adds columns with keys to the account and the sales invoice, rebuilds checks and a key, and
+# rewrites the invoice and payment rules, so it keeps sales_0023's core 0019;
+# sales_0025 only adds a column and a check to the sales order line, so it keeps sales_0024's core 0019;
 # stock_0004 only rebuilds checks, so it keeps stock_0003's core 0004.
 # stock_0005 only adds stock tables and columns with keys to core 0001's
 # company and currency, core 0004's item and the early stock tables, so it
@@ -145,6 +148,8 @@ PLUGIN_MINIMUM_CORE_EXTRA = {
     "sales_0021": "0019",
     "sales_0022": "0019",
     "sales_0023": "0019",
+    "sales_0024": "0019",
+    "sales_0025": "0019",
     "stock_0004": "0004",
     "stock_0005": "0004",
     "stock_0006": "0004",

@@ -77,7 +77,7 @@ def test_1_worked_example_ranks_and_totals(fresh):
         ("Bright Dental", "370.00", "20.00", "350.00"),
     ]
     assert res["text"] == (
-        "1,150.00 income in 2026 from 2 customers; best is Berlin Dental at 800.00.\n"
+        "1,150.00 income in 2026 from 2 customers, without sales tax; best is Berlin Dental at 800.00.\n"
         "  Berlin Dental  800.00\n"
         "  Bright Dental  350.00"
     )
@@ -123,7 +123,7 @@ def test_4_customer_filter_limits_rows_and_total(fresh):
     assert res["kind"] == "read"
     assert [(r["customer"], r["net"]) for r in res["data"]["rows"]] == [("Berlin Dental", "800.00")]
     assert res["data"]["total"] == "800.00"
-    assert "from 1 customer;" in res["text"]
+    assert "from 1 customer, without sales tax;" in res["text"]
     unknown = _report(fresh, period=YEAR, customer="Nobody Here")
     assert unknown["kind"] == "refusal"
     assert unknown["code"] == "customer_unknown"
@@ -140,7 +140,7 @@ def test_5_empty_period_answers_no_entries(fresh):
     assert res["text"] == "No entries in that period."
 
 
-def test_6_credited_invoice_stays_out_of_invoiced(fresh):
+def test_6_credited_invoice_nets_to_nothing(fresh):
     _customer(fresh, "Solo Dental")
     _item(fresh, "Implant", "100.00")
     number = _invoice(fresh, "Solo Dental", [{"item": "Implant", "quantity": "1"}])
@@ -148,7 +148,7 @@ def test_6_credited_invoice_stays_out_of_invoiced(fresh):
     res = _report(fresh, period=YEAR)
     assert res["kind"] == "read"
     (row,) = res["data"]["rows"]
-    assert (row["invoiced"], row["credit_notes"], row["net"]) == ("0", "100.00", "-100.00")
+    assert (row["invoiced"], row["credit_notes"], row["net"]) == ("100.00", "100.00", "0.00")
 
 
 def test_7_ties_break_by_name_and_text_tails_at_eight(fresh):
@@ -163,3 +163,115 @@ def test_7_ties_break_by_name_and_text_tails_at_eight(fresh):
     assert res["data"]["total"] == "9.00"
     assert "plus 1 more rows." in res["text"]
     assert len([ln for ln in res["text"].split("\n") if ln.startswith("  ")]) == 8
+
+
+def test_8_table_with_tax_credit_discount_write_off_and_an_entry_by_hand(fresh):
+    """The income of each customer, without sales tax, adds up to the income of the profit and loss."""
+    for name in ("Alpha Dental", "Beta Dental", "Gamma Dental"):
+        _customer(fresh, name)
+    _item(fresh, "Service", "100.00")
+    _item(fresh, "Crown", "200.00")
+    _post(fresh, "add_tax_rate", {"name": "VAT", "kind": "sale", "rate": "20"})
+    _post(fresh, "create_invoice", {"customer": "Alpha Dental",
+                                    "items": [{"item": "Service", "quantity": "1", "taxes": ["VAT"]}]})
+    later = _invoice(fresh, "Alpha Dental", [{"item": "Crown", "quantity": "1"}])
+    _post(fresh, "apply_invoice_discount", {"invoice": later, "amount": "24.00"})
+    whole = _invoice(fresh, "Beta Dental", [{"item": "Service", "quantity": "1"}])
+    _credit(fresh, whole, everything=True)
+    written = _invoice(fresh, "Gamma Dental", [{"item": "Service", "quantity": "1"}])
+    _post(fresh, "write_off_invoice", {"invoice": written})
+    _post(fresh, "record_journal", {"date": "2026-10-15", "memo": "Sold at the door", "lines": [
+        {"account": "1100", "debit": "25.00", "credit": None},
+        {"account": "4100", "debit": None, "credit": "25.00"}]})
+
+    res = _report(fresh, period=YEAR)
+    assert res["kind"] == "read", res
+    assert [(r["customer"], r["invoiced"], r["credit_notes"], r["net"]) for r in res["data"]["rows"]] == [
+        ("Alpha Dental", "300.00", "24.00", "276.00"),
+        ("Gamma Dental", "100.00", "0", "100.00"),
+        ("Beta Dental", "100.00", "100.00", "0.00"),
+    ]
+    assert res["data"]["no_customer"]["net"] == "25.00"
+    assert res["data"]["total"] == "401.00"
+    assert res["text"] == (
+        "401.00 income in 2026 from 3 customers, without sales tax; best is Alpha Dental at 276.00.\n"
+        "  Alpha Dental  276.00\n"
+        "  Gamma Dental  100.00\n"
+        "  Beta Dental  0.00\n"
+        "  No customer  25.00")
+    pnl = _report_of(fresh, "profit_and_loss", period=YEAR)
+    income = next(a for a in pnl["amounts"] if (a["what"], a["of"]) == ("total", "income"))
+    assert income["value"] == res["data"]["total"]
+    # one customer asked for: that customer only, no "No customer" line
+    one = _report(fresh, period=YEAR, customer="Alpha Dental")
+    assert one["data"]["total"] == "276.00" and "no_customer" not in one["data"]
+    assert "No customer" not in one["text"]
+    assert one["text"].startswith("276.00 income in 2026 from 1 customer, without sales tax;")
+
+
+def test_9_an_entry_and_its_reversal_leave_no_customer_out(fresh):
+    """"No customer" stands on a last line only when its income is not zero."""
+    _customer(fresh, "Solo Dental")
+    _item(fresh, "Implant", "100.00")
+    _invoice(fresh, "Solo Dental", [{"item": "Implant", "quantity": "1"}])
+    lines = [{"account": "1100", "debit": "25.00", "credit": None},
+             {"account": "4100", "debit": None, "credit": "25.00"}]
+    back = [{"account": "1100", "debit": None, "credit": "25.00"},
+            {"account": "4100", "debit": "25.00", "credit": None}]
+    _post(fresh, "record_journal", {"date": "2026-10-15", "memo": "Sold at the door", "lines": lines})
+    _post(fresh, "record_journal", {"date": "2026-10-16", "memo": "Taken back", "lines": back})
+    res = _report(fresh, period=YEAR)
+    assert res["kind"] == "read", res
+    assert res["data"]["total"] == "100.00"
+    assert "no_customer" not in res["data"]
+    assert "No customer" not in res["text"]
+
+
+def _switch_off_sales(engine):
+    """Switch off sales and every app that needs it, the reports app stays on."""
+    from sqlalchemy import select
+
+    from erpclaw_core import models as m
+    from erpclaw_core.common import Refusal
+    from erpclaw_core.plugins import disable_plugin
+
+    with engine.begin() as conn:
+        for _ in range(12):
+            names = [n for n in conn.execute(select(m.plugin_install.c.name).where(
+                m.plugin_install.c.status == "installed")).scalars() if n not in ("core", "reports", "sales")]
+            gone = 0
+            for name in names:
+                try:
+                    with conn.begin_nested():
+                        disable_plugin(conn, name)
+                    gone += 1
+                except Refusal:
+                    pass
+            if not gone:
+                break
+        disable_plugin(conn, "sales")
+        assert conn.execute(select(m.plugin_install.c.status).where(
+            m.plugin_install.c.name == "sales")).scalar_one() == "disabled"
+
+
+def test_10_the_report_gives_the_same_with_the_sales_app_switched_off(fresh):
+    """The report reads the ledger, so it needs no sales app and shows no note about it."""
+    _customer(fresh, "Solo Dental")
+    _customer(fresh, "Berlin Dental")
+    _item(fresh, "Implant", "100.00")
+    number = _invoice(fresh, "Solo Dental", [{"item": "Implant", "quantity": "2"}])
+    _invoice(fresh, "Berlin Dental", [{"item": "Implant", "quantity": "1"}])
+    _credit(fresh, number, [{"item": "Implant", "quantity": "1"}])
+    on = _report(fresh, period=YEAR)
+    assert on["kind"] == "read", on
+    assert on["data"]["total"] == "200.00"
+    _switch_off_sales(fresh)
+    off = _report(fresh, period=YEAR)
+    assert off["kind"] == "read", off
+    assert off["data"] == on["data"]
+    assert off["text"] == on["text"]
+    assert "switched off" not in off["text"]
+
+
+def _report_of(engine, name, **fields):
+    return door.act(engine, "get_report", {"report": name, **fields}, _owner(engine))

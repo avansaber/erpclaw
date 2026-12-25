@@ -154,9 +154,9 @@ def test_original_fixture_coverage_and_success_shapes_are_exact():
     assert len(cases) == 22
     assert {case["service"] for case in cases} == SERVICES
     definitions = {s.name: s for s in stock.SERVICES}
-    assert len(definitions) == 53
+    assert len(definitions) == 54
     assert set(definitions) == {
-        "stock_on_hand", "stock_items", "choose_warehouse", "preview_issue", "issue", "preview_return", "return_in",
+        "stock_on_hand", "stock_items", "choose_warehouse", "preview_issue", "issue", "preview_return", "return_in", "returnable",
         "preview_reverse", "reverse_movements", "list_warehouses", "preview_create_warehouse",
         "create_warehouse", "preview_make_stock_item", "make_stock_item", "plan_position_stock", "entry_marks",
         "write_position_stock", "preview_opening_stock", "make_opening_stock", "voucher_numbers",

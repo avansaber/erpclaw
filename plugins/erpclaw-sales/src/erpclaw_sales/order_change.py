@@ -31,6 +31,7 @@ from erpclaw_core.money import fmt_qty, to_decimal
 from .addresses import address_text, customer_address, shipping_row
 from . import discounts as d
 from . import price_lists
+from . import tax_words
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -209,6 +210,18 @@ def _names(ctx: Ctx, ids: list[str]) -> dict[str, str]:
         m.item.c.company_id == ctx.company_id, m.item.c.id.in_(ids))).mappings()}
 
 
+def _line_marks(plan: ChangePlan) -> list[str | None]:
+    """What each line of the changed order keeps of where its rate came from: a kept line what it held (an old line's
+    empty mark too), a new line what the customer's list says now."""
+    return [ss.listed_flag(p.price_list) if was is None else was["listed"] for p, was in zip(plan.priced, plan.kept)]
+
+
+def _kept_lines(plan: ChangePlan) -> list[dict]:
+    """The lines of the changed order as the tax words read them."""
+    return [{"item_id": p.item["id"], "rate": format(p.rate, "f"), "listed": mark}
+            for p, mark in zip(plan.priced, _line_marks(plan))]
+
+
 def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
     plan = _resolve_change(ctx, inp)
     sh = Shown(ctx.currency)
@@ -216,10 +229,8 @@ def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
     for k, p in enumerate(plan.priced):
         sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = "
                         f"{sh.amount(p.amount)}")
-        if p.price_list is not None:  # a new line its list prices names the list; a kept line names none
-            sh.filled(f"items.{k}.price_list", p.price_list, "customer_price_list",
-                      f"{p.price_list}: you did not send items.{k}.price_list, and "
-                      f"{plan.customer['name']} is on the {p.price_list} price list.")
+        # a new line its list prices names the list; a kept line names none
+        price_lists.card_list_filled(sh, k, p.price_list, plan.customer["name"])
     # A kept line whose quantity moves shows old → new. A kept line keeps its order rate, so its rate never moves.
     for p, was in zip(plan.priced, plan.kept):
         if was is not None and p.quantity != to_decimal(was["quantity"]):
@@ -240,10 +251,13 @@ def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
         sh.line("Ship to", plan.ship_text)
     sh.line("Revision", str(plan.revision + 1))
     sh.line("Tax", s.NO_LINE_TAX if s.tax_on(ctx) else NO_TAX)
+    words = tax_words.kept_tax_words(ctx, plan.customer["id"], _kept_lines(plan))
+    for word in words:
+        sh.line("Tax note", word)
     sh.book(BOOK_LINE)
     sh.title("Change a sales order")
     token = state_token(plan.order["id"], plan.revision, plan.when, plan.total, plan.percent, plan.money,
-                   plan.ship_id, *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
+                   plan.ship_id, *words, *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
     return Preview(sh.card(), token, needs=ApprovalNeeds(amount=plan.total))
 
 
@@ -255,7 +269,8 @@ def read_set_change(ctx: Ctx, inp: ChangeSalesOrder) -> list[tuple[str, str]]:
                                    *[("item", p.item["id"]) for p in plan.priced]]
     if plan.ship_id is not None:
         rows.append(("sales_customer_address", plan.ship_id))
-    return rows + price_lists.price_read_rows(ctx, plan.customer["id"], [p.item["id"] for p in plan.priced])
+    return rows + tax_words.read_rows(ctx, plan.customer["id"], [p.item["id"] for p in plan.priced]) \
+        + price_lists.price_read_rows(ctx, plan.customer["id"], [p.item["id"] for p in plan.priced])
 
 
 def _changed_result(ctx: Ctx, number: str, total: Decimal, revision: int, when) -> Result:
@@ -276,11 +291,11 @@ def commit_change(ctx: Ctx, inp: ChangeSalesOrder, key: str) -> Result:
         discount_percent=order["discount_percent"], discount_amount=order["discount_amount"],
         total=order["total"], ship_to_address_id=order["ship_to_address_id"],
         operation_key=key, created_at=now()))
-    for n, p in enumerate(plan.priced, 1):
+    for n, (p, listed) in enumerate(zip(plan.priced, _line_marks(plan)), 1):
         ctx.conn.execute(t.order_line.insert().values(
             id=new_id(), company_id=ctx.company_id, order_id=order["id"], currency=order["currency"],
             line_no=n, item_id=p.item["id"], quantity=p.quantity, rate=p.rate, amount=p.amount,
-            revision=rev + 1))
+            revision=rev + 1, listed=listed))
     res = ctx.conn.execute(t.order.update().where(
         t.order.c.id == order["id"], t.order.c.revision == rev).values(
         revision=rev + 1, delivery_date=plan.when, total=plan.total,

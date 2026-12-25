@@ -13,13 +13,13 @@ import re
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, model_serializer
 from sqlalchemy import String, cast, select, tuple_
 
 from erpclaw_core import dialect, models as m
 from erpclaw_core.common import Ctx, Refusal, new_id
 from erpclaw_core.contracts import Service, ServiceModel
-from erpclaw_core.masters import match
+from erpclaw_core.masters import match_noted
 from erpclaw_core.money import MINOR_UNITS, canonical, quantize, to_amount, to_decimal
 from erpclaw_core.plugins import call_service
 
@@ -61,7 +61,14 @@ class ComputeLineIn(ServiceModel):
     line: int = Field(ge=1)
     net: Exact = Field(allow_inf_nan=False)
     quantity: Exact = Field(allow_inf_nan=False)
-    taxes: list[str] = Field(default_factory=list)
+    taxes: list[str] = Field(default_factory=list)  # the words for the line; empty: nothing said
+    # Read only on an invoice that names its place:
+    item_id: str | None = None
+    no_tax: bool = False  # the words for the line are "no tax"
+    # kept: an order's or a quote's rate; kept_listed: a kept rate that the customer's price list gave
+    price_from: Literal["own", "said", "listed", "kept", "kept_listed"] | None = None
+    rate: Exact | None = Field(default=None, allow_inf_nan=False)  # the price of one unit, as on the line
+    label: str | None = Field(default=None, max_length=200)  # the line in the words; else the item's name
 
 
 class ComputeIn(ServiceModel):
@@ -71,6 +78,11 @@ class ComputeIn(ServiceModel):
     lines: list[ComputeLineIn] = Field(default_factory=list)
     currency: str | None = None
     keep_zero: bool = False  # answer a bill's 0.00 taxes too, for a caller that keeps which taxes were named
+    # The place of an invoice: a caller that names it gets the tax of each line's item, the till's or the normal
+    # tax of the books, and the doubts. A caller that names none gets the answer of before.
+    place: Literal["invoice", "till", "shop"] | None = None
+    place_taxes: list[str] = Field(default_factory=list)  # the till's own taxes
+    kept_from: Literal["order", "quote"] = "order"
 
 
 class ComputeTaxOut(ServiceModel):
@@ -80,10 +92,30 @@ class ComputeTaxOut(ServiceModel):
     amount: AmountText
 
 
-class ComputeLineOut(ServiceModel):
+class WordOut(ServiceModel):
+    code: str
+    text: str
+    figures: list[AmountText]  # each figure of the text, in its order
+
+
+CHOICE_FIELDS = ("source", "ask", "tell")
+
+
+class _ChoiceOut(ServiceModel):
+    """An answer whose fields of the choice are left out when the caller named no place: the answer of before."""
+
+    @model_serializer(mode="wrap")
+    def _leave_out_unsaid(self, handler):
+        return {k: v for k, v in handler(self).items() if not (k in CHOICE_FIELDS and v is None)}
+
+
+class ComputeLineOut(_ChoiceOut):
     line: int
     base: AmountText
     taxes: list[ComputeTaxOut]
+    source: str | None = None  # exempt, said, no_tax, shop, item, till, books, missing or none
+    ask: list[WordOut] | None = None  # needs the owner's Yes, also within a limit
+    tell: list[WordOut] | None = None  # a sentence for the answer of the action
 
 
 class ByTaxOut(ServiceModel):
@@ -92,11 +124,13 @@ class ByTaxOut(ServiceModel):
     amount: AmountText
 
 
-class ComputeOut(ServiceModel):
+class ComputeOut(_ChoiceOut):
     lines: list[ComputeLineOut]
     untaxed: AmountText
     by_tax: list[ByTaxOut]
     total: AmountText
+    ask: list[WordOut] | None = None  # the doubts of the whole invoice
+    tell: list[WordOut] | None = None
 
 
 def _is_exempt(ctx: Ctx, customer_id: str) -> bool:
@@ -128,13 +162,44 @@ def _choices(versions: list[dict], kinds: tuple[str, ...], day: dt.date) -> list
                    and (v["end_date"] is None or day <= v["end_date"])})
 
 
+def _match_fitting(ctx: Ctx, latest: list[dict], said: str, document: str, versions: list[dict],
+                   day: dt.date) -> dict:
+    """The tax a said name means, among all the taxes. When that is a question between near names on a bill, the
+    purchase taxes that can be used on its day answer it if one of them fits alone: a sales tax is no choice
+    for a bill. A name that is exact for a tax of the wrong kind still answers with the refusal that names the
+    kind."""
+    try:
+        return match_noted(ctx, latest, said, "tax")
+    except Refusal as refused:
+        if document != "bill" or not refused.code.endswith("_ambiguous"):
+            raise
+        names = {n.casefold() for n in _choices(versions, DOCUMENT_KINDS[document], day)}
+        fits = [v for v in latest if v["name"].casefold() in names]
+        if not fits:
+            raise
+        try:
+            return match_noted(ctx, fits, said, "tax")
+        except Refusal:
+            raise refused from None
+
+
+NO_TAX_ON_INVOICE = "This invoice adds no tax. If tax is due, name it and ask for a new card."
+
+
 def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
     """Work out the tax on each line: match each named tax to the version
     valid on the document date, gate it by date and kind, then do the math.
     Bases and amounts round at the document currency's scale, so a foreign
-    document keeps its tax in its own money."""
+    document keeps its tax in its own money. An invoice that names its place
+    lets each line take the tax of its item, of the till or of the books, and
+    answers where each line's tax came from and the doubts."""
     currency, day = _document_currency(ctx, inp.currency), inp.date
-    if inp.customer_id is not None and _is_exempt(ctx, inp.customer_id):
+    for ln in inp.lines:
+        if ln.no_tax and ln.taxes:
+            raise Refusal(f"Line {ln.line} names a tax and no tax. Name one of them.", "tax_and_no_tax")
+    exempt = inp.customer_id is not None and _is_exempt(ctx, inp.customer_id)
+    choosing = inp.place is not None and inp.document == "invoice"
+    if exempt and not choosing:
         return _untaxed(ctx, inp, currency)
     versions = _company_rates(ctx)
     latest = _latest_versions([v for v in versions if v["active"]])
@@ -143,7 +208,7 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
     def version_for(said: str) -> dict:
         if said not in matched:
             try:
-                found = match(latest, said, "tax")
+                found = _match_fitting(ctx, latest, said, inp.document, versions, day)
             except Refusal as refused:
                 if refused.code != "tax_unknown":
                     raise
@@ -165,14 +230,24 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
             matched[said] = picked
         return matched[said]
 
+    choice = None
+    if choosing:
+        from .item_tax import Choice  # that module reads the math of this one
+        choice = Choice(ctx, inp, versions, version_for, currency, exempt)
+    picks: list = []
     out_lines: list[dict] = []
     by_name: dict[str, list] = {}
     untaxed = total = Decimal(0)
     for ln in inp.lines:
+        if choice is not None:
+            pick = choice.line(ln)
+            named = pick.taxes
+        else:
+            pick = None
+            named = [version_for(said) for said in ln.taxes]
         seen: set[str] = set()
         taxes = []
-        for said in ln.taxes:  # one entry per tax: naming it twice counts once
-            version = version_for(said)
+        for version in named:  # one entry per tax: naming it twice counts once
             if version["id"] not in seen:
                 seen.add(version["id"])
                 taxes.append(version)
@@ -182,7 +257,7 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
                 raise Refusal("A fixed-amount tax on a foreign document is not in ERPClaw yet.",
                               "foreign_fixed_tax_unsupported")
         net = quantize(ln.net, currency)
-        line_base, amounts = _included(net, ln.quantity, [v for v in taxes if v["price_included"]], currency)
+        line_base, amounts = _included(net, ln.quantity, in_price_order(taxes), currency)
         rows = []
         for version in taxes:
             if version["id"] in amounts:
@@ -201,12 +276,43 @@ def compute_fn(ctx: Ctx, inp: ComputeIn) -> dict:
             agg[0] += base
             agg[1] += amount
         out_lines.append({"line": ln.line, "base": _text(line_base, currency), "taxes": rows})
+        picks.append(pick)
         untaxed += line_base
         total += line_base + sum(amounts.values(), Decimal(0))
     by_tax = [{"tax": name, "base": _text(sums[0], currency), "amount": _text(sums[1], currency)}
               for name, sums in sorted(by_name.items())]
-    return {"lines": out_lines, "untaxed": _text(untaxed, currency), "by_tax": by_tax,
-            "total": _text(total, currency)}
+    out = {"lines": out_lines, "untaxed": _text(untaxed, currency), "by_tax": by_tax,
+           "total": _text(total, currency)}
+    if choice is not None:
+        _doubts(ctx, inp, choice, picks, out)
+    return out
+
+
+def _doubts(ctx: Ctx, inp: ComputeIn, choice, picks: list, out: dict) -> None:
+    """The words of each line and of the invoice. "No tax" by a word asks only on an invoice without any tax; with
+    a tax on another line it stands in the answer. A line that misses its tax asks; when no line has a tax, the one
+    sentence of the invoice asks for all of them."""
+    has_tax = any(pick.taxes for pick in picks)
+    customer = ""
+    if inp.customer_id is not None and any(code == "exempt_named" for p in picks for code, _ in p.ask):
+        customer = ctx.conn.execute(select(m.party.c.name).where(
+            m.party.c.company_id == ctx.company_id, m.party.c.id == inp.customer_id)).scalar_one_or_none() \
+            or "The customer"
+    no_tax_asked, kept = False, []
+    for ln, pick, row in zip(inp.lines, picks, out["lines"]):
+        row["source"] = pick.source
+        if has_tax:
+            pick.tell += [("no_tax_named", facts) for code, facts in pick.ask if code == "no_tax_said"]
+            pick.ask = [(code, facts) for code, facts in pick.ask if code != "no_tax_said"]
+        else:
+            no_tax_asked = no_tax_asked or any(code in ("missing", "no_tax_said") for code, _ in pick.ask)
+            pick.ask = [(code, facts) for code, facts in pick.ask if code not in ("missing", "no_tax_said")]
+        if any(code == "more_than_kept" for code, _ in pick.tell):
+            kept.append((ln, row, pick))
+            pick.tell = [(code, facts) for code, facts in pick.tell if code != "more_than_kept"]
+        row["ask"], row["tell"] = choice.words(ln, pick, row, customer)
+    out["ask"] = [{"code": "no_tax_on_invoice", "text": NO_TAX_ON_INVOICE, "figures": []}] if no_tax_asked else []
+    out["tell"] = [choice.more_than_kept(kept)] if kept else []
 
 
 def _untaxed(ctx: Ctx, inp: ComputeIn, currency: str) -> dict:
@@ -215,6 +321,12 @@ def _untaxed(ctx: Ctx, inp: ComputeIn, currency: str) -> dict:
                  for ln in inp.lines]
     untaxed = _text(sum((quantize(ln.net, currency) for ln in inp.lines), Decimal(0)), currency)
     return {"lines": out_lines, "untaxed": untaxed, "by_tax": [], "total": untaxed}
+
+
+def in_price_order(taxes: list[dict]) -> list[dict]:
+    """The taxes of a line that sit in its price, in the order the engine takes them (by name): the
+    rounding rest goes to the last of them."""
+    return sorted((v for v in taxes if v["price_included"]), key=lambda v: v["name"])
 
 
 def _included(net: Decimal, quantity: Decimal, versions: list[dict],

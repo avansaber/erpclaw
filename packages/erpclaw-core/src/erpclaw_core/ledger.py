@@ -18,7 +18,9 @@
   7. the voucher is new for the company
   8. opening entries: balance sheet accounts only, in the first fiscal year, and
      never dated after an ordinary posting; an ordinary posting is never dated
-     before an opening entry (both checked under the chain-head lock)
+     before an opening entry (both checked under the chain-head lock). Opening
+     stock and its undo are not ordinary postings here: old books may hold
+     stock dated before the day the books start, and still take their balances
 
 Locks, always in this order, held to commit: the company's chain head, then
 the period. They are row locks (SELECT ... FOR UPDATE).
@@ -56,6 +58,7 @@ ZERO = Decimal("0")
 ONE = Decimal("1")
 MEASURED = "measured"
 OPENING = "opening"
+STOCK_OPENING = "stock_opening"
 CLOSING = "year_end_close"
 
 # The hashed form, format 2: the header's fields, then each line's, in these orders. A new field is appended to the
@@ -472,8 +475,10 @@ def _check_opening_order(ctx: Ctx, posting_date: date, voucher_type: str, lines:
                                  .order_by(m.fiscal_year.c.start_date).limit(1)).mappings().first()
         if first is None or not first["start_date"] <= posting_date <= first["end_date"]:
             raise Refusal("An opening entry is dated in the company's first fiscal year.", "opening_year")
-        if ctx.conn.execute(select(p.c.id).where(p.c.company_id == ctx.company_id, p.c.voucher_type != OPENING,
-                                                 p.c.posting_date < posting_date).limit(1)).first():
+        if ctx.conn.execute(select(p.c.id).where(
+                p.c.company_id == ctx.company_id,
+                p.c.voucher_type.notin_([OPENING, STOCK_OPENING, STOCK_OPENING + ":reversal"]),
+                p.c.posting_date < posting_date).limit(1)).first():
             raise Refusal("An opening entry cannot come after entries dated before it.", "opening_after_entries")
     elif ctx.conn.execute(select(p.c.id).where(p.c.company_id == ctx.company_id, p.c.voucher_type == OPENING,
                                                p.c.posting_date > posting_date).limit(1)).first():

@@ -126,7 +126,7 @@ def _reference_lines(model: DocumentModel) -> list[str]:
 
 
 def _totals_lines(model: DocumentModel) -> list[str]:
-    """Subtotal, discount, one row per tax, total, paid and amount due."""
+    """Subtotal, discount, one row per tax, total, paid, given back and amount due."""
     money = model.money
     assert money is not None
     currency = model.currency
@@ -148,6 +148,8 @@ def _totals_lines(model: DocumentModel) -> list[str]:
     lines.append(f"Total: {fmt(to_decimal(money.total), currency)} {currency}")
     if money.paid is not None:
         lines.append(f"Paid: {fmt(to_decimal(money.paid), currency)} {currency}")
+    if money.given_back is not None:
+        lines.append(f"Given back: {fmt(to_decimal(money.given_back), currency)} {currency}")
     if money.due is not None:
         lines.append(f"Amount due: {fmt(to_decimal(money.due), currency)} {currency}")
     return lines

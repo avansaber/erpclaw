@@ -190,16 +190,17 @@ def test_the_card_of_a_providers_refund_of_a_hand_paid_invoice_names_a_hand_refu
     number = made["data"]["number"]
     _, paid = play(engine, "record_payment", {"invoice": number, "amount": "80.00", "method": "card", "account": BANK})
     payment = paid["data"]["number"]
-    hand = _card(engine, REFUND, {"customer": "Hooli", "amount": "10.00", "date": "2026-11-17", "account": BANK})
+    # both refunds are dated on the day of the payment: a refund dated before its payment is refused
+    hand = _card(engine, REFUND, {"customer": "Hooli", "amount": "10.00", "date": "2026-11-20", "account": BANK})
     assert _values(hand, "Against") == [f"{payment} (10.00 of 24.00 credit)"], hand["rows"]
     first = _approve(engine, hand)["data"]["number"]
 
-    stripe.answer(_listed(), _listed(_refund("re_hand", 1000, 18, "ch_hand", number)), _listed(), _listed(),
+    stripe.answer(_listed(), _listed(_refund("re_hand", 1000, 20, "ch_hand", number)), _listed(), _listed(),
                   _balance(0))
     _check(engine)
     card = _card(engine, HAND_PAID_REFUND, {"invoice": number})
     assert _values(card, "Possible repeat") == [
-        f"Refund {first} of 17 Nov 2026 already refunds the same amount of {payment}. "
+        f"Refund {first} of 20 Nov 2026 already refunds the same amount of {payment}. "
         f"Record this refund only if it is a second one."], card["rows"]
     done = _approve(engine, card)
     assert sorted(_lines(done)) == [(BANK, "credit", "10.00", None), (RECEIVABLE, "debit", "10.00", "Hooli")]

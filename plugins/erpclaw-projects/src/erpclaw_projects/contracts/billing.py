@@ -16,6 +16,7 @@ from erpclaw_core.money import quantize
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import answer_tax_words, show_tax_words
 
 from .. import tables as t
 from .project import ProjectInput, _tag, find_project, hours_text
@@ -28,6 +29,8 @@ class BillProjectTime(ProjectInput):
     task: str | None = Field(default=None, min_length=1, max_length=100, description="Task name to limit the billing.")
     date: dt.date | None = Field(default=None, description="Posting date of the invoice. Defaults to today.")
     taxes: list[str] | None = Field(default=None, max_length=5, description="Tax names to apply to every invoice line.")
+    no_tax: bool = Field(default=False, description="true only when the owner said this time has no tax. "
+                                                    "An empty taxes list says nothing.")
     income_account: str | None = Field(default=None, description="Income account number or name. Defaults to the project's.")
 
 
@@ -41,7 +44,8 @@ class TimeBilling:
     sales: dict
 
 
-def _invoice_lines(ctx: Ctx, project: dict, account_id: str, entries: list, taxes: list[str] | None) -> list[dict]:
+def _invoice_lines(ctx: Ctx, project: dict, account_id: str, entries: list, taxes: list[str] | None,
+                   no_tax: bool = False) -> list[dict]:
     # Entries arrive in work-date order. Each group's insertion order is its first work date.
     groups = {}
     for entry in entries:
@@ -59,7 +63,7 @@ def _invoice_lines(ctx: Ctx, project: dict, account_id: str, entries: list, taxe
             hours = sum(Decimal(entry["hours"]) for entry in group)
             amount = quantize(hours * Decimal(rate), ctx.currency)
         lines.append({"account_id": account_id, "amount": format(amount, "f"), "taxes": taxes,
-                      "dimensions": dimensions,
+                      "no_tax": no_tax, "label": f"Time: {name}", "dimensions": dimensions,
                       "note": f"Time: {name}, {hours_text(hours)} h at {rate}, {first['date']} to {last['date']}"})
     return lines
 
@@ -84,7 +88,7 @@ def _plan(ctx: Ctx, inp: BillProjectTime) -> TimeBilling:
                if billed_invoice(ctx, row, statuses) is None]
     if not entries:
         raise Refusal(f"Project {project['name']} has no unbilled time up to {up_to}.", "proj_nothing_to_bill")
-    lines = _invoice_lines(ctx, project, account_id, entries, inp.taxes)
+    lines = _invoice_lines(ctx, project, account_id, entries, inp.taxes, inp.no_tax)
     with localcontext(prec=TIME_PRECISION):
         hours = hours_text(sum(Decimal(row["hours"]) for row in entries))
     invoice = {"customer_id": project["customer_id"], "posting_date": (inp.date or ctx.today).isoformat(), "lines": lines}
@@ -112,6 +116,7 @@ def preview_bill(ctx: Ctx, inp: BillProjectTime) -> Preview:
     for row in plan.sales["card_rows"]:
         if row["label"] != "Total":
             shown.line(row["label"], row["value"])
+    show_tax_words(shown, plan.sales["ask"], plan.sales["tell"])
     for number, line in enumerate(plan.invoice["lines"], 1):
         shown.line(f"Line {number}", f"{line['note']} · {shown.amount(line['amount'])} {ctx.currency}")
     shown.line("Time entries", f"{len(plan.entries)}, {shown.quantity(plan.hours)} h")
@@ -121,7 +126,9 @@ def preview_bill(ctx: Ctx, inp: BillProjectTime) -> Preview:
         party = f" ({leg['party']})" if leg["party"] else ""
         shown.book(f"{leg['account_number']} {leg['account_name']}: {side} "
                    f"{shown.amount(leg[side])} {ctx.currency}{party}")
-    return Preview(shown.card(), state_token(plan.project["id"]), needs=ApprovalNeeds(amount=Decimal(plan.sales["total"])))
+    return Preview(shown.card(), state_token(plan.project["id"], plan.sales["ask"], plan.sales["tell"]),
+                   needs=ApprovalNeeds(amount=Decimal(plan.sales["total"])),
+                   policy_class="ask" if plan.sales["ask"] else None)
 
 
 def read_set_bill(ctx: Ctx, inp: BillProjectTime) -> list[tuple[str, str]]:
@@ -153,8 +160,12 @@ def commit_bill(ctx: Ctx, inp: BillProjectTime, key: str) -> Result:
     data = {"number": number, "project": plan.project["number"], "invoice": invoice["number"],
             "invoice_id": invoice["invoice_id"], "posting_date": plan.invoice["posting_date"],
             "total": invoice["total"], "hours": plan.hours}
-    return Result(f"Billed project time on invoice {invoice['number']} for {total} {ctx.currency} ({number}).",
-                  data, amounts=shown.amounts)
+    text = f"Billed project time on invoice {invoice['number']} for {total} {ctx.currency} ({number})."
+    words, figures = answer_tax_words(shown, invoice["tell"], number)
+    if words:  # what the books chose for the tax of a line
+        text += f" {words}"
+        data["tax_notes"] = [word["text"] for word in invoice["tell"]]
+    return Result(text, data, figures, amounts=shown.amounts)
 
 
 def list_billings(ctx: Ctx, inp: ProjectInput) -> Result:
@@ -179,7 +190,7 @@ CONTRACTS = [
     WriteContract("bill_project_time", "projects", "write", "Bill a project's unbilled time on a sales invoice.",
                   BillProjectTime, preview=preview_bill, commit=commit_bill, read_set=read_set_bill,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="bill_project_time"),
-                  moves_money=True, policy_class="routine", amounts=("total",)),
+                  moves_money=True, policy_class="routine", amounts=("total", "tax_note")),
     Contract("list_project_billings", "projects", "read", "List a project's billings with the current invoice status.",
              ProjectInput, run=list_billings, amounts=("total", "hours")),
 ]

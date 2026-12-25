@@ -23,6 +23,7 @@ from . import tables as t
 class GoodsReceiptsIn(ServiceModel):
     number: str | None = None
     supplier: str | None = None
+    paid_now: bool = False
 
 
 class ReceiptLineOut(Omitting):
@@ -114,7 +115,10 @@ def _receipt(ctx: Ctx, header: dict) -> dict:
 
 
 def goods_receipts(ctx: Ctx, inp: GoodsReceiptsIn) -> dict:
-    """One goods receipt by its number, or a supplier's receipts newest first (at most 50)."""
+    """One goods receipt by its number, or a supplier's receipts newest first (at most 50). With `paid_now` the
+    supplier's receipts that were paid at once, all of them with no cap."""
+    if inp.paid_now and inp.supplier is None:
+        raise Refusal("Name the supplier to list the receipts paid at once for.", "receipt_lookup_missing")
     if inp.number is not None and inp.supplier is not None:
         raise Refusal("Name either the receipt number or the supplier, not both.", "receipt_lookup_both")
     if inp.number is None and inp.supplier is None:
@@ -132,11 +136,16 @@ def goods_receipts(ctx: Ctx, inp: GoodsReceiptsIn) -> dict:
                                                               m.party.c.kind == "supplier")).first()
         if supplier is None:
             raise Refusal(f"{ctx.company_name} has no such supplier.", "supplier_unknown", supplier=inp.supplier)
-        headers = [dict(r) for r in ctx.conn.execute(select(t.goods_received).join(
+        query = select(t.goods_received).join(
             t.voucher, t.voucher.c.id == t.goods_received.c.voucher_id).where(
             t.goods_received.c.company_id == ctx.company_id,
             t.goods_received.c.supplier_id == inp.supplier).order_by(
-            t.voucher.c.created_at.desc(), t.goods_received.c.number.desc()).limit(50)).mappings()]
+            t.voucher.c.created_at.desc(), t.goods_received.c.number.desc())
+        if inp.paid_now:
+            query = query.where(t.goods_received.c.settlement == "paid_now")
+        else:
+            query = query.limit(50)
+        headers = [dict(r) for r in ctx.conn.execute(query).mappings()]
     return {"receipts": [_receipt(ctx, h) for h in headers]}
 
 

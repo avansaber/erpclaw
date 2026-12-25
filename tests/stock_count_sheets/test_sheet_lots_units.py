@@ -35,7 +35,7 @@ def lot_world(monkeypatch):
                 last_seq=3)
     # lot A-77 holds the whole 100 in the warehouse, as its one FIFO group below does
     monkeypatch.setattr(c, "lots_on_hand",
-                        lambda ctx, iid, wid: [LotHand("lot-a77", "A-77", None, qty, value, 3)])
+                        lambda ctx, iid, wid, valued=True: [LotHand("lot-a77", "A-77", None, qty, value, 3)])
     issue = s._issue_moves
 
     def lot_issue(ctx, lines, when, **kwargs):

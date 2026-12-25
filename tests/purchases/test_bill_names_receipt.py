@@ -104,7 +104,7 @@ def test_f7_bill_for_received_goods_opens_a_second_payable(engine):
     line for it, and payables says 300.00."""
     owner = door.person(engine)
     gr_number, card = _receive_and_bill(engine, owner)
-    assert card["warnings"] == []
+    assert card["warnings"] == ["This bill cannot be cancelled later. Compare it with the supplier's paper first."]
     posted = door.approve(engine, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
     assert posted["ledger"] == []

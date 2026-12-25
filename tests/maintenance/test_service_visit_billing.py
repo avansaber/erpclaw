@@ -226,6 +226,6 @@ def test_tags_reach_the_invoice_lines(engine):
     bill = posted["data"]
     lines = read(engine, "list_tagged_lines", kind="Department", value="Field service")["lines"]
     assert {(line["account"], line["credit"], line["tags"])
-            for line in lines if line["voucher"] == bill["invoice_id"]} == {
+            for line in lines if line["voucher"] == bill["invoice_number"]} == {
         ("4100", "56.00", "Department: Field service"), ("4200", "50.00", "Department: Field service"),
     }

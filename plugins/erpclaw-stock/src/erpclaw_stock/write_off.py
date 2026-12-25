@@ -142,7 +142,7 @@ def _write_off_lot(ctx: Ctx, item: dict, wh: dict, lot: str, qty: Decimal) -> di
     if lot_row is None:
         raise Refusal(f"Lot {lot.strip()} of {item['name']} holds 0 in {wh['name']}, less than {fmt_qty(qty)}.",
                       "lot_short", field="lot", lot=lot.strip(), on_hand="0")
-    hands = [h for h in lots_on_hand(ctx, item["id"], wh["id"]) if h.qty > 0]
+    hands = [h for h in lots_on_hand(ctx, item["id"], wh["id"], valued=False) if h.qty > 0]
     held = next((h.qty for h in hands if h.lot_id == lot_row["id"]), Decimal(0))
     if held < qty:
         raise Refusal(f"Lot {lot.strip()} of {item['name']} holds {fmt_qty(held)} in {wh['name']}, "

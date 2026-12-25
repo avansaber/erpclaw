@@ -17,7 +17,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx
 from erpclaw_core.migrate import applied_revisions
 from erpclaw_sales import tables as t
-from erpclaw_sales.report_reads import IncomeIn, OpenInvoicesIn, income_by_customer_fn, open_invoices_fn
+from erpclaw_sales.report_reads import OpenInvoicesIn, open_invoices_fn
 
 from conftest import drop_everything, empty_books
 
@@ -142,7 +142,7 @@ def test_a_credit_note_undone_on_a_part_paid_invoice_leaves_it_partly_paid(books
     _play(eng, owner, "record_payment", {"customer": "Bright Dental", "amount": "200.00", "invoice": number},
           monkeypatch)
     note = _credit(eng, owner, number, "3", monkeypatch)
-    assert _state(eng, number) == (Decimal("0.00"), "credited")
+    assert _state(eng, number) == (Decimal("0.00"), "paid")  # 200.00 kept, the rest credited
     _play(eng, owner, "reverse_credit_note", {"credit_note": note}, monkeypatch)
     assert _state(eng, number) == (Decimal("300.00"), "partly_paid")
 
@@ -233,14 +233,18 @@ def test_a_refund_undone_gives_each_payment_its_credit_back(books, monkeypatch):
     assert again["code"] == "already_reversed", again
 
 
-def test_a_refund_of_a_reversed_payment_is_refused(books, monkeypatch):
+def test_a_refund_of_a_reversed_payment_can_be_undone(books, monkeypatch):
     eng, owner = books
     _, paid = _play(eng, owner, "record_payment", {"customer": "Bright Dental", "amount": "300.00"}, monkeypatch)
+    pay = paid["data"]["number"]
     _, refunded = _play(eng, owner, "refund_customer", {"customer": "Bright Dental", "amount": "120.00"},
                         monkeypatch)
-    _play(eng, owner, "reverse_payment", {"payment": paid["data"]["number"]}, monkeypatch)
-    refused = _refuse(eng, owner, "reverse_refund", {"refund": refunded["data"]["number"]}, monkeypatch)
-    assert refused["code"] == "payment_reversed", refused
+    _play(eng, owner, "reverse_payment", {"payment": pay}, monkeypatch)
+    assert _receivable(eng) == Decimal("120.00")
+    _play(eng, owner, "reverse_refund", {"refund": refunded["data"]["number"]}, monkeypatch)
+    # nothing holds the credit, and nothing must: the ledger and the list agree without a write on the payment
+    assert (_payment(eng, pay)["status"], _payment(eng, pay)["unallocated"]) == ("cancelled", Decimal("180.00"))
+    assert _statement_closing(eng, owner, monkeypatch) == _receivable(eng) == Decimal("0.00")
 
 
 # 5 --------------------------------------------------------------------------------------------------------------------
@@ -254,14 +258,21 @@ def test_open_amount_counts_a_document_until_its_reversal_date(books, monkeypatc
     assert _owed(eng, date(2026, 11, 10)) == Decimal("500.00")
     assert _owed(eng, date(2026, 11, 15)) == Decimal("500.00")
     # the credit note counts minus in its own period and back in the reversal's; both in one period: neither
-    with eng.connect() as conn:
-        ctx = company_ctx(conn)
-        early = income_by_customer_fn(ctx, IncomeIn(start=date(2026, 11, 1), end=date(2026, 11, 7)))["rows"]
-        late = income_by_customer_fn(ctx, IncomeIn(start=date(2026, 11, 8), end=date(2026, 11, 30)))["rows"]
-        both = income_by_customer_fn(ctx, IncomeIn(start=date(2026, 11, 1), end=date(2026, 11, 30)))["rows"]
-    assert [r["credit_notes"] for r in early] == ["200.00"]
-    assert [r["credit_notes"] for r in late] == ["-200.00"]
-    assert [r["credit_notes"] for r in both] == ["0"] or [r["credit_notes"] for r in both] == ["0.00"]
+    def income(start, end):
+        out = door.act(eng, "get_report", {"report": "income_by_customer",
+                                           "period": {"kind": "from_to", "start": start, "end": end}}, owner)
+        assert out["kind"] == "read", out
+        return out["data"]["rows"]
+
+    early = income("2026-11-01", "2026-11-07")
+    late = income("2026-11-08", "2026-11-30")
+    both = income("2026-11-01", "2026-11-30")
+    def shown(rows):
+        return [(r["invoiced"], r["credit_notes"], r["net"]) for r in rows]
+
+    assert shown(early) == [("500.00", "200.00", "300.00")]
+    assert shown(late) == [("0", "-200.00", "200.00")]
+    assert shown(both) == [("500.00", "0.00", "500.00")]
 
 
 def test_a_reversal_is_never_before_its_document(books, monkeypatch):

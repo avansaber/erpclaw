@@ -26,6 +26,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy import select
@@ -38,12 +39,13 @@ from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.items import item_allows
 from erpclaw_core.makers import card_plugin
 from erpclaw_core.money import fmt, fmt_qty, quantize, to_decimal
-from erpclaw_core.previews import CardRow, PostingLine, PreviewBase
+from erpclaw_core.previews import CardRow, PostingLine, PreviewBase, TaxWord
 
 from . import discounts as d
+from . import price_lists
 from . import service as s
 from . import stock_sales as ss
-from .report_reads import _sums, _take_off
+from .report_reads import _refunds_on_invoices, _sums, _take_off
 from . import tables as t
 
 
@@ -59,6 +61,10 @@ class MakeLineIn(ServiceModel):
     note: str | None = Field(default=None, max_length=500)
     dimensions: dict[str, str] | None = None
     taxes: list[str] | None = Field(default=None, max_length=5)  # the line's tax names, as the tool takes them
+    # An empty list of taxes says nothing, so "no tax" is its own field: true only when the person said that this
+    # line has no tax.
+    no_tax: bool = False
+    label: str | None = Field(default=None, max_length=200)  # what the words call a line that has no item
 
     warehouse_id: str | None = None
     lot: str | None = None
@@ -93,6 +99,9 @@ class MakeInvoiceIn(ServiceModel):
     discount_percent: d.Percent | None = None  # a creation discount: a percent or an amount, never both
     discount_amount: d.DiscountText | None = None
     outside_order_id: str | None = Field(default=None, min_length=1, max_length=60)
+    # Where the sale is made: at a till (with the taxes the till holds as a rule), in the web shop, or an invoice.
+    place: Literal["invoice", "till", "shop"] = "invoice"
+    place_taxes: list[str] = Field(default_factory=list, max_length=5)
 
     @model_validator(mode="after")
     def _line_limit(self):
@@ -116,6 +125,9 @@ class MakeInvoiceOut(PreviewBase):
     total: str  # exact decimal text
     posting_date: dt.date
     due_date: dt.date
+    ask: list[TaxWord] = []  # doubts about the tax of a line: the caller's card asks for the owner's Yes
+    tell: list[TaxWord] = []  # sentences about the tax of a line: the caller's card and answer carry them
+    line_taxes: list[list[str]] = []  # the names of the taxes each line took, in line order
 
 
 @dataclass
@@ -146,6 +158,7 @@ class _Resolved:
     discount_amount: Decimal | None  # the money off, or none
     discounted: list[Decimal]  # each line's net less its share of the discount
     tax: s.InvoiceTax  # the lines' tax (an empty plan when no line names one)
+    facts: s.TaxFacts | None = None  # what the tax app is told of each line besides its names; none when opening
 
 
 def _authorize(ctx: Ctx, write: str) -> str:
@@ -258,7 +271,7 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
                  if getattr(line, name) is not None}
         if opening:
             if stock or line.item_id is not None or line.account_id is not None or line.quantity is not None \
-                    or line.rate is not None or line.taxes is not None:
+                    or line.rate is not None or line.taxes is not None or line.no_tax or line.label:
                 raise Refusal(OPENING_FIELDS, "opening_fields")
             note = line.note or f"Opening balance, {old} of {original:%d %b %Y}"
             amount = to_decimal(line.amount) if line.amount is not None else Decimal(0)
@@ -275,7 +288,9 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
             if ss.is_stock(item):
                 stock_fields.append((n, stock))
             qty = to_decimal(line.quantity) if line.quantity is not None else Decimal(0)
-            rate = to_decimal(line.rate) if line.rate is not None else to_decimal(item["standard_rate"])
+            # said rate, else the customer's list, else the item's own: the same rule as every sales document
+            rate = (to_decimal(line.rate) if line.rate is not None
+                    else price_lists.list_rate(ctx, customer["id"], item["id"])[0])
             resolved.append(_ResolvedLine(item, qty, rate, None, tags, value_ids))
         else:
             if stock:
@@ -292,7 +307,14 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
     discounted = [p.amount - share for p, share in zip(
         priced, s.split_discount(ctx, [p.amount for p in priced], money or Decimal(0)))]
     names = [list(line.taxes or []) for line in inp.lines]
-    tax = s.plan_invoice_tax(ctx, customer["id"], priced, posting, discounted, names)
+    facts = None
+    if not opening:
+        facts = s.TaxFacts([line.no_tax for line in inp.lines],
+                           ["said" if line.rate is not None else ("listed" if p.price_list else "own")
+                            for line, p in zip(inp.lines, priced)],
+                           place=inp.place, place_taxes=inp.place_taxes,
+                           labels=[line.label for line in inp.lines])
+    tax = s.plan_invoice_tax(ctx, customer["id"], priced, posting, discounted, names, facts=facts)
     if tax.by_tax:
         total = tax.total
     wanted = []
@@ -302,7 +324,7 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
         source = ss.source(ctx, line.item, line.qty, warehouse_id=stock.get("warehouse_id"), lot=lot, serial=serial)
         wanted.append(ss.Issued(n, line.item, line.qty, source, ss.ZERO, lot=lot, serial=serial))
     return _Resolved(customer, posting, due, opening, original, old, resolved, priced, total, clearing, wanted,
-                     names, percent, money, discounted, tax)
+                     names, percent, money, discounted, tax, facts)
 
 
 def _read_set(ctx: Ctx, plan: _Resolved, stock_rows=(), tax_lines=()) -> list[list[str]]:
@@ -323,11 +345,15 @@ def _read_set(ctx: Ctx, plan: _Resolved, stock_rows=(), tax_lines=()) -> list[li
         rows.extend(("dimension_value", vid) for vid in r.value_ids)
     rows.extend(tuple(r) for r in stock_rows)
     rows.extend(("tax_line", i) for i in tax_lines)
+    rows.extend(price_lists.price_read_rows(ctx, plan.customer["id"],
+                                            [r.item["id"] for r in plan.lines if r.item is not None]))
     rows.extend(("tax_rate", i) for i in plan.tax.rate_ids)
-    if any(plan.names):
+    if any(plan.names) or (plan.facts is not None and plan.tax.on):  # an exemption decides the card
         exempt = s.exempt_row_id(ctx, plan.customer["id"])
         if exempt is not None:
             rows.append(("tax_exempt_party", exempt))
+    if plan.facts is not None and plan.tax.on:  # what the items and the books hold decides a line that names none
+        rows.extend(s.item_tax_row_ids(ctx, [r.item["id"] for r in plan.lines if r.item is not None]))
     seen, out = set(), []
     for row in rows:
         if row not in seen:
@@ -374,9 +400,15 @@ def _card_rows(ctx: Ctx, plan: _Resolved) -> list[dict]:
         money = f"{fmt(plan.discount_amount, ctx.currency)} {ctx.currency}"
         rows.append(("Discount", money if plan.discount_percent is None
                      else f"{money} ({fmt_qty(plan.discount_percent)}%)"))
-    for item in plan.tax.by_tax:
-        rows.append(("Tax", f"{item['name']} on {fmt(item['base'], ctx.currency)} = "
-                            f"{fmt(item['amount'], ctx.currency)}"))
+    if s.has_tax_rows(plan.tax):
+        for item in s.by_tax_rows(plan.tax):  # a tax at 0% is a row of the card too, never of the books
+            rows.append(("Tax", f"{item['name']} on {fmt(item['base'], ctx.currency)} = "
+                                f"{fmt(item['amount'], ctx.currency)}"))
+    elif plan.facts is not None and plan.tax.on:
+        # The label "Tax" is a tax of the document: the callers split it and a receipt prints it.
+        rows.append(("No tax", s.NO_LINE_TAX))
+    if plan.tax.notes is not None:
+        rows.extend(plan.tax.notes.rows)
     rows.append(("Total", f"{format(plan.total, 'f')} {ctx.currency}"))
     return [CardRow(label=label, value=value).model_dump() for label, value in rows]
 
@@ -394,6 +426,17 @@ def _posting_legs(ctx: Ctx, plan: _Resolved) -> list:
                                    line_tags=[r.tags for r in plan.lines], line_bases=bases)
 
 
+def _words(notes: s.TaxNotes | None) -> dict:
+    """What the tax app said about the choice of each line's tax: the doubts that ask, and the sentences that stand
+    in the answer."""
+    return {"ask": [] if notes is None else notes.ask, "tell": [] if notes is None else notes.tell}
+
+
+def _line_taxes(plan: _Resolved) -> list[list[str]]:
+    return [[item["name"] for item in plan.tax.by_no[n].taxes] if n in plan.tax.by_no else []
+            for n in range(1, len(plan.lines) + 1)]
+
+
 def preview_make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
     """Every check the write runs, writing nothing: the figures, the posting lines and the rows to bind."""
     plan = _resolve(ctx, inp)
@@ -402,7 +445,7 @@ def preview_make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
     return {"invoice_id": None, "number": None, "total": format(plan.total, "f"),
             "posting_date": plan.posting.isoformat(), "due_date": plan.due.isoformat(),
             "lines": output_lines(ctx, clean), "read_set": _read_set(ctx, plan, stock.read_set),
-            "card_rows": _card_rows(ctx, plan)}
+            "card_rows": _card_rows(ctx, plan), "line_taxes": _line_taxes(plan), **_words(plan.tax.notes)}
 
 
 def make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
@@ -425,13 +468,14 @@ def make_invoice(ctx: Ctx, inp: MakeInvoiceIn) -> dict:
         tags=[r.tags for r in plan.lines], due=plan.due,
         opening={"original_date": plan.original, "old_number": plan.old} if plan.opening else None,
         made_by=maker, discount_percent=inp.discount_percent, discount_amount=inp.discount_amount,
-        line_taxes=plan.names, outside_order_id=inp.outside_order_id, stock_fields=stock_fields)
+        line_taxes=plan.names, outside_order_id=inp.outside_order_id, stock_fields=stock_fields,
+        tax_facts=plan.facts)
     stored = s.read_stored_tax(ctx, "sales_invoice", created["id"], to_decimal(created["total"]))
     return {"invoice_id": created["id"], "number": created["number"], "total": format(plan.total, "f"),
             "posting_date": plan.posting.isoformat(), "due_date": plan.due.isoformat(),
             "lines": output_lines(ctx, posted_lines(ctx, "sales_invoice", created["id"])),
             "read_set": _read_set(ctx, plan, stock.read_set, stored.stored_ids if stored is not None else ()),
-            "card_rows": _card_rows(ctx, plan)}
+            "card_rows": _card_rows(ctx, plan), "line_taxes": _line_taxes(plan), **_words(created["tax_notes"])}
 
 
 class InvoiceStateIn(ServiceModel):
@@ -448,7 +492,9 @@ class InvoiceStateIn(ServiceModel):
 
 
 class InvoicePaymentRow(ServiceModel):
-    """One standing payment on the invoice: what it took, and the account it went into."""
+    """One standing payment on the invoice: what it took, and the account it went into. `left` is what of it can
+    still go back as a refund for this invoice: its money ahead and its part here, less what went back from it
+    there. A payment with nothing left is not offered for a refund."""
     number: str
     date: dt.date
     amount: str
@@ -456,6 +502,15 @@ class InvoicePaymentRow(ServiceModel):
     rate: str | None = None
     account_id: str
     account_number: str
+    left: str = "0.00"
+
+
+class InvoiceRefundRow(ServiceModel):
+    """Money given back on the invoice that stands: its refund, the payment it came from, the day and the sum."""
+    number: str
+    payment: str
+    date: dt.date
+    amount: str
 
 
 class InvoiceCreditNoteRow(ServiceModel):
@@ -477,11 +532,13 @@ class InvoiceStateOut(ServiceModel):
     outstanding: str
     opening: bool
     made_by: str | None = None
-    paid: str
+    paid: str  # what stands paid: the payments, less the money given back on the invoice
+    given_back: str = "0.00"
     credited: str
     discounted: str
     written_off: str
     payments: list[InvoicePaymentRow] = Field(default_factory=list)
+    refunds: list[InvoiceRefundRow] = Field(default_factory=list)
     credit_notes: list[InvoiceCreditNoteRow] = Field(default_factory=list)
     discounts: list[InvoiceDatedAmountRow] = Field(default_factory=list)
     write_offs: list[InvoiceDatedAmountRow] = Field(default_factory=list)
@@ -539,22 +596,37 @@ def invoice_state(ctx: Ctx, inp: InvoiceStateIn) -> dict:
         return format(quantize(to_decimal(value), currency), "f")
 
     paid_rows = _standing_on_invoice(ctx, inv["id"], ctx.today)
-    stood = _sums({inv["id"]}, paid_rows)
+    given = _refunds_on_invoices(ctx, ctx.today, invoice_id=inv["id"])
+    stood = _sums({inv["id"]}, paid_rows, given)
     rows = _take_off(ctx, ctx.today, stood, only=inv["id"])
     against = stood[inv["id"]]
     accounts: dict[str, tuple[str, str]] = {}
     standing = []
+    ahead = {r["id"]: to_decimal(r["unallocated"]) for r in ctx.conn.execute(select(
+        t.payment.c.id, t.payment.c.unallocated).where(
+        t.payment.c.company_id == ctx.company_id,
+        t.payment.c.id.in_([p["payment_id"] for p in paid_rows]))).mappings()} if paid_rows else {}
+    numbers = {r["id"]: r["number"] for r in ctx.conn.execute(select(t.payment.c.id, t.payment.c.number).where(
+        t.payment.c.company_id == ctx.company_id,
+        t.payment.c.id.in_({g["payment_id"] for g in given}))).mappings()} if given else {}
     for pay in paid_rows:
         account_id, account_number = _payment_account(ctx, pay["payment_id"], accounts)
+        here = to_decimal(pay["amount"]) - sum(
+            (to_decimal(g["amount"]) for g in given if g["payment_id"] == pay["payment_id"]), Decimal(0))
         standing.append({"number": pay["number"], "date": pay["posting_date"].isoformat(),
                          "amount": figure(pay["amount"]), "currency": pay["currency"] or ctx.currency,
                          "rate": None if pay["rate"] is None else format(to_decimal(pay["rate"]), "f"),
-                         "account_id": account_id, "account_number": account_number})
+                         "account_id": account_id, "account_number": account_number,
+                         "left": figure(max(here, Decimal(0)) + ahead.get(pay["payment_id"], Decimal(0)))})
     standing.sort(key=lambda row: (row["date"], row["number"]))
     return {"number": inv["number"], "status": inv["status"],
             "total": format(to_decimal(inv["total"]), "f"),
             "outstanding": format(to_decimal(inv["outstanding"]), "f"), "opening": bool(inv["opening"]),
             "made_by": inv["made_by"], "paid": figure(against["paid"]),
+            "given_back": figure(against["given_back"]),
+            "refunds": [{"number": row["number"], "payment": numbers.get(row["payment_id"], ""),
+                         "date": row["posting_date"].isoformat(), "amount": figure(row["amount"])}
+                        for row in given],
             "credited": figure(against["credited"]), "discounted": figure(against["discounted"]),
             "written_off": figure(against["written_off"]), "payments": standing,
             "credit_notes": [{"number": row["number"], "date": row["posting_date"].isoformat(),

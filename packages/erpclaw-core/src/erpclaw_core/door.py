@@ -362,6 +362,10 @@ def _policy_post(engine, outcome: "approvals.Outcome", action: str, principal) -
                 m.approval.c.id == outcome.approval_id)).scalar_one_or_none()
         if status == "pending":
             return None
+    read = [row for row in (outcome.card or {}).get("filled_in") or [] if row.get("why") == "read_as"]
+    if out["kind"] == "posted" and read:  # no card was shown: the answer says how each name was read
+        out["text"] = " ".join([out["text"], *(row["text"] for row in read)])
+        out["filled_in"] = read
     aside = (outcome.data or {}).get("set_aside")
     if out["kind"] == "posted" and aside:
         out["set_aside"] = {**aside, "text": f"Your pending card ({aside['title']}) was set aside; nothing was "

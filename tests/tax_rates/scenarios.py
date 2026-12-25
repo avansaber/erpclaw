@@ -24,8 +24,12 @@ def set_customer_tax_exempt(request, engine):
     return ({"customer": "Hooli", "exempt": True}, "Mark Hooli exempt from tax.")
 
 
+def set_item_tax(request, engine):
+    return ({"normal_tax": True, "no_tax": True}, "These books charge no tax as a rule.")
+
+
 NO_MONEY_SCENARIOS = {"add_tax_rate": add_tax_rate, "change_tax_rate": change_tax_rate,
-                      "set_customer_tax_exempt": set_customer_tax_exempt}
+                      "set_customer_tax_exempt": set_customer_tax_exempt, "set_item_tax": set_item_tax}
 
 
 def _run(engine, name: str, args: dict):

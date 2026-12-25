@@ -1,9 +1,9 @@
 """The reconcile card rows carry their amounts.
 
-One match and one unmatched line: every row's amounts equal
-this shape (Start, Books total, Statement total, Closing, Difference, one
-Match row with two amounts, one Unmatched row with one), row for row. A second
-run shows a Kept row carries its two amounts like a Match row. Fresh made-up
+One pair and one open line: every row's amounts equal this shape (Start,
+Books total, Statement total, Closing, Difference, the total of the list, one
+Open line row and one Pair row with one amount each), row for row. A second
+card makes the pair of the engine again and keeps its one link. Fresh made-up
 books, through the door.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from conftest import drop_everything, empty_books
 
+from erpclaw_bank import tables as t
 from erpclaw_core import db, door
 from erpclaw_core import models as m
 from erpclaw_core import setup
@@ -103,25 +104,46 @@ def test_card_rows_carry_their_amounts_like_the_page(fresh):
         ("Statement total", "+258.00, 2 lines", ["258.00"]),
         ("Closing", "5,008.00", ["5008.00"]),
         ("Difference", "-262.00", ["-262.00"]),
-        ("Match", f"Line 1 +270.00 with books line {ref}, allocate 270.00",
-         ["270.00", "270.00"]),
-        ("Unmatched", "Line 2 -12.00 Monthly fee: no match — categorise under transactions",
+        ("Total of the list", "0.00, 0 lines", ["0.00"]),
+        ("Open line", "Line 2 -12.00: nothing in the books has this amount. Make the entry from this line",
          ["-12.00"]),
+        ("Pair", f"Line 1 +270.00 with PAY-2026-00001 ({ref})", ["270.00"]),
     ]
     assert card["books"] == [{"text": BOOKS_LINE, "amount": None}]
 
 
-def test_kept_row_carries_both_amounts(fresh):
+def test_a_pair_of_the_engine_is_made_again_on_the_next_card_and_stays_one_link(fresh):
     engine, owner = fresh
     _setup(engine, owner)
     _approve(engine, owner, _reconcile(engine, owner))
+    with engine.connect() as conn:
+        links = conn.execute(select(t.link.c.id)).scalars().all()
     card = _reconcile(engine, owner)
     ref = _ref(engine, "270.00")
-    kept = _by_label(card, "Kept")
-    assert [(row["value"], row["amounts"]) for row in kept] == [
-        (f"Line 1 +270.00 with books line {ref}, allocate 270.00", ["270.00", "270.00"])]
-    assert _by_label(card, "Match") == []
-    unmatched = _by_label(card, "Unmatched")
-    assert [(row["value"], row["amounts"]) for row in unmatched] == [
-        ("Line 2 -12.00 Monthly fee: no match — categorise under transactions", ["-12.00"])]
+    assert [(row["value"], row["amounts"]) for row in _by_label(card, "Pair")] == [
+        (f"Line 1 +270.00 with PAY-2026-00001 ({ref})", ["270.00"])]
+    assert [(row["value"], row["amounts"]) for row in _by_label(card, "Open line")] == [
+        ("Line 2 -12.00: nothing in the books has this amount. Make the entry from this line", ["-12.00"])]
     assert card["books"] == [{"text": BOOKS_LINE, "amount": None}]
+    _approve(engine, owner, card)
+    with engine.connect() as conn:
+        assert conn.execute(select(t.link.c.id)).scalars().all() == links
+
+
+def test_a_card_with_more_rows_than_it_holds_counts_the_rest_and_its_figures_still_match():
+    from dataclasses import asdict
+
+    from erpclaw_bank.reconcile import CARD_ROWS, _Say
+    from erpclaw_core.contracts import Shown, check_card_amounts
+
+    sh = Shown("USD")
+    say = _Say(sh, card=True)
+    for n in range(CARD_ROWS + 15):
+        say.line("Not at the bank yet", f"line {n} {say.signed(Decimal(n) + Decimal('0.25'))}")
+    say.finish()
+    card = sh.card()
+    assert len(card.lines) == CARD_ROWS + 1
+    assert card.lines[-1] == ("More", "15 more rows; explain_difference gives them all")
+    stored = {"title": card.title, "footer": card.footer, "lines": card.lines, "books": card.books,
+              "warnings": card.warnings, "amounts": [asdict(a) for a in card.amounts]}
+    check_card_amounts(stored)

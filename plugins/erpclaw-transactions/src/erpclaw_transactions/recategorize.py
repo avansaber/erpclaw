@@ -231,21 +231,75 @@ def _check_disposals(ctx: Ctx, posting: dict, line_no: int) -> None:
                   f"{'disposal' if one else 'disposals'} of {names} first, then move the line.", "held_by_disposal")
 
 
-def _check_pay_links(ctx: Ctx, posting: dict, line_no: int) -> None:
-    """Refuse while the entry is linked as a payment of a pay run: a move would change what the link says was
-    paid, or what it was paid with. No refusal when the payroll import app is off in these books."""
+def _check_freights(ctx: Ctx, posting: dict, line_no: int) -> None:
+    """Refuse while a freight that still stands uses the bill that first posted the line (or the line a move came
+    from): the freight gives what the bill posted on its account, so the line stays where the freight found it. No
+    refusal when the stock app is off in these books."""
+    is_move = _moved_by(ctx, posting["id"]) is not None
+    first = line_chain(ctx, posting["id"], NEW_ACCOUNT_LINE if is_move else line_no)[0]
+    source = posting if first[0] == posting["id"] else dict(ctx.conn.execute(select(m.posting).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.id == first[0])).mappings().one())
+    if source["voucher_type"] != "supplier_bill":
+        return
+    bill = display_voucher(ctx, source)
     try:
-        runs = call_service(ctx, "transactions", "payroll_import.links_of_posting",
-                            {"posting_id": posting["id"]})["runs"]
+        freights = call_service(ctx, "transactions", "stock.landed_costs_of_bill", {"bill": bill})["numbers"]
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "stock":
+            raise
+        return
+    if not freights:
+        return
+    names = ", ".join(freights)
+    line = (f"line {line_no} of it" if source is posting else
+            f"line {line_no} of {display_voucher(ctx, posting)}, which came from it,")
+    raise Refusal(f"{names} {'uses' if len(freights) == 1 else 'use'} the freight of {bill}, so {line} cannot be "
+                  f"moved. Undo {names} first, then move the line.", "held_by_freight", freights=freights)
+
+
+def _wages_part(part: dict) -> str:
+    """What one standing answer says that a payment paid, in the words of a refusal."""
+    if part["kind"] == "run":
+        return f"wages of pay run {part['owed']}"
+    if part["kind"] == "opening":
+        return "wages of the opening balance"
+    if part["kind"] == "journal":
+        return f"wages of {part['owed']}"
+    return "more than was owed"
+
+
+def _check_pay_links(ctx: Ctx, posting: dict, line_no: int) -> None:
+    """Refuse while a standing answer names the entry: as wages that a payment paid (a move would change what was
+    owed), or as a payment of a pay run, the opening balance, wages booked by hand or more than owed (a move would
+    change what the answer says was paid, or what it was paid with). No refusal when the payroll import app is off
+    in these books."""
+    try:
+        found = call_service(ctx, "transactions", "payroll_import.links_of_posting", {"posting_id": posting["id"]})
     except Refusal as exc:
         if exc.code != "plugin_not_enabled" or exc.data.get("plugin") != "payroll_import":
             raise
         return
+    entry = display_voucher(ctx, posting)
+    payments = found["owed_by"]
+    if payments:
+        names = ", ".join(payments)
+        one = len(payments) == 1
+        raise Refusal(f"Line {line_no} of {entry} booked wages that {names} {'pays' if one else 'pay'}, so it cannot "
+                      f"be moved. Take back the {'answer' if one else 'answers'} of {names} that "
+                      f"{'names' if one else 'name'} {entry} first, then move the line.", "held_by_pay_run")
+    runs = found["runs"]
+    if any(part["kind"] != "run" for part in found["paid"]):
+        parts = list(dict.fromkeys(_wages_part(part) for part in found["paid"]))
+        said = ", ".join(parts[:-1]) + " and " + parts[-1] if len(parts) > 1 else parts[0]
+        one = len(found["paid"]) == 1
+        raise Refusal(f"Line {line_no} of {entry} belongs to a payment that pays {said}, so it cannot be moved. "
+                      f"Take back the {'answer' if one else 'answers'} of {entry} first, then move the line.",
+                      "held_by_pay_run")
     if not runs:
         return
     names = ", ".join(runs)
     one = len(runs) == 1
-    raise Refusal(f"Line {line_no} of {display_voucher(ctx, posting)} belongs to a payment linked to pay "
+    raise Refusal(f"Line {line_no} of {entry} belongs to a payment linked to pay "
                   f"{'run' if one else 'runs'} {names}, so it cannot be moved. Take back the "
                   f"{'link' if one else 'links'} to {names} first, then move the line.", "held_by_pay_run")
 
@@ -345,6 +399,7 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
     ledger.check_post(ctx, posting["posting_date"], "journal", None, lines)
     # Asked last: any other ground for a refusal is told first, so reversing the disposal does lead to the move.
     _check_disposals(ctx, posting, line_no)
+    _check_freights(ctx, posting, line_no)
     _check_pay_links(ctx, posting, line_no)
     rows = [("company", ctx.company_id), ("posting", posting["id"]), ("ledger_entry", entry["id"]),
             ("account", src["id"]), ("account", dst["id"]), ("fiscal_period", period["id"])]

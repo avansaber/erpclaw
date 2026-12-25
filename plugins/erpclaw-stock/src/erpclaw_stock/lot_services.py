@@ -45,7 +45,7 @@ class SerialsOnHandOut(ServiceModel):
 
 def lots_in_pick_order(ctx: Ctx, inp: OnHandIn) -> dict:
     """The item's lots on hand in the warehouse, in pick order, each marked expired or not on the caller's day."""
-    hands = lots.order_for_pick(lots.lots_on_hand(ctx, inp.item, inp.warehouse))
+    hands = lots.order_for_pick(lots.lots_on_hand(ctx, inp.item, inp.warehouse, valued=False))
     return {"lots": [{"lot": h.lot_id, "number": h.number, "expiry": h.expiry.isoformat() if h.expiry else None,
                       "qty": s.qty_text(h.qty),
                       "expired": lots.expired(h.number, h.expiry, ctx.today)} for h in hands]}

@@ -59,6 +59,8 @@ EXEMPT = {
 
 JOURNAL_CALLERS = {
     **dict.fromkeys(_app("bank", "line_entry"), "An expense is checked once by the journal writer."),
+    **dict.fromkeys(_app("bank", "clear_item"),
+                    "Moves an old unpaid item to another account; the journal writer checks it once."),
     **dict.fromkeys(_app("move-in", "sign_off"), "Moves an opening clearing balance into equity."),
 }
 

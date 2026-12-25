@@ -1,12 +1,10 @@
-"""Two part refunds of one card payment both post: after the first, the payment's staged row follows the payment
-the refund recorded the rest on.
+"""Two part refunds of one card payment both post, each on the invoice the payment paid.
 
 Through the door on the demo books (USD), with Stripe's answers scripted at the transport. A card payment of 56.00
-posts against its invoice; Stripe then refunds 10.00 and 6.00 of it. A part refund of a payment applied in full
-reverses that payment and records the rest as a new payment, so after the first refund the card payment stands in
-the books under the new number. The paid row follows it, so the second refund posts against it and is never
-refused for a payment that is already reversed. Two refunds of one payment never post on one card, since the
-second one's figures depend on the first: the second waits, with words, and posts on the next card.
+posts against its invoice; Stripe then refunds 10.00 and 6.00 of it. A refund stands on the invoice: the invoice
+owes the money again and the payment stays as it is, so the paid row keeps its payment and the second refund posts
+against the same payment. Two refunds of one payment never post on one card, since the second one's figures depend
+on the first: the second waits, with words, and posts on the next card.
 """
 from __future__ import annotations
 
@@ -103,9 +101,10 @@ def _payment_status(engine, number: str) -> str:
 
 def test_two_part_refunds_of_one_card_payment_both_post(books, stripe):
     """A card payment of 56.00 posts; one check stages two part refunds of it, 10.00 and 6.00. The next card posts
-    the first: the payment is reversed and the rest, 46.00, recorded again, and the paid row now names that payment.
-    The second refund waits on that card with words, and posts on the card after it, against the new payment: it is
-    reversed in turn and 40.00 recorded again. The invoice owes 16.00 at the end, and every refund row is posted."""
+    the first: it stands on the invoice, which owes 10.00 again, and the payment stays as it is. The second refund
+    waits on that card with words, and posts on the card after it, against the same payment; each refund row
+    names its own refund. The invoice owes 16.00
+    at the end, and every refund row is posted."""
     engine = books
     _, made = play(engine, "create_invoice", {"customer": "Hooli", "items": [{"item": "Copper Wire",
                                                                              "quantity": "2"}]})
@@ -129,36 +128,33 @@ def test_two_part_refunds_of_one_card_payment_both_post(books, stripe):
 
     card, done = _post(engine)
     assert _refunds(card) == [
-        f"{number}: 10.00 USD, now partly paid",
+        f"{number}: 10.00 USD, {number} owes 10.00 again, partly paid",
         f"{number}: waits for refund re_part_a of the same payment, and posts on the next card."], card["rows"]
     assert done["text"] == "Posted 1 provider result totalling 10.00 USD.", done["text"]
     rows = _findings(engine)
-    second_pay = rows["cs_part"]["posted_ref"]
-    assert second_pay.startswith("PAY-") and second_pay != first_pay, (first_pay, second_pay)
-    assert (rows["re_part_a"]["state"], rows["re_part_a"]["posted_ref"]) == ("posted", first_pay)
+    assert rows["cs_part"]["posted_ref"] == first_pay, rows["cs_part"]
+    first_refund = rows["re_part_a"]["posted_ref"]
+    assert (rows["re_part_a"]["state"], first_refund[:4]) == ("posted", "REF-"), rows["re_part_a"]
     assert rows["re_part_b"]["state"] == "staged"
-    assert _payment_status(engine, first_pay) == "cancelled"
+    assert _payment_status(engine, first_pay) == "submitted"
     assert _invoice(engine, number) == ("partly_paid", "10.00")
     assert sorted(_lines(done)) == sorted([
-        ("sales_payment:reversal", CLEARING, "credit", "56.00", None),
-        ("sales_payment:reversal", RECEIVABLE, "debit", "56.00", "Hooli"),
-        ("sales_payment", CLEARING, "debit", "46.00", None),
-        ("sales_payment", RECEIVABLE, "credit", "46.00", "Hooli")]), done["ledger"]
+        ("sales_refund", CLEARING, "credit", "10.00", None),
+        ("sales_refund", RECEIVABLE, "debit", "10.00", "Hooli")]), done["ledger"]
 
     card, done = _post(engine)
-    assert _refunds(card) == [f"{number}: 6.00 USD, now partly paid"], card["rows"]
+    assert _refunds(card) == [f"{number}: 6.00 USD, {number} owes 16.00 again, partly paid"], card["rows"]
     assert done["text"] == "Posted 1 provider result totalling 6.00 USD.", done["text"]
     rows = _findings(engine)
-    third_pay = rows["cs_part"]["posted_ref"]
-    assert third_pay not in (first_pay, second_pay), third_pay
-    assert (rows["re_part_b"]["state"], rows["re_part_b"]["posted_ref"]) == ("posted", second_pay)
-    assert _payment_status(engine, second_pay) == "cancelled"
+    assert rows["cs_part"]["posted_ref"] == first_pay, rows["cs_part"]
+    second_refund = rows["re_part_b"]["posted_ref"]
+    assert (rows["re_part_b"]["state"], second_refund[:4]) == ("posted", "REF-"), rows["re_part_b"]
+    assert second_refund != first_refund, (first_refund, second_refund)
+    assert _payment_status(engine, first_pay) == "submitted"
     assert _invoice(engine, number) == ("partly_paid", "16.00")
     assert sorted(_lines(done)) == sorted([
-        ("sales_payment:reversal", CLEARING, "credit", "46.00", None),
-        ("sales_payment:reversal", RECEIVABLE, "debit", "46.00", "Hooli"),
-        ("sales_payment", CLEARING, "debit", "40.00", None),
-        ("sales_payment", RECEIVABLE, "credit", "40.00", "Hooli")]), done["ledger"]
+        ("sales_refund", CLEARING, "credit", "6.00", None),
+        ("sales_refund", RECEIVABLE, "debit", "6.00", "Hooli")]), done["ledger"]
 
     nothing = door.act(engine, POST, {}, owner(engine))
     assert (nothing["kind"], nothing["code"]) == ("refusal", "nothing_to_post"), nothing

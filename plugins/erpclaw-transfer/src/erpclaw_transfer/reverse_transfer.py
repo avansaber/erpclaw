@@ -8,8 +8,8 @@ While a move journal has taken a line of the transfer to another account, the un
 journal: the mirror would put the line back on its old account while the moved amount stays on the new one, so
 the old account would go below zero by it.
 
-A transfer matched to a bank statement line leaves that line in the same commit: the line goes back to
-unmatched, and a reconciled statement reopens. A payout the payments plugin posted as this transfer reads undone
+A transfer paired with a bank line leaves that line in the same commit when the month is open: the line is open
+again with its rest. A closed statement stays closed, and the undo waits on the list of the next card. A payout the payments plugin posted as this transfer reads undone
 from the same commit.
 """
 from __future__ import annotations
@@ -31,8 +31,8 @@ from .transfer import VOUCHER_TYPE
 
 NAME = "reverse_transfer"
 CALLER = "transfer"
-BANK_WORDS = ("If a bank statement line is matched to it, that line goes back to unmatched, and a reconciled "
-              "statement reopens.")
+BANK_WORDS = ("If a bank line is paired with it: in an open month that line is open again. A closed statement "
+              "stays closed, and this undo waits on the list.")
 
 
 class ReverseTransfer(Input):

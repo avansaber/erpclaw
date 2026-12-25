@@ -408,23 +408,60 @@ class LotHand(NamedTuple):
     number: str
     expiry: date | None
     qty: Decimal
-    value: Decimal
+    value: Decimal | None  # None when the caller passed `valued=False`
     first_seq: int
 
 
-def lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str) -> list[LotHand]:
+def lot_values(ctx: Ctx, item_id: str, warehouse_id: str, held: list[tuple[str, Decimal]]) -> dict[str, Decimal]:
+    """The value of each lot a place holds: its part of the value of the place, so that the lots and the goods with
+    no lot always add up to the stock value. `held` is each lot with its quantity, in the one order that both
+    methods keep (first entry first).
+
+    FIFO: the sum of the open cost groups of the lot. Average cost: the value of the place by quantity, with running
+    totals, so that a cent never goes astray and the last part takes the rest (the last lot when the lots hold all
+    the goods, else the goods with no lot). Read from the entries as they stand: nothing is stored."""
+    from . import service as s
+    from .valuation import _rounded
+
+    if not held:
+        return {}
+    if s.stock_item(ctx, item_id)["method"] == "fifo":
+        lot_of = s._group_lot_map(ctx, item_id, warehouse_id)
+        out = {lid: ZERO for lid, _ in held}
+        for group in s.fifo_groups(ctx, item_id, warehouse_id):
+            lid = lot_of.get(group.id)
+            if lid in out and group.qty > 0:
+                out[lid] += group.value
+        return out
+    place = s.head(ctx, item_id, warehouse_id)
+    if place is None or place["qty"] <= 0:
+        return {lid: ZERO for lid, _ in held}
+    out = {}
+    run_qty, given = ZERO, ZERO
+    for lid, qty in held:
+        run_qty += qty
+        upto = place["value"] if run_qty >= place["qty"] else _rounded(
+            place["value"], run_qty, place["qty"], ctx.currency)
+        out[lid] = upto - given
+        given = upto
+    return out
+
+
+def lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str, *, valued: bool = True) -> list[LotHand]:
+    """Each lot the pair holds above zero, with its quantity and its value. Only the stock list with a lot and the
+    count plan read the value; every other caller passes `valued=False` and reads the quantity alone."""
     if not _has_table(ctx, "stock_lot") or not _entry_lot_cols(ctx):
         return []
     ent = table(
         "stock_ledger_entry",
         column("company_id"), column("item_id"), column("warehouse_id"),
-        column("direction"), column("qty"), column("value"), column("lot_id"),
+        column("direction"), column("qty"), column("lot_id"),
         column("seq"), column("posting_date"),
     )
     try:
         rows = ctx.conn.execute(
             select(
-                ent.c.lot_id, ent.c.direction, ent.c.qty, ent.c.value, ent.c.seq,
+                ent.c.lot_id, ent.c.direction, ent.c.qty, ent.c.seq,
             ).where(
                 ent.c.company_id == ctx.company_id,
                 ent.c.item_id == item_id,
@@ -437,12 +474,10 @@ def lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str) -> list[LotHand]:
     by_lot: dict[str, dict] = {}
     for r in rows:
         key = r["lot_id"]
-        slot = by_lot.setdefault(key, {"qty": ZERO, "value": ZERO, "seq": r["seq"]})
+        slot = by_lot.setdefault(key, {"qty": ZERO, "seq": r["seq"]})
         sign = 1 if r["direction"] == "in" else -1
         rq = r["qty"] if isinstance(r["qty"], Decimal) else Decimal(str(r["qty"]))
-        rv = r["value"] if isinstance(r["value"], Decimal) else Decimal(str(r["value"]))
         slot["qty"] += sign * rq
-        slot["value"] += sign * rv
     out: list[LotHand] = []
     for lid, slot in by_lot.items():
         if slot["qty"] <= 0:
@@ -457,8 +492,18 @@ def lots_on_hand(ctx: Ctx, item_id: str, warehouse_id: str) -> list[LotHand]:
             continue
         if lrow is None:
             continue
-        out.append(LotHand(lid, lrow["number"], lrow["expiry_date"], slot["qty"], slot["value"], slot["seq"]))
+        out.append(LotHand(lid, lrow["number"], lrow["expiry_date"], slot["qty"], None, slot["seq"]))
+    if valued and out:
+        values = lot_values(ctx, item_id, warehouse_id, [(h.lot_id, h.qty) for h in out])
+        out = [h._replace(value=values[h.lot_id]) for h in out]
     return out
+
+
+def lot_number(ctx: Ctx, lot_id: str) -> str:
+    """The number of a lot by its id (the id itself when the lot row is gone)."""
+    found = ctx.conn.execute(select(lot.c.number).where(
+        lot.c.company_id == ctx.company_id, lot.c.id == lot_id)).scalar_one_or_none()
+    return found if found is not None else lot_id
 
 
 def expired(number: str, expiry: date | None, posting: date) -> bool:
@@ -496,7 +541,7 @@ def pick_lots(
     if not marks.tracked:
         check_allowed(item_name, marks, given or None, None)
         return [Pick(None, None, None, qty)]
-    hands = lots_on_hand(ctx, item_id, warehouse_id)
+    hands = lots_on_hand(ctx, item_id, warehouse_id, valued=False)
     by_norm = {normalize(h.number): h for h in hands}
     if given:
         hand = by_norm.get(normalize(given))
@@ -571,6 +616,25 @@ def lot_row(number: str, qty_text: str, unit_word: str, expiry=None) -> dict:
     return {
         "label": f"Lot {number}",
         "value": f"{qty_text} {unit_word} from lot {number}{when}",
+        "figures": [{"text": qty_text, "kind": "quantity"}],
+    }
+
+
+def return_lot_row(number: str, qty_text: str, unit_word: str, expiry=None) -> dict:
+    """The card line of goods that come back into one lot: "Lot LH-2609, expires 31 Mar 2027: 120 each". A lot with
+    no expiry date names none."""
+    exp = expiry
+    if isinstance(exp, datetime):
+        exp = exp.date()
+    if isinstance(exp, str):
+        try:
+            exp = date.fromisoformat(exp)
+        except ValueError:
+            exp = None
+    when = f", expires {_format_day(exp)}" if exp is not None else ""
+    return {
+        "label": f"Lot {number}{when}",
+        "value": f"{qty_text} {unit_word}",
         "figures": [{"text": qty_text, "kind": "quantity"}],
     }
 

@@ -1,9 +1,9 @@
-"""When a landed cost can no longer be reversed: the units it valued are gone, or the share moved.
+"""When a landed cost can no longer be reversed: goods left the stock it valued after it.
 
-A reversal takes back the stored on-hand share only while every unit it valued is still on hand and still
-carries the share. Units sold from the receipt line refuse it. So does an issue that drew on the pool the
-share went into, even while the newest-first count still shows the line full: under moving average any
-issue of the item in the warehouse after the landed cost, under FIFO a take from the receipt's own group.
+A reversal is the exact mirror of the landed cost, so it runs only while its goods are still there: no issue
+drew on the pool its share went into after it (under moving average any issue of the item in the warehouse,
+under FIFO a take from the cost group it valued). The refusal names the document that took the goods, how
+many, and says to cancel it first when that works now.
 """
 from __future__ import annotations
 
@@ -30,14 +30,14 @@ def _two_receipts(engine, cid, method, second_rate):
 def test_units_sold_since_refuse(engine, method):
     cid = company(engine)
     spread(engine, cid, method)
-    sell(engine, cid, "Widget", "2", "20.00")
+    invoice = sell(engine, cid, "Widget", "2", "20.00")[1].data["number"]
     assert head_of(engine, cid, *WIDGET) == ("4", "72.00")
     with pytest.raises(Refusal) as caught:
         propose(engine, cid, BACK, "reverse_landed_cost")
-    assert caught.value.code == "landed_cost_units_gone", caught.value.message
+    assert caught.value.code == "landed_cost_stock_moved", caught.value.message
     assert caught.value.message == (
-        "GR-2026-00001 line 1 holds 4 on hand, fewer than the 6 LC-2026-00001 valued: the part sold since "
-        "carried its share into cost of goods sold. LC-2026-00001 cannot be reversed.")
+        f"LC-2026-00001 can only be undone while its goods are still there. {invoice} took 2 of them after it. "
+        f"Cancel {invoice} first.")
     assert head_of(engine, cid, *WIDGET) == ("4", "72.00")
     check_ok(engine, cid)
 
@@ -47,14 +47,14 @@ def test_stock_that_left_the_pool_refuses(engine, method):
     cid = company(engine)
     _two_receipts(engine, cid, method, "10.00")
     assert head_of(engine, cid, *WIDGET) == ("20", "220.00")
-    sell(engine, cid, "Widget", "10", "20.00")
+    invoice = sell(engine, cid, "Widget", "10", "20.00")[1].data["number"]
     assert head_of(engine, cid, *WIDGET) == ("10", "110.00")
     with pytest.raises(Refusal) as caught:
         propose(engine, cid, BACK, "reverse_landed_cost")
     assert caught.value.code == "landed_cost_stock_moved", caught.value.message
     assert caught.value.message == (
-        "Widget in Main Warehouse was issued after LC-2026-00001 from the stock it valued, so part of its share "
-        "is in cost of goods sold. LC-2026-00001 cannot be reversed.")
+        f"LC-2026-00001 can only be undone while its goods are still there. {invoice} took 10 of them after it. "
+        f"Cancel {invoice} first.")
     assert head_of(engine, cid, *WIDGET) == ("10", "110.00")
     check_ok(engine, cid)
 

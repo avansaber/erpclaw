@@ -753,8 +753,10 @@ def test_a_run_id_two_providers_use_is_not_guessed(engine):
     _, beta = b.run("set_payroll_map", provider="Beta Payroll",
                     rows=[{"code": code, "account": account} for code, account in ROWS])
     assert beta.status == "committed", beta.text
-    for provider in ("Acme Payroll", "Beta Payroll"):
-        card = _typed(b, engine, TYPED, provider=provider)
+    other_total = [{**line, "debit": "5001.00"} if line["code"] == "GROSS" else line for line in TYPED]
+    other_total = [{**line, "credit": "3912.37"} if line["code"] == "NET" else line for line in other_total]
+    for provider, lines in (("Acme Payroll", TYPED), ("Beta Payroll", other_total)):
+        card = _typed(b, engine, lines, provider=provider)
         assert approvals.approve(b.engine, card.approval_id, card.digest).status == "committed"
     with pytest.raises(Refusal) as caught:
         approvals.propose(b.engine, REGISTRY.contracts["reverse_pay_run"], {"run": "R-0101"},
@@ -787,4 +789,5 @@ def test_the_list_of_pay_runs_gives_the_number_of_all_that_match(engine):
     assert many.data.get("matching") == 51 and len(many.data["runs"]) == 50
     assert many.text.splitlines()[0] == "Pay runs shown: 50 of 51, the newest."
     none = listed(status="reversed")
-    assert none.data.get("matching") == 0 and none.text == "Pay runs shown: 0."
+    assert none.data.get("matching") == 0 and none.text == ("No pay runs with status reversed. "
+                                                         "These books have runs from: Acme Payroll.")

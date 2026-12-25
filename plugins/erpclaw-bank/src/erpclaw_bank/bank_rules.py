@@ -20,7 +20,7 @@ from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
-from erpclaw_core.masters import customers, find_customer, find_supplier, suppliers
+from erpclaw_core.masters import customers, find_customer, find_supplier, only_similar, similar_refusal, suppliers
 from erpclaw_core.previews import require_bank_or_clearing
 from erpclaw_core.text import same_text
 
@@ -288,13 +288,26 @@ def _resolve_party(ctx: Ctx, said: str | None) -> dict | None:
     for row in (*customers(ctx), *suppliers(ctx)):
         if same_text(row["name"], stripped):
             return row
+    found: list[dict] = []
+    holding: set[str] = set()  # the names that several records of a kind hold
+    similar: set[str] = set()  # the names that only come near
     for finder in (find_customer, find_supplier):
         try:
-            return finder(ctx, stripped)
+            found.append(finder(ctx, stripped))
         except Refusal as err:
-            if err.code not in ("customer_unknown", "supplier_unknown"):
+            if err.code.endswith("_ambiguous"):
+                (similar if only_similar(err) else holding).update(err.options)
+            elif err.code not in ("customer_unknown", "supplier_unknown"):
                 raise
-            continue
+    if len(found) == 1 and not holding:  # a name in one kind wins, even beside a similar name of the other
+        return found[0]
+    asked = sorted({r["name"] for r in found} | holding)  # a part in both kinds is a question
+    if not asked and similar:  # only names that come near: the core's question, never a landing
+        raise similar_refusal(stripped, sorted(similar), "customer or supplier", "party")
+    if asked:
+        raise Refusal(f"More than one customer or supplier matches '{stripped}': {', '.join(asked)}. Which one?",
+                      "party_ambiguous", options=asked, field="party",
+                      choices=[{"label": n, "ref": n} for n in asked])
     names, choices = _party_choices(ctx)
     raise Refusal(f"I can't find a customer or supplier called '{stripped}'.", "party_unknown",
                   options=names, field="party", choices=choices)

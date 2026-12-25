@@ -66,9 +66,7 @@ def test_a_file_statement_then_fed_lines_make_one_draft_statement(books):
 def test_with_no_draft_statement_the_card_names_a_new_feed_statement(books):
     helper.approve(books, helper.propose(books, "import_statement", {
         "account": "1100", "file_name": "november.csv", "content": FILE}))
-    helper.approve(books, helper.propose(books, "reconcile_account", {
-        "account": "1100", "statement": "november.csv", "statement_date": helper.TODAY,
-        "closing_balance": "0.00"}))
+    helper.close_statement(books, "november.csv")
     helper.fetch(books, [helper.account("sf1", "Checking", [
         helper.line("TXN-2", "2026-11-06", "-12.00", "Monthly fee")])], n=1)
     helper.bind(books, "Checking")

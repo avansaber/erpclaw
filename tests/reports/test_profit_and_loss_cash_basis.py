@@ -360,8 +360,9 @@ def test_a_foreign_bill_counts_its_books_share(books, no_outside_rates):
 WATCHED = {"cash Oct": (OCT, "cash"), "cash Nov": (NOV, "cash"), "accrual Oct": (OCT, None)}
 GADGET, WAREHOUSE = "Gadget", "Main Warehouse"
 DEPOSITS = {"name": "Customer Deposits", "parent": "2000", "number": "2160"}
-OPENING_NOTE = ("A payment in this period was on an invoice or bill brought in from earlier books, so it adds "
-                "nothing here: its income or cost was in the earlier books.")
+DEPOSIT_WORDS = "A deposit counts as income on the day an invoice takes it."
+OPENING_NOTE = ("500.00 came in on old invoices. It is not in this profit. The books do not know if your earlier "
+                "books were on the cash basis. Say it once and the report is right.")
 
 
 def _answers(books) -> dict[str, dict]:
@@ -456,8 +457,9 @@ def test_each_document_counts_on_a_cash_basis_as_its_money_moves(books):
     """Cases 2b, 6, 6b, 7, 9, 12, 16 and 16b of the cash-basis list, as steps on one set of books: two income
     lines each take their share; an opening invoice's payment counts nothing and carries one note line in its
     period only; a delivery and a stock invoice count their cost on their own date; a final netting a deposit
-    counts only as it is paid; a supplier credit counts no cost; and every dated posting counts the same on
-    both bases."""
+    counts the deposit on its own day and the rest as it is paid; a supplier credit counts no cost; every dated
+    posting counts the same on both bases; and at the end the change of money is the profit and every amount left
+    out."""
     eng, owner, monkeypatch = books
     _approve(eng, owner, "add_customer", {"name": "Initech"})
     _approve(eng, owner, "add_customer", {"name": "Hooli"})
@@ -518,7 +520,7 @@ def test_each_document_counts_on_a_cash_basis_as_its_money_moves(books):
     assert _profit_moved(before, after, "cash Oct") == Decimal("-60.00")
     assert _profit_moved(before, after, "accrual Oct") == Decimal("140.00")
 
-    # 6b: a paid deposit counts nothing; the final netting it counts its goods by the share paid of its net total
+    # 6b: a paid deposit counts nothing until the final takes it
     before = after
     _approve(eng, owner, "add_account", dict(DEPOSITS))
     quote = _on(books, "2026-10-02", "create_estimate", {
@@ -531,9 +533,10 @@ def test_each_document_counts_on_a_cash_basis_as_its_money_moves(books):
     assert final["total"] == "1600.00", final
     _pay(books, "2026-11-10", "800.00", final["number"])
     after = _answers(books)
-    assert _moved(before, after) == {"cash Oct": {}, "cash Nov": {"4100": "1000.00"},
+    # the final of 7 Oct takes the deposit: its 400.00 is income that day, the rest as it is paid
+    assert _moved(before, after) == {"cash Oct": {"4100": "400.00"}, "cash Nov": {"4100": "800.00"},
                                      "accrual Oct": {"4100": "2000.00"}}
-    assert ("counts the deposit money only as the final is paid" in after["cash Nov"]["text"]), after["cash Nov"]
+    assert DEPOSIT_WORDS in after["cash Nov"]["text"].split("\n"), after["cash Nov"]
 
     # 9: a supplier credit counts no cost; the bill's cost counts as it is paid
     before = after
@@ -586,3 +589,11 @@ def test_each_document_counts_on_a_cash_basis_as_its_money_moves(books):
     assert OPENING_NOTE in after["cash Oct"]["text"].split("\n"), after["cash Oct"]["text"]
     assert OPENING_NOTE not in after["cash Nov"]["text"], after["cash Nov"]["text"]
     assert after["cash Nov"]["data"]["rows"], after["cash Nov"]
+
+    # the whole ledger is told: the change of money is the profit and every amount left out, to the cent
+    for name in ("cash Oct", "cash Nov"):
+        data = after[name]["data"]
+        assert data["difference"] == "0.00", data
+        assert Decimal(data["money_change"]) == Decimal(data["profit"]) + sum(
+            (Decimal(x["amount"]) for x in data["left_out"]), Decimal(0)), data
+        assert "is not explained" not in after[name]["text"], after[name]["text"]

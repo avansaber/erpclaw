@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -27,13 +28,17 @@ from mcp.types import (CallToolResult, ListToolsResult, TextContent, Tool,
                        ToolAnnotations)
 
 from . import areas, cards, held, limits, text
-from .cards import POSTED, WAITS, Card, CardStore, utcnow
+from .cards import POSTED, REFUSED, WAITS, Card, CardStore, utcnow
 from .kept import KeptSet, loader_on
 from .settings import Settings
 
 log = logging.getLogger(__name__)
 
 STATUS_TOOL = "get_approval_status"
+#: Seconds that one handshake text stands when no card was answered.
+HANDSHAKE_KEEP = 5.0
+#: How many cards of the person the status tool lists.
+STATUS_CARDS = 10
 #: The loader: loads one area of tools into the person's list.
 LOADER_TOOL = "load_tools"
 #: The chat program's own consent check, before each request to a model's provider: live, the route's consent
@@ -197,7 +202,11 @@ def slim_schema(node):
 def status_tool_def() -> Tool:
     """The one tool that is not an action: this conversation's card state."""
     return Tool(name=STATUS_TOOL, title=tool_title(STATUS_TOOL),
-                description="The state of this conversation's newest approval card.",
+                description=("The state of this conversation's newest approval card. With more than one card "
+                             "it also lists the last ten cards of this person here, newest first, from the "
+                             "books: what each was, who or what it was for, and whether it is waiting, "
+                             "approved, declined, refused or out of date. Use it to tell what became of "
+                             "each card that was made."),
                 input_schema={"type": "object", "properties": {}},
                 annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False,
                                             idempotent_hint=True, open_world_hint=False))
@@ -230,6 +239,33 @@ def conversation_id_from_meta(meta: object) -> str | None:
     if not session_id:
         return None
     return str(uuid.uuid5(uuid.NAMESPACE_URL, "session:" + str(session_id)))
+
+
+#: The first protocol version with no handshake and no transport session.
+MODERN_PROTOCOL = "2026-07-28"
+
+
+def connection_of(ctx) -> str:
+    """The connection that a request came in on, as the protocol knows it: the
+    transport session id when the transport has one, else a mark that this
+    server puts on the connection; empty for the newer protocol, which has
+    neither. A chat program never sends it, and a new
+    connection never has the value of an older one."""
+    connection = getattr(getattr(ctx, "session", None), "_connection", None)
+    if connection is None:
+        return ""
+    session_id = getattr(connection, "session_id", None)
+    if session_id:
+        return "session:" + str(session_id)
+    if str(getattr(connection, "protocol_version", "")) >= MODERN_PROTOCOL:
+        # The newer protocol has no transport session: each request is a
+        # connection of its own, so no connection part is told (the key of a
+        # kept call is the number, the name and the fields, as it was).
+        return ""
+    state = getattr(connection, "state", None)
+    if isinstance(state, dict):
+        return "mark:" + state.setdefault("books_server_connection", uuid.uuid4().hex)
+    return ""
 
 
 def conversation_key(conversation_id: str | None, person: dict) -> str | None:
@@ -392,6 +428,54 @@ def _consent_pending(engine, card_id: str) -> bool:
 
     with read_only(engine) as conn:
         return conn.scalar(select(m.approval.c.status).where(m.approval.c.id == card_id)) == "pending"
+
+
+def _card_rows(engine, own_conversation: str | None, person: dict, refused_ids: set[str],
+               limit: int) -> list[dict]:
+    """The last ``limit`` cards that this person made in this conversation, as
+    the books keep them, the newest first. Plain values for ``status_card_line``.
+    The books hold every card, so a card answered long ago, or before a restart
+    of the server, is still here. A waiting card also says whom it waits for."""
+    from erpclaw_core import models as m
+    from sqlalchemy import select
+
+    company = _consent_company(engine)
+    if company is None:
+        return []
+    table = m.approval
+    where = [table.c.company_id == company, table.c.principal_id == str(person.get("id")),
+             table.c.conversation_id.is_(None) if own_conversation is None
+             else table.c.conversation_id == own_conversation]
+    with read_only(engine) as conn:
+        outcome = m.operation_outcome
+        was_refused = select(outcome.c.key).where(outcome.c.approval_id == table.c.id,
+                                                  outcome.c.status == "refused").exists()
+        found = conn.execute(select(table.c.id, table.c.contract, table.c.status, table.c.expires_at,
+                                    table.c.card_json, was_refused).where(*where).order_by(
+            table.c.created_at.desc(), table.c.id.desc()).limit(limit)).all()
+    rows = []
+    for card_id, contract, status, expires_at, card_json, refused_at_commit in found:
+        try:
+            card = json.loads(card_json)
+        except (TypeError, ValueError):
+            card = {}
+        rows.append({"id": card_id, "contract": contract, "status": status,
+                     "refused": bool(refused_at_commit), "expires_at": expires_at, "card": card if isinstance(card, dict) else {}})
+    ready = None
+    if any(row["status"] == "pending" for row in rows):
+        try:
+            ready = {entry.get("card_id") for entry in door.own_waiting(engine, person)}
+        except Exception:
+            log.exception("the waiting cards could not be read for the status list")
+    now = utcnow()
+    lines = []
+    for row in rows:
+        waits_for = None
+        if ready is not None:
+            waits_for = "you" if row["id"] in ready else "another person"
+        lines.append(cards.status_card_line(row, now=now, waits_for=waits_for,
+                                            refused=row["refused"] or row["id"] in refused_ids))
+    return lines
 
 
 def _consent_company(engine) -> str | None:
@@ -677,19 +761,35 @@ async def expire_card(engine, card: Card) -> None:
 async def status_payload(engine, store: CardStore, conversation_id: str | None,
                          person: dict) -> dict:
     """The ``get_approval_status`` answer: the newest card that the person
-    who asks prepared in this conversation. With no session id the
-    conversation is the person's own, never one shared by every caller."""
+    who asks prepared in this conversation, as before. With two cards or
+    more, ``cards`` follows: the last ten of this person in this
+    conversation, the newest first, read from the books, each with what it
+    was and whether it waits, is approved, declined, refused or out of date.
+    With no session id the conversation is the person's own, never one
+    shared by every caller."""
     now = utcnow()
-    card = store.newest_for(conversation_id, now, preparer_id=person.get("id"))
-    if card is None:
-        return cards.status_result("none")
-    if cards.expired_due(card, now):
-        await expire_card(engine, card)
-    if card.state == WAITS:
-        approvable = card.card.get("approvable", True)
-        return cards.status_result("waits",
-                                   waits_for="you" if approvable else "another person")
-    return cards.status_result("answered", outcome=card.outcome)
+    recent = store.recent_for(conversation_id, now, preparer_id=person.get("id"),
+                              limit=STATUS_CARDS)
+    for card in recent:
+        if cards.expired_due(card, now):
+            await expire_card(engine, card)
+    if recent:
+        card = recent[0]
+        if card.state == WAITS:
+            approvable = card.card.get("approvable", True)
+            answer = cards.status_result("waits",
+                                         waits_for="you" if approvable else "another person")
+        else:
+            answer = cards.status_result("answered", outcome=card.outcome)
+    else:
+        answer = cards.status_result("none")
+    refused = {one.card_id for one in recent if one.state == REFUSED}
+    lines = await anyio.to_thread.run_sync(
+        _card_rows, engine, conversation_key(conversation_id, person), person, refused,
+        STATUS_CARDS)
+    if len(lines) > 1 or (lines and not recent):
+        answer["cards"] = lines
+    return answer
 
 
 async def nothing_fits_payload(engine, person: dict, name: str, allowed: tuple[str, ...]) -> dict:
@@ -801,7 +901,22 @@ async def wait_with_elicitation(ctx, engine, settings: Settings, valid_for: time
 
 class BooksServer(Server):
     """The low-level server that declares a tool list that can change: the
-    chat program relists tools only on connect and on that notice."""
+    chat program relists tools only on connect and on that notice.
+
+    The text it says at the handshake is made at each read, so a chat that
+    connects after the set-up hears the books as they are now."""
+
+    def __init__(self, *args, instructions=None, **kwargs):
+        self._instructions_for = instructions if callable(instructions) else (lambda: instructions)
+        super().__init__(*args, instructions=None, **kwargs)
+
+    @property
+    def instructions(self):
+        return self._instructions_for()
+
+    @instructions.setter
+    def instructions(self, _value) -> None:
+        """The base class sets its own value at start; the text comes from the maker."""
 
     def create_initialization_options(self, notification_options=None, *args, **kwargs):
         return super().create_initialization_options(
@@ -830,20 +945,30 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         kept = None
     elif kept is None:
         kept = KeptSet(start_areas=settings.start_areas)
-    # by (person, conversation_key, call id): the first result of each
-    # tools/call, so a repeated call id returns it and makes no new card.
-    # The call id is the JSON-RPC request id; it never leaves this process.
+    # by (person, conversation_key, connection, call id, name and fields): the
+    # first result of each tools/call, so a repeated call on one connection,
+    # with the same id, name and fields, returns it and makes no new card. The
+    # same id with another name or other fields is a new call, and so is any
+    # call on another connection: a chat program that connects again in the
+    # same conversation counts its call ids from the start. The call id is the
+    # JSON-RPC request id; it never leaves this process.
     calls: dict[tuple, dict] = {}
 
-    def call_key(person_id: str, own_conv: str | None, request_id: object) -> tuple | None:
-        """The dedup key for a call, or None when the call carries no id."""
+    def call_key(person_id: str, own_conv: str | None, request_id: object,
+                 name: str, arguments: dict, connection: str) -> tuple | None:
+        """The dedup key for a call, or None when the call carries no id. It
+        holds the connection too: a call number counts inside one connection,
+        so a new connection never gets the answer of an older one."""
         if request_id is None:
             return None
         try:
             rid = str(request_id)
+            same = json.dumps([name, arguments], sort_keys=True, default=str, ensure_ascii=True)
         except Exception:
             return None
-        return (person_id, own_conv, hashlib.sha256(rid.encode("utf-8", errors="surrogatepass")).digest())
+        return (person_id, own_conv, connection,
+                hashlib.sha256(rid.encode("utf-8", errors="surrogatepass")).digest(),
+                hashlib.sha256(same.encode("utf-8", errors="surrogatepass")).digest())
 
     def sweep_calls(now) -> None:
         """Drop call results older than an hour; past the bound, drop the
@@ -1272,7 +1397,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                 raise
             except Exception as exc:
                 return failure_result(name, exc)
-        key = call_key(person_id, own_conversation, request_id)
+        key = call_key(person_id, own_conversation, request_id, name, arguments,
+                       connection_of(ctx))
         if key is None:
             result, _card = await run_owned_call(
                 ctx, name, arguments, person, person_id, conversation_id,
@@ -1349,16 +1475,34 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             return ok_result(cards.card_waits_you(card.action, page_url(settings, card))), card
         return await wait_with_elicitation(ctx, engine, settings, validity, card), card
 
-    # The handshake knows no route (the chat program sends it with each tool
-    # call), so on books without the test or demo mark no consent is live for
-    # it, and the handshake text holds no books data (text.build).
-    with door.screened_by_caller():
-        instructions = text.build(engine, loader=kept is not None)
-    if credentials.check(instructions):
-        instructions = f"{credentials.WITHHELD} {text.TOOLS}"
-        if kept is not None:
-            instructions += f" {text.LOADER}"
-        if credentials.check(instructions):
-            instructions = credentials.WITHHELD
-    return BooksServer("books", instructions=instructions,
+    handshake: dict = {"text": None, "stamp": None, "at": 0.0}
+
+    def handshake_text() -> str:
+        """The text for one connection, from the books as they are now. The
+        handshake knows no route (the chat program sends it with each tool
+        call), so on books without the test or demo mark no consent is live
+        for it, and the text holds no books data (text.build). The books are
+        read again after any answered card and after ``HANDSHAKE_KEEP``
+        seconds; between those a connection gets the last text, so a burst of
+        connections costs one read."""
+        stamp = cards.answers_seen()
+        if (handshake["text"] is not None and handshake["stamp"] == stamp
+                and time.monotonic() - handshake["at"] < HANDSHAKE_KEEP):
+            return handshake["text"]
+        try:
+            with door.screened_by_caller():
+                said = text.build(engine, loader=kept is not None)
+        except Exception:
+            log.exception("the handshake text could not be built")
+            said = text.TOOLS + (f" {text.LOADER}" if kept is not None else "")
+        if credentials.check(said):
+            said = f"{credentials.WITHHELD} {text.TOOLS}"
+            if kept is not None:
+                said += f" {text.LOADER}"
+            if credentials.check(said):
+                said = credentials.WITHHELD
+        handshake.update(text=said, stamp=stamp, at=time.monotonic())
+        return said
+
+    return BooksServer("books", instructions=handshake_text,
                        on_list_tools=on_list_tools, on_call_tool=on_call_tool)

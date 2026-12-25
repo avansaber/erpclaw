@@ -1,6 +1,5 @@
 """Bill project time and reconcile it with the tagged books."""
 
-from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -183,7 +182,7 @@ def test_billing_takes_each_entry_once(harbor, monkeypatch):
 
 
 def test_a_cancelled_invoice_frees_its_time(harbor, monkeypatch):
-    """2. Sales cancels and rebills. Projects reads a simulated credited invoice status."""
+    """2. Sales cancels and rebills. A credit note on the billed lines makes the billing read credited."""
     first = harbor.play("bill_project_time", **BILL)["data"]
     billed = harbor.read("list_time", state="billed")["entries"]
     assert len(billed) == 3 and {row["invoice"] for row in billed} == {first["invoice"]}
@@ -200,18 +199,7 @@ def test_a_cancelled_invoice_frees_its_time(harbor, monkeypatch):
     assert [(r["number"], r["status"], r["hours"]) for r in rows] == [
         (second["number"], "submitted", "9"), (first["number"], "cancelled", "9")]
     assert harbor.read("list_projects")["projects"][0]["hours_unbilled"] == "0"
-    credit = harbor.act("create_credit_note", invoice=second["invoice"], everything=True)
-    assert credit["code"] == "credit_line_without_item"
-    # Sales refuses credit notes for account lines. Supply the credited answer through the service boundary.
-    service = REGISTRY.services["sales.invoice_state"]
-
-    def credited_status(ctx, inp):
-        result = service.fn(ctx, inp)
-        if result["number"] == second["invoice"]:
-            return {**result, "status": "credited", "outstanding": "0.00", "credited": result["total"]}
-        return result
-
-    monkeypatch.setitem(REGISTRY.services, "sales.invoice_state", replace(service, fn=credited_status))
+    harbor.play("create_credit_note", invoice=second["invoice"], everything=True)  # lines with no item go back now
     assert harbor.read("list_time", state="billed")["hours"] == "9"
     assert harbor.read("list_project_billings", project="Harbor")["billings"][0]["status"] == "credited"
 

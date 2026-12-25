@@ -3,14 +3,15 @@
 The four documents' tables are insert-only, so a document's undo is its reversal posting itself: from the
 reversal's date the document no longer counts in the invoice's open amount, the cancel guard, the reports, the
 statement or the exports (each reads the reversal posting). A credit note, a discount or a write-off gives its
-amount back to the invoice's outstanding; a refund gives back to each payment exactly the credit it took.
+amount back to the invoice's outstanding; a refund gives back to each payment exactly the credit it took from
+its money ahead, and each invoice it stood on is paid again by the part it gave back there.
 
 Each card is in the shape of `cancel_invoice`: the mirror, dated today unless the owner said a date, never before
 the original; a second undo is refused by the ledger. The reversal posting is written first, then the invoice or
 payment row, so the database rules (sales_0020) find the reversal by its posting.
 
-A document matched to a bank statement line leaves that line in the same commit: the line goes back to unmatched,
-and a reconciled statement reopens.
+A document paired with a bank line leaves that line in the same commit when the month is open: the line is open
+again with its rest. A closed statement stays closed, and the undo waits on the list of the next card.
 """
 from __future__ import annotations
 
@@ -35,8 +36,8 @@ from . import tables as t
 
 KINDS = {"credit_note": ("sales_credit_note", "credit note"), "discount": ("sales_discount", "discount"),
          "write_off": ("sales_write_off", "write-off"), "refund": ("sales_refund", "refund")}
-BANK_WORDS = ("If a bank statement line is matched to it, that line goes back to unmatched, and a reconciled "
-              "statement reopens.")
+BANK_WORDS = ("If a bank line is paired with it: in an open month that line is open again. A closed statement "
+              "stays closed, and this undo waits on the list.")
 
 
 def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None) -> str:
@@ -58,7 +59,10 @@ class UndoPlan:
     outstanding: Decimal | None = None
     status: str | None = None
     payments: list[tuple[dict, Decimal]] = field(default_factory=list)  # a refund's payments and the credit back
+    # a refund's invoices: (invoice as read, money it gave back there, outstanding after, status after)
+    invoices: list[tuple[dict, Decimal, Decimal, str]] = field(default_factory=list)
     stock: dict | None = None     # a credit note's returns, reversed
+    deposits: list = field(default_factory=list)  # the deposits a whole credit note put back, taken off again
 
 
 def _reversal(ctx: Ctx, voucher_type: str, voucher_id: str) -> dict | None:
@@ -110,17 +114,14 @@ def _standing_rows(ctx: Ctx, table, voucher_type: str, invoice_id: str) -> list[
 
 
 def _invoice_after(ctx: Ctx, kind: str, inv: dict, doc: dict, amount: Decimal) -> tuple[Decimal, str]:
-    """The invoice's outstanding and status once the document is undone: a standing payment, discount or write-off
-    leaves it partly paid; with none it is submitted (a credit note keeps an open invoice's status)."""
+    """The invoice's outstanding and status once the document is undone, from its amounts by the one rule
+    (`s.new_status`). A written-off invoice takes no undo but the undo of its write-off."""
     if inv["status"] == "written_off" and kind != "write_off":
-        raise Refusal(f"{inv['number']} is written off; reverse its write-off first.", "is_written_off",
-                      next_action="reverse_write_off")
+        raise Refusal(s.written_off_words(inv), "is_written_off", next_action="reverse_write_off")
     after = to_decimal(inv["outstanding"]) + amount
-    cut = bool(s.live_allocations(ctx, inv["id"]))
-    for table, vtype, k in ((t.discount, "sales_discount", "discount"),
-                            (t.writeoff, "sales_write_off", "write_off")):
-        cut = cut or any(r["id"] != doc["id"] or k != kind for r in _standing_rows(ctx, table, vtype, inv["id"]))
-    return after, ("partly_paid" if cut else "submitted")
+    if kind == "credit_note":
+        return after, s.invoice_status(ctx, inv, after, "undo", credits=-amount)
+    return after, s.invoice_status(ctx, inv, after, "undo", cuts=-amount)
 
 
 # ---------- the plans ----------
@@ -142,6 +143,7 @@ def plan_credit_note(ctx: Ctx, said: str, when: date) -> UndoPlan:
     inv = _invoice(ctx, doc["invoice_id"])
     amount = to_decimal(doc["total"])
     after, status = _invoice_after(ctx, "credit_note", inv, doc, amount)
+    deposits = _refuse_deposit_undo(ctx, doc, inv)
     returned = ctx.conn.execute(select(t.credit_note_return.c.id).join(
         t.credit_note_line, (t.credit_note_line.c.company_id == t.credit_note_return.c.company_id)
         & (t.credit_note_line.c.id == t.credit_note_return.c.credit_note_line_id)).where(
@@ -154,7 +156,44 @@ def plan_credit_note(ctx: Ctx, said: str, when: date) -> UndoPlan:
         stock = {**out, "read_set": [(t.credit_note_return.name, r) for r in returned]
                  + [tuple(r) for r in out["read_set"]]}
     return UndoPlan("credit_note", doc, doc["number"], amount, when, original, mirror, inv, after, status,
-                    stock=stock)
+                    stock=stock, deposits=deposits)
+
+
+def _refuse_deposit_undo(ctx: Ctx, doc: dict, inv: dict) -> list[dict]:
+    """The deposits a whole credit note of a final invoice put back, which its undo takes off the final again:
+    only while each is still free (not given back, not cancelled). Another credit note of a final is not undone
+    while its whole credit note stands: that one took everything that was left."""
+    line, note = t.credit_note_line, t.credit_note
+    ids = ctx.conn.execute(select(line.c.deposit_invoice_id).where(
+        line.c.company_id == ctx.company_id, line.c.credit_note_id == doc["id"],
+        line.c.deposit_invoice_id.is_not(None)).order_by(line.c.line_no)).scalars().all()
+    if not ids:
+        whole = ctx.conn.execute(select(note.c.number).where(
+            note.c.company_id == ctx.company_id, note.c.invoice_id == inv["id"], note.c.id != doc["id"],
+            s.note_standing(ctx, note.c.id),
+            select(line.c.id).where(line.c.company_id == ctx.company_id, line.c.credit_note_id == note.c.id,
+                                    line.c.deposit_invoice_id.is_not(None)).exists())).scalar()
+        if whole is not None:
+            raise Refusal(f"{whole} credits everything that was left on {inv['number']}, with its deposit. "
+                          f"Undo {whole} first.", "whole_credit_stands", next_action="reverse_credit_note",
+                          options=[whole])
+        return []
+    out = []
+    for deposit_id in ids:
+        dep = _invoice(ctx, deposit_id)
+        if dep["status"] == "cancelled":
+            raise Refusal(f"Deposit {dep['number']} is cancelled, so {doc['number']} can't be undone: "
+                          f"{inv['number']} would take it off again. Make a new invoice for what is sold instead.",
+                          "deposit_cancelled")
+        back = ctx.conn.execute(select(note.c.number).where(
+            note.c.company_id == ctx.company_id, note.c.invoice_id == deposit_id,
+            s.note_standing(ctx, note.c.id)).order_by(note.c.number)).scalar()
+        if back is not None:
+            raise Refusal(f"Deposit {dep['number']} was given back by {back}, so {doc['number']} can't take it off "
+                          f"{inv['number']} again. Undo {back} first.", "deposit_given_back",
+                          next_action="reverse_credit_note", options=[back])
+        out.append(dep)
+    return out
 
 
 def _pick(ctx: Ctx, kind: str, table, voucher_type: str, said_invoice: str, which: int | None) -> tuple[dict, dict]:
@@ -196,18 +235,36 @@ def plan_refund(ctx: Ctx, said: str, when: date) -> UndoPlan:
         raise Refusal(f"I can't find refund '{said}'.", "refund_unknown", field="refund")
     doc = dict(row)
     original, mirror = _mirror(ctx, "sales_refund", doc["id"], doc["number"], when)
-    rows = ctx.conn.execute(select(t.refund_allocation.c.amount, t.payment).join(
+    rows = ctx.conn.execute(select(t.refund_allocation.c.amount, t.refund_allocation.c.invoice_id, t.payment).join(
         t.payment, (t.payment.c.company_id == t.refund_allocation.c.company_id)
         & (t.payment.c.id == t.refund_allocation.c.payment_id)).where(
         t.refund_allocation.c.company_id == ctx.company_id, t.refund_allocation.c.refund_id == doc["id"])
         .order_by(t.payment.c.posting_date, t.payment.c.number)).mappings().all()
-    payments = [({k: v for k, v in r.items() if k != "amount"}, to_decimal(r["amount"])) for r in rows]
-    gone = [p["number"] for p, _ in payments if p["status"] != "submitted"]
-    if gone:
-        raise Refusal(f"{doc['number']} took credit from {', '.join(gone)}, which is reversed, so nothing can hold "
-                      "the credit back; it can't be undone.", "payment_reversed")
+    parts = [({k: v for k, v in r.items() if k not in ("amount", "invoice_id")}, r["invoice_id"],
+              to_decimal(r["amount"])) for r in rows]
+    # A part from the money ahead goes back to its payment's credit; when the payment was undone since, nothing
+    # holds it, and nothing must: the ledger and the list agree without a write on the payment.
+    payments = [(p, amt) for p, invoice_id, amt in parts if invoice_id is None and p["status"] == "submitted"]
+    invoices = []
+    for invoice_id in dict.fromkeys(i for _, i, _ in parts if i is not None):
+        inv = _invoice(ctx, invoice_id)
+        back = sum((amt for _, i, amt in parts if i == invoice_id), Decimal(0))
+        if inv["status"] == "written_off":
+            raise Refusal(s.written_off_words(inv), "is_written_off", next_action="reverse_write_off")
+        owed = to_decimal(inv["outstanding"])
+        if owed < back:  # the undo would leave the invoice owing below zero
+            customer = s.customer_name(ctx, inv["customer_id"])
+            notes = [r["number"] for r in _standing_rows(ctx, t.credit_note, "sales_credit_note", inv["id"])]
+            words = (f"{inv['number']} owes {fmt(owed, ctx.currency)} {ctx.currency}, less than the "
+                     f"{fmt(back, ctx.currency)} that {doc['number']} gave back on it. If the "
+                     f"{fmt(back, ctx.currency)} came back, record it as a payment from {customer}.")
+            if notes:
+                words += f" If both were a mistake, undo the credit note first ({', '.join(notes)})."
+            raise Refusal(words, "refund_has_credit_note", next_action="record_payment")
+        after = owed - back
+        invoices.append((inv, back, after, s.invoice_status(ctx, inv, after, "undo", kept=back)))
     return UndoPlan("refund", doc, doc["number"], to_decimal(doc["amount"]), when, original, mirror,
-                    payments=payments)
+                    payments=payments, invoices=invoices)
 
 
 # ---------- the commit ----------
@@ -252,6 +309,14 @@ def apply_undo(ctx: Ctx, plan: UndoPlan) -> dict:
             status=plan.status))
         if res.rowcount != 1:
             raise Refusal("That invoice changed while the undo was being saved; nothing was saved.", "conflict")
+    for inv, back, after, status in plan.invoices:  # a refund's part on an invoice: it is paid again
+        res = ctx.conn.execute(t.invoice.update().where(
+            t.invoice.c.id == inv["id"], t.invoice.c.outstanding == inv["outstanding"],
+            t.invoice.c.functional_outstanding == inv["functional_outstanding"]).values(
+            outstanding=after, functional_outstanding=to_decimal(inv["functional_outstanding"]) - back,
+            status=status))
+        if res.rowcount != 1:
+            raise Refusal("That invoice changed while the undo was being saved; nothing was saved.", "conflict")
     for pay, back in plan.payments:
         res = ctx.conn.execute(t.payment.update().where(
             t.payment.c.id == pay["id"], t.payment.c.unallocated == pay["unallocated"],
@@ -289,6 +354,9 @@ def _card(ctx: Ctx, plan: UndoPlan, said_date: date | None, title: str) -> Previ
         sh.line("Status after", plan.status)
     for pay, back in plan.payments:
         sh.line(pay["number"], f"credit back {_money(sh, back)}")
+    for inv, back, after, status in plan.invoices:
+        sh.line(inv["number"], f"{_money(sh, back)} paid again; it owes {_money(sh, after)}, "
+                               f"{status.replace('_', ' ')}")
     if manifest_of("bank") is not None:
         sh.line("Bank line", BANK_WORDS)
     _books(sh, ctx, plan.mirror)
@@ -304,7 +372,8 @@ def _card(ctx: Ctx, plan: UndoPlan, said_date: date | None, title: str) -> Previ
     for w in _period_warning(ctx, plan.label, plan.original, plan.when):
         sh.warning(w)
     sh.title(title)
-    figures = [(p["id"], p["unallocated"]) for p, _ in plan.payments]
+    figures = [(p["id"], p["unallocated"]) for p, _ in plan.payments] + [
+        (i["id"], i["outstanding"], i["status"]) for i, _, _, _ in plan.invoices]
     inv = plan.invoice or {}
     # the approval amount: the reversed document's total in the books currency
     books = sum((ln.functional_debit if ln.functional_debit is not None else ln.debit
@@ -319,7 +388,9 @@ def _read_set(ctx: Ctx, plan: UndoPlan) -> list[tuple[str, str]]:
             ("posting", plan.original["id"])]
     if plan.invoice is not None:
         rows.append(("sales_invoice", plan.invoice["id"]))
+    rows += [("sales_invoice", d["id"]) for d in plan.deposits]
     rows += [("sales_payment", p["id"]) for p, _ in plan.payments]
+    rows += [("sales_invoice", i["id"]) for i, _, _, _ in plan.invoices]
     if plan.stock is not None:
         rows += [*plan.stock["read_set"],
                  *[("item", mv["item"]) for mv in plan.stock["mirror_entries"]],
@@ -335,10 +406,11 @@ def _result(ctx: Ctx, plan_kind: str, label: str, amount: Decimal, when: date, a
 
 
 def _after_text(ctx: Ctx, plan: UndoPlan) -> str:
-    if plan.invoice is not None:
-        inv = _invoice(ctx, plan.invoice["id"])
-        return f" {inv['number']} now owes {fmt(inv['outstanding'], ctx.currency)} {ctx.currency}."
-    return ""
+    text = ""
+    for before in ([plan.invoice] if plan.invoice is not None else []) + [i for i, _, _, _ in plan.invoices]:
+        inv = _invoice(ctx, before["id"])
+        text += f" {inv['number']} now owes {fmt(inv['outstanding'], ctx.currency)} {ctx.currency}."
+    return text
 
 
 def _commit(ctx: Ctx, plan: UndoPlan, key: str) -> Result:
@@ -416,6 +488,7 @@ CONTRACTS = [
               "Undo a write-off of an invoice: the exact mirror of its posting; the invoice is owed again.",
               "Undo a write-off"),
     _contract("reverse_refund", ReverseRefund,
-              "Undo a refund to a customer: the exact mirror of its posting; the credit goes back to its payments.",
+              "Undo a refund to a customer: the exact mirror of its posting; the credit goes back to its payments, "
+              "and an invoice it stood on is paid again.",
               "Undo a refund"),
 ]

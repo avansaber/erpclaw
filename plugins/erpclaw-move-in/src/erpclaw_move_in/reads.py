@@ -1,4 +1,8 @@
-"""The move-in reads: the header row of a held file, and the batches' status.
+"""The move-in reads: the files held for the person, the header row of a held file, and the batches' status.
+
+`movein_files` lists the files this person handed in, with the day and the number of rows of each, and shows
+the first rows of the one file that is named. It reads only this person's uploads of these books, and every cell
+passes the key check before a row is shown.
 
 `movein_file_header` answers the header row only of a held file, never a
 data row: the model names the column map from it. `movein_status` answers
@@ -6,10 +10,14 @@ each batch with its old-to-new lines, and the sign-off. Both read only.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
 from pydantic import Field
 from sqlalchemy import select
 
 from erpclaw_core import models as m
+from erpclaw_core import uploads
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result
 from erpclaw_core.declarations import ToolPlace
@@ -17,9 +25,10 @@ from erpclaw_core.declarations import ToolPlace
 from . import card as card_frame
 from . import csv_file
 from .batches import signed_off
-from .held import held_file
+from .held import _person, held_file
 
 STATUS_LINES = 20
+FILE_ROWS = 20
 
 
 def _tables():
@@ -27,6 +36,77 @@ def _tables():
     from . import tables as movein_tables
 
     return movein_tables
+
+
+class MoveinFiles(Input):
+    file: str | None = Field(
+        default=None, min_length=1, max_length=200,
+        description="One held file's name, to see its first 20 rows. Left out, the list of the files held.")
+
+
+def _day(ctx: Ctx, stamp: datetime) -> str:
+    """The day a file was handed in, on the company's clock."""
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(ZoneInfo(ctx.extra.get("time_zone") or "UTC")).date().isoformat()
+
+
+def _rows_of(ctx: Ctx, row: dict) -> tuple[int | None, list[str] | None, list[list[str]], str | None]:
+    """The rows of one held file: the count, its header, the first rows, and why they are not shown. Only a CSV
+    file has rows; one that does not parse, or holds a key, shows none and says why."""
+    if row["media_type"] != "text/csv":
+        return None, None, [], "not a CSV file, so it has no rows"
+    try:
+        _upload, data = uploads.read(ctx, row["id"])
+        parsed = csv_file.parse(data, row["name"])
+    except Refusal as refused:
+        return None, None, [], refused.message
+    return (len(parsed.rows), list(parsed.header),
+            [list(entry.cells) for entry in parsed.rows[:FILE_ROWS]], None)
+
+
+def run_movein_files(ctx: Ctx, inp: MoveinFiles) -> Result:
+    person = _person(ctx)
+    held = uploads.held(ctx, person)
+    if inp.file is not None:
+        held = [row for row in held if row["name"] == inp.file]
+        if not held:
+            names = sorted({row["name"] for row in uploads.held(ctx, person)})
+            raise Refusal("No held file has that name. Upload the file first; nothing was changed.",
+                          "upload_unknown", options=names, field="file",
+                          choices=[{"label": name, "ref": name} for name in names])
+        held = [max(held, key=lambda row: (row["created_at"], row["id"]))]
+    files = []
+    for row in held:
+        count, header, first, why = _rows_of(ctx, row)
+        entry = {"name": row["name"], "day": _day(ctx, row["created_at"]), "rows": count}
+        if why is not None:
+            entry["note"] = why
+        if inp.file is not None:
+            entry.update({"header": header, "first_rows": first})
+        files.append(entry)
+    if not files:
+        return Result("No files are held for you.", {"files": []})
+    if inp.file is None:
+        lines = [f"{f['name']}: {f['day']}, " + (f"{f['rows']} rows" if f["rows"] is not None else f["note"])
+                 for f in files]
+        return Result("\n".join(lines), {"files": files})
+    one = files[0]
+    if one["rows"] is None:
+        return Result(f"{one['name']}: {one['day']}, {one['note']}.", {"files": files})
+    shown = len(one["first_rows"])
+    lines = [f"{one['name']}: {one['day']}, {one['rows']} rows. The first {shown}:",
+             ", ".join(one["header"])]
+    lines += [", ".join(cells) for cells in one["first_rows"]]
+    return Result("\n".join(lines), {"files": files})
+
+
+MOVEIN_FILES_CONTRACT = Contract(
+    "movein_files", "move_in", "read",
+    "List the files held now for this person in these books (kept for 24 hours), with the day and the number "
+    "of rows of each. Name one file to see its first 20 rows. It never shows a file of another person or "
+    "another company.",
+    MoveinFiles, run=run_movein_files)
 
 
 class MoveinFileHeader(Input):
@@ -123,7 +203,8 @@ MOVEIN_STATUS_CONTRACT = Contract(
     MoveinStatus, run=run_movein_status)
 
 
-CONTRACTS = [MOVEIN_FILE_HEADER_CONTRACT, MOVEIN_STATUS_CONTRACT]
+CONTRACTS = [MOVEIN_FILES_CONTRACT, MOVEIN_FILE_HEADER_CONTRACT, MOVEIN_STATUS_CONTRACT]
 
-DECLARES = {"tool_areas": {"movein_file_header": ToolPlace(area="move_in", place=10),
+DECLARES = {"tool_areas": {"movein_files": ToolPlace(area="move_in", place=5),
+                           "movein_file_header": ToolPlace(area="move_in", place=10),
                            "movein_status": ToolPlace(area="move_in", place=110)}}

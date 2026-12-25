@@ -149,8 +149,8 @@ def test_a_zero_tax_included_after_thirteen_and_seven_never_takes_the_rest(books
     assert rows["Untaxed"] == "83.33 USD"
     assert rows["Total"] == "100.00 USD"
     # ZERO0 is last by name, but a 0% tax takes no rest: the 0.01 goes to PST7, the last one above 0%.
-    # The card lists no tax that comes to 0.00; the stored rows below keep ZERO0 at 0.00.
-    assert _tax_lines(card) == ["GST13 on 83.33 = 10.83", "PST7 on 83.33 = 5.84"]
+    # The card shows a tax of 0.00 as its own row, as the stored rows below do.
+    assert _tax_lines(card) == ["GST13 on 83.33 = 10.83", "PST7 on 83.33 = 5.84", "ZERO0 on 83.33 = 0.00"]
     ledger = _ledger(posted)
     assert ("1200", "debit", "100.00") in ledger
     assert [line for line in ledger if line[0] == "4100"] == [("4100", "credit", "83.33")]

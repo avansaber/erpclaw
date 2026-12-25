@@ -75,39 +75,12 @@ def _period_sums(ctx: Ctx, ids: list[str], from_date, to_date) -> dict:
     return out
 
 
-def _unclosed(ctx: Ctx, pl_ids: list[str], fy_start) -> tuple[Decimal, list[int]]:
-    """Income less expense dated before this fiscal year, and the earlier years not closed.
-
-    A close zeroes every income and expense balance up to its year's end (`core/ledger.py` `close_year`, years
-    close in order), and its closing posting counts here, so a closed year adds nothing: what is left is the profit
-    (a loss below zero) of the earlier years not closed. The year cut keeps it out of the income and expense
-    openings while its other side stays in the balance-sheet openings, so on balanced books it is exactly closing
-    debits less closing credits."""
-    profit = ZERO
-    if pl_ids:
-        read_ids = shared.with_merged(pl_ids, shared.merge_targets(ctx))
-        le, p = m.ledger_entry, m.posting
-        for row in ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit)
-                                    .join(p, p.c.id == le.c.posting_id)
-                                    .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
-                                           p.c.posting_date < fy_start)).all():
-            profit += row.functional_credit - row.functional_debit
-    fy = m.fiscal_year
-    labels = list(ctx.conn.execute(select(fy.c.label).where(
-        fy.c.company_id == ctx.company_id, fy.c.status != "closed", fy.c.start_date < fy_start)
-        .order_by(fy.c.start_date)).scalars())
-    return profit, labels
-
-
 def _unclosed_line(sh: Shown, profit: Decimal, labels: list[int]) -> tuple[str, str]:
     """The one line that says the earlier years are not closed and that their profit or loss is the difference,
     with the figure it shows."""
     side = "profit" if profit > 0 else "loss"
     shown = sh.amount(abs(profit), "total", f"unclosed {side}")
-    if len(labels) == 1:
-        years, its = f"Fiscal year {labels[0]} is", "its"
-    else:
-        years, its = f"Fiscal years {', '.join(map(str, labels[:-1]))} and {labels[-1]} are", "their"
+    years, its = shared.years_not_closed(labels)
     more, less = ("debits", "credits") if profit > 0 else ("credits", "debits")
     return (f"{years} not closed: {its} {side} of {shown} is not in the income and expense openings, "
             f"which is why closing {more} exceed closing {less}."), shown
@@ -156,7 +129,7 @@ def build(ctx: Ctx, inp) -> Result:
         closing_debit += cd
         closing_credit += cc
     balanced = closing_debit == closing_credit
-    unclosed, open_years = (ZERO, []) if balanced else _unclosed(ctx, pl_ids, fy_start)
+    unclosed, open_years = (ZERO, []) if balanced else shared.unclosed(ctx, pl_ids, fy_start)
     # on balanced books only an earlier year not closed makes the two sides differ, and by exactly its profit
     if not balanced and (closing_debit - closing_credit != unclosed or not open_years):
         d_shown = fmt(closing_debit, ctx.currency)

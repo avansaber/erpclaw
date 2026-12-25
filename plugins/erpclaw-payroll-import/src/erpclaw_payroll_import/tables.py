@@ -116,7 +116,42 @@ pay_run_payment = Table(
     info={"runtime": Runtime(insert=True, update=("status",))},
 )
 
-TABLES = (pay_map, pay_map_line, pay_run, pay_run_line, pay_run_payment)
+# What a part of a wage payment paid when it paid no pay run: the opening balance or wages booked by hand (the
+# posting that owed them), or more than was owed (no such posting). One standing answer for each payment, owed
+# posting and account; an empty owed posting counts as different in a unique index, so "more than owed" has an
+# index of its own. Taken back, the row stays with its status.
+wage_payment = Table(
+    "wage_payment", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("posting_id", String(36), nullable=False),
+    Column("owed_posting_id", String(36)),
+    Column("kind", String(12), nullable=False),
+    Column("account_id", String(36), nullable=False),
+    Column("amount", Text, nullable=False),
+    Column("status", String(12), nullable=False),
+    Column("operation_key", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("company_id", "id", name="uq_wage_payment_company_id"),
+    CheckConstraint("status IN ('linked', 'taken_back')", name="ck_wage_payment_status"),
+    CheckConstraint("kind IN ('opening', 'journal', 'over')", name="ck_wage_payment_kind"),
+    CheckConstraint("(kind = 'over') = (owed_posting_id IS NULL)", name="ck_wage_payment_owed"),
+    ForeignKeyConstraint(["company_id", "posting_id"], ["posting.company_id", "posting.id"],
+                         name="fk_wage_payment_posting"),
+    ForeignKeyConstraint(["company_id", "owed_posting_id"], ["posting.company_id", "posting.id"],
+                         name="fk_wage_payment_owed"),
+    ForeignKeyConstraint(["company_id", "account_id"], ["account.company_id", "account.id"],
+                         name="fk_wage_payment_account"),
+    Index("uq_wage_payment_linked", "company_id", "posting_id", "owed_posting_id", "account_id", unique=True,
+          postgresql_where=text("status = 'linked' AND owed_posting_id IS NOT NULL"),
+          sqlite_where=text("status = 'linked' AND owed_posting_id IS NOT NULL")),
+    Index("uq_wage_payment_over", "company_id", "posting_id", "account_id", unique=True,
+          postgresql_where=text("status = 'linked' AND kind = 'over'"),
+          sqlite_where=text("status = 'linked' AND kind = 'over'")),
+    info={"runtime": Runtime(insert=True, update=("status",))},
+)
+
+TABLES = (pay_map, pay_map_line, pay_run, pay_run_line, pay_run_payment, wage_payment)
 
 for _table in TABLES:
     _table.info["owner"] = "payroll_import"

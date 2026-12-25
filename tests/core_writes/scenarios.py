@@ -100,7 +100,8 @@ def add_app(request, engine):
 
 
 NO_MONEY_UPDATES = {"change_item": {"item": ("name",)}, "add_item": {"item": None},
-                    "set_policy_limit": {"policy_limit": None}}
+                    "set_policy_limit": {"policy_limit": None},
+                    "set_earlier_books": {"earlier_books": None, "earlier_books_item": None}}
 def add_item(request, engine):
     return ({"name": "Maple Dowel", "price": "12.50", "unit": "each", "kind": "service"},
             "Add Maple Dowel at 12.50 each as a service item.")
@@ -108,6 +109,10 @@ def add_item(request, engine):
 
 def set_policy_limit(request, engine):
     return {"amount": "500.00"}, "Set my posting limit to 500.00."
+
+
+def set_earlier_books(request, engine):
+    return {"earlier_books": "no"}, "Say that my earlier books did not count money on the day it came in or went out."
 
 
 def consent_hosted_model(request, engine):
@@ -158,7 +163,7 @@ NO_MONEY_SCENARIOS = {"consent_hosted_model": consent_hosted_model, "withdraw_ho
                       "change_item": change_item, "add_customer": add_customer, "add_supplier": add_supplier, "add_cash_account": add_cash_account,
                       "set_up_company": set_up_company, "resend_message": resend_message,
                       "switch_on_plugin": switch_on_plugin, "switch_off_plugin": switch_off_plugin, "add_app": add_app, "add_item": add_item,
-                      "set_policy_limit": set_policy_limit}
+                      "set_policy_limit": set_policy_limit, "set_earlier_books": set_earlier_books}
 
 
 def record_opening_position(request, engine):

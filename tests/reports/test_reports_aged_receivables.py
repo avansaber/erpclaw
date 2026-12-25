@@ -272,7 +272,7 @@ def test_4_unknown_customer_refuses(fresh):
     assert res["code"] == "customer_unknown"
 
 
-def test_5_nothing_owed_answers_no_entries(fresh):
+def test_5_nothing_owed_says_nobody_owes(fresh):
     res = door.act(
         fresh,
         "get_report",
@@ -282,7 +282,7 @@ def test_5_nothing_owed_answers_no_entries(fresh):
     assert res["kind"] == "read"
     assert res["data"]["rows"] == []
     assert res["data"]["total"] == "0"
-    assert "No entries in that period." in res["text"]
+    assert "Nobody owes anything." in res["text"]
 
 
 def test_6_bucket_edges(fresh):

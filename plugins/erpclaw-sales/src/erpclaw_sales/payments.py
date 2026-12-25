@@ -100,8 +100,15 @@ def _payment_plan(ctx: Ctx, inp: RecordPayment) -> s.PaymentPlan:
                           reference=inp.reference, currency=inp.currency, rate=inp.rate)
 
 
+def _shown(inv: dict) -> str:
+    """An invoice's number for a card, with the number it had in earlier books when it has one."""
+    return f"{inv['number']} (old number {inv['old_number']})" if inv.get("old_number") else inv["number"]
+
+
 def _opening_label(item: dict, customer: str) -> str:
-    return "opening balance " + (item["old_reference"] or f"{customer}, position {item['opening_sequence']}")
+    where = f"{item['source_number']} position {item['opening_sequence']}" if item.get("source_number") else \
+        f"position {item['opening_sequence']}"
+    return "opening balance " + (item["old_reference"] or f"{customer}, {where}")
 
 
 # Warnings about documents dated after the payment are listed one by one up to this many, then counted.
@@ -177,7 +184,7 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
             gain = plan.allocation_gains[pos] if pos < len(plan.allocation_gains) else Decimal(0)
             floc = bloc + gain
             sh.line("Applied to",
-                    f"{inv['number']} ({fmt(amt, pay_ccy)} {pay_ccy} = {sh.amount(floc)} {ctx.currency} of "
+                    f"{_shown(inv)} ({fmt(amt, pay_ccy)} {pay_ccy} = {sh.amount(floc)} {ctx.currency} of "
                     f"{fmt(inv['outstanding'], pay_ccy)} {pay_ccy} = "
                     f"{sh.amount(inv['functional_outstanding'])} {ctx.currency} outstanding), now {after}")
             if gain > 0:
@@ -187,7 +194,7 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
     else:
         for inv, amt in plan.allocations:
             after = "paid" if amt == to_decimal(inv["outstanding"]) else "partly paid"
-            sh.line("Applied to", f"{inv['number']} ({sh.amount(amt)} of {sh.amount(inv['outstanding'])} outstanding), "
+            sh.line("Applied to", f"{_shown(inv)} ({sh.amount(amt)} of {sh.amount(inv['outstanding'])} outstanding), "
                                   f"now {after}")
     for item, amt in plan.opening_allocations:
         after = "paid" if amt == to_decimal(item["outstanding"]) else "partly paid"
@@ -321,6 +328,53 @@ def _not_undone_by(seq):
                                         reversal.c.seq <= seq).exists()
 
 
+def _payment_seq(ctx: Ctx, payment_id: str):
+    """The place of a payment's posting in the ledger, as a subquery."""
+    return select(m.posting.c.seq).where(m.posting.c.company_id == ctx.company_id,
+                                         m.posting.c.voucher_type == "sales_payment",
+                                         m.posting.c.voucher_id == payment_id).scalar_subquery()
+
+
+_STATUS_THEN = {"paid": "paid", "partly_paid": "partly paid", "submitted": "open", "credited": "credited",
+                "written_off": "written off"}
+
+
+def _status_then(ctx: Ctx, a, payment_id: str) -> str:
+    """The invoice's status just after this payment, from what stood on it up to the payment's place in the
+    ledger (its sequence, taken under the chain head: never tied, never out of order), so a later document never
+    changes this text. The payments that stood then, less the refunds given back on the invoice that stood then;
+    the credit notes, discounts and write-offs likewise. The word is `new_status`'s."""
+    seq = _payment_seq(ctx, payment_id)
+
+    def standing(table, column, voucher_type):
+        return sum((to_decimal(x) for x in ctx.conn.execute(select(table.c[column]).join(
+            m.posting, (m.posting.c.voucher_type == voucher_type) & (m.posting.c.voucher_id == table.c.id)
+            & (m.posting.c.company_id == table.c.company_id)).where(
+            table.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq, _not_undone_by(seq))).scalars()),
+            Decimal(0))
+
+    reversal = m.posting.alias("payment_reversal")
+    upto = sum((to_decimal(x) for x in ctx.conn.execute(select(t.allocation.c.amount).join(
+        t.payment, t.payment.c.id == t.allocation.c.payment_id).join(
+        m.posting, (m.posting.c.voucher_type == "sales_payment") & (m.posting.c.voucher_id == t.payment.c.id)
+        & (m.posting.c.company_id == t.payment.c.company_id)).where(
+        t.allocation.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq,
+        ~select(reversal.c.id).where(reversal.c.reverses_posting_id == m.posting.c.id,
+                                     reversal.c.seq <= seq).exists())).scalars()), Decimal(0))
+    back = sum((to_decimal(x) for x in ctx.conn.execute(select(t.refund_allocation.c.amount).join(
+        m.posting, (m.posting.c.voucher_type == "sales_refund")
+        & (m.posting.c.voucher_id == t.refund_allocation.c.refund_id)
+        & (m.posting.c.company_id == t.refund_allocation.c.company_id)).where(
+        t.refund_allocation.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq, _not_undone_by(seq))).scalars()),
+        Decimal(0))
+    credits = standing(t.credit_note, "total", "sales_credit_note")
+    given = standing(t.discount, "amount", d.VOUCHER)
+    written = standing(t.writeoff, "amount", wo.VOUCHER)
+    kept = upto - back
+    owed = to_decimal(a.total) - kept - credits - given - written
+    return _STATUS_THEN[s.new_status(to_decimal(a.total), owed, kept, given + written != 0, None, credits != 0)]
+
+
 def _payment_text(ctx: Ctx, pay: dict) -> Result:
     """The result of a payment, rendered from its stored rows: the commit and the read-back say the same."""
     pay_ccy = pay.get("currency") or ctx.currency
@@ -330,46 +384,6 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
             t.invoice, t.invoice.c.id == t.allocation.c.invoice_id).where(
             t.allocation.c.payment_id == pay["id"]).order_by(t.invoice.c.posting_date, t.invoice.c.number)).all()
 
-        def seq_of(payment_id):
-            return select(m.posting.c.seq).where(m.posting.c.company_id == ctx.company_id,
-                                                 m.posting.c.voucher_type == "sales_payment",
-                                                 m.posting.c.voucher_id == payment_id).scalar_subquery()
-
-        def status_then(a) -> str:
-            """The invoice's status just after this payment, from the allocations of payments posted up to it, in the
-            ledger's own order (its sequence, taken under the chain head: never tied, never out of order), so a later
-            payment never changes this text."""
-            reversal = m.posting.alias("payment_reversal")
-            upto = ctx.conn.execute(select(t.allocation.c.amount).join(
-                t.payment, t.payment.c.id == t.allocation.c.payment_id).join(
-                m.posting, (m.posting.c.voucher_type == "sales_payment") & (m.posting.c.voucher_id == t.payment.c.id)
-                & (m.posting.c.company_id == t.payment.c.company_id)).where(
-                t.allocation.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-                ~select(reversal.c.id).where(reversal.c.reverses_posting_id == m.posting.c.id,
-                                             reversal.c.seq <= seq_of(pay["id"])).exists())).scalars()
-            credits = ctx.conn.execute(select(t.credit_note.c.total).join(
-                m.posting, (m.posting.c.voucher_type == "sales_credit_note") &
-                (m.posting.c.voucher_id == t.credit_note.c.id) &
-                (m.posting.c.company_id == t.credit_note.c.company_id)).where(
-                t.credit_note.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-                _not_undone_by(seq_of(pay["id"])))).scalars()
-            given = ctx.conn.execute(select(t.discount.c.amount).join(
-                m.posting, (m.posting.c.voucher_type == d.VOUCHER) &
-                (m.posting.c.voucher_id == t.discount.c.id) &
-                (m.posting.c.company_id == t.discount.c.company_id)).where(
-                t.discount.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-                _not_undone_by(seq_of(pay["id"])))).scalars()
-            written = ctx.conn.execute(select(t.writeoff.c.amount).join(
-                m.posting, (m.posting.c.voucher_type == wo.VOUCHER) &
-                (m.posting.c.voucher_id == t.writeoff.c.id) &
-                (m.posting.c.company_id == t.writeoff.c.company_id)).where(
-                t.writeoff.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-                _not_undone_by(seq_of(pay["id"])))).scalars()
-            left = to_decimal(a.total) - sum((to_decimal(x) for x in upto), Decimal(0)) - \
-                sum((to_decimal(x) for x in credits), Decimal(0)) - \
-                sum((to_decimal(x) for x in given), Decimal(0)) - \
-                sum((to_decimal(x) for x in written), Decimal(0))
-            return "paid" if left == 0 else "partly paid"
         name, amount = s.customer_name(ctx, pay["customer_id"]), to_decimal(pay["amount"])
         sh = Shown(ctx.currency)
         received = _money(sh, amount, "amount", pay["number"])
@@ -378,7 +392,8 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
         figures = [received]
         if allocs:
             applied = [_money(sh, to_decimal(a.amount), "applied", a.number) for a in allocs]
-            text += " Applied to " + "; ".join(f"{a.number} {x} (now {status_then(a)})" for a, x in zip(allocs, applied)) + "."
+            text += " Applied to " + "; ".join(f"{a.number} {x} (now {_status_then(ctx, a, pay['id'])})"
+                                          for a, x in zip(allocs, applied)) + "."
             figures += applied
         opening = ctx.conn.execute(select(t.opening_allocation.c.amount.label("applied"), m.customer_opening_receivable)
             .join(m.customer_opening_receivable, m.customer_opening_receivable.c.id == t.opening_allocation.c.receivable_id)
@@ -390,14 +405,15 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
                 label = _opening_label(row, name)
                 value = _money(sh, to_decimal(row["applied"]), "applied", label)
                 reversal = m.posting.alias("opening_payment_reversal")
+                seq = _payment_seq(ctx, pay["id"])
                 upto = ctx.conn.execute(select(t.opening_allocation.c.amount).join(
                     t.payment, t.payment.c.id == t.opening_allocation.c.payment_id).join(
                     m.posting, (m.posting.c.voucher_type == "sales_payment") &
                     (m.posting.c.voucher_id == t.payment.c.id) &
                     (m.posting.c.company_id == t.payment.c.company_id)).where(
-                    t.opening_allocation.c.receivable_id == row["id"], m.posting.c.seq <= seq_of(pay["id"]),
+                    t.opening_allocation.c.receivable_id == row["id"], m.posting.c.seq <= seq,
                     ~select(reversal.c.id).where(reversal.c.reverses_posting_id == m.posting.c.id,
-                        reversal.c.seq <= seq_of(pay["id"])).exists())).scalars()
+                        reversal.c.seq <= seq).exists())).scalars()
                 remaining = to_decimal(row["amount"]) - sum((to_decimal(x) for x in upto), Decimal(0))
                 status = "paid" if remaining == 0 else "partly paid"
                 parts.append(f"{label} {value} (now {status})")
@@ -414,36 +430,6 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
         t.invoice, t.invoice.c.id == t.allocation.c.invoice_id).where(
         t.allocation.c.payment_id == pay["id"]).order_by(t.invoice.c.posting_date, t.invoice.c.number)).all()
 
-    def seq_of(payment_id):
-        return select(m.posting.c.seq).where(m.posting.c.company_id == ctx.company_id,
-                                             m.posting.c.voucher_type == "sales_payment",
-                                             m.posting.c.voucher_id == payment_id).scalar_subquery()
-
-    def status_then(a) -> str:
-        reversal = m.posting.alias("payment_reversal")
-        upto = ctx.conn.execute(select(t.allocation.c.amount).join(
-            t.payment, t.payment.c.id == t.allocation.c.payment_id).join(
-            m.posting, (m.posting.c.voucher_type == "sales_payment") & (m.posting.c.voucher_id == t.payment.c.id)
-            & (m.posting.c.company_id == t.payment.c.company_id)).where(
-            t.allocation.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-            ~select(reversal.c.id).where(reversal.c.reverses_posting_id == m.posting.c.id,
-                                         reversal.c.seq <= seq_of(pay["id"])).exists())).scalars()
-        credits = ctx.conn.execute(select(t.credit_note.c.total).join(
-            m.posting, (m.posting.c.voucher_type == "sales_credit_note") &
-            (m.posting.c.voucher_id == t.credit_note.c.id) &
-            (m.posting.c.company_id == t.credit_note.c.company_id)).where(
-            t.credit_note.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-            _not_undone_by(seq_of(pay["id"])))).scalars()
-        given = ctx.conn.execute(select(t.discount.c.amount).join(
-            m.posting, (m.posting.c.voucher_type == d.VOUCHER) &
-            (m.posting.c.voucher_id == t.discount.c.id) &
-            (m.posting.c.company_id == t.discount.c.company_id)).where(
-            t.discount.c.invoice_id == a.invoice_id, m.posting.c.seq <= seq_of(pay["id"]),
-            _not_undone_by(seq_of(pay["id"])))).scalars()
-        left = to_decimal(a.total) - sum((to_decimal(x) for x in upto), Decimal(0)) - \
-            sum((to_decimal(x) for x in credits), Decimal(0)) - \
-            sum((to_decimal(x) for x in given), Decimal(0))
-        return "paid" if left == 0 else "partly paid"
     name = s.customer_name(ctx, pay["customer_id"])
     amount_foreign = to_decimal(pay["amount"])
     rate_spelling = format(to_decimal(pay["rate"]), "f")
@@ -464,7 +450,7 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
             applied = (f"{fmt(foreign_a, pay_ccy)} {pay_ccy} = "
                        f"{sh.amount(floc, 'applied', a.number)} {ctx.currency}")
             pairs.append((a, applied))
-        text += " Applied to " + "; ".join(f"{a.number} {x} (now {status_then(a)})" for a, x in pairs) + "."
+        text += " Applied to " + "; ".join(f"{a.number} {x} (now {_status_then(ctx, a, pay['id'])})" for a, x in pairs) + "."
         figures += [x for _, x in pairs]
         if total_gain != 0:
             assert text.endswith(".")

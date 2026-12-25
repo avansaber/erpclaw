@@ -6,6 +6,7 @@ An unknown or ambiguous name never falls through to a guess.
 from __future__ import annotations
 
 import re
+import unicodedata
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -90,7 +91,8 @@ def _distance(a: str, b: str) -> int:
 
 def _near(rows: list[dict], said: str, limit: int = 5, plural: bool = False) -> list[dict]:
     """At most `limit` records whose names are near what was said: most shared core words, then the smallest edit
-    distance, then alphabetical; only those sharing a core word or within a third of the longer text."""
+    distance, then alphabetical; only those sharing two core words (or every core word of the shorter name) or
+    within a third of the longer text. One shared word between longer names is no likeness."""
     want, s = _core_words(said), _norm(said)
     scored = []
     for r in rows:
@@ -98,56 +100,182 @@ def _near(rows: list[dict], said: str, limit: int = 5, plural: bool = False) -> 
         have = _core_words(r["name"])
         shared = sum(1 for w in want if any(w == h or (plural and same_word(w, h)) for h in have))
         d = _distance(s, n)
-        if shared or d <= max(len(s), len(n)) // 3:
+        enough = shared > 0 and shared >= min(2, len(want), len(have))
+        if enough or d <= max(len(s), len(n)) // 3:
             scored.append((-shared, d, r["name"], r))
     return [r for *_, r in sorted(scored, key=lambda x: x[:3])[:limit]]
 
 
-def _references(rows: list[dict], said: str) -> list[dict]:
-    """Customers whose stored email (one address said, any case) or city (normalised) is what was said."""
-    text = said.strip().lower()
-    if re.fullmatch(r"[^@\s]+@[^@\s]+", text):
-        return [r for r in rows if (r.get("email") or "").lower() == text]
-    return [r for r in rows if r.get("city") and _norm(r["city"]) == _norm(said)]
+def _strict(text: str) -> tuple[str, ...]:
+    """The words of a text as a landing compares them: capitals and signs away, but a figure keeps its point,
+    stroke and sign, and a word keeps the marks of its script. 2.5 is not 25, 3/4 is not 34, -1.50 is not +1.50."""
+    out = []
+    for word in unicodedata.normalize("NFC", text.casefold()).split():
+        kept = ""
+        for i, c in enumerate(word):
+            if c.isalnum() or unicodedata.category(c)[0] == "M":
+                kept += c
+            elif word[i + 1:i + 2].isdigit() and (word[i - 1:i].isdigit() and c in ".,/:-\u2013\u2212"
+                                                  or i == 0 and c in "+-\u2013\u2212"):
+                kept += "-" if c in "\u2013\u2212" else c
+        if kept:
+            out.append(kept)
+    return tuple(out)
 
 
-def _match(rows: list[dict], said: str, what: str, plural: bool = False, references: bool = False) -> dict:
+def _bare(word: str) -> str:
+    """A word without the accents of Latin letters. A mark of another script is a letter there and stays."""
+    out, latin = "", False
+    for c in word:
+        first = unicodedata.normalize("NFD", c)[0]
+        if unicodedata.category(c)[0] == "M":
+            out += "" if latin else c
+            continue
+        latin = unicodedata.name(first, "").startswith("LATIN")
+        out += first if latin else c
+    return out
+
+
+def _word_is(said: str, have: str, plural: bool) -> bool:
+    """Two words are one, letter for letter: an accent of a Latin letter may be left out, never changed; with
+    `plural`, one may be the other's generated plural."""
+    for a, b in ((said, have), (_bare(said), have), (said, _bare(have))):
+        if a == b or (plural and same_word(a, b)):
+            return True
+    return False
+
+
+def _holds(said: str, name: str, plural: bool) -> bool:
+    """Each sent word is a word of the name and uses up one word of it; legal forms are left out, and words with
+    figures stand in the same order as in the name."""
+    want = [w for w in _strict(said) if w not in STOP]
+    have = [w for w in _strict(name) if w not in STOP]
+    used: set[int] = set()
+    last = -1
+    for w in want:
+        free = [i for i, h in enumerate(have) if i not in used and _word_is(w, h, plural)]
+        if not free:
+            return False
+        i = min(free, key=lambda i: (have[i] != w, i))
+        used.add(i)
+        if any(c.isdigit() for c in w):
+            if i < last:
+                return False
+            last = i
+    return bool(want)
+
+
+def _same_words(said: str, name: str, plural: bool) -> bool:
+    """The same words in the same order, compared strictly; with `plural`, the last may be singular or plural."""
+    s, n = _strict(said), _strict(name)
+    if not plural:
+        return s == n
+    return len(s) == len(n) > 0 and s[:-1] == n[:-1] and same_word(s[-1], n[-1])
+
+
+def _same_text(a: str, b: str) -> bool:
+    """Capitals and spaces are no difference. Nothing else is."""
+    key = lambda s: " ".join(unicodedata.normalize("NFC", s).casefold().split())
+    return key(a) == key(b)
+
+
+def _which(what: str, said: str, rows: list[dict]) -> Refusal:
+    names = sorted(r["name"] for r in rows)
+    choices = [{"label": n, "ref": n} for n in names]
+    ask = "Which one?"
+    if what == "tax":
+        # Often every tax that fits is meant (a state and a county tax). A choice with no ref sends
+        # no field: the model reads it as the answer "all of them" and names each tax.
+        ask = "Which one, or both?" if len(names) == 2 else "Which one, or all of them?"
+        choices.append({"label": "all of them"})
+    return Refusal(f"More than one {what} matches '{said}': {', '.join(names)}. {ask}",
+                   f"{what}_ambiguous", options=names, field=what, choices=choices)
+
+
+def _find(rows: list[dict], said: str, what: str, plural: bool = False,
+          references: bool = False) -> tuple[dict, bool]:
+    """The record a typed name means, and whether it was found by its city alone. In this order: the stored name
+    exactly; the same words in the same order; an email; each sent word a word of the name, or a city; else a
+    question with the similar names, else unknown. A similar name is never used."""
     said_n = _norm(said)
     if not said_n:
         raise Refusal(f"Which {what}?", f"{what}_missing")
     exact = [r for r in rows if r["name"] == said]  # the stored name, raw: unique per company and kind
     if exact:
-        return exact[0]
-    named = [r for r in rows if _same_name(said, r["name"], plural)]
+        return exact[0], False
+    named = [r for r in rows if _same_words(said, r["name"], plural)]
     if len(named) == 1:
-        return named[0]
-    if len(named) > 1:  # names that normalise alike never resolve silently: only the raw name does
+        return named[0], False
+    if len(named) > 1:  # names that read alike never resolve silently: only the raw name does
         raise Refusal(f"More than one {what} matches '{said}': {', '.join(sorted(r['name'] for r in named))}. "
                       "Which one?", f"{what}_ambiguous", options=[r["name"] for r in named])
-    if references:  # an exact reference resolves: one customer's email, or a city only one customer has
-        refs = _references(rows, said)
+    text = said.strip().lower()
+    if references and re.fullmatch(r"[^@\s]+@[^@\s]+", text):  # one customer's email
+        refs = [r for r in rows if (r.get("email") or "").lower() == text]
         if len(refs) == 1:
-            return refs[0]
+            return refs[0], False
         if refs:
             raise Refusal(f"More than one {what} matches '{said}': {', '.join(sorted(r['name'] for r in refs))}. "
                           "Which one?", f"{what}_ambiguous", options=[r["name"] for r in refs])
-    # A record fits when every word sent matches a word of its name. Exactly one fit is used; several are a
-    # question with each as a choice; none is one sentence, with no choices for a customer, supplier or item (the
-    # door names the action that adds it) and the given rows as choices for a warehouse or an account.
+    fit = [r for r in rows if _holds(said, r["name"], plural)]
+    town = [r for r in rows if references and r.get("city") and _norm(r["city"]) == said_n]
+    found = {id(r): r for r in fit + town}
+    if len(found) == 1:
+        [row] = found.values()
+        return row, not fit
+    if found:
+        raise _which(what, said, list(found.values()))
+    # Nothing holds every sent word: the names that come near (up to a third of the letters of a word may
+    # differ) are a question, never a landing. None is one sentence, with no choices for a customer, supplier or
+    # item (the door names the action that adds it) and the given rows as choices for a warehouse or an account.
     want = _core_list(said)
-    cands = [r for r in rows if _fits(want, _core_list(r["name"]), plural)]
-    if len(cands) == 1:
-        return cands[0]
-    if cands:
-        names = sorted(r["name"] for r in cands)
-        raise Refusal(f"More than one {what} matches '{said}': {', '.join(names)}. Which one?",
-                      f"{what}_ambiguous", options=names, field=what,
-                      choices=[{"label": n, "ref": n} for n in names])
+    near = sorted(r["name"] for r in rows if _fits(want, _core_list(r["name"]), plural))
+    if near:
+        raise similar_refusal(said, near, what)
     if what in ("warehouse", "account"):
         labels = [r["name"] for r in rows]
         raise Refusal(f"I can't find a {what} called '{said}'.", f"{what}_unknown",
                       options=labels, field=what, choices=[{"label": n, "ref": n} for n in labels])
     raise Refusal(f"I can't find a {what} called '{said}'.", f"{what}_unknown")
+
+
+def _match(rows: list[dict], said: str, what: str, plural: bool = False, references: bool = False) -> dict:
+    return _find(rows, said, what, plural, references)[0]
+
+
+def similar_refusal(said: str, near: list[str], what: str, kind: str | None = None) -> Refusal:
+    """The question when no record holds every sent word and only these names come near: never a landing. `what`
+    is the kind in the words ("customer", "customer or supplier"); `kind` names the code and the field of the
+    refusal (`<kind>_ambiguous`), `what` itself unless a caller says another ("party" for a customer or supplier)."""
+    shown = said.strip()
+    similar = (f"A similar name is in the books: {near[0]}." if len(near) == 1
+               else f"Similar names are in the books: {', '.join(near)}.")
+    kind = kind or what
+    return Refusal(f"There is no {what} called {shown}. {similar} Ask the person which one. Do not choose for "
+                   f"them. If it is a new one, add {shown} first.", f"{kind}_ambiguous", options=near,
+                   field=kind, choices=[{"label": n, "ref": n} for n in near], similar=True)
+
+
+def only_similar(refusal: Refusal) -> bool:
+    """Whether an `..._ambiguous` refusal is the question about similar names (no record holds every sent word)
+    and not the question between records that do hold them. A caller that looks in two kinds of record lets a
+    record of the other kind that holds the words win over a similar name."""
+    return bool(refusal.data.get("similar"))
+
+
+def match_noted(ctx: Ctx, rows: list[dict], said: str, what: str, plural: bool = False,
+                references: bool = False) -> dict:
+    """`_match`, and a note in `ctx.extra["read_as"]` when the sent text is not the name of the record: capitals
+    and spaces are no difference, nor the singular or plural of an item. The card turns each note into a
+    `filled_in` row; the returned row is the record's own, with no extra key."""
+    row, by_city = _find(rows, said, what, plural, references)
+    name = row["name"]
+    if not (_same_text(said, name) or (what == "item" and _same_words(said, name, True))):
+        shown = said.strip()
+        where = f"{name}, of {row['city']}" if by_city else name
+        ctx.extra.setdefault("read_as", []).append(
+            {"what": what, "said": said, "name": name, "text": f"You said {shown}. In the books: {where}."})
+    return row
 
 
 def find_person(ctx: Ctx, said: str) -> dict:
@@ -165,7 +293,7 @@ def customers(ctx: Ctx) -> list[dict]:
 
 
 def find_customer(ctx: Ctx, said: str) -> dict:
-    return _match(customers(ctx), said, "customer", references=True)
+    return match_noted(ctx, customers(ctx), said, "customer", references=True)
 
 
 def suppliers(ctx: Ctx) -> list[dict]:
@@ -265,13 +393,13 @@ def master_page(ctx: Ctx, what: str, offset: int, limit: int,
 
 
 def find_supplier(ctx: Ctx, said: str) -> dict:
-    return _match(suppliers(ctx), said, "supplier", references=True)
+    return match_noted(ctx, suppliers(ctx), said, "supplier", references=True)
 
 
 def find_item(ctx: Ctx, said: str) -> dict:
     rows = [dict(r) for r in ctx.conn.execute(select(m.item).where(
         m.item.c.company_id == ctx.company_id)).mappings()]
-    return _match(rows, said, "item", plural=True)
+    return match_noted(ctx, rows, said, "item", plural=True)
 
 
 def customer_label(ctx: Ctx, customer: dict) -> str:

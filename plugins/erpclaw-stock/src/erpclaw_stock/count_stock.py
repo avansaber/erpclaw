@@ -247,10 +247,10 @@ def _read_count_line(ctx: Ctx, pairs: dict, seen: set, said: CountSaid, when: dt
         rest, rows = max(found["unassigned"]["qty"], ZERO), [tuple(r) for r in found["read_set"]]
     outside_lots = False
     if lot is not None:
-        hand = next((h for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.lot_id == lot["id"]), None)
+        hand = next((h for h in lots_on_hand(ctx, item["id"], warehouse["id"], valued=False) if h.lot_id == lot["id"]), None)
         books = hand.qty if hand is not None and hand.qty > 0 else ZERO
     elif tracked:
-        held = sum((h.qty for h in lots_on_hand(ctx, item["id"], warehouse["id"]) if h.qty > 0), ZERO)
+        held = sum((h.qty for h in lots_on_hand(ctx, item["id"], warehouse["id"], valued=False) if h.qty > 0), ZERO)
         books, outside_lots = max(before_qty - held, ZERO), True
     elif place is not None:
         books = place.qty
@@ -333,7 +333,7 @@ def _resolve_line_lot(ctx: Ctx, item: dict, wh: dict, lot: str | None, index: in
         row = None
     if row is not None:
         return dict(row)
-    options, choices = _lot_choices([h for h in lots_on_hand(ctx, item["id"], wh["id"]) if h.qty > 0])
+    options, choices = _lot_choices([h for h in lots_on_hand(ctx, item["id"], wh["id"], valued=False) if h.qty > 0])
     raise Refusal(f"Lot {lot.strip()} is not a lot of {item['name']}. "
                   "Receive found goods of a new lot instead of counting them.", "lot_unknown",
                   field=f"lines.{index}.lot", item=item["name"], lot=lot.strip(),
@@ -391,7 +391,7 @@ def _resolve_count_line(ctx: Ctx, line: CountLine, index: int) -> CountSaid:
     lot_row = _resolve_line_lot(ctx, item, wh, line.lot, index)
     counted_stock, unit, unit_qty = _resolve_line_counted(ctx, item, line.counted, unit_name, index)
     if lot_row is None and item.get("lot_tracked"):
-        hands = [h for h in lots_on_hand(ctx, item["id"], wh["id"]) if h.qty > 0]
+        hands = [h for h in lots_on_hand(ctx, item["id"], wh["id"], valued=False) if h.qty > 0]
         if hands:
             options, choices = _lot_choices(hands)
             raise Refusal(f"{item['name']} needs a lot number on each count line.", "lot_required",

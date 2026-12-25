@@ -62,7 +62,7 @@ tender = Table(
     Column("payment", String(40), nullable=False), UniqueConstraint("company_id", "sale_id", "position"),
     Column("standing_payment", String(40)),
     UniqueConstraint("company_id", "payment_id"),
-    info={"owner": "pos", "runtime": Runtime(insert=True, update=("standing_payment",))},
+    info={"owner": "pos", "runtime": Runtime(insert=True)},
 )
 sale_return = Table(
     "pos_sale_return", metadata, *identity(),
@@ -71,6 +71,8 @@ sale_return = Table(
     Column("number", String(60), nullable=False), Column("operation_key", String(64), nullable=False),
     Column("returned_at", DateTime(timezone=True), nullable=False),
     Column("details", Text, nullable=False),
+    # The session whose drawer or card count carries the return. Empty = the session of the sale.
+    Column("session_id", String(36)), reference("session_id", "pos_session"),
     UniqueConstraint("company_id", "number"), UniqueConstraint("company_id", "operation_key"),
     info={"owner": "pos", "runtime": APPEND},
 )

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import date
 from decimal import Decimal
 from typing import Literal
 
@@ -28,6 +27,7 @@ from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.ledger import lock_chain
 from erpclaw_core.money import fmt_qty
 from erpclaw_core.plugins import call_service
+from erpclaw_core.setup import books_start
 
 from . import card as card_frame
 from .batches import check_new_file, record, refuse_if_signed_off
@@ -118,17 +118,6 @@ def plan(ctx: Ctx, inp: ImportMoveinStock) -> dict:
     return {"held": held, "parsed": parsed, "typed": typed, "map": mapping, "values": values, "preview": out}
 
 
-def _books_start(ctx: Ctx) -> date:
-    """The first fiscal year starts the books, and the stock posts on it."""
-    year = ctx.conn.execute(select(m.fiscal_year).where(
-        m.fiscal_year.c.company_id == ctx.company_id
-    ).order_by(m.fiscal_year.c.start_date, m.fiscal_year.c.id).limit(1)).mappings().first()
-    if year is None:
-        raise Refusal("These books have no first fiscal year; set up the books before opening stock.",
-                      "no_fiscal_year")
-    return year["start_date"]
-
-
 def _clearing(lines: list[dict]) -> tuple[str, str]:
     """The counter account the stock posts against: the posting's credit line."""
     for entry in lines:
@@ -159,7 +148,7 @@ def preview_stock(ctx: Ctx, inp: ImportMoveinStock) -> Preview:
                 f"{sh.amount(Decimal(detail['value']))} {ctx.currency}")
 
     card_frame.rows(sh, list(parsed.rows), _render)
-    start = _books_start(ctx)
+    start = books_start(ctx)
     number, name = _clearing(out["lines"])
     sh.line("Posting", f"The stock posts on {start.day} {start:%b %Y} against {number} {name}; "
                        "the balances file's stock row is checked against it.")

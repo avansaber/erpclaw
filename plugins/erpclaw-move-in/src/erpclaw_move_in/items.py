@@ -56,6 +56,10 @@ class ImportMoveinItems(Input):
     file: str = card.file_field()
     source: Literal["spreadsheet"] = Field(default=card.SOURCE_DEFAULT, description=card.SOURCE_DESCRIPTION)
     column_map: dict[str, str] = card.column_map_field()
+    warehouse: str | None = Field(
+        default=None, max_length=200,
+        description="The warehouse for stock rows that name none, only if the owner said which. "
+                    "Left out, the books ask when there is more than one place; with none, Main Warehouse is made.")
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Importing items posts nothing, so it takes no date."""
@@ -75,17 +79,26 @@ def _row_books_check(ctx: Ctx, built: AddItem, row_no: int):
         raise Refusal(f"Row {row_no}: {refused.message}", "import_row") from None
 
 
+def _place_choices(refused: Refusal) -> dict:
+    """The warehouse field and the choices of the shared check's question, when it gave any."""
+    choices = refused.data.get("choices")
+    return {"field": "warehouse", "choices": choices} if choices else {}
+
+
 def _row_stock_refusal(row_no: int, warehouse: str | None, refused: Refusal) -> Refusal:
-    """The shared stock check's refusal as this file's row refusal, in the file's words."""
+    """The shared stock check's refusal as this file's row refusal, in the file's words. A question about the
+    place keeps its choices, as the item card gives them."""
     if refused.code == "plugin_not_enabled":
         return Refusal(f"Row {row_no}: keeping stock is not switched on in these books.", "import_row")
     if refused.code == "valuation_method_missing":
         return Refusal(f"Row {row_no}: a stock item needs fifo or moving_average.", "import_row")
     if refused.code == "warehouse_unknown":
-        return Refusal(f"Row {row_no}: there is no warehouse called {warehouse}; add it first.", "import_row")
+        return Refusal(f"Row {row_no}: there is no warehouse called {warehouse}; add it first.", "import_row",
+                       options=list(refused.options), **_place_choices(refused))
     if refused.code == "warehouse_ambiguous":
         names = list(refused.options) or [c.get("label", "") for c in refused.data.get("choices", [])]
-        return Refusal(f"Row {row_no}: which warehouse? {', '.join(names)}.", "import_row")
+        return Refusal(f"Row {row_no}: which warehouse? {', '.join(names)}.", "import_row",
+                       options=list(refused.options), **_place_choices(refused))
     return Refusal(f"Row {row_no}: {refused.message}", "import_row")
 
 
@@ -164,6 +177,8 @@ def _plan(ctx: Ctx, inp: ImportMoveinItems) -> _Plan:
             raise Refusal(f"Row {row_no}: {place}: {first['msg']}" if place else f"Row {row_no}: {first['msg']}",
                           "import_row") from None
         kind, unit = item_kind_unit(built)
+        if kind == "stock" and built.warehouse is None and inp.warehouse is not None:
+            built = built.model_copy(update={"warehouse": inp.warehouse})  # the one the person named for the file
         near_books = _row_books_check(ctx, built, row_no)
         twice = next((old for old in earlier if same_name(built.name, old, True)), None)
         if twice is not None:
@@ -178,7 +193,7 @@ def _plan(ctx: Ctx, inp: ImportMoveinItems) -> _Plan:
         method, warehouse_id, warehouse_name, warehouse_new = None, None, None, False
         if kind == "stock":
             method, warehouse_id, warehouse_name, warehouse_new = _row_stock(
-                ctx, plan, built, row_no, values.get("warehouse"))
+                ctx, plan, built, row_no, built.warehouse)
         code = values.get("code")
         if code is not None and code.casefold() in seen_codes:
             raise Refusal(f"Row {row_no}: {code} appears twice in this file.", "import_row")

@@ -41,6 +41,8 @@ You can fetch at most 4 times a day.
 The app also fetches by itself in the morning run,
 once a day at most, and only when you have not fetched yet that day.
 Testing the access address uses one fetch.
+Lines that came in later than a closing do not change it. If a line of a closed month is missing from your books,
+open that statement again in the Bank app, and close it again after you match the line.
 A fetch never posts to your books.
 
 This app connects to SimpleFIN. Nothing from your books goes there.

@@ -228,3 +228,39 @@ def tail(total, shown) -> str:
 
 def zero_text() -> str:
     return "No entries in that period."
+
+
+def nobody_owes_text() -> str:
+    """The answer of a list of open amounts when there is none."""
+    return "Nobody owes anything."
+
+
+def unclosed(ctx: Ctx, pl_ids: list[str], fy_start) -> tuple[Decimal, list[int]]:
+    """Income less expense dated before this fiscal year, and the earlier years not closed.
+
+    A close zeroes every income and expense balance up to its year's end (`core/ledger.py` `close_year`, years
+    close in order), and its closing posting counts here, so a closed year adds nothing: what is left is the profit
+    (a loss below zero) of the earlier years not closed. The year cut keeps it out of the income and expense
+    openings while its other side stays in the balance-sheet openings, so on balanced books it is exactly closing
+    debits less closing credits."""
+    profit = ZERO
+    if pl_ids:
+        read_ids = with_merged(pl_ids, merge_targets(ctx))
+        le, p = m.ledger_entry, m.posting
+        for row in ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit)
+                                    .join(p, p.c.id == le.c.posting_id)
+                                    .where(le.c.company_id == ctx.company_id, le.c.account_id.in_(read_ids),
+                                           p.c.posting_date < fy_start)).all():
+            profit += row.functional_credit - row.functional_debit
+    fy = m.fiscal_year
+    labels = list(ctx.conn.execute(select(fy.c.label).where(
+        fy.c.company_id == ctx.company_id, fy.c.status != "closed", fy.c.start_date < fy_start)
+        .order_by(fy.c.start_date)).scalars())
+    return profit, labels
+
+
+def years_not_closed(labels: list[int]) -> tuple[str, str]:
+    """The words for the earlier years not closed: "Fiscal year 2025 is" and "its", or the plural pair."""
+    if len(labels) == 1:
+        return f"Fiscal year {labels[0]} is", "its"
+    return f"Fiscal years {', '.join(map(str, labels[:-1]))} and {labels[-1]} are", "their"

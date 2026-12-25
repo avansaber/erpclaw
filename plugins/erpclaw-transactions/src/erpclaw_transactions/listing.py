@@ -19,7 +19,7 @@ from erpclaw_core import models as m
 from erpclaw_core.accounts import find_account
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Contract, Input, Result, Shown
-from erpclaw_core.masters import customers, find_customer, find_supplier, suppliers
+from erpclaw_core.masters import customers, find_customer, find_supplier, only_similar, similar_refusal, suppliers
 from erpclaw_core.money import fmt, quantize
 from erpclaw_core.periods import period_for
 
@@ -73,18 +73,21 @@ def resolve_party(ctx: Ctx, said: str) -> dict:
     if len(exact) > 1:
         raise _party_ambiguous(said, sorted({r["name"] for r in exact}))
     found: list[dict] = []
-    fits: list[str] = []
+    fits: list[str] = []  # the names that several records of a kind hold
+    similar: list[str] = []  # the names that only come near
     for find in (find_customer, find_supplier):
         try:
             found.append(find(ctx, said))
         except Refusal as err:
             if err.code.endswith("_ambiguous"):
-                fits.extend(err.options)
-    if len(found) == 1 and not fits:
+                (similar if only_similar(err) else fits).extend(err.options)
+    if len(found) == 1 and not fits:  # a record that holds the words wins over a similar name of the other kind
         return found[0]
-    names = sorted({r["name"] for r in found} | set(fits))
-    if names:
-        raise _party_ambiguous(said, names)
+    holding = {r["name"] for r in found} | set(fits)
+    if holding:
+        raise _party_ambiguous(said, sorted(holding))
+    if similar:  # only names that come near: the core's question, never a landing
+        raise similar_refusal(said, sorted(set(similar)), "customer or supplier", "party")
     labels = sorted(r["name"] for r in rows)
     raise Refusal(f"I can't find a customer or supplier called '{said}'.", "party_unknown",
                   options=labels, field="party", choices=[{"label": n, "ref": n} for n in labels])

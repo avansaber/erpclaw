@@ -40,6 +40,9 @@ def _owners(caller: str) -> dict[str, str]:
     for name in _lookups(caller):
         for voucher_type in REGISTRY.plugins[name.partition(".")[0]].manifest.voucher_types:
             out.setdefault(voucher_type, name)
+            # The undo of a document posts under its type with ":reversal" and the document's id: the same
+            # plugin is asked for it, and answers only the undo types that it knows.
+            out.setdefault(voucher_type + ":reversal", name)
     return out
 
 
