@@ -34,7 +34,8 @@ def test_a_confirmed_pick_packed_into_a_closed_box_and_its_slip(engine):
     assert shown_stock == [
         ("on_hand", "Widget @ Main Warehouse", "100"), ("available", "Widget @ Main Warehouse", "100"),
         ("on_orders", "Widget @ Main Warehouse", "30"), ("free_after_orders", "Widget @ Main Warehouse", "70"),
-        ("value", "Widget @ Main Warehouse", "1200.00"), ("on_hand", "TOTAL", "100"), ("value", "TOTAL", "1200.00")]
+        ("value", "Widget @ Main Warehouse", "1200.00"), ("on_hand", "TOTAL", "100"), ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert b.head("Widget", "Main Warehouse") == (Decimal(100), Decimal("1200.00"))
 
     got = slip(b, number)
@@ -74,3 +75,17 @@ def test_the_slip_of_a_pick_with_nothing_packed(engine):
     assert got.text.splitlines() == [
         "Packing slip of pick list PK-2026-00001 for sales order SO-2026-00001 in Main Warehouse, picked.",
         "Nothing is packed yet."]
+
+
+def test_the_slip_of_two_packages_passes_the_check_of_its_contract(engine):
+    """The read's own answer, as the door would check it: each package's quantity in the text, in package order."""
+    from erpclaw_core.contracts import check_answer
+    from erpclaw_warehouse import packing
+
+    b = fresh(engine)
+    number = picked(b, "Acme Corporation", ("Widget", "30"))
+    pack(b, number, ("Widget", "20"), kind="box", close=True)
+    pack(b, number, ("Widget", "10"), kind="pallet")
+    crossed = check_answer(packing.GET_PACKING_SLIP, slip(b, number))
+    assert [(a["what"], a["of"], a["value"]) for a in crossed] == [
+        ("packed", "PKG-2026-00001 | Widget", "20"), ("packed", "PKG-2026-00002 | Widget", "10")]

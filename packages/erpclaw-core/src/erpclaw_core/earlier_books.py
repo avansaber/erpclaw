@@ -497,6 +497,8 @@ def card_rows(ctx: Ctx, sh: Shown, plan: Plan) -> None:
         sh.warning("The cash report names the money on old invoices and old bills and leaves it out until you "
                    "answer. Say it once with set_earlier_books and the report is right.")
         return
+    if plan.answer == "no" and plan.standing is None:
+        return  # no answer stood before, and "no" is what the reports already do: no figure changes
     sh.warning(f"Cash reports of all days since {display_day(start_of_books(ctx))} change.")
 
 

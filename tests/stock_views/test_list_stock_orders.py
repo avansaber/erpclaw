@@ -42,7 +42,7 @@ def test_an_order_of_ten_on_a_hundred_gives_an_answer_in_the_order_of_its_text(e
                                         "10 due on open orders, 90 free after them, 1,200.00 USD")
     assert _named(shown, WHERE) == [("on_hand", "100"), ("reserved", "0"), ("available", "100"),
                                     ("on_orders", "10"), ("free_after_orders", "90"), ("value", "1200.00")]
-    assert _named(shown, "TOTAL") == [("on_hand", "100"), ("value", "1200.00")]
+    assert _named(shown, "TOTAL") == [("on_hand", "100"), ("value", "1200.00"), ("average_cost", "12.00")]
 
 
 def test_two_items_one_with_an_order_and_one_without(engine):
@@ -76,7 +76,7 @@ def test_the_total_line_follows_a_row_with_an_order(engine):
     b = fresh(engine)
     _order(b, "Widget", 10)
     out, shown = _answer(b, item="Widget")
-    assert out.text.splitlines()[-1] == "TOTAL: 100 unit on hand, 1,200.00 USD"
+    assert out.text.splitlines()[-1] == "TOTAL: 100 unit on hand, 1,200.00 USD. Cost of one on average: 12.00"
     assert [a["what"] for a in shown] == ["on_hand", "reserved", "available", "on_orders", "free_after_orders",
-                                          "value", "on_hand", "value"]
-    assert _named(shown, "TOTAL") == [("on_hand", "100"), ("value", "1200.00")]
+                                          "value", "on_hand", "value", "average_cost"]
+    assert _named(shown, "TOTAL") == [("on_hand", "100"), ("value", "1200.00"), ("average_cost", "12.00")]

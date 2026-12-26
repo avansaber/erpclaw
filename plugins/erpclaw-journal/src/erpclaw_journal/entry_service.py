@@ -22,7 +22,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.contracts import Money, Service, ServiceModel
 from erpclaw_core.makers import card_plugin
-from erpclaw_core.previews import PostingLine, PreviewBase
+from erpclaw_core.previews import BudgetRow, PostingLine, PreviewBase
 
 from . import journal
 
@@ -45,7 +45,7 @@ class PreviewEntryOut(PreviewBase):
     currency: str
     total_debit: str
     total_credit: str
-    budget_rows: list[str] = []
+    budget_rows: list[BudgetRow] = []
     budget_asks: bool = False
 
     @model_serializer(mode="wrap")
@@ -130,7 +130,7 @@ def preview_entry(ctx: Ctx, inp: EntryIn) -> dict:
             "total_debit": format(total_debit, "f"), "total_credit": format(total_credit, "f"),
             "lines": _lines(plan), "read_set": reads,
             "card_rows": _card_rows(ctx, plan, total_debit, total_credit),
-            "budget_rows": [r["text"] for r in budget["rows"]], "budget_asks": budget["asks"]}
+            "budget_rows": [{"text": r["text"], "figures": r["figures"]} for r in budget["rows"]], "budget_asks": budget["asks"]}
 
 
 def make_entry(ctx: Ctx, inp: EntryIn) -> dict:

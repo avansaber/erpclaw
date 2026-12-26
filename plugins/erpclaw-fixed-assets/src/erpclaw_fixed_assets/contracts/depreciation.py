@@ -12,6 +12,7 @@ from erpclaw_core.dialect import rows_summed_by
 from erpclaw_core.money import canonical
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from ..schedule import (HAS_AMOUNT, disposed_refusal, history, history_text, label, lines_of,
                         monthly_schedule)
@@ -184,8 +185,7 @@ def preview_post(ctx, inp):
             sh.book(f"{month['date']} {account['number']} {account['name']}: {side} {sh.amount(entries[0].debit)}")
     sh.line("Total", f"{sh.amount(total)} {ctx.currency}")
     budget = _budget_preview(ctx, batch)
-    for row in budget["rows"]:
-        sh.line("Budget left", row["text"])
+    show_budget_rows(sh, budget["rows"])
     return Preview(sh.card(), state_token(inp.through, [r["id"] for _, r, _ in batch]),
                    needs=ApprovalNeeds(amount=total), policy_class="ask" if budget["asks"] else None)
 

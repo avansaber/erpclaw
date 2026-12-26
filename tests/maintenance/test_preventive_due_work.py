@@ -462,9 +462,14 @@ def test_maintenance_records_post_nothing():
     package = Path(__file__).resolve().parents[2] / "plugins/erpclaw-maintenance/src/erpclaw_maintenance"
     for path in ("contracts/equipment.py", "contracts/request.py", "contracts/schedule.py", "due_work.py"):
         module = ast.parse((package / path).read_text())
+        calls = {node.args[2].value for node in ast.walk(module) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", None) == "call_service"}
+        assert calls == ({"stock.serial_status"} if path == "contracts/equipment.py" else set())
         for node in ast.walk(module):
             if isinstance(node, ast.ImportFrom):
                 assert node.module is None or not node.module.startswith(("erpclaw_stock", "erpclaw_core.ledger"))
-                assert all(name.name not in {"ledger", "call_service"} for name in node.names)
+                # The one optional look at stock: equipment asks stock.serial_status for a warning on its card.
+                assert all(name.name != "ledger" for name in node.names)
+                assert path == "contracts/equipment.py" or all(name.name != "call_service" for name in node.names)
             if isinstance(node, ast.Import):
                 assert all(not name.name.startswith(("erpclaw_stock", "erpclaw_core.ledger")) for name in node.names)

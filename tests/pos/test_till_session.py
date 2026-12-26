@@ -217,3 +217,37 @@ def test_the_receipt_time_is_the_company_time(new_counter):
     with c.engine.connect() as conn:
         body = resolve(company_ctx(conn), s["number"]).model_dump_json()
     assert "15 Nov 2026 20:00" in body and "01:00:00" not in body
+
+
+def _close_warnings(c, counted):
+    card = c.act("close_till_session", session=c.session, counted_cash=counted)
+    assert card["kind"] == "card", card
+    return card["card"]["warnings"] if "card" in card else card["warnings"]
+
+
+def test_a_close_far_from_the_expected_cash_warns(engine):
+    """One tenth of the expected cash: a count far from it warns, a small slip does not, and nothing blocks."""
+    c = Counter(engine).start()
+    c.approve(c.sale(lines=[dict(item="Gift Wrap", quantity="5")], card_amount="0", cash_tendered="20.00"))
+    # float 100.00 and cash sales 10.80: expected 110.80
+    far = _close_warnings(c, "258.70")
+    assert far == ["The count is 147.90 USD over the expected cash. 1 sale is in this session. "
+                   "Are all sales in? After the close it takes no more."]
+    assert _close_warnings(c, "50.00") == [
+        "The count is 60.80 USD under the expected cash. Count again, or enter the money that left the drawer first."]
+    assert _close_warnings(c, "110.80") == [] and _close_warnings(c, "100.00") == []
+    assert _close_warnings(c, "121.88") == [] and _close_warnings(c, "99.72") == []
+    assert len(_close_warnings(c, "121.89")) == 1
+    c.approve(c.act("close_till_session", session=c.session, counted_cash="258.70"))
+
+
+def test_a_small_slip_on_a_large_drawer_does_not_warn(engine):
+    c = Counter(engine).start()
+    for _ in range(3):
+        c.approve(c.sale(lines=[dict(item="Gift Wrap", quantity="100")], card_amount="0", cash_tendered="300.00"))
+    # float 100.00 and cash sales 3 x 216.00: expected 748.00
+    assert _close_warnings(c, "742.00") == []
+    assert _close_warnings(c, "673.20") == []
+    assert len(_close_warnings(c, "673.19")) == 1
+    result = c.approve(c.act("close_till_session", session=c.session, counted_cash="742.00"))
+    assert result["data"]["difference"] == "-6.00"

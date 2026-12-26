@@ -29,8 +29,8 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import Service, ServiceModel
 from erpclaw_core.makers import card_plugin
-from erpclaw_core.money import fmt_qty, fmt_rate, quantize, to_decimal
-from erpclaw_core.previews import CardRow, PreviewBase
+from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.previews import CardRow, PreviewBase, card_rows_of
 
 from . import credit_notes as cn
 from . import make_invoice as mi
@@ -179,8 +179,7 @@ def _read_set(ctx: Ctx, plan) -> list[list[str]]:
 
 def _card_rows(ctx: Ctx, tool: cn.CreateCreditNote) -> list[dict]:
     """The rows of the tool's own card for the same credit, in its words and its order."""
-    card = cn.preview_credit_note(ctx, tool).card
-    return [CardRow(label=label, value=value).model_dump() for label, value in card.lines]
+    return card_rows_of(cn.preview_credit_note(ctx, tool).card)
 
 
 def _stored(ctx: Ctx, key: str) -> dict | None:
@@ -243,9 +242,11 @@ def _combined(ctx, inp, tool):
         t.credit_note.c.company_id == ctx.company_id, t.credit_note.c.invoice_id == inv["id"])
     for note_id, line_id in ctx.conn.execute(prior_lines):
         reads.extend([("sales_credit_note", note_id), ("sales_credit_note_line", line_id)])
-    rows = [dict(label=k, value=v) for k, v in cn.credit_card(ctx, tool, plan, refunding=True).card.lines
-            if "no payment or refund is recorded" not in v]
-    rows.append(dict(label="Refund", value=f"{refund.amount} {ctx.currency} from {pay['number']}, on {inv['number']}"))
+    rows = [row for row in card_rows_of(cn.credit_card(ctx, tool, plan, refunding=True).card)
+            if "no payment or refund is recorded" not in row["value"]]
+    rows.append(CardRow(label="Refund", value=f"{fmt(refund.amount, ctx.currency)} {ctx.currency} from {pay['number']}, on {inv['number']}",
+                        figures=[{"text": format(quantize(refund.amount, ctx.currency), "f"), "kind": "amount"}]
+                        ).model_dump())
     bound_rows = [[str(name), identifier] for name, identifier in sorted(set(map(tuple, reads)))]
     answer = dict(credit_note_id=None, number=None, invoice=inv["number"], total=str(plan.total),
                   outstanding=str(plan.outstanding), posting_date=plan.when.isoformat(), lines=mi.output_lines(ctx, legs),

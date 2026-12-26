@@ -17,6 +17,7 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator
 from sqlalchemy import func, select
 
+from . import country_zones
 from . import models as m
 from .common import Ctx, Refusal, audit, company_today, validate_time_zone
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
@@ -114,6 +115,21 @@ def _setup_currencies(ctx: Ctx) -> list[str]:
     return sorted(ctx.conn.execute(select(m.currency.c.code)).scalars())
 
 
+def _from_country(country: str | None) -> dict:
+    """What a country says for the two choices that follow from it: how dates are written, and the time zone. A
+    country with more than one clock gives the computer's zone when that is one of its zones, else the zone of most
+    of its people (the first listed where no main zone is known), and `many` says so, so the card can tell the owner. Nothing for no country or a code with no zone listed."""
+    zones = country_zones.zones_of(country)
+    out = {"order": country_zones.date_order_of(country), "zone": None, "many": False}
+    if len(zones) == 1:
+        out["zone"] = zones[0]
+    elif zones:
+        own = _default_time_zone()
+        out["zone"] = own if own in country_zones.ZONES[country] else country_zones.default_zone_of(country)
+        out["many"] = True
+    return out
+
+
 def _setup_plan(ctx: Ctx, inp: SetUpCompany) -> tuple[str, str, int, str, str, dt.date, list[int], str | None]:
     """Resolve the set-up choices: missing values become defaults, then checks run. A field that was not sent
     stays None on the input; the resolved values, the years to open and the country (uppercased, or None) come
@@ -143,8 +159,9 @@ def _setup_plan(ctx: Ctx, inp: SetUpCompany) -> tuple[str, str, int, str, str, d
         if len(country) != 2 or not country.isascii() or not country.isalpha():
             raise Refusal("Give the country as a 2-letter code, e.g. US.", "country_bad", field="country")
     month = inp.fiscal_year_start_month if inp.fiscal_year_start_month is not None else 1
-    order = inp.date_order if inp.date_order is not None else "MDY"
-    zone = inp.time_zone if inp.time_zone is not None else _default_time_zone()
+    from_country = _from_country(country)
+    order = inp.date_order if inp.date_order is not None else from_country["order"] or "MDY"
+    zone = inp.time_zone if inp.time_zone is not None else from_country["zone"] or _default_time_zone()
     zone = validate_time_zone(zone)
     setup_dates = ctx.extra.setdefault("setup_dates", {})
     if zone not in setup_dates:
@@ -201,10 +218,22 @@ def preview_set_up(ctx: Ctx, inp: SetUpCompany) -> Preview:
     if inp.fiscal_year_start_month is None:
         sh.filled("fiscal_year_start_month", str(month), "standard",
                   f"{month}: you did not send fiscal_year_start_month, and the standard value is {month}.")
-    if inp.date_order is None:
+    chosen = _from_country(country)
+    if inp.date_order is None and chosen["order"] is not None:
+        sh.filled("date_order", order, "country",
+                  f"{order}: you did not send date_order, and {country} writes dates "
+                  f"{'month first' if order == 'MDY' else 'day first'}.")
+    elif inp.date_order is None:
         sh.filled("date_order", order, "standard",
                   f"{order}: you did not send date_order, and the standard value is {order}.")
-    if inp.time_zone is None:
+    if inp.time_zone is None and chosen["zone"] is not None:
+        sh.filled("time_zone", zone, "country", f"{zone}: you did not send time_zone, so the time zone of {country} "
+                  "is used." if not chosen["many"] else f"{zone}: you did not send time_zone, and {country} has "
+                  f"more than one time zone, so {zone} is used.")
+        if chosen["many"]:
+            sh.warning(f"{country} has more than one time zone: the time zone is {zone}. If the books are in "
+                       "another zone of the country, give it.")
+    elif inp.time_zone is None:
         sh.filled("time_zone", zone, "computer",
                   f"{zone}: you did not send time_zone, so {zone} is used.")
     if inp.books_start is None:

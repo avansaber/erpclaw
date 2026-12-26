@@ -20,7 +20,7 @@ from mcp import Client
 from sqlalchemy import select
 
 from erpclaw_books_server import text as text_mod
-from erpclaw_core import administration, approvals, door
+from erpclaw_core import administration, approvals, dialect, door
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal
 from erpclaw_core.hosted_consent import (TEXT, consent_matches_route, live_consent,
@@ -201,13 +201,17 @@ def test_a_model_change_in_a_session_needs_the_new_routes_own_consent(real_books
 
 
 def test_the_handshake_on_real_books_holds_no_books_data(real_books):
-    assert text_mod.build(real_books) == text_mod.TOOLS
+    # the tools, the role in general words and, on file books, the one-person line: no value of the books
+    general = text_mod.TOOLS + " " + text_mod.ROLE_GENERAL
+    if dialect.is_sqlite(real_books):
+        general += " " + text_mod.ONE_PERSON
+    assert text_mod.build(real_books) == general
 
     async def scenario():
         built = build_open(real_books, door.person(real_books), open_page=False)
         async with Client(built.mcp_server, mode="legacy") as client:
             said = client.instructions
-        assert said == text_mod.TOOLS
+        assert said == general
         info = door.books(real_books)
         for value in (info["company"], info["currency"], info["today"], *BOOKS_DATA):
             assert value not in said
@@ -221,12 +225,14 @@ def test_the_handshake_on_marked_books_keeps_todays_text(engine, monkeypatch):
                 "A read tool answers at once. A change tool prepares a card, "
                 "and a signed-in person answers it on the card page.")
     assert door.books_marked(engine) is True
-    assert text_mod.build(engine) == expected
+    one_person = " " + text_mod.ONE_PERSON if dialect.is_sqlite(engine) else ""
+    assert text_mod.build(engine) == expected + " " + text_mod.ROLE_GENERAL + one_person
 
     async def scenario():
         built = build_open(engine, door.person(engine), open_page=False)
         async with Client(built.mcp_server, mode="legacy") as client:
-            assert client.instructions == expected
+            assert client.instructions == (expected + " " + text_mod.ROLE_OF_PERSON.format(
+                who="owner", role="owner", sentence=administration.ROLE_SENTENCE["owner"]) + one_person)
             out = tool_payload(await client.call_tool(
                 "get_approval_status", {}, meta=meta("s-marked")))
             assert out == {"kind": "card_status", "status": "none"}

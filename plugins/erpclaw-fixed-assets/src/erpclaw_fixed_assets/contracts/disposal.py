@@ -15,6 +15,7 @@ from erpclaw_core.document_numbers import posting_of_number
 from erpclaw_core.money import MoneyError, canonical, fmt, quantize, to_amount
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from ..schedule import active_disposal, disposed_refusal, label, lines_of
 from ..services import counting_account, counts_line, counts_posting, line_chain, standing_disposals
@@ -594,10 +595,10 @@ def preview_dispose(ctx, inp):
     if plan["unscheduled"]:
         sh.line("Schedule", f"No depreciation schedule covers the months to {inp.disposal_date}; "
                 "no depreciation is posted for them.")
-    sh.line("Accumulated depreciation", f"{sh.amount(plan['accumulated'], 'accumulated', row['number'])} {ctx.currency}")
+    sh.line("Accumulated depreciation", f"{sh.amount(plan['accumulated'])} {ctx.currency}")
     sh.line("Book value", f"{sh.amount(plan['book'])} {ctx.currency}")
     if inp.kind == "sell":
-        sh.line("Proceeds", f"{sh.amount(plan['proceeds'], 'proceeds', row['number'])} {ctx.currency}")
+        sh.line("Proceeds", f"{sh.amount(plan['proceeds'])} {ctx.currency}")
         if plan["proceeds_entry"] is not None:
             account = by_id(ctx, m.account, plan["proceeds_entry"]["account_id"])
             whole = plan["proceeds"] + plan["given_back"]
@@ -610,16 +611,15 @@ def preview_dispose(ctx, inp):
                             f"{ctx.currency} of what was given back belongs to, so it is taken off this one.")
                 sh.line("Counted", f"{sh.amount(plan['proceeds'])} {ctx.currency}")
         gain = plan["gain"]
-        shown_gain = sh.amount(abs(gain), "gain_loss", row["number"])
+        shown_gain = sh.amount(abs(gain))
         sh.line("Gain" if gain >= 0 else "Loss", f"{shown_gain} {ctx.currency}")
     elif plan["gain"] < 0:
-        sh.line("Loss", f"{sh.amount(-plan['gain'], 'gain_loss', row['number'])} {ctx.currency}")
+        sh.line("Loss", f"{sh.amount(-plan['gain'])} {ctx.currency}")
     for item in plan["depr"]:
         _book_lines(sh, ctx, item["entries"])
     _book_lines(sh, ctx, plan["entries"])
     budget = _budget_preview(ctx, inp, plan)
-    for budget_row in budget["rows"]:
-        sh.line("Budget left", budget_row["text"])
+    show_budget_rows(sh, budget["rows"])
     return Preview(sh.card(), state_token(row["id"], inp.disposal_date.isoformat(), inp.kind, plan["unscheduled"]),
                    needs=ApprovalNeeds(amount=plan["total"]), policy_class="ask" if budget["asks"] else None)
 
@@ -737,7 +737,7 @@ def preview_reverse_disposal(ctx, inp):
         sh.warning(f"The reversal is dated {plan['when']}. {row['number']} cannot be disposed of again before that "
                    f"date: a new disposal must be dated on or after it. To date a new disposal earlier than that, "
                    f"give {gone['disposal_date']} as the reversal date.")
-    sh.line("Amount", f"{sh.amount(plan['total'], 'amount', row['number'])} {ctx.currency}")
+    sh.line("Amount", f"{sh.amount(plan['total'])} {ctx.currency}")
     for depr_line, depr_entries, _is_part in plan["depr_lines"]:
         sh.line("Depreciation", f"{label(row['number'], depr_line['date'])} will reverse too.")
         _book_lines(sh, ctx, depr_entries)

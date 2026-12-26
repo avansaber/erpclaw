@@ -72,3 +72,21 @@ def test_credit_note_return_comes_back_into_the_lot(trace_books):
     assert amounts_of(out) == [("in", f"{goods['data']['number']} in", "100"),
                                ("out", f"{sale['data']['number']} out", "30"),
                                ("in", f"{note} in", "10")]
+
+
+def test_serial_answer_passes_the_check_of_its_contract(trace_books):
+    """The read's own answer, as the door would check it: each move's quantity in the text, in order."""
+    from erpclaw_core.common import company_ctx
+    from erpclaw_core.contracts import check_answer
+    from erpclaw_stock import traces
+
+    eng, owner = trace_books
+    _pump(eng, owner)
+    goods = receive(eng, owner, [{"item": PUMP, "quantity": "2", "rate": "180.00",
+                                  "first_serial": "P-201", "serial_count": 2}])
+    gone = write_off(eng, owner, item=PUMP, quantity="1", warehouse=MAIN, serial="P-202")
+    with eng.connect() as conn:
+        answer = traces.run_get_serial(company_ctx(conn), traces.GetSerial(serial="P-202"))
+    crossed = check_answer(traces.GET_SERIAL, answer)
+    assert [(a["what"], a["of"], a["value"]) for a in crossed] == [
+        ("in", goods["data"]["number"], "1"), ("out", gone["data"]["number"], "1")]

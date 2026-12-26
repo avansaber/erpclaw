@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import func, select
 
 from conftest import drop_everything, empty_books
-from erpclaw_core import db, door, journal_export, setup
+from erpclaw_core import db, dialect, door, journal_export, setup
 from erpclaw_core import models as m
 
 TODAY = "2026-11-15"
@@ -109,7 +109,9 @@ def test_full_export_writes_eleven_csvs(books, tmp_path):
         {"name": "stock.csv", "rows": 0}]
     total = read["data"]["total_rows"]
     assert total == sum(entry["rows"] for entry in read["data"]["files"])
-    assert read["text"] == f"Wrote 11 files, {total} rows, to {name}."
+    where = (read["data"]["full_path"] + "." if dialect.is_sqlite(eng) else
+             f"{name}. Download it from the exports page of the books server: /exports/{name}")
+    assert read["text"] == f"Wrote 11 files, {total} rows, to {where}"
     # An export writes no books rows.
     with eng.connect() as conn:
         assert conn.execute(select(func.count()).select_from(m.approval)).scalar_one() == approvals_before

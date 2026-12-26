@@ -66,6 +66,7 @@ from erpclaw_core.declarations import PostingType, ToolPlace
 from erpclaw_core.money import books_amount, fmt, quantize, to_decimal
 from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from . import held as kept
 from . import old_links, payouts
@@ -1253,8 +1254,7 @@ def _preview_card(ctx: Ctx, plan: _Plan) -> Preview:
         sh.filled("payout_account", _label(bank), "read_as" if "Read_as" in bank else "payout_account",
                   bank.get("Read_as") or f"{_label(bank)}: the account this card's payouts go to.")
     budget = _budget_preview(ctx, plan)
-    for row in budget["rows"]:
-        sh.line("Budget left", row["text"])
+    show_budget_rows(sh, budget["rows"])
     sh.footer("Nothing else posts.")
     return Preview(sh.card(), plan.token, needs=ApprovalNeeds(amount=plan.total),
                    policy_class="ask" if budget["asks"] else None)

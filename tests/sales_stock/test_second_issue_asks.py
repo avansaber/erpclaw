@@ -22,7 +22,7 @@ from tests.sales_stock.test_bill_delivered_order import (ACME, _approve, _by_ite
                                                          _warnings, books)  # noqa: F401 (the books fixture)
 
 D = Decimal
-WITHIN = "Posted within the owner's limit."
+WITHIN = "Posted within the owner's limit, without a card."
 UNMOVED = (D("6"), D("180.00"))  # Steel Beam after the one delivery of 4
 
 

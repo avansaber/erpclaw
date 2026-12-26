@@ -16,7 +16,7 @@ from pydantic import BeforeValidator, Field, WithJsonSchema, StringConstraints, 
 from sqlalchemy import exists, func, select, union_all
 
 from . import administration, feedback, models as m, opening_position, outbox, people, supplier_payments, supplier_payment_reversals as supplier_reversal
-from . import dimension_service, earlier_books, policy, supplier_payment_service
+from . import dimension_service, dimensions, earlier_books, policy, supplier_payment_service
 from .payables import paying_account
 from .catalogue import stock_item_creation_on
 from .common import Ctx, Refusal, audit, company_today, validate_time_zone
@@ -462,6 +462,19 @@ TEXT = {"en": {
     "receipt_reversal_pointer": "To reverse this delivery, ask to reverse it by its delivery number.",
     "supplier_missing_for_payment": "I can't find a supplier called {name}. Add them first?",
     "service_item_not_stock": "{name} is a service item; nothing goes into stock.",
+    "tag_not_master": "{tag} is a tag ({kind}), not {article} {what}: list_tagged_lines shows its lines.",
+    "tags_not_master": "{tags} are tags, not {plural}: list_tagged_lines shows their lines.",
+    "untagged_row": "None. These books tag lines with {kinds}.",
+    "untagged_after": "It has no {missing}.",
+    "untagged_last": "The last {document} for {party} had {tags}. This one has no {missing}.",
+    "supplier_amount_one": "How much was paid to {name}? {bill} is open with {owed} {currency}.",
+    "supplier_amount_many": ("How much was paid to {name}? {count} bills are open, {total} {currency} in all. "
+                             "The oldest is {bill} with {owed}."),
+    "supplier_amount_none": ("How much was paid to {name}? No bill of theirs can take a payment in {currency} on "
+                             "{date}; the bills that can are in {others}."),
+    "supplier_amount_others": "Bills in {others} are open too; pay them in a payment of their own.",
+    "amount_all": "All of it: {owed} {currency}",
+    "amount_oldest": "The oldest: {bill}, {owed} {currency}",
 }}
 LANGUAGE = "en"
 NOTHING_POSTED = "Nothing is posted."
@@ -755,9 +768,11 @@ def _upper_currency(value):
 class PaySupplierInput(Input):
     supplier: Annotated[str, _mark("supplier")] = Field(max_length=200,
         description="The supplier's name as stored.")
-    amount: Annotated[Decimal, BeforeValidator(_plain_payment_amount), WithJsonSchema({"type": "string"}),
+    amount: Annotated[Decimal | None, BeforeValidator(_plain_payment_amount), WithJsonSchema({"type": "string"}),
                       _mark("figure")] = Field(
-        description="The amount to pay as exact decimal text, e.g. 100.00.")
+        default=None,
+        description=("The amount as the person said it. Leave it out when the person said none: the answer then "
+                     "asks. Exact decimal text, e.g. 100.00."))
     bills: list[Annotated[str, StringConstraints(min_length=1, max_length=200)]] | None = Field(
         default=None, max_length=1000,
         description=("The numbers of the bills to pay, only if bills were named. The oldest of them is paid first. "
@@ -772,13 +787,51 @@ class PaySupplierInput(Input):
                              description="Custom rate for this payment only.")
 
 
+def _ask_payment_amount(ctx: Ctx, supplier: dict, inp: PaySupplierInput) -> None:
+    """No amount was said: the question names the open bills, so the person can say it. Never a filled value."""
+    from .money import fmt, quantize
+
+    ccy, bills, others, name_currency = supplier_payments.bills_to_pay(
+        ctx, supplier["id"], inp.date or ctx.today, inp.currency, tuple(inp.bills or ()))
+    name = supplier["name"]
+    if not bills:  # bills in another currency can take it: the person may name that currency
+        raise Refusal(say("supplier_amount_none", name=name, currency=ccy, date=(inp.date or ctx.today).isoformat(),
+                          others=" and ".join(others)), "amount_missing", field="amount")
+
+    def plain(value: Decimal) -> str:
+        return format(quantize(value, ccy), "f")
+
+    # a payment pays one currency: when bills in another currency could make its check refuse, each choice names it
+    also = " " + say("supplier_amount_others", others=" and ".join(others)) if others else ""
+    paid_in = {"currency": ccy} if name_currency else {}
+    label, pick, owed = bills[0]
+    if len(bills) == 1:
+        whole = say("amount_all", owed=fmt(owed, ccy), currency=ccy)
+        raise Refusal(say("supplier_amount_one", name=name, bill=label, owed=fmt(owed, ccy), currency=ccy) + also,
+                      "amount_missing", field="amount", options=[whole],
+                      choices=[{"label": whole, "ref": {"amount": plain(owed), "bills": [pick], **paid_in}}])
+    total = sum((value for _, _, value in bills), Decimal(0))
+    oldest = say("amount_oldest", bill=label, owed=fmt(owed, ccy), currency=ccy)
+    whole = say("amount_all", owed=fmt(total, ccy), currency=ccy)
+    every = {"bills": list(inp.bills)} if inp.bills else {}
+    raise Refusal(say("supplier_amount_many", name=name, count=len(bills), total=fmt(total, ccy), currency=ccy,
+                      bill=label, owed=fmt(owed, ccy)) + also, "amount_missing", field="amount",
+                  options=[oldest, whole],
+                  choices=[{"label": oldest, "ref": {"amount": plain(owed), "bills": [pick], **paid_in}},
+                           {"label": whole, "ref": {"amount": plain(total), **every, **paid_in}}])
+
+
 def _supplier_payment_request(ctx: Ctx, inp: PaySupplierInput) -> supplier_payments.PaySupplier:
     try:
         supplier = find_supplier(ctx, inp.supplier)
     except Refusal as refusal:
         if refusal.code == "supplier_unknown" and not refusal.options:
-            raise Refusal(say("supplier_missing_for_payment", name=inp.supplier), "supplier_unknown") from None
+            text = say("supplier_missing_for_payment", name=inp.supplier)
+            tag = dimensions.not_a_master(ctx, inp.supplier, "supplier")
+            raise Refusal(f"{text} {tag}" if tag else text, "supplier_unknown") from None
         raise
+    if inp.amount is None:
+        _ask_payment_amount(ctx, supplier, inp)
     bank = paying_account(ctx, inp.pay_from, use_default=True)
     filled = []
     if inp.date is None:

@@ -35,8 +35,9 @@ def test_receipt_in_packs_lists_singles_with_a_total(engine):
         ("available", "Nail @ Main Warehouse", "10000"),
         ("value", "Nail @ Main Warehouse", "300.00"),
         ("on_hand", "TOTAL", "10000"),
-        ("value", "TOTAL", "300.00")]
+        ("value", "TOTAL", "300.00"),
+        ("average_cost", "TOTAL", "0.03")]
     assert out.text.splitlines() == [
-        "Nail @ Main Warehouse: 10000 each on hand, 0 reserved, 10000 available, 300.00 USD",
-        "TOTAL: 10000 each on hand, 300.00 USD"]
+        "Nail (box = 1000 each) @ Main Warehouse: 10000 each on hand, 0 reserved, 10000 available, 300.00 USD",
+        "TOTAL: 10000 each on hand, 300.00 USD. Cost of one on average: 0.03"]
     assert figures_in_order(out.text, out.amounts, "USD")

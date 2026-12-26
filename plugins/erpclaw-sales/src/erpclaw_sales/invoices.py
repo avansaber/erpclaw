@@ -37,6 +37,7 @@ from . import price_lists
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_words as uw
 from .document_reads import ISSUED_ON
 
 
@@ -604,6 +605,25 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
                        spelling, rate_date, custom, discounted, tags, unbilled_orders=unbilled, day=day, due=due, tax_facts=facts)
 
 
+def _open_job_line(sh: Shown, ctx: Ctx, cust: dict, tags: list) -> bool:
+    """One line when the customer has an open job and no line of the invoice is tagged with it; whether it came."""
+    try:
+        jobs = call_service(ctx, "sales", "projects.open_jobs", {"customer_id": cust["id"]})["jobs"]
+    except Refusal as refusal:
+        if refusal.code != "plugin_not_enabled":
+            raise
+        return False
+    used = {row["id"] for tag in tags for row in tag.values()}
+    left = [j for j in jobs if j["tag_value_id"] not in used]
+    if not left or len(left) < len(jobs):
+        return False
+    names = ", ".join(f"{j['number']} {j['name']}" for j in left)
+    kind = "job" if len(left) == 1 else "jobs"
+    sh.line("Job", f"{cust['name']} has the open {kind} {names}; no line of this invoice is tagged with "
+                   f"{'it' if len(left) == 1 else 'them'}.")
+    return True
+
+
 def _tax_word_texts(tax: s.InvoiceTax | None) -> list[str]:
     """The words about the choice of the tax, for the state a card was made from."""
     notes = tax.notes if tax is not None else None
@@ -653,6 +673,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         sh.warning(plan.order_tax_warning)
     s.show_tax_asks(sh, plan.tax.notes, home=home, known=(plan.order_tax_warning,), currency=inv_ccy)
     ss.warn_second_issue(sh, ctx, cust["id"], plan.unbilled_orders)
+    job = _open_job_line(sh, ctx, cust, plan.tags)
     if not home:
         sh.line("Currency", inv_ccy)
         if plan.custom_rate:
@@ -660,6 +681,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         else:
             sh.line("Rate", f"1 {inv_ccy} = {plan.rate_spelling} {ctx.currency} (stored {display_day(plan.rate_date)})")
     by_line = {i.key: i for i in plan.stock.issued}
+    book_units = uw.books_units(ctx, [p.item for p in priced])
     for k, p in enumerate(priced):
         if home:
             value = f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}"
@@ -676,6 +698,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         tag = plan.tags[k]
         if tag:
             value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
+        value = uw.with_unit_words(ctx, sh, value, p.item, p.quantity, book_units)
         sh.line("Item", value)
         if home and not plan.order and inp.items[k].rate is not None:
             list_rate = price_lists.list_rate(ctx, cust["id"], p.item["id"])[0]
@@ -846,7 +869,9 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
     # the approval amount: the books total, never the invoice's own money; a draft states the total it would post
     books_total = total if home else s.convert_to_books(ctx, total, inv_ccy, plan.rate_spelling or "")
     # a mail asked for makes this card ask, whatever the owner's posting limit
-    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=books_total),
+    card = sh.card() if plan.order else dimensions.untagged(
+        ctx, sh.card(), [(None, tag) for tag in plan.tags], party=cust, last="sales_invoice", quiet=job)
+    return Preview(card, token, needs=ApprovalNeeds(amount=books_total),
                    policy_class="mails" if inp.email else ss.card_class(
                        plan.unbilled_orders, plan.order_tax_warning, plan.tax.notes and plan.tax.notes.ask))
 
@@ -1034,8 +1059,10 @@ def preview_submit(ctx: Ctx, inp: SubmitInvoice) -> Preview:
     ledger.check_post(ctx, inv["posting_date"], "sales_invoice", inv["id"],  # the posting it will make
                       posting + stock.lines)
     name = s.customer_name(ctx, inv["customer_id"])
-    items = dict(ctx.conn.execute(select(m.item.c.id, m.item.c.name).where(
-        m.item.c.company_id == ctx.company_id, m.item.c.id.in_([ln["item_id"] for ln in lines]))).all())
+    item_rows = {r["id"]: r for r in ctx.conn.execute(select(m.item).where(
+        m.item.c.company_id == ctx.company_id, m.item.c.id.in_([ln["item_id"] for ln in lines]))).mappings()}
+    items = {k: r["name"] for k, r in item_rows.items()}
+    book_units = uw.books_units(ctx, item_rows.values())
     notes = _draft_notes(ctx, inv, lines, stored)
     sh = Shown(ctx.currency)
     sh.line("Invoice", inv["number"])
@@ -1067,6 +1094,7 @@ def preview_submit(ctx: Ctx, inp: SubmitInvoice) -> Preview:
         tag = tags[pos - 1]
         if tag:
             value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
+        value = uw.with_unit_words(ctx, sh, value, item_rows.get(ln["item_id"]), ln["quantity"], book_units)
         sh.line("Item", value)
         if ln["id"] in by_line:
             _stock_lines(sh, ss.StockPlan([by_line[ln["id"]]]))

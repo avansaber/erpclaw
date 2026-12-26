@@ -13,9 +13,9 @@ from erpclaw_core.common import company_ctx
 TODAY = "2026-11-15"
 
 
-def make_books(monkeypatch):
+def make_books(monkeypatch, kinds: bool = True):
     """Fresh made-up books with a customer, a supplier, two items and the tag
-    kinds the tests use; yields (engine, owner) and drops everything after."""
+    kinds the tests use (none without `kinds`); yields (engine, owner) and drops everything after."""
     monkeypatch.setenv("ERPCLAW_TODAY", TODAY)
     eng = empty_books()
     try:
@@ -38,6 +38,8 @@ def make_books(monkeypatch):
                 ("add_dimension_value", {"kind": "Department", "name": "South"}),
                 ("add_dimension_kind", {"name": "Project"}),
                 ("add_dimension_value", {"kind": "Project", "name": "Harbor"})):
+            if not kinds and action.startswith("add_dimension"):
+                continue
             card = door.act(eng, action, fields, owner)
             assert card["kind"] == "card", (action, card)
             assert door.approve(eng, card["card_id"], card["digest"], owner)["kind"] == "posted"

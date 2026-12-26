@@ -23,6 +23,7 @@ from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.numbering import next_journal_entry_number
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 VOUCHER = "journal"
 FUTURE_TEXT = "A journal entry can't be dated in the future."
@@ -118,7 +119,7 @@ def _resolve(ctx: Ctx, inp: RecordJournal) -> JournalPlan:
 
 def journal_card(ctx: Ctx, posting_date: dt.date, memo: str | None, accounts: list[dict],
                  posting: list[ledger.Line], total_debit: Decimal, total_credit: Decimal,
-                 tags: list[dict[str, dict]], filled_date: bool) -> Preview:
+                 tags: list[dict[str, dict]], filled_date: bool, budget_rows: list[dict] = ()) -> Preview:
     """The journal card for a plan, for the record card and the entry service
     alike: the same lines, books and token from the same date, memo,
     accounts and amounts."""
@@ -134,6 +135,7 @@ def journal_card(ctx: Ctx, posting_date: dt.date, memo: str | None, accounts: li
         sh.line("Line", text)
     sh.line("Total debit", f"{sh.amount(total_debit)} {ctx.currency}")
     sh.line("Total credit", f"{sh.amount(total_credit)} {ctx.currency}")
+    show_budget_rows(sh, budget_rows)
     for acc, ln in zip(accounts, posting):
         debit = ln.debit > 0
         sign = "+" if debit == (acc["normal_side"] == "debit") else "-"
@@ -164,11 +166,11 @@ def _budget_preview(ctx, when, posting):
 
 def preview_journal(ctx: Ctx, inp: RecordJournal) -> Preview:
     plan = _resolve(ctx, inp)
-    preview = journal_card(ctx, plan.posting_date, plan.memo, plan.accounts, plan.posting,
-                           plan.total_debit, plan.total_credit, plan.tags, inp.date is None)
-    preview.needs = ApprovalNeeds(amount=plan.total_debit)
     budget = _budget_preview(ctx, plan.posting_date, plan.posting)
-    preview.card.lines.extend(("Budget left", row["text"]) for row in budget["rows"])
+    preview = journal_card(ctx, plan.posting_date, plan.memo, plan.accounts, plan.posting,
+                           plan.total_debit, plan.total_credit, plan.tags, inp.date is None, budget["rows"])
+    preview.needs = ApprovalNeeds(amount=plan.total_debit)
+    dimensions.untagged(ctx, preview.card, [(ln.account_id, ln.dimensions) for ln in plan.posting])
     if budget["asks"]:
         preview.policy_class = "ask"
     return preview

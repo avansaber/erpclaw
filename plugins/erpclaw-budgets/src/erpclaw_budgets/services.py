@@ -54,6 +54,7 @@ class SpendRow(ServiceModel):
     action: Literal["warn", "stop"]
     over: bool
     text: str
+    figures: list[str]
 
 
 class SpendOut(ServiceModel):
@@ -167,12 +168,15 @@ def spend_left(ctx: Ctx, inp: SpendIn) -> dict:
         text = f"{fmt(left, ctx.currency)} for {limit.account} in {limit.month}"
         if limit.budget.tag:
             text += f" ({limit.budget.tag_label})"
+        figures = [canonical(left, ctx.currency)]  # the figures of the text, in its order
         if over:
             text += f" · {fmt(-left, ctx.currency)} over budget"
+            figures.append(canonical(-left, ctx.currency))
             asks = True
         rows.append({"budget_number": limit.budget.number, "budget": canonical(limit.amount, ctx.currency),
                      "actual": canonical(actual, ctx.currency), "spend": canonical(spend, ctx.currency),
-                     "left": canonical(left, ctx.currency), "action": action, "over": over, "text": text})
+                     "left": canonical(left, ctx.currency), "action": action, "over": over, "text": text,
+                     "figures": figures})
         read_set.extend(limit.reads())
     return {"rows": rows, "read_set": [list(row) for row in sorted(set(read_set))], "asks": asks}
 

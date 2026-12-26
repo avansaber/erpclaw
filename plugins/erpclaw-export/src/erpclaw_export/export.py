@@ -15,7 +15,7 @@ from pathlib import Path
 from pydantic import Field
 from sqlalchemy import select
 
-from erpclaw_core import models as m, principals
+from erpclaw_core import dialect, models as m, principals
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import Contract, Input, Result
 from erpclaw_core.db import data_root
@@ -141,8 +141,13 @@ def run_export(ctx: Ctx, inp: ExportBooksInput) -> Result:
                         buf.getvalue())
     files = [{"name": built_name, "rows": len(rows)} for built_name, _, rows in built]
     total = sum(entry["rows"] for entry in files)
-    return Result(f"Wrote {_counted(len(files), 'file')}, {_counted(total, 'row')}, to {name}.",
-                  {"path": name, "files": files, "total_rows": total})
+    wrote = f"Wrote {_counted(len(files), 'file')}, {_counted(total, 'row')}, to "
+    if dialect.is_sqlite(ctx.conn):  # the one-file edition: the file is on this computer, so name where
+        full = str(data_root() / "exports" / name)
+        return Result(f"{wrote}{full}.", {"path": name, "full_path": full, "files": files, "total_rows": total})
+    link = f"/exports/{name}"  # the other edition: the books server lists it on its exports page
+    return Result(f"{wrote}{name}. Download it from the exports page of the books server: {link}",
+                  {"path": name, "link": link, "files": files, "total_rows": total})
 
 
 CONTRACT = Contract("export_books", "export", "read",

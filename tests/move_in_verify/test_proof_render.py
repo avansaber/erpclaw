@@ -49,7 +49,7 @@ def test_proof_answer_before_sign_off(open_names):
         "open_invoices": "2450.50", "receivables": "2450.50", "open_bills": "1080.75",
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
         "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
-        "undone_invoices": "0.00", "undone_bills": "0.00", "matches": False,
+        "undone_invoices": "0.00", "undone_bills": "0.00", "matches": False, "ready": False,
         "accounts": [
             {"account": "1100", "source": "20000.00", "books": "20000.00", "diff": "0.00"},
             {"account": "1200", "source": "2450.50", "books": "2450.50", "diff": "0.00"},

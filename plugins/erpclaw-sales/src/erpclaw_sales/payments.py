@@ -48,9 +48,10 @@ class RecordPayment(Input):
         default=None, max_length=200,
         description=("Leave this out when the owner named an invoice. "
                      "Else the customer name exactly as the owner said it."))
-    amount: Number = Field(
-        description=("Amount received, exactly as the owner said. An amount above what is owed is allowed; "
-                     "the rest stays as the customer's credit."))
+    amount: Number | None = Field(
+        default=None,
+        description=("The amount as the person said it. Leave it out when the person said none: the answer then "
+                     "asks. An amount above what is owed is allowed; the rest stays as the customer's credit."))
     invoice: str | None = Field(
         default=None, max_length=30,
         description=("Invoice number, only if the owner named one. Never look one up to fill this. When the "
@@ -95,9 +96,70 @@ def _payment_plan(ctx: Ctx, inp: RecordPayment) -> s.PaymentPlan:
         cust = find_customer(ctx, inp.customer)
     else:
         raise Refusal("Which customer paid?", "customer_missing")
+    if inp.amount is None:
+        _ask_amount(ctx, cust, invoice, inp.date or ctx.today)
     return s.plan_payment(ctx, cust, inp.amount, inp.date or ctx.today, invoice=invoice,
                           oldest_first=inp.oldest_first, account=inp.account, method=inp.method,
                           reference=inp.reference, currency=inp.currency, rate=inp.rate)
+
+
+def _plain(value: Decimal, currency: str) -> str:
+    return format(quantize(value, currency), "f")
+
+
+def _ask_amount(ctx: Ctx, cust: dict, invoice: dict | None, day: dt.date) -> None:
+    """No amount was said: the question names what is open, so the person can say it. The engine never takes an
+    amount that nobody said. The documents are those a payment on this day would pay, oldest first. When no
+    amount could be paid (a future day, a named invoice that is not open or dated later) it refuses as a payment
+    does, and asks nothing; a payment with nothing open to take it still gets the question, as it becomes credit."""
+    name = cust["name"]
+    if day > ctx.today:
+        raise Refusal("A payment can't be dated in the future.", "future_date")
+    if invoice is not None:
+        if invoice["status"] not in ("submitted", "partly_paid"):
+            raise Refusal(s._not_open(invoice), "invoice_not_open")
+        if invoice["posting_date"] > day:
+            raise Refusal(f"A payment received on {day:%d %b %Y} can't settle {invoice['number']}, dated "
+                          f"{invoice['posting_date']:%d %b %Y}.", "payment_before_invoice")
+        ccy = invoice["currency"] or ctx.currency
+        # the choice names the invoice's currency, so a currency kept from the request never refuses it
+        docs = [(invoice["number"], to_decimal(invoice["outstanding"]), {"invoice": invoice["number"],
+                                                                         "currency": ccy})]
+    else:
+        ccy = ctx.currency
+        found = [(i["posting_date"], 1, i["number"], i["id"], i["number"], {"invoice": i["number"]}, i)
+                 for i in s.open_invoices(ctx, cust["id"])]
+        found += [(i["posting_date"], 0, i["opening_sequence"], i["id"], _opening_label(i, name),
+                   {"oldest_first": True}, i)
+                  for i in ctx.conn.execute(select(m.customer_opening_receivable).where(
+                      m.customer_opening_receivable.c.company_id == ctx.company_id,
+                      m.customer_opening_receivable.c.customer_id == cust["id"],
+                      m.customer_opening_receivable.c.status == "open")).mappings()]
+        payable = [row for row in found if row[0] <= day and (row[6]["currency"] or ctx.currency) == ccy]
+        docs = [(label, to_decimal(doc["outstanding"]), ref)
+                for *_, label, ref, doc in sorted(payable, key=lambda row: row[:4])]
+        if not docs and found:  # open, but dated later or in another currency
+            raise Refusal(f"How much did {name} pay? No open invoice of theirs can take a payment in {ccy} on "
+                          f"{day.isoformat()}.", "amount_missing", field="amount")
+    if not docs:
+        raise Refusal(f"{name} has no open invoice. How much did they pay?", "amount_missing", field="amount")
+    label, owed, ref = docs[0]
+    if len(docs) == 1:
+        whole = f"All of it: {fmt(owed, ccy)} {ccy}"
+        raise Refusal(f"How much did {name} pay? {label} is open with {fmt(owed, ccy)} {ccy}.", "amount_missing",
+                      field="amount", options=[whole],
+                      choices=[{"label": whole, "ref": {"amount": _plain(owed, ccy), **ref}}])
+    total = sum((x for _, x, _ in docs), Decimal(0))
+    invoices = sum(1 for _, _, r in docs if "invoice" in r)
+    counted = " and ".join(f"{n} {word}{'s' if n > 1 else ''}" for n, word in (
+        (invoices, "invoice"), (len(docs) - invoices, "opening balance")) if n)
+    oldest = f"The oldest: {label}, {fmt(owed, ccy)} {ccy}"
+    whole = f"All of it: {fmt(total, ccy)} {ccy}"
+    raise Refusal(f"How much did {name} pay? {counted} are open, {fmt(total, ccy)} "
+                  f"{ccy} in all. The oldest is {label} with {fmt(owed, ccy)}.", "amount_missing", field="amount",
+                  options=[oldest, whole],
+                  choices=[{"label": oldest, "ref": {"amount": _plain(owed, ccy), **ref}},
+                           {"label": whole, "ref": {"amount": _plain(total, ccy), "oldest_first": True}}])
 
 
 def _shown(inv: dict) -> str:
@@ -109,6 +171,34 @@ def _opening_label(item: dict, customer: str) -> str:
     where = f"{item['source_number']} position {item['opening_sequence']}" if item.get("source_number") else \
         f"position {item['opening_sequence']}"
     return "opening balance " + (item["old_reference"] or f"{customer}, {where}")
+
+
+# A payment that pays less than this part of what is open on the documents it pays gets a warning. A fixed value.
+SMALL_PART = Decimal("0.1")
+
+
+def _small_part(ctx: Ctx, sh: Shown, plan: s.PaymentPlan) -> None:
+    """One warning when the money applied is less than one tenth of what is open on the documents it pays: the
+    whole payment is compared, never each document, in the payment's currency."""
+    paid = _oldest_first(plan)
+    applied = sum((amt for _, _, amt in paid), Decimal(0))
+    owed = sum((to_decimal(doc["outstanding"]) for _, doc, _ in paid), Decimal(0))
+    if not paid or applied >= owed * SMALL_PART or not card_has_room(sh.card().as_dict(), 0):
+        return
+    invoices = sum(1 for opening, _, _ in paid if not opening)
+    if len(paid) == 1:
+        opening, doc, _ = paid[0]
+        where = _opening_label(doc, plan.customer["name"]) if opening else doc["number"]
+    else:
+        where = " and ".join(f"{n} {word}{'s' if n > 1 else ''}" for n, word in (
+            (invoices, "invoice"), (len(paid) - invoices, "opening balance")) if n)
+    if plan.rate is not None:
+        ccy = plan.currency
+        sh.warning(f"This pays {fmt(applied, ccy)} {ccy} of the {fmt(owed, ccy)} {ccy} that is open on {where}. "
+                   f"{fmt(owed - applied, ccy)} {ccy} stays open.")
+    else:
+        sh.warning(f"This pays {sh.amount(applied)} of the {sh.amount(owed)} that is open on {where}. "
+                   f"{sh.amount(owed - applied)} stays open.")
 
 
 # Warnings about documents dated after the payment are listed one by one up to this many, then counted.
@@ -266,6 +356,7 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
         else:
             sh.warning(f"{_money(sh, plan.amount)} is {where}; {_money(sh, plan.unallocated)} stays as credit in "
                        f"{name}'s favour.")
+    _small_part(ctx, sh, plan)
     left_out = len(plan.skipped) + len(plan.skipped_opening)
     if left_out > LEFT_OUT_LISTED:
         sh.warning(f"{left_out} invoices and opening balances are dated after this payment, so they were left out.")
@@ -517,7 +608,7 @@ def _reverse_plan(ctx: Ctx, inp: ReversePayment) -> s.Reversal:
                                                         t.payment.c.number.desc()).limit(10)).mappings()]
         if not rows:
             raise Refusal(f"{cust['name']} has no payments to reverse.", "no_payments")
-        if inp.latest:  # the newest submitted payment, already first (posting date, then number)
+        if inp.latest or len(rows) == 1:  # the newest submitted payment, already first; or the only one
             pay = rows[0]
         else:
             def paid(r) -> str:
@@ -547,7 +638,11 @@ def preview_reverse_payment(ctx: Ctx, inp: ReversePayment) -> Preview:
         sh.line("Reference", pay["reference"])
     if inp.reason:
         sh.line("Reason", inp.reason)
-    if inp.payment is None:
+    if inp.payment is None and not inp.latest:
+        sh.filled("payment", pay["number"], "only_one",
+                  f"{pay['number']}: you did not send payment, and it is the only payment of "
+                  f"{s.customer_name(ctx, pay['customer_id'])} that stands.")
+    elif inp.payment is None:
         sh.filled("payment", pay["number"], "latest",
                   f"{pay['number']}: you did not send payment, and it is the latest one.")
     if inp.date is None:

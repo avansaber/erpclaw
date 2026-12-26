@@ -32,14 +32,15 @@ def _order_labels(ctx: Ctx, orders: list[dict]) -> tuple[list[str], list[dict]]:
     labels = []
     for order in orders:
         supplier = names.get(order["supplier_id"], order["supplier_id"])
-        labels.append(f"{order['number']} ({supplier}, {fmt(order['total'], order['currency'])} "
+        old = f"old {order['import_ref']}, " if order.get("import_ref") else ""
+        labels.append(f"{order['number']} ({old}{supplier}, {fmt(order['total'], order['currency'])} "
                         f"{order['currency']})")
     return labels, [{"label": lb, "ref": order["number"]} for lb, order in zip(labels, orders)]
 
 
 def find_order(ctx: Ctx, said: str) -> dict:
-    """The purchase order the owner named: exact (case-insensitive) or the
-    trailing-digits short form. An exact number, and a short number fitting one
+    """The purchase order the owner named: exact (case-insensitive), else the number it had in earlier books,
+    else the trailing-digits short form. An exact number, and a short number fitting one
     order, return that order whatever its status, so the caller can say why it
     does not fit. A short number fitting two or more orders, and a number
     fitting nothing, come back with choices: the fitting orders, else the
@@ -50,13 +51,18 @@ def find_order(ctx: Ctx, said: str) -> dict:
     exact = [r for r in rows if r["number"].upper() == s]
     if exact:
         return exact[0]
+    # the number it had in earlier books, before the last digits
+    earlier = [r for r in rows if (r.get("import_ref") or "").strip().upper() == s]
+    if len(earlier) == 1:
+        return earlier[0]
     tail = [r for r in rows if s.isdigit() and r["number"].endswith(f"-{int(s):05d}")]
-    if len(tail) == 1:
+    if len(tail) == 1 and not earlier:
         return tail[0]
-    if len(tail) >= 2:
-        fitting = sorted(tail, key=lambda r: (r["order_date"], r["number"]), reverse=True)[:10]
+    if len(tail) >= 2 or earlier:
+        fitting = sorted(earlier or tail, key=lambda r: (r["order_date"], r["number"]), reverse=True)[:10]
         labels, choices = _order_labels(ctx, fitting)
-        raise Refusal(f"More than one order ends in '{said}': {'; '.join(labels)}. Which one?",
+        what = "has the old number" if earlier else "ends in"
+        raise Refusal(f"More than one order {what} '{said}': {'; '.join(labels)}. Which one?",
                       "order_unknown", options=labels, field="order", choices=choices)
     if not rows:
         raise Refusal("The books have no purchase orders.", "order_unknown")

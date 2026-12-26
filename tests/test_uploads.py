@@ -123,9 +123,12 @@ def test_an_upload_expires_after_24_hours(engine):
     with engine.begin() as conn, pytest.raises(Refusal) as e:
         uploads.read(_ctx(conn), uid)
     assert e.value.code == "upload_expired"
-    assert _row(engine, uid) is None  # pruned, row and bytes
+    assert _row(engine, uid) is not None  # a read deletes nothing; the next hold prunes, row and bytes
     with engine.connect() as conn:
         path = uploads.holding_path(files.root_dir(conn), _ctx(conn).company_id, uid)
+    assert path.exists()
+    _hold(engine, PNG, "later.png")
+    assert _row(engine, uid) is None
     assert not path.exists()
 
 

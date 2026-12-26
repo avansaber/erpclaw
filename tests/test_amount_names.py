@@ -119,3 +119,14 @@ def test_quantity_figure_outside_decimal_text_is_refused():
 def test_quantity_figure_needs_an_exact_number():
     with pytest.raises(ValueError):
         Shown("USD").quantity(2.5)
+
+
+def test_a_card_never_holds_a_named_figure():
+    """A figure with a name goes into the list of a result's amounts; on a card no string would ever hold it."""
+    shown = Shown("USD")
+    shown.line("Total", f"{shown.amount('12.50', what='total')} USD")
+    with pytest.raises(RuntimeError, match="named figure"):
+        shown.card()
+    plain = Shown("USD")
+    plain.line("Total", f"{plain.amount('12.50')} USD")
+    assert [a.value for a in plain.card().amounts] == ["12.50"]

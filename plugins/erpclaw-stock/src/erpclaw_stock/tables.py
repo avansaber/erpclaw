@@ -129,15 +129,16 @@ entry = Table(
     UniqueConstraint("reverses_entry_id", name="uq_stock_entry_reversed_once"),
     CheckConstraint("seq > 0", name="ck_stock_entry_seq"),
     CheckConstraint("line_no > 0", name="ck_stock_entry_line"),
-    CheckConstraint("direction in ('in','out','adj')", name="ck_stock_entry_direction"),
+    CheckConstraint("direction in ('in','out','adj','cut')", name="ck_stock_entry_direction"),
     CheckConstraint("(unit is null) = (unit_qty is null)", name="ck_stock_entry_unit"),
     CheckConstraint(qty_check("unit_qty"), name="ck_stock_entry_unit_qty"),
     CheckConstraint("(serial_id is null or qty = '1')", name="ck_stock_entry_serial"),
-    CheckConstraint("(direction = 'adj' AND qty = '0') OR (direction <> 'adj' AND " + rate_check("qty") + ")",
-                    name="ck_stock_ledger_entry_qty_positive"),
+    CheckConstraint("(direction in ('adj','cut') AND qty = '0') OR (direction not in ('adj','cut') AND " +
+                    rate_check("qty") + ")", name="ck_stock_ledger_entry_qty_positive"),
     CheckConstraint(qty_check("qty"), name="ck_stock_ledger_entry_qty_canonical"),
-    # a value-only entry: no quantity, a value above zero, against the receipt entry it revalues
-    CheckConstraint("direction <> 'adj' OR (qty = '0' AND against_entry_id IS NOT NULL AND " +
+    # a value-only entry: no quantity, a value above zero, against the entry it revalues; `adj` raises the value,
+    # `cut` lowers it (the undo of a freight takes it back where the goods are now)
+    CheckConstraint("direction not in ('adj','cut') OR (qty = '0' AND against_entry_id IS NOT NULL AND " +
                     sign_check("value", "positive") + ")",
                     name="ck_stock_entry_adj"),
     CheckConstraint(qty_check("qty_after"), name="ck_stock_ledger_entry_qty_after"),
@@ -612,6 +613,28 @@ landed_cost_reversal = Table(
     UniqueConstraint("operation_key", name="uq_stock_landed_cost_reversal_operation_key"),
 )
 
+# What the undo of a freight took back from an issue that had taken goods with that freight: the issue, the
+# quantity of it that had not come back yet, and the value taken back to the freight account. Goods of that issue
+# that come back later come back without it, and the issue can no longer be cancelled.
+landed_cost_undone = Table(
+    "stock_landed_cost_undone", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("company_id", String(36), ForeignKey("company.id"), nullable=False),
+    Column("landed_cost_id", String(36), nullable=False),
+    Column("issue_entry_id", String(36), nullable=False),
+    Column("currency", String(3), ForeignKey("currency.code"), nullable=False),
+    Column("qty", Qty, nullable=False),
+    Column("value", MoneyText, nullable=False),
+    ForeignKeyConstraint(["company_id", "landed_cost_id"], ["stock_landed_cost.company_id", "stock_landed_cost.id"],
+                         name="fk_stock_landed_cost_undone_landed_cost"),
+    ForeignKeyConstraint(["company_id", "issue_entry_id"], ["stock_ledger_entry.company_id", "stock_ledger_entry.id"],
+                         name="fk_stock_landed_cost_undone_issue"),
+    UniqueConstraint("company_id", "id", name="uq_stock_landed_cost_undone_company_id"),
+    UniqueConstraint("landed_cost_id", "issue_entry_id", name="uq_stock_landed_cost_undone_issue"),
+    *_qty("stock_landed_cost_undone", "qty"),
+    *_value("stock_landed_cost_undone", "value"),
+)
+
 # Bins: named places inside a warehouse. The code is unique in its warehouse; the kind names what the
 # place is for. A bin's quantities live in the table below; its value is computed on read, pro rata from
 # the head, and is never stored. What has no bin is unassigned stock: the head less the bins, computed
@@ -696,7 +719,7 @@ entry_bin = Table(
 TABLES = (warehouse, stock_item, head, entry, layer, take, voucher, voucher_line, goods_received, lot, serial,
           request, request_line, move, count_plan, count_line, barcode, category, category_item,
           reservation, reservation_use, reservation_release, landed_cost, landed_cost_line,
-          bin, bin_stock, landed_cost_reversal, default_bin, entry_bin)
+          bin, bin_stock, landed_cost_reversal, default_bin, entry_bin, landed_cost_undone)
 for _table in TABLES:
     _table.info["owner"] = "stock"
     _table.info["runtime"] = APPEND  # the PostgreSQL runtime role's privileges

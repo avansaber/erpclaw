@@ -190,11 +190,11 @@ _BASE_USES = (["sales_quotes.get_estimate", "sales_quotes.mark_ordered", "sales_
               # planned reply)
               + [f"stock.{name}?" for name in ("choose_warehouse", "preview_issue", "issue",
                                                 "preview_return", "return_in", "returnable",
-                                                "preview_reverse", "reverse_movements")]
+                                                "preview_reverse", "reverse_movements", "voucher_serials")]
               + ["tax.compute?", "tax.store?", "tax.remove_unposted?", "tax.rates_by_id?", "tax.stored_lines?",
                  "tax.stored_lines_batch?", "tax.exempt_row?", "tax.item_rows?", "tax.choices_on?", "currency.lookup_rate?",
                  "currency.convert?",
-                 "bank.default_account?", "bank.unlink_voucher?",
+                 "bank.default_account?", "bank.unlink_voucher?", "projects.open_jobs?",
                  "payments.preview_switch_off_link?", "payments.switch_off_link?", "payments.document_undone?", "payments.pay_link_note?",
                  "transactions.move_journals?", "fixed_assets.disposals_of_posting?"])
 _BASE_VOUCHER_TYPES = ["sales_invoice", "sales_payment", "sales_delivery", "sales_credit_note", "sales_discount",

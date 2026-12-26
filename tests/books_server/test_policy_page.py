@@ -13,7 +13,7 @@ from test_books_server_export_download import _call, _sign_in
 from test_books_server_helpers import build_open
 import pytest
 
-POSTED = "Posted within the owner's limit. Rechecked before saving."
+POSTED = "Posted within the owner's limit, without a card. Rechecked before saving."
 
 
 def _limit(engine, owner, amount: str) -> None:

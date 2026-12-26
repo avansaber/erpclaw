@@ -489,6 +489,8 @@ POSTING_TYPES = [
      "cancel_stock_movement", "that stock move", False),
     ("stock_landed_cost", "stock", "protected", "a landed cost", "reverse the landed cost",
      "reverse_landed_cost", None, False),
+    ("stock_landed_cost_moved", "stock", "protected", "part of the undo of a landed cost, which is already undone",
+     "add the freight again with the right bill", None, None, False),
     ("supplier_credit", "purchases", "protected", "a supplier credit", "record a new bill for the amount",
      None, None, False),
     ("payroll_run", "payroll_import", "protected", "a pay run", "reverse the pay run",

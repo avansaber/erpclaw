@@ -31,6 +31,7 @@ from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result
 from erpclaw_core.money import fmt, quantize, to_decimal
 from erpclaw_core.numbering import next_journal_entry_number
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from .listing import CONTROL_TYPES, display_voucher, resolve_line, resolve_posting
 
@@ -95,6 +96,14 @@ def _reversed(ctx: Ctx, posting_id: str) -> bool:
     """Whether a reversal undid the posting."""
     return ctx.conn.execute(select(m.posting.c.id).where(
         m.posting.c.company_id == ctx.company_id, m.posting.c.reverses_posting_id == posting_id)).first() is not None
+
+
+def _beside_its_undo(ctx: Ctx, posting: dict) -> bool:
+    """Whether the posting stands beside the reversal of its own document: a part of that undo, with no undo of
+    its own (the undo of a landed cost whose goods moved on)."""
+    return ctx.conn.execute(select(m.posting.c.id).where(
+        m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_id == posting["voucher_id"],
+        m.posting.c.id != posting["id"], m.posting.c.reverses_posting_id.is_not(None))).first() is not None
 
 
 def _prior_recategorize_journal(ctx: Ctx, posting_id: str, entry_id: str) -> str | None:
@@ -332,6 +341,9 @@ def plan_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> RecatPlan:
         if decl is not None and decl.direct_lines_move and not _is_real_sales(posting):
             pass  # a posting with no document id stays movable
         else:
+            if decl is not None and decl.undo_action is None and _beside_its_undo(ctx, posting):
+                raise Refusal(f"This belongs to {display_voucher(ctx, posting)}, which is already undone. "
+                              f"{decl.undo[:1].upper()}{decl.undo[1:]}.", "already_reversed")
             if decl is not None:
                 label, undo = decl.label, decl.undo
                 raise Refusal(f"{inp.voucher} is {label}; to fix it, {undo} and record it again.",
@@ -455,8 +467,7 @@ def preview_recategorize(ctx: Ctx, inp: RecategorizeTransaction) -> Preview:
         else:
             sh.book(f"{acc['number']} {acc['name']} {side} {sh.amount(value)}")
     budget = _budget_preview(ctx, plan.when, plan.lines)
-    for row in budget["rows"]:
-        sh.line("Budget left", row["text"])
+    show_budget_rows(sh, budget["rows"])
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()

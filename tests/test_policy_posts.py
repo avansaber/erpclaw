@@ -19,7 +19,7 @@ from erpclaw_core.common import Refusal, new_id
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.plugins import REGISTRY, Registry
 
-POSTED = "Posted within the owner's limit. Rechecked before saving."
+POSTED = "Posted within the owner's limit, without a card. Rechecked before saving."
 MARK = "posted within the owner's limit"
 
 
@@ -144,6 +144,18 @@ def test_the_same_post_again_within_the_limit_asks_for_a_yes(engine):
     assert postings(engine) == before + 1
     assert posted["card_id"] != first["card_id"]
     posts(engine, owner, "create_invoice", invoice("100.00"))
+
+
+def test_a_post_within_the_limit_carries_the_warnings_of_the_card_nobody_saw(engine):
+    """A rate of 40.00 for a unit listed at 120.00 puts a warning on the card. Within the limit no card is shown, so
+    the answer that posted carries the warnings of the stored card, word for word."""
+    owner = door.person(engine)
+    set_limit(engine, owner, "500.00")
+    out = posts(engine, owner, "create_invoice", {
+        "customer": "Hooli", "items": [{"item": "Motor Housing Unit", "quantity": "1", "rate": "40.00"}]})
+    stored = json.loads(card_row(engine, out["card_id"])["card_json"])["warnings"]
+    assert "The stated rate is below 50% or above 150% of the list price." in stored, stored
+    assert out["warnings"] == stored, out
 
 
 @pytest.mark.postgres_only("roles and grants")

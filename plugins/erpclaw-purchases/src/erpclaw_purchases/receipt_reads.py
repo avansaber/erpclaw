@@ -146,6 +146,10 @@ def _goods_detail(ctx: Ctx, number: str) -> tuple[dict, list[dict]]:
                        "rejected": fmt_qty(0), "rate": rate,
                        "value": _money(ln["value"], currency), "reason": None,
                        "_value": to_decimal(ln["value"])})
+        if ln.get("lot"):
+            detail[-1]["lot"] = ln["lot"]
+            if ln.get("expiry"):
+                detail[-1]["expiry"] = ln["expiry"]
     receipt = {"number": header["number"], "kind": "goods_received", "order": None,
                "supplier": _names(ctx, [{"supplier_id": header["supplier"]}], "supplier_id", m.party).get(
                    header["supplier"], header["supplier"]),
@@ -193,6 +197,10 @@ def run_get(ctx: Ctx, inp: GetGoodsReceipt) -> Result:
             row += f", {ln['reason']}"
         if "returned" in ln:
             row += f", returned {ln['returned']}"
+        if ln.get("lot"):
+            row += f", lot {ln['lot']}"
+            if ln.get("expiry"):
+                row += f", expires {_show(ln['expiry'])}"
         text.append(row)
     data = {"number": receipt["number"], "kind": receipt["kind"], "order": receipt["order"],
             "supplier": receipt["supplier"], "date": receipt["date"].isoformat(),

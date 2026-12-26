@@ -360,6 +360,23 @@ def stays_open(shown, plan, what=None, of=None):
             "comes, the next close finds it. If it is lost, send rest_is_lost, and it goes to over and short.")
 
 
+def far_count(ctx, shown, figures):
+    """One warning when the count is more than one tenth of the expected cash away from it. A closed session takes
+    no sale and no refund, so a close made too early is hard to repair. It never blocks the close."""
+    expected, difference = Decimal(figures["expected"]), Decimal(figures["difference"])
+    if abs(difference) * 10 <= expected:
+        return
+    gap = f"{shown.amount(abs(difference))} {ctx.currency}"
+    if difference > 0:
+        count = figures["sale_count"]
+        sales = "1 sale is" if count == 1 else f"{count} sales are"
+        shown.warning(f"The count is {gap} over the expected cash. {sales} in this session. "
+                      "Are all sales in? After the close it takes no more.")
+    else:
+        shown.warning(f"The count is {gap} under the expected cash. "
+                      "Count again, or enter the money that left the drawer first.")
+
+
 def preview_close(ctx, inp):
     session, figures, rows, legs, plan = close_plan(ctx, inp)
     shown = Shown(ctx.currency)
@@ -382,6 +399,7 @@ def preview_close(ctx, inp):
         shown.line("Stays open", stays_open(shown, plan))
     if not legs:
         shown.book("The count matches. Nothing is posted.")
+    far_count(ctx, shown, figures)
     token = state_token(rows, figures, [(e["label"], e["amount"]) for e in plan.entries])
     return Preview(shown.card(), token, needs=ApprovalNeeds(amount=abs(Decimal(figures["difference"])) + abs(plan.lost)))
 

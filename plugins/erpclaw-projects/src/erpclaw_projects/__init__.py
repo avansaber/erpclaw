@@ -1,9 +1,10 @@
 """The Projects app records projects, tasks and time."""
 from erpclaw_core.declarations import AreaDecl, ToolPlace
-from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, Source
+from erpclaw_core.manifest import PUBLISHER, Capabilities, Manifest, ServiceDecl, Source
 from erpclaw_core.plugins import Plugin
 
 from .contracts import CONTRACTS
+from .jobs import SERVICE
 from .reports import JOB_COST
 from .tables import TABLES
 
@@ -17,6 +18,7 @@ MANIFEST = Manifest(
     uses=["core.preview_dimension_value?", "core.make_dimension_value?", "sales.preview_make_invoice?",
           "sales.make_invoice?", "sales.invoice_state?", "sales.untagged_invoices?", "reports.account_sums?"],
     approval_amounts=["bill_project_time"], reports=[JOB_COST.name],
+    services=[ServiceDecl(name=SERVICE.name, effect=SERVICE.effect)],
     areas=[AreaDecl(key="projects", words="projects, tasks, time, billing of time and job cost", place=190)],
     tool_areas={
         "add_project": ToolPlace(area="projects", place=10),
@@ -32,7 +34,8 @@ MANIFEST = Manifest(
         "list_project_billings": ToolPlace(area="projects", place=110),
     },
 )
-PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=CONTRACTS, reports=[JOB_COST])
+PLUGIN = Plugin(manifest=MANIFEST, kind="business-module", contracts=CONTRACTS, reports=[JOB_COST],
+                services=[SERVICE])
 PLUGIN.title = "Projects and time app"
 PLUGIN.adds = ("Projects and tasks, with time at a bill rate and a cost rate. "
                "You can use a project tag on bill and expense lines.")

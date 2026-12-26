@@ -91,12 +91,15 @@ def test_proof_before_sign_off_lists_every_figure(move_books):
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
         "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
         "undone_invoices": "0.00", "undone_bills": "0.00",
-        "matches": False, "accounts": BEFORE_ACCOUNTS}
-    assert read["amounts"] == base_amounts("-2869.75") + account_amounts(BEFORE_ACCOUNTS)
+        "matches": False, "ready": True, "accounts": BEFORE_ACCOUNTS}
+    assert read["amounts"] == [
+        amt("clearing", "1910", "2869.75"), amt("open_invoices", None, "2450.50"),
+        amt("stock_books", None, "1500.00"), amt("open_bills", None, "1080.75"),
+    ] + base_amounts("-2869.75") + account_amounts(BEFORE_ACCOUNTS)
     assert read["source"] is None
     assert read["text"] == (
-        "1910 Temporary Opening is not at zero. "
-        "3900 Opening Balance Equity differs from the source. "
+        "Everything matches. 1910 Temporary Opening holds 2,869.75, and the sign-off clears it. "
+        "That is open invoices of 2,450.50 plus stock of 1,500.00 less open bills of 1,080.75. "
         "The source file totals 23,950.50 debit and 23,950.50 credit; "
         "the books total 23,950.50 debit and 23,950.50 credit. "
         "With the sales and costs of the file in 3900, the file totals 23,950.50 debit and 23,950.50 credit. "
@@ -144,7 +147,7 @@ def test_sign_off_posts_the_clearing_journal_and_proof_turns_true(move_books):
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
         "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
         "undone_invoices": "0.00", "undone_bills": "0.00",
-        "matches": True, "accounts": AFTER_ACCOUNTS}
+        "matches": True, "ready": True, "accounts": AFTER_ACCOUNTS}
     assert read["amounts"] == base_amounts("0.00") + account_amounts(AFTER_ACCOUNTS)
     assert read["text"] == (
         "The balance of each account equals the source's, the open items equal the receivable "

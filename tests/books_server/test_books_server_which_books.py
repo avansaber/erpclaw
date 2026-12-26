@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from conftest import drop_everything, empty_books
-from erpclaw_books_server.text import build
-from erpclaw_core import db, setup
+from erpclaw_books_server.text import ONE_PERSON, ROLE_GENERAL, build
+from erpclaw_core import db, dialect, setup
 
 SET_UP_TEXT = ("Books of Stark Manufacturing. Currency: USD. Books date: 2026-11-15. "
                "A read tool answers at once. A change tool prepares a card, "
@@ -13,7 +13,8 @@ NOT_SET_UP_TEXT = "The company is not set up yet. The only tool is set_up_compan
 
 def test_build_returns_set_up_text_byte_for_byte(engine, monkeypatch):
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-11-15")
-    assert build(engine) == SET_UP_TEXT
+    one_person = " " + ONE_PERSON if dialect.is_sqlite(engine) else ""
+    assert build(engine) == SET_UP_TEXT + " " + ROLE_GENERAL + one_person
 
 
 def test_build_returns_not_set_up_text_before_setup():

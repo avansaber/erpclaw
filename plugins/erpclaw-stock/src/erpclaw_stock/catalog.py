@@ -19,6 +19,7 @@ from erpclaw_core.contracts import Amount, Contract, Input, Preview, Result, Sho
 from erpclaw_core.core_contracts import NOTHING_POSTED, say
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import fmt_qty
+from erpclaw_core.units import company_units, own_units_words
 
 from . import service as s, tables
 
@@ -300,11 +301,12 @@ def run_list_catalog(ctx: Ctx, inp: ListCatalog) -> Result:
     else:
         lines.append(say("master_page", plural_capitalised="Items", page=inp.page))
     lines.append(say("master_total", plural="items", count=total))
+    all_units = company_units(ctx) if rows else []
     for item in rows:
         price = sh.unit_price(item["standard_rate"], "price", item["name"])
         code = item.get("code")
         head = f"{code} {item['name']}" if code else item["name"]
-        line = f"{head}: {price} {ctx.currency} per {item['unit']}"
+        line = f"{head}: {price} {ctx.currency} per {item['unit']}{own_units_words(ctx, item, all_units)}"
         if item["kind"] == "stock":
             qty = sh.quantity(fmt_qty(_on_hand(ctx, item["id"])), "on_hand", item["name"])
             line += f"; {qty} on hand"

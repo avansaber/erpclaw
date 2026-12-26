@@ -21,6 +21,7 @@ from erpclaw_core.money import canonical, fmt, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from .. import settlement
 from .. import tables as t
@@ -67,7 +68,10 @@ class ImportPayRun(Input):
     pay_date: date
     period_start: date
     period_end: date
-    file: str | None = Field(default=None, description="A held CSV file's name, with its column names.")
+    file: str | None = Field(
+        default=None,
+        description="A held CSV file's name, with its column names. movein_files shows the columns and rows of a "
+                    "held file.")
     code_column: str | None = None
     debit_column: str | None = None
     credit_column: str | None = None
@@ -321,9 +325,9 @@ def preview_import(ctx: Ctx, inp: ImportPayRun) -> Preview:
         shown.line("Map version", str(plan.map_row["version"]))
     for account in plan.accounts:
         shown.line(f"{account['number']} {account['name']}",
-                   f"debit {canonical(account['debit'], ctx.currency)}, "
-                   f"credit {canonical(account['credit'], ctx.currency)}")
-    shown.line("Total", shown.amount(plan.debit_total, "total"))
+                   f"debit {shown.amount(account['debit'])}, "
+                   f"credit {shown.amount(account['credit'])}")
+    shown.line("Total", shown.amount(plan.debit_total))
     for run in plan.near[:SHOWN_NEAR]:
         shown.line("Pay run", f"In the books for this time: {run['number']} of {run['provider']}, pay day "
                               f"{_day(run['pay_date'])}, {shown.amount(to_decimal(run['total']))}.")
@@ -339,8 +343,7 @@ def preview_import(ctx: Ctx, inp: ImportPayRun) -> Preview:
         shown.book(f"{side} {account['number']} {account['name']} "
                    f"{shown.amount(value)} {ctx.currency}.")
     budget = _budget_preview(ctx, plan)
-    for row in budget["rows"]:
-        shown.line("Budget left", row["text"])
+    show_budget_rows(shown, budget["rows"])
     return Preview(shown.card(), state_token(inp.provider, inp.run_id, plan.digest),
                    needs=ApprovalNeeds(amount=plan.debit_total), policy_class="ask" if budget["asks"] else None)
 
@@ -544,7 +547,7 @@ def preview_reverse(ctx: Ctx, inp: ReversePayRun) -> Preview:
     shown.title("Reverse a pay run")
     shown.line("Pay run", f"{run['number']} ({run['provider']} run {run['run_id']})")
     shown.line("Reversal date", when.isoformat())
-    shown.line("Total", shown.amount(total, "total"))
+    shown.line("Total", shown.amount(total))
     accounts = {r["id"]: dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id,
         m.account.c.id.in_([ln.account_id for ln in mirror]))).mappings()}

@@ -133,15 +133,57 @@ def test_each_tax_for_a_period(books, monkeypatch):
     for name in ("EXEMPT0", "INPUT0", "VAT21"):
         assert _row(out, name) == _zero_row(name), name
     assert (data["total"], data["total_at_end"]) == ("25.00", "25.00")
-    assert "accrual:" in out["text"] and "25.00 owed for the period" in out["text"]
+    assert "accrual: 25.00 owed at 31 Oct 2026, 25.00 more than at the start of the period." in out["text"]
     assert ("  VAT: sales 500.00, tax collected 100.00, on bills 0.00, "
             "paid to the office 60.00, owed 40.00; owed before 0.00, "
             "owed at the end 40.00.") in out["text"], out["text"]
     assert out["amounts"][:2] == [
-        {"what": "total", "of": "owed for the period", "value": "25.00", "currency": "USD"},
-        {"what": "total", "of": "owed at the end", "value": "25.00", "currency": "USD"}]
+        {"what": "total", "of": "owed at the end", "value": "25.00", "currency": "USD"},
+        {"what": "total", "of": "owed for the period", "value": "25.00", "currency": "USD"}]
     assert all(a["what"] == "row" for a in out["amounts"][2:])
     assert {"what": "row", "of": "VAT owed", "value": "40.00", "currency": "USD"} in out["amounts"]
+
+
+def test_the_head_gives_what_is_owed_at_the_end_and_how_far_it_moved(books, monkeypatch):
+    """A month that starts with tax owed: the end balance first, then the move since the start, as the text reads."""
+    eng, owner = books
+    _common(eng, owner, monkeypatch)
+    out = _report(eng, owner, NOVEMBER)
+    assert "accrual: 65.00 owed at 30 Nov 2026, 40.00 more than at the start of the period." in out["text"]
+    assert out["amounts"][:2] == [
+        {"what": "total", "of": "owed at the end", "value": "65.00", "currency": "USD"},
+        {"what": "total", "of": "owed for the period", "value": "40.00", "currency": "USD"}]
+
+
+
+def test_the_head_says_zero_more_when_the_month_had_no_moves(books, monkeypatch):
+    """One invoice in October, nothing in November: the tax owed carries over and the head says 0.00 more."""
+    eng, owner = books
+    _play(eng, owner, "create_invoice", {
+        "customer": "Bright Dental",
+        "items": [{"item": "Cleaning", "quantity": "1", "taxes": ["VAT"]}]},
+        monkeypatch, "2026-10-20")
+    monkeypatch.setenv("ERPCLAW_TODAY", TODAY)
+    out = _report(eng, owner, NOVEMBER)
+    assert "accrual: 20.00 owed at 30 Nov 2026, 0.00 more than at the start of the period." in out["text"]
+    assert out["amounts"][:2] == [
+        {"what": "total", "of": "owed at the end", "value": "20.00", "currency": "USD"},
+        {"what": "total", "of": "owed for the period", "value": "0.00", "currency": "USD"}]
+    assert (out["data"]["total"], out["data"]["total_at_end"]) == ("0.00", "20.00")
+
+
+def test_the_head_says_less_when_the_tax_owed_went_down(books, monkeypatch):
+    """A month with a payment and no sales: the move is a fall, the text gives it without a sign, and so does the list."""
+    eng, owner = books
+    _common(eng, owner, monkeypatch)
+    _play(eng, owner, "record_tax_payment",
+          {"tax": "VAT", "amount": "50.00", "date": "2026-12-02"}, monkeypatch, "2026-12-02")
+    out = _report(eng, owner, {"kind": "from_to", "start": "2026-12-01", "end": "2026-12-31"})
+    assert "accrual: 15.00 owed at 31 Dec 2026, 50.00 less than at the start of the period." in out["text"]
+    assert out["amounts"][:2] == [
+        {"what": "total", "of": "owed at the end", "value": "15.00", "currency": "USD"},
+        {"what": "total", "of": "less than at the start of the period", "value": "50.00", "currency": "USD"}]
+    assert out["data"]["total"] == "-50.00"
 
 
 def test_the_report_equals_the_tax_owed_figure(books, monkeypatch):

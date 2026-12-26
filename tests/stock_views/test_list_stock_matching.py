@@ -25,7 +25,8 @@ def test_item_text_finds_by_part_of_a_name(engine):
         ("available", "Widget @ Main Warehouse", "100"),
         ("value", "Widget @ Main Warehouse", "1200.00"),
         ("on_hand", "TOTAL", "100"),
-        ("value", "TOTAL", "1200.00")]
+        ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 
@@ -47,7 +48,8 @@ def test_item_text_finds_by_code(engine):
         ("available", "Bolt M8x30 @ Main Warehouse", "200"),
         ("value", "Bolt M8x30 @ Main Warehouse", "80.00"),
         ("on_hand", "TOTAL", "200"),
-        ("value", "TOTAL", "80.00")]
+        ("value", "TOTAL", "80.00"),
+        ("average_cost", "TOTAL", "0.40")]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 

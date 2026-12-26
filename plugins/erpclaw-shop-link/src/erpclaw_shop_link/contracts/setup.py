@@ -23,7 +23,11 @@ class Setup(Input):
     customer: Name
     clearing_account: Name
     shipping_account: Name
-    tax_map: dict[Name, Name] = Field(max_length=10)
+    tax_map: dict[Name, Name] = Field(max_length=10, description=(
+        "Each tax of the shop's orders as the shop names it (the name on its orders, which is not always the name "
+        "of the tax in these books) on the left, and the tax of these books it means on the right, e.g. "
+        "{\"VAT\": \"VAT 20%\"}. Ask the owner for the names the shop uses. A shop name that is not here holds "
+        "its orders."))
     first_order_date: date
 
     def takes_no_date(self, ctx):

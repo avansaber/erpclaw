@@ -363,10 +363,10 @@ def preview_link(ctx: Ctx, inp: LinkPayment) -> Preview:
     shown.line("Date", plan.entry["posting_date"].isoformat())
     shown.line("Account", _named(plan.account))
     if plan.amount:
-        shown.line("Amount", shown.amount(plan.amount, "amount", plan.owner))
+        shown.line("Amount", shown.amount(plan.amount))
         shown.line("Open after", shown.amount(plan.open_after))
     if plan.rest:
-        shown.line("More than owed", shown.amount(plan.rest, "amount", plan.entry["voucher_id"]))
+        shown.line("More than owed", shown.amount(plan.rest))
         shown.line("Rest", _rest_words(plan, shown))
     elif plan.left_after > 0:
         shown.line("No answer yet", _open_words(plan, shown))
@@ -519,7 +519,7 @@ def preview_unlink(ctx: Ctx, inp: UnlinkPayment) -> Preview:
         shown.line("Amount", shown.amount(to_decimal(row["amount"])))
         if account["id"] in plan.open_after:
             shown.line("Open after", shown.amount(plan.open_after[account["id"]]))
-    shown.line("Total taken back", shown.amount(plan.amount, "amount", plan.run["number"] if plan.run else None))
+    shown.line("Total taken back", shown.amount(plan.amount))
     shown.line("Money", NO_MONEY_WORDS)
     owner = plan.run["id"] if plan.run is not None else plan.what
     return Preview(shown.card(), state_token(owner, plan.entry["id"],

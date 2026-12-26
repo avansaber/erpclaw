@@ -26,7 +26,7 @@ from erpclaw_core.money import MINOR_UNITS, MoneyError, canonical, fmt_qty, quan
 
 from . import tables as t
 from .setup_names import warehouse_name
-from .valuation import Group, fifo_take, moving_average_cost, receipt_value, return_cost
+from .valuation import Group, _rounded, fifo_take, moving_average_cost, receipt_value, return_cost
 
 from . import lots as lotmod
 from . import serials
@@ -275,7 +275,8 @@ def live_entries(entries: list[dict]) -> list[dict]:
 
 def fifo_groups(ctx: Ctx, item_id: str, warehouse_id: str) -> list[Group]:
     """The pair's FIFO groups, oldest first, each with what it still holds: its layers less its takes plus its
-    give-backs, and each receipt layer's value with its live value entries. Nothing is stored twice."""
+    give-backs, and each receipt layer's value with its live value entries (an `adj` raises it, a `cut` lowers it).
+    Nothing is stored twice."""
     layers = ctx.conn.execute(select(t.layer, t.entry.c.seq).join(t.entry, t.entry.c.id == t.layer.c.entry_id).where(
         t.layer.c.company_id == ctx.company_id, t.layer.c.item_id == item_id,
         t.layer.c.warehouse_id == warehouse_id).order_by(t.entry.c.seq)).mappings().all()
@@ -294,10 +295,10 @@ def fifo_groups(ctx: Ctx, item_id: str, warehouse_id: str) -> list[Group]:
         entries = [dict(x) for x in ctx.conn.execute(select(t.entry).where(
             t.entry.c.company_id == ctx.company_id, t.entry.c.item_id == item_id,
             t.entry.c.warehouse_id == warehouse_id)).mappings()]
-        for adj in [x for x in live_entries(entries) if x["direction"] == "adj"]:
+        for adj in [x for x in live_entries(entries) if x["direction"] in ("adj", "cut")]:
             gid = by_entry.get(adj.get("against_entry_id") or "")
             if gid is not None and gid in held:
-                held[gid][1] += adj["value"]
+                held[gid][1] += adj["value"] if adj["direction"] == "adj" else -adj["value"]
     return [Group(gid, qty, value) for gid, (qty, value) in held.items()]
 
 
@@ -781,6 +782,7 @@ def _issue_serial(ctx: Ctx, p: Pair, line: dict, qty: Decimal, taken: dict[str, 
 
 FREIGHT_VOUCHER = "stock_landed_cost"
 NOT_BUILDS = ("stock_move", "stock_count")
+VALUE_ONLY = ("adj", "cut")  # entries that change value and move no goods
 
 
 def freighted_items(ctx: Ctx) -> set[str]:
@@ -1613,14 +1615,32 @@ def _serial_row(ctx: Ctx, out: dict, mv: Move) -> None:
 
 def returned_against(ctx: Ctx, issue_id: str) -> tuple[Decimal, Decimal]:
     """What has come back against an issue so far: its returns, less any return since reversed. A value-only entry
-    against the same entry (a freight on goods that arrived there) is no return."""
+    against the same entry (a freight on goods that arrived there, or the undo of one) is no return."""
     e = t.entry
     returns = ctx.conn.execute(select(e.c.id, e.c.qty, e.c.value).where(
-        e.c.against_entry_id == issue_id, e.c.direction != "adj")).all()
+        e.c.against_entry_id == issue_id, e.c.direction.not_in(VALUE_ONLY))).all()
     reversed_ = set(ctx.conn.execute(select(e.c.reverses_entry_id).where(
         e.c.reverses_entry_id.in_([r.id for r in returns]))).scalars()) if returns else set()
     live = [r for r in returns if r.id not in reversed_]
     return sum((r.qty for r in live), ZERO), sum((r.value for r in live), ZERO)
+
+
+def _back_cost(ctx: Ctx, original: dict, back_qty: Decimal, back_value: Decimal, qty: Decimal) -> Decimal:
+    """What goods that come back against an issue cost: the cost they left with, part by part, less what the undo
+    of a freight took back from that issue since (spread over the units that had not come back then)."""
+    undone = undone_from(ctx, [original["id"]])
+    if not undone:
+        return return_cost(original["qty"], original["value"], back_qty, back_value, qty, ctx.currency)
+
+    def part(value: Decimal, done: Decimal, whole: Decimal) -> Decimal:
+        return value if done == whole else _rounded(value, done, whole, ctx.currency)
+
+    issued, value = original["qty"], original["value"]
+    cost = part(value, back_qty + qty, issued) - part(value, back_qty, issued)
+    for row in undone:
+        since = max(back_qty - (issued - row["qty"]), ZERO)
+        cost -= part(row["value"], min(since + qty, row["qty"]), row["qty"]) - part(row["value"], since, row["qty"])
+    return max(cost, ZERO)
 
 
 def _return_move(ctx: Ctx, original: dict, posting_date: date, qty_value: object, *, lock: bool) -> Move:
@@ -1636,7 +1656,7 @@ def _return_move(ctx: Ctx, original: dict, posting_date: date, qty_value: object
         raise Refusal(f"Only {qty_text(original['qty'] - back_qty)} of the {qty_text(original['qty'])} issued can "
                       f"still come back.", "return_exceeds_issue", issued=qty_text(original["qty"]),
                       returned=qty_text(back_qty))
-    cost = return_cost(original["qty"], original["value"], back_qty, back_value, qty, ctx.currency)
+    cost = _back_cost(ctx, original, back_qty, back_value, qty)
     lot_id = original.get("_lot_id") or _entry_lot_id(ctx, original["id"])
     mv = Move(p, "in", qty, cost, 1, against=original["id"], layer=p.item["method"] == "fifo",
               lot_id=lot_id, serial_id=original.get("serial_id"), serial_number=original.get("_serial"))
@@ -1766,7 +1786,7 @@ def _receipt_cost(ctx: Ctx, original: dict, qty: Decimal) -> Decimal:
     groups under FIFO) never feed it, so part returns always add up to the receipt's value."""
     e = t.entry
     rows = ctx.conn.execute(select(e.c.id, e.c.qty).where(
-        e.c.against_entry_id == original["id"], e.c.direction != "adj").order_by(e.c.seq)).all()
+        e.c.against_entry_id == original["id"], e.c.direction.not_in(VALUE_ONLY)).order_by(e.c.seq)).all()
     mirrored = set(ctx.conn.execute(select(e.c.reverses_entry_id).where(
         e.c.reverses_entry_id.in_([r.id for r in rows]))).scalars()) if rows else set()
     chain_qty, chain_value = ZERO, ZERO
@@ -2014,21 +2034,47 @@ def _voucher_entries(ctx: Ctx, voucher_type: str, voucher_id: str) -> list[dict]
     return [dict(r) for r in rows]
 
 
+def _undone_freights(ctx: Ctx, ids: set[str]) -> set[str]:
+    """The landed costs among `ids` that were undone."""
+    if not ids:
+        return set()
+    rev = t.landed_cost_reversal
+    return set(ctx.conn.execute(select(rev.c.landed_cost_id).where(
+        rev.c.company_id == ctx.company_id, rev.c.landed_cost_id.in_(sorted(ids)))).scalars())
+
+
 def _netted_after(ctx: Ctx, item_id: str, wh_id: str, after_seq: int,
                   reversed_first: tuple[tuple[str, str], ...]) -> bool:
     """Whether every movement of the item in the warehouse after `after_seq` leaves the stock as it was before it: an
-    entry of a voucher that the same commit reverses first (`reversed_first`), or an entry and its reversal both
-    after it. Any other movement after it is a later movement of that stock."""
+    entry of a voucher that the same commit reverses first (`reversed_first`), an entry and its reversal both after
+    it, or the value entries of a freight that was undone, when what it put in and what its undo took out there add
+    up to zero (in the same cost group under FIFO). Any other movement after it is a later movement of that stock."""
     e = t.entry
     later = [dict(r) for r in ctx.conn.execute(
-        select(e.c.id, e.c.voucher_type, e.c.voucher_id, e.c.reverses_entry_id).where(
+        select(e.c.id, e.c.direction, e.c.value, e.c.against_entry_id, e.c.voucher_type, e.c.voucher_id,
+               e.c.reverses_entry_id).where(
             e.c.company_id == ctx.company_id, e.c.item_id == item_id, e.c.warehouse_id == wh_id,
             e.c.seq > after_seq)).mappings()]
     ids = {r["id"] for r in later}
     mirrored = {r["reverses_entry_id"] for r in later if r["reverses_entry_id"] is not None}
     first = set(reversed_first)
-    return all((r["voucher_type"], r["voucher_id"]) in first or r["id"] in mirrored or r["reverses_entry_id"] in ids
-               for r in later)
+    rest = [r for r in later if not ((r["voucher_type"], r["voucher_id"]) in first or r["id"] in mirrored
+                                     or r["reverses_entry_id"] in ids)]
+    if not rest:
+        return True
+    if any(r["direction"] not in ("adj", "cut") or r["voucher_type"].removesuffix(":reversal") != FREIGHT_VOUCHER
+           for r in rest):
+        return False
+    undone = _undone_freights(ctx, {r["voucher_id"] for r in rest})
+    if any(r["voucher_id"] not in undone for r in rest):
+        return False
+    groups = dict(ctx.conn.execute(select(t.layer.c.entry_id, t.layer.c.group_id).where(
+        t.layer.c.entry_id.in_(sorted({r["against_entry_id"] for r in rest})))).all())
+    sums: dict[tuple[str, str | None], Decimal] = {}
+    for r in rest:
+        key = (r["voucher_id"], groups.get(r["against_entry_id"]))
+        sums[key] = sums.get(key, ZERO) + (r["value"] if r["direction"] == "adj" else -r["value"])
+    return not any(sums.values())
 
 
 def _freight_in_the_way(ctx: Ctx, item_id: str, wh_id: str, after_seq: int) -> str | None:
@@ -2042,6 +2088,8 @@ def _freight_in_the_way(ctx: Ctx, item_id: str, wh_id: str, after_seq: int) -> s
     mirrored = {r["reverses_entry_id"] for r in later if r["reverses_entry_id"] is not None}
     standing = [r for r in later if r["reverses_entry_id"] is None and r["id"] not in mirrored]
     if not standing or any(r["direction"] != "adj" or r["voucher_type"] != FREIGHT_VOUCHER for r in standing):
+        return None
+    if _undone_freights(ctx, {standing[0]["voucher_id"]}):
         return None
     return ctx.conn.execute(select(t.landed_cost.c.number).where(
         t.landed_cost.c.company_id == ctx.company_id,
@@ -2069,6 +2117,43 @@ def _freight_on(ctx: Ctx, entries: list[dict]) -> tuple[str, str] | None:
     return live.number, next(r.receipt_entry_id for r in named if r.landed_cost_id == live.id)
 
 
+# The words when the undo of a freight took money back from the goods a document took: the mirror of the document
+# would bring that freight back into stock. A move, a write-off and a count get their own words from their cancel.
+_UNDONE_WAYS = {
+    "sales_invoice": ("sale", "Issue a credit note to take the goods back."),
+    "sales_delivery": ("delivery", "Record a sales return."),
+    "maint_visit_issue": ("visit", ""),
+}
+
+
+def undone_from(ctx: Ctx, issue_ids: list[str]) -> list[dict]:
+    """What the undo of a freight took back from these issues: for each, the landed cost, the quantity of the issue
+    that had not come back then, and the value taken back."""
+    if not issue_ids:
+        return []
+    u = t.landed_cost_undone
+    return [dict(r) for r in ctx.conn.execute(select(u.c.landed_cost_id, u.c.issue_entry_id, u.c.qty, u.c.value).where(
+        u.c.company_id == ctx.company_id, u.c.issue_entry_id.in_(issue_ids))).mappings()]
+
+
+def _refuse_undone_freight(ctx: Ctx, voucher_type: str, entries: list[dict]) -> None:
+    """Refuse the undo of a document whose goods carried a freight that was undone since: its mirror would bring
+    that freight back. The words name the freight, and say the way on where one exists."""
+    taken = undone_from(ctx, [x["id"] for x in entries if x["direction"] == "out"])
+    if not taken:
+        return
+    number = ctx.conn.execute(select(t.landed_cost.c.number).where(
+        t.landed_cost.c.company_id == ctx.company_id,
+        t.landed_cost.c.id == taken[0]["landed_cost_id"])).scalar_one()
+    kind, way = _UNDONE_WAYS.get(voucher_type, ("document", ""))
+    text = (f"{number} was undone after this {kind}, so the {kind} can no longer be cancelled."
+            if kind != "document" else f"{number} was undone after this document, so it can no longer be cancelled.")
+    x = next(x for x in entries if x["id"] == taken[0]["issue_entry_id"])
+    extra = {"points_to": POINTS_TO_CREDIT_NOTE} if voucher_type == "sales_invoice" else {}
+    raise Refusal(f"{text} {way}".strip(), "not_latest", item=x["item_id"], warehouse=x["warehouse_id"],
+                  landed_cost=number, **extra)
+
+
 def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: date, *, lock: bool,
                    reversed_first: tuple[tuple[str, str], ...] | None = None,
                    state: dict | None = None) -> list[Move]:
@@ -2085,6 +2170,7 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
     e = t.entry
     if ctx.conn.execute(select(e.c.id).where(e.c.reverses_entry_id.in_([x["id"] for x in entries]))).first():
         raise Refusal("That document's stock has already been reversed.", "already_reversed")
+    _refuse_undone_freight(ctx, voucher_type, entries)
     freight = _freight_on(ctx, entries)
     if freight is not None:
         x = next(x for x in entries if x["id"] == freight[1])
@@ -2526,12 +2612,22 @@ def _with_other(net: dict[str, Decimal], other: dict[str, Decimal] | None) -> di
 
 
 def take_back_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, *,
-                    trusted: Trusted | None = None, other_net: dict[str, Decimal] | None = None) -> dict:
+                    trusted: Trusted | None = None, other_net: dict[str, Decimal] | None = None,
+                    cuts: list[tuple[str, Decimal]] | None = None, beside: str | None = None) -> dict:
     """Take back the value a voucher's value entries added: for each live value entry, a mirror with no
     quantity, the same value and the same receipt entry, that reverses it. The head's value falls by it, and
     under FIFO the receipt group no longer counts either entry. The inventory credits alone, contributed as
-    the reversal of the voucher; its owner reverses its own posting (`ledger.reverse`)."""
+    the reversal of the voucher; its owner reverses its own posting (`ledger.reverse`).
+
+    With `cuts` (the value went on with the goods: to other places, into cost of goods), each cut is a `cut`
+    entry with no quantity against the entry that brought the goods to that place, lowering its value (and its
+    cost group's under FIFO), never below zero. `beside` names the type of the posting the owner makes beside
+    the reversal of its own (the correction of the stock accounts against cost of goods), so the comparison
+    reads both."""
     authorize(ctx, trusted, "take_back_value")
+    if cuts is not None:
+        return _cut_value(ctx, voucher_type, voucher_id, posting_date, cuts, trusted=trusted, other_net=other_net,
+                          beside=beside)
     e = t.entry
     rows = [dict(r) for r in ctx.conn.execute(select(e).where(
         e.c.company_id == ctx.company_id, e.c.voucher_type == voucher_type, e.c.voucher_id == voucher_id,
@@ -2553,6 +2649,29 @@ def take_back_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: 
     reversal_type = voucher_type + ":reversal"
     ids = [_entry_id(ctx, mv, posting_date, reversal_type, voucher_id) for mv in moves]
     contribute(ctx, ("reversal", voucher_type, voucher_id, reversal_type, voucher_id),
+               _with_other(lines_net(out), other_net), trusted)
+    return {"ledger_lines": out, "entry_ids": ids}
+
+
+def _cut_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: date, cuts: list[tuple[str, Decimal]], *,
+               trusted: Trusted | None, other_net: dict[str, Decimal] | None, beside: str | None) -> dict:
+    e = t.entry
+    pairs: dict = {}
+    moves = []
+    for n, (against, value) in enumerate(cuts, 1):
+        row = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.id == against)).mappings().one()
+        p = _pair(ctx, pairs, row["item_id"], row["warehouse_id"], posting_date, lock=True)
+        if value <= 0 or value > p.value:
+            raise Refusal("The stock this card read has changed since it was shown, so nothing was saved; ask again "
+                          "for a fresh card.", "stale", table=t.head.name)
+        mv = Move(p, "cut", ZERO, value, n, against=against)
+        _apply(p, mv)
+        moves.append(mv)
+    check_fresh(ctx, list(pairs.values()), [("stock_ledger_entry", a) for a, _ in cuts], trusted=trusted)
+    out = ledger_lines(ctx, moves, inventory_only=True)
+    reversal_type = voucher_type + ":reversal"
+    ids = [_entry_id(ctx, mv, posting_date, reversal_type, voucher_id) for mv in moves]
+    contribute(ctx, ("reversal", voucher_type, voucher_id, beside or reversal_type, voucher_id),
                _with_other(lines_net(out), other_net), trusted)
     return {"ledger_lines": out, "entry_ids": ids}
 
@@ -2590,7 +2709,10 @@ def verify_stock(ctx: Ctx) -> list[str]:
     for r in ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id)).mappings():
         if r["value"] == 0:
             continue
-        if r["reverses_entry_id"] is None:
+        if r["direction"] == "cut":  # the posting of a cut is the undo of its landed cost
+            base = r["voucher_type"].removesuffix(":reversal")
+            ok = _reversal_posting_id(ctx, base, r["voucher_id"]) is not None
+        elif r["reverses_entry_id"] is None:
             ok = _posting_id(ctx, r["voucher_type"], r["voucher_id"]) is not None
         else:
             orig = ctx.conn.execute(select(e).where(e.c.id == r["reverses_entry_id"])).mappings().one()

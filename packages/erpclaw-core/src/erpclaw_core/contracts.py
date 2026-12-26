@@ -115,6 +115,11 @@ CARD_BYTES_MAX = 65_536
 CARD_SPARE_BYTES = 4096
 
 
+# What the test set calls with each Result and Preview as it is made, to check its amounts where it is made; None, as
+# the engine always runs, calls nothing. No setting, file or request sets it: only the test set's own setup does.
+_made_watch: Callable[[Any], None] | None = None
+
+
 @dataclass(frozen=True)
 class CardAmount:
     """One figure a card string shows: the string it is in, the figure's kind and its exact value."""
@@ -222,6 +227,9 @@ class Shown:
     def card(self) -> Card:
         if self._pending:  # a figure formatted and never shown: a programming error, never a card
             raise RuntimeError(f"{len(self._pending)} figure(s) recorded without a card string")
+        if self.amounts:  # a named figure goes into a result's list; on a card no string would ever hold it
+            raise RuntimeError(f"{len(self.amounts)} named figure(s) recorded on a card: "
+                               "a card's figures are formatted without a name")
         return Card(self._title, list(self._lines), list(self._books), list(self._warnings), self._footer,
                     self.currency, list(self._card), list(self._filled),
                     dict(self._photo) if self._photo else None)
@@ -313,9 +321,14 @@ def check_card_amounts(card: dict) -> None:
     """Every amount points at an existing string of the card, and its value, as its kind reads, appears in that
     string in order of appearance. Bounds apply here after the engine adds its own strings, before any card is
     stored or shown. It checks the amounts that are there; that none is missing is the recorder's."""
+    check_card_bounds(card)
+    check_card_figures(card)
+
+
+def check_card_figures(card: dict) -> None:
+    """The amounts part of `check_card_amounts`, without the bounds: each amount in its string, in order."""
     from .common import Refusal
 
-    check_card_bounds(card)
     wrong = Refusal("That card's amounts do not match its lines; nothing was proposed.", "card_amounts")
     strings: dict[tuple[str, int], tuple[str, str]] = {("title", 0): ("", card["title"]),
                                                        ("footer", 0): ("", card["footer"])}
@@ -343,9 +356,15 @@ def check_amount_names(contract: "Contract", amounts: list[Amount]) -> None:
 def check_answer(contract: "Contract", result: Result) -> list[dict]:
     """A read's answer: its amounts named as its contract declares, and each one in its text, in order. The amounts
     as they cross."""
+    check_amount_names(contract, result.amounts)
+    check_answer_order(result)
+    return amount_dicts(result.amounts)
+
+
+def check_answer_order(result: Result) -> None:
+    """The order part of `check_answer`, without the names: each amount in the text, in order."""
     from .common import Refusal
 
-    check_amount_names(contract, result.amounts)
     at = 0
     for a in result.amounts:
         shown = _shown(a.kind, a.value, a.currency)
@@ -358,7 +377,6 @@ def check_answer(contract: "Contract", result: Result) -> list[dict]:
         if not hits:
             raise Refusal("That answer's amounts do not match its text; nothing was shown.", "answer_amounts")
         at = min(hits, key=lambda hit: hit.start()).end()
-    return amount_dicts(result.amounts)
 
 
 def amount_dicts(amounts: list[Amount]) -> list[dict]:
@@ -386,6 +404,10 @@ class Preview:
     # None: the contract's own class. A card's class can make it ask, never let it post.
     policy_class: str | None = None
 
+    def __post_init__(self) -> None:
+        if _made_watch is not None:
+            _made_watch(self)
+
 
 def state_token(*parts) -> str:
     """A preview's `state_token`: the SHA-256 hex of the parts joined with "|", each part through `str`. One
@@ -401,6 +423,10 @@ class Result:
     figures: list[str] = field(default_factory=list)  # every figure shown, for the number check
     amounts: list[Amount] = field(default_factory=list)  # every figure the text shows, named
     source: dict | None = None
+
+    def __post_init__(self) -> None:
+        if _made_watch is not None:
+            _made_watch(self)
 
 
 @dataclass

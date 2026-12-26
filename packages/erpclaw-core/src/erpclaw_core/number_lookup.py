@@ -27,8 +27,9 @@ def ends_with(number: str | None, typed: str) -> bool:
 
 def fitting(rows: list[dict], said: str) -> tuple[str, list[dict]]:
     """The rows the typed number names and the step that found them: "number", "old" or "digits", else "none".
-    Each row has a `number` and may have an `old_number`. A number and an old number name one row each; the
-    last digits may name several, and the caller asks which one is meant."""
+    Each row has a `number` and may have an `old_number`. A number names one row; an old number may name several
+    (a cancelled document frees its old number for the right one), and so may the last digits. The caller asks which
+    one is meant, and may first drop the rows that no longer stand."""
     typed = said.strip().upper()
     if not typed:
         return "none", []

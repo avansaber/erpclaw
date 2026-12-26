@@ -20,7 +20,7 @@ from erpclaw_core.contracts import Amount, Service, ServiceModel, Shown, card_ha
 from erpclaw_core.money import MAX_INTEGER_DIGITS, canonical, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, is_enabled
-from erpclaw_core.previews import record_figures
+from erpclaw_core.previews import record_figures, require_bank_or_clearing
 
 from . import price_lists
 from . import tables as t
@@ -1760,10 +1760,11 @@ def _normalize_sent_rate(raw: object) -> str:
     return spelling
 
 
-def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False) -> dict:
+def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False, clearing: bool = False) -> dict:
     """The account the money went into: a named account first, whatever the number of bank accounts; otherwise the
     default when one is marked (only when the caller opts in with `use_default`), else the one bank account;
-    several and none named is a question; none at all is refused."""
+    several and none named is a question; none at all is refused. With `clearing`, a clearing account is taken
+    too, only when it is named: it is never the default and never one of the choices."""
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id)).mappings()]
     eligible = sorted((a for a in rows if a["account_type"] == "bank" and not a["is_group"] and not a["frozen"]),
@@ -1775,6 +1776,9 @@ def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False) -> di
                or normalise_name(f"{a['number']} {a['name']}") == normalise_name(said)]
         if len(hit) == 1:
             a = hit[0]
+            if clearing and a["account_type"] == "provider_clearing":
+                require_bank_or_clearing(a)
+                return a
             if a["is_group"]:
                 raise Refusal(f"{a['number']} {a['name']} is a group account.", "account_not_bank")
             if a["account_type"] != "bank":
@@ -1875,7 +1879,8 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
     amount = payment_amount(ctx, amount, pay_ccy)
     if received > ctx.today:
         raise Refusal("A payment can't be dated in the future.", "future_date")
-    bank = debit_account if debit_account is not None else bank_account(ctx, account, use_default=True)
+    bank = (debit_account if debit_account is not None
+            else bank_account(ctx, account, use_default=True, clearing=True))
     receivable = receivable_account(ctx)
     opens = open_invoices(ctx, customer["id"])
     opening_items = [dict(r) for r in ctx.conn.execute(select(m.customer_opening_receivable).where(
@@ -2023,6 +2028,9 @@ def find_invoice(ctx: Ctx, said: str, field: str = "invoice") -> dict:
     rows = [dict(r) for r in ctx.conn.execute(select(t.invoice).where(
         t.invoice.c.company_id == ctx.company_id)).mappings()]
     step, found = number_lookup.fitting(rows, said)
+    if step == "old" and len(found) > 1:
+        live = [r for r in found if r["status"] != "cancelled"]
+        found = live or found
     if len(found) == 1:
         return found[0]
     if not rows:

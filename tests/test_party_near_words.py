@@ -22,8 +22,13 @@ def test_one_word_in_common_gives_no_warning(engine, paper):
     assert not any("already a supplier" in w for w in card.card.get("warnings", []))
 
 
-def test_two_words_in_common_still_warn(engine, paper):
+def test_two_words_in_common_and_one_other_give_no_warning(engine, paper):
     card = propose(engine, name="Northwind Paper Company Rentals")
+    assert not any("already a supplier" in w for w in card.card.get("warnings", []))
+
+
+def test_every_word_of_the_old_name_in_the_new_one_still_warns(engine, paper):
+    card = propose(engine, name="Northwind Paper Supply Rentals")
     assert any("Northwind Paper Supply is already a supplier" in w for w in card.card["warnings"])
 
 

@@ -74,7 +74,9 @@ def test_the_final_invoice_takes_the_deposit_off(books, monkeypatch):
                                                         "Customer Deposits (2160) -400.00",
                                                         "Sales +2,000.00"], card["books"]
     labels = [label for label, _value in shown]
-    assert labels.index("Less deposit") == labels.index("Total") - 1, shown
+    # the deposit comes off just before the tax row, which the card of a new invoice has too, and the total
+    assert labels[labels.index("Less deposit"):labels.index("Total") + 1] == ["Less deposit", "Tax", "Total"], shown
+    assert ("Tax", "No tax on any line.") in shown
     assert posted["data"] == {"number": "INV-2026-00002", "total": "1600.00"}
     assert posted["text"] == ("Converted quote EST-2026-00001 to invoice INV-2026-00002 "
                               "for Bright Dental: 1,600.00 USD, due 20 Dec 2026.")
@@ -188,6 +190,7 @@ def test_without_a_deposit_the_conversion_is_unchanged(books, monkeypatch):
         ("Quote", "EST-2026-00001"),
         ("Customer", "Bright Dental"),
         ("Item", "1 x refit @ 2,000.00 = 2,000.00"),
+        ("Tax", "No tax on any line."),
         ("Total", "2,000.00 USD"),
         ("Date", "20 Nov 2026"),
         ("Due", "20 Dec 2026")]

@@ -63,6 +63,11 @@ def _rights_here(conn: Connection, principal_id: str, company_id: str) -> set[st
         g.c.principal_id == principal_id, g.c.company_id == company_id)).scalars())
 
 
+def role_here(conn: Connection, principal_id: str, company_id: str) -> str:
+    """The role of a person on this company: viewer, bookkeeper, manager, owner, or 'custom'."""
+    return _role_of(_rights_here(conn, principal_id, company_id))
+
+
 def _display(role: str) -> str:
     return ROLE_DISPLAY.get(role, "Custom")
 

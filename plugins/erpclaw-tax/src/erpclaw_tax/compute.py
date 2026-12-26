@@ -696,7 +696,26 @@ def choices_on(ctx: Ctx, inp: ChoicesOnIn) -> dict:
     return {"names": _choices(versions, kinds, inp.date)}
 
 
+class AccountTaxesIn(ServiceModel):
+    account_id: str
+
+
+class AccountTaxesOut(ServiceModel):
+    names: list[str]
+
+
+def account_taxes(ctx: Ctx, inp: AccountTaxesIn) -> dict:
+    """The names of the taxes whose liability account is this account, each once, in order."""
+    if _UNSTORABLE_TEXT.search(inp.account_id):
+        return {"names": []}
+    rate = rt.tax_rate.c
+    names = ctx.conn.execute(select(rate.name).where(
+        rate.company_id == ctx.company_id, rate.liability_account_id == inp.account_id).distinct()).scalars().all()
+    return {"names": sorted(names, key=lambda n: (n.casefold(), n))}
+
+
 SERVICES = [
+    Service("account_taxes", "read", AccountTaxesIn, AccountTaxesOut, account_taxes),
     Service("compute", "read", ComputeIn, ComputeOut, compute_fn),
     Service("store", "write", StoreIn, StoreOut, store_fn),
     Service("remove_unposted", "write", RemoveUnpostedIn, RemoveUnpostedOut, remove_unposted_fn),

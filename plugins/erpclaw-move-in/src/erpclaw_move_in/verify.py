@@ -23,7 +23,7 @@ from erpclaw_core.payable_tables import supplier_payable
 from erpclaw_core.receivable_tables import customer_opening_receivable
 from erpclaw_core.setup import books_start
 
-from .batches import find_batch
+from .batches import find_batch, signed_off
 from .tables import batch, batch_row
 
 ZERO = Decimal("0")
@@ -41,6 +41,16 @@ class ProofRow:
     source: Decimal
     books: Decimal
     diff: Decimal
+
+
+@dataclass
+class Ahead:
+    """What the sign-off will leave of the failures, worked out from the proof alone: the failures that stay
+    after it (the codes of `Proof.failures`, in their order), the difference of each account row that stays,
+    and whether the amount that 1910 holds is exactly what the open items and the stock make."""
+    staying: list[str]
+    diffs: dict[str, Decimal]
+    explained: bool
 
 
 @dataclass
@@ -74,6 +84,8 @@ class Proof:
     # Per account that does not agree: what deliveries and bills entered by hand hold on it, when that is all
     # the difference (account number, debit less credit).
     by_hand: list[tuple[str, Decimal]] = field(default_factory=list)
+    # Set only before the sign-off, while the clearing account holds a balance.
+    ahead: Ahead | None = None
 
 
 ALWAYS = (ledger.OPENING, ledger.STOCK_OPENING)
@@ -208,6 +220,46 @@ def sides(amounts) -> tuple[Decimal, Decimal]:
     return debit, credit
 
 
+def after_sign_off(proof: Proof, clearing_id: str, equity_id: str) -> tuple[Decimal, Decimal, Decimal]:
+    """The books totals and the equity balance once the sign-off journal posts: the postings of the move, with
+    the clearing account empty and its amount on the equity account."""
+    net = dict(proof.net)
+    new_equity = net.get(equity_id, ZERO) + proof.clearing
+    net[clearing_id] = ZERO
+    net[equity_id] = new_equity
+    books_debit, books_credit = sides(net.values())
+    return books_debit, books_credit, new_equity
+
+
+def _ahead(proof: Proof, clearing_id: str, equity_id: str) -> Ahead:
+    """The failures that the sign-off does not clear. The same tests as the warnings of the sign-off card: the
+    open items and the stock do not move, the totals and the account rows are read after the journal."""
+    books_debit, books_credit, new_equity = after_sign_off(proof, clearing_id, equity_id)
+    staying: list[str] = []
+    diffs: dict[str, Decimal] = {}
+    if proof.open_invoices - proof.undone_invoices != proof.receivables:
+        staying.append("invoices")
+    if proof.open_bills - proof.undone_bills != proof.payables:
+        staying.append("bills")
+    if proof.stock_source is not None and proof.stock_source != proof.stock_books:
+        staying.append("stock")
+    if (proof.source_net_debit is not None and proof.source_net_credit is not None
+            and (proof.source_net_debit != books_debit or proof.source_net_credit != books_credit)):
+        staying.append("totals")
+    for proof_row in proof.rows:
+        if proof_row.account_id == clearing_id:
+            books = ZERO
+        elif proof_row.account_id == equity_id:
+            books = new_equity
+        else:
+            books = proof_row.books
+        if books != proof_row.source:
+            staying.append(f"account:{proof_row.number}")
+            diffs[proof_row.number] = books - proof_row.source
+    explained = -proof.clearing == proof.open_invoices + proof.stock_books - proof.open_bills
+    return Ahead(staying, diffs, explained)
+
+
 def _text(value) -> Decimal:
     return to_decimal(value) if value is not None else ZERO
 
@@ -313,7 +365,7 @@ def compute_proof(ctx: Ctx) -> Proof:
             held = _hand_documents(ctx, proof_row.account_id, clearing_ids)
             if held != 0 and held == -proof_row.diff:
                 by_hand.append((proof_row.number, held))
-    return Proof(
+    proof = Proof(
         start=start, batches=len(batches),
         source_debit=_text(source["debit"]) if source is not None else None,
         source_credit=_text(source["credit"]) if source is not None else None,
@@ -327,6 +379,9 @@ def compute_proof(ctx: Ctx) -> Proof:
         equity_by_hand=equity_by_hand, equity_number=equity_account["number"],
         equity_name=equity_account["name"], undone_invoices=undone_invoices,
         undone_bills=undone_bills, net=net, by_hand=by_hand)
+    if clearing != 0 and equity_account.get("id") is not None and signed_off(ctx) is None:
+        proof.ahead = _ahead(proof, clearing_account["id"], equity_account["id"])
+    return proof
 
 
 def _failing_sentence(proof: Proof, failure: str) -> str:
@@ -345,6 +400,38 @@ def _failing_sentence(proof: Proof, failure: str) -> str:
     return f"{number} {name} differs from the source."
 
 
+def _ahead_parts(sh: Shown, proof: Proof, parts: list[str]) -> None:
+    """The verdict before the sign-off. 1910 always holds a balance until then, so only the failures that the
+    sign-off leaves are named first; the clearing is said in its own sentence. The figures of these sentences
+    come first in the list, in the order of the text."""
+    ahead = proof.ahead
+    clearing = f"{proof.clearing_number} {proof.clearing_name}"
+    if not ahead.staying:
+        shown_clearing = sh.amount(abs(proof.clearing), "clearing", proof.clearing_number)
+        side = " debit" if proof.clearing > 0 else ""
+        parts.append(f"Everything matches. {clearing} holds {shown_clearing}{side}, and the sign-off clears it.")
+        if ahead.explained:
+            shown_invoices = sh.amount(proof.open_invoices, "open_invoices")
+            shown_stock = sh.amount(proof.stock_books, "stock_books")
+            shown_bills = sh.amount(proof.open_bills, "open_bills")
+            parts.append(f"That is open invoices of {shown_invoices} plus stock of {shown_stock} "
+                         f"less open bills of {shown_bills}.")
+        return
+    by_hand = dict(proof.by_hand)
+    for failure in ahead.staying:
+        number = failure.partition(":")[2]
+        if (failure.startswith("account:") and number != proof.equity_number and number in by_hand
+                and abs(ahead.diffs[number]) == abs(by_hand[number])):
+            name = next(r.name for r in proof.rows if r.number == number)
+            shown_hand = sh.amount(abs(ahead.diffs[number]), "by_hand", number)
+            parts.append(f"{number} {name} differs from the source by {shown_hand}: "
+                         "that is what you entered by hand.")
+        else:
+            parts.append(_failing_sentence(proof, failure))
+    shown_clearing = sh.amount(abs(proof.clearing), "clearing", proof.clearing_number)
+    parts.append(f"The sign-off clears {clearing}, {shown_clearing} now.")
+
+
 def render_proof(proof: Proof, currency: str) -> Result:
     """The proof as an answer: the verdict first, then every figure in the amounts' order."""
     sh = Shown(currency)
@@ -355,6 +442,8 @@ def render_proof(proof: Proof, currency: str) -> Result:
         parts.append("The balance of each account equals the source's, the open items equal the "
                      "receivable and the payable, the stock equals the stock rows, and "
                      f"{proof.clearing_number} {proof.clearing_name} is at {zero}.")
+    elif proof.ahead is not None:
+        _ahead_parts(sh, proof, parts)
     else:
         parts.extend(_failing_sentence(proof, failure) for failure in proof.failures)
     if proof.source_debit is not None and proof.source_credit is not None:
@@ -444,6 +533,7 @@ def render_proof(proof: Proof, currency: str) -> Result:
             "equity_by_hand": text(proof.equity_by_hand),
             "undone_invoices": text(proof.undone_invoices), "undone_bills": text(proof.undone_bills),
             "matches": proof.matches,
+            "ready": proof.matches or (proof.ahead is not None and not proof.ahead.staying),
             "accounts": [{"account": r.number, "source": text(r.source), "books": text(r.books),
                           "diff": text(r.diff)} for r in proof.rows]}
     if proof.by_hand:

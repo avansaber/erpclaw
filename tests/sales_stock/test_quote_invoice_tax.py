@@ -125,11 +125,13 @@ def test_a_deposit_comes_off_the_invoice_of_a_quote_that_carries_tax(books):
     assert _tax_of(eng, posted["data"]["number"]) == D("16.00")
 
 
-def test_books_with_no_tax_give_the_invoice_of_a_quote_as_before(books):
+def test_books_with_no_tax_give_the_tax_row_of_a_new_invoice_on_the_invoice_of_a_quote(books):
     eng, owner = books
     quote = _quote(eng, owner, Steel_Beam=2)
     card = _card(eng, owner, "convert_estimate", {"estimate": quote})
-    assert [r for r in _rows(card) if r[0] in ("Tax", "Untaxed", "Tax note", "No tax")] == []
+    # the one row that says no line has a tax, as the card of a new invoice has it; no tax figure, no note
+    assert [r for r in _rows(card) if r[0] in ("Tax", "Untaxed", "Tax note", "No tax")] == [
+        ["Tax", "No tax on any line."]]
     assert _warnings(card) == []
     assert [b["text"] for b in card["books"]][:2] == ["Accounts Receivable (Acme Corporation) +100.00",
                                                       "Sales +100.00"]

@@ -23,6 +23,7 @@ from erpclaw_core.masters import normalise_name
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, share_of, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, is_enabled
+from erpclaw_core.previews import show_card_rows  # noqa: F401  (the sales cards take it from here)
 
 from . import tables as t
 from .service import (AR, SALES, _active_tax_names, _standing_total, customer_name, invoice_lines,
@@ -137,22 +138,6 @@ def refuse_unstocked_credit_fields(inv_number: str, line_no: int, ln: dict, fiel
         name = _first_named(fields)
         raise Refusal(f"Line {line_no} of {inv_number} was not sold from stock: it cannot carry "
                       f"{_FIELD_WORDS[name]}.", "item_not_stock", field=f"items.{index}.{name}")
-
-
-def show_card_rows(sh: Shown, rows: list[dict] | None) -> None:
-    """Each stock output row as a card line: its figures recorded on the line first, then its label and value.
-    No rows, no line."""
-    for row in rows or []:
-        for fig in row.get("figures") or []:
-            if fig["kind"] == "quantity":
-                sh.quantity(fig["text"])
-            elif fig["kind"] == "amount":
-                sh.amount(fig["text"])
-            elif fig["kind"] == "unit_price":
-                sh.unit_price(fig["text"])
-            else:
-                raise ValueError(f"a card row figure is quantity, amount or unit_price, not {fig['kind']!r}")
-        sh.line(row["label"], row["value"])
 
 
 # ---------------------------------------------------------------- where a stock line is taken from
@@ -375,6 +360,16 @@ def find_order(ctx: Ctx, said: str) -> dict:
     exact = [r for r in rows if r["number"].upper() == s]
     if exact:
         return exact[0]
+    # the number it had in earlier books, before the last digits
+    earlier = [r for r in rows if (r.get("import_ref") or "").strip().upper() == s]
+    if len(earlier) == 1:
+        return earlier[0]
+    if earlier:
+        names = {r["id"]: customer_name(ctx, r["customer_id"]) for r in earlier}
+        labels = [f"{r['number']} (old {r['import_ref']}, {names[r['id']]})" for r in earlier]
+        raise Refusal(f"More than one sales order has the old number '{said}': {'; '.join(labels)}. Which one?",
+                      "order_unknown", options=labels, field="order",
+                      choices=[{"label": lb, "ref": {"order": r["number"]}} for lb, r in zip(labels, earlier)])
     tail = [r for r in rows if s.isdigit() and r["number"].endswith(f"-{int(s):05d}")]
     if len(tail) == 1:
         return tail[0]

@@ -10,9 +10,9 @@ from sqlalchemy import func, select
 from erpclaw_core import models as m
 from erpclaw_core.common import Refusal
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
-from erpclaw_core.money import quantize
+from erpclaw_core.money import fmt, quantize
 from erpclaw_core.outcomes import committed_result
-from erpclaw_core.previews import show_tax_words
+from erpclaw_core.previews import show_card_rows, show_tax_words
 from erpclaw_core.plugins import call_service
 
 from .. import tables as t
@@ -56,6 +56,10 @@ class SelectRows(Input):
 
     def takes_no_date(self, ctx):
         return True
+
+
+#: The words of a card on which every row waits: the card posts nothing, it keeps the reason of each hold.
+NOTHING_POSTS = "Nothing posts. This records why {an_row} waits."
 
 
 @dataclass
@@ -143,14 +147,16 @@ def posting_card(name, title, noun, description, table, plan_row, write_row, hol
             else:
                 total += row["shop_total"]
                 shown.line(row["shop_id"], shown.amount(row["shop_total"]))
-                for line in planned.lines:
-                    shown.line(line["label"], line["value"])
+                show_card_rows(shown, planned.lines)
                 show_tax_words(shown, planned.words["ask"], planned.words["tell"])
                 for line in planned.ledger_lines:
                     debit = Decimal(line["debit"])
                     side, amount = ("Debit", debit) if debit else ("Credit", Decimal(line["credit"]))
                     shown.book(f"{side} {line['account_number']} {line['account_name']} {shown.amount(amount)}")
-        shown.line("Total to post", shown.amount(total))
+        if post is None:  # every row is held: the card records why, and no figure stands for a post
+            shown.line("Nothing posts", NOTHING_POSTS.format(an_row=f"an {noun}" if noun[0] in "aeiou" else f"a {noun}"))
+        else:
+            shown.line("Total to post", shown.amount(total))
         return Preview(shown.card(), state_token([(p.row["id"], p.fields, p.payment, p.reason, p.ledger_lines, p.words)
                                                   for p in rows]),
                        needs=ApprovalNeeds(amount=total))
@@ -194,7 +200,9 @@ def mapped(line, settings):
     names = []
     for label in line["taxes"]:
         if label not in settings["tax_map"]:
-            raise Refusal(f"{label} is not a tax in these books.", "shop_tax_unknown")
+            raise Refusal(f"The shop names the tax '{label}' on this order, and the shop settings do not map that "
+                          f"name. Set it with set_up_shop: in tax_map put '{label}' on the left and the tax of "
+                          "these books that it means on the right.", "shop_tax_unknown")
         names.append(settings["tax_map"][label])
     return names
 
@@ -281,7 +289,8 @@ def plan_order(ctx, settings, planned):
     planned.read.extend(pay_preview["read_set"])
     planned.ledger_lines = [*invoice["lines"], *pay_preview["lines"]]
     planned.payment = paid
-    planned.lines.append({"label": "Payment into clearing", "value": data["paid"]})
+    planned.lines.append({"label": "Payment into clearing", "value": fmt(Decimal(data["paid"]), ctx.currency),
+                          "figures": [{"text": data["paid"], "kind": "amount"}]})
 
 
 def booked(lines):

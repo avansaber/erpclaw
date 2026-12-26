@@ -12,8 +12,8 @@ from erpclaw_core.textkey import text_key
 
 from ..tables import lead
 from . import (
-    Name, Note, Number, PersonDetails, RecordInput, company_read_set, company_rows, find_number, list_rows,
-    name_matches, party_name, public_row, read, read_links, store, write,
+    Name, Note, Number, PersonDetails, RecordInput, choice, company_read_set, company_rows, find_number, list_rows,
+    name_matches, newest, party_name, public_row, read, read_links, store, write,
 )
 
 
@@ -40,7 +40,27 @@ class CloseLead(LeadNumber):
 
 
 def find_lead(ctx, number):
-    return find_number(ctx, lead, number, "lead", f"There is no lead {number}.", tail=True)
+    """The lead a number, its five-digit tail or a name means. A number is tried first; the name is matched
+    against the names of the leads: the one lead whose name is the same, else the one whose name holds it, and
+    when more than one fits, the numbers come back as choices."""
+    try:
+        return find_number(ctx, lead, number, "lead", f"There is no lead {number}.", tail=True)
+    except Refusal as unknown:
+        if unknown.code != "crm_unknown_lead":
+            raise
+        key = text_key(number)
+        if not key:
+            raise
+        found = ctx.conn.execute(company_rows(ctx, lead).where(lead.c.name_key == key)
+                                 .order_by(*newest(lead)).limit(10)).mappings().all()
+        if not found:
+            found = ctx.conn.execute(name_matches(company_rows(ctx, lead), lead, number)
+                                     .order_by(*newest(lead)).limit(10)).mappings().all()
+        if len(found) == 1:
+            return found[0]
+        if found:
+            choice("lead", found, f"More than one lead fits {number}:", "crm_number_ambiguous")
+        raise
 
 
 def _open_lead(ctx, number):
@@ -161,7 +181,7 @@ def _convert(ctx, inp, key):
 CONTRACTS = [
     write("add_lead", "Add a lead.", AddLead, _preview_add, _add, company_read_set),
     read("list_leads", "List recent leads, optionally filtered by name and status.", ListLeads, _list),
-    read("get_lead", "Read a lead by number or its five-digit tail.", LeadNumber, _get),
+    read("get_lead", "Read a lead by its number, its five-digit tail or its name.", LeadNumber, _get),
     write("close_lead", "Close an open lead as lost.", CloseLead, _preview_close, _close, _lead_read_set),
     write("convert_lead", "Convert an open lead into a customer.", LeadNumber, _preview_convert, _convert,
           _lead_read_set),

@@ -130,13 +130,13 @@ def test_same_name_twice_in_one_file_refuses_in_exact_words(books):
 
 
 def test_name_near_an_earlier_row_of_the_same_file_warns_in_exact_words(books):
-    _hold(books, "near-rows.csv", "Customer\nHooli North\nHooli South\n")
+    _hold(books, "near-rows.csv", "Customer\nHooli North\nHooli North East\n")
     contract = REGISTRY.contracts["import_movein_customers"]
     card = approvals.propose(books, contract, {"file": "near-rows.csv", "source": "spreadsheet",
                                                "column_map": TWICE_MAP})
     assert card.status == "card", (card.status, card.text)
     assert card.card["warnings"] == [
-        "Row 3: Hooli North is already a customer; this adds Hooli South as another one."]
+        "Row 3: Hooli North is already a customer; this adds Hooli North East as another one."]
     out = approvals.approve(books, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text)
     assert _run(books, "list_customers", {}).data["count"] == 2
@@ -147,13 +147,13 @@ def test_near_name_warns_and_imports(books):
         from erpclaw_core import masters
 
         masters.create_party(company_ctx(conn), "customer", "Hooli North")
-    _hold(books, "near.csv", "Customer\nHooli South\n")
+    _hold(books, "near.csv", "Customer\nHooli North East\n")
     contract = REGISTRY.contracts["import_movein_customers"]
     card = approvals.propose(books, contract, {"file": "near.csv", "source": "spreadsheet",
                                                "column_map": TWICE_MAP})
     assert card.status == "card", (card.status, card.text)
     assert ("Row 2: Hooli North is already a customer; "
-            "this adds Hooli South as another one.") in card.card["warnings"]
+            "this adds Hooli North East as another one.") in card.card["warnings"]
     out = approvals.approve(books, card.approval_id, card.digest)
     assert out.status == "committed", (out.status, out.text)
     assert _run(books, "list_customers", {}).data["count"] == 2

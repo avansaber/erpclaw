@@ -412,6 +412,6 @@ def test_the_entry_bin_tables_migration_is_the_declared_table():
     spec.loader.exec_module(rev)
     assert (rev.revision, rev.down_revision, rev.creates, rev.NO_CHANGE) == (
         "stock_0011", "stock_0010", ("stock_entry_bin",), ("stock_entry_bin",))
-    assert t.TABLES[-1] is t.entry_bin and t.entry_bin.info["owner"] == "stock"
+    assert t.entry_bin in t.TABLES and t.entry_bin.info["owner"] == "stock"
     rendered = str(CreateTable(t.entry_bin).compile(dialect=postgresql.dialect()))
     assert [re.sub(r"\s+", " ", x.strip()) for x in rev.DDL] == [re.sub(r"\s+", " ", rendered.strip())]

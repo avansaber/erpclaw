@@ -50,7 +50,7 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "RoleDecl ToolPlace"
     ),
     "dialect": (
-        "decimal_total id_filters independent_transaction insert_on_conflict_do_nothing json_holds_value json_text_in "
+        "decimal_total id_filters independent_transaction insert_on_conflict_do_nothing is_sqlite json_holds_value json_text_in "
         "json_text_is "
         "pair_filters rows_summed_by starts_with summed"
     ),
@@ -58,7 +58,7 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "ADD_DIMENSION_KIND ADD_DIMENSION_VALUE FREEZE_DIMENSION_VALUE LIST_DIMENSIONS "
         "LIST_TAGGED_LINES"
     ),
-    "dimensions": "card_tags names_of set_for validate",
+    "dimensions": "card_tags names_of not_a_master set_for untagged validate",
     "document_numbers": "numbers_and_off numbers_for posting_of_number",
     "documents": (
         "Address Branding DocumentModel Link MoneyBlock Party PricedLine Table TableColumn TaxRow "
@@ -129,14 +129,14 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "manifest_of owner_of_contract owner_of_voucher_type pack_for_country reports_of "
         "services_of title_of"
     ),
-    "previews": "CardRow PostingLine PreviewBase require_bank_or_clearing",
+    "previews": "CardRow PostingLine PreviewBase require_bank_or_clearing show_budget_rows",
     "principals": "OWNER by_id owner require",
     "receivable_tables": "customer_opening_receivable",
     "secrets": "binding_store read_smtp_password remove_secret_in_commit",
     "setup": "books_start open_year",
     "text": "same_text",
     "textkey": "text_key",
-    "units": "company_units stock_quantity",
+    "units": "company_units own_units own_units_words stock_quantity",
     "uploads": "held read resolve",
     "voucher_numbers": "VoucherNumber VoucherNumbersIn VoucherNumbersOut VoucherPair VoucherPosting",
 }.items()}

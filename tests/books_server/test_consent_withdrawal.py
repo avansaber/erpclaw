@@ -202,7 +202,7 @@ def test_a_person_who_may_approve_withdraws_and_the_next_request_asks_again(real
             answered = await _yes(server.app, cookies, card.page_token)
             assert answered["state"] == "posted" and answered["text"] == WITHDRAWN, answered
             told = tool_payload(await asyncio.wait_for(asking, 15))
-            assert told["kind"] == "posted" and told["text"] == WITHDRAWN, told
+            assert told["kind"] == "posted" and told["text"] == f"{WITHDRAWN} {told['approved_by']} approved the card.", told
 
         with real_books.connect() as conn:
             statuses = dict(conn.execute(select(m.hosted_books_consent.c.approval_id,

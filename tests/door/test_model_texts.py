@@ -114,8 +114,14 @@ def test_record_payment_customer_condition_first():
 
 def test_record_payment_amount_may_exceed_what_is_owed():
     desc = _parameters("record_payment")["properties"]["amount"]["description"]
-    assert "Amount received, exactly as the owner said." in desc
+    assert "The amount as the person said it. Leave it out when the person said none: the answer then asks." in desc
     assert "An amount above what is owed is allowed; the rest stays as the customer's credit." in desc
+
+
+def test_pay_supplier_amount_may_be_left_out():
+    desc = _parameters("pay_supplier")["properties"]["amount"]["description"]
+    assert desc == ("The amount as the person said it. Leave it out when the person said none: the answer then "
+                    "asks. Exact decimal text, e.g. 100.00.")
 
 
 # ---------- account fields ----------

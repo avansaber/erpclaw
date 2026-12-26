@@ -101,11 +101,12 @@ def test_the_list_shows_reserved_and_free_in_two_warehouses(engine):
         ("available", "Widget @ Leeds", "0"),
         ("value", "Widget @ Leeds", "360.00"),
         ("on_hand", "TOTAL", "130"),
-        ("value", "TOTAL", "1560.00")]
+        ("value", "TOTAL", "1560.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert held.text.splitlines() == [
         "Widget @ Main Warehouse: 100 unit on hand, 40 reserved, 60 available, 1,200.00 USD",
         "Widget @ Leeds: 30 unit on hand, 30 reserved, 0 available, 360.00 USD",
-        "TOTAL: 130 unit on hand, 1,560.00 USD"]
+        "TOTAL: 130 unit on hand, 1,560.00 USD. Cost of one on average: 12.00"]
 
 
 def test_free_never_drops_below_zero(engine):

@@ -284,13 +284,16 @@ def _person_exists(ctx: Ctx, name: str) -> bool:
     return _have_name(ctx.conn, name)
 
 
-ROLE_WORDS = (
-    "A viewer may look things up, and may not prepare or approve cards, undo, add people or change settings. "
-    "A bookkeeper may prepare cards and look things up, and may not approve, undo, add people or change "
-    "settings. "
-    "A manager may prepare and approve cards, undo, close periods, export and look things up, and may not "
-    "add people or change settings. "
-    "An owner may do everything, and nothing is blocked.")
+ROLE_SENTENCE = {
+    "viewer": "A viewer may look things up, and may not prepare or approve cards, undo, add people or change "
+              "settings.",
+    "bookkeeper": "A bookkeeper may prepare cards and look things up, and may not approve, undo, add people or "
+                  "change settings.",
+    "manager": "A manager may prepare and approve cards, undo, close periods, export and look things up, and may "
+               "not add people or change settings.",
+    "owner": "An owner may do everything, and nothing is blocked.",
+}
+ROLE_WORDS = " ".join(ROLE_SENTENCE.values())
 
 
 class AddPerson(Input):

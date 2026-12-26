@@ -31,6 +31,7 @@ from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Amount, ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from . import outstanding as o
 from . import reconcile as rec
@@ -265,8 +266,7 @@ def preview_clear_bank_item(ctx: Ctx, inp: ClearBankItem) -> Preview:
         sh.line("Leave the list", f"The item and this entry leave the list from {_day(max(plan.when, n.books[plan.item].day))}. "
                                   "Together they come to nothing, so no closing changes")
         sh.line("If the bank pays it", f"Undo that entry, then pair the bank line with {n.doc(plan.item)}")
-        for row in out.get("budget_rows", ()):
-            sh.line("Budget left", row)
+        show_budget_rows(sh, out.get("budget_rows", ()))
         if inp.date is None:
             iso = plan.when.isoformat()
             sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")

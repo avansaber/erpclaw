@@ -12,6 +12,7 @@ import asyncio
 import importlib
 import re
 
+import pytest
 from mcp import Client
 from mcp.types import Tool
 
@@ -29,6 +30,8 @@ HELD = "add_customer"
 HELD_LINE = "That tool is not offered here; nothing was done."
 LIST_CHANGED = "notifications/tools/list_changed"
 LINE = re.compile(r"^(?P<area>[a-z_]+)(?: \((?P<purpose>.*)\))?: (?P<tools>.+)$")
+
+pytestmark = pytest.mark.usefixtures("full_index")
 
 
 def _hold(monkeypatch, names) -> None:

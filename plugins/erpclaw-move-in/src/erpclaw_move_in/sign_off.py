@@ -23,7 +23,7 @@ from erpclaw_core.setup import books_start
 
 from .batches import find_batch, refuse_if_signed_off, signed_off
 from .tables import batch, signoff
-from .verify import ZERO, Proof, sides, clearing_held, compute_proof
+from .verify import ZERO, Proof, after_sign_off, clearing_held, compute_proof
 
 
 class MoveinSignOff(earlier.EarlierFields):
@@ -109,20 +109,10 @@ def _book_texts(sh: Shown, plan: Plan):
             yield f"Credit {sh.amount(credit)} on {where}"
 
 
-def _after_sign_off(ctx: Ctx, plan: Plan, proof: Proof) -> tuple[Decimal, Decimal, Decimal]:
-    """The books totals and the equity balance once the journal posts: the postings of the move, with the
-    clearing account empty and its amount on the equity account."""
-    net = dict(proof.net)
-    new_equity = net.get(plan.equity_account["id"], ZERO) + plan.clearing
-    net[plan.clearing_account["id"]] = ZERO
-    net[plan.equity_account["id"]] = new_equity
-    books_debit, books_credit = sides(net.values())
-    return books_debit, books_credit, new_equity
-
-
 def _warnings(ctx: Ctx, sh: Shown, plan: Plan, proof: Proof):
     """Each warning in turn; the caller warns at once, so its figures attach to it."""
-    books_debit, books_credit, new_equity = _after_sign_off(ctx, plan, proof)
+    books_debit, books_credit, new_equity = after_sign_off(proof, plan.clearing_account["id"],
+                                                           plan.equity_account["id"])
     if proof.open_invoices - proof.undone_invoices != proof.receivables:
         shown_open = sh.amount(proof.open_invoices - proof.undone_invoices)
         shown_held = sh.amount(proof.receivables)

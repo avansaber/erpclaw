@@ -455,3 +455,64 @@ def test_a_long_list_ends_with_the_count_and_the_total_and_a_full_card_keeps_its
     assert len(labels) == 13 and labels[-1] == "More", labels
     assert _rows(card, "Open line") == ["Line 27 -0.50: nothing in the books has this amount. Make the entry from "
                                         "this line"]
+
+
+def test_two_open_lines_that_add_up_to_one_books_line_are_named_once_and_can_be_paired(books):
+    engine, owner = books
+    _money(engine, owner, "760.00", "2026-10-05")
+    _file(engine, owner, "oct.csv", [("2026-10-05", "300.00", "WIRE ONE"), ("2026-10-06", "460.00", "WIRE TWO")])
+    card = _card(engine, owner, "reconcile_account", _reconcile("oct.csv", "2026-10-31", "760.00"))
+    assert _rows(card, "Open line") == [
+        "Lines 1 and 2 add up to TR-2026-00001, 760.00. Pair both to it only if this is their money"]
+    assert _rows(card, "Pair") == []
+    told = door.act(engine, "explain_difference", {"account": "1120", "statement": "oct.csv",
+                                                   "closing_balance": "760.00"}, owner)
+    assert told["kind"] == "read", told
+    assert "Lines 1 and 2 add up to TR-2026-00001, 760.00." in told["text"], told["text"]
+    # The request that pairs both lines with the one books line exists, and it closes the statement.
+    ref = told["data"]["not_at_the_bank_yet"][0]["ref"]
+    paired = _card(engine, owner, "reconcile_account", _reconcile(
+        "oct.csv", "2026-10-31", "760.00",
+        matches=[{"line_no": 1, "books_ref": ref}, {"line_no": 2, "books_ref": ref}]))
+    assert _rows(paired, "Open line") == []
+    assert len(_rows(paired, "Pair")) == 2
+    _approve(engine, owner, paired)
+    assert _status(engine) == {"oct.csv": "reconciled"}
+
+
+def test_an_open_line_the_first_line_does_not_name_still_has_its_own_row(books):
+    engine, owner = books
+    _money(engine, owner, "760.00", "2026-10-05")
+    _file(engine, owner, "oct.csv", [("2026-10-05", "300.00", "WIRE ONE")]
+          + [("2026-10-06", "460.00", f"WIRE {n}") for n in ("TWO", "THREE", "FOUR", "FIVE")])
+    card = _card(engine, owner, "reconcile_account", _reconcile("oct.csv", "2026-10-31", "760.00"))
+    rows = _rows(card, "Open line")
+    tail = " add up to TR-2026-00001, 760.00. Pair both to it only if this is their money"
+    assert sorted(rows) == sorted(f"Lines 1 and {n}{tail}" for n in (2, 3, 4, 5)), rows
+
+
+def test_the_second_line_of_a_pair_can_also_name_a_group(books):
+    engine, owner = books
+    _money(engine, owner, "760.00", "2026-10-05")
+    _money(engine, owner, "180.00", "2026-10-06")
+    _money(engine, owner, "300.00", "2026-10-07")
+    _file(engine, owner, "oct.csv", [("2026-10-05", "280.00", "WIRE ONE"), ("2026-10-06", "480.00", "WIRE TWO")])
+    fields = _reconcile("oct.csv", "2026-10-31", "1240.00")
+    card = _card(engine, owner, "reconcile_account", fields)
+    rows = _rows(card, "Open line")
+    assert ("Lines 1 and 2 add up to TR-2026-00001, 760.00. Pair both to it only if this is their money") in rows, rows
+    assert ("Line 2 +480.00: TR-2026-00002 and TR-2026-00003 add up to it. Pair them only if this is their money"
+            ) in rows, rows
+    told = door.act(engine, "explain_difference", {"account": "1120", "statement": "oct.csv",
+                                                   "closing_balance": "1240.00"}, owner)
+    assert told["kind"] == "read", told
+    assert "Lines 1 and 2 add up to TR-2026-00001, 760.00." in told["text"], told["text"]
+
+
+def test_two_open_lines_far_apart_or_of_other_sums_are_not_named(books):
+    engine, owner = books
+    _money(engine, owner, "760.00", "2026-10-05")
+    _file(engine, owner, "oct.csv", [("2026-10-05", "300.00", "WIRE ONE"), ("2026-10-20", "460.00", "WIRE TWO"),
+                                     ("2026-10-06", "450.00", "WIRE THREE")])
+    card = _card(engine, owner, "reconcile_account", _reconcile("oct.csv", "2026-10-31", "760.00"))
+    assert not any("add up to TR-2026-00001" in row for row in _rows(card, "Open line"))

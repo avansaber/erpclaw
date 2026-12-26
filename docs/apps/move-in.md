@@ -47,7 +47,7 @@ Enter that order by hand.
 Income and expense rows in a balances file are refused,
 unless the card puts them into opening balance equity.
 Proving the move reads only. It changes nothing.
-An old invoice from the move that you cancel keeps its old number.
-Give the right one another old number, such as 1043-B.
+An old invoice from the move that you cancel no longer keeps its old number.
+Make the right one under the same old number.
 
 This app is on when books start.

@@ -84,6 +84,12 @@ def test_alters_rebuild_the_entry_checks_under_their_names():
             rendered[found.group(1)] = f"{found.group(1)} {found.group(2)}"
     old = revision("stock_0001_stock_tables.py")
     old_ddl = "\n".join(old.DDL)
+    # stock_0012 rebuilds the same three checks for the `cut` entry: the declared form is its, and it drops these
+    later = revision("stock_0012_landed_cost_undo.py")
+    rebuilt = {found.group(1): found.group(2) for found in (
+        re.fullmatch(r"ALTER TABLE stock_ledger_entry ADD CONSTRAINT (\w+) (.*)", s) for s in later.ALTERS) if found}
+    later_dropped = [found.group(1) for found in (
+        re.fullmatch(r"ALTER TABLE stock_ledger_entry DROP CONSTRAINT (\w+)", s) for s in later.ALTERS) if found]
     kinds = {"add": 0, "drop": 0}
     for statement in rev.ALTERS:
         found = re.fullmatch(r"ALTER TABLE (\w+) (ADD CONSTRAINT (\w+) (.*)|DROP CONSTRAINT (\w+))", statement)
@@ -92,6 +98,10 @@ def test_alters_rebuild_the_entry_checks_under_their_names():
         assert table == "stock_ledger_entry", statement
         if added:
             kinds["add"] += 1
+            if added in rebuilt:
+                assert added in later_dropped and body != rebuilt[added], statement
+                assert rendered[added] == f"{added} {rebuilt[added]}", statement
+                continue
             assert rendered[added] == f"{added} {body}", statement
         else:
             kinds["drop"] += 1
@@ -152,7 +162,7 @@ def test_empty_books_upgrade_to_head_with_empty_new_tables_and_standing_guards(e
         upgrade(conn, "stock_0006")
         assert "stock_0006" in applied_revisions(conn)
         upgrade(conn, "stock@head")
-        assert "stock_0011" in applied_revisions(conn)
+        assert "stock_0012" in applied_revisions(conn)
         names = set(inspect(conn).get_table_names())
         assert set(NEW) <= names
         for name in NEW:

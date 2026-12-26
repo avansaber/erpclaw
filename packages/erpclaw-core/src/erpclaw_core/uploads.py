@@ -163,8 +163,10 @@ def resolve(ctx: Ctx, person: str, names: list[str]) -> list[dict]:
 
 
 def read(ctx: Ctx, upload_id: str) -> tuple[dict, bytes]:
-    """A held upload's row and bytes, only while held, whole and of this company; an expired upload is pruned and
-    refused, as is one that is missing, another company's, or damaged on disk."""
+    """A held upload's row and bytes, only while held, whole and of this company. An expired upload is refused, as is
+    one that is missing, another company's, or damaged on disk. A read only refuses and deletes nothing, so it also
+    works in a transaction that can only read; the rows and bytes go at the next `hold` (`prune_expired`), and a
+    damaged file is past its 24 hours by then at the latest."""
     row = ctx.conn.execute(select(m.upload).where(
         m.upload.c.id == upload_id, m.upload.c.company_id == ctx.company_id)).mappings().first()
     if row is None:
@@ -172,7 +174,6 @@ def read(ctx: Ctx, upload_id: str) -> tuple[dict, bytes]:
         raise Refusal("No held upload has that name. Upload the file first; nothing was changed.", "upload_unknown")
     row = dict(row)
     if row["expires_at"] <= now():
-        consume(ctx, upload_id)
         log.warning("upload_expired: a held upload expired after 24 hours")
         raise Refusal("The upload expired after 24 hours. Upload the file again; nothing was changed.",
                       "upload_expired")
@@ -182,9 +183,9 @@ def read(ctx: Ctx, upload_id: str) -> tuple[dict, bytes]:
     except OSError:
         data = None
     if data is None or len(data) != row["size"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
-        consume(ctx, upload_id)
         log.warning("upload_expired: a held upload's bytes are gone or damaged")
-        raise Refusal("The upload expired after 24 hours. Upload the file again; nothing was changed.",
+        shown = credentials.shown_text(row["name"], "file 1")
+        raise Refusal(f"The file {shown} can't be read any more. Upload it again; nothing was changed.",
                       "upload_expired")
     row["name"] = credentials.shown_text(row["name"], "file 1")
     if "person" in row:
