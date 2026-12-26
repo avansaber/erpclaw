@@ -2,7 +2,9 @@
 
 A bill line is either the plain form (an account with an amount, posted as
 today) or the goods form (an item with a quantity, billed against a purchase
-order and, for stock, a goods receipt). Code picks the order line and the
+order and, for stock, a goods receipt). A bill that takes over a delivery
+without an order reads that delivery here: its goods, their value and the
+stock account they went into. Code picks the order line and the
 receipt line the person did not name, checks the match tolerances, clears
 the received not billed account by the rule of the line balance, and posts
 any price gap to the price variance account. Amounts here are before tax.
@@ -15,11 +17,12 @@ import json
 
 from sqlalchemy import select
 
-from erpclaw_core import ledger, masters
+from erpclaw_core import ledger, masters, payables
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.db import metadata
-from erpclaw_core.money import fmt_rate, quantize, to_decimal
+from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
+from erpclaw_core.plugins import call_service
 
 from . import line_balance
 from . import match as matchbox
@@ -272,10 +275,105 @@ def pick_order_line(ctx: Ctx, *, line_no: int, item_name: str, item_id: str, sup
                       f"{', '.join(labels)}. Which one?", "order_ambiguous",
                       options=labels, field=field,
                       choices=[{"label": label, "ref": label} for label in labels])
-    raise Refusal(f"{item_name} is on no open order of {supplier['name']}. "
-                  "Name the order. If the goods came with a delivery and no order, send goods_received with that "
-                  "delivery's number, and give the bill's lines as an account and an amount.",
-                  "goods_line_no_order", field=field)
+    head = f"{item_name} is on no open order of {supplier['name']}."
+    waiting = open_deliveries(ctx, supplier["id"])
+    if len(waiting) == 1:
+        number = waiting[0]["source_number"]
+        owed = fmt(to_decimal(waiting[0]["outstanding"]), waiting[0]["currency"])
+        raise Refusal(f"{head} {number} brought goods, and {owed} is still owed on it. Send goods_received "
+                      f"{number}.", "goods_line_no_order", field=field)
+    raise Refusal(f"{head} Name the order. If the goods came with a delivery and no order, send goods_received "
+                  "with that delivery's number.", "goods_line_no_order", field=field)
+
+
+def open_deliveries(ctx: Ctx, supplier_id: str) -> list[dict]:
+    """The supplier's deliveries without an order that are still owed and that no bill took over, oldest first. A
+    bill that takes one over gives the delivery's open item its own number."""
+    rows = [r for r in payables.open_items(ctx, supplier_id) if r["source_type"] == payables.DELIVERY]
+    if not rows:
+        return []
+    billed = set(ctx.conn.execute(select(t.purchase_bill.c.number).where(
+        t.purchase_bill.c.company_id == ctx.company_id,
+        t.purchase_bill.c.number.in_([r["source_number"] for r in rows]))).scalars())
+    return [r for r in rows if r["source_number"] not in billed]
+
+
+@dataclass(frozen=True)
+class DeliveryLine:
+    """One line of a delivery without an order: the item, the quantity and the value that came in, and the stock
+    account the value went into."""
+
+    item_id: str
+    quantity: Decimal
+    value: Decimal
+    account_id: str
+
+
+@dataclass(frozen=True)
+class TakenGoods:
+    """What one line of a bill that takes over a delivery names: the goods with their quantity and rate, or none
+    for a line with an amount only. The line is stored on the stock account of the delivery, with `text` as its
+    note, and posts nothing."""
+
+    receipt: str
+    text: str
+    item: str | None = None
+    quantity: Decimal | None = None
+    rate: Decimal | None = None
+    said: str | None = None  # the line's own note, as sent
+
+    def stored(self) -> str:
+        """The note the line keeps: the goods, then the line's own note."""
+        return f"{self.text}, {self.said}" if self.said else self.text
+
+
+def delivery_lines(ctx: Ctx, number: str) -> list[DeliveryLine]:
+    """The lines of one delivery without an order, through the stock plugin's reads: each line's item, quantity
+    and value, and the stock account of its warehouse."""
+    found = call_service(ctx, "purchases", "stock.goods_receipts", {"number": number})["receipts"]
+    if not found:
+        return []
+    accounts = {row["warehouse"]: row["account"] for row in
+                call_service(ctx, "purchases", "stock.list_warehouses", {})["warehouses"]}
+    return [DeliveryLine(ln["item"], to_decimal(ln["qty"]), to_decimal(ln["value"]), accounts[ln["warehouse"]])
+            for ln in found[0]["lines"]]
+
+
+def taken_goods_line(ctx: Ctx, receipt: str, lines: list[DeliveryLine], *, line_no: int, item_said: str,
+                     quantity, rate, currency: str) -> tuple[str, Decimal, TakenGoods, list[dict]]:
+    """One goods line of a bill that takes over the delivery `receipt`: the stock account its item went into, the
+    amount (quantity times the sent rate; without a rate, the value of the delivery for that item, or its rate when
+    the quantity differs), the goods, and the filled in pair of a rate that was not sent."""
+    item = masters.find_item(ctx, item_said)
+    qty = parse_qty(quantity)
+    own = [ln for ln in lines if ln.item_id == item["id"]]
+    if not own:
+        raise Refusal(f"{item['name']} is not on {receipt}.", "goods_not_on_receipt",
+                      field=line_path(line_no, "item"))
+    pairs: list[dict] = []
+    if rate is not None:
+        each = parse_rate(rate)
+        amount = _line_net(qty, each, currency)
+    else:
+        came = sum((ln.quantity for ln in own), Decimal(0))
+        value = sum((ln.value for ln in own), Decimal(0))
+        each = net_rate({"amount": value, "quantity": came})
+        amount = quantize(value, currency) if qty == came else _line_net(qty, each, currency)
+        said = rate_spelling(each, currency)
+        pairs.append(_filled(line_path(line_no, "rate"), said, "receipt_rate",
+                             f"{said}: you did not send rate, so the rate of {item['name']} on {receipt} is used."))
+    text = f"{fmt_qty(qty)} x {item['name']} @ {rate_spelling(each, currency)}"
+    return own[0].account_id, amount, TakenGoods(receipt, text, item["name"], qty, each), pairs
+
+
+def delivery_account(receipt: str, lines: list[DeliveryLine], line_no: int) -> str:
+    """The stock account of a line of a bill that takes over `receipt` with an amount and no account: the one
+    account the delivery's goods went into."""
+    held = sorted({ln.account_id for ln in lines})
+    if len(held) != 1:
+        raise Refusal(f"{receipt} brought goods into more than one stock account. Give each line of the bill with "
+                      "its item and quantity.", "bill_line_mixed", field=line_path(line_no, "item"))
+    return held[0]
 
 
 def _taken_by(ctx: Ctx, order_line_id: str, earlier: tuple, this: "line_balance.BillRow") -> tuple[dict, dict]:

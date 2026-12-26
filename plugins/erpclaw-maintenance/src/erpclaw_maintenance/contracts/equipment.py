@@ -10,6 +10,7 @@ from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.numbering import next_number
+from erpclaw_core.plugins import call_service
 from erpclaw_core.outcomes import committed_result
 
 from ..tables import ACTIVE_SERIAL_INDEX, equipment
@@ -128,6 +129,17 @@ def _view(number, values, customer, item) -> dict:
             "item": item["name"] if item else None, "serial": values["serial"], "active": values["active"]}
 
 
+def _received(ctx: Ctx, item_id: str, serial: str) -> bool:
+    """Whether stock holds a unit of the item with that number; true when stock is off, which says nothing."""
+    try:
+        return call_service(ctx, "maintenance", "stock.serial_status",
+                            {"item_id": item_id, "serial": serial})["known"]
+    except Refusal as refusal:
+        if refusal.code != "plugin_not_enabled":
+            raise
+        return True
+
+
 def _preview(ctx: Ctx, inp: AddEquipment | ChangeEquipment) -> Preview:
     before, values, customer, item, rows = _plan(ctx, inp)
     sh = Shown(ctx.currency)
@@ -138,6 +150,9 @@ def _preview(ctx: Ctx, inp: AddEquipment | ChangeEquipment) -> Preview:
     sh.line("Customer", customer_label(ctx, customer))
     sh.line("Item", item["name"] if item else "None")
     sh.line("Serial", values["serial"] or "None")
+    if values["serial"] and item and not _received(ctx, item["id"], values["serial"]):
+        sh.warning(f"No unit of {item['name']} was ever received with serial {values['serial']}. "
+                   "Check the number; the record is saved as you wrote it.")
     sh.line("Status", "Active" if values["active"] else "Inactive")
     if values["note"] is not None or inp.note is not None:
         sh.line("Note", values["note"] or "None")

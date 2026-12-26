@@ -78,7 +78,39 @@ def _bill_status(bill: dict, outstanding: Decimal, today: date, currency: str) -
     return "unpaid", outstanding
 
 
+def _deliveries_without_a_bill(ctx: Ctx, supplier_id: str | None) -> tuple[int, Decimal]:
+    """How many deliveries are still owed with no bill that took them over, and what they come to in the books
+    currency. They are owed too, and the list of bills does not show them."""
+    q = select(supplier_payable).where(
+        supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.source_type == payables.DELIVERY,
+        supplier_payable.c.status == "open",
+        supplier_payable.c.source_number.not_in(select(t.purchase_bill.c.number).where(
+            t.purchase_bill.c.company_id == ctx.company_id)))
+    if supplier_id is not None:
+        q = q.where(supplier_payable.c.supplier_id == supplier_id)
+    rows = [dict(r) for r in ctx.conn.execute(q).mappings()]
+    rows = [r for r in rows if Decimal(str(r["functional_outstanding"])) != 0]
+    return len(rows), sum((Decimal(str(r["functional_outstanding"])) for r in rows), Decimal(0))
+
+
 def list_bills(ctx: Ctx, inp: ListBills) -> Result:
+    """The list of bills, and when it is of open or all bills, one more line for the deliveries that are still
+    owed and that no bill has taken over."""
+    out = _list_bills(ctx, inp)
+    if inp.status not in ("open", "all"):
+        return out
+    supplier_id = find_supplier(ctx, inp.supplier)["id"] if inp.supplier is not None else None
+    count, owed = _deliveries_without_a_bill(ctx, supplier_id)
+    if not count:
+        return out
+    shown = Shown(ctx.currency)
+    words = "delivery" if count == 1 else "deliveries"
+    line = f"and {count} {words} without a bill, {_money(shown, owed, 'outstanding')}"
+    return Result(f"{out.text}\n{line}", {**out.data, "deliveries_without_a_bill": count},
+                  out.figures, [*out.amounts, *shown.amounts])
+
+
+def _list_bills(ctx: Ctx, inp: ListBills) -> Result:
     who, supplier_name, supplier_id = "", None, None
     if inp.supplier is not None:
         supplier = find_supplier(ctx, inp.supplier)

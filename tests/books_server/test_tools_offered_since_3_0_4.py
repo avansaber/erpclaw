@@ -73,6 +73,8 @@ REMOVED_ON_PURPOSE: dict[str, tuple[str, str]] = {}
 
 DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+pytestmark = pytest.mark.usefixtures("full_index")
+
 
 @pytest.fixture
 def as_shipped(monkeypatch):

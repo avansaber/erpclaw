@@ -23,7 +23,7 @@ from sqlalchemy import select
 from . import dialect, models as m
 from .common import Ctx, Refusal, audit, new_id
 from .contracts import Input, Preview, Result, Shown, WriteContract, state_token
-from .masters import _match, _same_name, find_item
+from .masters import _match, _same_name, _same_words, find_item
 
 
 
@@ -161,7 +161,11 @@ def stock_quantity(ctx: Ctx, item: dict, quantity: Decimal, unit: str) -> Conver
     if stock is None:  # the item is not one of these books
         raise ValueError("stock_quantity needs an item of these books")
     try:
-        found = _match(units, unit, "unit", plural=True)
+        found = _full_name_match(units, unit)
+        if found is None:
+            found = _own_match(units, stock, item, unit)
+        if found is None:
+            found = _match(units, unit, "unit", plural=True)
     except Refusal as refusal:
         if refusal.code != "unit_unknown":
             raise
@@ -180,6 +184,61 @@ def stock_quantity(ctx: Ctx, item: dict, quantity: Decimal, unit: str) -> Conver
                       "so nothing would move.", "uom_rounds_to_zero")
     factor = _quantize_half_up(Fraction(found["factor"]) / Fraction(stock["factor"]), 6)
     return Converted(rounded, stock["name"], factor)
+
+
+def _own_rows(units: list[dict], stock: dict, item: dict) -> list[dict]:
+    """The unit rows of the item itself: its stock unit, then its buying and its selling unit, each once."""
+    rows = [stock]
+    for name in (item.get("purchase_unit"), item.get("sales_unit")):
+        found = next((u for u in units if u["name"] == name), None) if name else None
+        if found is not None and all(found["name"] != r["name"] for r in rows):
+            rows.append(found)
+    return rows
+
+
+def _full_name_match(units: list[dict], said: str) -> dict | None:
+    """The one unit of the books whose name is the said name, or the same words in the same order. The full name of
+    a unit lands as it always did, before the units of the item are looked at."""
+    for row in units:
+        if row["name"] == said:
+            return row
+    named = [u for u in units if _same_words(said, u["name"], True)]
+    return named[0] if len(named) == 1 else None
+
+
+def _own_match(units: list[dict], stock: dict, item: dict, said: str) -> dict | None:
+    """The unit the person said among the units of this item alone (stock, buying, selling). One match lands.
+    Two ask, with these two only. None, or only a similar name, is None: the caller then looks among all units."""
+    try:
+        return _match(_own_rows(units, stock, item), said, "unit", plural=True)
+    except Refusal as refusal:
+        if refusal.code == "unit_unknown" or refusal.data.get("similar"):
+            return None
+        raise
+
+
+def own_units(ctx: Ctx, item: dict, units: list[dict] | None = None) -> list[dict]:
+    """The buying and the selling unit of the item, without its stock unit, each once: its name and how many
+    stock units one of it holds (`per`, exact, at most 6 places). A unit that is not of the stock unit's category
+    is left out. An item with no other unit gives an empty list."""
+    units = units if units is not None else _company_units(ctx)
+    stock = next((u for u in units if u["name"] == item["unit"]), None)
+    if stock is None:
+        return []
+    out = []
+    for row in _own_rows(units, stock, item)[1:]:
+        if row["category"] != stock["category"]:
+            continue
+        per = _quantize_half_up(Fraction(row["factor"]) / Fraction(stock["factor"]), 6)
+        out.append({"name": row["name"], "per": per})
+    return out
+
+
+def own_units_words(ctx: Ctx, item: dict, units: list[dict] | None = None) -> str:
+    """The other units of an item as a read shows them after its price: " (case 12 = 12 each)", one bracket
+    for each unit; empty for an item with none."""
+    return "".join(f" ({u['name']} = {_show_factor(u['per'])} {item['unit']})"
+                   for u in own_units(ctx, item, units))
 
 
 def unit_cost(value: Decimal, stock_quantity: Decimal) -> Decimal:

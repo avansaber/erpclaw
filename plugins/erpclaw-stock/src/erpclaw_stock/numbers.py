@@ -12,10 +12,11 @@ write-offs, goods received and moves. A bare stock receipt carries its caller's
 voucher id with no row of ours, so its pairs stay silent and its callers keep
 the existing fallback.
 
-A freight (landed cost) has a table of its own, not a voucher row. Its posting
-and the posting of its undo both carry the id of the freight, so both are
-answered with the freight's number (LC-...), and a search by that number finds
-the posting of the freight itself.
+A freight (landed cost) has a table of its own, not a voucher row. Its posting,
+the posting of its undo and the posting that moves money between the stock
+accounts and cost of goods in that undo all carry the id of the freight, so all
+are answered with the freight's number (LC-...), and a search by that number
+finds the posting of the freight itself.
 """
 from __future__ import annotations
 
@@ -33,8 +34,9 @@ from . import tables as t
 KINDS = {"opening": "stock_opening", "count": "stock_count", "write_off": "stock_write_off",
          "goods_received": "stock_goods_received", "move": "stock_move"}
 TYPES = {v: k for k, v in KINDS.items()}
-# The posting types of a freight: the freight and its undo.
-LANDED_TYPES = ("stock_landed_cost", "stock_landed_cost:reversal")
+# The posting types of a freight: the freight, its undo, and the part of its undo that moves money between the stock
+# accounts and cost of goods when its goods moved on.
+LANDED_TYPES = ("stock_landed_cost", "stock_landed_cost:reversal", "stock_landed_cost_moved")
 
 
 def voucher_numbers_fn(ctx: Ctx, inp: VoucherNumbersIn) -> dict:

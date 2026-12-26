@@ -176,6 +176,26 @@ def index_line(area: str, tools: Iterable[str]) -> str:
     return f"{head}: {', '.join(tools)}"
 
 
+#: The most characters the loader's description may hold. A client that cuts a tool description at 4,096
+#: characters would hide the end of a longer index.
+LOADER_LIMIT = 4000
+#: The first lines when the full index is longer than the limit: each line names the area and what it is for,
+#: and the tools of an area come with its load.
+INTRO_SHORT = ("Load more books tools. These books have more tools than your tool list shows. "
+               "Each line below is one area: its name and what it is for. "
+               "These tools are in these books and are not loaded. "
+               "When an area below fits what the person asks, call load_tools with the name of "
+               "that area. The answer names the tools of the area, and they are in your tool list in your "
+               "next step: then call the tool that fits. Do not call a tool of an area before you load it. "
+               "Loading changes nothing in the books and needs no card.")
+
+
 def loader_description(lines: Iterable[str]) -> str:
-    """The loader's description: the first sentences, then the index lines."""
-    return "\n".join([INTRO, *lines])
+    """The loader's description: the first sentences, then the index lines. When the full index is longer than
+    ``LOADER_LIMIT`` characters, each line keeps its area and purpose and loses its tool names (a line is
+    ``area (purpose): tools``, so the tools follow its last ``: ``)."""
+    lines = list(lines)
+    full = "\n".join([INTRO, *lines])
+    if len(full) <= LOADER_LIMIT:
+        return full
+    return "\n".join([INTRO_SHORT, *(line.rsplit(": ", 1)[0] for line in lines)])

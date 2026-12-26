@@ -35,11 +35,11 @@ from erpclaw_core import dimensions, ledger
 from erpclaw_core import models as m
 from erpclaw_core import setup
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Service, ServiceModel
+from erpclaw_core.contracts import Service, ServiceModel, Shown
 from erpclaw_core.items import item_allows
 from erpclaw_core.makers import card_plugin
-from erpclaw_core.money import fmt, fmt_qty, quantize, to_decimal
-from erpclaw_core.previews import CardRow, PostingLine, PreviewBase, TaxWord
+from erpclaw_core.money import fmt_qty, quantize, to_decimal
+from erpclaw_core.previews import PostingLine, PreviewBase, TaxWord, card_rows_of
 
 from . import discounts as d
 from . import price_lists
@@ -244,7 +244,8 @@ def _resolve(ctx: Ctx, inp: MakeInvoiceIn) -> _Resolved:
         old = inp.opening.old_number
         taken = ctx.conn.execute(select(t.invoice.c.number).where(
             t.invoice.c.company_id == ctx.company_id, t.invoice.c.opening.is_(True),
-            t.invoice.c.old_number == old)).scalar_one_or_none()
+            t.invoice.c.old_number == old, t.invoice.c.status != "cancelled").order_by(t.invoice.c.number).limit(1)
+        ).scalars().first()
         if taken is not None:
             raise Refusal(f"{old} is already an opening invoice ({taken}).", "opening_number_taken")
         posting = setup.books_start(ctx)
@@ -392,25 +393,28 @@ def output_lines(ctx: Ctx, posted: list) -> list[dict]:
 def _card_rows(ctx: Ctx, plan: _Resolved) -> list[dict]:
     """The rows the caller's card shows: the customer, the dates, the old references of an opening invoice,
     the discount and each tax when there are any, in the tool's words, and the total."""
-    rows = [("Customer", plan.customer["name"]), ("Posting date", plan.posting.isoformat()),
-            ("Due", plan.due.isoformat())]
+    sh = Shown(ctx.currency)  # each figure of a row is recorded with it, so the caller's card has them in order
+    sh.line("Customer", plan.customer["name"])
+    sh.line("Posting date", plan.posting.isoformat())
+    sh.line("Due", plan.due.isoformat())
     if plan.opening:
-        rows += [("Old number", plan.old or ""), ("Original date", plan.original.isoformat())]
+        sh.line("Old number", plan.old or "")
+        sh.line("Original date", plan.original.isoformat())
     if plan.discount_amount:
-        money = f"{fmt(plan.discount_amount, ctx.currency)} {ctx.currency}"
-        rows.append(("Discount", money if plan.discount_percent is None
-                     else f"{money} ({fmt_qty(plan.discount_percent)}%)"))
+        money = f"{sh.amount(plan.discount_amount)} {ctx.currency}"
+        sh.line("Discount", money if plan.discount_percent is None
+                else f"{money} ({sh.quantity(fmt_qty(plan.discount_percent))}%)")
     if s.has_tax_rows(plan.tax):
         for item in s.by_tax_rows(plan.tax):  # a tax at 0% is a row of the card too, never of the books
-            rows.append(("Tax", f"{item['name']} on {fmt(item['base'], ctx.currency)} = "
-                                f"{fmt(item['amount'], ctx.currency)}"))
+            sh.line("Tax", f"{item['name']} on {sh.amount(item['base'])} = {sh.amount(item['amount'])}")
     elif plan.facts is not None and plan.tax.on:
         # The label "Tax" is a tax of the document: the callers split it and a receipt prints it.
-        rows.append(("No tax", s.NO_LINE_TAX))
+        sh.line("No tax", s.NO_LINE_TAX)
     if plan.tax.notes is not None:
-        rows.extend(plan.tax.notes.rows)
-    rows.append(("Total", f"{format(plan.total, 'f')} {ctx.currency}"))
-    return [CardRow(label=label, value=value).model_dump() for label, value in rows]
+        for label, text in plan.tax.notes.rows:
+            sh.line(label, text)
+    sh.line("Total", f"{sh.amount(plan.total)} {ctx.currency}")
+    return card_rows_of(sh.card())
 
 
 def _posting_legs(ctx: Ctx, plan: _Resolved) -> list:

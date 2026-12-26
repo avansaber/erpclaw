@@ -157,11 +157,29 @@ def test_reverse_latest_lists_payment_and_date(base):
     assert sorted(ln["amount"] for ln in _ledger_lines(posted)) == sorted(_books(card))
 
 
-def test_reverse_customer_alone_still_asks(base):
+def test_reverse_customer_alone_takes_the_only_payment_and_the_card_names_it(base):
     eng, owner = base
+    card = door.act(eng, "reverse_payment", {"customer": "Acme Corporation"}, owner)
+    assert card["kind"] == "card", card
+    assert _filled(card) == [("payment", "PAY-2026-00002"), ("date", "2026-11-15")]
+    why = {row["field"]: row for row in card["filled_in"]}["payment"]
+    assert why["why"] == "only_one" and "the only payment of Acme Corporation that stands" in why["text"]
+
+
+def test_reverse_customer_alone_asks_when_two_payments_stand(base):
+    eng, owner = base
+    before = door.act(eng, "reverse_payment", {"customer": "Acme Corporation"}, owner)
+    assert before["kind"] == "card", before
+    invoice = door.act(eng, "create_invoice", {"customer": "Acme Corporation", "items": [
+        {"item": "Copper Wire", "quantity": "1", "rate": "10.00"}]}, owner)
+    posted = door.approve(eng, invoice["card_id"], invoice["digest"], owner)
+    assert posted["kind"] == "posted", posted
+    paid = door.act(eng, "record_payment", {"invoice": posted["data"]["number"], "amount": "10.00",
+                                            "account": "1100 Bank", "method": "bank transfer"}, owner)
+    assert door.approve(eng, paid["card_id"], paid["digest"], owner)["kind"] == "posted"
     refused = door.act(eng, "reverse_payment", {"customer": "Acme Corporation"}, owner)
-    assert refused["kind"] == "refusal", refused
-    assert refused["code"] == "payment_ambiguous"
+    assert refused["kind"] == "refusal" and refused["code"] == "payment_ambiguous", refused
+    assert len(refused["choices"]) == 2
 
 
 def test_reverse_latest_without_customer_still_asks(base):

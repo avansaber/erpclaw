@@ -66,7 +66,9 @@ def test_approved_change_posts_only_after_yes(engine):
                 result = await asyncio.wait_for(task, 15)
                 out = tool_payload(result)
                 assert out["kind"] == "posted" and out["action"] == "create_invoice"
-                assert out["text"] == answered["text"] and out["data"] == answered["data"]
+                # the model's text is the page's text, and then says who approved the card
+                assert out["text"] == f"{answered['text']} {out['approved_by']} approved the card."
+                assert out["data"] == answered["data"]
                 blob = json.dumps(out)
                 assert card_id not in blob and digest not in blob and token not in blob
                 assert "http://127.0.0.1:8001/a/" not in blob

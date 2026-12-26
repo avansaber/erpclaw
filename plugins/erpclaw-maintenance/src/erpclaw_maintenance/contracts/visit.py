@@ -52,11 +52,16 @@ class Part(Input):
     serial: StockMark | None = None
 
 
+#: What the minutes of a visit are. The bill names them in the note of its labour line, and uses no other figure.
+MINUTES_WORDS = ("Working time of all persons together, in minutes: two people for 6 hours is 720. "
+                 "Not the time one person was there.")
+
+
 class RecordVisit(Input):
     equipment: Number | None = Field(default=None, description="The equipment's EQ number.")
     request: Number | None = Field(default=None, description="The service request's MRQ number.")
     date: date
-    minutes: Annotated[int, BeforeValidator(_minutes), Field(ge=0)]
+    minutes: Annotated[int, BeforeValidator(_minutes), Field(ge=0, description=MINUTES_WORDS)]
     work_done: Annotated[str, Field(min_length=1, max_length=500)]
     schedule: Number | None = Field(default=None, description="The preventive schedule's MPS number.")
     parts: list[Part] = Field(default_factory=list, max_length=20)
@@ -203,7 +208,7 @@ def _preview_record(ctx: Ctx, inp: RecordVisit) -> Preview:
     sh.line("Equipment", plan.values["equipment"])
     sh.line("Customer", plan.customer)
     sh.line("Visit date", inp.date.isoformat())
-    sh.line("Minutes", sh.quantity(inp.minutes))
+    sh.line("Minutes", f"{sh.quantity(inp.minutes)} (working time of all persons together)")
     sh.line("Work done", inp.work_done)
     if plan.values["request"]:
         sh.line("Service request", plan.values["request"])

@@ -29,6 +29,7 @@ from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown,
 from erpclaw_core.money import PLAIN, MoneyError, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from . import tables as t
 
@@ -266,9 +267,9 @@ def preview_expense(ctx: Ctx, inp: RecordExpenseInput) -> Preview:
         parts += [(receipt["id"], receipt["name"], receipt["size"], receipt["sha256"])]
     parts += [f"{name}={row['id']}" for name, row in sorted((plan.tags or {}).items())]
     budget = _budget_preview(ctx, plan)
-    for row in budget["rows"]:
-        sh.line("Budget left", row["text"])
-    return Preview(sh.card(), state_token(*parts), needs=ApprovalNeeds(amount=plan.amount),
+    show_budget_rows(sh, budget["rows"])
+    card = dimensions.untagged(ctx, sh.card(), [(plan.expense["id"], plan.tags)])
+    return Preview(card, state_token(*parts), needs=ApprovalNeeds(amount=plan.amount),
                    policy_class="ask" if budget["asks"] else None)
 
 

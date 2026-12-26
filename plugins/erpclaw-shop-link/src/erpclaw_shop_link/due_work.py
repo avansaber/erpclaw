@@ -4,7 +4,9 @@ import json
 
 from sqlalchemy import func, literal, select, union_all
 
-from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel
+from decimal import Decimal
+
+from erpclaw_core.contracts import Contract, Input, Result, Service, ServiceModel, Shown
 
 from . import fetch, tables as t
 
@@ -17,6 +19,7 @@ def list_rows(ctx, inp):
     found = ctx.conn.execute(select(staged).order_by(staged.c.day.desc(), staged.c.fetched_at.desc(),
                                                      staged.c.kind, staged.c.shop_id).limit(50)).mappings()
     rows, lines = [], []
+    shown = Shown(ctx.currency)
     for row in found:
         data = dict(row)
         data.pop("fetched_at")
@@ -27,12 +30,23 @@ def list_rows(ctx, inp):
             data["shop_total"] = None  # it was never read
         if data["books_total"] is not None:
             data["books_total"] = format(data["books_total"], "f")
+        goods = ""
+        if data["kind"] == "order" and "items" in details:
+            # What the buyer ordered and the postage, so a held order can be told about without a second read.
+            data["goods"] = [{"sku": line["sku"], "quantity": line["quantity"]} for line in details["items"]]
+            postage = sum((Decimal(line["amount"]) for line in details.get("shipping") or []), Decimal(0))
+            data["postage"] = format(postage, "f")
+            goods = ", ".join(f"{line['quantity']} x {line['sku']}" for line in data["goods"])
+            row_shown = Shown(data["currency"])  # the postage is in the currency of the order, not of the books
+            goods = f" Goods: {goods or 'none'}. Postage {row_shown.amount(postage, 'postage', data['shop_id'])}."
+            shown.amounts.extend(row_shown.amounts)
         rows.append(data)
-        lines.append(f"{data['day']} {data['kind']} {data['shop_id']} ({data['state']}). " + (data["message"] or ""))
+        lines.append(f"{data['day']} {data['kind']} {data['shop_id']} ({data['state']})." + goods
+                     + (f" {data['message']}" if data["message"] else ""))
     notices = [fetch.unread_notice(fetch.unread_refunds(ctx)),
                fetch.unread_orders_notice(ctx, fetch.unread_orders(ctx))]
     lines = [notice for notice in notices if notice] + lines
-    return Result("\n".join(lines) or "No shop rows.", {"rows": rows})
+    return Result("\n".join(lines) or "No shop rows.", {"rows": rows}, amounts=shown.amounts)
 
 
 class DueIn(ServiceModel):
@@ -82,5 +96,5 @@ def due(ctx, inp):
 
 
 LIST = Contract("list_shop_orders", "shop_link", "read", "List the latest shop orders and refunds.",
-                Input, run=list_rows)
+                Input, run=list_rows, amounts=("postage",))
 SERVICE = Service("due_work", "read", DueIn, DueOut, due)

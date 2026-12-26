@@ -48,7 +48,8 @@ def test_reserve_read_and_release_round_trip(engine):
         ("available", "Widget @ Main Warehouse", "60"),
         ("value", "Widget @ Main Warehouse", "1200.00"),
         ("on_hand", "TOTAL", "100"),
-        ("value", "TOTAL", "1200.00")]
+        ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
 
     free = approvals.propose(b.engine, REGISTRY.contracts["release_reservation"],
                              {"reservation": number}, company_id=b.company)
@@ -67,7 +68,8 @@ def test_reserve_read_and_release_round_trip(engine):
         ("available", "Widget @ Main Warehouse", "100"),
         ("value", "Widget @ Main Warehouse", "1200.00"),
         ("on_hand", "TOTAL", "100"),
-        ("value", "TOTAL", "1200.00")]
+        ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
 
 
 def test_a_second_reserve_fits_what_the_first_left(engine):
@@ -129,7 +131,8 @@ def test_a_named_warehouse_is_used_with_no_filled_in(engine):
         ("available", "Widget @ Leeds", "20"),
         ("value", "Widget @ Leeds", "360.00"),
         ("on_hand", "TOTAL", "130"),
-        ("value", "TOTAL", "1560.00")]
+        ("value", "TOTAL", "1560.00"),
+        ("average_cost", "TOTAL", "12.00")]
 
 
 def test_an_omitted_warehouse_with_no_default_asks(engine):

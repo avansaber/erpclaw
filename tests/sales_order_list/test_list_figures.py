@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from erpclaw_core import contracts
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_sales.order_list import LIST_CONTRACT, ListSalesOrders
@@ -115,3 +117,34 @@ def test_quantities_never_show_at_the_money_scale(engine, monkeypatch):
     out = _read(b)
     line = [ln for ln in out.text.splitlines() if ln.strip().startswith("line 1 ")][0]
     assert line.strip() == "line 1 Copper Wire: ordered 6, delivered 0, invoiced 0, due 6", out.text
+
+
+def test_a_sales_order_is_found_by_the_number_it_had_in_earlier_books(engine, monkeypatch):
+    from decimal import Decimal
+
+    from erpclaw_core.masters import find_customer, find_item
+    from erpclaw_sales import service, stock_sales as ss
+
+    b = stocked(engine, monkeypatch)
+
+    def brought(ctx, old: str | None) -> str:
+        """An order made as the move-in makes it: the old number is stored once, with the order."""
+        lines = [(find_item(ctx, "Copper Wire"), Decimal(1))]
+        priced, total = service.price_lines(ctx, lines)
+        return ss.create_order(ctx, find_customer(ctx, "Hooli"), priced, total, ctx.today, None,
+                               import_ref=old)["number"]
+
+    with b.engine.begin() as conn:
+        first = brought(b.ctx(conn), "A-1042")
+        second = brought(b.ctx(conn), None)
+    with engine.connect() as conn:
+        ctx = b.ctx(conn)
+        assert ss.find_order(ctx, " a-1042 ")["number"] == first
+        assert ss.find_order(ctx, second)["number"] == second
+    with b.engine.begin() as conn:
+        third = brought(b.ctx(conn), "A-1042")
+    with engine.connect() as conn:
+        with pytest.raises(Refusal) as two:
+            ss.find_order(b.ctx(conn), "A-1042")
+    assert two.value.code == "order_unknown" and "has the old number 'A-1042'" in two.value.message
+    assert {c["ref"]["order"] for c in two.value.data["choices"]} == {first, third}

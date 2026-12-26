@@ -135,7 +135,7 @@ def test_decimal_fields_are_offered_as_text(engine):
                 assert node.get("type") == "string", (name, path, node)
                 assert DECIMAL_TEXT not in node.get("description", ""), (name, path, node)
         kept = _fields(offered["record_payment"])["amount"].get("description", "")
-        assert "Amount received, exactly as the owner said." in kept
+        assert "The amount as the person said it." in kept
 
     asyncio.run(scenario())
 

@@ -245,7 +245,7 @@ def preview_convert(ctx: Ctx, inp: ConvertEstimate) -> Preview:
             sh.line("Untaxed", f"{sh.amount(shown_tax.untaxed)} {sh.currency}")
         for item in s.by_tax_rows(shown_tax):  # a tax at 0% is a row of the card too, never of the books
             sh.line("Tax", f"{item['name']} on {sh.amount(item['base'])} = {sh.amount(item['amount'])}")
-    elif plan.tax.notes is not None and (plan.tax.notes.ask or plan.tax.notes.rows or plan.tax.notes.tell):
+    elif plan.tax.on:  # the same row under the same condition as a new invoice
         sh.line("Tax", s.NO_LINE_TAX)
     s.show_tax_notes(sh, plan.tax.notes, home=True)
     sh.line("Total", _money(sh, total))

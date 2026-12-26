@@ -399,7 +399,7 @@ class _Books:
         for i, r, _, _ in pairs:
             paired[r].append(i)
         for bid, a in opened:
-            p.names[bid] = self.names_for(self.bank[bid], a, left, paired)
+            p.names[bid] = self.names_for(self.bank[bid], a, left, paired, opened)
         for ln in own:  # lines from before the books: named the same way, and counted as seen
             if ln.day < self.first and rest[ln.id] == ln.amount:
                 p.names[ln.id] = self.names_for(ln, ln.amount, left, paired)
@@ -515,7 +515,7 @@ class _Books:
                     break
         equal(new, books(False), FAR, FAR_ON, "far")
 
-    def names_for(self, ln: BankLine, a: Decimal, left, paired) -> dict:
+    def names_for(self, ln: BankLine, a: Decimal, left, paired, opened=()) -> dict:
         """What the card names for a bank line with an open rest `a`, before it says "nothing in the books".
 
         same: books lines of this amount, free. undone: the same, but undone with an undo that the bank showed
@@ -524,10 +524,14 @@ class _Books:
         the day, named without an amount. held: (books ref, bank line id) where another
         bank line holds a books line of this amount. off: lines of this amount that are set against another line.
         group: up to three groups of books lines that add up to it (only proposed, never paired).
+        joint: (books ref, the other bank line id, whether this line is the one that says it): a free books line
+        that this open line and one other open line of the same sign, at most `NEAR` days apart, add up to. Only
+        named, never paired; three at most.
         """
         near = lambda b, n: abs((ln.day - b.day).days) <= n
         free = lambda r: self.seen(r) == 0 and r not in paired
-        h: dict = {"same": [], "part": [], "larger": [], "undone": [], "held": [], "off": [], "group": []}
+        h: dict = {"same": [], "part": [], "larger": [], "undone": [], "held": [], "off": [], "group": [],
+                   "joint": []}
         cancel = {x for o, r in self.undone.items() if free(o) and free(r) for x in (o, r)}
         c = []
         for b in self.books.values():
@@ -571,6 +575,16 @@ class _Books:
                 if len(ways) > GROUP_WAYS:
                     break
             h["group"] = list(ways.values())[:GROUP_WAYS]
+        for other, rest in opened:
+            x = self.bank[other]
+            if other == ln.id or x.same is not None or (rest > 0) != (a > 0) or abs(x.day - ln.day).days > NEAR:
+                continue
+            for b in self.books.values():
+                if (left[b.ref] == b.amount == a + rest and free(b.ref) and not self.settled(b)
+                        and b.ref not in cancel and b.ref not in self.against
+                        and near(b, NEAR) and abs((x.day - b.day).days) <= NEAR):
+                    h["joint"].append((b.ref, other, self.bank_order[ln.id] < self.bank_order[other]))
+        h["joint"] = h["joint"][:GROUP_WAYS]
         return h
 
 

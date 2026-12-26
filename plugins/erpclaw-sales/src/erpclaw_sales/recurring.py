@@ -833,6 +833,23 @@ def _kept_for_later(sh: Shown, kept: KeptTax | None, customer: str, home: bool =
     s.show_tax_notes(sh, kept.holding.notes, home=home, currency=currency)
 
 
+def _same_schedule(ctx: Ctx, customer_id: str, currency: str, lines_total: Decimal) -> dict | None:
+    """The oldest schedule of this customer that is not ended and holds lines of the same total in the same
+    currency, or None. It is a word for the card, nothing more. The lines are added up here, in exact decimals."""
+    rows = ctx.conn.execute(
+        select(recurring).where(recurring.c.company_id == ctx.company_id,
+                                recurring.c.customer_id == customer_id, recurring.c.currency == currency,
+                                recurring.c.state != "ended")
+        .order_by(recurring.c.created_at, recurring.c.number)).mappings().all()
+    for row in rows:
+        amounts = ctx.conn.execute(select(recurring_line.c.amount).where(
+            recurring_line.c.recurring_id == row["id"])).scalars().all()
+        total = sum((to_decimal(a) for a in amounts), Decimal("0"))
+        if total == lines_total:
+            return {**row, "total": total}
+    return None
+
+
 def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
     plan = _resolve_create(ctx, inp)
     cust, priced, total = plan.customer, plan.priced, plan.total
@@ -901,9 +918,14 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
     if inp.start_date is None:
         iso = start.isoformat()
         sh.filled("start_date", iso, "today", f"{iso}: you did not send start_date, so today is used.")
+    same = _same_schedule(ctx, cust["id"], plan.currency, sum((p.amount for p in priced), Decimal("0")))
+    if same is not None:
+        sh.warning(f"{same['number']} already bills {cust['name']} {sh.amount(same['total'])} "
+                   f"({_freq_text(same['unit'], same['interval'], same['month_end'])}). "
+                   "This one bills the same again.")
     sh.book("Nothing is posted: a schedule posts nothing until its runs are made.")
     sh.title("Create a recurring invoice")
-    token = state_token(cust["id"], cust["email"], plan.currency, plan.net, plan.discount_percent,
+    token = state_token(cust["id"], cust["email"], plan.currency, same and same["number"], plan.net, plan.discount_percent,
                    plan.discount_amount, plan.tax.on, inp.unit, inp.interval, start, inp.end_date,
                    inp.max_count, inp.month_end, inp.submit, inp.email, inp.attach_files,
                    *[(p.item["id"], p.rate, p.quantity) for p in priced],

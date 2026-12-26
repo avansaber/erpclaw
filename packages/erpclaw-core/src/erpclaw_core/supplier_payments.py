@@ -318,11 +318,14 @@ def _bounded(rows: list, maximum: int, what: str) -> list:
 
 def _payment_membership(ctx: Ctx, payment: dict, supplier_id: str,
                         dependencies: set[tuple[str, str]], verified: dict, allocation_ids: set,
-                        stored: _Stored | None = None, bounded: bool = True) -> dict:
+                        stored: _Stored | None = None, bounded: bool = True, short: bool = False) -> dict:
     """Certify a whole payment, including allocations to items now fully paid.
 
     The open-item list alone is not the payment's membership. Every row stays
-    in the read-set even when its target is no longer open.
+    in the read-set even when its target is no longer open. Older books may hold a
+    payment whose allocations add up to less than its amount: the reversal of that
+    payment (`short`) and any reader once it is reversed take it, never one whose
+    allocations add up to more.
     """
     key = payment["id"]
     if key in verified:
@@ -358,7 +361,8 @@ def _payment_membership(ctx: Ctx, payment: dict, supplier_id: str,
         members[row["id"]] = row
         amounts.append(value)
         dependencies.update({("supplier_payment_allocation", row["id"]), ("supplier_payable", target["id"])})
-    if _sum(ctx, amounts, pay_currency) != _amount(ctx, payment["amount"], currency=pay_currency):
+    reached, paid = _sum(ctx, amounts, pay_currency), _amount(ctx, payment["amount"], currency=pay_currency)
+    if reached != paid and not (reached < paid and (short or payment["status"] == "reversed")):
         raise Refusal("A stored supplier payment does not equal all of its allocations.", "payment_source")
     allocation_ids.update(members)
     verified[key] = members
@@ -650,6 +654,186 @@ class _Names:
         return [item for item in items if item.id in chosen]
 
 
+def _check_currency(ctx: Ctx, named: list[Item], eligible: list[Item], payment_currency: str,
+                    sent_explicit: bool) -> None:
+    """Refuses a payment whose currency cannot pay the bills it would pay."""
+    distinct = sorted({(item.currency or ctx.currency) for item in named or eligible})
+    if not sent_explicit:
+        if len(distinct) > 1:
+            raise Refusal("Pay bills in one currency at a time.", "currency_mixed")
+        sole = distinct[0]
+        if sole != payment_currency:
+            raise Refusal(f"The bills are in {sole}; this payment is in {payment_currency}.",
+                          "currency_mismatch")
+    else:
+        eligible_in = [item for item in eligible if (item.currency or ctx.currency) == payment_currency]
+        if not eligible_in:
+            if len(distinct) == 1:
+                raise Refusal(f"The bills are in {distinct[0]}; this payment is in {payment_currency}.",
+                              "currency_mismatch")
+            raise Refusal(f"None of the bills are in {payment_currency}.", "currency_mismatch")
+        other = next((item for item in named if item.currency != payment_currency), None)
+        if other is not None:
+            raise Refusal(f"{other.label} is in {other.currency}; this payment is in {payment_currency}.",
+                          "currency_mismatch")
+
+
+def _check_named_holds(ctx: Ctx, named: list[Item], held_ids: set, currency: str) -> None:
+    """Refuses a payment that names a bill on hold."""
+    waiting = [item for item in named if item.id in held_ids]
+    if waiting:
+        listed = _bills_of(waiting)
+        if len(listed) > SKIPPED_LISTED:
+            held_sum = fmt(_sum(ctx, (i.outstanding for i in waiting), currency), currency)
+            text = f"{len(listed)} of the named bills are on hold, {held_sum} in all. Release them first."
+        else:
+            text = f"{', '.join(i.label for i in listed.values())}: on hold. Release it first."
+        raise Refusal(text, "bills_on_hold", next_action="release_bill")
+
+
+def _settleable(ctx: Ctx, items, held_ids: set, paid_on: date, currency: str) -> list[Item]:
+    """The bills a payment can settle: in its currency, dated on or before its day, and not on hold on that day. The
+    payment and the question that asks its amount both take this one set."""
+    return [item for item in items if (item.currency or ctx.currency) == currency
+            and item.posting_date <= paid_on and item.id not in held_ids]
+
+
+def _check_reaches_bills(ctx: Ctx, supplier: dict, items: list[Item], held_ids: set, paid_on: date,
+                         currency: str, amount: Decimal) -> None:
+    """Refuses a payment with no named bill whose amount is more than the bills it can settle owe together, so no
+    money reaches no bill. It comes after every other amount check, which looks at one side alone."""
+    settleable = _settleable(ctx, items, held_ids, paid_on, currency)
+    can_settle = _sum(ctx, (item.outstanding for item in settleable), currency)
+    if amount <= can_settle:
+        return
+    waiting = [item for item in items if (item.currency or ctx.currency) == currency
+               and item.posting_date <= paid_on and item.id in held_ids]
+    bills = _bills_of(waiting)
+    if len(bills) > SKIPPED_LISTED:
+        held_sum = fmt(_sum(ctx, (item.outstanding for item in waiting), currency), currency)
+        on_hold = f"{len(bills)} bills, {held_sum} in all, are on hold"
+    else:
+        listed = ", ".join(item.label for item in bills.values())
+        on_hold = f"{listed} is on hold" if len(bills) == 1 else f"{listed} are on hold"
+    if not settleable:
+        # an open bill in another currency dated on or before the day is one of the others too
+        foreign = any((item.currency or ctx.currency) != currency and item.posting_date <= paid_on for item in items)
+        others = "dated later or in another currency" if foreign else "dated later"
+        text = (f"{supplier['name']} has no open bill that a payment on {paid_on.isoformat()} can settle: "
+                f"{on_hold}, and the others are {others}.")
+    else:
+        text = (f"{supplier['name']} is owed {fmt(can_settle, currency)} on bills up to {paid_on.isoformat()} that "
+                f"are not on hold; the payment is {fmt(amount, currency)}. {on_hold}.")
+    raise Refusal(text, "payment_above_unheld", next_action="release_bill")
+
+
+def _check_nothing_left(supplier: dict, amount: Decimal, left: Decimal, currency: str) -> None:
+    """The last guard of the plan: no part of a payment's amount may be left after the bills are settled."""
+    if left != 0:
+        raise Refusal(f"{fmt(left, currency)} of the payment of {fmt(amount, currency)} would reach no bill of "
+                      f"{supplier['name']}. Nothing was saved.", "payment_left_over")
+
+
+def bills_to_pay(ctx: Ctx, supplier_id: str, paid_on: date, currency: object = None,
+                 said: tuple[str, ...] = ()) -> tuple[str, list[tuple[str, str, Decimal]], list[str], bool]:
+    """What a payment of this supplier on this day would pay, for a question that asks the amount: the payment's
+    currency; oldest first, each bill's label, the name that picks it, and what it owes; the other currencies
+    of bills that a payment on this day could pay; and whether a choice must name the payment's currency, as
+    the payment's own currency check refuses it without one. Bills dated after the day, in another currency or on
+    hold are left out, as a payment leaves them out. When no amount in any currency could be paid on this day (nothing
+    owed, every bill dated later or on hold, a named bill on hold, named bills in two currencies, a future day) it
+    refuses as a payment does, and asks nothing."""
+    if paid_on > ctx.today:
+        raise Refusal("A payment can't be dated in the future.", "future_date")
+    supplier = _supplier(ctx, _id(supplier_id))
+    sent = currency.strip().upper() if isinstance(currency, str) and currency.strip() else ""
+    payment_currency = sent or ctx.currency
+    t = supplier_payable
+    rows = [dict(row) for row in ctx.conn.execute(select(t).where(
+        t.c.company_id == ctx.company_id, t.c.supplier_id == supplier["id"], t.c.status == "open").order_by(
+        t.c.posting_date, t.c.source_number, t.c.opening_sequence, t.c.id)).mappings()]
+    if not rows:
+        raise Refusal(f"You don't owe {supplier['name']} anything in these books.", "nothing_owed")
+    items = [_row_item(ctx, row, supplier["id"]) for row in rows]
+    names = _Names(items)
+    items = [replace(item, label=names.label(item)) for item in items]
+    items.sort(key=lambda item: (item.posting_date, item.source_number, item.opening_sequence, item.id))
+    named = names.pick(supplier, items, said) if said else []
+    for item in named:
+        if item.posting_date > paid_on:
+            raise Refusal(f"{item.label} is dated {item.posting_date.isoformat()}, after "
+                          f"{paid_on.isoformat()}, the payment's date, so this payment can't settle it.",
+                          "payment_before_bill")
+    if all(item.posting_date > paid_on for item in items):
+        raise Refusal(f"{supplier['name']}'s deliveries are all dated after {paid_on.isoformat()}, the payment's "
+                      "date, so this payment can't settle them.", "owed_after_payment")
+    held = {row["id"] for row in rows if payables.is_held(row, _date(paid_on))}
+    if named:  # named bills in two currencies or on hold refuse every amount in any currency
+        kinds = sorted({item.currency or ctx.currency for item in named})
+        if len(kinds) > 1:
+            _check_currency(ctx, named, [item for item in items if item.posting_date <= paid_on],
+                            payment_currency, bool(sent))
+        _check_named_holds(ctx, named, held, kinds[0])
+    dated = [item for item in named or items if item.posting_date <= paid_on]
+    free = [item for item in dated if item.id not in held]
+    if not free:
+        if all(item.id in held for item in items):
+            # the list and the sum of a payment with an amount: every open bill in the payment's currency
+            pool = [item for item in items if (item.currency or ctx.currency) == payment_currency] or items
+            waiting = _bills_of(pool)
+            kinds = {item.currency or ctx.currency for item in pool}
+            if len(waiting) <= SKIPPED_LISTED:
+                numbers = ", ".join(item.label for item in waiting.values())
+            elif len(kinds) == 1:
+                ccy = next(iter(kinds))
+                numbers = f"{len(waiting)} bills, {fmt(_sum(ctx, (i.outstanding for i in pool), ccy), ccy)} in all"
+            else:
+                numbers = f"{len(waiting)} bills"
+            text = f"Every open bill of {supplier['name']} is on hold: {numbers}. Release one first."
+        else:
+            waiting = _bills_of(dated)
+            numbers = (f"{len(waiting)} bills" if len(waiting) > SKIPPED_LISTED
+                       else ", ".join(item.label for item in waiting.values()))
+            text = (f"Every bill of {supplier['name']} dated up to {paid_on.isoformat()} is on hold: {numbers}. "
+                    "Release one first.")
+        raise Refusal(text, "bills_on_hold", next_action="release_bill")
+    payable = _settleable(ctx, named or items, held, paid_on, payment_currency)
+    others = sorted({item.currency or ctx.currency for item in free} - {payment_currency})
+    try:  # the check a payment runs, on the same bills: a bill on hold in another currency counts too
+        _check_currency(ctx, named, [item for item in items if item.posting_date <= paid_on], payment_currency,
+                        bool(sent))
+        name_currency = bool(others)
+    except Refusal:
+        name_currency = True
+    return payment_currency, [
+        (first.label, names.name(first),
+         _sum(ctx, (item.outstanding for item in payable if _bill(item) == key), payment_currency))
+        for key, first in _bills_of(payable).items()], others, name_currency
+
+
+# A payment that pays less than this part of what is open on the bills it pays gets a warning. A fixed value.
+SMALL_PART = Decimal("0.1")
+
+
+def _small_part(ctx: Ctx, sh: Shown, plan: PaymentPlan) -> None:
+    """One warning when the money applied is less than one tenth of what is open on the bills it pays: the whole
+    payment is compared, never each bill, in the payment's currency. It comes from the plan, so the card after the
+    Yes is the same."""
+    reached = _bills_of(allocation.item for allocation in plan.allocations)
+    applied = sum((allocation.amount for allocation in plan.allocations), Decimal(0))
+    owed = sum((item.outstanding for item in plan.items if _bill(item) in reached), Decimal(0))
+    if not reached or applied >= owed * SMALL_PART or not card_has_room(sh.card().as_dict(), 0):
+        return
+    where = next(iter(reached.values())).label if len(reached) == 1 else f"{len(reached)} bills"
+    if plan.rate is not None:
+        ccy = plan.currency
+        sh.warning(f"This pays {fmt(applied, ccy)} {ccy} of the {fmt(owed, ccy)} {ccy} that is open on {where}. "
+                   f"{fmt(owed - applied, ccy)} {ccy} stays open.")
+    else:
+        sh.warning(f"This pays {sh.amount(applied)} of the {sh.amount(owed)} that is open on {where}. "
+                   f"{sh.amount(owed - applied)} stays open.")
+
+
 def _bills_on_one_card(ctx: Ctx, plan: PaymentPlan, part, most: int) -> int:
     """The largest count up to `most` for which `part(count)`, a leading part of the plan's lines, fits one card."""
     low, high = 1, most
@@ -859,38 +1043,12 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
     if not eligible:
         raise Refusal(f"{supplier['name']}'s deliveries are all dated after {paid_on.isoformat()}, the payment's "
                       "date, so this payment can't settle them.", "owed_after_payment")
-    distinct = sorted({(item.currency or ctx.currency) for item in named or eligible})
-    if not sent_explicit:
-        if len(distinct) > 1:
-            raise Refusal("Pay bills in one currency at a time.", "currency_mixed")
-        sole = distinct[0]
-        if sole != payment_currency:
-            raise Refusal(f"The bills are in {sole}; this payment is in {payment_currency}.",
-                          "currency_mismatch")
-    else:
-        eligible_in = [item for item in eligible if (item.currency or ctx.currency) == payment_currency]
-        if not eligible_in:
-            if len(distinct) == 1:
-                raise Refusal(f"The bills are in {distinct[0]}; this payment is in {payment_currency}.",
-                              "currency_mismatch")
-            raise Refusal(f"None of the bills are in {payment_currency}.", "currency_mismatch")
-        other = next((item for item in named if item.currency != payment_currency), None)
-        if other is not None:
-            raise Refusal(f"{other.label} is in {other.currency}; this payment is in {payment_currency}.",
-                          "currency_mismatch")
+    _check_currency(ctx, named, eligible, payment_currency, sent_explicit)
     items_in = [item for item in items if (item.currency or ctx.currency) == payment_currency]
     eligible_in = [item for item in eligible if (item.currency or ctx.currency) == payment_currency]
     total = _sum(ctx, (item.outstanding for item in items_in), payment_currency)
     if named:
-        waiting = [item for item in named if item.id in held_ids]
-        if waiting:
-            listed = _bills_of(waiting)
-            if len(listed) > SKIPPED_LISTED:
-                held_sum = fmt(_sum(ctx, (i.outstanding for i in waiting), payment_currency), payment_currency)
-                text = f"{len(listed)} of the named bills are on hold, {held_sum} in all. Release them first."
-            else:
-                text = f"{', '.join(i.label for i in listed.values())}: on hold. Release it first."
-            raise Refusal(text, "bills_on_hold", next_action="release_bill")
+        _check_named_holds(ctx, named, held_ids, payment_currency)
         owed_named = _sum(ctx, (item.outstanding for item in named), payment_currency)
         if amount > owed_named:
             raise Refusal(f"The named bills owe {fmt(owed_named, payment_currency)}; the payment is "
@@ -922,6 +1080,8 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
         raise Refusal(f"{supplier['name']} is owed {fmt(upto, payment_currency)} for deliveries up to "
                       f"{paid_on.isoformat()}, the payment's date; the payment is {fmt(amount, payment_currency)}.",
                       "payment_above_eligible")
+    if not named:
+        _check_reaches_bills(ctx, supplier, items, held_ids, paid_on, payment_currency, amount)
     left, allocations = amount, []
     for item in named or eligible_in:
         if item.id in held_ids:
@@ -949,6 +1109,7 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
             allocations.append(Allocation(item, take, outstanding_after, blocal,
                                           functional_before - blocal, gain))
         left -= take
+    _check_nothing_left(supplier, amount, left, payment_currency)
     # A named bill may be paid in part; one the money does not reach at all is refused.
     reached = {_bill(a.item) for a in allocations}
     unpaid = [item.label for key, item in _bills_of(named).items() if key not in reached]
@@ -1119,6 +1280,7 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
                     f"{'debit' if line.debit else 'credit'} "
                     f"{foreign_text} {line_currency} = {functional_text} {ctx.currency}")
     sh.line("Tax", "A payment carries no tax of its own.")
+    _small_part(ctx, sh, plan)
     sh.warning(say("payment_reversal_pointer"))
     for entry in getattr(request, "filled", ()):
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])

@@ -16,7 +16,7 @@ from erpclaw_core.money import quantize
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
-from erpclaw_core.previews import answer_tax_words, show_tax_words
+from erpclaw_core.previews import answer_tax_words, show_card_rows, show_tax_words
 
 from .. import tables as t
 from .project import ProjectInput, _tag, find_project, hours_text
@@ -113,9 +113,7 @@ def preview_bill(ctx: Ctx, inp: BillProjectTime) -> Preview:
     shown.line("Project", project_name)
     shown.line("Through", plan.up_to.isoformat())
     shown.line("Tag", card_tags(dimensions))
-    for row in plan.sales["card_rows"]:
-        if row["label"] != "Total":
-            shown.line(row["label"], row["value"])
+    show_card_rows(shown, [row for row in plan.sales["card_rows"] if row["label"] != "Total"])
     show_tax_words(shown, plan.sales["ask"], plan.sales["tell"])
     for number, line in enumerate(plan.invoice["lines"], 1):
         shown.line(f"Line {number}", f"{line['note']} · {shown.amount(line['amount'])} {ctx.currency}")

@@ -20,6 +20,7 @@ from .accounts import find_account, merged_ids
 from .common import Ctx, Refusal, audit, new_id, now
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from .masters import normalise_name
+from .setup import books_start
 from .money import quantize
 
 
@@ -444,6 +445,15 @@ def run_list_tagged_lines(ctx: Ctx, inp: ListTaggedLines) -> Result:
     counted = [(row, content) for row, content in kept
                if account is not None or row["root_type"] in ("income", "expense")]
     others = [row for row, _ in kept if account is None and row["root_type"] not in ("income", "expense")]
+    # One tag value, no account and no first day after the start of the books: the equity lines dated on or before
+    # the start are the money set aside for the tag before the start. They leave the line of other accounts, and the
+    # answer says what is left.
+    before = []
+    if value is not None and account is None and inp.group_by is None:
+        start = books_start(ctx)
+        if getattr(inp, "from") is None or getattr(inp, "from") <= start:
+            before = [row for row in others if row["root_type"] == "equity" and row["posting_date"] <= start]
+            others = [row for row in others if not (row["root_type"] == "equity" and row["posting_date"] <= start)]
     zero = Decimal("0")
     grand_debit = sum((r["functional_debit"] for r, _ in counted), zero)
     grand_credit = sum((r["functional_credit"] for r, _ in counted), zero)
@@ -506,15 +516,23 @@ def run_list_tagged_lines(ctx: Ctx, inp: ListTaggedLines) -> Result:
     sides: dict = {}
     cost_rows = [r for r, _ in counted if r["root_type"] == "expense"]
     income_rows = [r for r, _ in counted if r["root_type"] == "income"]
-    if value is not None and cost_rows and income_rows:
+    if value is not None and (before or cost_rows and income_rows):
         costs = sum((r["functional_debit"] - r["functional_credit"] for r in cost_rows), zero)
         income = sum((r["functional_credit"] - r["functional_debit"] for r in income_rows), zero)
         label = value["name"]
-        text.append(f"  {label}: costs {sh.amount(costs, 'row', f'{label} costs')}, "
-                    f"income {sh.amount(income, 'row', f'{label} income')}, "
-                    f"difference {sh.amount(grand_debit - grand_credit, 'row', label)}")
+        head = (f"  {label}: costs {sh.amount(costs, 'row', f'{label} costs')}, "
+                f"income {sh.amount(income, 'row', f'{label} income')}, ")
         sides = {"costs": format(quantize(costs, ctx.currency), "f"),
                  "income": format(quantize(income, ctx.currency), "f")}
+        if before:
+            set_aside = sum((r["functional_credit"] - r["functional_debit"] for r in before), zero)
+            left = set_aside + income - costs
+            text.append(head + f"set aside before the start {sh.amount(set_aside, 'row', f'{label} set aside')}, "
+                               f"left {sh.amount(left, 'row', f'{label} left')}")
+            sides.update(set_aside=format(quantize(set_aside, ctx.currency), "f"),
+                         left=format(quantize(left, ctx.currency), "f"))
+        else:
+            text.append(head + f"difference {sh.amount(grand_debit - grand_credit, 'row', label)}")
     text.append(f"  Total: {sh.amount(grand_debit - grand_credit, 'value')}, debits less credits")
     return Result("\n".join(text), {"count": len(lines), "lines": lines,
                                     "debit": format(quantize(grand_debit, ctx.currency), "f"),
@@ -529,6 +547,8 @@ LIST_TAGGED_LINES = Contract(
     "Read the ledger lines that carry tags, filtered by tag kind, tag value, account and dates, grouped by tag "
     "value when asked. The figures are debit less credit over income and cost accounts (all lines of the account "
     "when one is named); tagged lines on other accounts stand on a line of their own. A tag value with costs and "
-    "income shows both and the difference. Debit and credit sums ride in the data.",
+    "income shows both and the difference. For one tag value with money set aside for it before the start of the "
+    "books (equity lines dated on or before the start), and no account and no first day after the start, it shows "
+    "costs, income, set aside before the start and what is left. Debit and credit sums ride in the data.",
     ListTaggedLines, run=run_list_tagged_lines, amounts=("value", "row"),
     plain="read tagged lines", planned_name="reading tagged lines")

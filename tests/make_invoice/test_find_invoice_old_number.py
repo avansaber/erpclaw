@@ -9,7 +9,7 @@ from erpclaw_core import door
 from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_sales import service
 
-from make_books import Books, books  # noqa: F401  (books: the fixture)
+from make_books import Books, books, play  # noqa: F401  (books: the fixture)
 from test_make_invoice import ready  # noqa: F401
 
 
@@ -80,3 +80,17 @@ def test_an_empty_number_names_no_invoice(invoices):
             with pytest.raises(Refusal) as caught:
                 service.find_invoice(company_ctx(conn), said)
         assert caught.value.code == "invoice_unknown" and "can't find invoice" in caught.value.message
+
+
+def test_a_cancelled_invoice_does_not_hold_its_old_number_against_the_live_one(ready: Books):
+    """The right invoice made under the old number of a cancelled one is the one found by that number."""
+    _, out = ready.make([_opening(ready, "Acme Corporation", "QB-77", "120.00")])
+    assert out.status == "committed", out.text
+    first = out.data["numbers"][0]
+    play(ready.engine, ready.owner, "cancel_invoice", {"invoice": first})
+    _, out = ready.make([_opening(ready, "Acme Corporation", "QB-77", "110.00")])
+    assert out.status == "committed", out.text
+    second = out.data["numbers"][0]
+    with ready.engine.connect() as conn:
+        found = service.find_invoice(company_ctx(conn), "qb-77")
+    assert found["number"] == second

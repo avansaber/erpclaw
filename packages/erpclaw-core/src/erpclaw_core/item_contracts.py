@@ -796,6 +796,7 @@ def list_items(ctx: Ctx, inp: ListItems) -> Result:
     from .core_contracts import say
     from .masters import master_page
     from .contracts import Amount
+    from .units import company_units, own_units_words
 
     total, rows = master_page(ctx, "item", (inp.page - 1) * 25, 25, inp.name_filter,
                               inp.query if isinstance(inp, ListItems) else None)
@@ -817,6 +818,7 @@ def list_items(ctx: Ctx, inp: ListItems) -> Result:
         lines.append(say("master_page", plural_capitalised="Items", page=inp.page))
     lines.append(say("master_total", plural="items", count=total))
     amounts = []
+    all_units = company_units(ctx) if rows else []
     for crow in rows:
         price = format(crow["standard_rate"], "f")
         amounts.append(Amount("rate", crow["name"], price, ctx.currency, kind="unit_price"))
@@ -824,10 +826,10 @@ def list_items(ctx: Ctx, inp: ListItems) -> Result:
         status = crow.get("status") or "active"
         if not code and status == "active":
             lines.append(say("master_item", name=crow["name"], price=price, currency=ctx.currency,
-                             unit=crow["unit"]))
+                             unit=crow["unit"]) + own_units_words(ctx, crow, all_units))
             continue
         prefix = f"{code} {crow['name']}" if code else crow["name"]
-        text = f"{prefix}: {price} {ctx.currency} per {crow['unit']}"
+        text = f"{prefix}: {price} {ctx.currency} per {crow['unit']}{own_units_words(ctx, crow, all_units)}"
         if status != "active":
             if status == "discontinued":
                 rep_id = crow.get("replaced_by")

@@ -80,7 +80,11 @@ def test_no_balances_batch_leaves_the_source_figures_null(move_books):
     assert read["data"]["matches"] is False
     whats = {entry["what"] for entry in read["amounts"]}
     assert whats.isdisjoint({"source_debit", "source_credit", "stock_source"})
-    assert "1910 Temporary Opening is not at zero." in read["text"]
+    assert read["data"]["ready"] is True
+    assert read["text"].startswith(
+        "Everything matches. 1910 Temporary Opening holds 2,450.50, and the sign-off clears it. "
+        "That is open invoices of 2,450.50 plus stock of 0.00 less open bills of 0.00. ")
+    assert "is not at zero" not in read["text"]
     assert read["text"].endswith("This counts the entries of the move only: opening, opening stock, "
                                  "old open items and sign-off. Other entries do not change it.")
 

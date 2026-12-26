@@ -48,7 +48,7 @@ MANIFEST = Manifest(
     uses=["sales.preview_make_invoice?", "sales.make_invoice?", "sales.invoice_state?", "sales.list_prices?",
           "stock.preview_issue?",
           "stock.issue?", "stock.resolve_barcode?", "stock.list_warehouses?", "stock.preview_reverse?",
-          "stock.reverse_movements?"],
+          "stock.reverse_movements?", "stock.serial_status?"],
     services=[ServiceDecl(name=service.name, effect=service.effect) for service in SERVICES],
     open_work=OPEN_WORK.name,
     due_work=[DueWork(service=SERVICE.name)],

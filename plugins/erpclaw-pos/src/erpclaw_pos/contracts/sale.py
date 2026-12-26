@@ -17,7 +17,7 @@ from erpclaw_core.money import quantize
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
-from erpclaw_core.previews import answer_tax_words, require_bank_or_clearing, show_tax_words
+from erpclaw_core.previews import answer_tax_words, plain_rows, require_bank_or_clearing, show_card_rows, show_tax_words
 
 from .. import tables as t
 from .session import account, by_number, difference_legs, show_legs
@@ -38,12 +38,17 @@ class Line(Input):
         return self
 
 
+#: A gift voucher is not a discount: a discount lowers what the sale earns, a voucher is a way to pay.
+VOUCHER_WORDS = ("A gift voucher is not a discount: do not enter it here. The till takes no voucher as a way to pay "
+                 "yet. Say so, and ask how the sale is paid.")
+
+
 class Sale(Input):
     till: str
     customer: str | None = None
     lines: list[Line] = Field(min_length=1, max_length=20)
-    discount_percent: str | None = None
-    discount_amount: str | None = None
+    discount_percent: str | None = Field(default=None, description="A discount in percent. " + VOUCHER_WORDS)
+    discount_amount: str | None = Field(default=None, description="A discount as an amount. " + VOUCHER_WORDS)
     card_amount: str = "0"
     cash_tendered: str = "0"
 
@@ -192,8 +197,7 @@ def preview_sale(ctx, inp):
     for line in p.lines:
         shown.line("Item", f"{line['item']} · {shown.quantity(line['quantity'])} {line['unit']} "
                            f"at {shown.unit_price(line['rate'])} = {shown.amount(line['amount'])} {ctx.currency}")
-    for row in p.invoice["card_rows"]:
-        shown.line(row["label"], row["value"])
+    show_card_rows(shown, p.invoice["card_rows"])
     show_tax_words(shown, p.invoice["ask"], p.invoice["tell"])
     for key in ("card_amount", "cash_due", "rounding", "cash_tendered", "change"):
         shown.line(key.replace("_", " ").capitalize(), f"{shown.amount(p.figures[key])} {ctx.currency}")
@@ -220,7 +224,7 @@ def save_sale(ctx, inp, key):
                                             customer_id=p.invoice_input["customer_id"], operation_key=key, number=number,
                                             invoice=invoice["number"], invoice_id=invoice["invoice_id"],
                                             date=ctx.today, sold_at=now(), lines=json.dumps(p.lines), figures=json.dumps(p.figures),
-                                            invoice_rows=json.dumps(invoice["card_rows"])))
+                                            invoice_rows=json.dumps(plain_rows(invoice["card_rows"]))))
     for position, (kind, account_number, args, legs) in enumerate(p.payments, 1):
         payment = call_service(ctx, "pos", "sales.make_customer_payment",
                                {**args, "mode": "invoice", "invoice": invoice["number"]})
@@ -322,7 +326,7 @@ def list_sales(ctx, inp):
 
 
 CONTRACTS = [
-    WriteContract("record_counter_sale", "pos", "write", "Sell items at an open till and take payment.", Sale,
+    WriteContract("record_counter_sale", "pos", "write", "Sell items at an open till and take payment. " + VOUCHER_WORDS, Sale,
                   preview=preview_sale, commit=save_sale, read_set=lambda ctx, inp: plan(ctx, inp).reads,
                   find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="record_counter_sale"),
                   moves_money=True, policy_class="routine", amounts=("total", "change", "tax_note")),
@@ -465,10 +469,7 @@ def preview_return(ctx, inp):
     sh.line("Sale", plan.sale["number"])
     sh.line("Session", f"Sale of {day_words(plan.sale['date'])}, session {plan.sale_session['number']}. "
                        f"Money leaves session {plan.session['number']}.")
-    for row in plan.preview["card_rows"]:
-        if "no payment or refund is recorded" in row["value"]:
-            continue
-        sh.line(row["label"], row["value"])
+    show_card_rows(sh, [row for row in plan.preview["card_rows"] if "no payment or refund is recorded" not in row["value"]])
     exact = Decimal(plan.preview["total"])
     sh.line("Tender", inp.tender)
     sh.line("Rounding", f"{sh.amount(plan.payout - exact)} {ctx.currency}")
@@ -493,7 +494,7 @@ def save_return(ctx, inp, key):
                 payout=money(ctx, p.payout), rounding=money(ctx, p.payout - Decimal(credit["total"])),
                 tender=inp.tender, payment=p.tender["standing_payment"], account=account_number,
                 session=p.session["number"], till=p.till["name"], date=ctx.today.isoformat(),
-                rows=[row for row in credit["card_rows"] if "no payment or refund is recorded" not in row["value"]],
+                rows=plain_rows([row for row in credit["card_rows"] if "no payment or refund is recorded" not in row["value"]]),
                 lines=credit["returned"])
     data.update({k: credit[k] for k in ("refund_number",) if k in credit})
     ctx.conn.execute(t.sale_return.insert().values(company_id=ctx.company_id, id=identifier, sale_id=p.sale["id"],

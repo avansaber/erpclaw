@@ -8,7 +8,10 @@ base (ordered). Cover posts nothing: the bill's posting already debited
 the expense. Stock lines are refused: cover is for service lines only.
 A bill used by a landed cost that is not reversed is refused: its freight
 already went into stock, and an item on its line would let a supplier credit
-take that freight back.
+take that freight back. A bill that took over a delivery is refused too: its
+lines hold the delivery's goods on the stock account, and a credit of an item
+put on such a line would take that value out of the stock account while the
+goods stay in stock.
 """
 from __future__ import annotations
 
@@ -29,7 +32,7 @@ from erpclaw_core.db import Runtime
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import PLAIN, canonical, fmt_qty, fmt_rate, to_decimal
 
-from . import bill_goods, bills, progress, submit
+from . import bill_goods, bill_lines, bills, progress, submit
 from . import match as matchbox
 from . import tables as t
 
@@ -124,6 +127,8 @@ def _plan(ctx: Ctx, inp: CoverBillWithOrder) -> CoverPlan:
     if bill["status"] != "submitted":
         raise Refusal(f"{bill['number']} is {bill['status']}, so it cannot be covered.", "bill_not_open")
     bills.refuse_if_landed(ctx, bill["number"], "its lines cannot be covered with an order", "cover the bill")
+    bill_lines.refuse_if_took_over(ctx, bill, "its lines hold the goods of that delivery and cannot be covered "
+                                   "with an order")
     order = progress.find_order(ctx, inp.order)
     supplier_name = _supplier_name(ctx, bill["supplier_id"])
     if order["supplier_id"] != bill["supplier_id"]:

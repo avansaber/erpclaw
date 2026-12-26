@@ -29,6 +29,8 @@ PRIYA_INVOICE = {
     "items": [{"item": "Motor Housing Unit", "quantity": "3", "rate": "120.00"}],
 }
 
+pytestmark = pytest.mark.usefixtures("full_index")
+
 
 def _list_changed(notes: Notes) -> list:
     return [item for item in notes.items if getattr(item, "method", "") == LIST_CHANGED]

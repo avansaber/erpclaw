@@ -85,14 +85,10 @@ def test_cancel_asks_the_maker_and_reverses(made: Books):
         ("1910", None, Decimal("1200.00"), Decimal("0.00"))]
 
 
-def test_an_undone_old_invoice_keeps_its_old_number_and_the_right_one_takes_another(made: Books):
-    """The limit: an old invoice that was undone keeps its old number, so the right one is refused under it and
-    goes in under another old number."""
+def test_an_undone_old_invoice_frees_its_old_number_for_the_right_one(made: Books):
+    """A cancelled old invoice no longer holds its old number, as a cancelled old bill does not: the right one
+    goes in under the same old number, and while the first one stands the number is still refused."""
     maker_plugin.ANSWER.update(allow=True, text="The batch stays balanced.")
-    card = door.act(made.engine, "cancel_invoice", {"invoice": "INV-2026-00001"}, made.owner)
-    posted = door.approve(made.engine, card["card_id"], card["digest"], made.owner)
-    assert posted["kind"] == "posted", posted
-    assert made.invoice("INV-2026-00001")["status"] == "cancelled"
     right = {"customer_id": made.ids["Acme Corporation"], "due_date": "2026-01-17",
              "lines": [{"amount": "1100.00"}],
              "opening": {"original_date": "2025-12-18", "old_number": "QB-101"}}
@@ -100,10 +96,17 @@ def test_an_undone_old_invoice_keeps_its_old_number_and_the_right_one_takes_anot
         made.make([right])
     assert exc.value.code == "opening_number_taken"
     assert exc.value.message == "QB-101 is already an opening invoice (INV-2026-00001)."
-    right["opening"]["old_number"] = "QB-101-B"
+    card = door.act(made.engine, "cancel_invoice", {"invoice": "INV-2026-00001"}, made.owner)
+    posted = door.approve(made.engine, card["card_id"], card["digest"], made.owner)
+    assert posted["kind"] == "posted", posted
+    assert made.invoice("INV-2026-00001")["status"] == "cancelled"
     _, out = made.make([right])
     assert out.status == "committed", out.text
-    assert made.invoice("INV-2026-00002")["old_number"] == "QB-101-B"
+    assert made.invoice("INV-2026-00002")["old_number"] == "QB-101"
+    again = {**right, "opening": {"original_date": "2025-12-18", "old_number": "QB-101"}}
+    with pytest.raises(Refusal) as exc:
+        made.make([again])
+    assert exc.value.message == "QB-101 is already an opening invoice (INV-2026-00002)."
 
 
 def test_maker_no_refuses_the_cancel(made: Books):

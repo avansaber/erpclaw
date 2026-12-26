@@ -73,8 +73,8 @@ def test_the_status_of_a_saved_change_with_a_key_in_it_says_it_was_saved(engine,
     saved = {"kind": "posted", "text": f"The change was saved. Do not make it again. {credentials.WITHHELD}"}
     built_reply = cards.posted_result
 
-    def reply_with_an_old_name(action, text, data):
-        return built_reply(action, f"{text} Legacy {sample}", data)
+    def reply_with_an_old_name(action, text, data, **more):
+        return built_reply(action, f"{text} Legacy {sample}", data, **more)
 
     monkeypatch.setattr(cards, "posted_result", reply_with_an_old_name)
 

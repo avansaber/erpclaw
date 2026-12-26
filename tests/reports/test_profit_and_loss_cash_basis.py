@@ -316,6 +316,26 @@ def test_a_landed_cost_on_a_bill_paid_before_it_counts_back(books):
     assert _leaves(_pl(books, OCT, "cash")) == {"6010": "-50.00"} == _leaves(_pl(books, OCT))
 
 
+def test_a_landed_cost_undone_after_its_goods_were_sold_adds_up_to_the_books_without_it(books):
+    # Bill paid in October, freight 50.00 on 10 Widget at 12.00, 4 sold in October, the freight undone in
+    # November: it takes 20.00 back out of cost of goods on the day of the undo. October and November together
+    # give cost of goods 48.00 and Freight In 50.00, as without the freight; cash and accrual agree.
+    bill, receipt = _stocked_with_freight(books, "2026-10-01", "2026-10-01")
+    _pay_supplier(books, "2026-10-02", "50.00")
+    _on(books, "2026-10-05", "add_landed_cost", {
+        "receipts": [receipt], "charge": "50.00", "bill": bill, "date": "2026-10-05"})
+    sale = _on(books, "2026-10-10", "create_invoice", {
+        "customer": CUSTOMER, "items": [{"item": "Widget", "quantity": "4", "rate": "20.00"}]})["data"]["number"]
+    _pay(books, "2026-10-10", "80.00", sale)
+    _on(books, "2026-11-05", "reverse_landed_cost", {"landed_cost": "LC-2026-00001", "date": "2026-11-05"})
+
+    def costs(window, basis=None):
+        return {k: v for k, v in _leaves(_pl(books, window, basis)).items() if k in ("5100", "6010")}
+
+    assert costs(OCT, "cash") == {"5100": "68.00"} == costs(OCT)
+    assert costs(NOV, "cash") == {"5100": "-20.00", "6010": "50.00"} == costs(NOV)
+
+
 @pytest.fixture
 def no_outside_rates(monkeypatch, tmp_path):
     replay = tmp_path / "replay_empty" / "api.frankfurter.dev"

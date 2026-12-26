@@ -19,7 +19,7 @@ from erpclaw_core.common import Refusal, company_ctx
 from erpclaw_core.masters import match_noted
 
 RAM, RAMA, RIMA = "\u0930\u093e\u092e", "\u0930\u092e\u093e", "\u0930\u0940\u092e\u093e"  # three Devanagari names
-POSTED = "Posted within the owner's limit. Rechecked before saving."
+POSTED = "Posted within the owner's limit, without a card. Rechecked before saving."
 
 
 def one(*names):

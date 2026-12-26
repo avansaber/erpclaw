@@ -18,8 +18,9 @@ from erpclaw_books_server.app import build_app, main
 from erpclaw_books_server.settings import StartupRefused, load
 from erpclaw_books_server.tools import (annotations_for, decimals_as_text, open_schema,
                                         status_tool_def, tool_title)
-from erpclaw_core import administration, db, door, setup
+from erpclaw_core import administration, db, dialect, door, setup
 from erpclaw_core import models as m
+from erpclaw_core.administration import ROLE_SENTENCE
 from erpclaw_core.plugins import REGISTRY
 from mcp.types import Tool
 from test_books_server_helpers import (Elicitation, Notes, asgi_json, build_open,
@@ -31,13 +32,21 @@ LIST_CHANGED = "notifications/tools/list_changed"
 LINE = re.compile(r"^(?P<area>[a-z_]+)(?: \((?P<purpose>.*)\))?: (?P<tools>.+)$")
 TODAYS_TOOLS = ("A read tool answers at once. A change tool prepares a card, "
                 "and a signed-in person answers it on the card page.")
-LOADER_SENTENCES = ("Some tools are not loaded: load_tools names them, and you load one "
+LOADER_SENTENCES = ("Some tools are not loaded: load_tools names them or their areas, and you load one "
                     "before you call it. Say that no tool fits only when your tool list, "
                     "load_tools and switch_on_plugin all have nothing for what the person asks.")
 QUOTES = list(next(tools for key, _purpose, tools in areas.AREAS
                    if key == "quotes_orders"))
 SETUP_FIELDS = {"name": "Stark Manufacturing", "currency": "USD",
                 "fiscal_year_start_month": 1, "date_order": "MDY", "time_zone": "UTC"}
+
+pytestmark = pytest.mark.usefixtures("full_index")
+
+
+def _owner_words(engine) -> str:
+    """The sentences that follow the tools on marked books for the owner: the role, then the edition on file books."""
+    said = " " + text.ROLE_OF_PERSON.format(who="owner", role="owner", sentence=ROLE_SENTENCE["owner"])
+    return said + (" " + text.ONE_PERSON if dialect.is_sqlite(engine) else "")
 
 
 def _list_changed(notes: Notes) -> list:
@@ -109,7 +118,7 @@ def test_list_holds_core_status_and_loader_and_index_names_each_other_tool_once(
         for name in [*areas.CORE, "get_approval_status"]:
             assert listed[name].model_dump() == todays[name], name
         assert instructions == built.mcp_server.instructions
-        assert instructions.endswith(TODAYS_TOOLS + " " + LOADER_SENTENCES)
+        assert instructions.endswith(TODAYS_TOOLS + _owner_words(engine) + " " + LOADER_SENTENCES)
 
     asyncio.run(scenario())
 
@@ -170,6 +179,27 @@ def test_an_area_with_no_offered_tool_is_not_loaded(engine):
         assert _list_changed(notes) == []
 
     asyncio.run(scenario())
+
+
+def test_the_short_index_names_the_same_areas_and_leaves_out_an_area_with_no_offered_tool(engine, monkeypatch):
+    """The index that ships with all apps on names the areas and what each is for, and no tool. An area whose tools
+    are all held (the email plugin is off in these books) is left out of it, as it is of the long form."""
+    async def descriptions():
+        owner = door.person(engine)
+        assert "update_email_sender" not in _offered(engine, owner)
+        built = build_open(engine, owner, loader=True)
+        async with Client(built.mcp_server, mode="legacy") as client:
+            return _by_name(await client.list_tools())["load_tools"].description
+
+    long_form = asyncio.run(descriptions())
+    monkeypatch.setattr(areas, "LOADER_LIMIT", 100)
+    short_form = asyncio.run(descriptions())
+    long_lines, short_lines = long_form.split("\n")[1:], short_form.split("\n")[1:]
+    assert short_form.startswith(areas.INTRO_SHORT) and not short_form.startswith(areas.INTRO)
+    assert [line.split(" (")[0] for line in short_lines] == [line.split(" (")[0] for line in long_lines]
+    assert "email" not in [line.split(" (")[0] for line in short_lines]
+    offered = _offered(engine, door.person(engine))
+    assert not [name for name in offered if any(name in line for line in short_lines)], short_lines
 
 
 def _switch_off_exchange_rates(engine) -> None:
@@ -313,7 +343,7 @@ def test_loader_off_and_allow_list_keep_todays_list_and_text(engine, monkeypatch
         off = build_open(engine, owner, schema="full")
         async with Client(off.mcp_server, mode="legacy") as client:
             listed = [tool.model_dump() for tool in (await client.list_tools()).tools]
-            assert client.instructions == todays_text
+            assert client.instructions == todays_text + _owner_words(engine)
             loader_call = tool_payload(await client.call_tool(
                 "load_tools", {"area": "invoices"}, meta=meta("s-off")))
         assert listed == _todays_list(engine, owner)
@@ -324,7 +354,7 @@ def test_loader_off_and_allow_list_keep_todays_list_and_text(engine, monkeypatch
             built = build_open(engine, owner, loader=loader, start_areas=("bank",), tools=allowed, schema="full")
             async with Client(built.mcp_server, mode="legacy") as client:
                 listed = [tool.model_dump() for tool in (await client.list_tools()).tools]
-                assert client.instructions == todays_text
+                assert client.instructions == todays_text + _owner_words(engine)
                 answer = tool_payload(await client.call_tool(
                     "load_tools", {"area": "invoices"}, meta=meta("s-allow")))
             assert listed == _todays_list(engine, owner, allowed)

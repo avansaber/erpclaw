@@ -529,10 +529,11 @@ def _row_label(row: CountObservation) -> str:
 
 
 def _record_quantities(sh: Shown, books: Decimal, counted: Decimal, difference: Decimal) -> None:
-    """The counted line's three figures: the books, the count and the signed difference."""
-    sh.quantity(books)
-    sh.quantity(counted)
-    sh.quantity(difference)
+    """The counted line's three figures: the books, the count and the signed difference, each as the line shows it
+    (a whole difference between two counts with places reads "-1", never "-1.000")."""
+    sh.quantity(_quantity_text(books))
+    sh.quantity(_quantity_text(counted))
+    sh.quantity(_quantity_text(difference))
 
 
 def _cost_words(row: CountObservation, currency: str, sh: Shown) -> str:

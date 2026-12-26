@@ -137,6 +137,7 @@ def test_the_trusted_path_cannot_be_reached_through_a_service():
         "stock.lots_on_hand", "stock.serials_on_hand",
         "stock.consume", "stock.preview_consume", "stock.receive_at_value", "stock.preview_receive_at_value",
         "stock.reverse_consumed", "stock.preview_reverse_consumed",
+        "stock.voucher_serials", "stock.serial_status",
     }
     for name, sv in services.items():
         fields = set(sv.input_model.model_fields)

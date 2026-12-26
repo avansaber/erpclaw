@@ -34,7 +34,7 @@ LIST = "list_policy_limits"
 
 # The words of a policy post: in the posted answer's text and in the stored outcome. The stored card keeps its own
 # footer.
-POSTED_WORDS = "Posted within the owner's limit. Rechecked before saving."
+POSTED_WORDS = "Posted within the owner's limit, without a card. Rechecked before saving."
 # The mark on the commit's audit row, as its own field of the row's detail.
 AUDIT_FIELD = "policy_post"
 AUDIT_MARK = "posted within the owner's limit"

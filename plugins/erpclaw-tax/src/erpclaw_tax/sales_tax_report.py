@@ -75,13 +75,20 @@ def build(ctx: Ctx, inp) -> Result:
     total_end = sum((p.at_end for p in per), zero)
     sh = Shown(ctx.currency)
     figures: list[str] = []
-    head_total = sh.amount(total, "total", "owed for the period")
-    figures.append(head_total)
+    # What is owed at the end comes first, then how far it moved in the period: the two figures stand in the
+    # list of amounts in the order of the text.
     head_end = sh.amount(total_end, "total", "owed at the end")
     figures.append(head_end)
+    if total >= 0:
+        head_total = sh.amount(total, "total", "owed for the period")
+        moved = f"{head_total} more than at the start of the period"
+    else:
+        # the figure has no sign in the text, so none in the list of amounts; the data keeps the signed total
+        head_total = sh.amount(-total, "total", "less than at the start of the period")
+        moved = f"{head_total} less than at the start of the period"
+    figures.append(head_total)
     lines = [f"Sales tax {period.phrase}, {period.start:%d %b %Y} to {period.end:%d %b %Y}, "
-             f"accrual: {head_total} owed for the period; "
-             f"{head_end} owed at {period.end:%d %b %Y}."]
+             f"accrual: {head_end} owed at {period.end:%d %b %Y}, {moved}."]
     rows = []
     for p in per:
         shown = []

@@ -6,6 +6,7 @@ draft, and a deposit that is held lets its quote convert after the validity date
 """
 from __future__ import annotations
 
+from erpclaw_core import models as m
 from deposit_books import books  # noqa: F401 - the fixture
 from deposit_books import (D, QUOTE, TODAY, act, balance, convert, deposit, deposit_rows, estimate, invoice,
                            invoice_lines, pay, play, quote, refused, rows)
@@ -55,20 +56,42 @@ def test_deposits_stay_below_the_quote_total(books, monkeypatch):
     assert estimate(eng)["status"] == "open"
 
 
-# 11. the deposit account is asked for when left out, and only a liability with no role is taken
+# 11. the account of customer deposits is the default when left out, and the card names it; with none, the
+# account is asked for. Only a liability with no role is taken
 def test_the_deposit_account_is_a_liability(books, monkeypatch):
     eng, owner = books
     quote(eng, owner, monkeypatch)
+    card = act(eng, owner, "request_deposit", {"estimate": QUOTE, "percent": "20"}, TODAY, monkeypatch)
+    assert ("Account", "2160 Customer Deposits") in rows(card), card
+    assert [f["field"] for f in card["filled_in"] if f["why"] == "default_account"] == ["account"], card
+    with eng.begin() as conn:  # no account of customer deposits: the accounts are the choices
+        conn.execute(m.account.update().where(m.account.c.number == "2160").values(name="Other Holding"))
     no = refused(eng, owner, "request_deposit", {"estimate": QUOTE, "percent": "20"}, TODAY, monkeypatch)
     assert no["code"] == "deposit_account_needed", no
     choices = [choice["label"] for choice in no["choices"]]
-    assert "2160 Customer Deposits" in choices, no
+    assert "2160 Other Holding" in choices, no
     assert "2100 Accounts Payable" not in choices, no  # a liability with a role holds no deposit
 
     no = refused(eng, owner, "request_deposit",
                  {"estimate": QUOTE, "percent": "20", "account": "4100"}, TODAY, monkeypatch)
     assert no["code"] == "account_not_liability", no
     assert no["text"] == "4100 Sales is not a usable liability account.", no
+    assert deposit_rows(eng) == []
+
+
+# 11b. one usable liability account that is not the account of customer deposits is not taken for the money: the
+# deposit asks, as on books with the short chart whose only such account is an asset receipt clearing account
+def test_one_other_liability_account_is_not_a_default(books, monkeypatch):
+    eng, owner = books
+    quote(eng, owner, monkeypatch)
+    with eng.begin() as conn:
+        conn.execute(m.account.update().where(m.account.c.number == "2160").values(name="Other Holding"))
+        conn.execute(m.account.update().where(
+            m.account.c.root_type == "liability", m.account.c.is_group.is_(False),
+            m.account.c.account_type.is_(None), m.account.c.number != "2160").values(frozen=True))
+    no = refused(eng, owner, "request_deposit", {"estimate": QUOTE, "percent": "20"}, TODAY, monkeypatch)
+    assert no["code"] == "deposit_account_needed", no
+    assert [choice["label"] for choice in no["choices"]] == ["2160 Other Holding"], no
     assert deposit_rows(eng) == []
 
 

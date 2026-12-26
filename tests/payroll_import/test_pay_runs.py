@@ -501,7 +501,7 @@ def test_an_account_with_both_sides_posts_both(engine):
     card = _import(b, engine, file=None, code_column=None, debit_column=None, credit_column=None,
                    lines=typed)
     text = " ".join(t for _label, t in card.card["lines"])
-    assert "debit 5000.00, credit 50.00" in text
+    assert "debit 5,000.00, credit 50.00" in text
     made = approvals.approve(b.engine, card.approval_id, card.digest)
     assert made.status == "committed", made.text
     assert made.data["total"] == "5000.00"

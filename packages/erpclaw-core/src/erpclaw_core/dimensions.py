@@ -131,3 +131,122 @@ def names_of(ctx: Ctx, set_ids) -> dict[str, dict[str, str]]:
             m.dimension_value.c.id.in_(sorted(want)))).all())
     return {sid: {kind: names[vid] for kind, vid in json.loads(content).items()}
             for sid, content in contents.items()}
+
+
+# --- a name that is a tag, and a line without its tag ---------------------------------------------------------------
+
+#: The postings whose lines a person tags on a card: invoices, bills, expenses and journals. A tag that the program
+#: puts on postings of its own (the asset of a depreciation) is not a tag that the books ask for.
+TAGGED_BY_PERSON = ("sales_invoice", "supplier_bill", "supplier_expense", "journal")
+#: The documents whose last posting of the same party the card compares with, and their word.
+LAST_DOCUMENT = {"sales_invoice": "invoice", "supplier_bill": "bill"}
+#: Where a preview leaves the sentence for the answer after the Yes; the approval adds it to that answer.
+AFTER_YES = "said_after_yes"
+
+
+def any_kind(ctx: Ctx) -> bool:
+    """Whether the company has a tag kind."""
+    return ctx.conn.execute(select(m.dimension_type.c.id).where(
+        m.dimension_type.c.company_id == ctx.company_id).limit(1)).first() is not None
+
+
+def named_tags(ctx: Ctx, said: str) -> list[tuple[str, str]]:
+    """The live tag values whose names hold every sent word, by the strict match of a landing: (value, kind), A to Z."""
+    from .masters import _holds
+
+    dv, dt = m.dimension_value, m.dimension_type
+    rows = ctx.conn.execute(select(dv.c.name, dt.c.name).join(dt, (dt.c.id == dv.c.type_id) & (
+        dt.c.company_id == ctx.company_id)).where(dv.c.company_id == ctx.company_id, dv.c.frozen.is_(False))).all()
+    return sorted((value, kind) for value, kind in rows if _holds(said, value, False))
+
+
+def not_a_master(ctx: Ctx, said: str, what: str) -> str | None:
+    """The sentence for a customer, supplier or item name that the books do not hold, when one or two live tag
+    values hold the name: they are tags, and the list by tag shows their lines. None otherwise."""
+    from .core_contracts import say
+
+    hits = named_tags(ctx, said)
+    if len(hits) == 1:
+        [(value, kind)] = hits
+        return say("tag_not_master", tag=value, kind=kind, article="an" if what == "item" else "a", what=what)
+    if len(hits) == 2:
+        return say("tags_not_master", tags=" and ".join(f"{value} ({kind})" for value, kind in hits),
+                   plural=f"{what}s")
+    return None
+
+
+def kinds_in_use(ctx: Ctx) -> list[str]:
+    """The tag kinds that stand on a line of an invoice, a bill, an expense or a journal, A to Z."""
+    le, p, ds = m.ledger_entry, m.posting, m.dimension_set
+    used = (select(le.c.dimension_set_id).join(p, (p.c.id == le.c.posting_id) & (p.c.company_id == ctx.company_id))
+            .where(le.c.company_id == ctx.company_id, le.c.dimension_set_id.is_not(None),
+                   p.c.voucher_type.in_(TAGGED_BY_PERSON)))
+    contents = ctx.conn.execute(select(ds.c.content).where(ds.c.company_id == ctx.company_id,
+                                                           ds.c.id.in_(used))).scalars()
+    return sorted({kind for content in contents for kind in json.loads(content)})
+
+
+def _last_tags(ctx: Ctx, voucher_type: str, party_id: str) -> dict[str, list[str]]:
+    """The tags on the lines of the last posted document of this type for the party, kind to its values in line
+    order; a document that was reversed does not count."""
+    le, p = m.ledger_entry, m.posting
+    reversed_ids = select(p.c.reverses_posting_id).where(p.c.company_id == ctx.company_id,
+                                                         p.c.reverses_posting_id.is_not(None))
+    of_party = select(le.c.posting_id).where(le.c.company_id == ctx.company_id, le.c.party_id == party_id)
+    last = ctx.conn.execute(select(p.c.id).where(
+        p.c.company_id == ctx.company_id, p.c.voucher_type == voucher_type, p.c.reverses_posting_id.is_(None),
+        p.c.id.in_(of_party), p.c.id.not_in(reversed_ids)).order_by(
+        p.c.posting_date.desc(), p.c.seq.desc()).limit(1)).scalar_one_or_none()
+    if last is None:
+        return {}
+    set_ids = list(ctx.conn.execute(select(le.c.dimension_set_id).where(
+        le.c.company_id == ctx.company_id, le.c.posting_id == last, le.c.dimension_set_id.is_not(None))
+        .order_by(le.c.line_no)).scalars())
+    named = names_of(ctx, set_ids)
+    out: dict[str, list[str]] = {}
+    for sid in set_ids:
+        for kind, value in named.get(sid, {}).items():
+            if value not in out.setdefault(kind, []):
+                out[kind].append(value)
+    return out
+
+
+def _joined(words: list[str], word: str = "") -> str:
+    """"A", "A and B", "A, B and C"; with a word, "A, no B and no C"."""
+    return words[0] if len(words) == 1 else f", {word}".join(words[:-1]) + f" and {word}" + words[-1]
+
+
+def untagged(ctx: Ctx, card, lines, *, party: dict | None = None, last: str | None = None, quiet: bool = False):
+    """The row, the sentence and the warning about a document without the tags the books use; returns the card.
+
+    `lines` are the lines of the document as (account id, tags): tags kind name to value, and an account of None
+    for a line that is income or cost by its kind (an invoice line). When the books tag lines of invoices, bills,
+    expenses or journals and no income or cost line here has a tag, the card gets the row "Tags" and the answer
+    after the Yes one sentence (`AFTER_YES`); `quiet` keeps the row back when another row of the card already
+    speaks of it, and the sentence still comes. With `party` and `last` (a voucher type of `LAST_DOCUMENT`): when the last posted document of that party
+    had a tag kind that no line here has, one warning. A row or a warning comes only when the card has room."""
+    from .contracts import card_has_room
+    from .core_contracts import say
+
+    used = kinds_in_use(ctx)
+    if not used:
+        return card
+    lines = [(account, dict(tags or {})) for account, tags in lines]
+    ids = sorted({account for account, _ in lines if account is not None})
+    roots = dict(ctx.conn.execute(select(m.account.c.id, m.account.c.root_type).where(
+        m.account.c.company_id == ctx.company_id, m.account.c.id.in_(ids))).all()) if ids else {}
+    counted = [tags for account, tags in lines if account is None or roots.get(account) in ("income", "expense")]
+    if counted and not any(counted):
+        if not quiet and card_has_room(card.as_dict(), 1):
+            card.lines.append(("Tags", say("untagged_row", kinds=_joined(used))))
+        ctx.extra[AFTER_YES] = say("untagged_after", missing=_joined([f"{k} tag" for k in used], "no "))
+    if party is not None and last is not None:
+        had = _last_tags(ctx, last, party["id"])
+        present = {kind for _, tags in lines for kind in tags}
+        gone = [kind for kind in sorted(had) if kind not in present]
+        if gone and card_has_room(card.as_dict(), 0):
+            card.warnings.append(say(
+                "untagged_last", document=LAST_DOCUMENT[last], party=party["name"],
+                tags=", ".join(f"{kind}: {_joined(had[kind])}" for kind in gone),
+                missing=_joined([f"{kind} tag" for kind in gone], "no ")))
+    return card

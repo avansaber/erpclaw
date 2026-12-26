@@ -176,6 +176,10 @@ def _label(a: dict) -> str:
     return f"{a['number']} {a['name']}"
 
 
+#: The name this engine proposes for the account that holds deposits (also in the words of a refusal below).
+DEPOSITS_NAME = "Customer Deposits"
+
+
 def deposit_account(ctx: Ctx, said: str | None) -> dict:
     """The liability account the deposit is held in: a live leaf (not a group, not frozen) of root liability with
     no role, found by number or name. Left out, it is asked for, with those accounts as choices."""
@@ -188,8 +192,13 @@ def deposit_account(ctx: Ctx, said: str | None) -> dict:
     labels = [_label(a) for a in eligible]
     choices = [{"label": lb, "ref": {"account": a["number"]}} for lb, a in zip(labels, eligible)]
     if not said or not said.strip():
+        # No account was named: the account of the name that this engine itself proposes for deposits is a
+        # default that the card shows. Any other single liability account is not taken for money: it is asked.
+        named = [a for a in eligible if normalise_name(a["name"]) == normalise_name(DEPOSITS_NAME)]
+        if len(named) == 1:
+            return {**named[0], "default_why": "default_account"}
         listed = f" The liability accounts are: {', '.join(labels)}." if labels else (
-            " There is none yet: add one under liabilities first, e.g. Customer Deposits.")
+            " There is none yet: add one under liabilities first, e.g. " + DEPOSITS_NAME + ".")
         raise Refusal("Which liability account holds the deposit?" + listed, "deposit_account_needed",
                       options=labels, field="account", choices=choices)
     hit = [a for a in rows if a["number"] == said.strip() or normalise_name(a["name"]) == normalise_name(said)
@@ -312,6 +321,10 @@ def preview_deposit(ctx: Ctx, inp: RequestDeposit) -> Preview:
         sh.warning(NO_TAX_ON_DEPOSIT)  # the books charge a tax and this deposit names none
     sh.line("Total", _money(sh, plan.total))
     sh.line("Account", _label(plan.account))
+    if plan.account.get("default_why"):
+        sh.filled("account", plan.account["number"], plan.account["default_why"],
+                  f"{_label(plan.account)}: you did not send account, so the deposit goes to "
+                  "the account of customer deposits.")
     due = s.invoice_due_date(cust, ctx.today)
     sh.line("Due", f"{due:%d %b %Y}")
     sh.line("Quote stays open", STAYS_OPEN.format(estimate=quote["number"]))

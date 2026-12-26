@@ -110,7 +110,7 @@ def test_card_of_a_call_that_cannot_show_it_lives_the_waiting_life(engine, monke
         async with Client(built.mcp_server, mode="legacy") as client:
             posted = tool_payload(await client.call_tool("create_invoice", other, meta=meta("s-life-limit")))
         assert posted["kind"] == "posted", posted
-        assert "Posted within the owner's limit. Rechecked before saving." in posted["text"], posted
+        assert "Posted within the owner's limit, without a card. Rechecked before saving." in posted["text"], posted
         assert approval_status_of(engine, posted["card_id"]) == "consumed"
 
     asyncio.run(scenario())

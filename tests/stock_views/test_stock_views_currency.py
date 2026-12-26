@@ -31,6 +31,7 @@ def test_list_stock_money_at_scale(cid, engine):
             [{"item": "Copper Wire", "quantity": "12.5", "rate": rate}], DAY, warehouse="Main Warehouse")
     out = read_list_stock(engine, cid)
     value = "50" if currency == "JPY" else "53.125"
+    cost = "4" if currency == "JPY" else "4.250"
     assert out.data == {"count": 1, "page": 1}
     assert amount_rows(out.amounts) == [
         ("on_hand", "Copper Wire @ Main Warehouse", "12.5"),
@@ -38,10 +39,11 @@ def test_list_stock_money_at_scale(cid, engine):
         ("available", "Copper Wire @ Main Warehouse", "12.5"),
         ("value", "Copper Wire @ Main Warehouse", value),
         ("on_hand", "TOTAL", "12.5"),
-        ("value", "TOTAL", value)]
+        ("value", "TOTAL", value),
+        ("average_cost", "TOTAL", cost)]
     assert out.text.splitlines() == [
         f"Copper Wire @ Main Warehouse: 12.5 each on hand, 0 reserved, 12.5 available, {value} {currency}",
-        f"TOTAL: 12.5 each on hand, {value} {currency}"]
+        f"TOTAL: 12.5 each on hand, {value} {currency}. Cost of one on average: {cost}"]
     assert figures_in_order(out.text, out.amounts, currency)
 
 

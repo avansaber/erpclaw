@@ -534,3 +534,31 @@ def test_the_tables_of_the_answer_are_there_on_old_books(engine):
         assert {c["name"] for c in inspect(conn).get_columns("earlier_books_item")} == {
             "id", "company_id", "answer_id", "kind", "item_id", "currency", "tax", "left_out"}
         assert conn.execute(text("SELECT count(*) FROM earlier_books")).scalar_one() == 0
+
+
+CHANGE_WARNING = "Cash reports of all days since 1 Jan 2025 change."
+
+
+def test_a_no_with_no_answer_before_it_changes_no_report_and_warns_of_none(books):
+    """"No" is what the reports do without an answer, so no figure changes and the card says nothing of it."""
+    _file_move(books)
+    card = _signed(books, earlier_books="no")
+    assert CHANGE_WARNING not in card["warnings"]
+    assert ("Earlier books", "not on the cash basis") in _rows(card)
+
+
+def test_a_no_after_a_yes_changes_the_reports_and_still_warns(books):
+    eng, owner, _ = books
+    _file_move(books)
+    _answer(books, "yes", **YES)
+    card = door.act(eng, "set_earlier_books", {"earlier_books": "no"}, owner)
+    assert card["kind"] == "card", card
+    assert CHANGE_WARNING in card["warnings"]
+
+
+def test_a_yes_with_no_answer_before_it_still_warns(books):
+    eng, owner, _ = books
+    _file_move(books)
+    card = door.act(eng, "set_earlier_books", {"earlier_books": "yes", **YES}, owner)
+    assert card["kind"] == "card", card
+    assert CHANGE_WARNING in card["warnings"]

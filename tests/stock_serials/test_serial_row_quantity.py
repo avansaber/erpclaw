@@ -131,3 +131,10 @@ def test_a_customer_return_of_a_serial_unit_proposes_its_card(pumps):
     assert row["value"] == "1 each, serial SN-010"
     assert row["amounts"] == ["1"]
     assert _approve(eng, owner, card)["data"]["number"]
+
+
+def test_the_answer_of_a_delivery_names_the_serial_numbers(pumps):
+    eng, owner = pumps
+    answer = _approve(eng, owner, _delivery_card(eng, owner, "SN-004"))
+    assert answer["text"].endswith(" Serial numbers: SN-004.")
+    assert answer["data"]["serials"] == ["SN-004"]

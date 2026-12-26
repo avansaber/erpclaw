@@ -35,6 +35,7 @@ from . import tax_words
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_words as uw
 
 
 # The runtime role updates the order row's revision, date, total, discount and
@@ -226,9 +227,11 @@ def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
     plan = _resolve_change(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Order", f"{plan.order['number']} for {customer_label(ctx, plan.customer)}")
+    book_units = uw.books_units(ctx, [p.item for p in plan.priced])
     for k, p in enumerate(plan.priced):
-        sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = "
-                        f"{sh.amount(p.amount)}")
+        sh.line("Item", uw.with_unit_words(
+            ctx, sh, f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}",
+            p.item, p.quantity, book_units))
         # a new line its list prices names the list; a kept line names none
         price_lists.card_list_filled(sh, k, p.price_list, plan.customer["name"])
     # A kept line whose quantity moves shows old → new. A kept line keeps its order rate, so its rate never moves.

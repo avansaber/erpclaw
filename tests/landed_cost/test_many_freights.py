@@ -48,11 +48,10 @@ def test_two_freights_on_one_delivery_and_the_small_undo_of_the_second(engine, m
     assert head_of(engine, cid, "Widget", "Main Warehouse") == ("10", "35.00")
     invoice = sell(engine, cid, "Widget", "3", "9.00")[1].data["number"]
 
-    refused = _refused(engine, cid, {"landed_cost": "LC-2026-00003"}, "reverse_landed_cost")
+    card = propose(engine, cid, {"landed_cost": "LC-2026-00003"}, "reverse_landed_cost")
 
-    assert refused.code == "landed_cost_stock_moved"
-    assert str(refused) == (f"LC-2026-00003 can only be undone while its goods are still there. {invoice} took 3 "
-                            f"of them after it. Cancel {invoice} first.")
+    assert dict(card.card["lines"])["Back to freight"] == (
+        "5.00 USD: 3.50 from Main Warehouse, 1.50 from cost of goods")  # 3 of the 10 left with the sale
     play(engine, cid, {"invoice": invoice}, "cancel_invoice")
     _undo(engine, cid, "LC-2026-00003")
     _undo(engine, cid, "LC-2026-00001")

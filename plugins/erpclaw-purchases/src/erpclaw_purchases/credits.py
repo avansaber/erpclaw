@@ -45,7 +45,7 @@ from erpclaw_core.numbering import next_number
 from erpclaw_core.payable_tables import supplier_payable
 from erpclaw_core.plugins import call_service, is_enabled
 
-from . import bill_goods, line_balance, submit
+from . import bill_goods, bill_lines, line_balance, submit
 from . import order_tables as ot
 from . import tables as t
 
@@ -396,7 +396,12 @@ def _numbered(lines: list[dict]) -> list[tuple[int, dict]]:
     return [(ln["line_no"] or n, ln) for n, ln in enumerate(lines, 1)]
 
 
-def _no_item(bill: dict, number: int) -> Refusal:
+def _no_item(ctx: Ctx, bill: dict, number: int) -> Refusal:
+    receipt = bill_lines.taken_receipt(ctx, bill)
+    if receipt is not None:
+        named = f"goods receipt {receipt}" if receipt else "a goods receipt"
+        return Refusal(f"{bill['number']} took over {named}; its lines hold the goods of that delivery, so they "
+                       "cannot be credited in ERPClaw yet.", "credit_line_no_item")
     return Refusal(f"Line {number} of {bill['number']} is an account line with no item, so it cannot be credited "
                    "in ERPClaw yet.", "credit_line_no_item")
 
@@ -411,7 +416,7 @@ def _pick_line(ctx: Ctx, bill: dict, numbered: list[tuple[int, dict]], inp: Cred
                           field=f"lines.{n}.bill_line")
         number, line = hit[0]
         if line["item_id"] is None:
-            raise _no_item(bill, number)
+            raise _no_item(ctx, bill, number)
         if inp.item is not None:
             item = masters.find_item(ctx, inp.item)
             if item["id"] != line["item_id"]:
@@ -419,7 +424,7 @@ def _pick_line(ctx: Ctx, bill: dict, numbered: list[tuple[int, dict]], inp: Cred
                               field=f"lines.{n}.bill_line")
         return number, line
     if all(ln["item_id"] is None for _, ln in numbered):
-        raise _no_item(bill, numbered[0][0])
+        raise _no_item(ctx, bill, numbered[0][0])
     assert inp.item is not None
     item = masters.find_item(ctx, inp.item)
     on = [(no, ln) for no, ln in numbered if ln["item_id"] == item["id"]]

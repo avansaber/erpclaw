@@ -141,6 +141,12 @@ class Card:
     answered_by: str | None = None
     answered_by_id: str | None = None
     version: int = 1
+    # The model heard that this card waits (its call answered ``card_waits``), and whether the card's answer has
+    # been told to the model since: the next answer of a tool in the same conversation tells it, one time.
+    waits_heard: bool = False
+    answer_told: bool = False
+    # An answer of a tool carries this card's line and waits for its reply check: no other answer takes the line.
+    answer_telling: bool = False
     event: asyncio.Event = field(default_factory=asyncio.Event)
     # Serializes the answer door-calls for this card (page yes/no/change, the
     # expiry decline, the chat-side decline, the stop clean-up): the check, the
@@ -252,8 +258,18 @@ class CardStore:
 # Never a card id, never a digest, never a page token. The link appears only
 # in the one "the chat side cannot show a link" result.
 
-def posted_result(action: str, text: str | None, data: dict | None) -> dict:
-    return {"kind": "posted", "action": action, "text": text, "data": data}
+def posted_result(action: str, text: str | None, data: dict | None, *, approved_by: str | None = None,
+                  warnings: list | None = None) -> dict:
+    """The posted answer. A person's Yes says who approved the card, and the answer carries the warnings that the
+    card showed, so the model can tell the person what was shown."""
+    if approved_by and text:
+        text = f"{text} {approved_by} approved the card."
+    out = {"kind": "posted", "action": action, "text": text, "data": data}
+    if approved_by:
+        out["approved_by"] = approved_by
+    if warnings:
+        out["warnings"] = [str(line) for line in warnings]
+    return out
 
 
 def declined_result(action: str, text: str | None) -> dict:
@@ -358,6 +374,79 @@ def status_card_line(row: dict, *, now: datetime, waits_for: str | None = None,
     return line
 
 
+#: The first words of the line that tells the answer of a card that the model heard waiting, by the card's
+#: state. A card that ran out of time or was replaced got no answer of a person, and is not told.
+MEANWHILE_WORDS = {POSTED: "Approved meanwhile", DECLINED: "Declined meanwhile",
+                   CHANGE_ASKED: "Change asked meanwhile", REFUSED: "Not saved meanwhile"}
+REFUSED_MEANWHILE = "The approval was refused. Nothing was saved."
+
+
+def note_told(card: Card, payload: object) -> None:
+    """What one answer of a tool told the model of its own card: that it waits, or its answer."""
+    with _LOCK:
+        if isinstance(payload, dict) and payload.get("kind") == "card_waits":
+            card.waits_heard = True
+        elif card.state != WAITS:
+            card.answer_told = True
+
+
+def meanwhile_line(card: Card) -> str:
+    """One line for a card that got its answer after its call said that it waits: the answer's own text. A card
+    that did not post is named by its title and by the party and total rows of the card, as the status list
+    names it: the text of a decline names no card."""
+    words = MEANWHILE_WORDS[card.state]
+    outcome = card.outcome if isinstance(card.outcome, dict) else {}
+    text = outcome.get("text") if isinstance(outcome.get("text"), str) else ""
+    title = card.card.get("title") if isinstance(card.card.get("title"), str) else ""
+    title = (title or card.action.replace("_", " ")).strip().rstrip(".")
+    rows = card.card.get("rows")
+    about = card_about({"lines": [[row.get("label"), row.get("value")] for row in rows
+                                  if isinstance(row, dict)] if isinstance(rows, list) else []})
+    if about:
+        title = f"{title} ({about})"
+    if card.state == POSTED:
+        return f"{words}: {text.strip() or title + '.'}"
+    if card.state == CHANGE_ASKED:
+        return f"{words}: {title}. Nothing was saved. The note: {card.note or ''}".rstrip()
+    if card.state == REFUSED:
+        # The engine's refusal speaks to the person who answered (their grants, their page), and this line goes
+        # to the person who made the card: fixed words.
+        return f"{words}: {title}. {REFUSED_MEANWHILE}"
+    return f"{words}: {title}. {text.strip()}".rstrip()
+
+
+def answered_meanwhile(store: CardStore, conversation_id: str | None, preparer_id: object,
+                       now: datetime, limit: int = 10) -> list[tuple[Card, str]]:
+    """The cards, with their lines, of this person in this conversation that the model heard waiting and that got
+    their answer since, the first answered first, at most ``limit``. A card is held here for the one answer that
+    carries its line; ``settle_told`` marks it told when that answer passed the reply check, or frees it for the
+    next answer. The same match as ``recent_for``: a card of another person or of another conversation is never
+    told."""
+    with _LOCK:
+        store.sweep(now)
+        if preparer_id is None or preparer_id is ANY_PERSON:
+            return []
+        found = [card for card in store._cards.values()
+                 if card.conversation_id == conversation_id and card.preparer.get("id") == preparer_id
+                 and card.waits_heard and not card.answer_told and not card.answer_telling
+                 and card.state in MEANWHILE_WORDS]
+        found.sort(key=lambda card: (card.answered_at or now, card.seq))
+        held = []
+        for card in found[:limit]:
+            card.answer_telling = True
+            held.append((card, meanwhile_line(card)))
+        return held
+
+
+def settle_told(held: list[Card], told: bool) -> None:
+    """The end of the answer that carried the lines of ``held``: told when it passed the reply check."""
+    with _LOCK:
+        for card in held:
+            card.answer_telling = False
+            if told:
+                card.answer_told = True
+
+
 def nothing_fits_result(action: str, actions: list[str]) -> dict:
     return {"kind": "nothing_fits", "action": action,
             "text": f"ERPClaw has no action called {action}. Nothing was changed.",
@@ -438,7 +527,9 @@ def _apply_door_answer(card: Card, result: dict | None, *, note: str | None,
         card.state = POSTED
         card.posted = result
         card.answered_at = now
-        card.outcome = posted_result(action, result.get("text"), result.get("data"))
+        card.outcome = posted_result(action, result.get("text"), result.get("data"),
+                                     approved_by=result.get("approved_by"),
+                                     warnings=(card.card or {}).get("warnings"))
         card.event.set()
     elif kind == "declined":
         card.answered_at = now

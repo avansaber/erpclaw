@@ -128,7 +128,7 @@ def test_a_routine_sale_posts_within_the_owner_limit(engine):
     c = Counter(engine).start()
     c.play("set_policy_limit", amount="50.00")
     out = c.sale(lines=[dict(item="Gift Wrap", quantity="15")])
-    assert out["kind"] == "posted" and "Posted within the owner's limit. Rechecked before saving." in out["text"]
+    assert out["kind"] == "posted" and "Posted within the owner's limit, without a card. Rechecked before saving." in out["text"]
     assert c.sale(lines=[dict(item="Gift Wrap", quantity="30")], cash_tendered="65")["kind"] == "card"
 
 

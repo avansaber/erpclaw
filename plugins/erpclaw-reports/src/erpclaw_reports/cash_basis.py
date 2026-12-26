@@ -93,6 +93,7 @@ CASH_RULES: dict[str, str] = {
     **_both("supplier_credit", NOTHING),
     **_both("supplier_expense", DATED),  # paid from a bank account on its date
     **_both("stock_landed_cost", SHARE),  # follows the payment of the bill it names
+    **_both("stock_landed_cost_moved", DATED),  # stock against cost of goods in a freight undo, on its own day
     **_both("stock_receipt", DATED),
     **_both("stock_opening", DATED),
     **_both("stock_count", DATED),

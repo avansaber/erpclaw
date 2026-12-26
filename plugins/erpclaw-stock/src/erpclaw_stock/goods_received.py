@@ -24,7 +24,7 @@ from pydantic import BeforeValidator, Field
 from sqlalchemy import column, select, table
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
-from erpclaw_core import dialect, integration, ledger, masters, models as m, payables, units
+from erpclaw_core import dialect, dimensions, integration, ledger, masters, models as m, payables, units
 from erpclaw_core.common import Ctx, Refusal, new_id, now
 from erpclaw_core.contracts import Amount, ApprovalNeeds, Input as ContractInput, Preview, Result, Shown, WriteContract
 from erpclaw_core.core_contracts import say
@@ -952,7 +952,9 @@ def _request(ctx: Ctx, inp: GoodsReceivedInput) -> GoodsReceived:
         supplier = masters.find_supplier(ctx, inp.supplier)
     except Refusal as refusal:
         if refusal.code == "supplier_unknown" and not refusal.options:
-            raise Refusal(say("supplier_missing_for_payment", name=inp.supplier), "supplier_unknown") from None
+            text = say("supplier_missing_for_payment", name=inp.supplier)
+            tag = dimensions.not_a_master(ctx, inp.supplier, "supplier")
+            raise Refusal(f"{text} {tag}" if tag else text, "supplier_unknown") from None
         raise
     warehouse = masters.match_noted(ctx, s.warehouses(ctx), inp.warehouse, "warehouse")["id"] if inp.warehouse else None
     bank_row = payables.paying_account(ctx, inp.paid_from, field="paid_from") \

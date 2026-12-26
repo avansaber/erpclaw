@@ -152,8 +152,8 @@ def _show_plan(shown: Shown, plan: Plan) -> None:
     last = max(p["posting_date"] for p in plan.postings)
     shown.line("Postings", f"{len(plan.postings)} postings, {plan.line_count} lines")
     shown.line("Dates", f"{first.isoformat()} to {last.isoformat()}")
-    shown.line("Debits", shown.amount(plan.debit_total, "debits"))
-    shown.line("Credits", shown.amount(plan.credit_total, "credits"))
+    shown.line("Debits", shown.amount(plan.debit_total))
+    shown.line("Credits", shown.amount(plan.credit_total))
     for kind, count in sorted(plan.omitted.items()):
         shown.line("Left out", f"{count} {_omitted_words(kind)}")
     shown.line("File", plan.file_name)
@@ -310,8 +310,8 @@ def preview_again(ctx: Ctx, inp: BatchInput) -> Preview:
     shown.title("Write a journal file again")
     shown.line("Batch", batch["number"])
     shown.line("Warning", AGAIN_WARNING)
-    shown.line("Debits", shown.amount(debit, "debits"))
-    shown.line("Credits", shown.amount(credit, "credits"))
+    shown.line("Debits", shown.amount(debit))
+    shown.line("Credits", shown.amount(credit))
     shown.book("Nothing is posted.")
     return Preview(shown.card(), state_token(batch["id"], batch["export_count"], batch["digest"]))
 

@@ -1256,6 +1256,7 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                 # the card woke this wait, so the call goes on with its own
                 # action and returns that result alone. Every other answer
                 # keeps the call's end as before.
+                cards.note_told(card, None)
                 return None
             return result, card
         finally:
@@ -1321,6 +1322,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                                          owner_state)
             if stopped is not None:
                 return stopped
+            # Past the consent gate: this answer may tell the answers of earlier cards.
+            owner_state["cleared"] = True
         if name == STATUS_TOOL:
             try:
                 return ok_result(await status_payload(engine, store, conversation_id, person)), None
@@ -1370,7 +1373,29 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             if acquired:
                 lock.release()
 
-    async def call_tool(ctx, params) -> CallToolResult:
+    def tell_meanwhile(result: CallToolResult, card: Card | None, cleared: bool, person: dict,
+                       conversation_id: str | None, telling: list[Card]) -> CallToolResult:
+        """The answer of one call, with one line for each card of this person in this conversation that got its
+        answer after its own call said that it waits ("Approved meanwhile: ..."), each card one time. Only an
+        answer that passed the consent gate carries the lines; the reply check of every answer screens them, and
+        the cards put in ``telling`` are marked told only when the answer passed that check."""
+        try:
+            payload = json.loads(result.content[0].text)
+        except (IndexError, AttributeError, ValueError, RecursionError):
+            payload = None
+        if card is not None:
+            cards.note_told(card, payload)
+        if not cleared or not isinstance(payload, dict):
+            return result
+        held = cards.answered_meanwhile(store, conversation_id, person.get("id"), utcnow(), STATUS_CARDS)
+        if not held:
+            return result
+        telling.extend(one for one, _line in held)
+        payload["meanwhile"] = [line for _one, line in held]
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(payload))],
+                              is_error=result.is_error)
+
+    async def call_tool(ctx, params, telling: list[Card]) -> CallToolResult:
         name = params.name
         if name in held.held_tools():
             return held_result()
@@ -1400,20 +1425,24 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         key = call_key(person_id, own_conversation, request_id, name, arguments,
                        connection_of(ctx))
         if key is None:
-            result, _card = await run_owned_call(
+            own_state: dict = {"card": None}
+            result, card = await run_owned_call(
                 ctx, name, arguments, person, person_id, conversation_id,
-                own_conversation, {})
-            return result
+                own_conversation, own_state)
+            return tell_meanwhile(result, card, bool(own_state.get("cleared")), person,
+                                  conversation_id, telling)
         sweep_calls(utcnow())
         while True:
             entry = calls.get(key)
             if entry is not None:
                 if entry["event"].is_set():
-                    if entry["name"] != "set_up_company" or name != "set_up_company":
+                    gated = entry["name"] != "set_up_company" or name != "set_up_company"
+                    if gated:
                         stopped = await consent_gate(ctx, name, person, conversation_id, own_conversation, {})
                         if stopped is not None:
                             return stopped[0]
-                    return await replay_call(entry)
+                    return tell_meanwhile(await replay_call(entry), entry.get("card"), gated, person,
+                                          conversation_id, telling)
                 try:
                     await entry["event"].wait()
                 except asyncio.CancelledError:
@@ -1437,7 +1466,8 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
             entry["payload"] = payload
             entry["is_error"] = bool(result.is_error)
             entry["event"].set()
-            return result
+            return tell_meanwhile(result, card, bool(owner_state.get("cleared")), person,
+                                  conversation_id, telling)
         except asyncio.CancelledError:
             card = owner_state.get("card")
             if card is not None and card.outcome is not None:
@@ -1456,11 +1486,19 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
 
     async def on_call_tool(ctx, params) -> CallToolResult:
         # Screen tool-call replies, including approval outcomes, replays and the loader.
-        with credentials.checked_logs(), door.screened_by_caller():
-            result = await call_tool(ctx, params)
-        if credentials.check(_reply_values(result)):
-            return withheld_result(result)
-        return result
+        # The cards whose lines this answer carries are told only when it passes the check; a withheld answer
+        # leaves them for the next one.
+        telling: list[Card] = []
+        told = False
+        try:
+            with credentials.checked_logs(), door.screened_by_caller():
+                result = await call_tool(ctx, params, telling)
+            if credentials.check(_reply_values(result)):
+                return withheld_result(result)
+            told = True
+            return result
+        finally:
+            cards.settle_told(telling, told)
 
     async def card_path(ctx, engine, settings: Settings, store: CardStore, validity: timedelta,
                         person: dict, conversation_id: str | None, result: dict,
@@ -1485,13 +1523,18 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         read again after any answered card and after ``HANDSHAKE_KEEP``
         seconds; between those a connection gets the last text, so a burst of
         connections costs one read."""
-        stamp = cards.answers_seen()
+        try:
+            person = resolve(None)
+        except Exception:
+            person = None  # the handshake may carry no sign-in: the text then says the role in general words
+        who = (person.get("id"), person.get("grants_version")) if person else None
+        stamp = (cards.answers_seen(), who)
         if (handshake["text"] is not None and handshake["stamp"] == stamp
                 and time.monotonic() - handshake["at"] < HANDSHAKE_KEEP):
             return handshake["text"]
         try:
             with door.screened_by_caller():
-                said = text.build(engine, loader=kept is not None)
+                said = text.build(engine, loader=kept is not None, person=person)
         except Exception:
             log.exception("the handshake text could not be built")
             said = text.TOOLS + (f" {text.LOADER}" if kept is not None else "")

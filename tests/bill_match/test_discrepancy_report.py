@@ -227,3 +227,20 @@ def test_cancelled_orders_stay_off_and_filters_apply(engine):
         assert only.data["lines"][0]["order"] == first
         assert report(ctx, as_of="2026-11-01").data["as_of"] == "2026-11-01"
         assert report(ctx, as_of="2026-11-01").data["count"] == 1
+
+
+def test_two_flagged_lines_pass_the_check_of_the_contract_in_line_order(engine):
+    """The read's own answer, as the door would check it: each line's unbilled value in the text, in line order."""
+    order_number = _stock(engine, lines=[{"item": BOARD, "quantity": "10", "rate": "30.00"},
+                                         {"item": WIRE, "quantity": "4", "rate": "18.00"}])
+    with engine.begin() as conn:
+        ctx = context(conn)
+        order = _order(ctx, order_number)
+        plant_receipt(ctx, order, "PRN-2026-00001", "10")
+        plant_receipt(ctx, order, "PRN-2026-00002", "4", rate="18.00", line_no=2)
+    with engine.begin() as conn:
+        result = report(context(conn))
+    assert [ln["flags"] for ln in result.data["lines"]] == [["unbilled"], ["unbilled"]]
+    crossed = check_answer(discrepancy.GET_DISCREPANCY_REPORT, result)
+    assert [(a["of"], a["value"]) for a in crossed] == [
+        (f"{order_number} line 1", "300.00"), (f"{order_number} line 2", "72.00")]

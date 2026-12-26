@@ -52,7 +52,7 @@ from pydantic import BaseModel
 from sqlalchemy import select, update
 from sqlalchemy.engine import Connection, Engine
 
-from . import dialect, ledger, models as m, plugin_switch
+from . import dialect, dimensions, ledger, models as m, plugin_switch
 from . import principals as pr
 from .common import CellRefusal, Ctx, Refusal, audit, company_ctx, new_id, now
 from .contracts import (POLICY_CLASSES, Contract, Result, amount_dicts, check_amount_names, check_card_amounts,
@@ -1155,6 +1155,9 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                     detail = {"operation_key": key, **result.data}
                     if open_mode:
                         detail["open_mode"] = "open mode"
+                    told = ctx.extra.pop(dimensions.AFTER_YES, None)  # the card's preview left it, as it showed
+                    if told:
+                        result = replace(result, text=f"{result.text} {told}")
                     if policy_post:
                         detail[policy.AUDIT_FIELD] = policy.AUDIT_MARK
                         result = replace(result, text=f"{result.text} {policy.POSTED_WORDS}")

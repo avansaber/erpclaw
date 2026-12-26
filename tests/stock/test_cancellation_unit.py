@@ -130,6 +130,7 @@ def world(monkeypatch):
     db.tables = {
         "stock_voucher": [voucher], "stock_voucher_line": [], "stock_ledger_entry": [entry()],
         "stock_landed_cost_line": [],  # no freight names an entry here
+        "stock_landed_cost_undone": [],  # no undo of a freight took money back from an entry here
         "posting": [posting],
         "ledger_entry": [dict(id="le1",company_id="co",posting_id="posting",line_no=1,account_id="writeoff",debit=D(8),credit=D(0),party_id=None),
                          dict(id="le2",company_id="co",posting_id="posting",line_no=2,account_id="inv",debit=D(0),credit=D(8),party_id=None)],

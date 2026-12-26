@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 
 from pydantic import Field
 from sqlalchemy import select
@@ -15,11 +16,13 @@ from sqlalchemy import select
 from erpclaw_core import accounts, ledger, masters
 from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
-from erpclaw_core.contracts import Amount, Contract, Input, Result
+from erpclaw_core.contracts import Amount, Contract, Input, Result, Shown
+from erpclaw_core.dates import display_day
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.money import fmt, fmt_qty
+from erpclaw_core.units import company_units, own_units_words
 
-from . import service as s
+from . import serials, service as s
 from .lots import find_lot, lots_on_hand, normalize
 from .reservations import free_quantity, order_holds
 from .service import money_text
@@ -124,6 +127,67 @@ def _row_text(row: dict, currency: str, reserved: Decimal, available: Decimal) -
     return fmt_qty(row["on_hand"]), fmt_qty(reserved), fmt_qty(available), fmt(row["value"], currency)
 
 
+SERIALS_SHOWN = 20
+
+
+def _serial_words(ctx: Ctx, row: dict) -> str:
+    """For an item with serial numbers, the numbers on hand in the row's warehouse: the first twenty, then the count."""
+    if not serials.tracked(ctx, row["item_id"]):
+        return ""
+    held = sorted(v["number"] for v in serials.on_hand(ctx, row["item_id"], row["warehouse_id"]).values())
+    if not held:
+        return ""
+    more = f" and {len(held) - SERIALS_SHOWN} more" if len(held) > SERIALS_SHOWN else ""
+    return f"; serial numbers {', '.join(held[:SERIALS_SHOWN])}{more}"
+
+
+LOTS_SHOWN = 20
+
+
+def _lot_parts(ctx: Ctx, items: dict[str, dict], row: dict, several_items: bool) -> tuple[str, list[Amount]]:
+    """For an item with lots, the lots its row's warehouse holds. One item in the answer: up to twenty lots in the
+    order the lot service gives them, then the count of the others, then what is held with no lot. More than one
+    item: the count of lots only. The quantities come back as amounts, in the order of the text."""
+    if not items[row["item_id"]].get("lot_tracked"):
+        return "", []
+    hands = lots_on_hand(ctx, row["item_id"], row["warehouse_id"], valued=False)
+    if not hands:
+        return "", []
+    if several_items:
+        return f"; {len(hands)} lot{'' if len(hands) == 1 else 's'}", []
+    where = f"{row['item_name']} @ {row['warehouse_name']}"
+    words, amounts = [], []
+    for hand in hands[:LOTS_SHOWN]:
+        qty = fmt_qty(hand.qty)
+        day = f" (expires {display_day(hand.expiry)})" if hand.expiry is not None else ""
+        words.append(f"{hand.number} {qty}{day}")
+        amounts.append(Amount("lot_on_hand", where, qty, ctx.currency, kind=QUANTITY))
+    text = "; lots " + ", ".join(words)
+    if len(hands) > LOTS_SHOWN:
+        text += f", and {len(hands) - LOTS_SHOWN} more"
+    rest = row["on_hand"] - sum((h.qty for h in hands), ZERO)
+    if rest > 0:
+        qty = fmt_qty(rest)
+        text += f", and {qty} with no lot"
+        amounts.append(Amount("no_lot_on_hand", where, qty, ctx.currency, kind=QUANTITY))
+    return text, amounts
+
+
+def _average_cost(ctx: Ctx, value: Decimal, qty: Decimal) -> tuple[str, Amount] | None:
+    """The cost of one stock unit on average: the value over the quantity, at four places, half up. The words
+    for the figure and the figure as an amount of the answer."""
+    if qty <= 0:
+        return None
+    exact = abs(Fraction(value) / Fraction(qty)) * 10000
+    whole, rest = divmod(exact.numerator, exact.denominator)
+    if rest * 2 >= exact.denominator:
+        whole += 1
+    cost = Decimal(whole).scaleb(-4) * (-1 if value < 0 else 1)
+    sh = Shown(ctx.currency)
+    text = sh.unit_price(cost, "average_cost", "TOTAL")
+    return text, sh.amounts[0]
+
+
 def list_stock(ctx: Ctx, inp: ListStock) -> Result:
     warehouses = s.warehouses(ctx)
     by_warehouse = {w["id"]: w for w in warehouses}
@@ -144,6 +208,9 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
     if count == 0:
         return Result("No stock on hand.", {"count": 0, "page": inp.page})
     currency = ctx.currency
+    several_items = len({r["item_id"] for r in rows}) > 1
+    other_units: dict[str, str] = {}
+    all_units = company_units(ctx)
     lines, figures, amounts = [], [], []
     for row in rows[(inp.page - 1) * PAGE_SIZE:inp.page * PAGE_SIZE]:
         # A reservation names an item and a warehouse, never a lot: a lot row keeps reserved zero with
@@ -161,8 +228,13 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
             held_text = fmt_qty(ordered)
             free_text = fmt_qty(max(ZERO, free - ordered))
             orders_text = f", {held_text} due on open orders, {free_text} free after them"
-        lines.append(f"{where}: {on_hand} {row['unit']} on hand, {reserved} reserved, "
-                     f"{available} available{orders_text}, {value} {currency}")
+        lot_text, lot_amounts = _lot_parts(ctx, items, row, several_items) if inp.lot is None else ("", [])
+        if row["item_id"] not in other_units:
+            other_units[row["item_id"]] = own_units_words(ctx, items[row["item_id"]], all_units)
+        shown_where = where.replace(row["item_name"], row["item_name"] + other_units[row["item_id"]], 1)
+        lines.append(f"{shown_where}: {on_hand} {row['unit']} on hand, {reserved} reserved, "
+                     f"{available} available{orders_text}, {value} {currency}"
+                     f"{_serial_words(ctx, row) if inp.lot is None else ''}{lot_text}")
         # The figures stand in the order of the line's text: the order check reads them in that order.
         figures += [on_hand, reserved, available]
         amounts += [Amount("on_hand", where, on_hand, currency, kind=QUANTITY),
@@ -174,6 +246,8 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
                         Amount("free_after_orders", where, free_text, currency, kind=QUANTITY)]
         figures.append(value)
         amounts.append(Amount("value", where, money_text(row["value"], currency), currency))
+        amounts += lot_amounts
+        figures += [a.value for a in lot_amounts]
     if inp.page * PAGE_SIZE < count:
         lines.append(f"Page {inp.page} of {(count + PAGE_SIZE - 1) // PAGE_SIZE}; ask for page {inp.page + 1} "
                      "to see more")
@@ -183,10 +257,16 @@ def list_stock(ctx: Ctx, inp: ListStock) -> Result:
         total_qty = sum((r["on_hand"] for r in rows), ZERO)
         total_value = sum((r["value"] for r in rows), ZERO)
         shown_qty, shown_value = fmt_qty(total_qty), fmt(total_value, currency)
-        lines.append(f"TOTAL: {shown_qty} {rows[0]['unit']} on hand, {shown_value} {currency}")
+        total_line = f"TOTAL: {shown_qty} {rows[0]['unit']} on hand, {shown_value} {currency}"
         figures += [shown_qty, shown_value]
         amounts += [Amount("on_hand", "TOTAL", shown_qty, currency, kind=QUANTITY),
                     Amount("value", "TOTAL", money_text(total_value, currency), currency)]
+        cost = _average_cost(ctx, total_value, total_qty)
+        if cost is not None:
+            total_line += f". Cost of one on average: {cost[0]}"
+            figures.append(cost[0])
+            amounts.append(cost[1])
+        lines.append(total_line)
     return Result("\n".join(lines), {"count": count, "page": inp.page}, figures, amounts)
 
 
@@ -245,7 +325,8 @@ LIST_STOCK = Contract(
     "what is reserved), what open customer orders still hold, and value. Check the free quantity here "
     "before you offer stock to a customer. Filter by item text, warehouse or lot.",
     ListStock, run=list_stock,
-    amounts=("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value"))
+    amounts=("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value", "lot_on_hand",
+             "no_lot_on_hand", "average_cost"))
 
 STOCK_VS_BOOKS = Contract(
     "stock_vs_books", "stock", "read",

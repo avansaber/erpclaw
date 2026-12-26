@@ -339,3 +339,19 @@ def test_the_category_card_names_the_voided_months_of_each_asset(books, press):
     text = card_text(books, "change_asset_category", category="Machinery", name="Plant")
     assert f"Schedule of {first}: {AGAIN}" in text
     assert f"Schedule of {second}: Voids 1 planned month. Make the depreciation schedule again." in text
+
+
+def test_the_asset_tag_of_a_depreciation_asks_for_no_tag_on_other_cards(books, press):
+    """The tag that a depreciation carries is the program's own: a journal card after it gets no Tags row, until a
+    person tags a journal line."""
+    number, _ = press
+    books.play("make_depreciation_schedule", asset=number)
+    books.play("post_depreciation", through="2026-02-28")
+    lines = [{"account": "6100", "debit": "40.00"}, {"account": "1100", "credit": "40.00"}]
+    card = books.card("record_journal", lines=lines)
+    assert [row["value"] for row in card["rows"] if row["label"] == "Tags"] == []
+    assert "tag" not in books.approve(card)["text"]
+    books.play("record_journal", lines=[{**lines[0], "dimensions": {"Asset": number}}, lines[1]])
+    card = books.card("record_journal", lines=lines)
+    assert [row["value"] for row in card["rows"] if row["label"] == "Tags"] == [
+        "None. These books tag lines with Asset."]

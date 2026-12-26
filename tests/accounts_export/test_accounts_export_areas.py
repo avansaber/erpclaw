@@ -6,7 +6,7 @@ import zipfile
 import pytest
 
 from conftest import drop_everything, empty_books
-from erpclaw_core import db, door, setup
+from erpclaw_core import db, dialect, door, setup
 
 TODAY = "2026-11-15"
 
@@ -53,7 +53,11 @@ def test_areas_journal_writes_journal_only(books):
     assert read["kind"] == "read", read
     assert read["data"]["files"] == [{"name": "journal.csv", "rows": 2}]
     assert read["data"]["total_rows"] == 2
-    assert read["text"] == f"Wrote 1 file, 2 rows, to {read['data']['path']}."
+    assert read["text"].startswith("Wrote 1 file, 2 rows, to ")
+    assert read["text"].endswith(
+        str(db.data_root() / "exports" / read["data"]["path"]) + "." if dialect.is_sqlite(eng) else
+        f"{read['data']['path']}. Download it from the exports page of the books server: "
+        f"/exports/{read['data']['path']}")
     with zipfile.ZipFile(db.data_root() / "exports" / read["data"]["path"]) as zf:
         assert zf.namelist() == ["journal.csv"]
 

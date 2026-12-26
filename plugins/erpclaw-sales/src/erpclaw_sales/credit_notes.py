@@ -36,6 +36,7 @@ from . import refunds as rf
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_words as uw
 
 from .invoices import (NO_TAX_NOTICE, Number, _invoice_rows, _label, _money, _period, _stock_books)
 
@@ -182,6 +183,7 @@ def credit_card(ctx, inp, plan, *, refunding=False, money_back=None):
     paid = f"{sh.amount(plan.paid)} paid" if plan.paid else "nothing paid"
     sh.line("Invoice", f"{inv['number']}: {status}, {owed} outstanding, {paid}")
     sh.line("Customer", _label(ctx, inv["customer_id"]))
+    book_units = uw.books_units(ctx, [cl.item for cl in plan.lines])
     for cl, slot in zip(plan.lines, plan.line_taxes):
         if cl.item is None:  # by amount, back to the account it was posted to
             value = f"{cl.label} {sh.amount(cl.amount)}"
@@ -192,6 +194,8 @@ def credit_card(ctx, inp, plan, *, refunding=False, money_back=None):
             value += f" plus {item['name']} {sh.amount(item['amount'])}"
         if cl.item is None:
             value += f", back to {ss.account_words(cl.account)}."
+        else:
+            value = uw.with_unit_words(ctx, sh, value, cl.item, cl.qty, book_units)
         sh.line("Credit", value)
         for p in cl.parts:  # where each quantity goes back against, and at what cost: inside the digest
             sh.line("Back into stock", f"{fmt_qty(p.qty)} into {p.warehouse_name} against {p.against} at "

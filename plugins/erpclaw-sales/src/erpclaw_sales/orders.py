@@ -37,6 +37,7 @@ from . import tax_words
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_words as uw
 
 from .invoices import (InvoiceItem, NO_TAX_NOTICE, Number, StockLineFields, _label, _money, _period,
                        _stock_books, _stock_lines, refuse_excessive_rate)
@@ -103,8 +104,11 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
     sh.line("Customer", customer_label(ctx, cust))
     if ship is not None:
         sh.line("Ship to", ad.address_text(ship))
+    book_units = uw.books_units(ctx, [p.item for p in priced])
     for k, (p, a) in enumerate(zip(priced, avail)):
-        sh.line("Item", f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}")
+        sh.line("Item", uw.with_unit_words(
+            ctx, sh, f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}",
+            p.item, p.quantity, book_units))
         price_lists.card_list_filled(sh, k, p.price_list, cust["name"])  # a line at the standard rate names none
         if a is not None:  # the shortfall is stated before approval; the order keeps the full quantity
             gap = p.quantity - a
@@ -275,10 +279,24 @@ def _delivery_result(ctx: Ctx, delivery: dict) -> Result:
     sh = Shown(ctx.currency)
     shown = _money(sh, cost, "value", delivery["number"])
     status = order["status"].replace("_", " ")
+    numbers = _serial_numbers(ctx, delivery["id"])
+    words = f" Serial numbers: {', '.join(numbers)}." if numbers else ""
+    data = {"number": delivery["number"], "order": order["number"], "status": order["status"]}
+    if numbers:
+        data["serials"] = numbers
     return Result(f"Delivered {delivery['number']} against {order['number']} on {delivery['posting_date']:%d %b %Y}: "
-                  f"goods at a cost of {shown}; the order is now {status}.",
-                  {"number": delivery["number"], "order": order["number"], "status": order["status"]}, [shown],
-                  sh.amounts)
+                  f"goods at a cost of {shown}; the order is now {status}.{words}", data, [shown], sh.amounts)
+
+
+def _serial_numbers(ctx: Ctx, delivery_id: str) -> list[str]:
+    """The serial numbers a delivery moved, from stock; none when stock is off or the goods carry none."""
+    try:
+        return call_service(ctx, "sales", "stock.voucher_serials",
+                            {"voucher_type": "sales_delivery", "voucher_id": delivery_id})["numbers"]
+    except Refusal as refusal:
+        if refusal.code != "plugin_not_enabled":
+            raise
+        return []
 
 
 def commit_delivery(ctx: Ctx, inp: DeliverOrder, key: str) -> Result:

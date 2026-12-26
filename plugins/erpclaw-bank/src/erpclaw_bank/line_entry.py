@@ -27,7 +27,7 @@ from erpclaw_core.masters import customers, find_customer, find_supplier, suppli
 from erpclaw_core.money import fmt, to_decimal
 from erpclaw_core.payables import paying_account
 from erpclaw_core.plugins import call_service
-from erpclaw_core.previews import require_bank_or_clearing
+from erpclaw_core.previews import require_bank_or_clearing, show_budget_rows
 
 from . import outstanding as rule
 from . import repeats
@@ -224,6 +224,28 @@ def _control_refusal(dst: dict) -> Refusal:
                    "through a bill or a payment. Name another account.", "control_account")
 
 
+def _refuse_tax_account(ctx: Ctx, dest: dict, bank: dict, line: dict, absolute: Decimal) -> None:
+    """A line that pays the tax office is not an expense: the tax report counts only the payments that
+    record_tax_payment makes. With the tax app off, no account holds a tax and nothing is refused."""
+    try:
+        names = call_service(ctx, CALLER, "tax.account_taxes", {"account_id": dest["id"]})["names"]
+    except Refusal as err:
+        if err.code != "plugin_not_enabled":
+            raise
+        return
+    if not names:
+        return
+    fields = {"amount": format(absolute, "f"), "date": line["line_date"].isoformat(), "account": bank["number"]}
+    if len(names) == 1:
+        holds = f"the tax {names[0]}"
+        fields = {"tax": names[0], **fields}
+    else:
+        holds = f"the taxes {', '.join(names[:-1])} and {names[-1]}"
+    raise Refusal(f"{dest['number']} holds {holds}. Record this line with record_tax_payment, so the tax report "
+                  "counts it, then match it.", "tax_account_line", field="to_account",
+                  next_action="record_tax_payment", next_fields=fields)
+
+
 def _resolve_party_for_payment(ctx: Ctx, said: str | None, side: str,
                                proposal_party: dict | None) -> dict:
     if said is None:
@@ -323,6 +345,7 @@ def _resolve(ctx: Ctx, inp: PostLineEntry) -> LinePlan:
             err = _control_refusal(dest)
             err.data["field"] = "to_account"
             raise err
+        _refuse_tax_account(ctx, dest, account, line, absolute)
         return LinePlan(account, statement, line, kind, "out", dest, None, memo_text, filled,
                         signed, absolute, gone)
     if kind == "transfer":
@@ -443,8 +466,7 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
         sh.line("Line amount", sh.amount(plan.signed))
         sh.line("Posted", sh.amount(plan.absolute))
         if plan.kind == "expense":
-            for row in out.get("budget_rows", ()):
-                sh.line("Budget left", row)
+            show_budget_rows(sh, out.get("budget_rows", ()))
     else:
         for row in out["card_rows"]:
             for found in FIGURE_IN_WORDS.findall(row["value"]):
@@ -525,19 +547,48 @@ def _bank_books_line_no(ctx: Ctx, posting_id: str, plan: LinePlan) -> int:
     return dict(rows[0])["line_no"]
 
 
-def _result(ctx: Ctx, number: str, plan: LinePlan) -> Result:
+def _paid_words(sh: Shown, ctx: Ctx, plan: LinePlan, paid: dict | None) -> tuple[str, list[str]]:
+    """What a payment paid, for the answer: each bill or invoice with its amount, and what is still owed. The
+    figures come from the payment's own service; `paid` is None for an entry that is no payment."""
+    if not paid:
+        return "", []
+    figures: list[str] = []
+    bits = []
+    for row in paid.get("allocations") or []:
+        number = row.get("bill") or row.get("number")
+        amount = sh.amount(row.get("applied") or row.get("amount"), "applied", number)
+        bits.append(f"{number} {amount}")
+        figures.append(amount)
+    text = f" It paid {', '.join(bits)}." if bits else ""
+    if paid.get("owed_after") is not None:
+        owed = sh.amount(paid["owed_after"], "owed_after", plan.party_row["name"])
+        text += f" Still owed to {plan.party_row['name']}: {owed} {ctx.currency}."
+        figures.append(owed)
+    elif paid.get("unallocated") is not None and to_decimal(paid["unallocated"]) != 0:
+        ahead = sh.amount(paid["unallocated"], "owed_after", plan.party_row["name"])
+        text += f" {ahead} {ctx.currency} was not matched to an invoice and stands as money ahead."
+        figures.append(ahead)
+    return text, figures
+
+
+def _result(ctx: Ctx, number: str, plan: LinePlan, paid: dict | None = None) -> Result:
     sh = Shown(ctx.currency)
     shown = sh.amount(plan.absolute, "amount", number)
     text = (f"Posted {number} for line {plan.line['line_no']} of {plan.statement['name']}: "
             f"{shown} {ctx.currency}. The line is matched.")
-    return Result(text, {"number": number}, [shown], sh.amounts)
+    more, figures = _paid_words(sh, ctx, plan, paid)
+    return Result(text + more, {"number": number}, [shown, *figures], sh.amounts)
 
 
 def commit_post_line_entry(ctx: Ctx, inp: PostLineEntry, key: str) -> Result:
     plan = _resolve(ctx, inp)
-    _, make_name, arg = _service_input(ctx, plan)
+    preview_name, make_name, arg = _service_input(ctx, plan)
+    # a supplier payment's plan holds the bills it will pay and what stays owed; the make answer does not
+    paid = call_service(ctx, CALLER, preview_name, arg) if plan.kind == "payment" and plan.side != "customer" else None
     out = call_service(ctx, CALLER, make_name, arg)
     number = out["number"]
+    if plan.kind == "payment" and plan.side == "customer":
+        paid = out
     if plan.kind == "expense":
         voucher, voucher_id = "journal", number
     elif plan.kind == "transfer":
@@ -553,7 +604,7 @@ def commit_post_line_entry(ctx: Ctx, inp: PostLineEntry, key: str) -> Result:
         books_line_no=_bank_books_line_no(ctx, posting["id"], plan),
         allocated_amount=plan.signed, clearance_date=plan.line["line_date"])
     audit(ctx, NAME, "bank_statement_line", plan.line["id"], detail={"number": number})
-    return _result(ctx, number, plan)
+    return _result(ctx, number, plan, paid)
 
 
 def post_line_entry_by_key(ctx: Ctx, key: str) -> Result | None:
@@ -576,7 +627,7 @@ POST_LINE_ENTRY_CONTRACT = WriteContract(
     "Approval posts the entry and matches the line to it.",
     PostLineEntry, preview=preview_post_line_entry, commit=commit_post_line_entry,
     find_by_operation_key=post_line_entry_by_key, read_set=read_set_post_line_entry,
-    moves_money=True, policy_class="routine", amounts=("amount",))
+    moves_money=True, policy_class="routine", amounts=("amount", "applied", "owed_after"))
 
 CONTRACTS = [POST_LINE_ENTRY_CONTRACT]
 SERVICES = []
@@ -592,6 +643,7 @@ DECLARES = {
         "sales.make_customer_payment?",
         "core.preview_supplier_payment?",
         "core.make_supplier_payment?",
+        "tax.account_taxes?",
     ],
     "approval_amounts": [NAME],
 }

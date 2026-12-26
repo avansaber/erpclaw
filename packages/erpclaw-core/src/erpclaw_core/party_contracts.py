@@ -16,7 +16,7 @@ from typing import Annotated
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy import select
 
-from . import models as m
+from . import dimensions, models as m
 from .codes import ensure_unique_code, next_code, peek_code
 from .common import Ctx, Refusal, audit
 from .contracts import Amount, Contract, Input, Preview, Result, Shown, WriteContract, state_token
@@ -91,6 +91,10 @@ def _list_masters(ctx: Ctx, inp: ListMasters, what: str) -> Result:
         lines.append(say("master_add", article="an" if what[0] in "aeiou" else "a", what=what))
     elif inp.page * MASTER_PAGE_SIZE < total:
         lines.append(say("master_more", next_page=inp.page + 1, what=what))
+    if total == 0 and inp.name_filter is not None and what != "item":
+        tag = dimensions.not_a_master(ctx, inp.name_filter, what)
+        if tag:
+            lines.append(tag)
     return Result("\n".join(lines), {"count": total, "page": inp.page}, amounts=amounts)
 
 

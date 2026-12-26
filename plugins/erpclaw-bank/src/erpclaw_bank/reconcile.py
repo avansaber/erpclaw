@@ -579,6 +579,14 @@ class _Names:
         return words
 
 
+    def lines(self, first, second) -> str:
+        """Two bank lines in one breath: "Lines 5 and 9", with the file of each when it is not this statement."""
+        one, two = self.bank[first], self.bank[second]
+        if one.statement == two.statement == self.plan.statement["id"]:
+            return f"Lines {one.no} and {two.no}"
+        return f"{self.line(first, text=False)} and {self.line(second, big=False, text=False)}"
+
+
 def _after(plan: ReconcilePlan) -> dict:
     """Bank line id -> {books ref: amount}: the pairs once the card is approved."""
     out: dict = {ln.id: {x.ref: x.amount for x in ln.pairs} for ln in plan.acc.bank}
@@ -711,8 +719,10 @@ def _words(plan: ReconcilePlan, say: _Say) -> None:
         for ref, amount in pairs.items():
             left[ref] -= amount
     with say.keep():
-        for bid, rest in p.open[:CARD_CAP] if say.card else p.open:
-            _open_rows(plan, say, n, bid, rest, p.names.get(bid, {}), left)
+        shown = p.open[:CARD_CAP] if say.card else p.open
+        listed = {bid for bid, _ in shown}
+        for bid, rest in shown:
+            _open_rows(plan, say, n, bid, rest, p.names.get(bid, {}), left, p.names, listed)
         if say.card and len(p.open) > CARD_CAP:
             more = p.open[CARD_CAP:]
             say.line("Open line", f"and {len(more)} more, {say.signed(sum((a for _, a in more), Decimal(0)))}")
@@ -777,7 +787,8 @@ def _ends(plan: ReconcilePlan, say: _Say, n: _Names, p, acc) -> None:
                             "Import the file again")
 
 
-def _open_rows(plan: ReconcilePlan, say: _Say, n: _Names, bid, rest: Decimal, h: dict, left: dict) -> None:
+def _open_rows(plan: ReconcilePlan, say: _Say, n: _Names, bid, rest: Decimal, h: dict, left: dict,
+               names: dict | None = None, listed: set | None = None) -> None:
     ln = n.bank[bid]
     def head() -> str:  # its figure is recorded only for a row that shows it
         return f"{n.line(bid, text=False)} {say.signed(rest)}"
@@ -803,9 +814,19 @@ def _open_rows(plan: ReconcilePlan, say: _Say, n: _Names, bid, rest: Decimal, h:
                               f"{n.doc(ref)}, make the entry for {n.line(holder, big=False)}")
     for group in h.get("group", ()):
         said = True
-        names = [n.doc(r) for r in group]
-        listed = ", ".join(names[:-1]) + f" and {names[-1]}" if len(names) > 1 else names[0]
-        say.line("Open line", f"{head()}: {listed} add up to it. Pair them only if this is their money")
+        docs = [n.doc(r) for r in group]
+        words = ", ".join(docs[:-1]) + f" and {docs[-1]}" if len(docs) > 1 else docs[0]
+        say.line("Open line", f"{head()}: {words} add up to it. Pair them only if this is their money")
+    for ref, other, first in h.get("joint", ()):
+        said = True  # one row for the two lines: the line that comes first says it, the other says nothing,
+        # unless the first line does not hold this pair among the few that it names, or is not on the card
+        if not first:
+            kept = (names or {}).get(other, {}).get("joint", ())
+            if (ref, bid, True) in kept and (listed is None or other in listed):
+                continue
+        both = n.lines(bid, other) if first else n.lines(other, bid)
+        say.line("Open line", f"{both} add up to {n.doc(ref)}, {say.amount(abs(n.books[ref].amount))}. "
+                              "Pair both to it only if this is their money")
     if said:
         return
     for ref in h.get("part", ()):

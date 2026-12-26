@@ -163,8 +163,8 @@ def test_takeover_bill_takes_no_supplier_credit_and_changes_nothing(engine):
         out = door.act(engine, "record_supplier_credit", {"bill": bill_number, "lines": [line]}, owner)
         assert out["kind"] == "refusal", out
         assert out["code"] == "credit_line_no_item", out
-        assert out["text"] == (f"Line 1 of {bill_number} is an account line with no item, so it cannot be "
-                               "credited in ERPClaw yet."), out
+        assert out["text"] == (f"{bill_number} took over goods receipt {gr_number}; its lines hold the goods of "
+                               "that delivery, so they cannot be credited in ERPClaw yet."), out
     assert changes(before, snapshot(engine)) == {}
     assert _bill_row(engine, cid, bill_number)["status"] == "submitted"
 

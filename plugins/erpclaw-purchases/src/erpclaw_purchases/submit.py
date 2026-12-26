@@ -23,6 +23,7 @@ from erpclaw_core.dates import display_day
 from erpclaw_core.db import Runtime
 from erpclaw_core.money import fmt, quantize, to_amount, to_decimal
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_budget_rows
 
 from . import bill_goods, bills, line_balance
 from . import credits
@@ -484,8 +485,7 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
                     sh.book(f"{plan.exchange['name']} ({plan.exchange['number']}) +{sh.amount(-remainder)}")
     line_balance.show(sh, list(plan.closings), ctx.currency)
     budget = bills._budget_preview(ctx, bill["bill_date"], plan.posting)
-    for row in budget["rows"]:
-        sh.line("Budget left", row["text"])
+    show_budget_rows(sh, budget["rows"])
     sh.title("Submit a draft supplier bill")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},

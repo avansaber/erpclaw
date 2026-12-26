@@ -1,7 +1,7 @@
 """The move-in reads: the files held for the person, the header row of a held file, and the batches' status.
 
 `movein_files` lists the files this person handed in, with the day and the number of rows of each, and shows
-the first rows of the one file that is named. It reads only this person's uploads of these books, and every cell
+20 rows of the one file that is named, the first 20 or the page that is asked for. It reads only this person's uploads of these books, and every cell
 passes the key check before a row is shown.
 
 `movein_file_header` answers the header row only of a held file, never a
@@ -41,7 +41,11 @@ def _tables():
 class MoveinFiles(Input):
     file: str | None = Field(
         default=None, min_length=1, max_length=200,
-        description="One held file's name, to see its first 20 rows. Left out, the list of the files held.")
+        description="One held file's name, to see its rows, 20 on a page. Left out, the list of the files held.")
+    page: int = Field(
+        default=1, ge=1, le=100000,
+        description="Which 20 rows of the named file to see: 1 is rows 1 to 20, 2 is rows 21 to 40. "
+                    "Ignored when no file is named.")
 
 
 def _day(ctx: Ctx, stamp: datetime) -> str:
@@ -51,9 +55,9 @@ def _day(ctx: Ctx, stamp: datetime) -> str:
     return stamp.astimezone(ZoneInfo(ctx.extra.get("time_zone") or "UTC")).date().isoformat()
 
 
-def _rows_of(ctx: Ctx, row: dict) -> tuple[int | None, list[str] | None, list[list[str]], str | None]:
-    """The rows of one held file: the count, its header, the first rows, and why they are not shown. Only a CSV
-    file has rows; one that does not parse, or holds a key, shows none and says why."""
+def _rows_of(ctx: Ctx, row: dict, page: int = 1) -> tuple[int | None, list[str] | None, list[list[str]], str | None]:
+    """The rows of one held file: the count, its header, the 20 rows of the page, and why they are not shown. Only
+    a CSV file has rows; one that does not parse, or holds a key, shows none and says why."""
     if row["media_type"] != "text/csv":
         return None, None, [], "not a CSV file, so it has no rows"
     try:
@@ -62,7 +66,7 @@ def _rows_of(ctx: Ctx, row: dict) -> tuple[int | None, list[str] | None, list[li
     except Refusal as refused:
         return None, None, [], refused.message
     return (len(parsed.rows), list(parsed.header),
-            [list(entry.cells) for entry in parsed.rows[:FILE_ROWS]], None)
+            [list(entry.cells) for entry in parsed.rows[(page - 1) * FILE_ROWS:page * FILE_ROWS]], None)
 
 
 def run_movein_files(ctx: Ctx, inp: MoveinFiles) -> Result:
@@ -78,12 +82,16 @@ def run_movein_files(ctx: Ctx, inp: MoveinFiles) -> Result:
         held = [max(held, key=lambda row: (row["created_at"], row["id"]))]
     files = []
     for row in held:
-        count, header, first, why = _rows_of(ctx, row)
+        count, header, first, why = _rows_of(ctx, row, inp.page if inp.file is not None else 1)
         entry = {"name": row["name"], "day": _day(ctx, row["created_at"]), "rows": count}
         if why is not None:
             entry["note"] = why
         if inp.file is not None:
             entry.update({"header": header, "first_rows": first})
+            if count is not None:
+                start = (inp.page - 1) * FILE_ROWS + 1
+                entry.update({"page": inp.page, "from_row": start if first else None,
+                              "to_row": start + len(first) - 1 if first else None})
         files.append(entry)
     if not files:
         return Result("No files are held for you.", {"files": []})
@@ -93,19 +101,30 @@ def run_movein_files(ctx: Ctx, inp: MoveinFiles) -> Result:
         return Result("\n".join(lines), {"files": files})
     one = files[0]
     if one["rows"] is None:
-        return Result(f"{one['name']}: {one['day']}, {one['note']}.", {"files": files})
+        return Result(f"{one['name']}: {one['day']}, {one['note'].rstrip('.')}.", {"files": files})
     shown = len(one["first_rows"])
-    lines = [f"{one['name']}: {one['day']}, {one['rows']} rows. The first {shown}:",
-             ", ".join(one["header"])]
+    if inp.page == 1:
+        lines = [f"{one['name']}: {one['day']}, {one['rows']} rows. The first {shown}:"]
+    elif shown:
+        lines = [f"{one['name']}: {one['day']}, {one['rows']} rows. Rows {one['from_row']} to {one['to_row']} "
+                 f"of {one['rows']}."]
+    else:
+        lines = [f"{one['name']}: {one['day']}, {one['rows']} rows. There are no rows on page {inp.page}; "
+                 f"the file ends at row {one['rows']}."]
+    lines.append(", ".join(one["header"]))
     lines += [", ".join(cells) for cells in one["first_rows"]]
+    if inp.page == 1 and one["rows"] > shown:
+        lines.append(f"Rows 1 to {shown} of {one['rows']}. Send page 2 for the next {FILE_ROWS}.")
+    elif shown and one["to_row"] < one["rows"]:
+        lines.append(f"Send page {inp.page + 1} for the next {FILE_ROWS}.")
     return Result("\n".join(lines), {"files": files})
 
 
 MOVEIN_FILES_CONTRACT = Contract(
     "movein_files", "move_in", "read",
-    "List the files held now for this person in these books (kept for 24 hours), with the day and the number "
-    "of rows of each. Name one file to see its first 20 rows. It never shows a file of another person or "
-    "another company.",
+    "List each file held now for this person in these books (kept for 24 hours), a pay file too, with the day and "
+    "the number of rows of each. Name one file to see its first 20 rows, and send page 2, 3 and so on to see the "
+    "next 20 each: \"Rows 21 to 33 of 33.\" It never shows a file of another person or another company.",
     MoveinFiles, run=run_movein_files)
 
 

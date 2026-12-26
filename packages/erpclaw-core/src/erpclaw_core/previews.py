@@ -14,6 +14,10 @@ books already use for that.
 """
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import Field
+
 from .common import Refusal
 from .contracts import Shown, ServiceModel
 from .money import quantize, to_decimal
@@ -33,11 +37,21 @@ class PostingLine(ServiceModel):
     party: str = ""
 
 
+class CardFigure(ServiceModel):
+    """One figure that a card row shows: the exact decimal text and its kind (`quantity` for a count, the money
+    kinds for money)."""
+
+    text: str
+    kind: Literal["quantity", "amount", "unit_price"]
+
+
 class CardRow(ServiceModel):
-    """One row of a preview's card: the label the card shows and its value."""
+    """One row of a preview's card: the label the card shows, its value and the figures that the value shows, in
+    their order. A row without a figure leaves the key out."""
 
     label: str
     value: str
+    figures: list[CardFigure] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
 class PreviewBase(ServiceModel):
@@ -48,6 +62,25 @@ class PreviewBase(ServiceModel):
     lines: list[PostingLine] = []
     read_set: list[tuple[str, str]] = []
     card_rows: list[CardRow] = []
+
+
+class BudgetRow(ServiceModel):
+    """What is left of one budget after a document: the text of the row and the figures that the text shows, in
+    their order, as exact decimal text."""
+
+    text: str
+    figures: list[str] = []
+
+
+BUDGET_LABEL = "Budget left"
+
+
+def show_budget_rows(sh: Shown, rows: list[dict]) -> None:
+    """The rows "Budget left" of a card, each with the figures of its text."""
+    for row in rows:
+        for figure in row["figures"]:
+            sh.amount(figure)
+        sh.line(BUDGET_LABEL, row["text"])
 
 
 def require_bank_or_clearing(account: dict) -> None:
@@ -70,6 +103,36 @@ class TaxWord(ServiceModel):
     code: str
     text: str
     figures: list[str] = []
+
+
+def card_rows_of(card) -> list[dict]:
+    """The lines of a card as rows of a service answer: each with the figures its value shows, in their order."""
+    rows = []
+    for index, (label, value) in enumerate(card.lines):
+        figures = [{"text": a.value, "kind": a.kind} for a in card.amounts if a.where == "lines" and a.index == index]
+        rows.append(CardRow(label=label, value=value, figures=figures).model_dump())
+    return rows
+
+
+def show_card_rows(sh: Shown, rows: list[dict] | None) -> None:
+    """Each row of a service answer as a card line: its figures recorded on the line first, then its label and
+    value. No rows, no line."""
+    for row in rows or []:
+        for fig in row.get("figures") or []:
+            if fig["kind"] == "quantity":
+                sh.quantity(fig["text"])
+            elif fig["kind"] == "amount":
+                sh.amount(fig["text"])
+            elif fig["kind"] == "unit_price":
+                sh.unit_price(fig["text"])
+            else:
+                raise ValueError(f"a card row figure is quantity, amount or unit_price, not {fig['kind']!r}")
+        sh.line(row["label"], row["value"])
+
+
+def plain_rows(rows: list[dict]) -> list[dict]:
+    """Rows of a service answer as they are kept and told: the label and the value, no figures."""
+    return [{"label": row["label"], "value": row["value"]} for row in rows]
 
 
 def record_figures(sh: Shown, figures: list[str]) -> None:

@@ -31,6 +31,7 @@ class FakeBooks:
         self.billed_order = {}
         self.billed_receipt = {}
         self.cleared_receipt = {}
+        self.deliveries = []
         self.settings = {"qty_pct": D("0"), "price_pct": D("0"),
                          "needs_order": False, "needs_receipt": True}
 
@@ -137,6 +138,7 @@ def books(monkeypatch):
                         lambda ctx, order_id, item_id=None: [
                             ln for ln in fake.order_lines.values() if ln["order_id"] == order_id
                             and (item_id is None or ln["item_id"] == item_id)])
+    monkeypatch.setattr(bill_goods, "open_deliveries", lambda ctx, supplier_id: list(fake.deliveries))
     monkeypatch.setattr(bill_goods, "receipt_by_number",
                         lambda ctx, said: next(
                             (dict(receipt) for receipt in fake.receipts.values()
@@ -201,7 +203,21 @@ def test_no_open_order_is_refused_with_the_named_sentence(books):
     assert exc.value.code == "goods_line_no_order"
     assert exc.value.message == (f"{ITEM} is on no open order of Harbor Metals. "
                                  "Name the order. If the goods came with a delivery and no order, send goods_received "
-                                 "with that delivery's number, and give the bill's lines as an account and an amount.")
+                                 "with that delivery's number.")
+
+
+def test_no_open_order_names_the_one_open_delivery(books):
+    fake, ctx = books
+    fake.deliveries = [{"source_number": "GR-2026-00007", "outstanding": D("1480.50"), "currency": "USD"}]
+    with pytest.raises(Refusal) as exc:
+        bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
+    assert exc.value.code == "goods_line_no_order"
+    assert exc.value.message == (f"{ITEM} is on no open order of Harbor Metals. GR-2026-00007 brought goods, and "
+                                 "1,480.50 is still owed on it. Send goods_received GR-2026-00007.")
+    fake.deliveries.append({"source_number": "GR-2026-00009", "outstanding": D("12.00"), "currency": "USD"})
+    with pytest.raises(Refusal) as exc:
+        bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
+    assert "Name the order." in exc.value.message and "GR-2026-00007" not in exc.value.message
 
 
 def test_named_order_paths(books):

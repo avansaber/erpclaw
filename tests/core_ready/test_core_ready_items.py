@@ -121,10 +121,10 @@ def test_near_name_add_supplier_warns_and_flag_false_refuses(engine):
 
 def test_near_name_add_item_warns_and_flag_false_refuses(engine):
     with pytest.raises(Refusal) as e:
-        propose(engine, "add_item", {"name": "Copper Line", "price": "10.00", "new_item": False})
+        propose(engine, "add_item", {"name": "Copper Wire Thin", "price": "10.00", "new_item": False})
     assert e.value.code == "item_exists"
     before = snapshot(engine)
-    card = propose(engine, "add_item", {"name": "Copper Line", "price": "10.00"})
+    card = propose(engine, "add_item", {"name": "Copper Wire Thin", "price": "10.00"})
     assert card.status == "card", (card.status, card.text)
     assert any("Copper Wire is already an item" in w for w in card.card["warnings"]), card.card["warnings"]
     got = filled_map(card.card)

@@ -25,10 +25,11 @@ def test_receipt_gives_one_row_with_a_total(engine):
         ("available", "Widget @ Main Warehouse", "100"),
         ("value", "Widget @ Main Warehouse", "1200.00"),
         ("on_hand", "TOTAL", "100"),
-        ("value", "TOTAL", "1200.00")]
+        ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert out.text.splitlines() == [
         "Widget @ Main Warehouse: 100 each on hand, 0 reserved, 100 available, 1,200.00 USD",
-        "TOTAL: 100 each on hand, 1,200.00 USD"]
+        "TOTAL: 100 each on hand, 1,200.00 USD. Cost of one on average: 12.00"]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 
@@ -54,11 +55,12 @@ def test_two_warehouses_give_two_rows_in_position_order(engine):
         ("available", "Widget @ Leeds", "30"),
         ("value", "Widget @ Leeds", "360.00"),
         ("on_hand", "TOTAL", "100"),
-        ("value", "TOTAL", "1200.00")]
+        ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert out.text.splitlines() == [
         "Widget @ Main Warehouse: 70 each on hand, 0 reserved, 70 available, 840.00 USD",
         "Widget @ Leeds: 30 each on hand, 0 reserved, 30 available, 360.00 USD",
-        "TOTAL: 100 each on hand, 1,200.00 USD"]
+        "TOTAL: 100 each on hand, 1,200.00 USD. Cost of one on average: 12.00"]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 
@@ -81,7 +83,8 @@ def test_a_row_at_zero_is_left_out(engine):
         ("available", "Widget @ Main Warehouse", "100"),
         ("value", "Widget @ Main Warehouse", "1200.00"),
         ("on_hand", "TOTAL", "100"),
-        ("value", "TOTAL", "1200.00")]
+        ("value", "TOTAL", "1200.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 
@@ -130,10 +133,11 @@ def test_warehouse_filter_shows_that_warehouse_only(engine):
         ("available", "Widget @ Leeds", "30"),
         ("value", "Widget @ Leeds", "360.00"),
         ("on_hand", "TOTAL", "30"),
-        ("value", "TOTAL", "360.00")]
+        ("value", "TOTAL", "360.00"),
+        ("average_cost", "TOTAL", "12.00")]
     assert out.text.splitlines() == [
         "Widget @ Leeds: 30 each on hand, 0 reserved, 30 available, 360.00 USD",
-        "TOTAL: 30 each on hand, 360.00 USD"]
+        "TOTAL: 30 each on hand, 360.00 USD. Cost of one on average: 12.00"]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 
@@ -188,8 +192,9 @@ def test_total_covers_every_page(engine):
     out = read_list_stock(engine, cid, page=2)
     assert out.data == {"count": 55, "page": 2}
     assert len(out.text.splitlines()) == 6
-    assert out.text.splitlines()[-1] == "TOTAL: 55 each on hand, 660.00 USD"
-    assert amount_rows(out.amounts)[-2:] == [("on_hand", "TOTAL", "55"), ("value", "TOTAL", "660.00")]
+    assert out.text.splitlines()[-1] == "TOTAL: 55 each on hand, 660.00 USD. Cost of one on average: 12.00"
+    assert amount_rows(out.amounts)[-3:] == [("on_hand", "TOTAL", "55"), ("value", "TOTAL", "660.00"),
+                                        ("average_cost", "TOTAL", "12.00")]
     assert figures_in_order(out.text, out.amounts, "USD")
 
 

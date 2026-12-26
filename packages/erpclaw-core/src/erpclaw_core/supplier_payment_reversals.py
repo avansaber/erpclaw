@@ -208,7 +208,8 @@ def plan_reversal(ctx: Ctx, request: ReverseSupplierPayment) -> ReversalPlan:
     for period in (original_period,reversal_period):
         dependencies.update({("fiscal_period",period["id"]),("fiscal_year",period["fiscal_year_id"])})
     verified,allocation_ids = {},set()
-    members=payment._payment_membership(ctx,pay,supplier["id"],dependencies,verified,allocation_ids)
+    # older books may hold a payment that reached fewer bills than its amount: it reverses whole all the same
+    members=payment._payment_membership(ctx,pay,supplier["id"],dependencies,verified,allocation_ids,short=True)
     releases=[];history_count=0
     for allocation in sorted(members.values(),key=lambda r:r["payable_id"]):
         item=_one(ctx,supplier_payable,allocation["payable_id"])
@@ -285,6 +286,12 @@ def _preview_plan(ctx: Ctx,plan: ReversalPlan) -> Preview:
         functional_text = sh.amount(plan.functional_amount or Decimal(0))
         sh.line("Amount paid", f"{foreign_text} {plan.currency} = {functional_text} {ctx.currency}")
     if plan.request.reason: sh.line("Reason",plan.request.reason)
+    pay_currency = plan.currency or ctx.currency
+    left = plan.amount - sum((release.amount for release in plan.releases), Decimal(0))
+    if left:
+        part = sh.amount(left) if home else f"{fmt(left, pay_currency)} {pay_currency}"
+        sh.line("Reached no bill", f"{part} of the payment reached no bill; it goes back to the bank account "
+                "with the rest.")
     for release in plan.releases:
         if home:
             sh.line(release.item["source_number"],f"{sh.amount(release.amount)} owed again: outstanding "
@@ -328,6 +335,8 @@ def _preview_plan(ctx: Ctx,plan: ReversalPlan) -> Preview:
         sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
     # the approval amount: what the reversal reopens, in the books currency
     reopened=sum((release.functional_amount for release in plan.releases),Decimal(0))
+    if left:  # a payment that reached fewer bills than its amount is approved for all of it
+        reopened=max(reopened,plan.functional_amount or Decimal(0))
     return Preview(sh.card(),"supplier-payment-reversal-v1",needs=ApprovalNeeds(amount=reopened))
 
 
@@ -437,8 +446,8 @@ def commit_reversal(ctx: Ctx,request: ReverseSupplierPayment,operation_key: str)
             reopened=sh.amount(release.amount,"reopened",release.item["source_number"])
             figures.append(reopened)
             parts.append(f"{release.item['source_number']} is owed {reopened} again")
-        return Result(f"Reversed {pay['number']} ({amount} {ctx.currency}) on {request.reversal_date.isoformat()}: "
-            + "; ".join(parts)+". The original entries are kept.",
+        return Result(f"Reversed {pay['number']} ({amount} {ctx.currency}) on {request.reversal_date.isoformat()}"
+            + "".join((": ", "; ".join(parts)) if parts else ())+". The original entries are kept.",
             {"id":pay["id"],"number":pay["number"],"posting_id":reversed_posting.posting_id},
             figures,sh.amounts)
     foreign_text = fmt(plan.amount, pay_currency)
@@ -452,8 +461,8 @@ def commit_reversal(ctx: Ctx,request: ReverseSupplierPayment,operation_key: str)
         reopened = f"{reopened_foreign} {item_currency} = {reopened_functional} {ctx.currency}"
         figures.append(reopened)
         parts.append(f"{release.item['source_number']} is owed {reopened} again")
-    return Result(f"Reversed {pay['number']} ({paid_text}) on {request.reversal_date.isoformat()}: "
-        + "; ".join(parts)+". The original entries are kept.",
+    return Result(f"Reversed {pay['number']} ({paid_text}) on {request.reversal_date.isoformat()}"
+        + "".join((": ", "; ".join(parts)) if parts else ())+". The original entries are kept.",
         {"id":pay["id"],"number":pay["number"],"posting_id":reversed_posting.posting_id},
         figures,sh.amounts)
 

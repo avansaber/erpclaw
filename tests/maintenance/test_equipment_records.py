@@ -205,3 +205,19 @@ def test_the_planned_entry_stands_with_the_app_off():
     finally:
         drop_everything(engine)
         engine.dispose()
+
+
+def test_an_unknown_serial_gets_a_warning(engine):
+    """A serial no unit was received with is saved as written, with a warning on the card."""
+    stock_item(engine, "Pump", serial_tracked=True)
+    save(engine, "add_supplier", name="Elm Bearing Foundry")
+    receipt = propose(engine, "record_goods_received", supplier="Elm Bearing Foundry",
+                      lines=[{"item": "Pump", "quantity": "1", "rate": "180.00", "first_serial": "P-101",
+                              "serial_count": 1}], warehouse="Main Warehouse", settlement="still_owed")
+    assert approve(engine, receipt)["kind"] == "posted"
+    fields = {"name": "Loading bay pump", "customer": "Hooli", "item": "Pump"}
+    known = propose(engine, "add_equipment", **fields, serial="P-101")
+    assert known.get("warnings", []) == []
+    unknown = propose(engine, "add_equipment", **fields, serial="P-999")
+    assert any("No unit of Pump was ever received with serial P-999" in w for w in unknown.get("warnings", []))
+    assert approve(engine, unknown)["kind"] == "posted"

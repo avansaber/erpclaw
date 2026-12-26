@@ -20,6 +20,7 @@ from erpclaw_core.common import Ctx, Refusal, audit
 from erpclaw_core.contracts import ApprovalNeeds, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.money import MoneyError, to_amount, to_decimal
 from erpclaw_core.numbering import next_number
+from erpclaw_core.previews import require_bank_or_clearing
 
 NAME = "record_transfer"
 VOUCHER_TYPE = "transfer"
@@ -63,7 +64,11 @@ def _resolve_account(ctx: Ctx, said: str, field: str) -> dict:
 
 
 def _require_bank(account: dict) -> None:
-    """A bank or cash leaf that is not frozen, or the refusal naming it."""
+    """A bank or cash leaf that is not frozen, or the refusal naming it. A clearing account is taken when the owner
+    named it; it is never one of the choices."""
+    if account["account_type"] == "provider_clearing":
+        require_bank_or_clearing(account)
+        return
     if account["is_group"] or account["account_type"] not in ("bank", "cash") or account["frozen"]:
         raise Refusal(f"{account['number']} {account['name']} is not a bank or cash account.",
                       "account_not_bank")

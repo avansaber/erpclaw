@@ -89,20 +89,30 @@ def _distance(a: str, b: str) -> int:
     return prev[-1]
 
 
+def _alike(said: str, name: str, plural: bool) -> bool:
+    """Two names come near: every word of the shorter name stands in the longer one; or both have as many words and
+    each word comes near its partner; or the texts without spaces differ by one letter at most. Legal forms are left
+    out of the words. One word that is alike between two longer names is no likeness."""
+    want, have = _core_list(said), _core_list(name)
+    short, long = (want, have) if len(want) <= len(have) else (have, want)
+    if short and all(any(w == h or (plural and same_word(w, h)) for h in long) for w in short):
+        return True
+    if want and len(want) == len(have) and all(_word_match(a, b, plural) for a, b in zip(want, have)):
+        return True
+    return _distance(_norm(said).replace(" ", ""), _norm(name).replace(" ", "")) <= 1
+
+
 def _near(rows: list[dict], said: str, limit: int = 5, plural: bool = False) -> list[dict]:
-    """At most `limit` records whose names are near what was said: most shared core words, then the smallest edit
-    distance, then alphabetical; only those sharing two core words (or every core word of the shorter name) or
-    within a third of the longer text. One shared word between longer names is no likeness."""
+    """At most `limit` records whose names come near what was said (`_alike`): most shared core words, then the
+    smallest edit distance, then alphabetical."""
     want, s = _core_words(said), _norm(said)
     scored = []
     for r in rows:
-        n = _norm(r["name"])
+        if not _alike(said, r["name"], plural):
+            continue
         have = _core_words(r["name"])
         shared = sum(1 for w in want if any(w == h or (plural and same_word(w, h)) for h in have))
-        d = _distance(s, n)
-        enough = shared > 0 and shared >= min(2, len(want), len(have))
-        if enough or d <= max(len(s), len(n)) // 3:
-            scored.append((-shared, d, r["name"], r))
+        scored.append((-shared, _distance(s, _norm(r["name"])), r["name"], r))
     return [r for *_, r in sorted(scored, key=lambda x: x[:3])[:limit]]
 
 
@@ -267,8 +277,20 @@ def match_noted(ctx: Ctx, rows: list[dict], said: str, what: str, plural: bool =
                 references: bool = False) -> dict:
     """`_match`, and a note in `ctx.extra["read_as"]` when the sent text is not the name of the record: capitals
     and spaces are no difference, nor the singular or plural of an item. The card turns each note into a
-    `filled_in` row; the returned row is the record's own, with no extra key."""
-    row, by_city = _find(rows, said, what, plural, references)
+    `filled_in` row; the returned row is the record's own, with no extra key. A customer, supplier or item that the
+    books do not hold, while a tag value holds the name, says so in one more sentence."""
+    try:
+        row, by_city = _find(rows, said, what, plural, references)
+    except Refusal as refusal:
+        if (what in ("customer", "supplier", "item") and getattr(ctx, "conn", None) is not None
+                and (refusal.code == f"{what}_unknown" or only_similar(refusal))):
+            from .dimensions import not_a_master
+
+            tag = not_a_master(ctx, said, what)
+            if tag:
+                refusal.message = f"{refusal.message} {tag}"
+                refusal.args = (refusal.message,)
+        raise
     name = row["name"]
     if not (_same_text(said, name) or (what == "item" and _same_words(said, name, True))):
         shown = said.strip()

@@ -47,6 +47,8 @@ SERVICE_MONEY = {
     "stock_on_hand": ("warehouses[].value",),
     "stock_items": (),
     "entry_marks": (),
+    "serial_status": (),
+    "voucher_serials": (),
     "choose_warehouse": (),
     "preview_issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
     "issue": ("lines[].cost", "ledger_lines[].debit", "ledger_lines[].credit"),
@@ -155,7 +157,7 @@ def test_public_output_inventory_matches_manifest():
         "item_barcodes",
         "landed_costs_of_bill", "find_bin",
         "preview_make_bin", "make_bin", "preview_change_bin", "change_bin", "warehouse_bins", "lots_on_hand",
-        "serials_on_hand"}
+        "serials_on_hand", "serial_status", "voucher_serials"}
     assert {name: MANIFEST.contracts[name] for name in DELIVERIES} == {"record_goods_received": "write"}
     assert goods_received.CONTRACT.effect == "write"
     assert (goods_received.CONTRACT.commit.__module__, goods_received.CONTRACT.commit.__name__) == (
@@ -185,7 +187,8 @@ def test_public_output_inventory_matches_manifest():
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in defaults} == {"set_default_bin": False}
     traces = {"trace_lot": ("in", "out"), "get_serial": ("in", "out")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in traces} == traces
-    views = {"list_stock": ("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value"),
+    views = {"list_stock": ("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value",
+                            "lot_on_hand", "no_lot_on_hand", "average_cost"),
              "stock_vs_books": ("ledger", "stock_value", "gap")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in views} == views
     reservations = {"reserve_stock": (), "release_reservation": ()}
@@ -194,7 +197,7 @@ def test_public_output_inventory_matches_manifest():
         "reserve_stock": False, "release_reservation": False}
     landed = {"add_landed_cost": ("charge", "to_stock", "to_cost_of_goods"),
               "list_landed_costs": ("share", "on_hand_share", "sold_share"),
-              "reverse_landed_cost": ("back_to_freight",)}
+              "reverse_landed_cost": ("back_to_freight", "from_stock", "from_cost_of_goods")}
     assert {c.name: c.amounts for c in PLUGIN.contracts if c.name in landed} == landed
     assert {c.name: c.moves_money for c in PLUGIN.contracts if c.name in ("add_landed_cost", "reverse_landed_cost")} == {
         "add_landed_cost": True, "reverse_landed_cost": True}
