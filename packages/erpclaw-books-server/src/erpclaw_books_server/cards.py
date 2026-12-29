@@ -144,6 +144,9 @@ class Card:
     # The model heard that this card waits (its call answered ``card_waits``), and whether the card's answer has
     # been told to the model since: the next answer of a tool in the same conversation tells it, one time.
     waits_heard: bool = False
+    # Minted by ``ensure_card`` from the books' list (a read of the waiting list), not stored by the call that
+    # made the card. That call, when it stores the card after the read, takes this entry over: one card, one link.
+    minted: bool = False
     answer_told: bool = False
     # An answer of a tool carries this card's line and waits for its reply check: no other answer takes the line.
     answer_telling: bool = False
@@ -173,8 +176,25 @@ class CardStore:
 
     def add(self, *, card_result: dict, preparer: dict, conversation_id: str | None,
             valid_for: timedelta) -> Card:
-        """Keep a door card result under a fresh page token."""
+        """Keep a door card result under a fresh page token.
+
+        A read of the waiting list may have minted an entry for this card
+        between the door making it and this call (``ensure_card``). The
+        entry is then taken over, with the preparer and conversation of the
+        call, so the card keeps one page token: an answer on either link is
+        the answer of the one card, and the call that waits on it hears it.
+        """
         with _LOCK:
+            for card in self._cards.values():
+                if (card.minted and card.card_id == card_result["card_id"]
+                        and card.digest == card_result["digest"]):
+                    card.minted = False
+                    card.card = card_result
+                    card.action = card_result.get("action", "") or card.action
+                    card.preparer = dict(preparer)
+                    card.conversation_id = conversation_id
+                    card.expires_at = card_expires_at(card_result, valid_for)
+                    return card
             self._seq += 1
             expires_at = card_expires_at(card_result, valid_for)
             card = Card(seq=self._seq, page_token=credentials.fresh_token(lambda: secrets.token_urlsafe(32)),
@@ -583,9 +603,11 @@ def ensure_card(store: CardStore, card_result: dict, valid_for) -> Card:
         for card in store._cards.values():
             if card.card_id == wanted:
                 return card
-        return store.add(card_result=card_result,
+        card = store.add(card_result=card_result,
                          preparer={"name": card_result["prepared_by"]},
                          conversation_id=None, valid_for=valid_for)
+        card.minted = True
+        return card
 
 
 class Links(dict):

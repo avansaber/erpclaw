@@ -78,9 +78,10 @@ def _bill_status(bill: dict, outstanding: Decimal, today: date, currency: str) -
     return "unpaid", outstanding
 
 
-def _deliveries_without_a_bill(ctx: Ctx, supplier_id: str | None) -> tuple[int, Decimal]:
-    """How many deliveries are still owed with no bill that took them over, and what they come to in the books
-    currency. They are owed too, and the list of bills does not show them."""
+def deliveries_without_a_bill(ctx: Ctx, supplier_id: str | None = None) -> dict[str, tuple[int, Decimal]]:
+    """For each supplier: how many deliveries are still owed with no bill that took them over, and what they come
+    to in the books currency. They are owed too, and the list of bills does not show them. One supplier when
+    named; a supplier with none is not in the answer."""
     q = select(supplier_payable).where(
         supplier_payable.c.company_id == ctx.company_id, supplier_payable.c.source_type == payables.DELIVERY,
         supplier_payable.c.status == "open",
@@ -88,9 +89,13 @@ def _deliveries_without_a_bill(ctx: Ctx, supplier_id: str | None) -> tuple[int, 
             t.purchase_bill.c.company_id == ctx.company_id)))
     if supplier_id is not None:
         q = q.where(supplier_payable.c.supplier_id == supplier_id)
-    rows = [dict(r) for r in ctx.conn.execute(q).mappings()]
-    rows = [r for r in rows if Decimal(str(r["functional_outstanding"])) != 0]
-    return len(rows), sum((Decimal(str(r["functional_outstanding"])) for r in rows), Decimal(0))
+    found: dict[str, tuple[int, Decimal]] = {}
+    for r in ctx.conn.execute(q).mappings():
+        owed = Decimal(str(r["functional_outstanding"]))
+        if owed != 0:
+            count, total = found.get(r["supplier_id"], (0, Decimal(0)))
+            found[r["supplier_id"]] = (count + 1, total + owed)
+    return found
 
 
 def list_bills(ctx: Ctx, inp: ListBills) -> Result:
@@ -100,7 +105,8 @@ def list_bills(ctx: Ctx, inp: ListBills) -> Result:
     if inp.status not in ("open", "all"):
         return out
     supplier_id = find_supplier(ctx, inp.supplier)["id"] if inp.supplier is not None else None
-    count, owed = _deliveries_without_a_bill(ctx, supplier_id)
+    found = deliveries_without_a_bill(ctx, supplier_id).values()
+    count, owed = sum((n for n, _ in found), 0), sum((v for _, v in found), Decimal(0))
     if not count:
         return out
     shown = Shown(ctx.currency)

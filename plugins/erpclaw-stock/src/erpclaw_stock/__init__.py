@@ -84,10 +84,12 @@ class EntryMarksIn(ServiceModel):
 
 
 class EntryMarks(Omitting):
-    """The lot and the serial one stock entry moved, by number and by id; each left out when it has none."""
+    """The lot and the serial one stock entry moved, by number and by id, and the lot's expiry day; each left out
+    when it has none."""
 
     entry: str
     lot: str | None = None
+    expiry: str | None = None
     serial: str | None = None
     lot_id: str | None = None
     serial_id: str | None = None
@@ -105,9 +107,12 @@ class ChooseIn(ServiceModel):
     serial: str | None = None
 
 
-class Held(ServiceModel):
+class Held(Omitting):
     warehouse: str
     qty: str
+    # Why this warehouse was chosen when the caller named none: serial, only_one, item_default,
+    # company_default or enough. Empty when the caller named the warehouse, and on a short answer.
+    why: str | None = None
 
 
 class ChooseOut(Omitting):

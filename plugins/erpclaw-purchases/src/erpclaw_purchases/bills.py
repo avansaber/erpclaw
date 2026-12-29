@@ -1251,11 +1251,12 @@ def _bill_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, outs
     tail = f" It corrects {corrects}." if corrects else ""
     if home:
         total_text = f"{sh.amount(total, 'total', number)} {ctx.currency}"
-        sh.amount(outstanding, "outstanding", number)
         if submitted:
             text = f"Recorded bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
         else:
             text = f"Saved draft bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
+        if submitted and outstanding != total:
+            text += f" Still owed: {sh.amount(outstanding, 'outstanding', number)} {ctx.currency}."
         return Result(text, {"number": number, "total": str(total)}, [total_text], sh.amounts)
     functional = functional_total if functional_total is not None else to_decimal(total)
     functional_due = functional_outstanding if functional_outstanding is not None else (
@@ -1263,11 +1264,12 @@ def _bill_result(ctx: Ctx, number: str, supplier_name: str, total: Decimal, outs
     foreign_text = fmt(total, bill_currency)
     functional_text = sh.amount(functional, "total", number)
     total_text = f"{foreign_text} {bill_currency} = {functional_text} {ctx.currency}"
-    sh.amount(functional_due, "outstanding", number)
     if submitted:
         text = f"Recorded bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
     else:
         text = f"Saved draft bill {number} for {supplier_name}: {total_text}, due {due_date:%d %b %Y}.{tail}"
+    if submitted and functional_due != functional:
+        text += f" Still owed: {sh.amount(functional_due, 'outstanding', number)} {ctx.currency}."
     data: dict = {"number": number, "total": str(total), "currency": bill_currency}
     if rate_spelling is not None:
         data["rate"] = rate_spelling

@@ -91,7 +91,7 @@ def test_proof_before_sign_off_lists_every_figure(move_books):
         "payables": "1080.75", "stock_source": "1500.00", "stock_books": "1500.00",
         "source_net_debit": "23950.50", "source_net_credit": "23950.50", "equity_by_hand": "0.00",
         "undone_invoices": "0.00", "undone_bills": "0.00",
-        "matches": False, "ready": True, "accounts": BEFORE_ACCOUNTS}
+        "matches": True, "ready": True, "accounts": BEFORE_ACCOUNTS}
     assert read["amounts"] == [
         amt("clearing", "1910", "2869.75"), amt("open_invoices", None, "2450.50"),
         amt("stock_books", None, "1500.00"), amt("open_bills", None, "1080.75"),

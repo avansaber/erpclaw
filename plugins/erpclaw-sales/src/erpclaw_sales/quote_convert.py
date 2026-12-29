@@ -40,6 +40,7 @@ from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label
 from erpclaw_core.money import fmt, fmt_qty, to_decimal
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_card_rows
 
 from . import attachments as at
 from . import service as s
@@ -202,7 +203,7 @@ def _stock_lines(sh: Shown, plan: ss.StockPlan) -> None:
         sh.line("From", f"{i.source.name} ({fmt_qty(i.source.held)} on hand)")
         cost = f"Cost of goods sold {_money(sh, i.cost)}"
         sh.line("Cost", f"{cost} ({i.note})" if i.note else cost)
-        ss.show_card_rows(sh, i.card_rows)
+        show_card_rows(sh, i.card_rows)
 
 
 def _followed_files(ctx: Ctx, estimate_id: str) -> list[dict]:

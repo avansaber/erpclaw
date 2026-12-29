@@ -13,8 +13,9 @@ ACCOUNT_SENTENCE = ("The account as the owner named it: its name in the owner's 
                     "Never send the number and the name together.")
 EXPENSE_ACCOUNT_SENTENCE = ("If the owner named an account, send it as said; if not, choose "
                             "the expense account that fits what was bought; the card shows it.")
-RATE_SENTENCE = ("Only when the owner said a price: that unit price, as decimal text, "
+RATE_SENTENCE = ("Only when the owner said a price: that price for one of the line's unit, as decimal text, "
                  "e.g. 120.00. Else leave it out; the item's own price is used.")
+ESTIMATE_RATE_SENTENCE = RATE_SENTENCE  # a quote line says its price in the line's unit, as an invoice line does
 
 
 def _parameters(action: str) -> dict:
@@ -184,7 +185,7 @@ def test_change_estimate_items_is_the_full_list_after():
 
 def test_estimate_line_takes_a_rate():
     line = _line("create_estimate")
-    assert line["rate"]["description"] == RATE_SENTENCE
+    assert line["rate"]["description"] == ESTIMATE_RATE_SENTENCE
     assert "rate" not in _parameters("create_estimate").get("required", [])
 
 

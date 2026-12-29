@@ -12,7 +12,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.money import MINOR_UNITS, MoneyError, to_amount
 
-from conftest import IS_SQLITE_RUN, drop_everything, empty_books
+from conftest import drop_everything, empty_books
 
 
 def _new_pending():
@@ -178,11 +178,18 @@ def test_usd_three_places_still_refused_at_database_level():
                        credit=Decimal("0.00"), currency="USD", rate=Decimal("1"),
                        functional_currency="USD", functional_debit=Decimal("1.001"),
                        functional_credit=Decimal("0.00"), kind="measured", dimension_set_id=None)
-            # File books meet the same-currency consistency check first; both refuse the row.
-            match = "ck_entry_functional_v31" if IS_SQLITE_RUN else "ck_entry_functional_debit_scale"
-            with pytest.raises(IntegrityError, match=match):
+            # A euro line (the company's own currency is USD) whose functional amount has three places and
+            # nothing else wrong: only the functional scale rule refuses it, by its own name on each edition.
+            functional = dict(bad, currency="EUR", rate=Decimal("1.1"), debit=Decimal("1.00"),
+                              functional_debit=Decimal("1.001"))
+            with pytest.raises(IntegrityError, match="ck_entry_functional_debit_scale"):
                 with conn.begin_nested():
-                    conn.execute(m.ledger_entry.insert().values(**bad))
+                    conn.execute(m.ledger_entry.insert().values(**functional))
+            # Three places in the euro amount itself, with a clean functional value: only the amount's scale rule.
+            amount = dict(functional, debit=Decimal("1.001"), functional_debit=Decimal("1.00"))
+            with pytest.raises(IntegrityError, match="ck_entry_debit_scale"):
+                with conn.begin_nested():
+                    conn.execute(m.ledger_entry.insert().values(**amount))
             conn.rollback()
     finally:
         drop_everything(eng)

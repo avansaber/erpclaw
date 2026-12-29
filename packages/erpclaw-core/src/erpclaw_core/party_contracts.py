@@ -92,7 +92,7 @@ def _list_masters(ctx: Ctx, inp: ListMasters, what: str) -> Result:
     elif inp.page * MASTER_PAGE_SIZE < total:
         lines.append(say("master_more", next_page=inp.page + 1, what=what))
     if total == 0 and inp.name_filter is not None and what != "item":
-        tag = dimensions.not_a_master(ctx, inp.name_filter, what)
+        tag = dimensions.not_a_master(ctx, inp.name_filter, what, as_filter=True)
         if tag:
             lines.append(tag)
     return Result("\n".join(lines), {"count": total, "page": inp.page}, amounts=amounts)

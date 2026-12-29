@@ -75,6 +75,7 @@ def test_the_next_bills_take_the_rest_first(shop):
     assert labels.index(f"Credit {CREDIT} applied") + 1 == labels.index(f"Owed to {ELM} after this bill")
     posted = shop.approve(card)
     fourth = posted["data"]["number"]
+    assert posted["text"].endswith(" Still owed: 35.00 USD.")
     assert ledger_lines(posted) == [("6200", "debit", "40.00", None), ("2100", "credit", "40.00", ELM)]
     assert shop.outstanding(fourth) == "35.00"
     assert shop.allocations(CREDIT) == [(first, "20.00"), (second, "25.00"), (third, "10.00"), (fourth, "5.00")]

@@ -47,7 +47,7 @@ def test_the_declarations_join_the_manifest_data():
     collected = purchases._collect()
     assert collected["series"] == ["BILL", "PO", "PRN", "RTN", "PCN"]
     assert collected["voucher_types"] == ["supplier_bill", "purchase_receipt", "purchase_return",
-                                          "supplier_credit"]
+                                          "supplier_credit", "purchase_line_settlement"]
     assert [a.key for a in collected["areas"]] == ["purchases", "purchase_orders", "reorder"]
     assert collected["owed_sources"] == [*purchases._BASE_OWED_SOURCES,
                                          OwedSource("supplier_credit", "payable", item=False)]

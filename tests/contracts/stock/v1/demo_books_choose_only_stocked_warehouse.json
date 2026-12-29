@@ -89,7 +89,8 @@
  "output": {
   "chosen": {
    "warehouse": "@wh:raw",
-   "qty": "200"
+   "qty": "200",
+   "why": "enough"
   }
  },
  "after": {

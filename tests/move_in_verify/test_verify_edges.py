@@ -80,22 +80,29 @@ def test_no_balances_batch_leaves_the_source_figures_null(move_books):
     assert read["data"]["matches"] is False
     whats = {entry["what"] for entry in read["amounts"]}
     assert whats.isdisjoint({"source_debit", "source_credit", "stock_source"})
-    assert read["data"]["ready"] is True
+    assert read["data"]["ready"] is False
     assert read["text"].startswith(
-        "Everything matches. 1910 Temporary Opening holds 2,450.50, and the sign-off clears it. "
-        "That is open invoices of 2,450.50 plus stock of 0.00 less open bills of 0.00. ")
-    assert "is not at zero" not in read["text"]
+        "The list of all balances from the old books is not in yet, so the move cannot be compared as a whole. "
+        "import_movein_balances brings it in. "
+        "1910 Temporary Opening holds 2,450.50, and the sign-off clears it. "
+        "That is open invoices of 2,450.50. ")
+    assert "Everything matches" not in read["text"] and "is not at zero" not in read["text"]
+    assert "with no balances file to compare" not in read["text"]
     assert read["text"].endswith("This counts the entries of the move only: opening, opening stock, "
                                  "old open items and sign-off. Other entries do not change it.")
 
 
-def test_masters_only_matches_with_no_balances_batch(move_books):
+def test_masters_only_has_nothing_to_compare_with_no_balances_batch(move_books):
     eng, owner = move_books
     assert record_batch(eng, "customers", "customers.csv", CUSTOMERS_CSV,
                         CUSTOMERS_MAP, CUSTOMER_ROWS, owner["name"]) == 1
     read = verify(eng, owner)
-    assert read["data"]["matches"] is True
+    assert read["data"]["matches"] is False and read["data"]["ready"] is False
     assert read["data"]["clearing"] == "0.00"
+    assert read["text"].startswith(
+        "The list of all balances from the old books is not in yet, so the move cannot be compared as a whole. "
+        "import_movein_balances brings it in. The books total ")
+    assert "Everything matches" not in read["text"] and "That is" not in read["text"]
 
 
 def test_income_rows_fold_into_the_equity_source_and_warn_on_the_card(move_books):
@@ -151,7 +158,8 @@ def test_debit_clearing_posts_the_opposite_journal(move_books):
          "amount": "1080.75", "party": None}]
     read = verify(eng, owner)
     assert read["data"]["clearing"] == "0.00"
-    assert read["data"]["matches"] is True
+    assert read["data"]["matches"] is False  # no list of all balances was compared
+    assert "No list of all balances was compared." in read["text"]
 
 
 def _switch_journal_off(eng):

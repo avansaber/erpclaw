@@ -161,47 +161,67 @@ def test_request_lifecycle(engine):
     refuse(engine, "close_maintenance_request", "maint_unknown_request", request="MRQ-2026-90000", status="closed")
 
 
+NAMES = ("maint_equipment", "maint_request", "maint_schedule")
+
+
+def _play_the_planned_entry(engine):
+    """Fresh books keep the planned area until the card turns on the app; then the records are saved."""
+    setup.create_own_books(engine)
+    db.mark_demo(engine, db.EVAL_MARK)
+    setup_card = propose(engine, "set_up_company", name="Field Service Company", currency="USD",
+                         fiscal_year_start_month=1, date_order="MDY", time_zone="UTC", books_start="2025-01-01")
+    assert approve(engine, setup_card)["kind"] == "posted"
+    with engine.connect() as conn:
+        assert "planned.maintenance" in {row.id for row in catalogue(conn)}
+    states = read(engine, "list_plugins")["rows"]
+    assert [(r["title"], r["status"]) for r in states if r["name"] == "maintenance"] == [
+        ("Maintenance app", "off")]
+    offer = ask(engine, "add_equipment", name="Pump", customer="Hooli")
+    assert offer["next_action"] == "switch_on_plugin"
+    card = propose(engine, "switch_on_plugin", plugin="maintenance")
+    rows = {row["label"]: row["value"] for row in card["rows"]}
+    assert rows["Adds"] == (
+        "Equipment records, service requests, preventive schedules and service visits. "
+        "Bill visits through Sales, issue warranty parts from Stock and reverse those issues when cancelling visits."
+    )
+    assert rows["Connects to"] == "Nothing outside this computer."
+    assert rows["What is sent"] == "Nothing."
+    assert approve(engine, card)["kind"] == "posted"
+    with engine.connect() as conn:
+        assert "planned.maintenance" not in {row.id for row in catalogue(conn)}
+    for app in ("sales_documents", "sales", "stock"):
+        save(engine, "switch_off_plugin", plugin=app)
+    states = {row["name"]: row["status"] for row in read(engine, "list_plugins")["rows"]}
+    assert {app: states[app] for app in ("maintenance", "sales", "stock")} == {
+        "maintenance": "on", "sales": "off", "stock": "off"}
+    save(engine, "add_customer", name="Hooli")
+    number = equipment(engine)["number"]
+    save(engine, "record_maintenance_request", customer="Hooli", subject="Inspect pump", equipment=number)
+    assert schedule(engine, number)["equipment"] == number
+
+
 def test_the_planned_entry_stands_with_the_app_off():
     """Test 4: fresh books keep the planned area until the card turns on the app."""
     engine = empty_books()
     try:
-        setup.create_own_books(engine)
-        db.mark_demo(engine, db.EVAL_MARK)
-        setup_card = propose(engine, "set_up_company", name="Field Service Company", currency="USD",
-                             fiscal_year_start_month=1, date_order="MDY", time_zone="UTC", books_start="2025-01-01")
-        assert approve(engine, setup_card)["kind"] == "posted"
+        _play_the_planned_entry(engine)
         with engine.connect() as conn:
-            assert "planned.maintenance" in {row.id for row in catalogue(conn)}
-        states = read(engine, "list_plugins")["rows"]
-        assert [(r["title"], r["status"]) for r in states if r["name"] == "maintenance"] == [
-            ("Maintenance app", "off")]
-        names = ("maint_equipment", "maint_request", "maint_schedule")
-        offer = ask(engine, "add_equipment", name="Pump", customer="Hooli")
-        assert offer["next_action"] == "switch_on_plugin"
-        card = propose(engine, "switch_on_plugin", plugin="maintenance")
-        rows = {row["label"]: row["value"] for row in card["rows"]}
-        assert rows["Adds"] == (
-            "Equipment records, service requests, preventive schedules and service visits. "
-            "Bill visits through Sales, issue warranty parts from Stock and reverse those issues when cancelling visits."
-        )
-        assert rows["Connects to"] == "Nothing outside this computer."
-        assert rows["What is sent"] == "Nothing."
-        assert approve(engine, card)["kind"] == "posted"
-        with engine.connect() as conn:
-            assert "planned.maintenance" not in {row.id for row in catalogue(conn)}
-        for app in ("sales_documents", "sales", "stock"):
-            save(engine, "switch_off_plugin", plugin=app)
-        states = {row["name"]: row["status"] for row in read(engine, "list_plugins")["rows"]}
-        assert {app: states[app] for app in ("maintenance", "sales", "stock")} == {
-            "maintenance": "on", "sales": "off", "stock": "off"}
-        save(engine, "add_customer", name="Hooli")
-        number = equipment(engine)["number"]
-        save(engine, "record_maintenance_request", customer="Hooli", subject="Inspect pump", equipment=number)
-        assert schedule(engine, number)["equipment"] == number
+            assert all(inspect(conn).has_table(name) for name in NAMES)
+    finally:
+        drop_everything(engine)
+        engine.dispose()
+
+
+@pytest.mark.postgres_only("the downgrade of an app takes a table lock and reads the isolation level, which a file books run does not have")
+def test_the_downgrade_refuses_while_maintenance_records_exist():
+    """Test 4: with records in the books the app's tables cannot be removed."""
+    engine = empty_books()
+    try:
+        _play_the_planned_entry(engine)
         with pytest.raises(RuntimeError, match="Maintenance records exist"), engine.begin() as conn:
             command.downgrade(migrate.config(conn), "maintenance@base")
         with engine.connect() as conn:
-            assert all(inspect(conn).has_table(name) for name in names)
+            assert all(inspect(conn).has_table(name) for name in NAMES)
     finally:
         drop_everything(engine)
         engine.dispose()

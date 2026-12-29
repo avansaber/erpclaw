@@ -7,10 +7,12 @@ the place of another. The contract is not known where an answer is made, so the 
 after the names: each amount of a Result in its text, in order (`check_answer_order`), and each amount of a card in
 its own string, in order (`check_card_figures`, the amounts part of `check_card_amounts`).
 
-What the door's read and poll, and approval's card and commit, make inside them, they check themselves: there the
-watch checks nothing, so a call through them fails once, as it always did. A write's outcome (the answer of its
-commit, or the one read back for a retry) approval checks for its names only, and so the watch leaves it. A Result or Preview a test file builds on
-its own (to test a check) is the test's, not the engine's. A miss changes nothing in the call; the test that made it
+What the door's read and poll, and approval's card, make inside them, they check themselves: there the watch checks
+nothing, so a call through them fails once, as it always did. A write's outcome (the answer of its commit, or the
+one read back for a retry) approval checks for its names only, so the watch does check it, in the order of its text:
+approval leaves a Preview to the check of its own, and nothing else. The engine itself never checks an outcome: at
+that moment the entry is posted, and a refusal would be worse than the fault. A Result or Preview a test file builds
+on its own (to test a check) is the test's, not the engine's. A miss changes nothing in the call; the test that made it
 fails at its report, with the read or the action named and the reason."""
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import pytest
 
 MISSES: list[str] = []
 _SKIPPED_CODE: set = set()  # the engine's own checked calls
+_SKIPPED_PREVIEW: set = set()  # calls that check the card they make themselves, and leave an outcome to the watch
 _BUILDER_SKIP = ("<string>",)  # a dataclass's made __init__
 
 
@@ -31,9 +34,6 @@ def _is_test_file(filename: str) -> bool:
 
 
 _CALLBACKS = ("run", "preview", "commit", "find_by_operation_key")
-# A write's outcome, made by its commit or read back for a retry: approval checks its names, not the order of its
-# amounts, so the watch leaves it as approval does.
-_OUTCOME = ("commit", "find_by_operation_key")
 
 
 def _contract_at(frame) -> tuple[str, str] | None:
@@ -69,8 +69,6 @@ def _miss(made, builder) -> str | None:
     else:
         return None
     at = _contract_at(builder)
-    if at is not None and at[1] in _OUTCOME and not isinstance(made, Preview):
-        return None
     where = f"{builder.f_globals.get('__name__', '?')}.{builder.f_code.co_qualname}"
     named = at[0] if at is not None else "no contract on the stack"
     if isinstance(made, Preview):
@@ -85,13 +83,15 @@ def _miss(made, builder) -> str | None:
 
 def watch(made) -> None:
     """Called by the engine with each Result and Preview as it is made."""
+    from erpclaw_core.contracts import Preview
+
     frame = sys._getframe(2)  # 0 this, 1 __post_init__, 2 the made __init__
     builder = None
     import dataclasses
 
     while frame is not None:
         code = frame.f_code
-        if code in _SKIPPED_CODE:
+        if code in _SKIPPED_CODE or (code in _SKIPPED_PREVIEW and isinstance(made, Preview)):
             return
         if builder is None and code.co_filename not in _BUILDER_SKIP and code.co_filename != dataclasses.__file__:
             builder = frame
@@ -106,8 +106,8 @@ def watch(made) -> None:
 def install() -> None:
     from erpclaw_core import approvals, contracts, door
 
-    _SKIPPED_CODE.update({door._do_read.__code__, door._do_poll.__code__, approvals._preview.__code__,
-                          approvals.approve.__code__})
+    _SKIPPED_CODE.update({door._do_read.__code__, door._do_poll.__code__, approvals._preview.__code__})
+    _SKIPPED_PREVIEW.add(approvals.approve.__code__)
     contracts._made_watch = watch
 
 

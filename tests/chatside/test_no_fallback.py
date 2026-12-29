@@ -1,8 +1,9 @@
 """A turn runs only on the model that the settings name.
 
 The chat program must never send a turn to another model or provider when the
-named model cannot be used. An unknown name ends the turn with one plain line
-naming it, and no request leaves for any model host. A known model without a
+named model cannot be used. A name that the build does not know ends the turn
+with one plain line naming it and saying where to add it, and no request
+leaves for any model host. A known model without a
 key reaches only its own provider, and the person sees a plain line, never the
 provider's text. Free models stay off without any setting. The title uses the
 turn's own model. Every check runs the real built program with loopback
@@ -41,12 +42,11 @@ README = PATCHES / "README.md"
 BUILD = REPO / "chatside" / "build.sh"
 PIN = (REPO / "chatside" / "PIN").read_text(encoding="utf-8").strip()
 
-# The one plain line for a named model that cannot be used, with the
-# provider and model filled in (the core names them from the settings).
-def _plain(provider: str, model: str) -> str:
+# The line for a model name that the build does not know (patch 44).
+def _unknown(provider: str, model: str) -> str:
     return (
-        f"The model in your settings, {provider}/{model}, cannot be used. "
-        "Check its name, its provider and its key."
+        f"This build does not know the model {provider}/{model}. "
+        "If the name is right, add it to your settings: see step 7 of the README."
     )
 
 
@@ -292,8 +292,8 @@ def test_live_unknown_model_through_serve_sends_nothing_and_shows_the_plain_line
             assert chat.wait_idle(sid, 90)
             error = _idle_error(chat, sid)
             assert isinstance(error, dict), chat.raw_messages(sid)[-3:]
-            assert error.get("type") == "provider.unavailable", error
-            assert error.get("message") == _plain(UNKNOWN_PROVIDER, UNKNOWN_MODEL), error
+            assert error.get("type") == "erpclaw.unknown-model", error
+            assert error.get("message") == _unknown(UNKNOWN_PROVIDER, UNKNOWN_MODEL), error
             assert rec_a.count() == 0, rec_a.requests
             assert rec_b.count() == 0, rec_b.requests
         finally:
@@ -335,7 +335,7 @@ def test_live_unknown_model_through_run_sends_nothing_and_shows_the_plain_line(
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         assert rec_a.count() == 0, rec_a.requests
         assert rec_b.count() == 0, rec_b.requests
-        assert _plain(UNKNOWN_PROVIDER, UNKNOWN_MODEL) in out, out[-3000:]
+        assert _unknown(UNKNOWN_PROVIDER, UNKNOWN_MODEL) in out, out[-3000:]
     finally:
         rec_a.shutdown()
         rec_a.server_close()

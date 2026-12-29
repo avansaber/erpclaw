@@ -22,7 +22,7 @@ from erpclaw_core import models as m
 from erpclaw_core.common import Ctx, Refusal
 from erpclaw_core.db import metadata
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
-from erpclaw_core.plugins import call_service
+from erpclaw_core.plugins import call_service, is_enabled
 
 from . import line_balance
 from . import match as matchbox
@@ -282,8 +282,17 @@ def pick_order_line(ctx: Ctx, *, line_no: int, item_name: str, item_id: str, sup
         owed = fmt(to_decimal(waiting[0]["outstanding"]), waiting[0]["currency"])
         raise Refusal(f"{head} {number} brought goods, and {owed} is still owed on it. Send goods_received "
                       f"{number}.", "goods_line_no_order", field=field)
-    raise Refusal(f"{head} Name the order. If the goods came with a delivery and no order, send goods_received "
-                  "with that delivery's number.", "goods_line_no_order", field=field)
+    ordered = f"{head} If the goods were ordered, name the order."
+    if not is_enabled(ctx.conn, "stock"):
+        raise Refusal(ordered, "goods_line_no_order", field=field)
+    if not waiting:
+        raise Refusal(f"{ordered} If they came without an order, record the delivery first with "
+                      "record_goods_received, then send goods_received with its number.",
+                      "goods_line_no_order", field=field, next_action="record_goods_received")
+    numbers = [str(r["source_number"]) for r in waiting[:5]]
+    named = numbers[0] if len(numbers) == 1 else ", ".join(numbers[:-1]) + " or " + numbers[-1]
+    raise Refusal(f"{ordered} If they came without an order, send goods_received with the number of the "
+                  f"delivery: {named}.", "goods_line_no_order", field=field)
 
 
 def open_deliveries(ctx: Ctx, supplier_id: str) -> list[dict]:

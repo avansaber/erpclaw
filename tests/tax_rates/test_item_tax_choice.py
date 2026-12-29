@@ -190,8 +190,9 @@ def test_the_form_comes_from_the_own_price_or_the_place(engine):
         (["VAT in"], "24.00", "144.00")
     sent = tax(engine, [{**candle, "rate": "14.40", "qty": "10", "price_from": "said"}])
     assert one(sent) == (["VAT in"], "24.00", "144.00")
-    assert sent["lines"][0]["tell"] == [{"code": "own_price", "figures": ["14.40", "2.40"],
-                                         "text": "14.40 is the item's own price, so VAT in is in it (2.40)."}]
+    assert sent["lines"][0]["tell"] == [{"code": "own_price", "figures": ["14.40", "24.00"],
+                                         "text": "Candle: 14.40 is the item's own price, so VAT in is in it "
+                                                 "(24.00 on this line)."}]
     # a said trade price takes the normal tax's form: on top
     assert one(tax(engine, [{**candle, "rate": "9.00", "qty": "5", "price_from": "said"}])) == \
         (["VAT on"], "9.00", "54.00")

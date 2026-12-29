@@ -100,8 +100,30 @@ def test_with_the_check_off_nothing_is_checked(monkeypatch):
     assert answer_hook.MISSES == []
 
 
-def test_a_writes_outcome_is_left_as_approval_leaves_it(planted, monkeypatch):
-    """Approval checks the names of a write's outcome, not the order of its amounts: neither does the check."""
+def test_a_writes_outcome_out_of_order_is_one_miss_named_by_its_write(planted, monkeypatch):
+    """Approval checks the names of a write's outcome and the engine never checks its order: the check does."""
     monkeypatch.setattr(planted_answers.WRITE, "commit", planted_answers.planted_outcome)
     planted_answers.WRITE.commit(None, planted_answers.Order(order="out of order"), "key")
-    assert answer_hook.MISSES == []
+    found = list(answer_hook.MISSES)
+    answer_hook.MISSES.clear()
+    assert len(found) == 1
+    assert found[0].split(",")[0] == "answer of action planted_card"
+    assert "planted_answers.planted_outcome" in found[0] and "answer_amounts" in found[0]
+
+
+def test_a_write_approved_with_an_outcome_out_of_order_is_one_miss_and_its_card_is_none(engine, monkeypatch):
+    load_plugins()
+    contract = planted_answers.WRITE_OUT
+    monkeypatch.setitem(REGISTRY.contracts, contract.name, contract)
+    monkeypatch.setitem(REGISTRY.contract_plugin, contract.name, "core")
+    owner = door.person(engine)
+    card = door.act(engine, contract.name, {"order": "in order"}, owner)
+    assert card["kind"] == "card", card
+    assert answer_hook.MISSES == []  # the card of the door and of approval: checked by them, not by the check
+    posted = door.approve(engine, card["card_id"], card["digest"], owner)
+    assert posted["kind"] == "posted", posted
+    found = list(answer_hook.MISSES)
+    answer_hook.MISSES.clear()
+    assert len(found) == 1, found
+    assert found[0].split(",")[0] == "answer of action planted_outcome_card"
+    assert "planted_answers.planted_outcome" in found[0] and "answer_amounts" in found[0]

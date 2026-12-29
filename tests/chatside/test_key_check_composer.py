@@ -12,6 +12,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -23,7 +24,10 @@ from erpclaw_core import credentials
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
-from _opencode_tree import PIN, make_tree, remove_tree, source_dir  # noqa: E402
+from _opencode_tree import (  # noqa: E402
+    PIN, bun_environment, bun_running_test, make_tree, passed_test_names, remove_tree, source_dir,
+)
+from tests.support.work_wait import run_with_outer_limit  # noqa: E402
 
 PATCHES = REPO / "chatside" / "patches"
 PATCH = next(iter(sorted(PATCHES.glob("*-erpclaw-key-check.patch"))), PATCHES / "missing-key-check.patch")
@@ -46,6 +50,7 @@ FILES = [
     "packages/app/src/session/composer/controller.ts",
     "packages/app/src/session/composer/erpclaw-queue-edit.test.ts",
     "packages/app/src/session/composer/queue-machine.ts",
+    "packages/core/src/session/to-session-error.ts",
     "packages/app/src/session/composer/queue.ts",
     "packages/app/src/session/requests/books-card.ts",
     "packages/app/src/workspaces/files/artifact.ts",
@@ -182,6 +187,10 @@ def test_the_chat_and_the_engine_hold_the_same_shapes():
 # The patch's own bun suites, in a copy of the pinned source with every patch applied
 # ---------------------------------------------------------------------------
 
+# The one limit of a bun run of a test file, in seconds.
+OUTER_LIMIT_S = 1800
+
+
 def _bun() -> str:
     for cand in (os.environ.get("BUN"), str(Path.home() / ".bun" / "bin" / "bun"), "bun"):
         if cand and (Path(cand).is_file() or cand == "bun"):
@@ -215,12 +224,22 @@ def tree(tmp_path_factory):
 
 
 def _run(tree: Path, package: str, argv: list[str]) -> str:
-    r = subprocess.run([_bun(), "test", *argv], cwd=tree / "packages" / package,
-                       capture_output=True, text=True, timeout=600)
+    """One bun run in a package of the tree: its console text, then one "(pass) name" line for each test that
+    passed, read from the junit report (a second source beside the console).
+    Bun's own limit for one test is off (its five seconds are wall-clock time for processor work, and the app's cold
+    start falls in the first test); the run has one outer limit, and the failure at the limit names the test that
+    was running."""
+    cwd = tree / "packages" / package
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder) / "report.xml"
+        command = [_bun(), "test", "--timeout", "0", "--reporter=junit", f"--reporter-outfile={report}", *argv]
+        r = run_with_outer_limit(command, cwd, bun_environment(), OUTER_LIMIT_S,
+                                 lambda output: bun_running_test(output, argv, cwd))
+        passed = passed_test_names(report) if report.is_file() else []
     out = r.stdout + r.stderr
     assert r.returncode == 0, out[-4000:]
     assert re.search(r"\b0 fail\b", out), out[-3000:]
-    return out
+    return out + "".join(f"\n(pass) {name}" for name in passed)
 
 
 def test_the_shapes_name_each_kind_and_ordinary_words_pass(tree):
@@ -238,7 +257,7 @@ def test_a_typed_key_stays_in_the_composer_and_nothing_is_sent(tree):
 
 def test_the_server_refuses_a_key_before_it_is_stored(tree):
     out = _run(tree, "core", ["./test/session-prompt.test.ts"])
-    assert "refuses a message that holds something shaped like a key before it is stored" in out
+    assert "(pass) refuses a message that holds something shaped like a key before it is stored" in out
 
 
 def test_a_queued_browser_edit_checks_the_draft_and_asks_before_sending_a_pdf(tree):

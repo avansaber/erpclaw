@@ -62,8 +62,9 @@ def maintenance_runtime(engine, runtime_login):
         runtime.dispose()
 
 
-def test_due_count_by_date(maintenance_runtime, monkeypatch):
-    """Test 5: the service, report cutoff and the daily lines use the saved dates."""
+@pytest.mark.postgres_only("table and column grants of the runtime login: a file books run has no roles or grants")
+def test_the_runtime_login_holds_only_the_planned_grants(maintenance_runtime):
+    """Test 5: the runtime login reads and adds visit rows and changes only the named columns."""
     engine = maintenance_runtime
     grants = {
         "maint_equipment": {"name", "customer_id", "item_id", "serial", "note", "active"},
@@ -83,6 +84,10 @@ def test_due_count_by_date(maintenance_runtime, monkeypatch):
                 {"table": table, "column": column["name"]}).scalar_one()}
             assert allowed == updates
 
+
+def test_due_count_by_date(maintenance_runtime, monkeypatch):
+    """Test 5: the service, report cutoff and the daily lines use the saved dates."""
+    engine = maintenance_runtime
     assert SERVICE in dict(due_work.due_work_services())
     number = equipment(engine)["number"]
     one = schedule(engine, number, replay=True)

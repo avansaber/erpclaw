@@ -26,6 +26,7 @@ from erpclaw_core.metrics import Metric, MetricResult, MetricRow
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.periods import Period
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_card_rows
 from erpclaw_core.textkey import text_key
 
 from . import attachments as at
@@ -36,6 +37,7 @@ from . import refunds as rf
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_doubts as ud
 from . import unit_words as uw
 
 from .invoices import (NO_TAX_NOTICE, Number, _invoice_rows, _label, _money, _period, _stock_books)
@@ -49,7 +51,8 @@ class CreditItem(Input):
         description="Item name exactly as the owner said it. Leave it out for a line that has no item, "
                     "such as shipping or a fee.")
     quantity: Number | None = Field(
-        default=None, exclude_if=ss.not_named, description="How many come back, as the owner said.")
+        default=None, exclude_if=ss.not_named, description=uw.QUANTITY_BACK_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=ss.not_named, description=uw.UNIT_FIELD_COUNT)
     line: int | None = Field(
         default=None, ge=1, le=99, description="The invoice line's number, only when the owner named one.")
     text: str | None = Field(
@@ -76,8 +79,8 @@ class CreditItem(Input):
         else:
             if self.line is None and not self.text:
                 raise ValueError("a line with no item is named by its number or by its exact text")
-            if self.quantity is not None or self.lot or self.serial:
-                raise ValueError("a line with no item goes back by amount, with no quantity, lot or serial")
+            if self.quantity is not None or self.unit or self.lot or self.serial:
+                raise ValueError("a line with no item goes back by amount, with no quantity, unit, lot or serial")
         return self
 
 
@@ -100,6 +103,15 @@ class CreateCreditNote(Input):
         if bool(self.items) == self.everything:
             raise ValueError("a credit note names what comes back, or credits everything, not both")
         return self
+
+
+def _in_stock_units(ctx: Ctx, inp: CreateCreditNote) -> tuple[CreateCreditNote, list]:
+    """The credit note as every later step reads it: each line said in a unit put into the item's stock unit, once,
+    here; and beside it what each line said, for the card only."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items or [])
+    lines, said = uw.in_stock_units(ctx, inp.items, ctx.currency, priced=False)
+    return inp.model_copy(update={"items": lines}), said
 
 
 def _credit_plan(ctx: Ctx, inp: CreateCreditNote, *, refunding: Decimal = Decimal(0)) -> ss.CreditPlan:
@@ -172,19 +184,20 @@ def _plan_with_money(ctx: Ctx, inp: CreateCreditNote):
 
 
 def preview_credit_note(ctx: Ctx, inp: CreateCreditNote) -> Preview:
+    inp, said = _in_stock_units(ctx, inp)
     plan, back = _plan_with_money(ctx, inp)
-    return credit_card(ctx, inp, plan, money_back=back)
+    return credit_card(ctx, inp, plan, money_back=back, said=said)
 
 
-def credit_card(ctx, inp, plan, *, refunding=False, money_back=None):
+def credit_card(ctx, inp, plan, *, refunding=False, money_back=None, said=()):
     inv, sh = plan.invoice, Shown(ctx.currency)
     status = inv["status"].replace("_", " ")
     owed = sh.amount(to_decimal(inv["outstanding"]))  # each figure recorded in the order the line reads it
     paid = f"{sh.amount(plan.paid)} paid" if plan.paid else "nothing paid"
     sh.line("Invoice", f"{inv['number']}: {status}, {owed} outstanding, {paid}")
     sh.line("Customer", _label(ctx, inv["customer_id"]))
-    book_units = uw.books_units(ctx, [cl.item for cl in plan.lines])
-    for cl, slot in zip(plan.lines, plan.line_taxes):
+    book_units = uw.books_units(ctx, [cl.item for cl in plan.lines], said)
+    for k, (cl, slot) in enumerate(zip(plan.lines, plan.line_taxes)):
         if cl.item is None:  # by amount, back to the account it was posted to
             value = f"{cl.label} {sh.amount(cl.amount)}"
         else:
@@ -195,12 +208,21 @@ def credit_card(ctx, inp, plan, *, refunding=False, money_back=None):
         if cl.item is None:
             value += f", back to {ss.account_words(cl.account)}."
         else:
-            value = uw.with_unit_words(ctx, sh, value, cl.item, cl.qty, book_units)
+            value = uw.with_unit_words(ctx, sh, value, cl.item, cl.qty, book_units,
+                                       said[k] if k < len(said) else None, cl.invoice_line["rate"])
+            # (no amount: the bracket's price is checked against count x rate, the line before the discount)
         sh.line("Credit", value)
         for p in cl.parts:  # where each quantity goes back against, and at what cost: inside the digest
             sh.line("Back into stock", f"{fmt_qty(p.qty)} into {p.warehouse_name} against {p.against} at "
                                        f"{sh.amount(p.cost)}")
-            ss.show_card_rows(sh, p.card_rows)
+            show_card_rows(sh, p.card_rows)
+    # a credit with no unit of a line that was whole cases, and is not: a warning for each case line
+    picked = [(k + 1, cl, said[k] if k < len(said) else None) for k, cl in enumerate(plan.lines)
+              if cl.item is not None]
+    ud.show(sh, ud.Doubts() if refunding else ud.find(
+        ctx, plan.customer["id"], [ud.Line(cl.item, cl.qty, None, sd, to_decimal(cl.invoice_line["quantity"]))
+                                   for _, cl, sd in picked], ctx.currency, credit=True,
+        numbers=[n for n, _, _ in picked]))
     sh.line("Total credit", _money(sh, plan.total))
     sh.line("Outstanding after", _money(sh, plan.outstanding))
     if money_back is not None:
@@ -270,6 +292,7 @@ def _deposit_rows(plan) -> list[tuple[str | None, Decimal, dict]]:
 
 
 def read_set_credit_note(ctx: Ctx, inp: CreateCreditNote) -> list[tuple[str, str]]:
+    inp, _ = _in_stock_units(ctx, inp)
     plan, back = _plan_with_money(ctx, inp)
     money = [("account", back.bank["id"]), *[("sales_payment", p["id"]) for p, _, _ in back.on_invoices]] if back else []
     return [("company", ctx.company_id), _period(ctx, plan.when), *_invoice_rows(ctx, plan.invoice),
@@ -296,6 +319,7 @@ def _credit_result(ctx: Ctx, cn: dict) -> Result:
 
 
 def commit_credit_note(ctx: Ctx, inp: CreateCreditNote, key: str) -> Result:
+    inp, _ = _in_stock_units(ctx, inp)
     plan, back = _plan_with_money(ctx, inp)
     if back is None:
         return write_credit_plan(ctx, plan, key)

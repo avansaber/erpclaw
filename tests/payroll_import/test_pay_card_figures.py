@@ -44,3 +44,14 @@ def test_the_reversal_card_gives_the_total_its_figure(engine):
     b = _paid_books(engine)
     card = _propose(b, "reverse_pay_run", {"run": RUN})
     assert _rows(card, "Total") == [("5,382.51", ["5382.51"])]
+
+
+def test_the_link_card_gives_what_was_paid_beyond_what_was_owed_its_figure(engine):
+    b = _paid_books(engine)
+    entry = _entry(b, debits=(("2120", "4000.00"),))
+    card = _propose(b, "link_pay_run_payment", {"run": RUN, "entry": entry, "account": "2120",
+                                                "amount": "3911.37", "rest": "more_than_owed"})
+    assert _rows(card, "Amount") == [("3,911.37", ["3911.37"])]
+    assert _rows(card, "Open after") == [("0.00", ["0.00"])]
+    assert _rows(card, "More than owed") == [("88.63", ["88.63"])]
+    assert "The other 88.63: more than owed." in dict(card.card["lines"])["Rest"]

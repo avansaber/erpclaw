@@ -382,7 +382,7 @@ def test_non_gr_service_boundary_unchanged(world,monkeypatch,kind):
 
 def test_exact_committed_company_contract_scoped_replay(world):
     assert r.find_reverse_goods_received(world.ctx,"key") is None
-    world.c.replay = json.dumps({"text":"Reversed GR","data":{"number":"GR-1"},"figures":["1.00"],"amounts":[{"what":"value","of":"GR-1","value":"1.00","currency":"USD"}]})
+    world.c.replay = json.dumps({"text":"Reversed goods received GR-1, dated 2 Jan 2026: 1.00 USD.","data":{"number":"GR-1"},"figures":["1.00"],"amounts":[{"what":"value","of":"GR-1","value":"1.00","currency":"USD"}]})
     result = r.find_reverse_goods_received(world.ctx,"key")
     assert result.data == {"number":"GR-1"} and result.amounts[0].value == "1.00"
     q = world.c.queries[-1].compile().params

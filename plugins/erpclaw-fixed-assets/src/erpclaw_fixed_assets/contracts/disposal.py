@@ -668,8 +668,8 @@ def commit_dispose(ctx, inp, key):
     audit(ctx, "dispose_asset", asset.name, row["id"], detail={"disposal": disposal_id})
     sh = Shown(ctx.currency)
     proceeds = sh.amount(plan["proceeds"], "proceeds", row["number"])
-    gain = sh.amount(plan["gain"], "gain_loss", row["number"])
     accum = sh.amount(plan["accumulated"], "accumulated", row["number"])
+    gain = sh.amount(plan["gain"], "gain_loss", row["number"])
     text = (f"Disposed of asset {row['number']} on {inp.disposal_date}: proceeds {proceeds} {ctx.currency}, "
             f"accumulated depreciation {accum} {ctx.currency}, gain or loss {gain} {ctx.currency}.")
     data = {"asset": row["number"], "kind": inp.kind, "date": inp.disposal_date.isoformat(),

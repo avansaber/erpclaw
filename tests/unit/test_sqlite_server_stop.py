@@ -24,6 +24,7 @@ from erpclaw_core import files
 from erpclaw_core.common import company_ctx, new_id
 from erpclaw_core.db import make_engine
 
+from tests.support.work_wait import wait_while_working
 from tests.unit.test_sqlite_cli import ready_books
 
 GUIDE = Path(__file__).resolve().parents[2] / "README.md"
@@ -44,22 +45,36 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def start_server(home: Path, url: str) -> subprocess.Popen:
+def ignores_hangup(pid: int) -> bool:
+    """Whether the process has the hang-up signal set to be ignored (bit 0 of SigIgn in /proc/<pid>/status)."""
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith("SigIgn:"):
+            return bool(int(line.split()[1], 16) & 1)
+    raise AssertionError("no SigIgn line")
+
+
+def start_server(home: Path, url: str, hangup=signal.SIG_DFL) -> subprocess.Popen:
+    """The books server on the file, up when its health page answers. It starts with `hangup` for the hang-up
+    signal, not with what this run inherited: a run started with nohup ignores it, and so would the server."""
     port = free_port()
     env = {**os.environ, "HOME": str(home.parent), "ERPCLAW_HOME": str(home), "ERPCLAW_DATABASE_URL": url,
            "ERPCLAW_BOOKS_LISTEN": f"127.0.0.1:{port}", "ERPCLAW_BOOKS_PUBLIC_URL": f"http://127.0.0.1:{port}"}
     server = subprocess.Popen([sys.executable, "-m", "erpclaw_books_server.app"], env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True)
-    deadline = time.monotonic() + 60
-    while True:
+                              stderr=subprocess.STDOUT, text=True,
+                              preexec_fn=lambda: signal.signal(signal.SIGHUP, hangup))
+    server.health = f"http://127.0.0.1:{port}/health"
+
+    def answers() -> bool:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2):
-                return server
+            with urllib.request.urlopen(server.health, timeout=2):
+                return True
         except OSError:
-            if server.poll() is not None or time.monotonic() > deadline:
-                server.kill()
-                raise AssertionError(server.communicate()[0]) from None
-            time.sleep(0.1)
+            return False
+
+    if not wait_while_working(server, answers):
+        server.kill()
+        raise AssertionError(server.communicate()[0])
+    return server
 
 
 def has_last_row(path: Path) -> bool:
@@ -87,10 +102,12 @@ def test_the_guides_copy_holds_the_last_row_after_any_stop(tmp_path, monkeypatch
         engine.dispose()
         assert log.stat().st_size > 0  # the server still has the books open: the row is in the log
         server.send_signal(getattr(signal, stop))
-        said = server.communicate(timeout=60)[0]
+        stopped = wait_while_working(server, lambda: server.poll() is not None)
+        said = server.communicate(timeout=10)[0] if stopped else ""
     finally:
         server.kill()
         server.wait()
+    assert stopped, "the server did not stop after " + stop
     assert app.LOG_KEPT not in said
 
     if stop == "SIGKILL":
@@ -111,6 +128,32 @@ def test_the_guides_copy_holds_the_last_row_after_any_stop(tmp_path, monkeypatch
     with copied.connect() as conn:
         assert files.get(company_ctx(conn), stored) == PDF
     copied.dispose()
+
+
+@pytest.mark.skipif(not Path("/proc/self/status").is_file(), reason="the signal state is read from /proc, which this system lacks")
+def test_a_server_started_with_the_hangup_signal_ignored_keeps_ignoring_it(tmp_path, monkeypatch):
+    home = tmp_path / "erpclaw-books"
+    home.mkdir()
+    monkeypatch.setenv("ERPCLAW_HOME", str(home))
+    engine, url, _cid = ready_books(home)
+    engine.dispose()
+    server = start_server(home, url, hangup=signal.SIG_IGN)
+    try:
+        assert ignores_hangup(server.pid)  # the server did not put its own stop in place of the ignore
+        server.send_signal(signal.SIGHUP)
+        # An ignored hang-up stops nothing: the wait for an exit ends because the idle server does no work, in
+        # one window, and the server is still up and answering.
+        began = time.monotonic()
+        assert not wait_while_working(server, lambda: server.poll() is not None, window=6.0)
+        assert time.monotonic() - began < 30
+        assert ignores_hangup(server.pid)
+        with urllib.request.urlopen(server.health, timeout=30):
+            pass
+        server.send_signal(signal.SIGTERM)
+        assert wait_while_working(server, lambda: server.poll() is not None)
+    finally:
+        server.kill()
+        server.wait()
 
 
 def test_a_stop_that_cannot_empty_the_log_says_so_and_keeps_the_rows(tmp_path):

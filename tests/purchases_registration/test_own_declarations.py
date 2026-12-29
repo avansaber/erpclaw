@@ -43,7 +43,7 @@ def test_the_series_voucher_types_owed_source_and_file_types():
     manifest = _manifest()
     assert manifest.series == ["BILL", "PO", "PRN", "RTN", "PCN"]
     assert manifest.voucher_types == ["supplier_bill", "purchase_receipt", "purchase_return",
-                                      "supplier_credit"]
+                                      "supplier_credit", "purchase_line_settlement"]
     assert manifest.owed_sources == [OwedSource("supplier_bill", "payable", item=True),
                                      OwedSource("supplier_bill:reversal", "payable"),
                                      OwedSource("supplier_credit", "payable", item=False)]

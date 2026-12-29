@@ -26,16 +26,19 @@ from erpclaw_core.masters import customer_label, find_item
 from erpclaw_core.money import fmt_qty, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
+from erpclaw_core.previews import show_card_rows
 
 from . import attachments as at
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_words as uw
 from .invoices import Number, _money, _period, _stock_books
 
 
 class ReturnItem(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
-    quantity: Number = Field(description="How many come back, as the owner said.")
+    quantity: Number = Field(description=uw.QUANTITY_BACK_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=ss.not_named, description=uw.UNIT_FIELD_COUNT)
     lot: str | None = Field(
         default=None, max_length=140, exclude_if=ss.not_named,
         description="The lot the goods come back into, only when the owner named one.")
@@ -68,6 +71,7 @@ class ReturnLine:
     delivery_line: dict
     item: dict
     part: ss.Part
+    asked: int | None = None  # the line of the input it comes back for (none when everything comes back)
 
 
 @dataclass
@@ -140,20 +144,20 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
                   key=lambda d: (line_no[d["order_line_id"]], d["stock_line"] or 0))
     left_of = {d["id"]: state.uninvoiced(d) for d in mine if d["stock_entry_id"] is not None}
     whole = dict(left_of)  # what each delivery line may still take back, before this return takes any
-    picked: list[tuple[dict, Decimal, str | None, str | None]] = []
+    picked: list[tuple[dict, Decimal, str | None, str | None, int | None]] = []
     if inp.everything:
-        picked = [(d, left_of[d["id"]], None, None) for d in mine if left_of.get(d["id"], ss.ZERO) > 0]
+        picked = [(d, left_of[d["id"]], None, None, None) for d in mine if left_of.get(d["id"], ss.ZERO) > 0]
         if not picked:
             raise Refusal(f"Nothing on {delivery['number']} can come back into stock: what it delivered from stock "
                           "is invoiced or already returned, or it delivered nothing from stock.", "nothing_to_return")
     else:
-        for li in inp.items or []:
-            picked += [(d, qty, li.lot or None, li.serial or None)
+        for k, li in enumerate(inp.items or []):
+            picked += [(d, qty, li.lot or None, li.serial or None, k)
                        for d, qty in _asked(ctx, delivery, mine, items, left_of, li)]
-    ss.guard(ctx, [items[d["order_line_id"]] for d, _, _, _ in picked])
+    ss.guard(ctx, [items[d["order_line_id"]] for d, _, _, _, _ in picked])
     lines: list[ReturnLine] = []
     used: dict = {}
-    for d, qty, lot, serial in picked:  # one part for each lot or serial it comes back to
+    for d, qty, lot, serial, k in picked:  # one part for each lot or serial it comes back to
         item = items[d["order_line_id"]]
         issue = ss.Part("sales_delivery", delivery["id"], d["stock_line"], d["warehouse_id"], "", delivery["number"],
                         whole[d["id"]])
@@ -161,7 +165,7 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
         if need > 0:
             raise Refusal(f"Only {fmt_qty(qty - need)} of {item['name']} on {delivery['number']} can still come "
                           "back into stock.", "return_exceeds_issue")
-        lines += [ReturnLine(d, item, part) for part in parts]
+        lines += [ReturnLine(d, item, part, k) for part in parts]
     stock_lines, read_set = ss.plan_stock_return(ctx, when, [line.part for line in lines],
                                                  voucher_type="sales_return")
     for line in lines:
@@ -175,15 +179,30 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
     return ReturnPlan(delivery, order, customer, when, lines, total, stock_lines, read_set)
 
 
+def _in_stock_units(ctx: Ctx, inp: RecordSalesReturn) -> tuple[RecordSalesReturn, list]:
+    """The return as every later step reads it: each line said in a unit put into the item's stock unit, once, here;
+    and beside it what each line said, for the card only."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items or [])
+    lines, said = uw.in_stock_units(ctx, inp.items, ctx.currency, priced=False)
+    return inp.model_copy(update={"items": lines}), said
+
+
 def preview_return(ctx: Ctx, inp: RecordSalesReturn) -> Preview:
+    inp, said = _in_stock_units(ctx, inp)
     plan = _plan_return(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Delivery", f"{plan.delivery['number']} for {plan.order['number']}")
     sh.line("Customer", customer_label(ctx, plan.customer))
+    parts_of = [line.asked for line in plan.lines]
+    book_units = uw.books_units(ctx, [], said)
     for line in plan.lines:  # where each quantity goes back, and at what cost: inside the digest
         p = line.part
-        sh.line("Return", f"{fmt_qty(p.qty)} x {line.item['name']} into {p.warehouse_name} at {sh.amount(p.cost)}")
-        ss.show_card_rows(sh, p.card_rows)
+        row = f"{fmt_qty(p.qty)} x {line.item['name']} into {p.warehouse_name} at {sh.amount(p.cost)}"
+        if line.asked is not None and said[line.asked] is not None and parts_of.count(line.asked) == 1:
+            row = uw.with_unit_words(ctx, sh, row, line.item, p.qty, book_units, said[line.asked])
+        sh.line("Return", row)
+        show_card_rows(sh, p.card_rows)
     sh.line("Total cost", _money(sh, plan.total))
     sh.line("Date", f"{plan.when:%d %b %Y}")
     if inp.date is None:
@@ -200,6 +219,7 @@ def preview_return(ctx: Ctx, inp: RecordSalesReturn) -> Preview:
 
 
 def read_set_return(ctx: Ctx, inp: RecordSalesReturn) -> list[tuple[str, str]]:
+    inp, _ = _in_stock_units(ctx, inp)
     plan = _plan_return(ctx, inp)
     return [("company", ctx.company_id), _period(ctx, plan.when), ("sales_order", plan.order["id"]),
             ("sales_delivery", plan.delivery["id"]),
@@ -217,6 +237,7 @@ def _return_result(ctx: Ctx, number: str, delivery: str, order: str, status: str
 
 
 def commit_return(ctx: Ctx, inp: RecordSalesReturn, key: str) -> Result:
+    inp, _ = _in_stock_units(ctx, inp)
     plan = _plan_return(ctx, inp)
     number = next_number(ctx, "SR", plan.when)
     ledger.lock_chain(ctx)

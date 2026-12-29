@@ -95,6 +95,9 @@ def books(monkeypatch):
         return {"accepted": accepted, "returned": returned, "billed": billed,
                 "rest": rest, "rate": rate, "value": value}
 
+    stock_on = {"on": True}
+    fake.stock_on = stock_on
+    monkeypatch.setattr(bill_goods, "is_enabled", lambda conn, name: stock_on["on"])
     monkeypatch.setattr(bill_goods, "net_rate", _fake_net_rate)
     monkeypatch.setattr(bill_goods, "receipt_line_totals", _fake_totals)
     monkeypatch.setattr(masters, "find_item",
@@ -202,8 +205,10 @@ def test_no_open_order_is_refused_with_the_named_sentence(books):
         bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
     assert exc.value.code == "goods_line_no_order"
     assert exc.value.message == (f"{ITEM} is on no open order of Harbor Metals. "
-                                 "Name the order. If the goods came with a delivery and no order, send goods_received "
-                                 "with that delivery's number.")
+                                 "If the goods were ordered, name the order. If they came without an order, record "
+                                 "the delivery first with record_goods_received, then send goods_received with its "
+                                 "number.")
+    assert exc.value.data["next_action"] == "record_goods_received"
 
 
 def test_no_open_order_names_the_one_open_delivery(books):
@@ -217,7 +222,28 @@ def test_no_open_order_names_the_one_open_delivery(books):
     fake.deliveries.append({"source_number": "GR-2026-00009", "outstanding": D("12.00"), "currency": "USD"})
     with pytest.raises(Refusal) as exc:
         bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
-    assert "Name the order." in exc.value.message and "GR-2026-00007" not in exc.value.message
+    assert exc.value.message == (f"{ITEM} is on no open order of Harbor Metals. If the goods were ordered, name "
+                                 "the order. If they came without an order, send goods_received with the number of "
+                                 "the delivery: GR-2026-00007 or GR-2026-00009.")
+    assert "next_action" not in exc.value.data
+
+
+def test_five_open_deliveries_are_named_at_most_and_the_stock_app_off_leaves_the_delivery_out(books):
+    fake, ctx = books
+    fake.deliveries = [{"source_number": f"GR-2026-0000{n}", "outstanding": D("1.00"), "currency": "USD"}
+                       for n in range(1, 8)]
+    with pytest.raises(Refusal) as exc:
+        bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
+    assert exc.value.message.endswith("with the number of the delivery: GR-2026-00001, GR-2026-00002, "
+                                      "GR-2026-00003, GR-2026-00004 or GR-2026-00005.")
+    fake.stock_on["on"] = False
+    for deliveries in ([], fake.deliveries[:2]):
+        fake.deliveries = deliveries
+        with pytest.raises(Refusal) as exc:
+            bill_goods.resolve_all(ctx, SUPPLIER, [_request()], "USD")
+        assert exc.value.message == (f"{ITEM} is on no open order of Harbor Metals. If the goods were ordered, "
+                                     "name the order.")
+        assert "next_action" not in exc.value.data
 
 
 def test_named_order_paths(books):

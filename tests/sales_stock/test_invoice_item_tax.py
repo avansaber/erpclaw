@@ -145,8 +145,8 @@ def test_a_rate_that_is_the_own_price_is_told_within_the_limit(books):
     _limit(eng, owner)
     out = _within(eng, owner, "create_invoice", _invoice(("Steel Beam", 2, {"rate": "50.00"})))
     assert out["data"]["total"] == "100.00"  # the tax is in the price
-    assert "50.00 is the item's own price, so VAT in is in it (4.55)." in out["text"]
-    assert {a["value"] for a in out["amounts"]} >= {"100.00", "4.55"}
+    assert "Steel Beam: 50.00 is the item's own price, so VAT in is in it (9.09 on this line)." in out["text"]
+    assert {a["value"] for a in out["amounts"]} >= {"100.00", "9.09"}
 
 
 def test_an_order_that_grows_with_a_tax_on_top_is_told_within_the_limit(books):
@@ -361,8 +361,8 @@ def test_a_draft_that_took_an_own_price_with_a_tax_says_so_when_it_is_submitted(
     _limit(eng, owner)
     out = _within(eng, owner, "submit_invoice", {"invoice": number})
     assert out["data"]["total"] == "100.00"
-    assert "50.00 is the item's own price, so VAT in is in it (4.55)." in out["text"]
-    assert {a["value"] for a in out["amounts"]} >= {"100.00", "4.55"}
+    assert "Steel Beam: 50.00 is the item's own price, so VAT in is in it (9.09 on this line)." in out["text"]
+    assert {a["value"] for a in out["amounts"]} >= {"100.00", "9.09"}
 
 
 def test_a_draft_that_took_a_guessed_form_asks_when_it_is_submitted_within_the_limit(books):

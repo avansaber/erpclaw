@@ -147,7 +147,7 @@ def test_a_rest_with_no_exact_decimal_is_told_in_the_base_unit(books):
 
 
 def test_a_rest_that_is_not_exact_in_any_unit_gives_no_words():
-    from erpclaw_sales.unit_words import _words
+    from erpclaw_core.units import _case_words as _words
 
     dozen = {"name": "dozen", "factor": D(12)}
     case = {"name": "case 100", "factor": D(100)}

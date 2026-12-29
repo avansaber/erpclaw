@@ -40,7 +40,10 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests" / "chatside"))
 
-from _opencode_tree import PIN, make_tree, remove_tree, source_dir  # noqa: E402
+from _opencode_tree import (  # noqa: E402
+    PIN, bun_environment, bun_running_test, make_tree, remove_tree, source_dir,
+)
+from tests.support.work_wait import run_with_outer_limit  # noqa: E402
 from chatside import mock_model as mock_model_mod  # noqa: E402
 from chatside import settings as S  # noqa: E402
 
@@ -142,6 +145,21 @@ def tree(tmp_path_factory):
     remove_tree(dst)
 
 
+# The one limit of a bun run of the suite, in seconds.
+OUTER_LIMIT_S = 1800
+
+
+def _run_suite(tree, env):
+    """The suite in one bun run. Bun's limit for one test is off (it is wall-clock time for processor work, and the
+    app's cold start falls in the first test); the run has one outer limit, and the failure at the limit names the test
+    that was running. The run gets an environment built from an allow list (the suite's own variables are `env`), so that
+    the console shows each test as it ends."""
+    shown = bun_environment(env)
+    cwd = tree / "packages" / "tui"
+    command = [_bun(), "test", "--timeout", "0", f"./{SUITE}"]
+    return run_with_outer_limit(command, cwd, shown, OUTER_LIMIT_S, lambda output: bun_running_test(output, command, cwd))
+
+
 def test_the_full_screen_chat_refuses_every_image_and_pdf_and_sends_the_text(tree, tmp_path):
     """The clipboard's image, a pasted path (plain, quoted, escaped, a ``file://`` address, a HEIC, an SVG, two
     paths) and a copied path from the clipboard: each shows the words, attaches nothing and leaves the composer's
@@ -156,9 +174,8 @@ def test_the_full_screen_chat_refuses_every_image_and_pdf_and_sends_the_text(tre
     and an image together (two paths, also an image's address with a PDF's quoted path) is refused whole."""
     temp = tmp_path / "bun-temp"
     temp.mkdir()
-    env = dict(os.environ, TMPDIR=str(temp))
-    r = subprocess.run([_bun(), "test", "--timeout", "30000", f"./{SUITE}"], cwd=tree / "packages" / "tui",
-                       env=env, capture_output=True, text=True, timeout=600)
+    env = {"TMPDIR": str(temp)}
+    r = _run_suite(tree, env)
     out = r.stdout + r.stderr
     assert r.returncode == 0, out[-6000:]
     assert re.search(r"\b20 pass\b", out) and re.search(r"\b0 fail\b", out), out[-4000:]
@@ -509,10 +526,8 @@ def test_an_editor_mention_with_its_lines_gets_the_words_and_the_typed_text_goes
     other cases run with it and pass again."""
     temp = tmp_path / "bun-temp"
     temp.mkdir()
-    env = dict(os.environ, TMPDIR=str(temp), **{MENTIONS_ENV: "1"})
-    env.pop("CLAUDE_CODE_SSE_PORT", None)
-    r = subprocess.run([_bun(), "test", "--timeout", "30000", f"./{SUITE}"], cwd=tree / "packages" / "tui",
-                       env=env, capture_output=True, text=True, timeout=600)
+    env = {"TMPDIR": str(temp), MENTIONS_ENV: "1"}
+    r = _run_suite(tree, env)
     out = r.stdout + r.stderr
     assert r.returncode == 0, out[-6000:]
     assert re.search(r"\b43 pass\b", out) and re.search(r"\b0 fail\b", out), out[-4000:]

@@ -1,17 +1,19 @@
 diff --git a/packages/ai/src/route/client.ts b/packages/ai/src/route/client.ts
-index 9781477..2927ba3 100644
+index 9781477..44aa928 100644
 --- a/packages/ai/src/route/client.ts
 +++ b/packages/ai/src/route/client.ts
-@@ -143,6 +143,8 @@ export interface Interface {
+@@ -143,6 +143,10 @@ export interface Interface {
  
  export interface StreamOptions {
    readonly http?: HttpMiddleware
 +  /** Runs on the provider body after a request hook has had its chance to replace it. */
 +  readonly beforeSend?: HttpMiddleware
++  /** Sees each event that the provider's answer gives, before the caller does. */
++  readonly afterReceive?: (event: LLMEvent) => void
    readonly webSocket?: WebSocketChannelExecutor
  }
  
-@@ -157,7 +159,7 @@ export interface GenerateMethod {
+@@ -157,7 +161,7 @@ export interface GenerateMethod {
  export type CompactOperation = (
    request: LLMRequest,
    executor: RequestExecutor.Interface,
@@ -20,7 +22,7 @@ index 9781477..2927ba3 100644
  ) => Effect.Effect<CompactionResponse, AIError>
  
  export type TriggerCompactOperation = (
-@@ -172,7 +174,7 @@ export interface CompactionOperations {
+@@ -172,7 +176,7 @@ export interface CompactionOperations {
    readonly trigger?: TriggerCompactOperation
  }
  
@@ -29,7 +31,7 @@ index 9781477..2927ba3 100644
    readonly mechanism?: "endpoint"
    readonly webSocket?: never
  }
-@@ -607,8 +609,9 @@ export const compileRequest = Effect.fn("LLM.compileRequest")(function* (request
+@@ -607,8 +611,11 @@ export const compileRequest = Effect.fn("LLM.compileRequest")(function* (request
  const streamRequestWith = (runtime: TransportRuntime) => (request: LLMRequest, options?: StreamOptions) =>
    Stream.unwrap(
      Effect.gen(function* () {
@@ -37,11 +39,13 @@ index 9781477..2927ba3 100644
 -      return compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, options)
 +      const checked = { ...options, http: RequestExecutor.composeMiddleware(options?.http, options?.beforeSend) }
 +      const compiled = yield* compile(request, checked)
-+      return compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, checked)
++      const events = compiled.route.streamPrepared(compiled.prepared, compiled.request, runtime, checked)
++      const afterReceive = options?.afterReceive
++      return afterReceive ? events.pipe(Stream.tap((event) => Effect.sync(() => afterReceive(event)))) : events
      }),
    )
  
-@@ -670,10 +673,11 @@ export const layer: Layer.Layer<Service, never, RequestExecutor.Service> = Layer
+@@ -670,10 +677,11 @@ export const layer: Layer.Layer<Service, never, RequestExecutor.Service> = Layer
      ): Effect.Effect<CompactionResponse, AIError>
      function compact(request: LLMRequest, options?: EndpointCompactOptions | TriggerCompactOptions) {
        return Effect.suspend((): Effect.Effect<CompactionResponse | CompactionCheckpointResponse, AIError> => {
@@ -1885,15 +1889,15 @@ index e1df47e..0d2515f 100644
          return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
 diff --git a/packages/core/src/session/erpclaw-key-check.ts b/packages/core/src/session/erpclaw-key-check.ts
 new file mode 100644
-index 0000000..c6fee31
+index 0000000..d5cf9ec
 --- /dev/null
 +++ b/packages/core/src/session/erpclaw-key-check.ts
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,350 @@
 +import { createHash } from "node:crypto"
 +import { findNodeAtLocation, parseTree, type Node, type ParseError } from "jsonc-parser"
 +import { Effect } from "effect"
 +import { ERPCLAW_CREDENTIAL_WITHHELD, erpclawKeyKind, erpclawNamedValueKind } from "../../../util/src/erpclaw-key-check.js"
-+import { AIError, InvalidRequestError, Media, type LLMRequest } from "@opencode/ai/effect"
++import { AIError, InvalidRequestError, Media, type LLMEvent, type LLMRequest } from "@opencode/ai/effect"
 +import type { HttpMiddleware } from "@opencode/ai/route"
 +
 +// Require canonical base64 so that two different wire strings cannot share an exemption
@@ -1997,14 +2001,161 @@ index 0000000..c6fee31
 +  return ranges
 +}
 +
++// A provider's own sealed reasoning (encrypted reasoning, a thinking signature, a thought signature) is long random
++// text, so the shape of a key can turn up in it by chance. It is not read only when all of this holds: it stands in the
++// field of that kind inside a reasoning part of the model's own answer; this chat program received exactly that text
++// from that provider, for this conversation and this model, in a reasoning part of the answer; and it goes back to the
++// same provider, model, protocol and host. The name of a field alone opens nothing. The record is a digest of each
++// such text, held in memory only: after a restart a stored sealed text is read like any other text.
++export interface SealedTexts {
++  readonly session: string
++  readonly provider: string
++  readonly model: string
++  readonly protocol: string
++  readonly metadataKey: string
++  /** The host and port of the last request that left with this record; set when the check let it go. */
++  host?: string
++}
++
++type SealedValue = readonly [kind: string, value: unknown]
++
++const RESPONSES = (native: Record<string, unknown>): SealedValue[] => [
++  ["reasoning.encrypted_content", native.reasoningEncryptedContent],
++]
++
++// The fields of each protocol that our settings can use, as the provider's answer gives them (the stored metadata of
++// a reasoning part). Each entry has its one place in the request body below.
++const RECEIVED: Record<string, (native: Record<string, unknown>) => SealedValue[]> = {
++  "openai-responses": RESPONSES,
++  "xai-responses": RESPONSES,
++  "anthropic-messages": (native) => [
++    ["thinking.signature", native.signature],
++    ["redacted_thinking.data", native.redactedData],
++  ],
++  gemini: (native) => [["thought.thoughtSignature", native.thoughtSignature]],
++  "openrouter-chat": (native) =>
++    (Array.isArray(native.reasoningDetails) ? native.reasoningDetails : []).flatMap((detail): SealedValue[] => {
++      if (!detail || typeof detail !== "object") return []
++      const entry = detail as Record<string, unknown>
++      if (entry.type === "reasoning.encrypted") return [["reasoning.encrypted.data", entry.data]]
++      if (entry.type === "reasoning.text") return [["reasoning.text.signature", entry.signature]]
++      return []
++    }),
++}
++
++const SEALED_LIMIT = 50_000
++const sealedSeen = new Set<string>()
++
++const sealedEntry = (sealed: SealedTexts, host: string, kind: string, value: string) =>
++  JSON.stringify([
++    sealed.session,
++    sealed.provider,
++    sealed.model,
++    sealed.protocol,
++    host,
++    kind,
++    createHash("sha256").update(value, "utf8").digest("hex"),
++  ])
++
++/** The host and port that a request goes to, with the scheme's own port when the address names none. */
++export function erpclawSealedHost(url: string): string | undefined {
++  try {
++    const parsed = new URL(url)
++    const port =
++      parsed.port || ({ "https:": "443", "wss:": "443", "http:": "80", "ws:": "80" } as Record<string, string>)[parsed.protocol]
++    return port ? `${parsed.hostname.toLowerCase()}:${port}` : undefined
++  } catch {
++    return undefined
++  }
++}
++
++export function erpclawSealedTexts(input: Omit<SealedTexts, "host">): SealedTexts {
++  return { ...input }
++}
++
++/** Records the sealed texts of the reasoning parts of a provider's answer, after its request left this program. */
++export const erpclawSealedReceiver = (sealed: SealedTexts) => (event: LLMEvent) => {
++  if (event.type !== "reasoning-start" && event.type !== "reasoning-delta" && event.type !== "reasoning-end") return
++  const host = sealed.host
++  const read = RECEIVED[sealed.protocol]
++  const native = event.providerMetadata?.[sealed.metadataKey]
++  if (host === undefined || read === undefined || !native || typeof native !== "object") return
++  for (const [kind, value] of read(native as Record<string, unknown>)) {
++    if (typeof value !== "string" || value === "") continue
++    const entry = sealedEntry(sealed, host, kind, value)
++    sealedSeen.delete(entry)
++    sealedSeen.add(entry)
++    if (sealedSeen.size > SEALED_LIMIT) sealedSeen.delete(sealedSeen.values().next().value!)
++  }
++}
++
++export interface SealedCheck {
++  readonly texts: SealedTexts
++  readonly host: string
++}
++
++// The string nodes of the request body that hold a sealed text this program received for this route. Only the one
++// place of each kind in the top-level request counts: a tool answer, a file or a typed text sits elsewhere, and a
++// string that holds JSON is read with no exemption.
++function sealedNodes(root: Node, check: SealedCheck) {
++  const nodes = new Set<Node>()
++  const take = (node: Node | undefined, kind: string) => {
++    if (node?.type !== "string" || typeof node.value !== "string" || node.value === "") return
++    if (sealedSeen.has(sealedEntry(check.texts, check.host, kind, node.value))) nodes.add(node)
++  }
++  const type = (node: Node) => field(node, "type")?.value
++  switch (check.texts.protocol) {
++    case "openai-responses":
++    case "xai-responses":
++      for (const item of items(root, "input")) {
++        if (type(item) === "reasoning") take(field(item, "encrypted_content"), "reasoning.encrypted_content")
++      }
++      break
++    case "anthropic-messages":
++      for (const message of items(root, "messages")) {
++        if (field(message, "role")?.value !== "assistant") continue
++        for (const part of items(message, "content")) {
++          if (type(part) === "thinking") take(field(part, "signature"), "thinking.signature")
++          if (type(part) === "redacted_thinking") take(field(part, "data"), "redacted_thinking.data")
++        }
++      }
++      break
++    case "gemini":
++      for (const content of items(root, "contents")) {
++        if (field(content, "role")?.value !== "model") continue
++        for (const part of items(content, "parts")) {
++          if (field(part, "thought")?.value === true) take(field(part, "thoughtSignature"), "thought.thoughtSignature")
++        }
++      }
++      break
++    case "openrouter-chat":
++      for (const message of items(root, "messages")) {
++        if (field(message, "role")?.value !== "assistant") continue
++        for (const detail of items(message, "reasoning_details")) {
++          if (type(detail) === "reasoning.encrypted") take(field(detail, "data"), "reasoning.encrypted.data")
++          if (type(detail) === "reasoning.text") take(field(detail, "signature"), "reasoning.text.signature")
++        }
++      }
++      break
++  }
++  return nodes
++}
++
 +// Scan the serialized text in source order. The syntax tree supplies offsets and
 +// decoded strings, and preserves repeated names so ambiguous objects can be refused.
-+function inspectWire(body: string, media?: ReturnType<typeof admittedMedia>, embedded = false): boolean {
++function inspectWire(
++  body: string,
++  media?: ReturnType<typeof admittedMedia>,
++  embedded = false,
++  sealed?: SealedCheck,
++): boolean {
 +  if (!/^\s*[\[{]/.test(body)) return !!media || !!erpclawKeyKind(body)
 +  const errors: ParseError[] = []
 +  const root = parseTree(body, errors, { disallowComments: true })
 +  if (!root || errors.length) return !embedded || !!erpclawKeyKind(body)
 +  const ranges = media?.digests.size ? attachmentRanges(root, body, media) : new Map<Node, number>()
++  // A sealed text is skipped whole; the text around it is still read, in pieces that never join across it.
++  if (sealed && !embedded) for (const node of sealedNodes(root, sealed)) ranges.set(node, node.offset + 1)
 +  let offset = 0
 +  function inspect(node: Node): boolean {
 +    if (node.type === "object") {
@@ -2036,15 +2187,27 @@ index 0000000..c6fee31
 +  return inspect(root) || !!erpclawKeyKind(body.slice(offset))
 +}
 +
-+export function erpclawWireHasKey(body: string, media?: ReturnType<typeof admittedMedia>) {
++export function erpclawWireHasKey(body: string, media?: ReturnType<typeof admittedMedia>, sealed?: SealedCheck) {
 +  try {
-+    return inspectWire(body, media)
++    return inspectWire(body, media, false, sealed)
 +  } catch {
 +    return true
 +  }
 +}
 +
-+const withheld = () => new AIError({ reason: new InvalidRequestError({ message: ERPCLAW_CREDENTIAL_WITHHELD }) })
++// Our own refusals carry this one object as their cause, so that the page can tell them from a provider's error by
++// the error itself, never by its words. The stream client builds a new error from the reason's fields when a stream
++// fails (the WebSocket path among them); the cause is one of those fields, so the mark stays. No provider answer can
++// hold this object.
++const OUR_REFUSAL = new Error("Withheld by the chat's own key check.")
++
++export const erpclawWithheld = () =>
++  new AIError({ reason: new InvalidRequestError({ message: ERPCLAW_CREDENTIAL_WITHHELD, cause: OUR_REFUSAL }) })
++
++export const erpclawWithheldByCheck = (error: unknown) =>
++  error instanceof AIError && error.reason._tag === "InvalidRequest" && error.reason.cause === OUR_REFUSAL
++
++const withheld = erpclawWithheld
 +
 +function bodyBytes(bytes: Uint8Array, encoding?: string) {
 +  if (!encoding || encoding === "identity") return bytes
@@ -2055,23 +2218,31 @@ index 0000000..c6fee31
 +
 +// Inside the request hooks, after the adapter has joined text and encoded tool results.
 +// Decode a copy when the transport uses compression. Send the original bytes on success.
-+export const checkProviderBody = (media: ReturnType<typeof admittedMedia>): HttpMiddleware => (request, send) =>
-+  Effect.gen(function* () {
-+    if (request.body._tag === "Empty") return yield* send(request)
-+    if (request.body._tag !== "Uint8Array") return yield* withheld()
-+    const bytes = request.body.body
-+    const safe = yield* Effect.try({
-+      try() {
-+        const body = bodyBytes(bytes, request.headers["content-encoding"])
-+        return body !== undefined && !erpclawWireHasKey(
-+          new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), media,
-+        )
-+      },
-+      catch: () => withheld(),
++export const checkProviderBody =
++  (media: ReturnType<typeof admittedMedia>, sealed?: SealedTexts): HttpMiddleware =>
++  (request, send) =>
++    Effect.gen(function* () {
++      const host = sealed ? erpclawSealedHost(request.url) : undefined
++      const check = sealed && host ? { texts: sealed, host } : undefined
++      if (request.body._tag === "Empty") {
++        if (sealed) sealed.host = host
++        return yield* send(request)
++      }
++      if (request.body._tag !== "Uint8Array") return yield* withheld()
++      const bytes = request.body.body
++      const safe = yield* Effect.try({
++        try() {
++          const body = bodyBytes(bytes, request.headers["content-encoding"])
++          return body !== undefined && !erpclawWireHasKey(
++            new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body), media, check,
++          )
++        },
++        catch: () => withheld(),
++      })
++      if (!safe) return yield* withheld()
++      if (sealed) sealed.host = host
++      return yield* send(request)
 +    })
-+    if (!safe) return yield* withheld()
-+    return yield* send(request)
-+  })
 diff --git a/packages/core/src/session/error.ts b/packages/core/src/session/error.ts
 index 5d0fb77..47c4d96 100644
 --- a/packages/core/src/session/error.ts
@@ -2090,7 +2261,7 @@ index 5d0fb77..47c4d96 100644
    "Session.CompactionConflictError",
    {
 diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
-index 3609f34..74db52e 100644
+index 3609f34..47fa534 100644
 --- a/packages/core/src/session/model-request.ts
 +++ b/packages/core/src/session/model-request.ts
 @@ -14,9 +14,11 @@ import {
@@ -2101,7 +2272,7 @@ index 3609f34..74db52e 100644
    type ToolResultPart,
    UserMessage,
  } from "@opencode/ai/effect"
-+import { checkProviderBody, admittedMedia } from "./erpclaw-key-check.js"
++import { checkProviderBody, admittedMedia, erpclawSealedReceiver, erpclawSealedTexts } from "./erpclaw-key-check.js"
  import type { StreamOptions } from "@opencode/ai/route"
  import type {
    SessionCompaction,
@@ -2208,61 +2379,81 @@ index 3609f34..74db52e 100644
          tools: Array.from(hooked, ([name, t]) => ({
            ...t,
            name,
-@@ -375,6 +436,7 @@ export const layer = Layer.effect(
+@@ -375,6 +436,15 @@ export const layer = Layer.effect(
          model: route === base.model.route ? base.model : LanguageModel.update(base.model, { route }),
          headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers,
        }
 +      const media = admittedMedia(request)
++      // The sealed reasoning of this conversation's own answers, for this provider and model only.
++      const sealed = erpclawSealedTexts({
++        session: session.id,
++        provider: model.ref.providerID,
++        model: model.ref.id,
++        protocol: request.model.route.protocol,
++        metadataKey: request.model.route.providerMetadataKey ?? request.model.provider,
++      })
        const hasHttpHooks =
          (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
          (yield* hooks.has("session", "http.response", model.ref.providerID))
-@@ -414,6 +476,7 @@ export const layer = Layer.effect(
+@@ -414,6 +484,8 @@ export const layer = Layer.effect(
            ? transport.bind(
                session.id,
                {
 +                inlineMedia: media,
++                sealed,
                  handshake: (connect) =>
                    hooks
                      .trigger("session", "experimental.ws.handshake", {
-@@ -438,7 +501,7 @@ export const layer = Layer.effect(
+@@ -438,7 +510,12 @@ export const layer = Layer.effect(
        return {
          event: shaped,
          request,
 -        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
-+        options: { beforeSend: checkProviderBody(media), ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
++        options: {
++          beforeSend: checkProviderBody(media, sealed),
++          afterReceive: erpclawSealedReceiver(sealed),
++          ...(http ? { http } : {}),
++          ...(webSocket ? { webSocket } : {}),
++        },
          retry: (event: Parameters<Prepared["retry"]>[0]) =>
            hooks.trigger("session", "retry", event).pipe(Effect.asVoid),
          // Permission.assert and the question tool throw declines as defects so tools cannot
 diff --git a/packages/core/src/session/model-transport.ts b/packages/core/src/session/model-transport.ts
-index 81c4a4b..beeec15 100644
+index 81c4a4b..61f9f72 100644
 --- a/packages/core/src/session/model-transport.ts
 +++ b/packages/core/src/session/model-transport.ts
-@@ -10,8 +10,10 @@ import {
-   type WebSocketConnection,
-   type WebSocketConnector,
+@@ -12,6 +12,13 @@ import {
  } from "@opencode/ai/route"
--import { AIError, AIErrorReason, TransportError, type TransportOperation } from "@opencode/ai/effect"
-+import { AIError, AIErrorReason, InvalidRequestError, TransportError, type TransportOperation } from "@opencode/ai/effect"
-+import { ERPCLAW_CREDENTIAL_WITHHELD } from "../../../util/src/erpclaw-key-check"
+ import { AIError, AIErrorReason, TransportError, type TransportOperation } from "@opencode/ai/effect"
  import { Hash } from "@opencode/util/hash"
-+import { erpclawWireHasKey, type admittedMedia } from "./erpclaw-key-check.js"
++import {
++  erpclawSealedHost,
++  erpclawWireHasKey,
++  erpclawWithheld,
++  type SealedTexts,
++  type admittedMedia,
++} from "./erpclaw-key-check.js"
  import { Cause, Clock, Context, Duration, Effect, Fiber, Layer, Metric, Queue, Scope, Semaphore, Stream } from "effect"
  import { Headers } from "effect/http"
  import { Socket } from "effect/socket"
-@@ -67,6 +69,7 @@ export interface Handshake {
+@@ -67,6 +74,8 @@ export interface Handshake {
   * frame after the driver builds it; `receive` sees each inbound frame before the driver observes it.
   */
  export interface Interceptor {
 +  readonly inlineMedia?: ReturnType<typeof admittedMedia>
++  readonly sealed?: SealedTexts
    readonly handshake?: (connect: Handshake) => Effect.Effect<Handshake>
    readonly send?: (frame: string) => Effect.Effect<string>
    readonly receive?: (frame: string) => Effect.Effect<string>
-@@ -375,6 +378,8 @@ export const makeLayer = (connector: WebSocketConnector) =>
+@@ -375,6 +384,11 @@ export const makeLayer = (connector: WebSocketConnector) =>
          const message = interceptor?.send
            ? yield* interceptor.send(create.message).pipe(Effect.onInterrupt(() => closeChannel(owner, channel)))
            : create.message
-+        if (erpclawWireHasKey(message, interceptor?.inlineMedia))
-+          return yield* new AIError({ reason: new InvalidRequestError({ message: ERPCLAW_CREDENTIAL_WITHHELD }) })
++        const sealed = interceptor?.sealed
++        const host = sealed ? erpclawSealedHost(exchange.connect.url) : undefined
++        if (erpclawWireHasKey(message, interceptor?.inlineMedia, sealed && host ? { texts: sealed, host } : undefined))
++          return yield* erpclawWithheld()
++        if (sealed) sealed.host = host
          yield* Effect.logDebug("session websocket sending", {
            sessionTransport: "websocket",
            phase: "send",
@@ -2373,6 +2564,33 @@ index d69dc95..52688a8 100644
        if (!selection || selection.primary?.ref.providerID === "ollama-local" ||
          selection.selected.ref.providerID === "ollama-local") return
        const title =
+diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
+index 29ee477..f6241de 100644
+--- a/packages/core/src/session/to-session-error.ts
++++ b/packages/core/src/session/to-session-error.ts
+@@ -7,6 +7,12 @@ import { AgentNotFoundError, StepFailedError } from "./error.js"
+ import { ModelResolver } from "../model-resolver.js"
+ import { ModelRetry } from "../model-retry.js"
+ import { SessionRunnerModel } from "./runner/model.js"
++import { erpclawWithheldByCheck } from "./erpclaw-key-check.js"
++import { ERPCLAW_CREDENTIAL_WITHHELD } from "../../../util/src/erpclaw-key-check"
++
++// ERPClaw: the words of a request that our own key check withheld.
++const ERPCLAW_WITHHELD_TYPE = "erpclaw.key-withheld"
++const ERPCLAW_WITHHELD_TEXT = `${ERPCLAW_CREDENTIAL_WITHHELD} If the next message is stopped too, start a new conversation.`
+ 
+ const tokenSharingMessages = {
+   subscription_sharing_user_not_eligible:
+@@ -59,6 +65,9 @@ export function toSessionError(cause: unknown): SessionError.Error {
+       case "InvalidProviderOutput":
+         return providerError("provider.invalid-output", cause.reason)
+       case "InvalidRequest":
++        // ERPClaw: our own key check withheld the request. Not a model provider's error type, so the page shows
++        // these words as they are, and says how to go on when the conversation keeps a text that is stopped again.
++        if (erpclawWithheldByCheck(cause)) return { type: ERPCLAW_WITHHELD_TYPE, message: ERPCLAW_WITHHELD_TEXT }
+         return providerError("provider.invalid-request", cause.reason)
+       case "UnsupportedOperation":
+         return providerError("provider.unsupported-operation", cause.reason)
 diff --git a/packages/core/test/session-model-request-hooks.test.ts b/packages/core/test/session-model-request-hooks.test.ts
 index 94d7ec1..658ac0c 100644
 --- a/packages/core/test/session-model-request-hooks.test.ts

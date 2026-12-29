@@ -35,6 +35,7 @@ from . import tax_words
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_doubts as ud
 from . import unit_words as uw
 
 
@@ -69,7 +70,8 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
 
 class ChangeItem(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
-    quantity: Number = Field(description="How many, exactly as the owner said.")
+    quantity: Number = Field(description=uw.QUANTITY_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=ss.not_named, description=uw.UNIT_FIELD_COUNT)
 
 
 class ChangeSalesOrder(Input):
@@ -135,6 +137,15 @@ def _kept_ship_text(ctx: Ctx, row_id: str | None) -> str | None:
     row = ctx.conn.execute(select(customer_address).where(
         customer_address.c.id == row_id)).mappings().first()
     return None if row is None else address_text(dict(row))
+
+
+def _in_stock_units(ctx: Ctx, inp: ChangeSalesOrder) -> tuple[ChangeSalesOrder, list]:
+    """The change as every later step reads it: each line said in a unit put into the item's stock unit, once, here;
+    and beside it what each line said, for the card only. An order is in the books currency."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items or [])
+    lines, said = uw.in_stock_units(ctx, inp.items, ctx.currency, priced=False)
+    return inp.model_copy(update={"items": lines}), said
 
 
 def _resolve_change(ctx: Ctx, inp: ChangeSalesOrder) -> ChangePlan:
@@ -224,16 +235,23 @@ def _kept_lines(plan: ChangePlan) -> list[dict]:
 
 
 def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
+    inp, said = _in_stock_units(ctx, inp)
     plan = _resolve_change(ctx, inp)
+    said = said if inp.items is not None else [None] * len(plan.priced)
     sh = Shown(ctx.currency)
     sh.line("Order", f"{plan.order['number']} for {customer_label(ctx, plan.customer)}")
-    book_units = uw.books_units(ctx, [p.item for p in plan.priced])
+    book_units = uw.books_units(ctx, [p.item for p in plan.priced], said)
     for k, p in enumerate(plan.priced):
         sh.line("Item", uw.with_unit_words(
             ctx, sh, f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}",
-            p.item, p.quantity, book_units))
+            p.item, p.quantity, book_units, said[k], p.rate, amount=p.amount))
         # a new line its list prices names the list; a kept line names none
         price_lists.card_list_filled(sh, k, p.price_list, plan.customer["name"])
+    # a line sent with no unit whose count looks like cases: a warning for each case line, and the card asks
+    doubts = ud.Doubts() if inp.items is None else ud.find(
+        ctx, plan.customer["id"], [ud.Line(p.item, p.quantity, None, said[k]) for k, p in enumerate(plan.priced)],
+        ctx.currency)
+    ud.show(sh, doubts)
     # A kept line whose quantity moves shows old → new. A kept line keeps its order rate, so its rate never moves.
     for p, was in zip(plan.priced, plan.kept):
         if was is not None and p.quantity != to_decimal(was["quantity"]):
@@ -261,10 +279,11 @@ def preview_change(ctx: Ctx, inp: ChangeSalesOrder) -> Preview:
     sh.title("Change a sales order")
     token = state_token(plan.order["id"], plan.revision, plan.when, plan.total, plan.percent, plan.money,
                    plan.ship_id, *words, *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
-    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=plan.total))
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=plan.total), policy_class=ss.card_class(doubts.ask))
 
 
 def read_set_change(ctx: Ctx, inp: ChangeSalesOrder) -> list[tuple[str, str]]:
+    inp, _ = _in_stock_units(ctx, inp)
     plan = _resolve_change(ctx, inp)
     rows: list[tuple[str, str]] = [("company", ctx.company_id), ("party", plan.customer["id"]),
                                    ("sales_order", plan.order["id"]),
@@ -286,6 +305,7 @@ def _changed_result(ctx: Ctx, number: str, total: Decimal, revision: int, when) 
 
 def commit_change(ctx: Ctx, inp: ChangeSalesOrder, key: str) -> Result:
     ss.lock_order(ctx, ss.find_order(ctx, inp.order)["id"])
+    inp, _ = _in_stock_units(ctx, inp)
     plan = _resolve_change(ctx, inp)
     order, rev = plan.order, plan.revision
     ctx.conn.execute(t.order_revision.insert().values(

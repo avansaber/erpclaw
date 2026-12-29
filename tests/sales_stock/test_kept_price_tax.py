@@ -23,7 +23,7 @@ from tests.sales_stock.test_invoice_item_tax import _hold
 from tests.sales_stock.test_second_issue_asks import _limit, _quote, _within
 
 D = Decimal
-OWN = "14.40 is the item's own price, so VAT in is in it (2.40)."
+OWN = "is the item's own price"  # the start of the sentence on an own price, whatever the figures
 
 
 @pytest.fixture
@@ -182,7 +182,7 @@ def test_an_order_at_a_said_rate_that_is_the_own_price_has_the_tax_in_it(shop):
     out = _candle_invoice_from_order(eng, owner, number)
     assert out["data"]["total"] == "14.40"
     assert _tax(eng, out["data"]["number"]) == D("0.00")  # the tax is in the price
-    assert OWN in out["text"]
+    assert "Candle: 14.40 is the item's own price, so VAT in is in it (2.40 on this line)." in out["text"]
 
 
 def test_an_order_from_before_the_mark_is_read_as_the_own_price_and_says_so(shop):
@@ -191,7 +191,7 @@ def test_an_order_from_before_the_mark_is_read_as_the_own_price_and_says_so(shop
     _forget_marks(eng)
     out = _candle_invoice_from_order(eng, owner, number)
     assert out["data"]["total"] == "14.40"  # as an invoice of before did: 2.40 is in the 14.40
-    assert OWN in out["text"]
+    assert "Candle: 14.40 is the item's own price, so VAT in is in it (2.40 on this line)." in out["text"]
 
 
 def test_a_quote_from_before_the_mark_is_read_as_the_own_price_and_says_so(shop):
@@ -202,7 +202,7 @@ def test_a_quote_from_before_the_mark_is_read_as_the_own_price_and_says_so(shop)
     _limit(eng, owner)
     out = _within(eng, owner, "convert_estimate", {"estimate": quote})
     assert out["data"]["total"] == "14.40"
-    assert OWN in out["text"]
+    assert "Candle: 14.40 is the item's own price, so VAT in is in it (2.40 on this line)." in out["text"]
 
 
 # ---------------------------------------------------------------- a deposit comes off the invoice of a quote
@@ -235,7 +235,7 @@ def test_a_deposit_keeps_the_told_words_of_the_invoice_of_a_quote_from_before_th
     _limit(eng, owner)
     out = _within(eng, owner, "convert_estimate", {"estimate": quote})
     assert out["data"]["total"] == "109.44"  # 144.00 less the deposit of 28.80 and the 5.76 of its tax
-    assert "14.40 is the item's own price, so VAT in is in it (2.40)." in out["text"]
+    assert "Candle: 14.40 is the item's own price, so VAT in is in it (24.00 on this line)." in out["text"]
 
 
 # ---------------------------------------------------------------- a draft keeps no mark

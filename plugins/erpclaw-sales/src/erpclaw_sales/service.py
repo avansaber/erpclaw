@@ -573,6 +573,14 @@ def _draft_compute(ctx: Ctx, request: dict, lines: list[dict]) -> list[dict | No
     return out
 
 
+def _tax_by_name(rows) -> dict[str, Decimal]:
+    """The amount of each tax on a line, by the name of the tax."""
+    out: dict[str, Decimal] = {}
+    for row in rows:
+        out[row["name"].casefold()] = out.get(row["name"].casefold(), Decimal(0)) + row["amount"]
+    return out
+
+
 def draft_tax_notes(ctx: Ctx, inv: dict, lines: list[dict], stored: InvoiceTax | None, discounted: list[Decimal],
                     labels: list[str]) -> TaxNotes | None:
     """The words of a draft's submission about its tax, as an invoice of its day has them. The stored rows stay:
@@ -621,7 +629,12 @@ def draft_tax_notes(ctx: Ctx, inv: dict, lines: list[dict], stored: InvoiceTax |
         if free is not None and sorted({item["name"].casefold() for item in taxes}) == sorted(
                 {item["tax"].casefold() for item in free["taxes"]}):
             words = free  # the stored tax is what the books choose: the words of that choice
-        tell += [w for w in words.get("tell") or [] if w["code"] in DRAFT_TELLS]
+        # the sentence on the item's own price names the tax that the books work out now: it stays only when that is
+        # the tax stored on the line, else the card would show a figure that is not on the invoice
+        same_tax = _tax_by_name(item for item in taxes) == _tax_by_name(
+            {"name": t["tax"], "amount": to_decimal(t["amount"])} for t in words.get("taxes") or [])
+        tell += [w for w in words.get("tell") or [] if w["code"] in DRAFT_TELLS
+                 and (w["code"] != "own_price" or same_tax)]
         ask += [w for w in words.get("ask") or [] if w["code"] in DRAFT_ASKS]
     if lacking:
         if not any(slots):
@@ -1677,6 +1690,7 @@ class PaymentPlan:
     books: str = ""                          # the functional currency
     allocation_bs: list[Decimal] = field(default_factory=list)    # B per allocation, in plan order
     allocation_gains: list[Decimal] = field(default_factory=list)  # g per allocation, in plan order
+    other_open: list[dict] = field(default_factory=list)  # open invoices in another currency, dated by the payment
 
     def posting_lines(self) -> list:
         if self.rate is None:
@@ -1823,6 +1837,15 @@ def _not_open(inv: dict) -> str:
         inv["status"], f"{inv['number']} is not open.")
 
 
+def currencies_of(invoices: list[dict], books: str) -> list[str]:
+    """The currencies of these invoices, each once, in order of the codes."""
+    return sorted({i["currency"] or books for i in invoices})
+
+
+def say_other_currencies(invoices: list[dict], books: str) -> str:
+    return f"Invoices in {' and '.join(currencies_of(invoices, books))} are open too; pay them in a payment of their own."
+
+
 def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: dict | None = None,
                  oldest_first: bool = False, account: str | None = None, method: str | None = None,
                  reference: str | None = None, currency: str | None = None, rate=None,
@@ -1883,6 +1906,10 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
             else bank_account(ctx, account, use_default=True, clearing=True))
     receivable = receivable_account(ctx)
     opens = open_invoices(ctx, customer["id"])
+    # With no invoice named the payment is in the books currency, so an open invoice in another currency is not
+    # a target; the card and the question say that these exist.
+    other_open = [i for i in opens if i["posting_date"] <= received and (i["currency"] or ctx.currency) != pay_ccy
+                  ] if invoice is None and not on_account else []
     opening_items = [dict(r) for r in ctx.conn.execute(select(m.customer_opening_receivable).where(
         m.customer_opening_receivable.c.company_id == ctx.company_id,
         m.customer_opening_receivable.c.customer_id == customer["id"],
@@ -1911,8 +1938,10 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
                 i["posting_date"] <= received and (i["currency"] or ctx.currency) == pay_ccy
                 for i in opening_items):
             options = [f"{i['number']} ({fmt(i['outstanding'], ctx.currency)} outstanding)" for i in targets]
-            raise Refusal(f"{customer['name']} has {len(targets)} open invoices: {'; '.join(options)}. Which should it "
-                          "go to, or oldest first?", "invoice_ambiguous", options=[*options, "oldest first"],
+            where = f" in {pay_ccy}" if other_open else ""
+            also = (" " + say_other_currencies(other_open, ctx.currency)) if other_open else ""
+            raise Refusal(f"{customer['name']} has {len(targets)} open invoices{where}: {'; '.join(options)}. Which "
+                          f"should it go to, or oldest first?{also}", "invoice_ambiguous", options=[*options, "oldest first"],
                           field="invoice", choices=[  # what each answer settles (the reference never leaves the engine)
                               *({"label": o, "ref": {"invoice": i["number"]}} for o, i in zip(options, targets)),
                               {"label": "oldest first", "ref": {"oldest_first": True}}])
@@ -1972,6 +2001,7 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
             (to_decimal(r["amount"]) == amount and window[0] <= r["posting_date"] <= window[1])
             or (_norm_ref(reference) and _norm_ref(r["reference"]) == _norm_ref(reference)))]
     plan.duplicates = dupes
+    plan.other_open = other_open
     return plan
 
 

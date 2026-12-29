@@ -13,7 +13,10 @@ GENERAL_QUESTION_LINE = (
 
 NEXT_ACTION_LINE = "When it names a next action, call that action next with what the person said."
 
+AFTER_NO_LINE = "After a No, ask the owner what to change, and send no other card before the answer."
+
 QUESTION_BULLET = "- For a question about the books,"
+ANSWER_BULLET = "- A tool that makes a change returns when the person has answered."
 REFUSAL_BULLET = "- When a tool refuses,"
 
 
@@ -43,3 +46,11 @@ def test_next_action_line_in_refusal_bullet_once():
     assert NEXT_ACTION_LINE in bullet
     anchor = "When it offers choices, ask the person to choose."
     assert bullet.index(NEXT_ACTION_LINE) > bullet.index(anchor)
+
+
+def test_after_no_line_in_answer_bullet_once_after_the_declined_sentence():
+    text = _system_text()
+    assert text.count(AFTER_NO_LINE) == 1
+    bullet = _bullet(text, ANSWER_BULLET)
+    declined = '"declined": say that nothing was saved.'
+    assert bullet.index(declined) + len(declined) + 1 == bullet.index(AFTER_NO_LINE)

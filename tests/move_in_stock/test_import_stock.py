@@ -56,7 +56,7 @@ def test_card_and_posting(fresh):
     number = done["data"]["number"]
     assert done["data"] == {"batch": 1, "count": 1, "total": "1500.00", "number": number}
     assert done["text"] == (
-        f"Imported opening stock from stock.csv as batch 1: {number}, 1500.00 USD.")
+        f"Imported opening stock from stock.csv as batch 1: {number}, 1,500.00 USD.")
     assert done["amounts"] == [{"what": "value", "of": number, "value": "1500.00", "currency": "USD"}]
     (posting,) = done["ledger"]
     assert posting["voucher_type"] == "stock_opening"
