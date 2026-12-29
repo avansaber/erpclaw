@@ -54,6 +54,7 @@ from . import stock_sales as ss
 from . import tables as t
 from . import unit_doubts as ud
 from . import unit_words as uw
+from .invoices import refuse_excessive_rate
 
 UNIT_VALUES = ("day", "week", "month", "year")
 STATE_VALUES = ("active", "paused", "ended")
@@ -561,9 +562,6 @@ Number = Annotated[Decimal, BeforeValidator(_no_float),
                         Field(gt=0, max_digits=18, decimal_places=4),
                         WithJsonSchema({"type": "number", "exclusiveMinimum": 0})]
 
-STATED_RATE_MAX_LIST_FACTOR = Decimal("10")
-STATED_RATE_CEILING = Decimal("1000000.00")
-
 
 class RecurringItem(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
@@ -715,8 +713,9 @@ def _filled_rate(sh: Shown, k: int, p, said, currency: str) -> bool:
     return True
 
 
-def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
-    """Everything a schedule will store, worked out from the books."""
+def _resolve_create(ctx: Ctx, inp: CreateRecurring, said: list | None = None) -> RecurringPlan:
+    """Everything a schedule will store, worked out from the books; `said` is what each line said when it named a
+    unit (a price far above the list price gets the words of a case only on a line that named none)."""
     start = _create_start(ctx, inp)
     _check_end(inp, start)
     source = (s.find_invoice(ctx, inp.from_invoice, field="from_invoice")
@@ -763,16 +762,10 @@ def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
             tax_names.append([n.strip() for n in (li.taxes or []) if n.strip()])
     ss.guard(ctx, [item for item, _ in lines])
     if home and source is None:
-        shown = Shown(ctx.currency)
-        for (item, _), rate in zip(lines, rates):
-            list_rate = price_lists.list_rate(ctx, cust["id"], item["id"])[0]
-            if rate > STATED_RATE_CEILING:
-                raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted ceiling of "
-                              f"{shown.unit_price(STATED_RATE_CEILING)}; the list rate is "
-                              f"{shown.unit_price(list_rate)}.", "rate_excessive")
-            if rate > list_rate * STATED_RATE_MAX_LIST_FACTOR:
-                raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted limit for the "
-                              f"list rate {shown.unit_price(list_rate)}.", "rate_excessive")
+        for k, ((item, _), rate) in enumerate(zip(lines, rates)):
+            named = said is not None and said[k] is not None  # a line said in a unit gets no case words
+            refuse_excessive_rate(ctx, rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0],
+                                  None if named else item)
     priced, net = s.price_lines(ctx, lines, rates, inv_ccy)
     for p, by in zip(priced, listed):
         p.price_list = by  # the list that gave a filled rate: the card names it
@@ -887,7 +880,7 @@ def _same_schedule(ctx: Ctx, customer_id: str, currency: str, lines_total: Decim
 
 def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
     inp, said = _create_in_stock_units(ctx, inp)
-    plan = _resolve_create(ctx, inp)
+    plan = _resolve_create(ctx, inp, said)
     said = said if inp.items else [None] * len(plan.priced)
     cust, priced, total = plan.customer, plan.priced, plan.total
     inv_ccy, home = plan.currency, plan.currency == ctx.currency
@@ -990,8 +983,8 @@ def _tax_rows_read(ctx: Ctx, tax: s.InvoiceTax, customer_id: str, item_ids: list
 
 
 def read_set_create(ctx: Ctx, inp: CreateRecurring) -> list[tuple[str, str]]:
-    inp, _ = _create_in_stock_units(ctx, inp)
-    plan = _resolve_create(ctx, inp)
+    inp, said = _create_in_stock_units(ctx, inp)
+    plan = _resolve_create(ctx, inp, said)
     rows: list[tuple[str, str]] = [("company", ctx.company_id), ("party", plan.customer["id"]),
                                    ("fiscal_period", ledger.find_period(ctx, ctx.today)["id"]),
                                    *[("item", item["id"]) for item, _ in plan.lines],
@@ -1035,8 +1028,8 @@ def _created_result(ctx: Ctx, number: str, customer: str, total: Decimal, curren
 
 
 def commit_create(ctx: Ctx, inp: CreateRecurring, key: str) -> Result:
-    inp, _ = _create_in_stock_units(ctx, inp)
-    plan = _resolve_create(ctx, inp)
+    inp, said = _create_in_stock_units(ctx, inp)
+    plan = _resolve_create(ctx, inp, said)
     number = next_number(ctx, "REC", ctx.today)
     rid = new_id()
     start = plan.start_date or ctx.today
@@ -1133,7 +1126,8 @@ class ChangePlan:
     kept: KeptTax | None = None
 
 
-def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
+def _resolve_change(ctx: Ctx, inp: ChangeRecurring, said: list | None = None) -> ChangePlan:
+    """What a change of a schedule will store, worked out from the books; `said` as for a new schedule."""
     sched = find_recurring(ctx, inp.recurring)
     if sched["state"] == "ended":
         raise Refusal(f"{sched['number']} has ended, so it can't be changed.", "recurring_not_active")
@@ -1195,16 +1189,10 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
             tax_names.append(_tax_names(ctx, ln["taxes"], tax_day))
     ss.guard(ctx, [item for item, _ in lines])
     if home and inp.items is not None:
-        shown = Shown(ctx.currency)
-        for (item, _), rate in zip(lines, rates):
-            list_rate = price_lists.list_rate(ctx, cust["id"], item["id"])[0]
-            if rate > STATED_RATE_CEILING:
-                raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted ceiling of "
-                              f"{shown.unit_price(STATED_RATE_CEILING)}; the list rate is "
-                              f"{shown.unit_price(list_rate)}.", "rate_excessive")
-            if rate > list_rate * STATED_RATE_MAX_LIST_FACTOR:
-                raise Refusal(f"The stated rate {shown.unit_price(rate)} exceeds the permitted limit for the "
-                              f"list rate {shown.unit_price(list_rate)}.", "rate_excessive")
+        for k, ((item, _), rate) in enumerate(zip(lines, rates)):
+            named = said is not None and said[k] is not None  # a line said in a unit gets no case words
+            refuse_excessive_rate(ctx, rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0],
+                                  None if named else item)
     priced, net = s.price_lines(ctx, lines, rates, inv_ccy)
     for p, by in zip(priced, listed):
         p.price_list = by
@@ -1257,7 +1245,7 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
 
 def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
     inp, said = _change_in_stock_units(ctx, inp)
-    plan = _resolve_change(ctx, inp)
+    plan = _resolve_change(ctx, inp, said)
     said = said if inp.items is not None else [None] * len(plan.priced)
     sched, priced, total = plan.sched, plan.priced, plan.total
     inv_ccy, home = plan.currency, plan.currency == ctx.currency
@@ -1326,8 +1314,8 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
 
 
 def read_set_change(ctx: Ctx, inp: ChangeRecurring) -> list[tuple[str, str]]:
-    inp, _ = _change_in_stock_units(ctx, inp)
-    plan = _resolve_change(ctx, inp)
+    inp, said = _change_in_stock_units(ctx, inp)
+    plan = _resolve_change(ctx, inp, said)
     return [("company", ctx.company_id), ("party", plan.customer["id"]),
             ("sales_recurring", plan.sched["id"]),
             *[("sales_recurring_line", ln["id"]) for ln in schedule_lines(ctx, plan.sched["id"])],
@@ -1383,8 +1371,8 @@ def _changed_result(ctx: Ctx, sched: dict, total: Decimal) -> Result:
 
 
 def commit_change(ctx: Ctx, inp: ChangeRecurring, key: str) -> Result:
-    inp, _ = _change_in_stock_units(ctx, inp)
-    plan = _resolve_change(ctx, inp)
+    inp, said = _change_in_stock_units(ctx, inp)
+    plan = _resolve_change(ctx, inp, said)
     sched = plan.sched
     ctx.conn.execute(recurring.update().where(
         recurring.c.id == sched["id"], recurring.c.state == sched["state"]).values(

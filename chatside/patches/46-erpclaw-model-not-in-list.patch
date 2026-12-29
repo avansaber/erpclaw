@@ -1,0 +1,125 @@
+diff --git a/packages/app/src/composer/adapter.ts b/packages/app/src/composer/adapter.ts
+index 6822d7b..a173c9d 100644
+--- a/packages/app/src/composer/adapter.ts
++++ b/packages/app/src/composer/adapter.ts
+@@ -9,7 +9,7 @@ import type { ComposerModelLabel } from "./model-label"
+ 
+ export type ComposerControls = {
+   agents: {
+-    available: { name: string; hidden?: boolean; mode: string }[]
++    available: { name: string; hidden?: boolean; mode: string; model?: { providerID: string; modelID: string } }[]
+     options: string[]
+     current: string
+     visible: boolean
+diff --git a/packages/app/src/composer/submit.test.ts b/packages/app/src/composer/submit.test.ts
+index f7ef527..f9d0c1d 100644
+--- a/packages/app/src/composer/submit.test.ts
++++ b/packages/app/src/composer/submit.test.ts
+@@ -1403,4 +1403,72 @@ describe("Composer submission", () => {
+     expect(calls).toEqual([])
+     expect(state.current().some((part) => part.type === "image")).toBe(true)
+   })
++
++  // ERPClaw: the settings name a model that the list does not hold (a name newer than this build, or a provider with
++  // no key). The page sends that name, so the chat server's own line comes in the conversation.
++  describe("a model of the settings that the list does not hold", () => {
++    const named = { providerID: "openai", modelID: "gpt-made-up-9" }
++    const missing = { ...selection, key: () => undefined, current: () => undefined }
++
++    async function send(input: { listed: boolean; loading?: boolean; settings?: typeof named }) {
++      const calls: string[] = []
++      const models: unknown[] = []
++      const texts: string[] = []
++      const notices: string[] = []
++      const base = controls()
++      const ctl = (): ComposerControls => ({
++        agents: {
++          ...base.agents,
++          available: [{ name: "erpclaw", mode: "primary", ...(input.settings ? { model: input.settings } : {}) }],
++          options: ["erpclaw"],
++          current: "erpclaw",
++        },
++        model: { ...base.model, loading: input.loading ?? false, selection: input.listed ? selection : missing },
++      })
++      const target = session({
++        calls,
++        prompt: async (value) => void texts.push(value.text),
++        switchModel: async (request) => void models.push(request.model),
++      })
++      const state = createMemoryComposerState({ prompt: "Who owes me money?" }).capture()
++      const submitted = submitInput(active(state, target, ctl), {
++        missingSelection: () => void notices.push("missing"),
++        unqueueable() {},
++        failed: (_kind, error) => void notices.push(String(error)),
++      }).submit(new Event("submit"))
++      // While the list loads, the send waits for it and does not settle.
++      await Promise.race([submitted, new Promise((done) => setTimeout(done, 200))])
++      await new Promise((done) => setTimeout(done, 20))
++      return { calls, models, texts, notices, left: text(state) }
++    }
++
++    test("a model on the list goes as before", async () => {
++      const sent = await send({ listed: true, settings: named })
++      expect(sent.models).toEqual([{ providerID: "provider-1", id: "model-1", variant: "balanced" }])
++      expect(sent.texts).toEqual(["Who owes me money?"])
++      expect(sent.notices).toEqual([])
++    })
++
++    test("a model the list does not hold goes by the name of the settings, with no variant", async () => {
++      const sent = await send({ listed: false, settings: named })
++      expect(sent.models).toEqual([{ providerID: "openai", id: "gpt-made-up-9", variant: undefined }])
++      expect(sent.texts).toEqual(["Who owes me money?"])
++      expect(sent.notices).toEqual([])
++    })
++
++    test("while the list loads, nothing goes yet", async () => {
++      const sent = await send({ listed: false, loading: true, settings: named })
++      expect(sent.models).toEqual([])
++      expect(sent.texts).toEqual([])
++      expect(sent.calls).not.toContain("send")
++    })
++
++    test("with no model in the settings, the page asks for one as before and sends nothing", async () => {
++      const sent = await send({ listed: false })
++      expect(sent.models).toEqual([])
++      expect(sent.texts).toEqual([])
++      expect(sent.notices).toEqual(["missing"])
++      expect(sent.left).toBe("Who owes me money?")
++    })
++  })
+ })
+diff --git a/packages/app/src/composer/submit.ts b/packages/app/src/composer/submit.ts
+index 6485139..f222b46 100644
+--- a/packages/app/src/composer/submit.ts
++++ b/packages/app/src/composer/submit.ts
+@@ -572,8 +572,17 @@ function currentSelection(input: ComposerSubmitInput, force = false): ComposerSe
+   const controls = input.adapter.controls()
+   const model = controls.model.selection.current()
+   const agent = controls.agents.current
+-
+-  if (!model || !agent) return
++  // ERPClaw: once the list has loaded, it can lack the model that the settings name (a name this build does not
++  // know, or a provider with no key), and the page never offers another one (erpclaw-own-model.ts). It then sends
++  // that name, so the chat server says in the conversation what is wrong; the server ends that turn before any
++  // request to a provider (packages/core/src/session/runner/model.ts). With no model in the settings, nothing goes.
++  const named = model
++    ? { modelID: model.id, providerID: model.provider.id }
++    : controls.model.loading
++      ? undefined
++      : controls.agents.available.find((item) => item.name === agent)?.model
++
++  if (!named || !agent) return
+ 
+   // ERPClaw: while the list holds built-ins only and the chat's one agent is not listed yet, there is no
+   // selection to send (erpclaw-first-agent.ts): the machine holds the send, and `force` is the one release
+@@ -582,8 +591,8 @@ function currentSelection(input: ComposerSubmitInput, force = false): ComposerSe
+ 
+   return {
+     agent,
+-    model: { modelID: model.id, providerID: model.provider.id },
+-    variant: controls.model.selection.variant.current(),
++    model: { modelID: named.modelID, providerID: named.providerID },
++    variant: model ? controls.model.selection.variant.current() : undefined,
+   }
+ }
+ 

@@ -1,14 +1,14 @@
 """The hosted-model consent card says that nothing goes to the provider before the Yes, and a consent given under
 the words before it asks again.
 
-One owner on real books. A consent given under wording version 8 no longer covers its route: the chat program's
+One owner on real books. A consent given under wording version 10 no longer covers its route: the chat program's
 check before its request gets the consent card again, and so does the books gate, with no books data. The card says
 that nothing goes to the provider until the person approves, what they type and a photo or file included, and it
 names each way in that checks before every request (the chat page, the full-screen chat, and the run, mini and acp
 commands). It says which password and key formats the check covers in typed text, books results and changes, in
 upload names and client IDs, and that it reads every row of a move-in file; photo and PDF contents are unchecked.
-Approved on the page, the version 10 consent
-counts: the check answers live, the same route reads, the version 9 row is withdrawn, and a
+It says that the books do not know how long the provider keeps what is sent. Approved on the page, the version 11
+consent counts: the check answers live, the same route reads, the version 10 row is withdrawn, and a
 change that holds a recognized password is refused with the stated words. A provider that
 passes the request on gets the same words after its own sentence.
 """
@@ -59,7 +59,7 @@ FACTS = [
     "On updated books, someone who can approve this consent can withdraw it on the signed-in Waiting page. "
     "Real books ask again at the next check for this connection. Books marked for tests or demos skip that check.",
     "If you decline, the assistant cannot use this model with your books.",
-    "Retention is unknown to the engine.",
+    "These books do not know how long the provider keeps what is sent. Look in the provider's own terms.",
 ]
 OLD_PROMISES = ("withdraw_hosted_consent", "stop this", "as soon as you send", "only after you approve", "blocked before sending",
                 "After setup", "usual formats")
@@ -74,9 +74,9 @@ def real_books(engine, monkeypatch):
     return engine
 
 
-def _give_version_9_consent(engine) -> dict:
+def _give_version_10_consent(engine) -> dict:
     """A consent for the Anthropic route as the books held it under the words before."""
-    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", ADDRESS, wording_version="9")
+    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", ADDRESS, wording_version="10")
     card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(old))
     assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
     return old
@@ -92,13 +92,13 @@ def _books(card) -> list[str]:
     return [entry["text"] for entry in card.card["books"]]
 
 
-def test_version_10_asks_again_and_the_card_says_nothing_goes_before_the_yes(real_books):
-    old = _give_version_9_consent(real_books)
+def test_version_11_asks_again_and_the_card_says_nothing_goes_before_the_yes(real_books):
+    old = _give_version_10_consent(real_books)
     route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
-    assert route["wording_version"] == "10"
+    assert route["wording_version"] == "11"
     with real_books.connect() as conn:
         given = live_consent(conn, _company_id(real_books), old)
-    assert given is not None and given["wording_version"] == "9"
+    assert given is not None and given["wording_version"] == "10"
     assert not consent_matches_route(given, route)
 
     async def scenario():
@@ -111,7 +111,7 @@ def test_version_10_asks_again_and_the_card_says_nothing_goes_before_the_yes(rea
         assert b"Claude Sonnet 5.5 from Anthropic" in page
         assert b"may send to these hosted models" not in page
         async with Client(built.mcp_server, mode="legacy") as client:
-            # the consent under version 9 does not count: the chat program's check gets the card again, so its
+            # the consent under version 10 does not count: the chat program's check gets the card again, so its
             # request waits, and so does the books gate, with no books data
             checked = tool_payload(await client.call_tool(
                 "check_consent", {}, meta=_route_meta("s-words", ANTHROPIC_ROUTE)))
@@ -121,14 +121,14 @@ def test_version_10_asks_again_and_the_card_says_nothing_goes_before_the_yes(rea
             assert asked["waits_for"] == "you" and "link" not in asked, asked
             assert not any(value in json.dumps([checked, asked]) for value in BOOKS_DATA)
             (card,) = _consent_cards(built, "s-words")
-            assert card.card["fields"]["wording_version"] == "10"
+            assert card.card["fields"]["wording_version"] == "11"
             words = _books(card)
             assert words == ANTHROPIC_WORDS + FACTS
             assert words[2:] == [TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private",
                                                    "unknown_retention")]
             assert not any(promise in word for promise in OLD_PROMISES for word in words), words
 
-            # approved on the page, the version 10 consent counts: the check answers live, the same route reads
+            # approved on the page, the version 11 consent counts: the check answers live, the same route reads
             assert (await _approve(built.app, cookies, card.page_token))["state"] == "posted"
             assert tool_payload(await client.call_tool(
                 "check_consent", {}, meta=_route_meta("s-words", ANTHROPIC_ROUTE))) == {
@@ -150,6 +150,6 @@ def test_version_10_asks_again_and_the_card_says_nothing_goes_before_the_yes(rea
             assert _books(other) == OPENROUTER_WORDS + FACTS
 
     asyncio.run(scenario())
-    assert _route_rows(real_books) == [("10", "live"), ("9", "withdrawn")]
+    assert _route_rows(real_books) == [("10", "withdrawn"), ("11", "live")]
     with real_books.connect() as conn:
         assert consent_matches_route(live_consent(conn, _company_id(real_books), route), route)

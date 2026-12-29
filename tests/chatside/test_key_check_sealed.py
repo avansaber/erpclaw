@@ -4,8 +4,11 @@ A provider seals its reasoning (encrypted reasoning, a thinking signature, a tho
 unchanged in the next request. The text is long and random, so the shape of a key can turn up in it by chance; the key
 check then stopped every later request of the conversation. Patch 42 now skips such a text only at its own place in a
 reasoning part, and only when the chat program received exactly that text from the same provider, model, conversation
-and host. Everything else is read as before. When our own check withholds a request, the page says so and says to
-start a new conversation if the next message is stopped too.
+and host. The record of received texts is in memory only, so after a restart a stored answer can hold a sealed text
+that the program cannot know; when it looks like a key, that answer goes without the provider's own data (on the
+route of the provider anthropic, each later answer that is not on the record too), and the check reads what is left. Everything else is read as
+before: a key in a typed text, a tool answer, a readable summary or a file is still never sent. When our own check
+withholds a request, the page says so and says to start a new conversation if the next message is stopped too.
 
 The two bun files beside this one hold the cases; this file applies the chat patches to the pinned source, copies them
 in and runs them. They need the pinned source (``OPENCODE_SRC_DIR`` or ``~/v3/opencode-src``) and Bun; without them
@@ -38,7 +41,7 @@ CORE_CASES = HERE / "key_check_sealed.test.ts"
 PAGE_CASES = HERE / "key_check_withheld_page.test.ts"
 CORE_TARGET = "packages/core/test/erpclaw-key-check-sealed.test.ts"
 PAGE_TARGET = "packages/session-ui/src/timeline/erpclaw-key-withheld-page.test.ts"
-CORE_PASSING = 20
+CORE_PASSING = 52
 PAGE_PASSING = 2
 
 WITHHELD = "(message withheld: it held a credential)"
@@ -100,6 +103,28 @@ def test_each_provider_of_our_settings_is_covered_or_sends_no_sealed_text():
         assert f'case "{protocol}":' in code, protocol
 
 
+def test_the_readme_line_says_what_is_left_out_and_when():
+    """The page of the patches says when a sealed text is not checked, when an answer goes without it, and that a key
+    elsewhere is still never sent."""
+    line = next(one for one in (PATCHES / "README.md").read_text(encoding="utf-8").splitlines()
+                if one.startswith(f"- {PATCH.name}:"))
+    for words in (
+        "A model's own sealed reasoning is not checked when it goes back unchanged to the same provider, model and "
+        "address that sent it, in the same conversation.",
+        "When the chat cannot know that (after a restart of the chat server, in a copied conversation, or after the "
+        "address changed) and the text looks like a key, that answer is sent without the provider's own data, as after "
+        "a change of model: its text, its tool calls and their results still go.",
+        "On the route of the provider anthropic, each later answer whose sealed text the chat cannot know is then sent "
+        "without it too.",
+        "A key in typed text, a tool answer, a reasoning summary or a file name is still never sent.",
+    ):
+        assert words in line, words
+    # The rule sits in the one request step, before the check of the body.
+    code = _added("packages/core/src/session/model-request.ts")
+    assert "messages: erpclawWithoutUnknownSealed(request.messages, sealed, request.model.route.endpoint.baseURL)" in code
+    assert "beforeSend: checkProviderBody(media, sealed)" in code
+
+
 def test_the_withheld_request_has_its_own_type_and_the_page_words():
     to_error = _added("packages/core/src/session/to-session-error.ts")
     assert 'const ERPCLAW_WITHHELD_TYPE = "erpclaw.key-withheld"' in to_error
@@ -145,10 +170,15 @@ def test_bun_a_sealed_text_goes_back_to_its_own_provider_and_nowhere_else(instal
     """For OpenAI and xAI Responses, Anthropic (signature and redacted thinking), Gemini and OpenRouter (encrypted and
     signed reasoning): a sealed text holding each shape of the key list goes back to its own provider unchanged; the
     same key in the readable summary, a typed text, a tool answer (also under the same field name) or a file is
-    stopped; the text goes to no other provider, model, host or conversation; a changed text, or one that this program
-    never received, is read; the step's error then names our check. Over the session's WebSocket (the default of the
-    OpenAI and xAI routes) as over HTTP, through the stream client: the sealed text is recorded from the answer's
-    stream, and a withheld request still gets the page's two sentences after the client rebuilds the error."""
+    stopped, and the step's error then names our check; the text goes to no other provider, model, host or
+    conversation, and there, or when it was changed or never received (after a restart), an answer whose sealed text
+    looks like a key goes without the provider's own data while its text, tool calls and results go; the same key in a
+    typed text, a tool answer, a readable summary or a file is still never sent after that. On the route of the provider
+    anthropic, each later answer that is not on the record goes without its data too, and an answer made after that
+    stays; for OpenAI only the one answer does. A running tool call keeps its result. Gemini's signature on a tool call or on an answer
+    is left out the same way. Over the session's WebSocket (the default of the OpenAI and xAI routes) as over HTTP,
+    through the stream client: the sealed text is recorded from the answer's stream, and a withheld request still gets
+    the page's two sentences after the client rebuilds the error."""
     _bun_test(installed_tree, "packages/core", CORE_TARGET, CORE_PASSING)
 
 

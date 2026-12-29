@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from erpclaw_core import door
 from test_policy_posts import asks, card_row, posts, priya, set_limit
 
@@ -24,6 +26,7 @@ def _approved(engine, owner: dict, action: str, fields: dict) -> None:
     assert out["kind"] == "posted", out
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_a_rule_with_only_the_owner_leaves_the_owners_own_entry_without_a_card(engine):
     owner = door.person(engine)
     keeper = priya(engine)

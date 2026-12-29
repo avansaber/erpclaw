@@ -26,13 +26,13 @@ def test_every_consent_card_names_photos(provider, model):
     assert words.index(PHOTO) == words.index(TEXT["guard"]) - 1
 
 
-def test_the_wording_is_version_10_and_a_version_9_consent_asks_again():
-    assert WORDING_VERSION == "10"
+def test_the_wording_is_version_11_and_a_version_10_consent_asks_again():
+    assert WORDING_VERSION == "11"
     route = route_for_request("anthropic", "claude-sonnet-5-5")
-    assert route["wording_version"] == "10"
+    assert route["wording_version"] == "11"
     old = route_fields(route["profile_name"], route["provider"], route["model_id"], route["endpoint_host"],
                        route_version=route["route_version"], retention_version=route["retention_version"],
-                       wording_version="9")
+                       wording_version="10")
     given = dict(old, status="live")
     assert not consent_matches_route(given, route)
     assert consent_matches_route(dict(route, status="live"), route)

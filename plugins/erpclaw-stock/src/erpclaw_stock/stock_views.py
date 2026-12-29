@@ -323,7 +323,8 @@ LIST_STOCK = Contract(
     "list_stock", "stock", "read",
     "Show stock on hand by item and warehouse, with reserved, available (the free quantity: on hand less "
     "what is reserved), what open customer orders still hold, and value. Check the free quantity here "
-    "before you offer stock to a customer. Filter by item text, warehouse or lot.",
+    "before you offer stock to a customer. The value and the cost of one hold the freight and other costs that "
+    "were added to the goods. Filter by item text, warehouse or lot.",
     ListStock, run=list_stock,
     amounts=("on_hand", "reserved", "available", "on_orders", "free_after_orders", "value", "lot_on_hand",
              "no_lot_on_hand", "average_cost"))

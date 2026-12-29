@@ -28,7 +28,7 @@ from mcp.types import (CallToolResult, ListToolsResult, TextContent, Tool,
                        ToolAnnotations)
 
 from . import areas, cards, held, limits, text
-from .cards import POSTED, REFUSED, WAITS, Card, CardStore, utcnow
+from .cards import POSTED, REFUSED, REPLACED, WAITS, Card, CardStore, utcnow
 from .kept import KeptSet, loader_on
 from .settings import Settings
 
@@ -1168,8 +1168,11 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
         requests (with link requests on), the card goes through the link
         request like any other card, and the tool call waits for the answer
         on the page. A Yes on the page in this same call ends the gate with
-        no result, so the call goes on with its own action at once; every
-        other page answer ends the call with that answer's outcome. Else the
+        no result, so the call goes on with its own action at once. So does a
+        Yes on the card of another conversation for the same route (model,
+        address and words), which ends this card, when the consent is live at
+        the re-read; every other page answer ends the call with that answer's
+        outcome. Else the
         answer is ``card_waits`` at once: "you" when this person may approve
         it, else "another person". Neither holds a link for the model: the
         person gets the card from the chat program's own check. The same code
@@ -1258,6 +1261,14 @@ def build_mcp_server(engine, settings: Settings, store: CardStore, *,
                 # keeps the call's end as before.
                 cards.note_told(card, None)
                 return None
+            if card.state == REPLACED:
+                # A card of another conversation for this same route got the Yes, and the books ended this one
+                # with it. The call goes on only while a consent for the route is live, read again here; a card
+                # ended by a withdrawal finds none and ends the call with its own words.
+                live_now, _ = await anyio.to_thread.run_sync(_consent_state, engine, company_id, route, person)
+                if live_now:
+                    cards.note_told(card, None)
+                    return None
             return result, card
         finally:
             if acquired:

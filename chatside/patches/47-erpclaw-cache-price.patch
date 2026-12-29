@@ -1,0 +1,93 @@
+diff --git a/packages/core/src/models-dev.ts b/packages/core/src/models-dev.ts
+index 7d35d78..ef91ff0 100644
+--- a/packages/core/src/models-dev.ts
++++ b/packages/core/src/models-dev.ts
+@@ -209,7 +209,7 @@ const normalize = Effect.fnUntraced(function* (catalog: Record<string, unknown>)
+       ...(baseURL ? { settings: { baseURL } } : {}),
+     } satisfies Provider.Info
+     const models = sources.flatMap((source) => {
+-      const baseCost = cost(source.model.cost)
++      const baseCost = cost(source.model.cost, oneHourCache(providerID))
+       const id = Model.ID.make(source.model.id)
+       const base = modelInfo(providerID, { packageName, baseURL }, id, source, { cost: baseCost })
+       const variants = Variant.resolve(
+@@ -221,7 +221,7 @@ const normalize = Effect.fnUntraced(function* (catalog: Record<string, unknown>)
+         ...entries(source.model.experimental?.modes, decodeMode).map(([mode, options]) =>
+           modelInfo(providerID, { packageName, baseURL }, Model.ID.make(`${source.model.id}-${mode}`), source, {
+             name: `${source.model.name} ${mode.charAt(0).toUpperCase()}${mode.slice(1)}`,
+-            cost: modeCost(source.model, baseCost, mode, options),
++            cost: modeCost(source.model, baseCost, mode, options, oneHourCache(providerID)),
+             request: options,
+             variants,
+           }),
+@@ -317,7 +317,7 @@ const zero = Money.USDPerMillionTokens.zero
+ // Only per-token text prices are kept: per-image, per-second and similar prices have
+ // no place in opencode's cost yet. Context overrides become tiers; other conditions
+ // (service tier, time of day…) are left out.
+-function cost(input: SourceCost | undefined): Model.Info["cost"] {
++function cost(input: SourceCost | undefined, oneHour = false): Model.Info["cost"] {
+   const text = input?.text
+   const perToken = (unit: string | undefined) => unit === undefined || unit === "token"
+   if (!text?.input || !text.output || !perToken(text.input.unit) || !perToken(text.output.unit))
+@@ -327,7 +327,7 @@ function cost(input: SourceCost | undefined): Model.Info["cost"] {
+   const base = {
+     input: textInput.price,
+     output: textOutput.price,
+-    cache: { read: textInput.cache?.read ?? zero, write: cacheWrite(textInput.cache) ?? zero },
++    cache: { read: textInput.cache?.read ?? zero, write: cacheWrite(textInput.cache, oneHour) ?? zero },
+   }
+   // An override merges field by field, so a tier keeps every base price it doesn't set.
+   const tiers = new Map<number, Model.Info["cost"][number]>()
+@@ -347,7 +347,7 @@ function cost(input: SourceCost | undefined): Model.Info["cost"] {
+       input: override.price ?? entry.input,
+       cache: {
+         read: override.cache?.read ?? entry.cache.read,
+-        write: cacheWrite(override.cache) ?? entry.cache.write,
++        write: cacheWrite(override.cache, oneHour) ?? entry.cache.write,
+       },
+     })
+   }
+@@ -358,18 +358,30 @@ function cost(input: SourceCost | undefined): Model.Info["cost"] {
+   return [base, ...tiers.values()]
+ }
+ 
++// ERPClaw: our settings ask the provider anthropic, and no other, for the 1-hour cache (chatside/settings.py,
++// chatside/customer-opencode.json); every other provider keeps the default cache. So a model of that provider
++// costs a cache write at the 1-hour price when the table lists one.
++const oneHourCache = (providerID: string) => providerID === "anthropic"
++
+ // opencode has one cache write price: the first TTL listed, else the explicit cache's.
+-function cacheWrite(cache: typeof CachePrices.Type | undefined) {
++// ERPClaw: the 1-hour price instead, when `oneHour` and the table lists it.
++function cacheWrite(cache: typeof CachePrices.Type | undefined, oneHour = false) {
+   const first = (write: typeof CacheWrite.Type | undefined) =>
+-    typeof write === "object" ? Object.values(write)[0] : write
++    typeof write === "object" ? ((oneHour ? write["1h"] : undefined) ?? Object.values(write)[0]) : write
+   return first(cache?.write) ?? first(cache?.explicit?.write)
+ }
+ 
+ // A mode without its own cost takes the base prices scaled by its service tier's
+ // multiplier (the mode name by default). The base context tiers are kept unscaled.
+-function modeCost(model: SourceModel, base: Model.Info["cost"], name: string, mode: SourceMode): Model.Info["cost"] {
++function modeCost(
++  model: SourceModel,
++  base: Model.Info["cost"],
++  name: string,
++  mode: SourceMode,
++  oneHour = false,
++): Model.Info["cost"] {
+   const [baseDefault, ...baseTiers] = base
+-  if (mode.cost) return [cost(mode.cost)[0], ...baseTiers]
++  if (mode.cost) return [cost(mode.cost, oneHour)[0], ...baseTiers]
+   const tier = mode.service_tier ?? name
+   const factor = model.cost?.multipliers?.find(
+     (multiplier) =>
+@@ -458,7 +470,7 @@ function modelInfo(
+     },
+     variants: [...(input.variants ?? [])],
+     time: { released: released(model.release_date) },
+-    cost: (input.cost ?? cost(model.cost)).map((item) => ({
++    cost: (input.cost ?? cost(model.cost, oneHourCache(providerID))).map((item) => ({
+       ...item,
+       tier: item.tier && { ...item.tier },
+       cache: { ...item.cache },

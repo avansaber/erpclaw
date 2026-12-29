@@ -131,12 +131,12 @@ def test_bad_hosts_are_still_refused(engine, host):
     assert refused.value.code == "consent_unavailable"
 
 
-def test_new_route_carries_version_10_and_a_version_9_consent_does_not_match():
+def test_new_route_carries_version_11_and_a_version_10_consent_does_not_match():
     route = route_for_request("anthropic", "claude-sonnet-5-5")
-    assert route["wording_version"] == "10"
-    assert WORDING_VERSION == "10"
-    assert route_fields("hosted", "anthropic", "claude-sonnet-5-5", "")["wording_version"] == "10"
-    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", "", wording_version="9")
+    assert route["wording_version"] == "11"
+    assert WORDING_VERSION == "11"
+    assert route_fields("hosted", "anthropic", "claude-sonnet-5-5", "")["wording_version"] == "11"
+    old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", "", wording_version="10")
     assert old["route_digest"] != route["route_digest"]
     assert not consent_matches_route(dict(old, status="live"), route)
     assert consent_matches_route(dict(route, status="live"), route)

@@ -27,6 +27,7 @@ def assert_warranty_cost(engine, day, cost):
     assert Decimal(report["profit"]) == -Decimal(cost)
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_cancel_paths(engine, maintenance_runtime, monkeypatch):
     """Test 7: recorded visits, warranty issues and billed visits follow their own cancellation paths."""
     with engine.begin() as conn:
@@ -163,6 +164,12 @@ def test_visit_refusals(engine):
     save(engine, "close_maintenance_request", request=request, status="closed")
     refuse(engine, "record_service_visit", "maint_request_closed", **visit_fields(number, request=request))
     assert read(engine, "list_service_visits")["rows"] == []
+
+
+@pytest.mark.postgres_only("the downgrade of an app takes a table lock and reads the isolation level, which a file books run does not have")
+def test_visit_records_stop_a_downgrade(engine):
+    """A downgrade of the maintenance records is refused while visits exist."""
+    number = equipment(engine)["number"]
     record_visit(engine, number)
     with pytest.raises(RuntimeError, match="Service visit records exist"), engine.begin() as conn:
         command.downgrade(migrate.config(conn), "maint_0001_records")

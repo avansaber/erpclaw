@@ -80,7 +80,7 @@ def line_figure(number, name, said):
         return format(PLACES.validate_python(said), "f")
     except ValidationError:
         raise Refusal(f"Line {number}: the {name} must be a number above zero with at most 4 decimal places.",
-                      f"bad_{name}", field=f"lines.{number}.{name}") from None
+                      f"bad_{name}", field=f"lines.{number - 1}.{name}") from None
 
 
 def discount_figure(name, said):
@@ -139,7 +139,7 @@ def resolve_line(ctx, number, line, till, customer_id):
     amount = quantize(Decimal(quantity) * Decimal(price), ctx.currency)
     if not amount:
         raise Refusal(f"Line {number}: {quantity} at {price} comes to nothing; raise the quantity or the rate.",
-                      "bad_rate", field=f"lines.{number}.rate")
+                      "bad_rate", field=f"lines.{number - 1}.rate")
     asked = {"item_id": item["id"], "quantity": quantity, "rate": rate}
     if said is not None:
         asked.update(unit=said.unit, said_quantity=format(said.said_quantity, "f"),

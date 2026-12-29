@@ -275,8 +275,11 @@ async def _sent_pick(request: Request) -> dict:
     return {key: body[key] for key in ("provider", "model", "consent_id") if key in body}
 
 
-async def _reconcile_withdrawal(engine, store: CardStore, result: dict, validity) -> None:
-    if result.get("kind") != "posted" or result.get("action") != consent_withdrawal.NAME:
+async def _end_superseded_consents(engine, store: CardStore, result: dict, validity) -> None:
+    """After a posted consent or withdrawal, the waiting consent cards that the books ended with it end here too:
+    a Yes ends the other cards of its own route, a withdrawal ends every card of its connection."""
+    if result.get("kind") != "posted" or result.get("action") not in (consent_withdrawal.NAME,
+                                                                       consent_withdrawal.CONSENT):
         return
     with cards._LOCK:
         waiting = {card.card_id for card in store._cards.values()
@@ -981,7 +984,7 @@ def page_routes(engine, settings: Settings, store: CardStore,
             cards.apply_door_answer(card, result, note=note, valid_for=validity, now=utcnow(),
                                     person=approver)
             if approve and isinstance(result, dict) and result.get("kind") == "posted":
-                await _reconcile_withdrawal(engine, store, result, validity)
+                await _end_superseded_consents(engine, store, result, validity)
                 await _deliver_waiting_mail(engine)
             if card.state == REPLACED:
                 newer = store.newest_waiting(card.conversation_id, utcnow(),
@@ -1075,7 +1078,7 @@ def page_routes(engine, settings: Settings, store: CardStore,
         if result.get("code") == "forbidden" and not await _may_show(card, approver):
             return "not_found", None
         cards.apply_door_answer(card, result, note=None, valid_for=validity, now=utcnow(), person=approver)
-        await _reconcile_withdrawal(engine, store, result, validity)
+        await _end_superseded_consents(engine, store, result, validity)
         if card.state == REPLACED:
             newer = store.newest_waiting(card.conversation_id, utcnow(), exclude_token=card.page_token)
             card.replaced_by_token = newer.page_token if newer is not None else None

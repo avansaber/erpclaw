@@ -2,6 +2,26 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.15.4 (2026-12-29)
+
+### Changed
+
+- The card of a receipt against an order says why the goods go to that warehouse, with the same words as a receipt without an order. Before, it said "so the stock choice is used". When the lines of one card have different reasons for the same warehouse, it says: "so the one of the order, of the item or of the books is used for each line."
+- The sign-off card's warning on a missing list of all balances says that the books take no such list after the sign-off, and it is always the first warning.
+- The consent card says in plain words that the books do not know how long the provider keeps what is sent. After the update, each hosted model asks once more for your consent.
+- When two conversations wait for the same consent card words for the same model at the same address, a Yes on one card is enough: the other card ends, and both conversations go on by themselves. A No ends only its own card. A Yes on a card with older consent words does not end a card with newer words.
+- A delivery and a sales return with no unit now get the same warning as an invoice when the order or the delivery was in whole cases and the count, read as cases, fits what is left: when it is all that is left, or when it is not whole cases. The card then asks for your Yes, also within a posting limit.
+- A repeating invoice that is refused because its price is far above the list price now also says when the price fits a case, and which unit to send.
+- When the books ask which account a customer's money went into, they also list the clearing accounts, such as the one of a web shop. A clearing account is still never the default.
+- When the chat page's model list does not hold the model of your settings, and you did not choose another model of the list for that conversation, a message gets the chat server's answer in the conversation, such as "This build does not know the model ..." for a new model name of a provider it knows. Before, the page only said "Choose an agent and model before sending a prompt".
+
+### Fixed
+
+- When an app check cannot read the apps already approved for the books, the refusal now names the kind of the error, never the books' address, user or password.
+- The name and code fields of the books sign-in card on the chat page have a border, so they can be seen on the card.
+- After a restart of the chat server, an older conversation goes on. When a model's own sealed text looks like a key by chance, that answer is sent without the provider's own sealed data, as after a change of model: its text, its tool calls and their results still go. For a Claude model of the provider anthropic, the sealed reasoning of each later answer from before the restart is left out too. Before, each message of that conversation was stopped.
+- The cost that the full-screen chat shows for a Claude model of the provider anthropic counts a cache write at the 1-hour price that the chat program's model list gives for it, the cache that these settings ask that provider for. Before, it was too low. Other providers keep the price they had, such as a Claude model through OpenRouter, which uses the default cache.
+
 ## 3.15.3 (2026-12-29)
 
 ### Changed

@@ -31,6 +31,7 @@ from erpclaw_core.previews import show_card_rows
 from . import attachments as at
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_doubts as ud
 from . import unit_words as uw
 from .invoices import Number, _money, _period, _stock_books
 
@@ -75,6 +76,15 @@ class ReturnLine:
 
 
 @dataclass
+class Asked:
+    """One asked line as the unit warning reads it: its item, what the delivery brought of it, and what of it could
+    still come back before this line."""
+    item: dict
+    delivered: Decimal
+    left: Decimal
+
+
+@dataclass
 class ReturnPlan:
     delivery: dict
     order: dict
@@ -84,12 +94,14 @@ class ReturnPlan:
     total: Decimal
     stock_lines: list[ledger.Line]
     read_set: list[tuple[str, str]]
+    asks: list[Asked]  # one for each line asked; none when everything comes back
 
 
 def _asked(ctx: Ctx, delivery: dict, mine: list[dict], items: dict[str, dict], left_of: dict[str, Decimal],
-           li: ReturnItem) -> list[tuple[dict, Decimal]]:
+           li: ReturnItem) -> tuple[list[tuple[dict, Decimal]], Asked]:
     """One asked item against the delivery's lines of that item, oldest first, each taking at most what is still
-    uninvoiced there; `left_of` is drawn down as it goes, so a second ask of the same item takes what is left."""
+    uninvoiced there; `left_of` is drawn down as it goes, so a second ask of the same item takes what is left. Beside
+    what it takes, what the delivery brought of the item and what could come back before it."""
     item = find_item(ctx, li.item)
     on = [d for d in mine if items[d["order_line_id"]]["id"] == item["id"]]
     if not on:
@@ -100,8 +112,8 @@ def _asked(ctx: Ctx, delivery: dict, mine: list[dict], items: dict[str, dict], l
                       "comes back into stock.", "delivery_not_stock")
     need = to_decimal(li.quantity)
     left = sum((left_of[d["id"]] for d in on), ss.ZERO)
+    delivered = sum((to_decimal(d["quantity"]) for d in on), ss.ZERO)
     if need > left:
-        delivered = sum((to_decimal(d["quantity"]) for d in on), ss.ZERO)
         raise Refusal(f"Only {fmt_qty(left)} of the {fmt_qty(delivered)} {item['name']} on {delivery['number']} "
                       f"can come back, not {fmt_qty(need)}: the rest is invoiced or already returned, and invoiced "
                       "goods come back by a credit note.", "return_exceeds_uninvoiced", left=fmt_qty(left))
@@ -119,7 +131,7 @@ def _asked(ctx: Ctx, delivery: dict, mine: list[dict], items: dict[str, dict], l
         taken.append((d, take))
         if need == 0:
             break
-    return taken
+    return taken, Asked(item, delivered, left)
 
 
 def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
@@ -145,6 +157,7 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
     left_of = {d["id"]: state.uninvoiced(d) for d in mine if d["stock_entry_id"] is not None}
     whole = dict(left_of)  # what each delivery line may still take back, before this return takes any
     picked: list[tuple[dict, Decimal, str | None, str | None, int | None]] = []
+    asks: list[Asked] = []
     if inp.everything:
         picked = [(d, left_of[d["id"]], None, None, None) for d in mine if left_of.get(d["id"], ss.ZERO) > 0]
         if not picked:
@@ -152,8 +165,9 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
                           "is invoiced or already returned, or it delivered nothing from stock.", "nothing_to_return")
     else:
         for k, li in enumerate(inp.items or []):
-            picked += [(d, qty, li.lot or None, li.serial or None, k)
-                       for d, qty in _asked(ctx, delivery, mine, items, left_of, li)]
+            taken, ask = _asked(ctx, delivery, mine, items, left_of, li)
+            picked += [(d, qty, li.lot or None, li.serial or None, k) for d, qty in taken]
+            asks.append(ask)
     ss.guard(ctx, [items[d["order_line_id"]] for d, _, _, _, _ in picked])
     lines: list[ReturnLine] = []
     used: dict = {}
@@ -176,7 +190,7 @@ def _plan_return(ctx: Ctx, inp: RecordSalesReturn) -> ReturnPlan:
         m.party.c.company_id == ctx.company_id, m.party.c.id == order["customer_id"])).mappings().one())
     if stock_lines:  # no card for a posting the books would refuse
         ledger.check_post(ctx, when, "sales_return", None, stock_lines)
-    return ReturnPlan(delivery, order, customer, when, lines, total, stock_lines, read_set)
+    return ReturnPlan(delivery, order, customer, when, lines, total, stock_lines, read_set, asks)
 
 
 def _in_stock_units(ctx: Ctx, inp: RecordSalesReturn) -> tuple[RecordSalesReturn, list]:
@@ -208,6 +222,12 @@ def preview_return(ctx: Ctx, inp: RecordSalesReturn) -> Preview:
     if inp.date is None:
         iso = plan.when.isoformat()
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
+    # a line with no unit whose count looks like cases of what the delivery brought in whole cases: a warning, and
+    # the card asks; everything names no count
+    doubts = ud.find(ctx, plan.customer["id"],
+                     [ud.Line(a.item, to_decimal(li.quantity), None, said[k], a.delivered, a.left)
+                      for k, (li, a) in enumerate(zip(inp.items or [], plan.asks))], ctx.currency)
+    ud.show(sh, doubts)
     _stock_books(sh, ctx, plan.stock_lines)
     if not plan.stock_lines:
         sh.book("Nothing posts to the books: the returned goods cost nothing.")
@@ -215,7 +235,7 @@ def preview_return(ctx: Ctx, inp: RecordSalesReturn) -> Preview:
     return Preview(sh.card(), state_token(plan.delivery["id"], plan.order["status"], plan.when, plan.total,
                                      *[(line.delivery_line["id"], line.part.stock_line, line.part.qty,
                                         line.part.lot, line.part.serial, line.part.cost) for line in plan.lines]),
-                  needs=ApprovalNeeds(amount=plan.total))
+                  needs=ApprovalNeeds(amount=plan.total), policy_class=ss.card_class(doubts.ask))
 
 
 def read_set_return(ctx: Ctx, inp: RecordSalesReturn) -> list[tuple[str, str]]:

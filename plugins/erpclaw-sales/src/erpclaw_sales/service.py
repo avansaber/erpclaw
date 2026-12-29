@@ -1778,7 +1778,8 @@ def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False, clear
     """The account the money went into: a named account first, whatever the number of bank accounts; otherwise the
     default when one is marked (only when the caller opts in with `use_default`), else the one bank account;
     several and none named is a question; none at all is refused. With `clearing`, a clearing account is taken
-    too, only when it is named: it is never the default and never one of the choices."""
+    too when it is named, and when the question comes anyway it is one of the choices, after the bank accounts, by
+    number (not a group, not frozen); it is never the default, and with one bank account there is no question."""
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id)).mappings()]
     eligible = sorted((a for a in rows if a["account_type"] == "bank" and not a["is_group"] and not a["frozen"]),
@@ -1815,6 +1816,10 @@ def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False, clear
     if not eligible:
         raise Refusal(f"{ctx.company_name} has no bank account to record it in.", "no_bank_account")
     if len(eligible) > 1:
+        if clearing:  # the question names the clearing accounts too: they hold money to come from a provider
+            eligible += sorted((a for a in rows if a["account_type"] == "provider_clearing" and not a["is_group"]
+                                and not a["frozen"]), key=lambda a: a["number"])
+            label = [f"{a['number']} {a['name']}" for a in eligible]
         raise Refusal(f"Which account did the money go into: {', '.join(label)}?", "account_ambiguous", options=label,
                       field="account",
                       choices=[{"label": lb, "ref": {"account": a["number"]}} for lb, a in zip(label, eligible)])

@@ -11,8 +11,8 @@ assert move_books is not None  # the shared books fixture
 
 NOT_IN_YET = ("The list of all balances from the old books is not in yet, so the move cannot be compared as a "
               "whole. import_movein_balances brings it in.")
-NO_LIST_WARNING = ("No list of all balances came in from the old books. After the sign-off these books take no "
-                   "file any more, so bring that list in first if you have one.")
+NO_LIST_WARNING = ("No list of all balances came in from the old books. These books take no such list after the "
+                   "sign-off, so bring it in first if you have one.")
 HOLDS = "1910 Temporary Opening holds 2,450.50, and the sign-off clears it."
 MADE_OF = "That is open invoices of 2,450.50."
 
@@ -122,3 +122,15 @@ def test_the_open_items_that_do_not_tie_are_still_named_without_the_list(move_bo
     read = verify(eng, owner)
     assert read["data"]["matches"] is False and read["data"]["ready"] is False
     assert read["text"].startswith(f"{NOT_IN_YET} The open invoices do not equal the receivables. ")
+
+
+def test_the_no_list_warning_is_first_also_when_the_answer_about_the_earlier_books_is_yes(move_books):
+    eng, owner = move_books
+    _items_and_invoices(eng, owner)
+    card = door.act(eng, "movein_sign_off", {"earlier_books": "yes", "income_account": "4100",
+                                             "cost_account": "6100"}, owner)
+    assert card["kind"] == "card", card
+    assert card["warnings"][0] == NO_LIST_WARNING
+    assert card["warnings"].count(NO_LIST_WARNING) == 1
+    assert len(card["warnings"]) > 1  # the warnings of the answer follow it
+    assert door.approve(eng, card["card_id"], card["digest"], owner)["kind"] == "posted"

@@ -595,6 +595,18 @@ def _child_env() -> dict[str, str]:
     return env
 
 
+def _books_reason(exc: BaseException) -> str:
+    """Why the books could not be read, as the kind of the error and its code: the driver's own words can
+    hold the books' address, a host or a user, so they are never shown. A missing or wrong address has
+    fixed words of ours, and those are shown."""
+    from .db import NotPostgreSQL
+
+    if isinstance(exc, NotPostgreSQL):
+        return str(exc)
+    code = getattr(getattr(exc, "orig", None), "sqlstate", None)
+    return f"{type(exc).__name__}, code {code}." if code else f"{type(exc).__name__}."
+
+
 def _approved_beside(record: AdmissionRecord) -> tuple[tuple[Approval, ...], list]:
     """The approved apps of these books that a candidate must load beside: every approval of another
     distribution (the candidate replaces an older version of its own), and the folders of those the loader
@@ -606,10 +618,10 @@ def _approved_beside(record: AdmissionRecord) -> tuple[tuple[Approval, ...], lis
         return (), []
     try:
         approvals, marked = _books_override if _books_override is not None else _read_process_books()
-    except Exception:  # noqa: BLE001 (approved apps on disk and unreadable books: no check is possible)
+    except Exception as exc:  # noqa: BLE001 (approved apps on disk and unreadable books: no check is possible)
         if root.is_dir() and any(path.is_dir() for path in root.iterdir()):
             raise AdmissionRefused("The apps already approved for these books cannot be read, so this app "
-                                   "cannot be checked beside them.") from None
+                                   f"cannot be checked beside them. The reason: {_books_reason(exc)}") from None
         return (), []
     others = tuple(a for a in approvals
                    if canonicalize_name(a.distribution) != canonicalize_name(record.distribution))

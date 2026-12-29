@@ -6,7 +6,9 @@
 // A provider seals its reasoning (encrypted reasoning, a thinking signature, a thought signature) and wants it back
 // unchanged. Such a text is long and random, so a key's shape can turn up in it by chance. The check lets it go back
 // only to the provider, model, conversation and host that sent it, at its own place, unchanged. Every other place,
-// and every other text, is read as before.
+// and every other text, is read as before. A stored answer whose sealed text the program cannot know (after a
+// restart, the record is empty) and that looks like a key goes out without the provider's own data; the check then
+// reads what is left.
 import { describe, expect } from "bun:test"
 import { AIError, InvalidRequestError, LLMClient, Message, ToolCallPart, ToolResultPart } from "@opencode/ai/effect"
 import { AnthropicMessages, Gemini, OpenAIResponses } from "@opencode/ai/protocols"
@@ -295,6 +297,10 @@ const send = (input: {
   readonly messages: ReadonlyArray<Message>
   readonly provider: ReturnType<typeof standIn>
   readonly raw?: ReadonlyArray<Message>
+  /** Changes the messages that the step gave, as text that the check alone must stop. */
+  readonly edit?: (messages: ReadonlyArray<Message>) => ReadonlyArray<Message>
+  /** Sees the messages that the step gave. */
+  readonly seen?: (messages: ReadonlyArray<Message>) => void
 }) =>
   Effect.gen(function* () {
     const service = yield* requests
@@ -305,8 +311,10 @@ const send = (input: {
       system: [],
       messages: [...input.messages],
     })
+    input.seen?.(request.messages)
+    const messages = input.raw ?? input.edit?.(request.messages)
     return yield* LLMClient.generate(
-      { ...request, ...(input.raw ? { messages: [...input.raw] } : {}), fetch: input.provider.fetch },
+      { ...request, ...(messages ? { messages: [...messages] } : {}), fetch: input.provider.fetch },
       options,
     ).pipe(Effect.provide(LLMClient.layer), Effect.provide(RequestExecutor.fetchLayer), Effect.result)
   })
@@ -318,10 +326,42 @@ const firstAnswer = (one: Case, sealed: string, session = newSession(), model = 
     const outcome = yield* send({ session, model, messages: [Message.user("Show my open invoices.")], provider })
     expect(outcome._tag).toBe("Success")
     if (outcome._tag !== "Success") throw new Error("the first answer failed")
-    return { session, model, assistant: outcome.success.message }
+    // The stand-in's Responses stream opens no item for its text, so the answer has none; a stored answer has it.
+    const message = outcome.success.message
+    const assistant = message.content.some((part) => part.type === "text")
+      ? message
+      : Message.assistant([...message.content, Message.text("Done.")])
+    return { session, model, assistant }
   })
 
 const history = (assistant: Message) => [Message.user("Show my open invoices."), assistant, Message.user("And the paid ones?")]
+
+// An answer as the store keeps it, whose sealed text this program received in another conversation only. To the
+// request step it is the same as a stored answer after a restart: the record of the conversation holds nothing.
+const storedAnswer = (one: Case, sealed: string, said = "Done.") =>
+  Effect.gen(function* () {
+    const { assistant } = yield* firstAnswer(one, sealed)
+    return Message.assistant(assistant.content.map((part) => (part.type === "text" ? { ...part, text: said } : part)))
+  })
+
+// The request went out once, and none of the given texts is in it.
+const expectSentWithout = (
+  outcome: { _tag: string },
+  provider: ReturnType<typeof standIn>,
+  name: string,
+  ...texts: ReadonlyArray<string>
+) => {
+  expect({ name, outcome: outcome._tag, sent: provider.bodies.length }).toEqual({ name, outcome: "Success", sent: 1 })
+  for (const text of texts) expect({ name, held: provider.bodies[0]!.includes(text) }).toEqual({ name, held: false })
+}
+
+// Each of the given texts is in the request that went out.
+const expectHolds = (provider: ReturnType<typeof standIn>, name: string, ...texts: ReadonlyArray<string>) => {
+  for (const text of texts) expect({ name, text, held: provider.bodies[0]!.includes(text) }).toEqual({ name, text, held: true })
+}
+
+const BOOKS_CALL = { id: "call_books", name: "books_list_invoices" }
+const booksAnswer = (value: string) => Message.tool(ToolResultPart.make({ ...BOOKS_CALL, result: { type: "text", value } }))
 
 const expectWithheld = (outcome: { _tag: string; failure?: unknown }, provider: ReturnType<typeof standIn>) => {
   expect(provider.bodies).toHaveLength(0)
@@ -414,7 +454,7 @@ describe("the key check and a provider's sealed reasoning", () => {
     )
   }
 
-  it.effect("a sealed text goes to no other provider, model, host or conversation, and is read when it would", () =>
+  it.effect("a sealed text goes to no other provider, model, host or conversation, and is left out when it would", () =>
     Effect.gen(function* () {
       const key = fakeKeys().find(([label]) => label === "openai_key")![1]
       const sealed = sealedWith(key)
@@ -441,8 +481,8 @@ describe("the key check and a provider's sealed reasoning", () => {
       for (const target of targets) {
         const provider = standIn([openai.answer(sealedWith(alnum(8)))])
         const outcome = yield* send({ ...target, messages: history(target.assistant), provider })
-        expect({ target: target.name, sent: provider.bodies.length }).toEqual({ target: target.name, sent: 0 })
-        expectWithheld(outcome, provider)
+        expectSentWithout(outcome, provider, target.name, key)
+        expectHolds(provider, target.name, "Show my open invoices.", "Done.", "And the paid ones?")
       }
       // The conversation itself still goes on.
       const provider = standIn([openai.answer(sealedWith(alnum(8)))])
@@ -452,7 +492,7 @@ describe("the key check and a provider's sealed reasoning", () => {
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
-  it.effect("a sealed text that was changed, or that never came from the provider, is read", () =>
+  it.effect("a sealed text that was changed, or that never came from the provider, is left out", () =>
     Effect.gen(function* () {
       const key = fakeKeys().find(([label]) => label === "huggingface_token")![1]
       for (const one of CASES) {
@@ -474,14 +514,234 @@ describe("the key check and a provider's sealed reasoning", () => {
         for (const change of changed) {
           const provider = standIn([one.answer(sealedWith(alnum(8)))])
           const outcome = yield* send({ session, model, messages: history(swap(sealed, change.text)), provider })
-          expect({ case: one.name, change: change.name, sent: provider.bodies.length }).toEqual({
-            case: one.name,
-            change: change.name,
-            sent: 0,
-          })
-          expectWithheld(outcome, provider)
+          const name = `${one.name}, ${change.name}`
+          expectSentWithout(outcome, provider, name, change.text, key.slice(0, -1))
+          expectHolds(provider, name, "Show my open invoices.", "Done.", "And the paid ones?")
         }
       }
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
+  // A key that a person, a tool or a file puts into the conversation, at each place, into messages that the request
+  // step already gave: only the check of the body can stop these.
+  const placesOf = (key: string): Record<string, (messages: ReadonlyArray<Message>) => ReadonlyArray<Message>> => ({
+    "a typed text": (messages) => [...messages.slice(0, -1), Message.user(`And the paid ones? ${key}`)],
+    "a tool answer": (messages) => [
+      ...messages,
+      Message.assistant([ToolCallPart.make({ ...BOOKS_CALL, input: {} })]),
+      booksAnswer(`Two invoices are open. ${key}`),
+    ],
+    "a tool answer under the name of a sealed field": (messages) => [
+      ...messages,
+      Message.assistant([ToolCallPart.make({ ...BOOKS_CALL, input: {} })]),
+      booksAnswer(JSON.stringify({ signature: key, encrypted_content: key, thoughtSignature: key })),
+    ],
+    "a file": (messages) => [
+      ...messages.slice(0, -1),
+      Message.user([Message.text("And the paid ones?"), Message.text(`\n\nAttached file: notes.txt\n\n${key}`)]),
+    ],
+    "the readable summary": (messages) =>
+      messages.map((message) =>
+        message.role === "assistant"
+          ? Message.make({
+              ...message,
+              content: [{ type: "reasoning", text: `Reading the books. ${key}` }, ...message.content.filter((part) => part.type !== "reasoning")],
+            })
+          : message,
+      ),
+  })
+
+  for (const one of CASES) {
+    it.effect(`${one.name}: after a restart, a stored sealed text with a key's shape is left out and the rest goes`, () =>
+      Effect.gen(function* () {
+        const key = fakeKeys().find(([label]) => label === "huggingface_token")![1]
+        const stored = yield* storedAnswer(one, sealedWith(key))
+        const messages = [
+          ...history(stored),
+          Message.assistant([ToolCallPart.make({ ...BOOKS_CALL, input: {} })]),
+          booksAnswer("Two invoices are open."),
+        ]
+        const provider = standIn([one.answer(sealedWith(alnum(8)))])
+        const outcome = yield* send({ session: newSession(), model: resolve(one.model()), messages, provider })
+        expectSentWithout(outcome, provider, one.name, key)
+        expectHolds(
+          provider,
+          one.name,
+          "Show my open invoices.",
+          "Done.",
+          "And the paid ones?",
+          BOOKS_CALL.name,
+          "Two invoices are open.",
+        )
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
+
+    it.effect(`${one.name}: after a restart and after the provider's data was left out, a key elsewhere is still stopped`, () =>
+      Effect.gen(function* () {
+        const sealedKey = fakeKeys().find(([label]) => label === "huggingface_token")![1]
+        const sealed = sealedWith(sealedKey)
+        const stored = yield* storedAnswer(one, sealed)
+        const session = newSession()
+        const model = resolve(one.model())
+        // The conversation itself goes, without the provider's own data of the stored answer.
+        let given: ReadonlyArray<Message> = []
+        const provider = standIn([one.answer(sealedWith(alnum(8)))])
+        const outcome = yield* send({ session, model, messages: history(stored), provider, seen: (messages) => (given = messages) })
+        expectSentWithout(outcome, provider, one.name, sealedKey)
+        const parts = given.flatMap((message) => (message.role === "assistant" ? message.content : []))
+        expect(parts.length).toBeGreaterThan(0)
+        expect(parts.filter((part) => "providerMetadata" in part && part.providerMetadata !== undefined)).toEqual([])
+
+        for (const [label, key] of [...fakeKeys(), ["the sealed text itself", sealed] as const]) {
+          // After the step took the data away: each place is stopped by the check of the body.
+          for (const [place, edit] of Object.entries(placesOf(key))) {
+            const name = `${one.name}, ${label}, ${place}`
+            const stopped = standIn([one.answer(sealedWith(alnum(8)))])
+            const outcome = yield* send({ session, model, messages: history(stored), provider: stopped, edit })
+            expect({ name, held: stopped.bodies.some((body) => body.includes(key)) }).toEqual({ name, held: false })
+            // A part with no provider data may be dropped by the adapter (unsigned reasoning); every other place is
+            // in the body, so the whole request is stopped.
+            if (place !== "the readable summary") {
+              expect({ name, sent: stopped.bodies.length }).toEqual({ name, sent: 0 })
+              expectWithheld(outcome, stopped)
+            }
+          }
+          // Through the step itself, from the stored conversation with the key in it: the key leaves in no body.
+          for (const [place, edit] of Object.entries(placesOf(key))) {
+            const name = `${one.name}, ${label}, ${place}, through the step`
+            const through = standIn([one.answer(sealedWith(alnum(8)))])
+            yield* send({ session, model, messages: edit(history(stored)), provider: through })
+            expect({ name, held: through.bodies.some((body) => body.includes(key)) }).toEqual({ name, held: false })
+          }
+        }
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
+
+    it.effect(`${one.name}: of two sealed answers, the one this program received goes back unchanged`, () =>
+      Effect.gen(function* () {
+        const key = fakeKeys().find(([label]) => label === "anthropic_key")![1]
+        const known = sealedWith(alnum(8))
+        const { session, model, assistant } = yield* firstAnswer(one, known)
+        const unknown = yield* storedAnswer(one, sealedWith(key), "First answer.")
+        const messages = [
+          Message.user("Show my open invoices."),
+          unknown,
+          Message.user("And the paid ones?"),
+          assistant,
+          Message.user("And the due ones?"),
+        ]
+        const provider = standIn([one.answer(sealedWith(alnum(8)))])
+        const outcome = yield* send({ session, model, messages, provider })
+        expectSentWithout(outcome, provider, one.name, key)
+        expectHolds(provider, one.name, "First answer.", "Done.", "And the due ones?")
+        expect(one.placed(JSON.parse(provider.bodies[0]!)).filter(Boolean)).toEqual([known])
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
+
+    it.effect(`${one.name}: a running tool call loses the provider's data with its reasoning, and keeps its result`, () =>
+      Effect.gen(function* () {
+        const key = fakeKeys().find(([label]) => label === "github_token")![1]
+        const stored = yield* storedAnswer(one, sealedWith(key))
+        const metadataKey = Object.keys(stored.content.find((part) => part.type === "reasoning")!.providerMetadata!)[0]!
+        const running = Message.assistant([
+          ...stored.content.filter((part) => part.type === "reasoning"),
+          ToolCallPart.make({ ...BOOKS_CALL, input: {}, providerMetadata: { [metadataKey]: { itemId: "fc_1" } } }),
+        ])
+        // The answer's tool call waits for this result: the request carries it.
+        const messages = [Message.user("Show my open invoices."), running, booksAnswer("Two invoices are open.")]
+        let given: ReadonlyArray<Message> = []
+        const provider = standIn([one.answer(sealedWith(alnum(8)))])
+        const outcome = yield* send({
+          session: newSession(),
+          model: resolve(one.model()),
+          messages,
+          provider,
+          seen: (messages) => (given = messages),
+        })
+        expectSentWithout(outcome, provider, one.name, key, "fc_1")
+        expectHolds(provider, one.name, BOOKS_CALL.name, "Two invoices are open.")
+        const answer = given.find((message) => message.role === "assistant")!
+        expect(answer.content.filter((part) => "providerMetadata" in part && part.providerMetadata !== undefined)).toEqual([])
+        expect(answer.content.filter((part) => part.type === "tool-call").map((part) => part.id)).toEqual([BOOKS_CALL.id])
+        const results = given.flatMap((message) => (message.role === "tool" ? message.content : []))
+        expect(results.map((part) => part.id)).toEqual([BOOKS_CALL.id])
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
+  }
+
+  for (const one of CASES.filter((item) => item.name.startsWith("Anthropic"))) {
+    it.effect(`${one.name}: after one answer lost its data, the later answers that are not on the record lose it too`, () =>
+      Effect.gen(function* () {
+        const key = fakeKeys().find(([label]) => label === "stripe_secret_key")![1]
+        const said = ["First answer.", "Second answer.", "Third answer."]
+        const texts = [sealedWith(key), sealedWith(alnum(8)), sealedWith(alnum(8))]
+        const stored: Message[] = []
+        for (const [index, text] of texts.entries()) stored.push(yield* storedAnswer(one, text, said[index]))
+        const turns = stored.flatMap((answer, index) => [Message.user(`Question ${index + 1}.`), answer])
+        const session = newSession()
+        const model = resolve(one.model())
+        const newest = sealedWith(alnum(8))
+        const first = standIn([one.answer(newest)])
+        const outcome = yield* send({ session, model, messages: [...turns, Message.user("Question 4.")], provider: first })
+        expectSentWithout(outcome, first, one.name, ...texts)
+        expectHolds(first, one.name, ...said, "Question 4.")
+        expect(one.placed(JSON.parse(first.bodies[0]!)).filter(Boolean)).toEqual([])
+
+        // The answer to that request was made after the data was left out, so it stays as it is in the next request.
+        if (outcome._tag !== "Success") throw new Error("the request failed")
+        const next = standIn([one.answer(sealedWith(alnum(8)))])
+        const messages = [...turns, Message.user("Question 4."), outcome.success.message, Message.user("Question 5.")]
+        const again = yield* send({ session, model, messages, provider: next })
+        expectSentWithout(again, next, one.name, ...texts)
+        expectHolds(next, one.name, ...said, "Question 5.")
+        expect(one.placed(JSON.parse(next.bodies[0]!)).filter(Boolean)).toEqual([newest])
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
+  }
+
+  it.effect("for OpenAI, of three stored answers only the one with a key's shape loses its data", () =>
+    Effect.gen(function* () {
+      const openai = CASES[0]!
+      const key = fakeKeys().find(([label]) => label === "stripe_secret_key")![1]
+      const later = [sealedWith(alnum(8)), sealedWith(alnum(8))]
+      // After a restart: the record knows none of the three.
+      const stored = [
+        yield* storedAnswer(openai, sealedWith(key), "First answer."),
+        yield* storedAnswer(openai, later[0]!, "Second answer."),
+        yield* storedAnswer(openai, later[1]!, "Third answer."),
+      ]
+      const turns = stored.flatMap((answer, index) => [Message.user(`Question ${index + 1}.`), answer])
+      const provider = standIn([openai.answer(sealedWith(alnum(8)))])
+      const outcome = yield* send({
+        session: newSession(),
+        model: resolve(openai.model()),
+        messages: [...turns, Message.user("Question 4.")],
+        provider,
+      })
+      expectSentWithout(outcome, provider, openai.name, key)
+      expectHolds(provider, openai.name, "First answer.", "Second answer.", "Third answer.", "Question 4.")
+      expect(openai.placed(JSON.parse(provider.bodies[0]!))).toEqual(later)
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
+  it.effect("Gemini: a signature with a key's shape on a tool call and on an answer is left out, and the rest goes", () =>
+    Effect.gen(function* () {
+      const gemini = CASES.find((item) => item.name.startsWith("Gemini"))!
+      const onCall = fakeKeys().find(([label]) => label === "google_api_key")![1]
+      const onAnswer = fakeKeys().find(([label]) => label === "openai_key")![1]
+      const messages = [
+        Message.user("Show my open invoices."),
+        Message.assistant([
+          ToolCallPart.make({ ...BOOKS_CALL, input: {}, providerMetadata: { google: { thoughtSignature: sealedWith(onCall) } } }),
+        ]),
+        booksAnswer("Two invoices are open."),
+        Message.assistant([{ type: "text", text: "Two are open.", providerMetadata: { google: { thoughtSignature: sealedWith(onAnswer) } } }]),
+        Message.user("And the paid ones?"),
+      ]
+      const provider = standIn([gemini.answer(sealedWith(alnum(8)))])
+      const outcome = yield* send({ session: newSession(), model: resolve(gemini.model()), messages, provider })
+      expectSentWithout(outcome, provider, gemini.name, onCall, onAnswer)
+      expectHolds(provider, gemini.name, BOOKS_CALL.name, "Two invoices are open.", "Two are open.", "And the paid ones?")
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )
 
@@ -631,7 +891,7 @@ describe("the key check over the session's WebSocket", () => {
     }),
   )
 
-  it.effect("a sealed text that came over the WebSocket goes back over it; elsewhere, or to another host, it is stopped", () =>
+  it.effect("a sealed text that came over the WebSocket goes back over it; elsewhere, or to another host, it is left out", () =>
     Effect.gen(function* () {
       const key = fakeKeys().find(([label]) => label === "huggingface_token")![1]
       const sealed = sealedWith(key)
@@ -651,7 +911,7 @@ describe("the key check over the session's WebSocket", () => {
       expect(back.sent).toHaveLength(1)
       expect(responsesPlaced(JSON.parse(back.sent[0]!))).toEqual([sealed])
 
-      // A sealed text that never came through the stream is read.
+      // A sealed text that never came through the stream is left out, and the rest goes.
       const never = sealedWith(key.slice(0, -1) + "Q")
       const forged = socketProvider([socketAnswer(sealedWith(alnum(8)))])
       const notReceived = yield* sendOverSocket({
@@ -665,10 +925,12 @@ describe("the key check over the session's WebSocket", () => {
         ),
         provider: forged,
       })
-      expect(forged.sent).toHaveLength(0)
-      expectPageWords(notReceived)
+      expect(notReceived._tag).toBe("Success")
+      expect(forged.sent).toHaveLength(1)
+      expect(forged.sent[0]!.includes(key.slice(0, -1))).toBe(false)
+      expect(forged.sent[0]).toContain("Done.")
 
-      // The same text to another host is read.
+      // The same text to another host is left out, and the rest goes.
       const proxy = socketProvider([socketAnswer(sealedWith(alnum(8)))])
       const elsewhere = yield* sendOverSocket({
         session,
@@ -680,8 +942,10 @@ describe("the key check over the session's WebSocket", () => {
         messages: history(assistant),
         provider: proxy,
       })
-      expect(proxy.sent).toHaveLength(0)
-      expectPageWords(elsewhere)
+      expect(elsewhere._tag).toBe("Success")
+      expect(proxy.sent).toHaveLength(1)
+      expect(proxy.sent[0]!.includes(key)).toBe(false)
+      expect(proxy.sent[0]).toContain("Done.")
     }),
   )
 })

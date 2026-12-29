@@ -488,6 +488,7 @@ def test_scheduled_validators_run_as_their_app_before_consent(engine, monkeypatc
         assert conn.execute(select(m.hosted_books_consent)).first() is None
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_clearing_the_mail_password_needs_the_approving_person_and_company(engine, monkeypatch):
     """Inside the email app's approved commit, the saved password is cleared only for the person who approved the
     card and the commit's company. Another person or company is refused before the store is touched."""

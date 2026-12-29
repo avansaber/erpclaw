@@ -191,6 +191,18 @@ def _resolve_warehouse(ctx: Ctx, said: str) -> dict:
                   choices=[{"label": name, "ref": name} for name in labels])
 
 
+# What the card says after "{warehouse}: you did not name a warehouse, " for each reason of the choice: the order's
+# line, or the reason stock gives (the words of a receipt without an order). "mixed" is a card whose lines have
+# more than one reason.
+WAREHOUSE_WORDS = {
+    "order": "so the order's is used.",
+    "only_one": "and it is the only one.",
+    "item_default": "so the item's own warehouse is used.",
+    "company_default": "so the default warehouse of the books is used.",
+    "mixed": "so the one of the order, of the item or of the books is used for each line.",
+}
+
+
 def _default_warehouse(ctx: Ctx, request: ReceiptRequest) -> dict:
     """The warehouse a receipt with nothing accepted names when none was said, as a filled-in pair: the
     order's, when its received lines name one; else the only warehouse; else the company's default one.
@@ -200,13 +212,13 @@ def _default_warehouse(ctx: Ctx, request: ReceiptRequest) -> dict:
     named = {resolved.order_line.get("warehouse_id") for resolved in request.lines} - {None}
     if len(named) == 1 and next(iter(named)) in by_id:
         found = by_id[next(iter(named))]
-        why, text = "order", "you did not name a warehouse, so the order's is used."
+        why = "order"
     elif len(rows) == 1:
         found = rows[0]
-        why, text = "only_one", "you did not name a warehouse, and it is the only one."
+        why = "only_one"
     elif len([w for w in rows if w.get("company_default")]) == 1:
         found = next(w for w in rows if w.get("company_default"))
-        why, text = "stock_default", "you did not name a warehouse, so the stock choice is used."
+        why = "company_default"
     elif not rows:
         raise Refusal("These books have no warehouses; add one before recording a delivery.",
                       "no_warehouse")
@@ -217,7 +229,7 @@ def _default_warehouse(ctx: Ctx, request: ReceiptRequest) -> dict:
                       choices=[{"label": name, "ref": name} for name in labels])
     name = found.get("name", "")
     return {"id": found.get("warehouse") or found.get("id"), "value": name, "why": why,
-            "text": f"{name}: {text}"}
+            "text": f"{name}: you did not name a warehouse, {WAREHOUSE_WORDS[why]}"}
 
 
 def _own_line(error: Refusal, request: ReceiptRequest) -> None:
@@ -551,14 +563,11 @@ def plan_receipt(ctx: Ctx, request: ReceiptRequest) -> ReceiptPlan:
         filled = {"value": defaulted["value"], "why": defaulted["why"], "text": defaulted["text"]}
     elif request.warehouse_id is None and len(names) == 1:
         name = next(iter(names))
-        accepted = [resolved for resolved in request.lines if resolved.accepted > 0]
-        took = {resolved.order_line.get("warehouse_id") for resolved in accepted}
-        if accepted and took == ids:
-            filled = {"value": name, "why": "order",
-                      "text": f"{name}: you did not name a warehouse, so the order's is used."}
-        else:
-            filled = {"value": name, "why": "stock_default",
-                      "text": f"{name}: you did not name a warehouse, so the stock choice is used."}
+        # A line that stock gives no reason for took the warehouse of the order's line.
+        reasons = {answer.get("why") or "order" for answer in stock_lines if answer is not None}
+        why = next(iter(reasons)) if len(reasons) == 1 else "mixed"
+        filled = {"value": name, "why": why,
+                  "text": f"{name}: you did not name a warehouse, {WAREHOUSE_WORDS[why]}"}
     header_id = next(iter(ids)) if len(ids) == 1 else None
     keys = [resolved.order_line["id"] for resolved in request.lines]
     after = line_balance.read(ctx, keys)

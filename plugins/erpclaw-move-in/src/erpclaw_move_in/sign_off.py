@@ -109,13 +109,14 @@ def _book_texts(sh: Shown, plan: Plan):
             yield f"Credit {sh.amount(credit)} on {where}"
 
 
+NO_LIST_WARNING = ("No list of all balances came in from the old books. These books take no such list after the "
+                   "sign-off, so bring it in first if you have one.")
+
+
 def _warnings(ctx: Ctx, sh: Shown, plan: Plan, proof: Proof):
     """Each warning in turn; the caller warns at once, so its figures attach to it."""
     books_debit, books_credit, new_equity = after_sign_off(proof, plan.clearing_account["id"],
                                                            plan.equity_account["id"])
-    if proof.source_debit is None:
-        yield ("No list of all balances came in from the old books. After the sign-off these books take no file "
-               "any more, so bring that list in first if you have one.")
     if proof.open_invoices - proof.undone_invoices != proof.receivables:
         shown_open = sh.amount(proof.open_invoices - proof.undone_invoices)
         shown_held = sh.amount(proof.receivables)
@@ -202,6 +203,8 @@ def preview_sign_off(ctx: Ctx, inp: MoveinSignOff) -> Preview:
     else:
         for text in _book_texts(sh, plan):
             sh.book(text)
+    if proof.source_debit is None:
+        sh.warning(NO_LIST_WARNING)
     if given is not None:
         earlier.card_rows(ctx, sh, given)
     elif standing is not None:

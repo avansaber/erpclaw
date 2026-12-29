@@ -62,6 +62,7 @@ class ReceiveInput(ServiceModel):
 class ReceiveLineOut(Omitting):
     warehouse: str
     name: str
+    why: str | None = None  # when the line named no warehouse: only_one, item_default or company_default
     value: str
     currency: str
     card_rows: list[CardRow] | None = None

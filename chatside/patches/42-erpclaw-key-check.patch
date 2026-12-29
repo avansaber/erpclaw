@@ -1889,15 +1889,20 @@ index e1df47e..0d2515f 100644
          return unsupported(`Native compaction is not supported for ${request.model.provider}/${request.model.route.id}`)
 diff --git a/packages/core/src/session/erpclaw-key-check.ts b/packages/core/src/session/erpclaw-key-check.ts
 new file mode 100644
-index 0000000..d5cf9ec
+index 0000000..20c6610
 --- /dev/null
 +++ b/packages/core/src/session/erpclaw-key-check.ts
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,411 @@
 +import { createHash } from "node:crypto"
 +import { findNodeAtLocation, parseTree, type Node, type ParseError } from "jsonc-parser"
 +import { Effect } from "effect"
-+import { ERPCLAW_CREDENTIAL_WITHHELD, erpclawKeyKind, erpclawNamedValueKind } from "../../../util/src/erpclaw-key-check.js"
-+import { AIError, InvalidRequestError, Media, type LLMEvent, type LLMRequest } from "@opencode/ai/effect"
++import {
++  ERPCLAW_CREDENTIAL_WITHHELD,
++  erpclawKeyKind,
++  erpclawNamedValueKind,
++  erpclawTextsOf,
++} from "../../../util/src/erpclaw-key-check.js"
++import { AIError, InvalidRequestError, Media, Message, type LLMEvent, type LLMRequest } from "@opencode/ai/effect"
 +import type { HttpMiddleware } from "@opencode/ai/route"
 +
 +// Require canonical base64 so that two different wire strings cannot share an exemption
@@ -2006,7 +2011,7 @@ index 0000000..d5cf9ec
 +// field of that kind inside a reasoning part of the model's own answer; this chat program received exactly that text
 +// from that provider, for this conversation and this model, in a reasoning part of the answer; and it goes back to the
 +// same provider, model, protocol and host. The name of a field alone opens nothing. The record is a digest of each
-+// such text, held in memory only: after a restart a stored sealed text is read like any other text.
++// such text, held in memory only: after a restart a stored sealed text is not in it (see erpclawWithoutUnknownSealed).
 +export interface SealedTexts {
 +  readonly session: string
 +  readonly provider: string
@@ -2087,6 +2092,62 @@ index 0000000..d5cf9ec
 +    sealedSeen.add(entry)
 +    if (sealedSeen.size > SEALED_LIMIT) sealedSeen.delete(sealedSeen.values().next().value!)
 +  }
++}
++
++type AssistantPart = Extract<LLMRequest["messages"][number], { role: "assistant" }>["content"][number]
++
++// A stored answer can hold a sealed text that is not in the record above: after a restart (the record is in memory
++// only), in a copied conversation, or when the provider's address changed. When such a text, or any other text of the
++// provider's own data of the answer, has the shape of a key, the whole answer goes out the way the answer of another
++// model does: its readable text, its tool calls and their results, without the provider's own data. A reasoning part
++// with no readable text goes, and so does an answer with nothing left. Before, the check of the body stopped every
++// later request of the conversation.
++// The Anthropic protocol ties the sealed reasoning of an answer to all that stands before it. So there, once an answer
++// went out without its data, each later answer with a sealed text that is not in the record goes out without its data
++// too; an answer in the record was made after that and stays as it is.
++// This only takes data away. The check of the body then reads what is left, as before.
++export function erpclawWithoutUnknownSealed(
++  messages: LLMRequest["messages"],
++  sealed: SealedTexts,
++  address: string | undefined,
++): LLMRequest["messages"] {
++  const host = address === undefined ? undefined : erpclawSealedHost(address)
++  const read = Object.hasOwn(RECEIVED, sealed.protocol) ? RECEIVED[sealed.protocol] : undefined
++  const nativeOf = (part: AssistantPart) =>
++    "providerMetadata" in part ? part.providerMetadata?.[sealed.metadataKey] : undefined
++  // The sealed texts of a part as the record names them, each with whether this program received it for this route.
++  const sealedOf = (part: AssistantPart) => {
++    if (part.type !== "reasoning") return []
++    const native = nativeOf(part)
++    const fields = read && native && typeof native === "object" ? read(native) : []
++    const texts = fields.flatMap(([kind, value]) =>
++      typeof value === "string" && value !== ""
++        ? [{ value, known: host !== undefined && sealedSeen.has(sealedEntry(sealed, host, kind, value)) }]
++        : [],
++    )
++    return part.encrypted ? [...texts, { value: part.encrypted, known: false }] : texts
++  }
++  const keyShaped = (part: AssistantPart) => {
++    const texts = sealedOf(part)
++    const known = new Set(texts.flatMap((text) => (text.known ? [text.value] : [])))
++    const own = [...erpclawTextsOf(nativeOf(part)), ...texts.map((text) => text.value)]
++    return own.some((text) => !known.has(text) && erpclawKeyKind(text) !== undefined)
++  }
++  const unknown = (part: AssistantPart) => sealedOf(part).some((text) => !text.known)
++  let left = false
++  return messages.flatMap((message) => {
++    if (message.role !== "assistant") return [message]
++    const leave =
++      message.content.some(keyShaped) || (left && sealed.protocol === "anthropic-messages" && message.content.some(unknown))
++    if (!leave) return [message]
++    left = true
++    const content = message.content.flatMap((part): AssistantPart[] => {
++      if (part.type === "compaction") return [part]
++      if (part.type !== "reasoning") return [{ ...part, providerMetadata: undefined }]
++      return part.text === "" ? [] : [{ ...part, encrypted: undefined, providerMetadata: undefined }]
++    })
++    return content.length === 0 ? [] : [Message.make({ ...message, content, providerMetadata: undefined })]
++  })
 +}
 +
 +export interface SealedCheck {
@@ -2261,10 +2322,10 @@ index 5d0fb77..47c4d96 100644
    "Session.CompactionConflictError",
    {
 diff --git a/packages/core/src/session/model-request.ts b/packages/core/src/session/model-request.ts
-index 3609f34..47fa534 100644
+index 3609f34..e859298 100644
 --- a/packages/core/src/session/model-request.ts
 +++ b/packages/core/src/session/model-request.ts
-@@ -14,9 +14,11 @@ import {
+@@ -14,9 +14,17 @@ import {
    Message,
    SystemPart,
    ToolMessage,
@@ -2272,11 +2333,17 @@ index 3609f34..47fa534 100644
    type ToolResultPart,
    UserMessage,
  } from "@opencode/ai/effect"
-+import { checkProviderBody, admittedMedia, erpclawSealedReceiver, erpclawSealedTexts } from "./erpclaw-key-check.js"
++import {
++  checkProviderBody,
++  admittedMedia,
++  erpclawSealedReceiver,
++  erpclawSealedTexts,
++  erpclawWithoutUnknownSealed,
++} from "./erpclaw-key-check.js"
  import type { StreamOptions } from "@opencode/ai/route"
  import type {
    SessionCompaction,
-@@ -33,6 +35,11 @@ import type { Content } from "@opencode/schema/tool"
+@@ -33,6 +41,11 @@ import type { Content } from "@opencode/schema/tool"
  import { Cause, Context, Effect, Layer, Result, Stream } from "effect"
  import { HttpClientRequest, HttpClientResponse } from "effect/http"
  import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -2288,7 +2355,7 @@ index 3609f34..47fa534 100644
  import { App } from "../app.js"
  import { Instructions } from "../instructions/index.js"
  import { Permission } from "../permission.js"
-@@ -139,6 +146,65 @@ export const baseTranscript = (input: {
+@@ -139,6 +152,65 @@ export const baseTranscript = (input: {
    }
  }
  
@@ -2354,7 +2421,7 @@ index 3609f34..47fa534 100644
  const mimeToModality = (mime: string) => {
    if (mime.startsWith("image/")) return "image"
    if (mime.startsWith("audio/")) return "audio"
-@@ -338,18 +404,13 @@ export const layer = Layer.effect(
+@@ -338,18 +410,13 @@ export const layer = Layer.effect(
          // TODO: Persist cache lineage so nested forks reuse the root session's cache key.
          promptCacheKey: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
          cache: model.cache?.ttl === undefined ? undefined : { ttl: model.cache.ttl },
@@ -2379,7 +2446,7 @@ index 3609f34..47fa534 100644
          tools: Array.from(hooked, ([name, t]) => ({
            ...t,
            name,
-@@ -375,6 +436,15 @@ export const layer = Layer.effect(
+@@ -375,6 +442,15 @@ export const layer = Layer.effect(
          model: route === base.model.route ? base.model : LanguageModel.update(base.model, { route }),
          headers: Object.keys(modelHook.headers).length === 0 ? undefined : modelHook.headers,
        }
@@ -2395,7 +2462,7 @@ index 3609f34..47fa534 100644
        const hasHttpHooks =
          (yield* hooks.has("session", "http.request", model.ref.providerID)) ||
          (yield* hooks.has("session", "http.response", model.ref.providerID))
-@@ -414,6 +484,8 @@ export const layer = Layer.effect(
+@@ -414,6 +490,8 @@ export const layer = Layer.effect(
            ? transport.bind(
                session.id,
                {
@@ -2404,11 +2471,18 @@ index 3609f34..47fa534 100644
                  handshake: (connect) =>
                    hooks
                      .trigger("session", "experimental.ws.handshake", {
-@@ -438,7 +510,12 @@ export const layer = Layer.effect(
+@@ -437,8 +515,18 @@ export const layer = Layer.effect(
+ 
        return {
          event: shaped,
-         request,
+-        request,
 -        options: { ...(http ? { http } : {}), ...(webSocket ? { webSocket } : {}) },
++        // A stored answer whose sealed text this program cannot know, and that looks like a key, goes without the
++        // provider's own data; the check of the body below reads what is left.
++        request: {
++          ...request,
++          messages: erpclawWithoutUnknownSealed(request.messages, sealed, request.model.route.endpoint.baseURL),
++        },
 +        options: {
 +          beforeSend: checkProviderBody(media, sealed),
 +          afterReceive: erpclawSealedReceiver(sealed),
@@ -3351,10 +3425,18 @@ index 53ae744..657fe2d 100644
        const queued = delivery === "steer" ? input.queuedPrompts()[0] : undefined
        if (queued) {
 diff --git a/packages/tui/test/app-lifecycle.test.tsx b/packages/tui/test/app-lifecycle.test.tsx
-index 7f3933f..978c116 100644
+index 7f3933f..a901d65 100644
 --- a/packages/tui/test/app-lifecycle.test.tsx
 +++ b/packages/tui/test/app-lifecycle.test.tsx
-@@ -2845,3 +2845,32 @@ test.each([44, 100])(
+@@ -13,6 +13,7 @@ import { createEventStream, createFetch, directory, json } from "./fixture/tui-c
+ import { tmpdir } from "./fixture/fixture"
+ import { createAppFixture } from "./fixture/app"
+ import { waitForHighlightedFrame } from "./fixture/frame"
++import { erpclawWaitForFrame } from "./fixture/erpclaw-wait"
+ import type { PluginInfo } from "@opencode/client"
+ 
+ test.each([100, 44])("Ctrl-O is immediate, dismissible, and prunes cached deletions at width %s", async (width) => {
+@@ -2845,3 +2846,32 @@ test.each([44, 100])(
    },
    15_000,
  )
@@ -3374,24 +3456,221 @@ index 7f3933f..978c116 100644
 +    },
 +  })
 +  await setup.ready
-+  await setup.waitForFrame((frame) => frame.includes("commands"))
++  await erpclawWaitForFrame(setup, (frame) => frame.includes("commands"))
 +  await setup.mockInput.typeText("@receipt")
-+  await setup.waitForFrame(() => clean)
++  await erpclawWaitForFrame(setup, () => clean)
 +  const before = searches
 +  await setup.mockInput.typeText(sample)
 +  const line = "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again."
-+  await setup.waitForFrame((frame) => {
++  await erpclawWaitForFrame(setup, (frame) => {
 +    const words = frame.split("\n").flatMap((row) => row.split("┃").slice(1, 2))
 +    return searches > before || words.map((row) => row.trim().replace(/ x$/, "").trim()).join(" ").replace(/\s+/g, " ").includes(line)
 +  })
 +  expect(searches - before).toBe(0)
 +  expect(setup.captureCharFrame()).toContain("@receipt" + sample)
 +})
+diff --git a/packages/tui/test/erpclaw-no-photo.test.tsx b/packages/tui/test/erpclaw-no-photo.test.tsx
+index 201c9d2..02e150a 100644
+--- a/packages/tui/test/erpclaw-no-photo.test.tsx
++++ b/packages/tui/test/erpclaw-no-photo.test.tsx
+@@ -17,6 +17,7 @@ mock.module("../src/clipboard", () => ({
+ }))
+ 
+ const { createAppFixture } = await import("./fixture/app")
++const { erpclawWaitForFrame } = await import("./fixture/erpclaw-wait")
+ const { agent, model, session } = await import("./fixture/local")
+ const { directory, json } = await import("./fixture/tui-client")
+ const { saveDraft, takeDraft } = await import("../src/component/prompt/draft-stash")
+@@ -110,13 +111,13 @@ async function chat() {
+     },
+   })
+   await setup.ready
+-  await setup.waitForFrame((frame) => frame.includes("Photo Model"))
++  await erpclawWaitForFrame(setup, (frame) => frame.includes("Photo Model"))
+   const text = () => setup.renderer.currentFocusedEditor?.plainText ?? ""
+-  const words = () => setup.waitForFrame((frame) => shows(frame))
++  const words = () => erpclawWaitForFrame(setup, (frame) => shows(frame))
+   const send = async () => {
+     const before = sent.length
+     setup.mockInput.pressEnter()
+-    await setup.waitFor(() => sent.length > before)
++    await erpclawWaitForFrame(setup, () => sent.length > before)
+     return JSON.parse(sent[sent.length - 1]!) as { text: string; files?: unknown[] }
+   }
+   return { setup, sessionID, sent, text, words, send, [Symbol.asyncDispose]: () => setup[Symbol.asyncDispose]() }
+@@ -126,7 +127,7 @@ test("an image from the clipboard is refused with the words, and the text goes a
+   takeDraft(undefined)
+   await using screen = await chat()
+   await screen.setup.mockInput.typeText("Lunch with Acme, 12.50")
+-  await screen.setup.waitFor(() => screen.text() === "Lunch with Acme, 12.50")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Lunch with Acme, 12.50")
+   clipboard = { mime: "image/png", data: PNG.toString("base64") }
+   screen.setup.mockInput.pressKey("v", { ctrl: true })
+   await screen.words()
+@@ -152,7 +153,7 @@ test.each([
+   takeDraft(undefined)
+   await using screen = await chat()
+   await screen.setup.mockInput.typeText("Taxi to the airport ")
+-  await screen.setup.waitFor(() => screen.text() === "Taxi to the airport ")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Taxi to the airport ")
+   await screen.setup.mockInput.pasteBracketedText(pasted)
+   await screen.words()
+   expect(screen.text()).toBe("Taxi to the airport ")
+@@ -167,7 +168,7 @@ test("a copied photo path pasted from the clipboard is refused too", async () =>
+   takeDraft(undefined)
+   await using screen = await chat()
+   await screen.setup.mockInput.typeText("Hotel ")
+-  await screen.setup.waitFor(() => screen.text() === "Hotel ")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Hotel ")
+   clipboard = { mime: "text/plain", data: jpeg }
+   screen.setup.mockInput.pressKey("v", { ctrl: true })
+   await screen.words()
+@@ -223,11 +224,11 @@ test("an image or a PDF that comes back into the composer is not sent; the text
+     },
+   })
+   await setup.ready
+-  await setup.waitForFrame((frame) => frame.includes("Photo Model"))
+-  await setup.waitFor(() => setup.renderer.currentFocusedEditor?.plainText === text)
++  await erpclawWaitForFrame(setup, (frame) => frame.includes("Photo Model"))
++  await erpclawWaitForFrame(setup, () => setup.renderer.currentFocusedEditor?.plainText === text)
+   setup.mockInput.pressEnter()
+-  await setup.waitFor(() => sent.length > 0)
+-  await setup.waitForFrame((frame) => shows(frame))
++  await erpclawWaitForFrame(setup, () => sent.length > 0)
++  await erpclawWaitForFrame(setup, (frame) => shows(frame))
+   const body = JSON.parse(sent[0]!) as { text: string; files?: { uri: string; name?: string }[] }
+   expect(body.text).toBe(text)
+   expect(leaks(sent.join("\n"))).toEqual([])
+@@ -249,7 +250,7 @@ test.each([
+   takeDraft(undefined)
+   await using screen = await chat()
+   await screen.setup.mockInput.typeText("Paint and brushes ")
+-  await screen.setup.waitFor(() => screen.text() === "Paint and brushes ")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Paint and brushes ")
+   clipboard = { mime: "application/pdf", data: PDF.toString("base64") }
+   await paste(screen)
+   await screen.words()
+@@ -275,7 +276,7 @@ test.each([
+   takeDraft(undefined)
+   await using screen = await chat()
+   await screen.setup.mockInput.typeText("Shelf brackets ")
+-  await screen.setup.waitFor(() => screen.text() === "Shelf brackets ")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Shelf brackets ")
+   await screen.setup.mockInput.pasteBracketedText(pasted)
+   await screen.words()
+   expect(screen.text()).toBe("Shelf brackets ")
+@@ -291,7 +292,7 @@ test("a copied PDF path pasted from the clipboard is refused too", async () => {
+   takeDraft(undefined)
+   await using screen = await chat()
+   await screen.setup.mockInput.typeText("Screws ")
+-  await screen.setup.waitFor(() => screen.text() === "Screws ")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Screws ")
+   clipboard = { mime: "text/plain", data: pdf }
+   screen.setup.mockInput.pressKey("v", { ctrl: true })
+   await screen.words()
+@@ -426,12 +427,12 @@ mentions.each([
+     await using screen = await chat()
+     await editor.opened
+     await screen.setup.mockInput.typeText("Fuel for the van ")
+-    await screen.setup.waitFor(() => screen.text() === "Fuel for the van ")
++    await erpclawWaitForFrame(screen.setup, () => screen.text() === "Fuel for the van ")
+     editor.mention(file, start, end)
+     // The mention lands in the composer as the editor names it: the file's path with its lines.
+-    await screen.setup.waitFor(() => screen.text().includes(`${path.basename(file)}${lines}`))
++    await erpclawWaitForFrame(screen.setup, () => screen.text().includes(`${path.basename(file)}${lines}`))
+     await screen.setup.mockInput.typeText("40.00")
+-    await screen.setup.waitFor(() => screen.text().endsWith("40.00"))
++    await erpclawWaitForFrame(screen.setup, () => screen.text().endsWith("40.00"))
+ 
+     const body = await screen.send()
+     await screen.words()
+@@ -452,14 +453,14 @@ mentions("a message of an editor's mention alone sends nothing; the next message
+   await using screen = await chat()
+   await editor.opened
+   editor.mention(spacedPdf, 4, 4)
+-  await screen.setup.waitFor(() => screen.text().includes("scan.PDF#4"))
++  await erpclawWaitForFrame(screen.setup, () => screen.text().includes("scan.PDF#4"))
+   screen.setup.mockInput.pressEnter()
+   await screen.words()
+-  await screen.setup.waitFor(() => screen.text() === "")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "")
+   expect(screen.sent).toEqual([])
+ 
+   await screen.setup.mockInput.typeText("Paint and brushes")
+-  await screen.setup.waitFor(() => screen.text() === "Paint and brushes")
++  await erpclawWaitForFrame(screen.setup, () => screen.text() === "Paint and brushes")
+   const body = await screen.send()
+   expect(body.text).toBe("Paint and brushes")
+   expect(body.files ?? []).toEqual([])
+diff --git a/packages/tui/test/erpclaw-wait.test.tsx b/packages/tui/test/erpclaw-wait.test.tsx
+new file mode 100644
+index 0000000..17908a2
+--- /dev/null
++++ b/packages/tui/test/erpclaw-wait.test.tsx
+@@ -0,0 +1,22 @@
++/** @jsxImportSource @opentui/solid */
++// ERPClaw: the page tests wait by time, not by the renderer's count of passes.
++import { expect, test } from "bun:test"
++import { testRender } from "@opentui/solid"
++import { createSignal } from "solid-js"
++import { erpclawWaitForFrame } from "./fixture/erpclaw-wait"
++
++test("a frame that comes after the renderer went quiet is still found, and a frame that never comes fails at the limit", async () => {
++  const [word, setWord] = createSignal("waiting")
++  const app = await testRender(() => <text>{word()}</text>, { width: 20, height: 2 })
++  try {
++    // A late answer (a fetch, a timer) with nothing drawn meanwhile: the renderer's own wait gives up at once.
++    setTimeout(() => setWord("ready"), 300)
++    await expect(app.waitForFrame((frame) => frame.includes("ready"))).rejects.toThrow()
++    expect(await erpclawWaitForFrame(app, (frame) => frame.includes("ready"))).toContain("ready")
++    const started = Date.now()
++    await expect(erpclawWaitForFrame(app, (frame) => frame.includes("never"), 200)).rejects.toThrow("within 200 ms")
++    expect(Date.now() - started).toBeGreaterThanOrEqual(200)
++  } finally {
++    app.renderer.destroy()
++  }
++})
+diff --git a/packages/tui/test/fixture/erpclaw-wait.ts b/packages/tui/test/fixture/erpclaw-wait.ts
+new file mode 100644
+index 0000000..b62ddd8
+--- /dev/null
++++ b/packages/tui/test/fixture/erpclaw-wait.ts
+@@ -0,0 +1,22 @@
++import type { TestRendererSetup } from "@opentui/core/testing"
++
++// ERPClaw: the test renderer's own waits count passes (20 unless told) and stop as soon as nothing is scheduled. On
++// a loaded machine a fetch, a timer or the app's cold start can still be on its way then, so they give up early. This
++// wait counts time instead: it draws one frame, looks, sleeps 25 ms and tries again, until a wall limit of 120 s.
++export const ERPCLAW_WAIT_LIMIT_MS = 120_000
++const ERPCLAW_WAIT_STEP_MS = 25
++
++export async function erpclawWaitForFrame(
++  setup: Pick<TestRendererSetup, "renderOnce" | "captureCharFrame">,
++  predicate: (frame: string) => boolean | Promise<boolean>,
++  limit = ERPCLAW_WAIT_LIMIT_MS,
++): Promise<string> {
++  const end = Date.now() + limit
++  for (;;) {
++    await setup.renderOnce()
++    const frame = setup.captureCharFrame()
++    if (await predicate(frame)) return frame
++    if (Date.now() >= end) throw new Error(`No frame matched within ${limit} ms. The last frame:\n${frame}`)
++    await new Promise((done) => setTimeout(done, ERPCLAW_WAIT_STEP_MS))
++  }
++}
 diff --git a/packages/tui/test/mini/footer.view.test.tsx b/packages/tui/test/mini/footer.view.test.tsx
-index 6609d4e..2ef79d5 100644
+index 6609d4e..11573e0 100644
 --- a/packages/tui/test/mini/footer.view.test.tsx
 +++ b/packages/tui/test/mini/footer.view.test.tsx
-@@ -162,6 +162,7 @@ async function renderFooter(
+@@ -9,6 +9,7 @@ import {
+   type RootRenderable,
+ } from "@opentui/core"
+ import { createTestRenderer } from "@opentui/core/testing"
++import { erpclawWaitForFrame } from "../fixture/erpclaw-wait"
+ import { testRender } from "@opentui/solid"
+ import { createSignal } from "solid-js"
+ import type { FormInfo } from "@opencode/client/promise"
+@@ -162,6 +163,7 @@ async function renderFooter(
      width?: number
      height?: number
      state?: Partial<FooterState>
@@ -3399,7 +3678,7 @@ index 6609d4e..2ef79d5 100644
      onCycle?: () => void
      onSubmit?: (prompt: RunPrompt) => boolean | Promise<boolean>
      clipboard?: Pick<ClipboardService, "read">
-@@ -216,7 +217,7 @@ async function renderFooter(
+@@ -216,7 +218,7 @@ async function renderFooter(
            onCycle={input.onCycle ?? (() => {})}
            onInterrupt={() => false}
            onQueuedPromptAction={input.onQueuedPromptAction}
@@ -3408,7 +3687,7 @@ index 6609d4e..2ef79d5 100644
            onInputClear={() => {}}
            onExit={() => {}}
            onAgentSelect={() => {}}
-@@ -2583,3 +2584,61 @@ test("direct variant panel renders current variant selector", async () => {
+@@ -2583,3 +2585,61 @@ test("direct variant panel renders current variant selector", async () => {
      app.renderer.destroy()
    }
  })
@@ -3438,21 +3717,21 @@ index 6609d4e..2ef79d5 100644
 +    await app.renderOnce()
 +    await app.mockInput.typeText(text)
 +    app.mockInput.pressEnter()
-+    await app.renderOnce()
++    await erpclawWaitForFrame(app, () => notices.length >= 1)
 +    expect(submitted).toEqual([])
 +    expect(notices).toEqual([
 +      "This message holds something shaped like a Stripe key, so nothing was sent. Take it out and send again.",
 +    ])
 +    app.mockInput.pressKey("x", { ctrl: true })
 +    app.mockInput.pressEnter()
-+    await app.renderOnce()
++    await erpclawWaitForFrame(app, () => notices.length >= 2)
 +    expect(notices).toHaveLength(2)
 +    const openEditor = () => {
 +      app.mockInput.pressKey("x", { ctrl: true })
 +      app.mockInput.pressKey("e")
 +    }
 +    openEditor()
-+    await app.renderOnce()
++    await erpclawWaitForFrame(app, () => notices.length >= 3)
 +    expect(opened).toHaveLength(0)
 +    expect(notices).toEqual(Array(3).fill(notices[0]))
 +    expect(submitted).toEqual([])
@@ -3461,10 +3740,10 @@ index 6609d4e..2ef79d5 100644
 +    app.mockInput.pressKey("ARROW_UP")
 +    expect(app.renderer.currentFocusedEditor?.plainText).toBe("Previous message")
 +    openEditor()
-+    await app.waitFor(() => opened.length === 1)
++    await erpclawWaitForFrame(app, () => opened.length === 1)
 +    expect(opened).toEqual(["Previous message"])
 +    app.mockInput.pressEnter()
-+    await app.waitFor(() => submitted.length === 1)
++    await erpclawWaitForFrame(app, () => submitted.length === 1)
 +    expect(submitted[0]?.text).toBe("Previous message")
 +  } finally {
 +    app.cleanup()
