@@ -91,6 +91,9 @@ FILES = [
     "packages/tui/src/context/client-mcp.tsx",
     "packages/tui/src/mini/footer.prompt.tsx",
     "packages/tui/test/app-lifecycle.test.tsx",
+    "packages/tui/test/erpclaw-no-photo.test.tsx",
+    "packages/tui/test/erpclaw-wait.test.tsx",
+    "packages/tui/test/fixture/erpclaw-wait.ts",
     "packages/tui/test/mini/footer.view.test.tsx",
     SHAPES_MODULE,
     "packages/util/src/erpclaw-outbound.ts",
@@ -299,6 +302,29 @@ def test_autocomplete_with_a_typed_key_sends_no_file_search(tree):
 def test_the_mini_composer_checks_before_queueing_or_history(tree):
     out = _run(tree, "tui", ["./test/mini/footer.view.test.tsx", "-t", "mini keeps a key"])
     assert re.search(r"\b1 pass\b", out), out[-2000:]
+
+
+def test_the_page_tests_wait_by_time_not_by_passes(tree):
+    """The page tests of the full-screen and mini composers wait for a frame by time: draw, look, sleep 25 ms, again, to
+    a wall limit of 120 s. The renderer's own wait counts 20 passes and stops when nothing is scheduled, so on a loaded
+    machine it gave up while an answer was on its way. No test gets a longer fixed sleep."""
+    helper = _added("packages/tui/test/fixture/erpclaw-wait.ts")
+    assert "export const ERPCLAW_WAIT_LIMIT_MS = 120_000" in helper
+    assert "const ERPCLAW_WAIT_STEP_MS = 25" in helper
+    assert "await setup.renderOnce()" in helper and "setup.captureCharFrame()" in helper
+    out = _run(tree, "tui", ["./test/erpclaw-wait.test.tsx"])
+    assert re.search(r"\b1 pass\b", out), out[-2000:]
+    # The key tests of both composers, and the photo suite of the full-screen chat, use it for every wait.
+    tests = tree / "packages" / "tui" / "test"
+    lifecycle = (tests / "app-lifecycle.test.tsx").read_text(encoding="utf-8")
+    key_test = lifecycle[lifecycle.index('test("a key in mention autocomplete'):]
+    mini = (tests / "mini" / "footer.view.test.tsx").read_text(encoding="utf-8")
+    mini_test = mini[mini.index('test("mini keeps a key'):]
+    photos = (tests / "erpclaw-no-photo.test.tsx").read_text(encoding="utf-8")
+    for name, text in (("lifecycle", key_test), ("mini", mini_test), ("photos", photos)):
+        assert "erpclawWaitForFrame(" in text, name
+        assert not re.search(r"\.waitFor(Frame)?\(", text), name
+        assert "Bun.sleep" not in text and not re.search(r"setTimeout\([^)]*, *[0-9]{3,}", text), name
 
 
 BROWSER_DRAFT = """

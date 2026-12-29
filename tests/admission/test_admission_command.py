@@ -307,6 +307,9 @@ def test_the_folder_option_loads_the_approved_apps(engine, tmp_path, monkeypatch
     root, _folder, fields, _p, _s, _sig = plant_folder(tmp_path, monkeypatch)
     plant_approval(engine, fields)
 
+    # The server start sets the approved folder name in the process environment itself. A set before the call
+    # makes the test's teardown restore the old state (an empty value counts as none).
+    monkeypatch.setenv("ERPCLAW_APPROVED_APPS", "")
     # The server start sees the approved folder through the option.
     clean_books_env(monkeypatch)
     monkeypatch.setenv("ERPCLAW_ALLOW_OWNER_RUNTIME", "1")

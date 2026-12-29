@@ -6,9 +6,9 @@ get no link.
 """
 from __future__ import annotations
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 
-from erpclaw_core import door
+from erpclaw_core import db, door
 from erpclaw_core import models as m
 from tests.support.demo_books import seed_demo
 
@@ -53,7 +53,7 @@ def _pdf_sha(eng, number):
 
 def _second_books(other_database):
     """Demo books on the second database, identical to the engine fixture's."""
-    eng = create_engine(other_database)
+    eng = db.make_engine(other_database)
     try:
         seed_demo(eng)
         return eng

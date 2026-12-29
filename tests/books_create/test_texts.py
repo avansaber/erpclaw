@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy.engine import make_url
 
 
+@pytest.mark.postgres_only("roles and grants")
 def test_grants_message_names_what_to_do(engine, runtime_login):
     from erpclaw_core import grants
     from erpclaw_core.grants import GrantsRefused

@@ -553,6 +553,7 @@ def test_10_no_secret_leaks_on_wire(engine):
     asyncio.run(scenario())
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_sign_in_cookies_are_secure_on_https(engine):
     """On an https public address both the session and the CSRF cookie carry Secure,
     on sign-in and on sign-out."""

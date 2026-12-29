@@ -11,9 +11,9 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 
-from erpclaw_core import door, outbox
+from erpclaw_core import db, door, outbox
 from erpclaw_core import models as m
 from tests.support.demo_books import seed_demo
 
@@ -72,7 +72,7 @@ def _attachment_bytes(eng, number):
 
 def _second_books(other_database):
     """Demo books on the second database, identical to the engine fixture's."""
-    eng = create_engine(other_database)
+    eng = db.make_engine(other_database)
     try:
         seed_demo(eng)
         return eng

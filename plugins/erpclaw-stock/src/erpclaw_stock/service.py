@@ -472,6 +472,7 @@ class Move:
     serial_number: str | None = None
     reservation_id: str | None = None  # the reservation the line uses up, or none
     bins: list[dict] = field(default_factory=list)  # a reversal's mirror: the bin parts it puts back or takes out
+    why: str | None = None  # a receipt line that named no warehouse: why the one it goes to was taken
 
 
 def _apply(p: Pair, mv: Move) -> None:
@@ -1272,7 +1273,7 @@ def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: boo
         qty = converted.stock_quantity if converted is not None else qty_in
         unit_qty = qty_in if converted is not None else None
         unit_name = (line.get("unit") or "").strip() or None if converted is not None else None
-        wh, _ = _destination(ctx, stock_item(ctx, line["item"]), line.get("warehouse"))
+        wh, why = _destination(ctx, stock_item(ctx, line["item"]), line.get("warehouse"))
         p = _pair(ctx, pairs, line["item"], wh["id"], posting_date, lock=lock)
         value = receipt_value(qty_in, rate, ctx.currency)
         if value == 0:
@@ -1293,12 +1294,15 @@ def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: boo
                                       seen=seen.setdefault(line["item"], set()), create=lock,
                                       is_tracked=p.serial_tracked)
         if got.numbers:
-            moves.extend(_serial_receipt_moves(ctx, p, got, value, n, lot_id=lot_id, lot_number=lot_number,
-                                               lot_expiry=lot_expiry, warning=warn))
+            units = _serial_receipt_moves(ctx, p, got, value, n, lot_id=lot_id, lot_number=lot_number,
+                                          lot_expiry=lot_expiry, warning=warn)
+            for unit in units:
+                unit.why = why
+            moves.extend(units)
             continue
         mv = Move(p, "in", qty, value, n, layer=p.item["method"] == "fifo",
                   lot_id=lot_id, lot_number=lot_number, lot_expiry=lot_expiry,
-                  unit=unit_name, unit_qty=unit_qty, warning=warn)
+                  unit=unit_name, unit_qty=unit_qty, warning=warn, why=why)
         if mv.layer:
             mv.merge_into = _merge_target(p, qty, value, lot_id)
         _apply(p, mv)
@@ -1310,6 +1314,8 @@ def _receive_line(ctx: Ctx, mv: Move) -> dict:
     """A received line as its owner shows it: where the goods went, and what they are worth."""
     out: dict = {"warehouse": mv.pair.wh["id"], "name": mv.pair.wh["name"],
                  "value": money_text(mv.value, ctx.currency), "currency": ctx.currency}
+    if mv.why is not None:
+        out["why"] = mv.why
     rows: list[dict] = []
     if mv.lot_number is not None:
         try:

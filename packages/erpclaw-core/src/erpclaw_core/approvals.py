@@ -439,14 +439,19 @@ def _end(conn: Connection, approval_id: str, status: str, decision: str, unclaim
     return res.rowcount == 1
 
 
-def end_waiting_consent_cards(conn: Connection, company_id: str, route: dict, text: str) -> None:
-    """End the waiting grants for this connection while the withdrawal holds the consent lock."""
+def end_waiting_consent_cards(conn: Connection, company_id: str, route: dict, text: str, *,
+                              same_digest: bool = False) -> None:
+    """End the waiting grants for this connection while a withdrawal, or a Yes on another grant, holds the consent
+    lock. A withdrawal ends every grant of the connection, whatever its words: a Yes on one must not make the
+    consent live again. A Yes (`same_digest`) ends only the grants of its own route digest, the ones its consent
+    covers: they are not needed any more."""
     a = m.approval
+    keys = ("profile_name", "provider", "model_id", "endpoint_host") + (("route_digest",) if same_digest else ())
     rows = conn.execute(select(a.c.id, a.c.args_json).where(
         a.c.company_id == company_id, a.c.contract == "consent_hosted_model", a.c.status == "pending"))
     for approval_id, args_json in rows:
         args = json.loads(args_json)
-        if all(args.get(key) == route[key] for key in ("profile_name", "provider", "model_id", "endpoint_host")):
+        if all(args.get(key) == route[key] for key in keys):
             _end(conn, approval_id, "superseded", _decision("superseded", text))
 
 
@@ -1177,9 +1182,12 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                 key=key, company_id=a["company_id"], approval_id=approval_id, card_digest=a["digest"],
                 status=outcome, result_json=canonical(stored), committed_at=now()))
             if contract.name == "consent_hosted_model" and outcome == "committed":
+                from .hosted_consent import TEXT as CONSENT_TEXT
                 from .hosted_consent import commit_consent
 
                 commit_consent(conn, approval_id, a["company_id"], args["route_digest"])
+                end_waiting_consent_cards(conn, a["company_id"], args, CONSENT_TEXT["given_elsewhere"],
+                                          same_digest=True)
             elif contract.name == "withdraw_hosted_consent" and outcome == "committed":
                 from .consent_withdrawal import finish_withdrawal
 

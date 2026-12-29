@@ -15,10 +15,10 @@ def words():
     return {"recipient": "Your request goes to Example.", "training": "Example does not train on this."}
 
 
-def test_version_9_words_do_not_cover_a_version_10_route(engine, monkeypatch):
-    monkeypatch.setitem(REVIEWED_WORDING, ("other", "9"), words())
+def test_version_10_words_do_not_cover_a_version_11_route(engine, monkeypatch):
+    monkeypatch.setitem(REVIEWED_WORDING, ("other", "10"), words())
     args = route_fields("other", "other", "model", "models.example.test")
-    assert args["wording_version"] == WORDING_VERSION == "10"
+    assert args["wording_version"] == WORDING_VERSION == "11"
     books = proposal(engine, args).card["books"]
     assert books == paragraph_parts(args) + [TEXT[k] for k in ("photo", "guard", "undo", "withdraw", "private",
                                                               "unknown_retention")]

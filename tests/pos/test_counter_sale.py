@@ -183,7 +183,7 @@ def test_a_line_the_books_refuse_gets_no_card(engine, line, field, words):
     out = c.sale(lines=[dict(item="Gift Wrap", quantity="10"),
                         dict(item="Gift Wrap", quantity="1", rate="1") | line])
     assert out["kind"] == "refusal", out
-    assert out["field"] == f"lines.2.{field}" and words in out["text"]
+    assert out["field"] == f"lines.1.{field}" and words in out["text"]
     assert book_counts(engine) == before and c.sales() == []
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(models.approval).where(

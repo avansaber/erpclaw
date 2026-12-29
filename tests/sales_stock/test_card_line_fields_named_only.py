@@ -10,7 +10,7 @@ from datetime import date
 
 import pytest
 
-from erpclaw_core import approvals
+from erpclaw_core import approvals, db
 from erpclaw_core.plugins import REGISTRY, load_plugins
 from erpclaw_stock import pass_through
 
@@ -24,8 +24,12 @@ LINE_FIELDS = ("lot", "serial", "use_expired_lot", "reservation")
 @pytest.fixture
 def stocked(engine):
     """Copper Wire kept in Main, ten on hand at 20.00."""
+    from erpclaw_core import door  # inside the fixture, as in the card helper below
+
     engine = file_books(engine)
     b = Books(engine, "Named Fields Co")
+    if not door.books_marked(engine):
+        db.mark_demo(engine, db.EVAL_MARK)
     b.warehouse("Main", b.stock_account("1131", "Raw Materials"), default=True)
     b.customer("Acme Corporation")
     b.item("Copper Wire", "28.00")

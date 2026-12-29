@@ -8,9 +8,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from sqlalchemy import create_engine
-
-from erpclaw_core import door
+from erpclaw_core import db, door
 from erpclaw_core.common import company_ctx
 from erpclaw_sales import discounts as d
 from tests.support.demo_books import seed_demo
@@ -51,7 +49,7 @@ def _invoice(eng, customer="Hooli", item="Copper Wire", quantity="1"):
 
 def _second_books(other_database):
     """Demo books on the second database, identical to the engine fixture's."""
-    eng = create_engine(other_database)
+    eng = db.make_engine(other_database)
     try:
         seed_demo(eng)
         return eng

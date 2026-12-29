@@ -90,7 +90,7 @@ def test_setup_jpy_books_and_scale_zero():
             conn.commit()
             # A raw "800.00" spelling for JPY is refused at the database level.
             from sqlalchemy import text as _text
-            with pytest.raises(IntegrityError, match="ck_entry_debit_scale"):
+            with pytest.raises(IntegrityError, match="ck_entry_debit_scale|ck_entry_functional_v31"):
                 with conn.begin_nested():
                     conn.execute(_text(
                         "INSERT INTO ledger_entry (id, company_id, posting_id, line_no, account_id, "

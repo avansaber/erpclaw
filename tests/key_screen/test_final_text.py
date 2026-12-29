@@ -103,15 +103,21 @@ def test_unknown_tool_and_area_replay(engine, caplog):
     asyncio.run(play())
 
 
-def test_stored_delegate_name(engine, caplog):
-    withheld = "Withheld (field 1)."
-    owner = door.person(engine)
+def test_key_shaped_principal_name_is_refused(engine):
     with engine.begin() as conn:
         cid = company_ctx(conn).company_id
         with pytest.raises(Refusal) as refused_name:
             administration.add_principal(conn, SHAPE, ["draft", "view"], [cid])
         assert refused_name.value.code == "credential_refused" and SHAPE not in str(refused_name.value)
         assert conn.scalar(select(m.principal.c.id).where(m.principal.c.name == SHAPE)) is None
+
+
+@pytest.mark.postgres_only("more than one person in one books file")
+def test_stored_delegate_name(engine, caplog):
+    withheld = "Withheld (field 1)."
+    owner = door.person(engine)
+    with engine.begin() as conn:
+        cid = company_ctx(conn).company_id
         administration.add_principal(conn, "Delegate", ["draft", "view"], [cid])
         administration.add_principal(conn, withheld, ["view"], [cid])
     delegate = door.person(engine, "Delegate")
@@ -582,9 +588,15 @@ def test_add_person_refuses_key_shaped_name(engine, caplog):
         with pytest.raises(Refusal) as committed:
             administration.commit_add_person(ctx, inp, "opaque-key")
         assert committed.value.code == "credential_refused" and SHAPE not in str(committed.value)
+    check_outputs(engine, caplog, reply)
+
+
+@pytest.mark.postgres_only("more than one person in one books file")
+def test_add_person_keeps_a_clean_name(engine):
+    with engine.begin() as conn:
+        cid = company_ctx(conn).company_id
         pid = administration.add_person(conn, "Grace Example", "viewer", cid)
         assert conn.scalar(select(m.principal.c.name).where(m.principal.c.id == pid)) == "Grace Example"
-    check_outputs(engine, caplog, reply)
 
 
 def test_set_aside_title_and_refusal_are_screened(engine, caplog):
@@ -832,7 +844,6 @@ def test_principal_refusals_are_screened(engine, caplog):
             (lambda: administration._locked(conn, SHAPE), "no_principal"),
             (lambda: administration._check([SHAPE]), "bad_permission"),
             (lambda: administration.set_date_order(conn, cid, SHAPE), "bad_date_order"),
-            (lambda: administration.add_person(conn, "Deniz Example", SHAPE, cid), "invalid_field"),
         ]
         for call, code in checks:
             with pytest.raises(Refusal) as caught:
@@ -842,12 +853,24 @@ def test_principal_refusals_are_screened(engine, caplog):
             (lambda: administration._locked(conn, "No Such Person"), "No Such Person"),
             (lambda: administration._check(["bogus_permission"]), "bogus_permission"),
             (lambda: administration.set_date_order(conn, cid, "XYZ"), "XYZ"),
-            (lambda: administration.add_person(conn, "Deniz Example", "chief", cid), "chief"),
         ]
         for call, shown in clean_checks:
             with pytest.raises(Refusal) as caught:
                 call()
             assert shown in str(caught.value)
+    assert SHAPE not in caplog.text
+
+
+@pytest.mark.postgres_only("more than one person in one books file")
+def test_person_refusals_are_screened(engine, caplog):
+    with engine.begin() as conn:
+        cid = company_ctx(conn).company_id
+        with pytest.raises(Refusal) as caught:
+            administration.add_person(conn, "Deniz Example", SHAPE, cid)
+        assert caught.value.code == "invalid_field" and SHAPE not in str(caught.value)
+        with pytest.raises(Refusal) as caught:
+            administration.add_person(conn, "Deniz Example", "chief", cid)
+        assert "chief" in str(caught.value)
         conn.execute(m.principal.insert().values(
             id="11111111-1111-1111-1111-111111111111", name=SHAPE, kind="person", disabled=True,
             grants_version=1, token_sha256=None, created_at=now()))

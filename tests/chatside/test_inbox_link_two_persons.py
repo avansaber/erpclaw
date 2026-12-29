@@ -272,6 +272,7 @@ async def _books_steps(engine) -> list[dict]:
     return answers
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_each_header_counts_the_cards_that_wait_for_that_persons_ok(engine, draw_controls):
     answers = asyncio.run(_books_steps(engine))
     shown = draw_controls(answers)

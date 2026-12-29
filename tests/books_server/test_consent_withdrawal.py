@@ -20,6 +20,7 @@ from mcp import Client
 from mcp.types import CallToolResult
 from sqlalchemy import delete, select
 
+from erpclaw_books_server import tools as server_tools
 from erpclaw_books_server.app import build_app
 from erpclaw_books_server.cards import utcnow
 from erpclaw_core import administration, approvals, db, door
@@ -40,6 +41,8 @@ TITLE = "Withdraw a hosted model consent"
 WITHDRAWN = ("Withdrawn. The assistant asks again at the next consent check for Claude Sonnet 5.5 from Anthropic "
              "on this connection. What was already sent can't be recalled.")
 ENDED = ("The consent for this model was withdrawn, so this card can no longer be approved; nothing was saved.")
+GIVEN_ELSEWHERE = ("This model was approved on another card, so this card is not needed any more. Nothing was saved "
+                   "with it.")
 
 
 @pytest.fixture
@@ -233,9 +236,11 @@ def test_a_person_who_may_approve_withdraws_and_the_next_request_asks_again(real
 def test_a_waiting_consent_card_of_the_route_ends_with_the_withdrawal(real_books, monkeypatch, batch):
     """Consent cards of Mgr (who may approve and post, not manage secrets) wait for a person who may approve them,
     one for the Anthropic route and one for the OpenRouter route. The owner gives the Anthropic consent on a card of
-    their own, then withdraws it on the page. Mgr's Anthropic card ends with the withdrawal, in the books and on the
-    server, and the owner's Yes on it saves nothing; the OpenRouter card still waits. Mgr's next check makes a new
-    card."""
+    their own: that Yes ends Mgr's earlier Anthropic cards, on this server and on a second one, as it does every
+    waiting card of its route. One more check of Mgr on each server read no consent before the Yes and makes its
+    Anthropic card after it, so those cards still wait. The owner then withdraws the consent on the page. Both late
+    cards end with the withdrawal in the books, the one of this server on the server too, and the owner's Yes on it
+    saves nothing; the OpenRouter card still waits. Mgr's next check on each server makes a new card."""
     with real_books.begin() as conn:
         administration.add_principal(conn, "Mgr", ["view", "draft", "approve", "post"], [_company(real_books)])
 
@@ -243,24 +248,54 @@ def test_a_waiting_consent_card_of_the_route_ends_with_the_withdrawal(real_books
         owner, mgr = door.person(real_books), door.person(real_books, "Mgr")
         server = Server(real_books, mgr)
         cookies = await _sign_in(real_books, server.app, "owner")
-        async with Client(server.built.mcp_server, mode="legacy") as client:
+        remote = Server(real_books, mgr)
+        async with Client(server.built.mcp_server, mode="legacy") as client, \
+                Client(remote.built.mcp_server, mode="legacy") as remote_client:
             for route in (ANTHROPIC, OPENROUTER):
                 theirs = await _check(client, "s-mgr", route)
                 assert theirs["waits_for"] == "another person", theirs
-            old, other = (card for card in sorted(server.store._cards.values(), key=lambda c: c.seq))
-            assert old.card["fields"]["provider"] == "anthropic" and other.card["fields"]["provider"] == "openrouter"
+            early, other = (card for card in sorted(server.store._cards.values(), key=lambda c: c.seq))
+            assert early.card["fields"]["provider"] == "anthropic" and other.card["fields"]["provider"] == "openrouter"
 
-            remote = Server(real_books, mgr)
-            async with Client(remote.built.mcp_server, mode="legacy") as remote_client:
-                assert (await _check(remote_client, "s-remote"))["waits_for"] == "another person"
+            assert (await _check(remote_client, "s-remote"))["waits_for"] == "another person"
             remote_old = newest_card(remote.built, "s-remote")
+
+            # a check of Mgr on each server that reads no consent before the owner's Yes, and makes its card after
+            given, held_back = threading.Event(), []
+            propose = server_tools._propose_consent_sync
+
+            def propose_after_the_yes(engine, route, person):
+                if person["id"] == mgr["id"]:
+                    held_back.append(person["id"])
+                    assert given.wait(15)
+                return propose(engine, route, person)
+
+            monkeypatch.setattr(server_tools, "_propose_consent_sync", propose_after_the_yes)
+            late_check = asyncio.create_task(_check(client, "s-late"))
+            remote_late_check = asyncio.create_task(_check(remote_client, "s-remote-late"))
+            await wait_for(lambda: len(held_back) == 2)
 
             server.person = owner
             mine = await _check(client, "s-own")
             assert mine["waits_for"] == "you", mine
             assert (await _yes(server.app, cookies, newest_card(server.built, "s-own").page_token))["state"] == "posted"
             assert _live(real_books)
-            assert _approval(real_books, old.card_id)["status"] == "pending"
+            given.set()
+            assert (await asyncio.wait_for(late_check, 15))["waits_for"] == "another person"
+            assert (await asyncio.wait_for(remote_late_check, 15))["waits_for"] == "another person"
+            old = newest_card(server.built, "s-late")
+            remote_late = newest_card(remote.built, "s-remote-late")
+            assert old.card_id not in (early.card_id, remote_old.card_id)
+            assert remote_late.card_id not in (early.card_id, remote_old.card_id, old.card_id)
+            assert _approval(real_books, remote_late.card_id)["status"] == "pending"
+            # the Yes ended Mgr's earlier Anthropic cards with its own words; the late one and the OpenRouter one wait
+            for card_id in (early.card_id, remote_old.card_id):
+                ended = _approval(real_books, card_id)
+                assert ended["status"] == "superseded", ended
+                assert json.loads(ended["decision_json"])["text"] == GIVEN_ELSEWHERE
+            assert early.state != "waits"
+            assert _approval(real_books, old.card_id)["status"] == "pending" and old.state == "waits"
+            assert _approval(real_books, other.card_id)["status"] == "pending" and other.state == "waits"
 
             status, made = await _withdraw_on_page(server.app, cookies)
             assert status == 200, made
@@ -296,15 +331,14 @@ def test_a_waiting_consent_card_of_the_route_ends_with_the_withdrawal(real_books
             assert _approval(real_books, fresh.card_id)["status"] == "pending" and fresh.state == "waits"
             assert not _live(real_books)
 
-            async with Client(remote.built.mcp_server, mode="legacy") as remote_client:
-                assert (await _check(remote_client, "s-remote"))["waits_for"] == "another person"
-                remote_new = newest_card(remote.built, "s-remote")
-                assert remote_new.card_id != remote_old.card_id
-                assert _approval(real_books, remote_new.card_id)["status"] == "pending"
-
-            ended = _approval(real_books, old.card_id)
-            assert ended["status"] == "superseded", ended
-            assert json.loads(ended["decision_json"])["text"] == ENDED
+            for card_id in (old.card_id, remote_late.card_id):
+                ended = _approval(real_books, card_id)
+                assert ended["status"] == "superseded", ended
+                assert json.loads(ended["decision_json"])["text"] == ENDED
+            assert (await _check(remote_client, "s-remote-late"))["waits_for"] == "another person"
+            remote_new = newest_card(remote.built, "s-remote-late")
+            assert remote_new.card_id != remote_late.card_id
+            assert _approval(real_books, remote_new.card_id)["status"] == "pending"
             assert old.state != "waits"
             assert _approval(real_books, other.card_id)["status"] == "pending" and other.state == "waits"
             # the owner's Yes on the old card cannot make the consent live again
@@ -316,7 +350,7 @@ def test_a_waiting_consent_card_of_the_route_ends_with_the_withdrawal(real_books
             server.person = mgr
             again = await _check(client, "s-mgr")
             assert again["waits_for"] == "another person", again
-            assert newest_card(server.built, "s-mgr").card_id not in (old.card_id, other.card_id)
+            assert newest_card(server.built, "s-mgr").card_id not in (early.card_id, old.card_id, other.card_id)
 
     asyncio.run(scenario())
 

@@ -267,6 +267,14 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
             _stock_lines(sh, ss.StockPlan([by_part[n]]))
         if plan.pick is not None:
             sh.line("Picked", _picked_places(sh, plan.pick.places[n]))
+    # a line with no unit whose count looks like cases of a line of whole cases: a warning, and the card asks; the
+    # rest names no count, and a pick's count must already be the pick's
+    doubts = ud.Doubts()
+    if inp.items and plan.pick is None:  # an empty list is the rest too
+        doubts = ud.find(ctx, plan.order["customer_id"],
+                         [ud.Line(item, qty, None, said[k], to_decimal(oline["quantity"]), plan.left[k])
+                          for k, (oline, item, qty) in enumerate(plan.lines)], ctx.currency)
+        ud.show(sh, doubts)
     sh.line("Date", f"{plan.when:%d %b %Y}")
     if inp.date is None:
         iso = plan.when.isoformat()
@@ -296,7 +304,7 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
     return Preview(sh.card(), state_token(plan.order["id"], plan.order["status"], plan.when,
                                      *[(ol["id"], q) for ol, _, q in plan.lines],
                                      *[(i.key, i.source.warehouse, i.cost) for i in plan.stock.issued], *picked),
-                   needs=ApprovalNeeds(amount=value))
+                   needs=ApprovalNeeds(amount=value), policy_class=ss.card_class(doubts.ask))
 
 
 def read_set_delivery(ctx: Ctx, inp: DeliverOrder) -> list[tuple[str, str]]:

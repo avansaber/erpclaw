@@ -604,6 +604,7 @@ def test_an_account_twice_in_one_map_is_refused(engine):
     assert caught.value.code == "ll_account_twice"
 
 
+@pytest.mark.postgres_only("more than one person in one books file")
 def test_writing_a_file_needs_the_export_right(engine):
     b = _books(engine)
     _sale(b)

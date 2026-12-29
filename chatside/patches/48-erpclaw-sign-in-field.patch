@@ -1,0 +1,72 @@
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index c14a43f..71f88e9 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -52,6 +52,19 @@ function signInErrorText(body: unknown): string {
+   return BOOKS_SIGN_IN_FAILED_LINE
+ }
+ 
++// The label of each field of the sign-in card, and the field itself.
++export const BOOKS_SIGN_IN_LABEL_STYLE = { display: "grid", gap: "0.25rem" }
++export const BOOKS_SIGN_IN_FIELD_STYLE = {
++  width: "100%",
++  boxSizing: "border-box",
++  padding: "0.5rem 0.625rem",
++  border: "1px solid #8a8a8a",
++  borderRadius: "8px",
++  background: "white",
++  color: "#252525",
++  font: "inherit",
++}
++
+ let active: Promise<boolean> | undefined
+ let status: HTMLElement | undefined
+ 
+@@ -176,6 +189,10 @@ function show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean> {
+     code.autocomplete = "one-time-code"
+     code.required = true
+     codeLabel.append(code)
++    // ERPClaw: the page's own reset takes the border of a field away, so each field draws its own on the white card,
++    // under its label.
++    for (const label of [nameLabel, codeLabel]) Object.assign(label.style, BOOKS_SIGN_IN_LABEL_STYLE)
++    for (const field of [name, code]) Object.assign(field.style, BOOKS_SIGN_IN_FIELD_STYLE)
+     const error = document.createElement("p")
+     error.setAttribute("role", "alert")
+     const submit = document.createElement("button")
+diff --git a/packages/app/src/session/requests/erpclaw-sign-in-field.test.ts b/packages/app/src/session/requests/erpclaw-sign-in-field.test.ts
+new file mode 100644
+index 0000000..c90560e
+--- /dev/null
++++ b/packages/app/src/session/requests/erpclaw-sign-in-field.test.ts
+@@ -0,0 +1,31 @@
++// ERPClaw: each field of the books sign-in card draws its own border, so it can be seen on the white card.
++import { afterEach, expect, test } from "bun:test"
++import { Window } from "happy-dom"
++import { booksSignIn } from "./books-sign-in"
++
++const window = new Window({ url: "http://localhost/" })
++Object.assign(globalThis, { document: window.document })
++const doc = window.document
++afterEach(() => {
++  doc.body.innerHTML = ""
++})
++
++test("each field of the sign-in card has a border, a full width and room under its label", async () => {
++  const result = booksSignIn.show(async () => new Response())
++  for (const name of ["name", "code"]) {
++    const field = doc.querySelector(`[name="${name}"]`) as unknown as HTMLInputElement
++    expect(field.style.border).toBe("1px solid #8a8a8a")
++    expect(field.style.borderRadius).toBe("8px")
++    expect(field.style.width).toBe("100%")
++    expect(field.style.boxSizing).toBe("border-box")
++    expect(field.style.padding).not.toBe("")
++    expect(field.style.background).toBe("white")
++    expect(field.style.color).not.toBe("")
++    const label = field.parentElement as unknown as HTMLLabelElement
++    expect(label.tagName).toBe("LABEL")
++    expect(label.style.display).toBe("grid")
++    expect(label.style.gap).not.toBe("")
++  }
++  ;(doc.querySelector('button[type="button"]') as unknown as HTMLButtonElement).click()
++  expect(await result).toBe(false)
++})

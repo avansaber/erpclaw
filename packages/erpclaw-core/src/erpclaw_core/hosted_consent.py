@@ -32,8 +32,11 @@ TEXT = {
     "undo": "What is sent to the model's provider can't be recalled.",
     "withdraw": "On updated books, someone who can approve this consent can withdraw it on the signed-in Waiting page. "
                 "Real books ask again at the next check for this connection. Books marked for tests or demos skip that check.",
+    "given_elsewhere": ("This model was approved on another card, so this card is not needed any more. "
+                        "Nothing was saved with it."),
     "private": "If you decline, the assistant cannot use this model with your books.",
-    "unknown_retention": "Retention is unknown to the engine.",
+    "unknown_retention": ("These books do not know how long the provider keeps what is sent. "
+                          "Look in the provider's own terms."),
 }
 
 
@@ -128,8 +131,9 @@ PARAGRAPH = ("To answer you, {model} from {provider} reads the parts of your boo
 #: or PDF attached may go without that check. Version 9 names more providers and models by their display names
 #: (OpenAI, Google, xAI, Ollama Cloud and Ollama; GPT-5.4 mini, Gemini 3.5 Flash, Grok 4.3 and Gemma 4 31B) and
 #: gives the Ollama model that runs on this computer its own two sentences. Version 10 adds that for a move-in file
-#: the key check reads every row.
-WORDING_VERSION = "10"
+#: the key check reads every row. Version 11 says in plain words that the books do not know how long the provider
+#: keeps what is sent, and points to the provider's own terms.
+WORDING_VERSION = "11"
 
 #: Display names for the consent paragraph, keyed by the ids the route
 #: carries (rule 6: never the owner's words). Providers map to their company

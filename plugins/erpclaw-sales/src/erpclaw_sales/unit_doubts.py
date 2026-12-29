@@ -10,6 +10,10 @@ unit is in doubt when one of these is true:
 3. A price was said. It is outside 50% to 150% of the list price of one stock unit, and inside when it is taken for
    one case.
 4. A credit note: the invoice line was whole cases, and the count that comes back is not.
+5. A delivery of an order or a return of a delivery: the order line (for a return, what the delivery brought of the
+   item) was whole cases, and the count read as cases either is all that is left to go out (or to come back), or is
+   less than that and the count is not whole cases. This looks at that line only, never at the sales. A delivery of
+   the rest, a return of everything and a delivery against a pick name no count, so they never get the warning.
 
 A line said in a unit is checked only the other way round of point 3: its price fits one stock unit, and as the
 price of one of its unit it does not. When one line is in doubt, each line of the card that has a case and no unit
@@ -50,13 +54,15 @@ ROW = "Units"        # the card row that names the lines in doubt
 @dataclass
 class Line:
     """One line of a sale as the warning reads it: the item, the count in stock units, the price said for one stock
-    unit (None when no price was said), what the line said when it named a unit, and for a credit note the count of
-    its invoice line."""
+    unit (None when no price was said), what the line said when it named a unit, for a credit note the count of its
+    invoice line (for a delivery the count of its order line, for a return what the delivery brought), and for a
+    delivery or a return what was left to go out or to come back before this line (`room`)."""
     item: dict
     quantity: Decimal
     rate: Decimal | None = None
     said: LineUnits | None = None
     basis: Decimal | None = None
+    room: Decimal | None = None
 
 
 @dataclass
@@ -137,7 +143,8 @@ def _shown_doubts(ctx: Ctx) -> list[int] | None:
 def find(ctx: Ctx, customer_id: str | None, lines: list[Line], currency: str, *, credit: bool = False,
          numbers: list[int] | None = None) -> Doubts:
     """The warnings of a sale card (see the module's words). `currency` is the document's: in another currency than
-    the books' there is no list price, so no price is checked. A credit note (`credit`) checks only point 4.
+    the books' there is no list price, so no price is checked. A credit note (`credit`) checks only point 4, and a
+    line that carries `room` (a delivery or a return) only point 5.
     `numbers` are the lines' numbers on the input (from 1), when they are not 1, 2, 3 and so on."""
     numbers = numbers if numbers is not None else list(range(1, len(lines) + 1))
     if not any(ln.said is not None or (ln.item.get("purchase_unit") or ln.item.get("sales_unit")) for ln in lines):
@@ -183,6 +190,12 @@ def find(ctx: Ctx, customer_id: str | None, lines: list[Line], currency: str, *,
             if cases[k] is None:
                 continue
             _, per, selling = cases[k]
+            if ln.room is not None:  # a delivery or a return: against its order or delivery line, never the sales
+                taken, room = Fraction(ln.quantity) * per, Fraction(ln.room)
+                if ln.basis is not None and _whole(ln.basis, per) and (
+                        taken == room or (taken < room and not _whole(ln.quantity, per))):
+                    doubted.append(k)
+                continue
             if credit:
                 if ln.basis is not None and _whole(ln.basis, per) and not _whole(ln.quantity, per):
                     doubted.append(k)
