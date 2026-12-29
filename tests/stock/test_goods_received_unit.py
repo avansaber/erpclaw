@@ -365,7 +365,7 @@ def test_stale_or_whole_posting_refusal_precedes_number_and_effects(world,monkey
 
 
 def test_replay_exact_company_key_and_contract(world):
-    world.c.replay=json.dumps(dict(text="Recorded.",data={"number":"GR-2026-00001"},figures=["725.00"],
+    world.c.replay=json.dumps(dict(text="Recorded goods received GR-2026-00001, dated 1 Jan 2026: 725.00 USD.",data={"number":"GR-2026-00001"},figures=["725.00"],
         amounts=[dict(what="value",of="GR-2026-00001",value="725.00",currency="USD")]))
     result=g.find_goods_received(world.ctx,"operation")
     assert result.amounts[0].value=="725.00"

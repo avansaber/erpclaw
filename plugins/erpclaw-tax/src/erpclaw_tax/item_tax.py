@@ -849,8 +849,9 @@ class Choice:
     # -- the words, once the figures are known
 
     def words(self, ln, pick: Pick, row: dict, customer: str) -> tuple[list[dict], list[dict]]:
+        tell = [self._word(ln, code, facts, row, customer) for code, facts in pick.tell]
         return ([self._word(ln, code, facts, row, customer) for code, facts in pick.ask],
-                [self._word(ln, code, facts, row, customer) for code, facts in pick.tell])
+                [w for w in tell if w["text"] or w["code"] != "own_price"])
 
     def _money(self, value: Decimal, figures: list[str]) -> str:
         q = quantize(value, self.currency)
@@ -889,7 +890,7 @@ class Choice:
         elif code == "books_none":
             text = f"{label} has no tax: that is the normal tax of these books."
         elif code == "own_price":
-            text = self._own_words(facts["own"], facts["taxes"], figures)
+            text = self._own_words(ln, facts["own"], facts["taxes"], row, figures)
         elif code == "set_later":
             names = _and(self.held_names(facts["held"])) or "no tax"
             text = f"{label}: {names}, set on {_day(facts['set_on'])}, after the day of this invoice."
@@ -901,19 +902,24 @@ class Choice:
             text = ""
         return {"code": code, "text": text, "figures": figures}
 
-    def _own_words(self, own: Decimal, taxes: list[dict], figures: list[str]) -> str:
+    def _own_words(self, ln, own: Decimal, taxes: list[dict], row: dict, figures: list[str]) -> str:
+        """The item's own price and what it holds on this line. The tax is the tax of the line, the figure that stands
+        in the row of the item. A tax of 0.00 on the line says nothing: the row says it."""
+        label = self.label(ln)
         price = self._money_rate(own, figures)
         if not taxes:
-            return f"{price} is the item's own price, and it holds no tax."
-        base, amounts = _included(quantize(own, self.currency), Decimal(1), in_price_order(taxes), self.currency)
-        tax = sum((amounts[v["id"]] if v["id"] in amounts else _excluded(base, Decimal(1), v, self.currency)
-                   for v in taxes), Decimal(0))
+            return f"{label}: {price} is the item's own price, and it holds no tax."
+        ids = {v["id"] for v in taxes}
+        tax = sum((Decimal(t["amount"]) for t in row["taxes"] if t["tax_id"] in ids), Decimal(0))
+        if tax == 0:
+            figures.clear()
+            return ""
         names = _and([v["name"] for v in sorted(taxes, key=lambda v: v["name"])])
         inside = {bool(v["price_included"]) for v in taxes}
         many = len(taxes) > 1
         how = ("are in it" if many else "is in it") if inside == {True} else \
             ("come on top" if many else "comes on top") if inside == {False} else "come with it"
-        return f"{price} is the item's own price, so {names} {how} ({self._money(tax, figures)})."
+        return f"{label}: {price} is the item's own price, so {names} {how} ({self._money(tax, figures)} on this line)."
 
     def _money_rate(self, value: Decimal, figures: list[str]) -> str:
         figures.append(format(value, "f"))

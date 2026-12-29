@@ -18,6 +18,8 @@ from erpclaw_core.contracts import Contract, Input, Preview, Result, Service, Se
 from erpclaw_core.items import item_allows
 from erpclaw_core.masters import customer_label, find_customer, find_item
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, to_decimal
+from erpclaw_core.plugins import call_service
+from erpclaw_core.units import LineUnits, books_units, line_in_stock_units, with_unit_words
 
 from . import service as s
 from . import tables as t
@@ -49,19 +51,83 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
     return f"{sh.amount(v, what, of)} {sh.currency}"
 
 
-def _item_line(sh: Shown, qty: Decimal, name: str, rate: Decimal, amount: Decimal) -> None:
-    sh.line("Item", f"{fmt_qty(qty)} x {name} @ {sh.unit_price(rate)} = {sh.amount(amount)}")
+def _item_line(sh: Shown, qty: Decimal, name: str, rate: Decimal, amount: Decimal, *, ctx: Ctx | None = None,
+               item: dict | None = None, said: LineUnits | None = None, units: list[dict] | None = None) -> None:
+    """The row of a line. A line said in a unit ends with the count and the price as said: "(10 case 12 at 33.00)"."""
+    value = f"{fmt_qty(qty)} x {name} @ {sh.unit_price(rate)} = {sh.amount(amount)}"
+    if said is not None and said.unit != item["unit"]:  # the stock unit itself says nothing more
+        value = with_unit_words(ctx, sh, value, item, qty, units, said, rate, None, amount)
+    sh.line("Item", value)
+
+
+def not_named(value: object) -> bool:
+    """A field the line did not set: no text, or an empty one. A line leaves such a field out of its dump, so a call
+    that names no unit stores the same input as before."""
+    return not value
+
+
+# The words of the unit field of a line, and of the count and the price beside it. They never ask the model to work a
+# count or a price out: the engine does that from the unit.
+UNIT_FIELD = ("The unit that the quantity and the price are in, as the owner said it, e.g. case. "
+              "Leave it out only when the owner named no unit.")
+QUANTITY_FIELD = "How many, exactly as the owner said, in the unit of the line."
+RATE_FIELD = ("Only when the owner said a price: that price for one of the line's unit, as decimal text, "
+              "e.g. 120.00. Else leave it out; the item's own price is used.")
+
+
+def _in_stock_units(ctx: Ctx, n: int, line, item: dict) -> tuple:
+    """A line said in a unit as every later step reads it, once, here: its count in the item's stock unit and its price
+    for one stock unit, with no unit; and beside it what the line said, for the card only (None for a line with no
+    unit). The count and the price are the ones that the books keep, so the amount is the count times the price."""
+    found = line_in_stock_units(ctx, item, line.quantity, line.unit, line.rate, ctx.currency, path=f"items.{n}")
+    if found is None:
+        return line, None
+    update = {"quantity": found.quantity, "unit": None}
+    if line.rate is not None:
+        update["rate"] = found.rate
+    return line.model_copy(update=update), found
+
+
+def _doubts(ctx: Ctx, customer_id: str, priced: list, lines: list, said: list) -> dict | None:
+    """The warnings of the lines that name no unit and look like cases, asked of the sales app, which holds the
+    sales they are read from (none without it). What it reads is no part of the card's read set: another sale after
+    the card never makes it stale."""
+    ask = []
+    for p, line, found in zip(priced, lines, said, strict=True):
+        one = {"item_id": p.item["id"], "quantity": format(p.quantity, "f"),
+               "rate": None if line.rate is None else format(line.rate, "f")}
+        if found is not None:
+            one.update(unit=found.unit, said_quantity=format(found.said_quantity, "f"),
+                       said_rate=None if found.said_rate is None else format(found.said_rate, "f"))
+        ask.append(one)
+    try:
+        got = call_service(ctx, "sales_quotes", "sales.unit_doubts",
+                           {"customer_id": customer_id, "lines": ask, "currency": ctx.currency})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return None
+    return got if got["ask"] else None
+
+
+def _show_doubts(sh: Shown, got: dict | None) -> None:
+    """The row that names the lines in doubt, then one warning for each sentence, each with its figures."""
+    if got is None:
+        return
+    sh.line("Units", got["row"])
+    for sentence in got["sentences"]:
+        for figure in sentence["figures"]:
+            (sh.unit_price if figure["kind"] == "unit_price" else sh.quantity)(figure["value"])
+        sh.warning(sentence["text"])
 
 
 # ---------- create_estimate ----------
 
 class EstimateItem(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
-    quantity: Quantity = Field(description="How many, exactly as the owner said.")
-    rate: Rate | None = Field(
-        default=None,
-        description=("Only when the owner said a price: that unit price, as decimal text, "
-                     "e.g. 120.00. Else leave it out; the item's own price is used."))
+    quantity: Quantity = Field(description=QUANTITY_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=not_named, description=UNIT_FIELD)
+    rate: Rate | None = Field(default=None, description=RATE_FIELD)
 
 
 class CreateEstimate(Input):
@@ -85,18 +151,25 @@ class CreatePlan:
     priced: list
     total: Decimal
     valid_till: dt.date
+    lines: list | None = None  # the lines as the plan priced them, in stock units
+    said: list | None = None   # what each line said when it named a unit (None for one that named none)
 
 
 def _resolve_create(ctx: Ctx, inp: CreateEstimate) -> CreatePlan:
     """Everything the quote will store, worked out from the books: the card shows it, the read set names
     its rows and the commit writes it again under its locks (so a change refuses or supersedes the card)."""
     cust = find_customer(ctx, inp.customer)
-    items = []
+    items, lines, said = [], [], []
     for n, line in enumerate(inp.items):
         item = find_item(ctx, line.item)
         item_allows(ctx, item, "sell", field=f"items.{n}.item")
         items.append(item)
-    return _estimate_plan(ctx, cust, items, inp.items, inp.valid_days, inp.valid_till)
+        stock_line, found = _in_stock_units(ctx, n, line, item)
+        lines.append(stock_line)
+        said.append(found)
+    plan = _estimate_plan(ctx, cust, items, lines, inp.valid_days, inp.valid_till)
+    plan.lines, plan.said = lines, said
+    return plan
 
 
 def _estimate_plan(ctx, customer, items, inputs, valid_days, valid_till) -> CreatePlan:
@@ -133,9 +206,13 @@ def preview_create(ctx: Ctx, inp: CreateEstimate) -> Preview:
     plan = _resolve_create(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, plan.customer))
+    units = books_units(ctx, [p.item for p in plan.priced], plan.said)
     for k, p in enumerate(plan.priced):
-        _item_line(sh, p.quantity, p.item["name"], p.rate, p.amount)
+        _item_line(sh, p.quantity, p.item["name"], p.rate, p.amount, ctx=ctx, item=p.item, said=plan.said[k],
+                   units=units)
         _list_filled(sh, k, p, plan.customer["name"])
+    doubts = _doubts(ctx, plan.customer["id"], plan.priced, plan.lines, plan.said)
+    _show_doubts(sh, doubts)
     sh.line("Total", _money(sh, plan.total))
     sh.line("Date", f"{ctx.today:%d %b %Y}")
     sh.line("Valid till", f"{plan.valid_till:%d %b %Y}")
@@ -152,7 +229,7 @@ def preview_create(ctx: Ctx, inp: CreateEstimate) -> Preview:
     sh.title("Create an estimate")
     token = state_token(plan.customer["id"], ctx.today, plan.valid_till, *words,
                    *[(p.item["id"], p.rate, p.quantity) for p in plan.priced])
-    return Preview(sh.card(), token)
+    return Preview(sh.card(), token, policy_class="ask" if doubts else None)
 
 
 def read_set_create(ctx: Ctx, inp: CreateEstimate) -> list[tuple[str, str]]:
@@ -213,6 +290,8 @@ class ChangePlan:
     total: Decimal
     valid_till: dt.date
     status: str
+    lines: list | None = None  # the new lines as the plan priced them, in stock units
+    said: list | None = None   # what each new line said when it named a unit (None for one that named none)
 
 
 def _resolve_change(ctx: Ctx, inp: ChangeEstimate) -> ChangePlan:
@@ -222,18 +301,21 @@ def _resolve_change(ctx: Ctx, inp: ChangeEstimate) -> ChangePlan:
     s.check_open(ctx, est)
     cust = dict(ctx.conn.execute(select(m.party).where(m.party.c.company_id == ctx.company_id,
                                                       m.party.c.id == est["customer_id"])).mappings().one())
-    priced = None
+    priced, stock_lines, said = None, None, None
     if inp.items is not None:
-        lines = []
+        lines, stock_lines, said = [], [], []
         for n, li in enumerate(inp.items):
             item = find_item(ctx, li.item)
             item_allows(ctx, item, "sell", field=f"items.{n}.item")
-            lines.append((item, li.quantity))
-        priced, total = _price_estimate_lines(ctx, lines, [li.rate for li in inp.items], cust["id"])
+            stock_line, found = _in_stock_units(ctx, n, li, item)
+            lines.append((item, stock_line.quantity))
+            stock_lines.append(stock_line)
+            said.append(found)
+        priced, total = _price_estimate_lines(ctx, lines, [li.rate for li in stock_lines], cust["id"])
     else:
         total = est["total"]
     till = s.resolve_validity(ctx.today, ctx.today, inp.valid_days, inp.valid_till, est["valid_till"])
-    return ChangePlan(est, cust, priced, total, till, inp.status or "open")
+    return ChangePlan(est, cust, priced, total, till, inp.status or "open", stock_lines, said)
 
 
 def _change_words(ctx: Ctx, plan: ChangePlan) -> tuple[list[str], list[tuple[str, str]]]:
@@ -247,10 +329,15 @@ def preview_change(ctx: Ctx, inp: ChangeEstimate) -> Preview:
     plan = _resolve_change(ctx, inp)
     est, sh = plan.est, Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, plan.customer))
+    doubts = None
     if plan.priced is not None:
+        units = books_units(ctx, [p.item for p in plan.priced], plan.said)
         for k, p in enumerate(plan.priced):
-            _item_line(sh, p.quantity, p.item["name"], p.rate, p.amount)
+            _item_line(sh, p.quantity, p.item["name"], p.rate, p.amount, ctx=ctx, item=p.item, said=plan.said[k],
+                       units=units)
             _list_filled(sh, k, p, plan.customer["name"])
+        doubts = _doubts(ctx, plan.customer["id"], plan.priced, plan.lines, plan.said)
+        _show_doubts(sh, doubts)
         covered = [(p.item["id"], p.rate, p.quantity) for p in plan.priced]
     else:
         stored = s.estimate_lines(ctx, est["id"])
@@ -270,7 +357,7 @@ def preview_change(ctx: Ctx, inp: ChangeEstimate) -> Preview:
     sh.title(f"Change estimate {est['number']}")
     token = state_token(est["id"], est["status"], est["total"], est["valid_till"], plan.customer["id"],
                    plan.valid_till, plan.status, *words, *covered)
-    return Preview(sh.card(), token)
+    return Preview(sh.card(), token, policy_class="ask" if doubts else None)
 
 
 def read_set_change(ctx: Ctx, inp: ChangeEstimate) -> list[tuple[str, str]]:

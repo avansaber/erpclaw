@@ -186,10 +186,12 @@ def commit_stock(ctx: Ctx, inp: ImportMoveinStock, key: str) -> Result:
     number = record(ctx, "stock", held, inp.source, planned["map"], rows,
                     total=Decimal(out["total"]))
     total = out["total"]
+    sh = Shown(ctx.currency)
+    shown = sh.amount(Decimal(total), "value", out["number"])
     return Result(f"Imported opening stock from {held.name} as batch {number}: "
-                  f"{out['number']}, {total} {ctx.currency}.",
-                  {"batch": number, "count": len(rows), "total": total, "number": out["number"]}, [total],
-                  [Amount("value", out["number"], total, ctx.currency)])
+                  f"{out['number']}, {shown} {ctx.currency}.",
+                  {"batch": number, "count": len(rows), "total": total, "number": out["number"]}, [shown],
+                  sh.amounts)
 
 
 def find_stock(ctx: Ctx, key: str) -> Result | None:

@@ -44,9 +44,9 @@ def _money(sh: Shown, v: Decimal, what: str | None = None, of: str | None = None
 
 # ---------------------------------------------------------------- the deposits of a quote
 
-def standing_deposits(ctx: Ctx, estimate_id: str) -> list[dict]:
-    """The deposit invoices of a quote that stand (not cancelled, and not given back by a credit note that
-    stands), in the order they were asked: each its invoice row with the deposit row's `percent`."""
+def _standing(ctx: Ctx, *where) -> list[dict]:
+    """The deposit invoices that stand (not cancelled, and not given back by a credit note that stands) under the
+    conditions given, in the order they were asked: each its invoice row with the deposit row's `percent`."""
     given_back = select(t.credit_note.c.id).where(
         t.credit_note.c.company_id == ctx.company_id, t.credit_note.c.invoice_id == t.invoice.c.id,
         s.note_standing(ctx, t.credit_note.c.id)).exists()
@@ -54,9 +54,14 @@ def standing_deposits(ctx: Ctx, estimate_id: str) -> list[dict]:
                                    t.invoice_deposit.c.created_at.label("asked_at")).select_from(
         t.invoice_deposit.join(t.invoice, (t.invoice.c.company_id == t.invoice_deposit.c.company_id)
                                & (t.invoice.c.id == t.invoice_deposit.c.invoice_id))).where(
-        t.invoice_deposit.c.company_id == ctx.company_id, t.invoice_deposit.c.estimate_id == estimate_id,
+        t.invoice_deposit.c.company_id == ctx.company_id, *where,
         t.invoice.c.status != "cancelled", ~given_back)).mappings()
     return sorted((dict(r) for r in rows), key=lambda r: (r["asked_at"], r["number"]))
+
+
+def standing_deposits(ctx: Ctx, estimate_id: str) -> list[dict]:
+    """The deposit invoices of a quote that stand, in the order they were asked."""
+    return _standing(ctx, t.invoice_deposit.c.estimate_id == estimate_id)
 
 
 def deposit_row(ctx: Ctx, invoice_id: str) -> dict | None:
@@ -178,11 +183,37 @@ def _label(a: dict) -> str:
 
 #: The name this engine proposes for the account that holds deposits (also in the words of a refusal below).
 DEPOSITS_NAME = "Customer Deposits"
+#: The name of the account for money that came in before the work, in the chart of the US app.
+BEFORE_WORK_NAME = "Unearned Revenue"
+
+
+DEFAULT_WORDS = {
+    "default_account": "the account of customer deposits.",
+    "last_deposit_account": "the same account as the last one, {last}.",
+    "money_before_work": "the account for money that came in before the work.",
+}
+
+
+def _last_deposit_account(ctx: Ctx, eligible: list[dict]) -> tuple[dict, str] | None:
+    """The account of the last deposit invoice of these books that stands, when that account can still hold a
+    deposit, with the number of that invoice. A deposit that was given back or cancelled stands no more, and
+    a frozen account is no longer one to use."""
+    standing = _standing(ctx)
+    if not standing:
+        return None
+    last = standing[-1]
+    lines = s.invoice_lines(ctx, last["id"])
+    if len(lines) != 1 or lines[0]["account_id"] is None:
+        return None
+    found = [a for a in eligible if a["id"] == lines[0]["account_id"]]
+    return (found[0], last["number"]) if found else None
 
 
 def deposit_account(ctx: Ctx, said: str | None) -> dict:
     """The liability account the deposit is held in: a live leaf (not a group, not frozen) of root liability with
-    no role, found by number or name. Left out, it is asked for, with those accounts as choices."""
+    no role, found by number or name. Left out, it is the first that fits: the account named for customer
+    deposits; the account of the last deposit of these books that stands; the account for money that came in
+    before the work. Else it is asked for, with those accounts as choices."""
     from erpclaw_core.masters import normalise_name
 
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
@@ -192,11 +223,17 @@ def deposit_account(ctx: Ctx, said: str | None) -> dict:
     labels = [_label(a) for a in eligible]
     choices = [{"label": lb, "ref": {"account": a["number"]}} for lb, a in zip(labels, eligible)]
     if not said or not said.strip():
-        # No account was named: the account of the name that this engine itself proposes for deposits is a
-        # default that the card shows. Any other single liability account is not taken for money: it is asked.
+        # No account was named: an account that the books themselves point to is a default that the card shows.
+        # Any other single liability account is not taken for money: it is asked.
         named = [a for a in eligible if normalise_name(a["name"]) == normalise_name(DEPOSITS_NAME)]
         if len(named) == 1:
             return {**named[0], "default_why": "default_account"}
+        last = _last_deposit_account(ctx, eligible)
+        if last is not None:
+            return {**last[0], "default_why": "last_deposit_account", "default_from": last[1]}
+        before = [a for a in eligible if normalise_name(a["name"]) == normalise_name(BEFORE_WORK_NAME)]
+        if len(before) == 1:
+            return {**before[0], "default_why": "money_before_work"}
         listed = f" The liability accounts are: {', '.join(labels)}." if labels else (
             " There is none yet: add one under liabilities first, e.g. " + DEPOSITS_NAME + ".")
         raise Refusal("Which liability account holds the deposit?" + listed, "deposit_account_needed",
@@ -324,7 +361,7 @@ def preview_deposit(ctx: Ctx, inp: RequestDeposit) -> Preview:
     if plan.account.get("default_why"):
         sh.filled("account", plan.account["number"], plan.account["default_why"],
                   f"{_label(plan.account)}: you did not send account, so the deposit goes to "
-                  "the account of customer deposits.")
+                  + DEFAULT_WORDS[plan.account["default_why"]].format(last=plan.account.get("default_from")))
     due = s.invoice_due_date(cust, ctx.today)
     sh.line("Due", f"{due:%d %b %Y}")
     sh.line("Quote stays open", STAYS_OPEN.format(estimate=quote["number"]))

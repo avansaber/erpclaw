@@ -22,8 +22,9 @@ from sqlalchemy import select
 
 from . import dialect, models as m
 from .common import Ctx, Refusal, audit, new_id
-from .contracts import Input, Preview, Result, Shown, WriteContract, state_token
+from .contracts import CARD_VALUE_MAX, Input, Preview, Result, Shown, WriteContract, state_token
 from .masters import _match, _same_name, _same_words, find_item
+from .money import fmt, fmt_qty, fmt_rate, quantize, to_decimal
 
 
 
@@ -160,23 +161,7 @@ def stock_quantity(ctx: Ctx, item: dict, quantity: Decimal, unit: str) -> Conver
     stock = next((u for u in units if u["name"] == item["unit"]), None)
     if stock is None:  # the item is not one of these books
         raise ValueError("stock_quantity needs an item of these books")
-    try:
-        found = _full_name_match(units, unit)
-        if found is None:
-            found = _own_match(units, stock, item, unit)
-        if found is None:
-            found = _match(units, unit, "unit", plural=True)
-    except Refusal as refusal:
-        if refusal.code != "unit_unknown":
-            raise
-        names = _category_names(units, stock["category"])
-        raise Refusal(refusal.message, refusal.code, options=names, field="unit",
-                      choices=_choices(names)) from None
-    if found["category"] != stock["category"]:
-        names = _category_names(units, stock["category"])
-        raise Refusal(f"{_cap(found['name'])} is a {found['category']} unit. "
-                      f"{_cap(stock['name'])} is the stock unit: both must share a category.",
-                      "unit_wrong_category", options=names, field="unit", choices=_choices(names))
+    found = _said_unit(units, stock, item, unit, "unit")
     exact = Fraction(quantity) * Fraction(found["factor"]) / Fraction(stock["factor"])
     rounded = _quantize_half_up(exact, 4)
     if rounded == 0:
@@ -184,6 +169,30 @@ def stock_quantity(ctx: Ctx, item: dict, quantity: Decimal, unit: str) -> Conver
                       "so nothing would move.", "uom_rounds_to_zero")
     factor = _quantize_half_up(Fraction(found["factor"]) / Fraction(stock["factor"]), 6)
     return Converted(rounded, stock["name"], factor)
+
+
+def _said_unit(units: list[dict], stock: dict, item: dict, said: str, field: str) -> dict:
+    """The unit row a person said for an item: its full name, then the units of the item itself, then all units.
+    An unknown unit, or one of another category, asks with the units of the stock unit's category as choices, on
+    `field`."""
+    try:
+        found = _full_name_match(units, said)
+        if found is None:
+            found = _own_match(units, stock, item, said)
+        if found is None:
+            found = _match(units, said, "unit", plural=True)
+    except Refusal as refusal:
+        if refusal.code != "unit_unknown":
+            raise
+        names = _category_names(units, stock["category"])
+        raise Refusal(refusal.message, refusal.code, options=names, field=field,
+                      choices=_choices(names)) from None
+    if found["category"] != stock["category"]:
+        names = _category_names(units, stock["category"])
+        raise Refusal(f"{_cap(found['name'])} is a {found['category']} unit. "
+                      f"{_cap(stock['name'])} is the stock unit: both must share a category.",
+                      "unit_wrong_category", options=names, field=field, choices=_choices(names))
+    return found
 
 
 def _own_rows(units: list[dict], stock: dict, item: dict) -> list[dict]:
@@ -258,6 +267,235 @@ def default_unit(item: dict, use: str) -> str:
     if use == "sell":
         return item.get("sales_unit") or item["unit"]
     return item["unit"]
+
+
+# --- a sale line said in another unit ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LineUnits:
+    """A sale line said in a unit, in the item's stock unit: the quantity in stock units (exact), the price of one
+    stock unit (4 places; None when no price was said), the unit's full name, the stock unit, how many stock units
+    one of the unit holds (exact), and the quantity and the price as they were said."""
+    quantity: Decimal
+    rate: Decimal | None
+    unit: str
+    stock_unit: str
+    per: Fraction
+    said_quantity: Decimal
+    said_rate: Decimal | None
+
+    def unit_price(self, stock_rate) -> Decimal | None:
+        """The price of one of the line's unit: the price as said, else the price of one stock unit times the
+        stock units in one, when that has an exact form with at most 4 places; else None."""
+        if self.said_rate is not None:
+            return self.said_rate
+        return _four_places(Fraction(_exact_decimal(stock_rate, "unit_price")) * self.per)
+
+
+def _four_places(value: Fraction) -> Decimal | None:
+    """The fraction as a decimal of at most 4 places when it is exactly one, else None."""
+    scaled = value * 10 ** 4
+    if scaled.denominator != 1:
+        return None
+    exact = Decimal(scaled.numerator).scaleb(-4)
+    places = min(max(exact.normalize().as_tuple().exponent, -4), 0)  # no trailing zeros, never an exponent
+    return exact.quantize(Decimal(1).scaleb(places))
+
+
+def _show_rate(value: Decimal, currency: str) -> str:
+    return fmt_rate(value, currency)
+
+
+def line_in_stock_units(ctx: Ctx, item: dict, quantity, unit: str | None, rate, currency: str, *,
+                        path: str = "", units: list[dict] | None = None) -> LineUnits | None:
+    """A sale line whose quantity and price are in `unit`, in the item's stock unit; None when no unit was sent.
+
+    The unit is found as `stock_quantity` finds it, and its questions name the field `<path>.unit`. The quantity in
+    stock units is quantity x unit factor / stock factor, exactly: one with more than 4 places is refused
+    (`unit_not_exact`), since the amount of a sale comes from its count. The price of one stock unit is the said price
+    x stock factor / unit factor at 4 places, half up; it is taken only when the amount it gives is the amount said
+    (said quantity x said price, at the currency's places), else it is refused with both amounts
+    (`unit_price_not_exact`). No price said keeps no price: the list price of one stock unit is used as before."""
+    if unit is None or not unit.strip():
+        return None
+    where = f"{path}." if path else ""
+    said_quantity = _exact_decimal(quantity, "line_in_stock_units")
+    said_rate = None if rate is None else _exact_decimal(rate, "line_in_stock_units")
+    units = units if units is not None else _company_units(ctx)
+    stock = next((u for u in units if u["name"] == item["unit"]), None)
+    if stock is None:  # an item kept in a unit the books do not hold: never a guess
+        raise Refusal(f"{item['name']} is kept in {item['unit']}, which is not a unit of these books. "
+                      f"Give the quantity in {item['unit']}.", "unit_unknown", field=f"{where}unit")
+    found = _said_unit(units, stock, item, unit.strip(), f"{where}unit")
+    per = Fraction(found["factor"]) / Fraction(stock["factor"])
+    exact = Fraction(said_quantity) * per
+    stock_quantity = _four_places(exact)
+    if stock_quantity is None:
+        raise Refusal(f"{fmt_qty(said_quantity)} {found['name']} of {item['name']} is not an exact number of "
+                      f"{stock['name']}. Give the quantity in {stock['name']}.", "unit_not_exact",
+                      field=f"{where}quantity")
+    if stock_quantity.adjusted() >= 14:  # a line's quantity holds 18 digits, 4 of them places
+        raise Refusal(f"{fmt_qty(said_quantity)} {found['name']} of {item['name']} is more {stock['name']} than "
+                      "one line can hold.", "unit_not_exact", field=f"{where}quantity")
+    stock_rate = None
+    if said_rate is not None:
+        stock_rate = _quantize_half_up(Fraction(said_rate) / per, 4)
+        said_amount = quantize(said_quantity * said_rate, currency)
+        books_amount = quantize(stock_quantity * stock_rate, currency)
+        if stock_rate == 0 or books_amount != said_amount:
+            raise Refusal(f"{fmt_qty(said_quantity)} {found['name']} at {_show_rate(said_rate, currency)} come to "
+                          f"{fmt(said_amount, currency)}. The books keep the price of one {stock['name']} with 4 "
+                          f"places, {_show_rate(stock_rate, currency)}, and that gives "
+                          f"{fmt(books_amount, currency)}. Give the price of one {stock['name']}.",
+                          "unit_price_not_exact", field=f"{where}rate")
+    return LineUnits(stock_quantity, stock_rate, found["name"], stock["name"], per, said_quantity, said_rate)
+
+
+def price_in_stock_units(ctx: Ctx, item: dict, rate, unit: str | None, currency: str, *,
+                         field: str = "unit", units: list[dict] | None = None) -> tuple[Decimal, LineUnits] | None:
+    """The price of one stock unit for a price said for one `unit` of the item (a list price for a case), and the
+    unit as found; None when no unit was sent. Taken only when it is exact at 4 places, else refused
+    (`unit_price_not_exact`) with the words of the price."""
+    if unit is None or not unit.strip():
+        return None
+    said_rate = _exact_decimal(rate, "price_in_stock_units")
+    units = units if units is not None else _company_units(ctx)
+    stock = next((u for u in units if u["name"] == item["unit"]), None)
+    if stock is None:
+        raise Refusal(f"{item['name']} is kept in {item['unit']}, which is not a unit of these books. "
+                      f"Give the price of one {item['unit']}.", "unit_unknown", field=field)
+    found = _said_unit(units, stock, item, unit.strip(), field)
+    per = Fraction(found["factor"]) / Fraction(stock["factor"])
+    stock_rate = _four_places(Fraction(said_rate) / per)
+    if stock_rate is None or stock_rate == 0:
+        raise Refusal(f"{_show_rate(said_rate, currency)} for one {found['name']} is not an exact price of one "
+                      f"{stock['name']} with 4 places. Give the price of one {stock['name']}.",
+                      "unit_price_not_exact", field="rate")
+    return stock_rate, LineUnits(Decimal(1), stock_rate, found["name"], stock["name"], per, Decimal(1), said_rate)
+
+
+# --- the other units of an item on the row of a sale card --------------------------------------------------------
+
+
+def _exact_end(value: Fraction) -> Decimal | None:
+    """The fraction as a decimal when it has one that ends (only 2 and 5 divide its bottom), else None."""
+    bottom, twos, fives = value.denominator, 0, 0
+    while bottom % 2 == 0:
+        bottom //= 2
+        twos += 1
+    while bottom % 5 == 0:
+        bottom //= 5
+        fives += 1
+    if bottom != 1:
+        return None
+    places = max(twos, fives)
+    return Decimal(value.numerator * 10 ** places // value.denominator).scaleb(-places)
+
+
+def _case_words(stock: dict, quantity: Decimal, other: dict,
+                base: dict | None) -> tuple[str, list[str]] | None:
+    """The words for one unit and the figures in them, in the order of the words; None when the rest cannot be
+    told exactly. The cases are whole, the rest is what is not a whole case."""
+    held = Fraction(other["factor"]) / Fraction(stock["factor"])  # stock units in one of this unit, exact
+    name = other["name"]
+    cases = int(Fraction(quantity) / held)  # the quantity is above zero, so this rounds down
+    if cases == 0:
+        return f"(less than one {name})", []
+    rest = Fraction(quantity) - cases * held
+    if rest == 0:
+        return f"({cases} {name})", [str(cases)]
+    shown, unit = _exact_end(rest), stock["name"]
+    if shown is None and base is not None and base["name"] != stock["name"]:
+        shown, unit = _exact_end(rest * Fraction(stock["factor"]) / Fraction(base["factor"])), base["name"]
+    if shown is None:
+        return None
+    return f"({cases} {name} and {fmt_qty(shown)} {unit})", [str(cases), fmt_qty(shown)]
+
+
+def with_unit_words(ctx: Ctx, sh, value: str, item: dict | None, quantity, units: list[dict] | None = None,
+                    said: LineUnits | None = None, rate=None, currency: str | None = None, amount=None) -> str:
+    """The row `value` of a sale card, ended with the quantity of its item in the item's other units: "(7 crate 6)",
+    "(7 crate 6 and 3 each)", "(less than one crate 6)". The figures of the words are recorded in `sh` (a `Shown`),
+    after those of the row.
+
+    A line said in a unit (`said`) shows the count as said, with the price of one of that unit: "(7 crate 6 at
+    15.00)". A price said in the same request is shown as said. Else the price is worked back from `rate` (the price
+    of one stock unit) times the stock units in one, and shown only when the said count times it is exactly
+    `amount`, the amount of the row before any discount (when no amount is given, the quantity times `rate` in the
+    price's currency): 1 crate 6 at 10.0002 is not 10.00, so that bracket is "(1 crate 6)". The bracket of an own unit
+    of the item takes these words; another unit's bracket comes first. The said unit's figures are the count, then
+    the price shown. A price in `currency` other than the card's is written as the row writes it, with no figure. An
+    item with no other unit and no said unit, a quantity of zero or less, or a row that would be too long for the
+    card gets the row back as it was."""
+    if item is None:
+        return value
+    if said is not None and said.unit == item["unit"]:
+        said = None  # the stock unit itself: the row says it already
+    if said is None and not (item.get("purchase_unit") or item.get("sales_unit")):
+        return value
+    quantity = to_decimal(quantity)
+    if quantity <= 0:
+        return value
+    units = units if units is not None else _company_units(ctx)
+    stock = next((u for u in units if u["name"] == item["unit"]), None)
+    if stock is None:
+        return value
+    base = next((u for u in units if u["category"] == stock["category"] and u["factor"] == 1), None)
+    rows: dict[str, dict] = {}
+    for u in units:
+        rows.setdefault(u["name"], u)
+    others = [rows[u["name"]] for u in own_units(ctx, item, units)
+              if Fraction(rows[u["name"]]["factor"]) > Fraction(stock["factor"])]
+    parts: list[tuple[str, list[tuple[str, str]]]] = []
+    said_part = None
+    if said is not None:
+        price = said.unit_price(rate) if (said.said_rate is not None or rate is not None) else None
+        if price is not None and said.said_rate is None:
+            whole = (to_decimal(amount) if amount is not None
+                     else quantize(quantity * to_decimal(rate), currency or sh.currency))
+            if said.said_quantity * price != whole:
+                price = None  # the price of one of the unit does not give the amount of the row: no price
+        text = f"{fmt_qty(said.said_quantity)} {said.unit}"
+        figures = [("quantity", fmt_qty(said.said_quantity))]
+        if price is not None:
+            home = currency is None or currency == sh.currency
+            text += f" at {fmt_rate(price, currency or sh.currency)}"
+            if home:
+                figures.append(("unit_price", price))
+        said_part = (f"({text})", figures)
+    placed = False
+    for u in others:
+        if said_part is not None and u["name"] == said.unit:
+            parts.append(said_part)
+            placed = True
+            continue
+        words = _case_words(stock, quantity, u, base)
+        if words is not None:
+            parts.append((words[0], [("quantity", f) for f in words[1]]))
+    if said_part is not None and not placed:
+        parts.insert(0, said_part)
+    if not parts:
+        return value
+    text = " ".join(words for words, _ in parts)
+    if len(value) + 1 + len(text) > CARD_VALUE_MAX:
+        return value
+    for _, figures in parts:
+        for kind, figure in figures:
+            if kind == "unit_price":
+                sh.unit_price(figure)
+            else:
+                sh.quantity(figure)
+    return f"{value} {text}"
+
+
+def books_units(ctx: Ctx, items, said=()) -> list[dict] | None:
+    """The units of the books, read once for a card, when one of its items has another unit or one of its lines was
+    said in a unit; else None."""
+    if any(s is not None for s in said) or any(
+            i is not None and (i.get("purchase_unit") or i.get("sales_unit")) for i in items):
+        return _company_units(ctx)
+    return None
 
 
 # --- add_unit ------------------------------------------------------------------------------------------------

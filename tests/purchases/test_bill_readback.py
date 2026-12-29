@@ -78,10 +78,10 @@ def test_home_read_back_after_a_part_payment(books):
     number = posted["data"]["number"]
     fresh = _read_back(eng, number)
     assert fresh.text == posted["text"]
-    assert _amounts(fresh) == [("total", "110.00", "USD"), ("outstanding", "110.00", "USD")]
+    assert _amounts(fresh) == [("total", "110.00", "USD")]
     _play(eng, owner, "pay_supplier", {"supplier": SUPPLIER, "amount": "60.00", "date": TODAY})
     again = _read_back(eng, number)
-    assert again.text == posted["text"]
+    assert again.text == posted["text"] + " Still owed: 50.00 USD."
     assert _amounts(again) == [("total", "110.00", "USD"), ("outstanding", "50.00", "USD")]
 
 
@@ -93,7 +93,7 @@ def test_foreign_read_back_after_a_part_payment(books):
     _play(eng, owner, "pay_supplier", {"supplier": SUPPLIER, "amount": "40.00", "currency": "EUR",
                                        "rate": "1.1", "date": TODAY})
     again = _read_back(eng, number)
-    assert again.text == posted["text"]
+    assert again.text == posted["text"] + " Still owed: 66.00 USD."
     assert again.data == posted["data"]
     assert _amounts(again) == [("total", "110.00", "USD"), ("outstanding", "66.00", "USD")]
 
@@ -109,5 +109,4 @@ def test_paid_bill_reads_back_nothing_owed(books):
 def test_draft_reads_back_nothing_owed(books):
     eng, owner = books
     posted = _bill(eng, owner, "110.00", submit=False)
-    assert _amounts(_read_back(eng, posted["data"]["number"])) == [
-        ("total", "110.00", "USD"), ("outstanding", "0.00", "USD")]
+    assert _amounts(_read_back(eng, posted["data"]["number"])) == [("total", "110.00", "USD")]

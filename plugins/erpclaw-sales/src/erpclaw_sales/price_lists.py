@@ -37,9 +37,10 @@ from erpclaw_core.contracts import (Contract, Input, Preview, Result, Service, S
 from erpclaw_core.db import Runtime
 from erpclaw_core.declarations import ToolPlace
 from erpclaw_core.masters import customer_label, find_customer, find_item
-from erpclaw_core.money import PLAIN, to_decimal
+from erpclaw_core.money import PLAIN, fmt_rate, to_decimal
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.text import same_text
+from erpclaw_core.units import LineUnits, price_in_stock_units
 
 from . import tables as t
 
@@ -264,6 +265,10 @@ class SetItemPrice(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
     rate: Annotated[str, BeforeValidator(_rate_text)] = Field(
         description="The rate as exact decimal text, e.g. 25.00.")
+    unit: str | None = Field(
+        default=None, max_length=20, exclude_if=_not_named,
+        description="The unit that the rate is for, as the owner said it, e.g. case. "
+                    "Leave it out only when the owner named no unit.")
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Setting a rate posts nothing, so it takes no date."""
@@ -280,6 +285,7 @@ class ItemPricePlan:
     rate: Decimal
     spelling: str
     stored: dict | None
+    said: LineUnits | None = None  # the price as said for one of another unit, when the owner named one
 
 
 def _plan_item_price(ctx: Ctx, inp: SetItemPrice) -> ItemPricePlan:
@@ -287,13 +293,21 @@ def _plan_item_price(ctx: Ctx, inp: SetItemPrice) -> ItemPricePlan:
     found = _find_list(ctx, name)
     item = find_item(ctx, inp.item)
     rate = _parse_rate(ctx, inp.rate)
+    said = None
+    per_unit = price_in_stock_units(ctx, item, rate, inp.unit, ctx.currency)
+    if per_unit is not None:  # a list keeps the price of one stock unit: a case price is kept as that
+        rate, said = per_unit
+        if said.unit == item["unit"]:
+            said = None
     stored = None
     if found is not None:
         row = ctx.conn.execute(select(t.item_price).where(
             t.item_price.c.company_id == ctx.company_id, t.item_price.c.price_list_id == found["id"],
             t.item_price.c.item_id == item["id"])).mappings().first()
         stored = None if row is None else dict(row)
-    return ItemPricePlan(name, found, item, rate, format(rate, "f"), stored)
+    # the price of one stock unit worked out from a case price is written as the card writes a price: 3.20, not 3.2
+    spelling = format(rate, "f") if per_unit is None else fmt_rate(rate, ctx.currency).replace(",", "")
+    return ItemPricePlan(name, found, item, rate, spelling, stored, said)
 
 
 def preview_item_price(ctx: Ctx, inp: SetItemPrice) -> Preview:
@@ -303,14 +317,19 @@ def preview_item_price(ctx: Ctx, inp: SetItemPrice) -> Preview:
     if plan.price_list is None:
         sh.line("New list", f"{plan.name} does not exist yet; approving this card makes it.")
     sh.line("Item", plan.item["name"])
-    sh.line("Rate", f"{sh.unit_price(plan.rate)} {sh.currency}")
+    if plan.said is None:
+        sh.line("Rate", f"{sh.unit_price(plan.rate)} {sh.currency}")
+    else:
+        sh.line("Rate", f"{sh.unit_price(plan.rate)} {sh.currency} per {plan.said.stock_unit} "
+                        f"({sh.unit_price(plan.said.said_rate)} per {plan.said.unit})")
     if plan.stored is not None and to_decimal(plan.stored["rate"]) != plan.rate:
         sh.line("Was", f"{sh.unit_price(to_decimal(plan.stored['rate']))} {sh.currency}")
     sh.book("Nothing is posted.")
     sh.title(f"Set the {plan.name} rate of {plan.item['name']}")
     listed: tuple = ("new", plan.name) if plan.price_list is None else (plan.price_list["id"],)
     return Preview(sh.card(), state_token(ctx.company_id, *listed, plan.item["id"], plan.spelling,
-                                     plan.stored["rate"] if plan.stored is not None else None))
+                                     plan.stored["rate"] if plan.stored is not None else None,
+                                     *([plan.said.unit, plan.said.said_rate] if plan.said is not None else [])))
 
 
 def read_set_item_price(ctx: Ctx, inp: SetItemPrice) -> list[tuple[str, str]]:
@@ -323,8 +342,12 @@ def read_set_item_price(ctx: Ctx, inp: SetItemPrice) -> list[tuple[str, str]]:
     return rows
 
 
-def _item_price_result(ctx: Ctx, price_list: str, item: str, spelling: str) -> Result:
-    return Result(f"Set the {price_list} rate of {item} to {spelling} {ctx.currency}.",
+def _item_price_result(ctx: Ctx, price_list: str, item: str, spelling: str, said: LineUnits | None = None) -> Result:
+    if said is None:
+        return Result(f"Set the {price_list} rate of {item} to {spelling} {ctx.currency}.",
+                      {"price_list": price_list, "item": item, "rate": spelling})
+    return Result(f"Set the {price_list} rate of {item} to {spelling} {ctx.currency} per {said.stock_unit} "
+                  f"({format(said.said_rate, 'f')} per {said.unit}).",
                   {"price_list": price_list, "item": item, "rate": spelling})
 
 
@@ -350,7 +373,7 @@ def commit_item_price(ctx: Ctx, inp: SetItemPrice, key: str) -> Result:
             rate=plan.rate, updated_at=now()))
         audit(ctx, "set_item_price", "sales_item_price", plan.stored["id"],
               detail={"price_list": plan.name, "item": plan.item["name"], "rate": plan.spelling})
-    return _item_price_result(ctx, plan.name, plan.item["name"], plan.spelling)
+    return _item_price_result(ctx, plan.name, plan.item["name"], plan.spelling, plan.said)
 
 
 def item_price_by_key(ctx: Ctx, key: str) -> Result | None:

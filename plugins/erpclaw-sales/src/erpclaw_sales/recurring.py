@@ -52,6 +52,8 @@ from . import price_lists
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_doubts as ud
+from . import unit_words as uw
 
 UNIT_VALUES = ("day", "week", "month", "year")
 STATE_VALUES = ("active", "paused", "ended")
@@ -565,9 +567,10 @@ STATED_RATE_CEILING = Decimal("1000000.00")
 
 class RecurringItem(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
-    quantity: Number = Field(description="How many, exactly as the owner said.")
+    quantity: Number = Field(description=uw.QUANTITY_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=ss.not_named, description=uw.UNIT_FIELD)
     rate: Number | None = Field(
-        default=None, description="The unit rate the owner said, in the schedule currency. "
+        default=None, description="The price the owner said for one of the line's unit, in the schedule currency. "
         "Leave out when the owner named no price: the engine fills in the list price.")
     taxes: list[str] | None = Field(
         default=None, max_length=5,
@@ -678,6 +681,38 @@ def _copy_lines(ctx: Ctx, inv: dict) -> tuple[list[tuple[dict, Decimal]], list[D
         slot = stored.by_no.get(ln["line_no"]) if stored is not None else None
         taxes.append([item["name"] for item in slot.taxes] if slot is not None else [])
     return out, rates, taxes
+
+
+def _create_in_stock_units(ctx: Ctx, inp: CreateRecurring) -> tuple[CreateRecurring, list]:
+    """The schedule as every later step reads it: each line said in a unit put into the item's stock unit, once,
+    here, so that the schedule keeps its lines in stock units; and beside it what each line said, for the card."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items or [])
+    currency = inp.currency.strip().upper() if isinstance(inp.currency, str) and inp.currency.strip() else ctx.currency
+    lines, said = uw.in_stock_units(ctx, inp.items, currency)
+    return inp.model_copy(update={"items": lines}), said
+
+
+def _change_in_stock_units(ctx: Ctx, inp: "ChangeRecurring") -> tuple["ChangeRecurring", list]:
+    """The change as every later step reads it: each line said in a unit put into the item's stock unit, once, here,
+    in the schedule's currency; and beside it what each line said, for the card."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items or [])
+    lines, said = uw.in_stock_units(ctx, inp.items, find_recurring(ctx, inp.recurring)["currency"])
+    return inp.model_copy(update={"items": lines}), said
+
+
+def _filled_rate(sh: Shown, k: int, p, said, currency: str) -> bool:
+    """The filled-in price of a line sent with no price, in the unit of the line, as the field `rate` reads it: for a
+    line said in a unit, the list price of one of that unit (none when it has no exact form). Whether one came."""
+    price = p.rate if said is None else said.unit_price(p.rate)
+    if price is None:
+        return False
+    rate = fmt_rate(price, currency).replace(",", "")
+    of = "" if said is None else f" of one {said.unit}"
+    sh.filled(f"items.{k}.rate", rate, "list_price",
+              f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price{of} is {rate}.")
+    return True
 
 
 def _resolve_create(ctx: Ctx, inp: CreateRecurring) -> RecurringPlan:
@@ -851,7 +886,9 @@ def _same_schedule(ctx: Ctx, customer_id: str, currency: str, lines_total: Decim
 
 
 def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
+    inp, said = _create_in_stock_units(ctx, inp)
     plan = _resolve_create(ctx, inp)
+    said = said if inp.items else [None] * len(plan.priced)
     cust, priced, total = plan.customer, plan.priced, plan.total
     inv_ccy, home = plan.currency, plan.currency == ctx.currency
     sh = Shown(ctx.currency)
@@ -864,12 +901,12 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
         else:
             value = (f"{fmt_qty(p.quantity)} x {p.item['name']} @ {fmt_rate(p.rate, inv_ccy)} = "
                      f"{fmt(p.amount, inv_ccy)} {inv_ccy}")
+        if said[k] is not None:  # a line said in a unit ends with its count and its price as said
+            value = uw.with_unit_words(ctx, sh, value, p.item, p.quantity, None, said[k], p.rate, inv_ccy,
+                                           p.amount)
         sh.line("Item", value)
         if plan.filled_rates and plan.filled_rates[k]:
-            rate = fmt_rate(p.rate, ctx.currency).replace(",", "")
-            sh.filled(f"items.{k}.rate", rate, "list_price",
-                      f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price "
-                      f"is {rate}.")
+            _filled_rate(sh, k, p, said[k], ctx.currency)
             price_lists.card_list_filled(sh, k, p.price_list, cust["name"])
     if plan.discount_amount:
         if home:
@@ -887,6 +924,10 @@ def preview_create(ctx: Ctx, inp: CreateRecurring) -> Preview:
         sh.line("Rate", "Looked up again at each run.")
     _tax_rows(sh, plan.tax, home, inv_ccy)
     _kept_for_later(sh, plan.kept, cust["name"], home, inv_ccy)
+    # a line with no unit whose count or price looks like cases: a warning when the schedule is made, never in a run
+    if inp.items:
+        ud.show(sh, ud.find(ctx, cust["id"], [ud.Line(p.item, p.quantity, li.rate, said[k])
+                                              for k, (p, li) in enumerate(zip(priced, inp.items))], inv_ccy))
     sh.line("Frequency", _freq_text(inp.unit, inp.interval, inp.month_end))
     start = plan.start_date or ctx.today
     sh.line("Start", f"{start:%d %b %Y}")
@@ -949,6 +990,7 @@ def _tax_rows_read(ctx: Ctx, tax: s.InvoiceTax, customer_id: str, item_ids: list
 
 
 def read_set_create(ctx: Ctx, inp: CreateRecurring) -> list[tuple[str, str]]:
+    inp, _ = _create_in_stock_units(ctx, inp)
     plan = _resolve_create(ctx, inp)
     rows: list[tuple[str, str]] = [("company", ctx.company_id), ("party", plan.customer["id"]),
                                    ("fiscal_period", ledger.find_period(ctx, ctx.today)["id"]),
@@ -993,6 +1035,7 @@ def _created_result(ctx: Ctx, number: str, customer: str, total: Decimal, curren
 
 
 def commit_create(ctx: Ctx, inp: CreateRecurring, key: str) -> Result:
+    inp, _ = _create_in_stock_units(ctx, inp)
     plan = _resolve_create(ctx, inp)
     number = next_number(ctx, "REC", ctx.today)
     rid = new_id()
@@ -1213,7 +1256,9 @@ def _resolve_change(ctx: Ctx, inp: ChangeRecurring) -> ChangePlan:
 
 
 def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
+    inp, said = _change_in_stock_units(ctx, inp)
     plan = _resolve_change(ctx, inp)
+    said = said if inp.items is not None else [None] * len(plan.priced)
     sched, priced, total = plan.sched, plan.priced, plan.total
     inv_ccy, home = plan.currency, plan.currency == ctx.currency
     sh = Shown(ctx.currency)
@@ -1225,12 +1270,12 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
         else:
             value = (f"{fmt_qty(p.quantity)} x {p.item['name']} @ {fmt_rate(p.rate, inv_ccy)} = "
                      f"{fmt(p.amount, inv_ccy)} {inv_ccy}")
+        if said[k] is not None:  # a line said in a unit ends with its count and its price as said
+            value = uw.with_unit_words(ctx, sh, value, p.item, p.quantity, None, said[k], p.rate, inv_ccy,
+                                           p.amount)
         sh.line("Item", value)
         if plan.filled_rates[k]:
-            rate = fmt_rate(p.rate, ctx.currency).replace(",", "")
-            sh.filled(f"items.{k}.rate", rate, "list_price",
-                      f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price "
-                      f"is {rate}.")
+            _filled_rate(sh, k, p, said[k], ctx.currency)
             price_lists.card_list_filled(sh, k, p.price_list, plan.customer["name"])
     if plan.discount_amount:
         if home:
@@ -1247,6 +1292,10 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
         sh.line("Total", f"{fmt(total, inv_ccy)} {inv_ccy}")
     _tax_rows(sh, plan.tax, home, inv_ccy)
     _kept_for_later(sh, plan.kept, plan.customer["name"], home, inv_ccy)
+    # a line with no unit whose count or price looks like cases: a warning when the schedule changes, never in a run
+    if inp.items is not None:
+        ud.show(sh, ud.find(ctx, plan.customer["id"], [ud.Line(p.item, p.quantity, li.rate, said[k])
+                                                       for k, (p, li) in enumerate(zip(priced, inp.items))], inv_ccy))
     for k in plan.kept_taxes:
         said = ", ".join(plan.tax_names[k])
         sh.filled(f"items.{k}.taxes", said, "kept_taxes",
@@ -1277,6 +1326,7 @@ def preview_change(ctx: Ctx, inp: ChangeRecurring) -> Preview:
 
 
 def read_set_change(ctx: Ctx, inp: ChangeRecurring) -> list[tuple[str, str]]:
+    inp, _ = _change_in_stock_units(ctx, inp)
     plan = _resolve_change(ctx, inp)
     return [("company", ctx.company_id), ("party", plan.customer["id"]),
             ("sales_recurring", plan.sched["id"]),
@@ -1333,6 +1383,7 @@ def _changed_result(ctx: Ctx, sched: dict, total: Decimal) -> Result:
 
 
 def commit_change(ctx: Ctx, inp: ChangeRecurring, key: str) -> Result:
+    inp, _ = _change_in_stock_units(ctx, inp)
     plan = _resolve_change(ctx, inp)
     sched = plan.sched
     ctx.conn.execute(recurring.update().where(

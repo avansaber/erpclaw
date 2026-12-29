@@ -5,7 +5,8 @@
 - `purchase_order_status`: one order's lines, ordered, received, billed and paid;
 - `supplier_purchase_history`: each supplier's ordered, billed and paid totals, paid being every payment to the
   supplier that stands and every delivery paid at once that stands, with the part of it on old bills and the part on
-  deliveries without a bill as lines of their own;
+  deliveries without a bill as lines of their own, and the deliveries that are still owed with no bill, counted
+  with what is owed on them;
 - `received_not_billed`: each stock order line whose received goods still wait on 2300 for their bill.
 
 Each reads this plugin's own tables, its shared figures (an order line's progress from the progress
@@ -34,6 +35,7 @@ from erpclaw_core.payable_tables import supplier_payable, supplier_payment, supp
 from . import order_tables as ot
 from . import progress as pg
 from .bills import VOUCHER
+from .queries import deliveries_without_a_bill
 from .tables import purchase_bill, purchase_bill_line
 
 OPEN_ORDERS = "open_purchase_orders"
@@ -365,7 +367,8 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
     the orders not cancelled), billed (the submitted bills, never an opening bill, less their supplier credits)
     and paid (every payment to the supplier that stands, and every delivery paid at once that stands, whatever
     it paid). Two lines of their own say how much of it paid old bills and how much paid deliveries without a
-    bill. The report has no period."""
+    bill. A supplier with deliveries that are still owed and have no bill gets one more line: how many, and what
+    is still owed on them; such a supplier is on the list even with nothing else. The report has no period."""
     _today_only(ctx, inp)
     supplier = _supplier(ctx, inp)
     po = ot.purchase_order
@@ -388,8 +391,9 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
         sid = bill["supplier_id"]
         billed[sid] = billed.get(sid, ZERO) + to_decimal(bill["functional_total"]) - credits.get(bill_id, ZERO)
     paid, on_old, on_deliveries = _paid_split(ctx, supplier["id"] if supplier is not None else None)
+    unbilled = deliveries_without_a_bill(ctx, supplier["id"] if supplier is not None else None)
     names = _names(ctx)
-    ids = sorted(set(ordered) | set(billed) | {sid for sid, value in paid.items() if value},
+    ids = sorted(set(ordered) | set(billed) | {sid for sid, value in paid.items() if value} | set(unbilled),
                  key=lambda sid: (names.get(sid, sid).casefold(), sid))
     sh = Shown(ctx.currency)
     head = "Purchases by supplier" + (f" for {supplier['name']}" if supplier is not None else "")
@@ -406,6 +410,10 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
         for key, _, value in parts:
             if value:
                 row[key] = _money(value, ctx.currency)
+        count, owed = unbilled.get(sid, (0, ZERO))
+        if count:
+            row["deliveries_without_a_bill"] = count
+            row["owed_on_deliveries"] = _money(owed, ctx.currency)
         rows.append(row)
         if at < TEXT_ROWS:
             shown += [sh.amount(values[0], "ordered", name), sh.amount(values[1], "billed", name),
@@ -415,6 +423,10 @@ def build_supplier_history(ctx: Ctx, inp) -> Result:
                 if value:
                     shown.append(sh.amount(value, "paid", f"{name} {label}"))
                     text.append(f"    of it {shown[-1]} {label}")
+            if count:
+                shown.append(sh.amount(owed, "outstanding", f"{name} on deliveries without a bill"))
+                text.append(f"    and {count} {'delivery' if count == 1 else 'deliveries'} without a bill, "
+                            f"{shown[-1]} still owed")
     tail = _tail(len(ids), TEXT_ROWS)
     if tail:
         text.append(tail)

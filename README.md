@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.15.2 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.15.3 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -64,7 +64,7 @@ After the install:
 1. The database starts by itself when your computer starts. Only in WSL or a container, start it first with `sudo service postgresql start`.
 2. In one terminal window, start the books with the command of step 5.
 3. In a second window, start the chat with the commands of step 8. Paste the books token, enter the model key if your route needs one, and type your chat password.
-4. Open `http://127.0.0.1:8201` in your browser. Sign in with the name `opencode` and your chat password.
+4. Open `http://127.0.0.1:8201` in your browser. Type your chat password and click Connect.
 5. Ask in plain words, for example *Who owes me money?*, *List my open invoices.* or *Invoice Acme Ltd for 3 hours of consulting at 150 dollars an hour.*
 6. When a card comes, read it. Click Yes, go ahead only if it is right. Nothing goes into the books without your Yes, except routine entries within a posting limit that the owner set (see "New in 3.14").
 7. To stop, press Ctrl and C together in each of the two windows.
@@ -90,11 +90,12 @@ ERPClaw works with models that opencode supports with tool calling. With your bo
 
 ## New in 3.15
 
-ERPClaw 3.15, which this guide installs, adds these since 3.14.8. The newest release, 3.15.2, makes the cards and answers say more, undoes a freight also after its goods were moved or sold, and refuses a supplier payment of which a part would reach no bill. The full list is in the [changelog](CHANGELOG.md).
+ERPClaw 3.15, which this guide installs, adds these since 3.14.8. The newest release, 3.15.3, lets a sale line name the unit of its count and price, warns when a line looks like cases, says "Everything matches" about a move only when the list of all balances was compared, and no longer stops a chat because the sealed text of a model's reasoning looks like a key. The full list is in the [changelog](CHANGELOG.md).
 
 - **The tax of an item.** An item holds its tax for sales and, outside US books, for purchases, and your books can have a normal tax. An invoice, the invoice of an order or a quote, a service visit bill and a time bill take the item's tax, else the normal tax; a counter sale takes the item's tax, else the till's tax. A card that adds no tax where one is due asks for your Yes, also within a posting limit.
 - **An invoice date.** An invoice takes a date and a due date, also a past day in an open month.
 - **Price lists on every sale.** An invoice, a quote, a repeating invoice, a counter sale and the parts of a service visit take the rate of the customer's price list, and an order or a quote at the list price keeps whether its tax comes on top.
+- **Units on a sale.** A line of an invoice, an order, a quote or a counter sale can name the unit of its count and its price, such as 5 boxes of 6 at 18.00 a box. A line of a delivery, a change of an order, a credit note or a return of delivered goods can name the unit of its count. A return at the till takes stock units. The books and the printed document keep stock units. On an invoice, an order, a credit note, a quote or a counter sale, a line with no unit that looks like cases gets a warning, and its card asks for your Yes, also within a posting limit.
 - **Tax owed** is the balance of the tax account. The sales tax report also shows the sales and the purchases that no tax holds.
 - **Refunds stand on the invoice.** A refund no longer undoes the payment or changes a closed bank statement. A deposit can be given back, and a credit note can take back postage or a fee.
 - **Bank statements** close with the checks that are not at the bank yet. An old check can be taken off that list, and a closed statement can be opened again.
@@ -130,6 +131,9 @@ ERPClaw 3.15, which this guide installs, adds these since 3.14.8. The newest rel
 - A price list keeps only its latest rate, and a repeating invoice keeps the rates it stored. Change the repeating invoice to give it a new rate.
 - A credit note made before 3.15.0 on a sale at 0% leaves that sale in the tax report. Undo the credit note and record it again.
 - The parts of a product that is taken apart come back without their lot. Name the lot by hand.
+- The books keep the price of one stock unit with 4 places. A case price that would change the amount is refused, and a case that is cheaper than its pieces cannot be kept as a price. Give the price of one piece.
+- A move that you signed off without the list of all balances can no longer be compared as a whole, because the books take no such list after the sign-off. Bring that list in first.
+- After a restart of the chat server, the key check can stop an older conversation with a model that seals its reasoning. Start a new conversation. The same can happen with sealed text that Google Gemini puts on a tool call or on an answer.
 
 ## New in 3.14
 
@@ -165,7 +169,7 @@ ERPClaw 3.14 added these since 3.6.2. The full list is in the [changelog](CHANGE
 - **The hosted model's consent card** says that nothing goes to the provider until you approve, including what you type, a photo or file you add, and your books' answers. The chat page, the full-screen chat, and the `erpclaw run`, `mini` and `acp` commands all check for your approval before every request. Your books refuse a change when their key check finds a password or key in a format it knows. For a move-in file, the check reads every row. Because the words changed, your books ask for consent once more for each hosted model.
 - **A consent names the address.** The chat program tells your books the host and port it sends your model's requests to. The card's details and the list of consents to withdraw show that address, and your yes holds for it alone: another host or port asks again, while a changed path on the same host and port does not. A model whose address the books fix themselves shows that one: a `muse` model's card shows `api.meta.ai`, and the books refuse its requests unless the chat program sends them to that address on port 443. If the server at your model's address sends your request on to another address (a redirect), the chat does not follow it, on the same host or another: nothing more is sent, the chat says so, and you put the right address in your chat settings. If your own environment sets a proxy (`HTTPS_PROXY` and the like), the card does not show it. A consent given before the books kept the address no longer counts, so your books ask once more; it stays in the list and you can still withdraw it. When the books cannot read the address, they refuse the request and say what to do. This needs the new books and the new chat program together (see "Back up and update").
 - **Withdraw a consent.** A person who may approve a hosted model consent may also withdraw one, by a card or on the books server's waiting page. The next request to that model on that connection then waits for a new consent. A request that already passed the check finishes, and what was already sent cannot be recalled.
-- **The key check** works in more places, in the chat and at the books server. A message you type that holds a key in a shape the check knows is not sent, and a reply from your books that holds a key is withheld whole. The contents of a PDF or a photo are not checked.
+- **The key check** works in more places, in the chat and at the books server. A message you type that holds a key in a shape the check knows is not sent, and a reply from your books that holds a key is withheld whole. The contents of a PDF or a photo are not checked. A model's own sealed reasoning is not checked when it goes back unchanged to the same provider, model and address that sent it, in the same conversation.
 - **Feedback about the app.** It is off until you switch it on. Then people can save their feedback in your books, and you download a feedback file. When the app makes the file, it masks keys, passwords, ids, links, mail addresses, phone numbers and amounts in the shapes it knows, and the names of your company, customers, suppliers, items and people written exactly as your books hold them, also the names of your CRM contacts and leads and the leads' company names. The owner principal's name and names under two letters are not taken out. Other text stays, such as 40 dollars or a street address, and the scan can mask a whole answer, so read the file before you send it. ERPClaw itself sends no feedback anywhere. Messages you send in the chat go to the model's provider. If you ask for the file there, the provider can see it. You choose whether to send the file.
 
 **Also.**
@@ -438,6 +442,14 @@ Open `~/erpclaw-work/opencode.json` in a text editor (`nano ~/erpclaw-work/openc
    }
    ```
 
+   A model newer than this build: the chat program knows the model names of its own list and never fetches a newer list. If the model list on the chat page is empty, or the chat says "This build does not know the model ...", and the name is right, add an entry for that name under its provider in `providers`. Then put the name in the same three places, without a variant (no `#high`). For example, for a newer Claude model named `claude-sonnet-6-1` (a made-up name), add `"claude-sonnet-6-1": {}` inside `providers` → `anthropic` → `models` and use `anthropic/claude-sonnet-6-1`. For a newer OpenAI model named `gpt-6.2` (also made up), add this entry inside `providers` and use `openai/gpt-6.2` with provider `openai`:
+
+   ```json
+   "openai": {
+     "models": {"gpt-6.2": {}}
+   }
+   ```
+
    The chat program sends only to a model its settings allow you to choose (the named model, or one you pick from the listed models). It never sends to another model or provider on its own. If the model cannot be used, it says so and sends nothing. Answer quality depends on tool calling. When a model misses a books call, its reply can lack the figure you asked for.
 
 ## 8. Run it
@@ -458,7 +470,7 @@ erpclaw serve --hostname 127.0.0.1 --port 8201
 
 `ERPCLAW_BOOKS_URL` is your books address from step 7, without `/mcp`. The cards on the page reach your books through it.
 
-Then open `http://127.0.0.1:8201` in your browser and sign in with the name `opencode` and the chat password.
+Then open `http://127.0.0.1:8201` in your browser. The page asks for a password, with the address already filled in: type your chat password and click Connect. There is no name to type.
 
 `erpclaw run "your question"` prints the answer and ends. When the answer needs a change to the books, it prints "The card waits for you. Answer it on its page:" with the card's link: open that page to answer the card; nothing is saved before your Yes there. The one exception is yours to make: as the owner, you can set a posting limit, and routine entries within it then post at once, with no card. The full-screen chat works with the books. It sends no photo or PDF: one you paste or drop stays out, a photo or PDF an editor names leaves the message with its label, and the rest of your text still goes; send photos and PDFs from the chat page, where ERPClaw asks you first. A message that mentions any other file is refused whole.
 
@@ -466,7 +478,7 @@ Then open `http://127.0.0.1:8201` in your browser and sign in with the name `ope
 
 **In short:** your first questions, on the chat page in your browser. Each change to the books comes as a card, and you click Yes, go ahead on it.
 
-1. In the page's input box, ask: *Set up my company: Example Trading LLC, in US dollars, the year starts on 1 January.* Press Enter.
+1. Click "+" (New session) first. Then, in the page's input box, ask: *Set up my company: Example Trading LLC, in US dollars, the year starts on 1 January.* Press Enter.
 2. The chat shows a books sign-in card. A code works once, within 10 minutes. If the code from step 4 is older, make a new one in the terminal of step 4 (window 1):
 
    ```
@@ -517,6 +529,7 @@ Copy the folder, not only `books.db`: after a stop that was cut short, the newes
 
 - **A command says `command not found`.** Open a new terminal window and try again: a window finds a new tool only after it opens. In the new window, run `cd erpclaw` first for the commands that this guide runs in the `erpclaw` folder. If `erpclaw` is still not found, run this line once, then open a new window. On a Mac: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile`. On Ubuntu: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`.
 - **The chat page says "The model in your settings cannot be used."** Check the model's name in step 7, and the key that you pasted in step 8. Then stop the chat (Ctrl and C in its window) and start it again (step 8).
+- **The chat page says "Choose an agent and model before sending a prompt", or the chat says "This build does not know the model ..."** Your chat program does not know this model name. Check the name. If it is right, add it to your settings as step 7 shows, then stop the chat (Ctrl and C in its window) and start it again (step 8).
 - **The chat says "Nothing was sent to the model, because its card was not approved. Send your message again to see the card." and no card ever shows.** Your chat program is older than your books. Stop it (Ctrl and C where `erpclaw serve` runs), build the chat program again (step 6), and start it again (step 8). If the line stays after that, your books do not offer this model: choose another one (step 7), then stop the chat and start it again (step 8).
 - **The chat says "The books are not reachable yet; try again in a moment."** Check that the books window (step 5) is open and shows no error. Then ask again.
 - **The books server does not start, and says the runtime role "does not hold exactly its policy".** Someone gave the runtime role rights by hand, or took some away. Set them back as the owner, then start the server again:

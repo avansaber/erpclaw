@@ -100,10 +100,25 @@ def find_purchase_receipt(ctx: Ctx, said: str) -> dict:
                   "receipt_unknown", options=labels, field="receipt", choices=choices)
 
 
+def _lot_marks(ctx: Ctx, entry_ids: list[str]) -> dict[str, dict]:
+    """Each stock entry id to its lot number and expiry day, in one call; empty when nothing has a lot or the
+    stock app is off."""
+    if not entry_ids:
+        return {}
+    try:
+        out = _stock(ctx, "entry_marks", {"entry_ids": entry_ids})
+    except Refusal as exc:
+        if exc.code != "plugin_not_enabled":
+            raise
+        return {}
+    return {row["entry"]: row for row in out["entries"] if row.get("lot")}
+
+
 def _purchase_detail(ctx: Ctx, receipt_id: str, currency: str) -> list[dict]:
     lines = _receipt_lines(ctx, receipt_id)
     order_lines = _order_line_items(ctx, [ln["order_line_id"] for ln in lines])
     item_names = _names(ctx, [{"item_id": v} for v in order_lines.values()], "item_id", m.item)
+    marks = _lot_marks(ctx, [ln["stock_entry_id"] for ln in lines if ln.get("stock_entry_id")])
     detail = []
     for ln in lines:
         totals = receipt_line_totals(ctx, ln["id"])
@@ -119,6 +134,11 @@ def _purchase_detail(ctx: Ctx, receipt_id: str, currency: str) -> list[dict]:
         if ln.get("tax_left_out") is not None and to_decimal(ln["tax_left_out"]) > 0:
             # the taxes in the order's price that the value leaves out: the bill claims them
             one["tax_left_out"] = _money(ln["tax_left_out"], currency)
+        mark = marks.get(ln.get("stock_entry_id"))
+        if mark is not None:
+            one["lot"] = mark["lot"]
+            if mark.get("expiry"):
+                one["expiry"] = mark["expiry"]
         detail.append(one)
     return detail
 
@@ -321,5 +341,5 @@ REPORTS: list = []
 DECLARES: dict = {
     "tool_areas": {GET_NAME: ToolPlace(area="purchase_orders", place=140),
                    LIST_NAME: ToolPlace(area="purchase_orders", place=150)},
-    "uses": ["stock.goods_receipts?"],
+    "uses": ["stock.goods_receipts?", "stock.entry_marks?"],
 }

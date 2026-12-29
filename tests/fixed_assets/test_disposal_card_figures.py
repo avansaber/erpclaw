@@ -43,3 +43,41 @@ def test_the_card_that_reverses_a_disposal_lists_its_amount(base_books):
     card = act(base_books, "reverse_asset_disposal", asset=asset, reversal_date="2026-03-10")
     assert card["kind"] == "card", card
     assert row_figures(base_books, card["card_id"], "Amount") == [("3,732.26 USD", ["3732.26"])]
+
+
+def _schedule_to(books, asset, day):
+    """What the asset's own schedule depreciates up to and including the day, read from its schedule lines."""
+    from decimal import Decimal
+
+    from sqlalchemy import select
+
+    from erpclaw_fixed_assets.tables import asset as asset_table, schedule_line
+
+    with books.connect() as conn:
+        asset_id = conn.scalar(select(asset_table.c.id).where(asset_table.c.number == asset))
+        amounts = conn.scalars(select(schedule_line.c.amount).where(
+            schedule_line.c.asset_id == asset_id, schedule_line.c.date <= day,
+            schedule_line.c.status.in_(("planned", "posted"))))
+        return sum((Decimal(amount) for amount in amounts), Decimal(0))
+
+
+def test_a_scrap_card_lists_the_loss_it_shows_as_the_book_value(base_books):
+    from datetime import date
+    from decimal import Decimal
+
+    asset = _press(base_books)
+    save(base_books, "add_account", number="6950", parent="6000", name="Loss on scrap")
+    card = act(base_books, "dispose_asset", asset=asset, disposal_date="2026-02-28", kind="scrap",
+               gain_loss_account="6950")
+    assert card["kind"] == "card", card
+    ids = card["card_id"]
+    depreciated = _schedule_to(base_books, asset, date(2026, 2, 28))
+    assert depreciated > 0
+    loss = Decimal("3600.00") - depreciated
+    assert row_figures(base_books, ids, "Accumulated depreciation") == [(f"{depreciated:,.2f} USD", [f"{depreciated:.2f}"])]
+    assert row_figures(base_books, ids, "Loss") == [(f"{loss:,.2f} USD", [f"{loss:.2f}"])]
+    assert row_figures(base_books, ids, "Book value") == row_figures(base_books, ids, "Loss")
+    assert row_figures(base_books, ids, "Gain") == []
+    posted = approve(base_books, card)
+    assert posted["data"]["gain_loss"] == f"-{loss:.2f}" and posted["data"]["book_value"] == f"{loss:.2f}"
+    assert posted["data"]["accumulated"] == f"{depreciated:.2f}"

@@ -23,7 +23,6 @@ from erpclaw_core.masters import normalise_name
 from erpclaw_core.money import fmt, fmt_qty, fmt_rate, quantize, share_of, to_decimal
 from erpclaw_core.numbering import next_number
 from erpclaw_core.plugins import call_service, is_enabled
-from erpclaw_core.previews import show_card_rows  # noqa: F401  (the sales cards take it from here)
 
 from . import tables as t
 from .service import (AR, SALES, _active_tax_names, _standing_total, customer_name, invoice_lines,
@@ -147,6 +146,23 @@ class Source:
     warehouse: str
     name: str
     held: Decimal
+    why: str | None = None  # why stock chose it when no warehouse was named (its choose_warehouse reason), else None
+
+
+# The words after "{warehouse}: you did not name a warehouse, " for each reason stock gives for its choice.
+WHY_WORDS = {"only_one": "and it is the only one.",
+             "item_default": "so the item's own warehouse is used.",
+             "company_default": "so the default warehouse of the books is used.",
+             "enough": "and it is the only one that holds enough."}
+
+
+def chosen_words(source: Source, serial: str | None = None) -> str:
+    """The filled-in sentence of a warehouse stock chose for a line that named none, with the reason stock gave."""
+    if source.why == "serial" and serial:
+        reason = f"and {serial.strip()} is there."
+    else:
+        reason = WHY_WORDS.get(source.why or "only_one", WHY_WORDS["only_one"])
+    return f"{source.name}: you did not name a warehouse, {reason}"
 
 
 def holdings(ctx: Ctx, item: dict) -> list[dict]:
@@ -197,6 +213,9 @@ def source(ctx: Ctx, item: dict, qty: Decimal, *, said: str | None = None, wareh
         if "chosen" not in out:
             raise short(item, whs, qty, needs)
         w = next(x for x in whs if x["warehouse"] == out["chosen"]["warehouse"])
+        if to_decimal(w["qty"]) < qty:
+            raise short(item, whs, qty, needs)
+        return Source(w["warehouse"], w["name"], to_decimal(w["qty"]), out["chosen"].get("why"))
     if to_decimal(w["qty"]) < qty:
         raise short(item, whs, qty, needs)
     return Source(w["warehouse"], w["name"], to_decimal(w["qty"]))

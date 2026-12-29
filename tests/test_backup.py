@@ -1320,6 +1320,8 @@ def extra_plugin(monkeypatch):
     t = Table("extra_thing", metadata, Column("id", String(36), primary_key=True), info={"owner": "extra"})
     monkeypatch.setitem(REGISTRY.plugins, "extra", plug("extra", owned_tables=["extra_thing"], migrations=EXTRA_BRANCH,
                                                         after_core_revision="0004"))
+    # A loaded app stands in the registry's order too, and a restore replays the branches in that order.
+    monkeypatch.setattr(REGISTRY, "order", [*REGISTRY.order, "extra"])
     yield
     metadata.remove(t)
 

@@ -1272,7 +1272,7 @@ def _receive_moves(ctx: Ctx, lines: list[dict], posting_date: date, *, lock: boo
         qty = converted.stock_quantity if converted is not None else qty_in
         unit_qty = qty_in if converted is not None else None
         unit_name = (line.get("unit") or "").strip() or None if converted is not None else None
-        wh = _destination(ctx, stock_item(ctx, line["item"]), line.get("warehouse"))
+        wh, _ = _destination(ctx, stock_item(ctx, line["item"]), line.get("warehouse"))
         p = _pair(ctx, pairs, line["item"], wh["id"], posting_date, lock=lock)
         value = receipt_value(qty_in, rate, ctx.currency)
         if value == 0:
@@ -1392,17 +1392,24 @@ def _receive_lines(ctx: Ctx, moves: list[Move], entry_ids: list[str] | None = No
 
 
 def entry_marks(ctx: Ctx, entry_ids: list[str]) -> list[dict]:
-    """The company's stock entries named, each with the lot and the serial it moved, by number and by id, in entry
-    id order. An id that is no entry of the company gives no row."""
+    """The company's stock entries named, each with the lot and the serial it moved, by number and by id, and the
+    lot's expiry day (`YYYY-MM-DD`) when it has one, in entry id order. An id that is no entry of the company
+    gives no row."""
     e, lot, serial = t.entry, lotmod.lot, t.serial
     rows = ctx.conn.execute(
         select(e.c.id.label("entry"), lot.c.number.label("lot"), serial.c.number.label("serial"),
-               e.c.lot_id, e.c.serial_id).select_from(e)
+               e.c.lot_id, e.c.serial_id, lot.c.expiry_date).select_from(e)
         .outerjoin(lot, (lot.c.company_id == e.c.company_id) & (lot.c.id == e.c.lot_id))
         .outerjoin(serial, (serial.c.company_id == e.c.company_id) & (serial.c.id == e.c.serial_id))
         .where(e.c.company_id == ctx.company_id, e.c.id.in_(entry_ids)).order_by(e.c.id)).mappings()
     names = ("entry", "lot", "serial", "lot_id", "serial_id")  # plain text keys: only plain data crosses a service
-    return [{name: row[name] for name in names if row[name] is not None} for row in rows]
+    out = []
+    for row in rows:
+        one = {name: row[name] for name in names if row[name] is not None}
+        if row["expiry_date"] is not None:
+            one["expiry"] = row["expiry_date"].isoformat()
+        out.append(one)
+    return out
 
 
 def preview_receive(ctx: Ctx, posting_date: date, lines: list[dict]) -> dict:
@@ -2433,7 +2440,8 @@ def choose_warehouse(ctx: Ctx, item_id: str, qty_value: object, warehouse_id: st
                    lot: str | None = None, serial: str | None = None) -> dict:
     """The warehouse an issue line takes from when the owner named none: the item's default if it holds enough,
     else the company's default if it does, else the one that does; several: the engine asks; none: short. With a
-    serial, the warehouse that holds it."""
+    serial, the warehouse that holds it. `why` says the reason, when the owner named no warehouse: `serial`,
+    `only_one` (the books have one warehouse), `item_default`, `company_default` or `enough`."""
     item = stock_item(ctx, item_id)
     qty = parse_qty(qty_value)
     wanted = serials.given(serial)
@@ -2443,7 +2451,10 @@ def choose_warehouse(ctx: Ctx, item_id: str, qty_value: object, warehouse_id: st
         state = serials.status(ctx, wanted, item_id)
         if state is None or state["status"] != "on_hand" or warehouse_id not in (None, state["warehouse_id"]):
             raise serials.not_on_hand(ctx, item_id, wanted, warehouse_id)
-        return {"chosen": {"warehouse": state["warehouse_id"], "qty": "1"}}
+        chosen = {"warehouse": state["warehouse_id"], "qty": "1"}
+        if warehouse_id is None:
+            chosen["why"] = "serial"
+        return {"chosen": chosen}
     whs = warehouses(ctx)
     if (lot or "").strip():
         marks = lotmod.item_marks(ctx, item_id)
@@ -2463,10 +2474,15 @@ def choose_warehouse(ctx: Ctx, item_id: str, qty_value: object, warehouse_id: st
         candidates = [x for x in (item["default_warehouse_id"], default) if x is not None]
     for w in candidates:
         if held[w] >= qty:
-            return {"chosen": {"warehouse": w, "qty": qty_text(held[w])}}
+            chosen = {"warehouse": w, "qty": qty_text(held[w])}
+            if warehouse_id is None:
+                chosen["why"] = "only_one" if len(whs) == 1 else (
+                    "item_default" if w == item["default_warehouse_id"] else "company_default")
+            return {"chosen": chosen}
     enough = [w for w in whs if held[w["id"]] >= qty] if warehouse_id is None else []
     if len(enough) == 1:
-        return {"chosen": {"warehouse": enough[0]["id"], "qty": qty_text(held[enough[0]["id"]])}}
+        return {"chosen": {"warehouse": enough[0]["id"], "qty": qty_text(held[enough[0]["id"]]),
+                           "why": "only_one" if len(whs) == 1 else "enough"}}
     if len(enough) > 1:
         options = [f"{w['name']} ({qty_text(held[w['id']])} on hand)" for w in enough]
         raise Refusal(f"More than one warehouse holds enough: {'; '.join(options)}. Which one?",

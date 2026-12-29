@@ -199,7 +199,9 @@ def test_choose_warehouse_finds_the_number(mabooks):
     books = mabooks
     stocked(books)
     out = choose(books, "@item:pump", "1", serial="P-102")
-    assert out == {"chosen": {"warehouse": books.sym("@wh:main"), "qty": "1"}}
+    assert out == {"chosen": {"warehouse": books.sym("@wh:main"), "qty": "1", "why": "serial"}}
+    named = choose(books, "@item:pump", "1", warehouse="@wh:main", serial="P-102")
+    assert named == {"chosen": {"warehouse": books.sym("@wh:main"), "qty": "1"}}
     with pytest.raises(Refusal) as caught:
         choose(books, "@item:pump", "1", warehouse="@wh:leeds", serial="P-102")
     assert caught.value.code == "serial_not_on_hand"

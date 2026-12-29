@@ -160,8 +160,10 @@ def test_no_open_order_names_item_supplier_and_next_step(books):
     assert out["kind"] == "refusal", out
     assert out["code"] == "goods_line_no_order", out
     assert out["text"] == (f"{ITEM} is on no open order of {SUPPLIER}. "
-                            "Name the order. If the goods came with a delivery and no order, send goods_received "
-                            "with that delivery's number."), out
+                            "If the goods were ordered, name the order. If they came without an order, record "
+                            "the delivery first with record_goods_received, then send goods_received with its "
+                            "number."), out
+    assert out["next_action"] == "record_goods_received", out
 
 
 def test_goods_line_in_eur_is_refused_in_books_currency_words(books):

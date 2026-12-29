@@ -129,14 +129,20 @@ PUBLISHED = {module: frozenset(names.split()) for module, names in {
         "manifest_of owner_of_contract owner_of_voucher_type pack_for_country reports_of "
         "services_of title_of"
     ),
-    "previews": "CardRow PostingLine PreviewBase require_bank_or_clearing show_budget_rows",
+    "previews": (
+        "BudgetRow CardRow PostingLine PreviewBase TaxWord answer_tax_words card_rows_of plain_rows "
+        "record_figures require_bank_or_clearing show_budget_rows show_card_rows show_tax_words"
+    ),
     "principals": "OWNER by_id owner require",
     "receivable_tables": "customer_opening_receivable",
     "secrets": "binding_store read_smtp_password remove_secret_in_commit",
     "setup": "books_start open_year",
     "text": "same_text",
     "textkey": "text_key",
-    "units": "company_units own_units own_units_words stock_quantity",
+    "units": (
+        "LineUnits books_units company_units line_in_stock_units own_units own_units_words "
+        "price_in_stock_units stock_quantity with_unit_words"
+    ),
     "uploads": "held read resolve",
     "voucher_numbers": "VoucherNumber VoucherNumbersIn VoucherNumbersOut VoucherPair VoucherPosting",
 }.items()}

@@ -37,6 +37,7 @@ from . import tax_words
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_doubts as ud
 from . import unit_words as uw
 
 from .invoices import (InvoiceItem, NO_TAX_NOTICE, Number, StockLineFields, _label, _money, _period,
@@ -48,7 +49,7 @@ from .invoices import (InvoiceItem, NO_TAX_NOTICE, Number, StockLineFields, _lab
 class OrderItem(InvoiceItem):
     rate: Number | None = Field(
         default=None, exclude_if=ss.not_named,
-        description="Only when the owner said a price: that unit price, as decimal text, "
+        description="Only when the owner said a price: that price for one of the line's unit, as decimal text, "
                     "e.g. 120.00. Else leave it out; the customer's price list or the item's own price is used.")
 
     @field_validator("rate")
@@ -72,7 +73,16 @@ class CreateSalesOrder(Input):
         default=None, description="Fixed amount off the order total, e.g. 25.00.")
 
 
-def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
+def _order_in_stock_units(ctx: Ctx, inp: CreateSalesOrder) -> tuple[CreateSalesOrder, list]:
+    """The order as every later step reads it: each line said in a unit put into the item's stock unit, once, here;
+    and beside it what each line said, for the card only. An order is in the books currency."""
+    if not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items)
+    lines, said = uw.in_stock_units(ctx, inp.items, ctx.currency)
+    return inp.model_copy(update={"items": lines}), said
+
+
+def _order_plan(ctx: Ctx, inp: CreateSalesOrder, said: list | None = None):
     cust = find_customer(ctx, inp.customer)
     lines = []
     for n, li in enumerate(inp.items):
@@ -80,9 +90,11 @@ def _order_plan(ctx: Ctx, inp: CreateSalesOrder):
         item_allows(ctx, item, "sell", field=f"items.{n}.item")
         lines.append((item, li.quantity))
     ss.guard(ctx, [item for item, _ in lines])
-    for li, (item, _) in zip(inp.items, lines):
+    for k, (li, (item, _)) in enumerate(zip(inp.items, lines)):
         if li.rate is not None:
-            refuse_excessive_rate(ctx, li.rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0])
+            named = said is not None and said[k] is not None  # a line said in a unit gets no case words
+            refuse_excessive_rate(ctx, li.rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0],
+                                  None if named else item)
     # each line at the rate said, else at the customer's list rate when its list prices it, else at the item's
     # rate (the rule of `price_lines`, the same for every sales document); the discount lowers the total only
     priced, net = s.price_lines(ctx, lines, [li.rate for li in inp.items], customer_id=cust["id"])
@@ -98,21 +110,26 @@ def _delivery_date(ctx: Ctx, inp: CreateSalesOrder) -> dt.date:
 
 
 def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
-    cust, priced, net, dpct, damt, total, avail, ship = _order_plan(ctx, inp)
+    inp, said = _order_in_stock_units(ctx, inp)
+    cust, priced, net, dpct, damt, total, avail, ship = _order_plan(ctx, inp, said)
     delivery = _delivery_date(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Customer", customer_label(ctx, cust))
     if ship is not None:
         sh.line("Ship to", ad.address_text(ship))
-    book_units = uw.books_units(ctx, [p.item for p in priced])
+    book_units = uw.books_units(ctx, [p.item for p in priced], said)
     for k, (p, a) in enumerate(zip(priced, avail)):
         sh.line("Item", uw.with_unit_words(
             ctx, sh, f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}",
-            p.item, p.quantity, book_units))
+            p.item, p.quantity, book_units, said[k], p.rate, amount=p.amount))
         price_lists.card_list_filled(sh, k, p.price_list, cust["name"])  # a line at the standard rate names none
         if a is not None:  # the shortfall is stated before approval; the order keeps the full quantity
             gap = p.quantity - a
             sh.line("Stock", f"{fmt_qty(a)} available, {fmt_qty(gap)} short" if gap > 0 else f"{fmt_qty(a)} available")
+    # a line with no unit whose count or price looks like cases: a warning for each case line, and the card asks
+    doubts = ud.find(ctx, cust["id"], [ud.Line(p.item, p.quantity, li.rate, said[k])
+                                       for k, (p, li) in enumerate(zip(priced, inp.items))], ctx.currency)
+    ud.show(sh, doubts)
     if damt:
         d.card_net_discount(sh, net, dpct, damt)
     sh.line("Total", _money(sh, total))
@@ -129,7 +146,7 @@ def preview_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> Preview:
     return Preview(sh.card(), state_token(cust["id"], delivery, s.tax_on(ctx), dpct, damt,
                                      ship["id"] if ship is not None else None, *words,
                                      *[(p.item["id"], p.rate, p.quantity, a) for p, a in zip(priced, avail)]),
-                  needs=ApprovalNeeds(amount=total))
+                  needs=ApprovalNeeds(amount=total), policy_class=ss.card_class(doubts.ask))
 
 
 def _kept_line(p) -> dict:
@@ -138,6 +155,7 @@ def _kept_line(p) -> dict:
 
 
 def read_set_sales_order(ctx: Ctx, inp: CreateSalesOrder) -> list[tuple[str, str]]:
+    inp, _ = _order_in_stock_units(ctx, inp)
     cust, priced, _, _, _, _, _, ship = _order_plan(ctx, inp)
     rows = [("company", ctx.company_id), ("party", cust["id"]), _period(ctx, ctx.today),
             *[("item", p.item["id"]) for p in priced], *tax_words.read_rows(ctx, cust["id"], [p.item["id"] for p in priced])]
@@ -156,6 +174,7 @@ def _order_result(ctx: Ctx, order: dict) -> Result:
 
 
 def commit_sales_order(ctx: Ctx, inp: CreateSalesOrder, key: str) -> Result:
+    inp, _ = _order_in_stock_units(ctx, inp)
     cust, priced, _net, dpct, damt, total, _, ship = _order_plan(ctx, inp)
     r = ss.create_order(ctx, cust, priced, total, _delivery_date(ctx, inp), key, dpct, damt,
                         ship["id"] if ship is not None else None)
@@ -171,7 +190,8 @@ def sales_order_by_key(ctx: Ctx, key: str) -> Result | None:
 
 class DeliveryItemBase(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
-    quantity: Number = Field(description="How many, exactly as the owner said.")
+    quantity: Number = Field(description=uw.QUANTITY_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=ss.not_named, description=uw.UNIT_FIELD_COUNT)
     warehouse: str | None = Field(
         default=None, max_length=140, description="The warehouse it ships from, in the owner's words.")
 
@@ -193,6 +213,15 @@ class DeliverOrder(Input):
         default=None, max_length=20, description="Only if the owner named what to deliver; otherwise the rest.")
     date: dt.date | None = Field(
         default=None, description="The delivery date, only if the owner said one (ISO).")
+
+
+def _delivery_in_stock_units(ctx: Ctx, inp: DeliverOrder) -> tuple[DeliverOrder, list]:
+    """The delivery as every later step reads it: each line said in a unit put into the item's stock unit, once,
+    here; and beside it what each line said, for the card only."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items or [])
+    lines, said = uw.in_stock_units(ctx, inp.items, ctx.currency, priced=False)
+    return inp.model_copy(update={"items": lines}), said
 
 
 def _delivery_plan(ctx: Ctx, inp: DeliverOrder) -> ss.DeliveryPlan:
@@ -219,6 +248,7 @@ def _picked_places(sh: Shown, places: list[dict]) -> str:
 
 
 def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
+    inp, said = _delivery_in_stock_units(ctx, inp)
     plan = _delivery_plan(ctx, inp)
     sh = Shown(ctx.currency)
     sh.line("Order", plan.order["number"])
@@ -226,8 +256,13 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
     if plan.pick is not None:
         sh.line("Pick list", f"{plan.pick.number}, picked in {plan.pick.warehouse_name}")
     by_part = {i.key: i for i in plan.stock.issued}
+    said = said if plan.pick is None else [None] * len(plan.lines)  # a pick's parts are not the lines said
+    book_units = uw.books_units(ctx, [], said)
     for n, (oline, item, qty) in enumerate(plan.lines):
-        sh.line("Deliver", f"{fmt_qty(qty)} x {item['name']} (of {fmt_qty(to_decimal(oline['quantity']))} ordered)")
+        row = f"{fmt_qty(qty)} x {item['name']} (of {fmt_qty(to_decimal(oline['quantity']))} ordered)"
+        if n < len(said) and said[n] is not None:  # a line said in a unit ends with its count as said
+            row = uw.with_unit_words(ctx, sh, row, item, qty, book_units, said[n])
+        sh.line("Deliver", row)
         if n in by_part:
             _stock_lines(sh, ss.StockPlan([by_part[n]]))
         if plan.pick is not None:
@@ -245,10 +280,10 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
                           f"{wh}: you did not name a warehouse, and pick list {plan.pick.number} was picked there.")
     elif inp.items is not None:  # delivering the rest names no input line, so it lists no warehouse
         for k, li in enumerate(inp.items):
-            if li.warehouse is None and k in by_part:
-                wh = by_part[k].source.name
-                sh.filled(f"items.{k}.warehouse", wh, "only_one",
-                          f"{wh}: you did not name a warehouse, and it is the only one.")
+            if li.warehouse is None and k in by_part:  # the warehouse stock chose, with the reason it gave
+                chosen = by_part[k].source
+                sh.filled(f"items.{k}.warehouse", chosen.name, chosen.why or "only_one",
+                          ss.chosen_words(chosen, li.serial))
     if plan.stock.lines:  # no card for a posting the books would refuse
         ledger.check_post(ctx, plan.when, "sales_delivery", None, plan.stock.lines)
     _stock_books(sh, ctx, plan.stock.lines)
@@ -265,6 +300,7 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
 
 
 def read_set_delivery(ctx: Ctx, inp: DeliverOrder) -> list[tuple[str, str]]:
+    inp, _ = _delivery_in_stock_units(ctx, inp)
     plan = _delivery_plan(ctx, inp)
     picked = [] if plan.pick is None else plan.pick.read_set
     return [("company", ctx.company_id), _period(ctx, plan.when), ("sales_order", plan.order["id"]),
@@ -300,6 +336,7 @@ def _serial_numbers(ctx: Ctx, delivery_id: str) -> list[str]:
 
 
 def commit_delivery(ctx: Ctx, inp: DeliverOrder, key: str) -> Result:
+    inp, _ = _delivery_in_stock_units(ctx, inp)
     r = ss.deliver(ctx, _delivery_plan(ctx, inp), key)
     return _delivery_result(ctx, dict(ctx.conn.execute(select(t.delivery).where(
         t.delivery.c.id == r["id"])).mappings().one()))

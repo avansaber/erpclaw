@@ -99,6 +99,7 @@ class LinePlan:
     serials: tuple[str, ...] = ()
     bin: LineBin | None = None
     default: dict | None = None  # the item's default bin in the warehouse, when the line named no bin
+    why: str | None = None  # why this warehouse, when none was named: only_one, item_default or company_default
 
 
 @dataclass
@@ -124,21 +125,33 @@ def _id(value: object, field: str) -> str:
     return value
 
 
-def _destination(ctx: Ctx, stock: dict, warehouse_id: str | None) -> dict:
-    """A receipt needs no existing holdings: named ID, item default, company default, question."""
+def _destination(ctx: Ctx, stock: dict, warehouse_id: str | None) -> tuple[dict, str | None]:
+    """A receipt needs no existing holdings: named ID, item default, company default, question. With the
+    warehouse, the reason it was taken when none was named: `only_one` (the books have one warehouse),
+    `item_default` or `company_default`."""
     if warehouse_id is not None:
-        return s.warehouse(ctx, _id(warehouse_id, "warehouse"))
-    if stock["default_warehouse_id"] is not None:
-        return s.warehouse(ctx, stock["default_warehouse_id"])
+        return s.warehouse(ctx, _id(warehouse_id, "warehouse")), None
     warehouses = s.warehouses(ctx)
+    if stock["default_warehouse_id"] is not None:
+        why = "only_one" if len(warehouses) == 1 else "item_default"
+        return s.warehouse(ctx, stock["default_warehouse_id"]), why
     default = next((row for row in warehouses if row["is_default"]), None)
     if default is not None:
-        return default
+        return default, "only_one" if len(warehouses) == 1 else "company_default"
     if not warehouses:
         raise Refusal("These books have no warehouses; add one before recording a delivery.", "no_warehouse")
     names = [row["name"] for row in warehouses]
     raise Refusal(f"Which warehouse received the goods: {'; '.join(names)}?", "warehouse_ambiguous",
                   options=names, field="warehouse")
+
+
+# What the card says after "you did not name a warehouse, ", for each reason.
+_WAREHOUSE_WORDS = {
+    "only_one": "and it is the only one.",
+    "item_default": "so the item's own warehouse is used.",
+    "company_default": "so the default warehouse of the books is used.",
+    "defaults": "so the default warehouse of each item is used.",
+}
 
 
 def _bank(ctx: Ctx, account_id: str | None) -> dict:
@@ -566,7 +579,7 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
                 raise Refusal("That delivery item is not a stock item of these books.", "item_not_stock")
             item = dict(item)
             stock = s.stock_item(ctx, item["id"])
-            warehouse = _destination(ctx, stock, line.warehouse_id)
+            warehouse, why = _destination(ctx, stock, line.warehouse_id)
             account = s._inventory_account_row(ctx, warehouse["account_id"], warehouse["name"])
             head = s.head(ctx, item["id"], warehouse["id"], lock=lock)
             s.check_date(ctx, request.posting_date, head)
@@ -597,7 +610,7 @@ def plan_goods_received(ctx: Ctx, request: GoodsReceived, *, lock: bool = False)
                                     lot_given=lot.filled_number is not None,
                                     expiry_given=lot.filled_expiry is not None, lot_peeked=lot.peeked,
                                     lot_warning=lot.warning, shelf_days=marks.shelf_days, serials=serials,
-                                    bin=put.place, default=put.default))
+                                    bin=put.place, default=put.default, why=why))
             accounts[account["id"]] = account
             debit_by_account[account["id"]] = debit_by_account.get(account["id"], Decimal(0)) + value
             rows.update({("item", item["id"]), ("stock_item", stock["id"]),
@@ -688,8 +701,9 @@ def preview_goods_received(ctx: Ctx, request: GoodsReceived) -> Preview:
             if len(names) != 1:
                 continue
             name = next(iter(names))
-            sh.filled("warehouse", name, "only_one",
-                      f"{name}: you did not name a warehouse, and it is the only one.")
+            reasons = {line.why for line in plan.lines}
+            why = next(iter(reasons)) if len(reasons) == 1 and None not in reasons else "defaults"
+            sh.filled("warehouse", name, why, f"{name}: you did not name a warehouse, {_WAREHOUSE_WORDS[why]}")
         else:
             sh.filled(entry["field"], entry["value"], entry["why"], entry["text"])
     for n, line in enumerate(plan.lines):

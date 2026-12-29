@@ -41,16 +41,21 @@ class ProofRow:
     source: Decimal
     books: Decimal
     diff: Decimal
+    kind: str = ""
 
 
 @dataclass
 class Ahead:
     """What the sign-off will leave of the failures, worked out from the proof alone: the failures that stay
     after it (the codes of `Proof.failures`, in their order), the difference of each account row that stays,
-    and whether the amount that 1910 holds is exactly what the open items and the stock make."""
+    and whether the amount that 1910 holds is exactly what the open items and the stock make. `hand` holds the
+    accounts whose staying difference is exactly what deliveries and bills entered by hand hold (account number,
+    the amount without a sign); `rest` is what stays and is not explained by them."""
     staying: list[str]
     diffs: dict[str, Decimal]
     explained: bool
+    hand: dict[str, Decimal] = field(default_factory=dict)
+    rest: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -84,8 +89,12 @@ class Proof:
     # Per account that does not agree: what deliveries and bills entered by hand hold on it, when that is all
     # the difference (account number, debit less credit).
     by_hand: list[tuple[str, Decimal]] = field(default_factory=list)
+    # Hand entries on an account that differs by another amount: only its row names them.
+    hand_part: dict[str, Decimal] = field(default_factory=dict)
     # Set only before the sign-off, while the clearing account holds a balance.
     ahead: Ahead | None = None
+    # True once the move is signed off.
+    signed: bool = False
 
 
 ALWAYS = (ledger.OPENING, ledger.STOCK_OPENING)
@@ -184,18 +193,23 @@ def _by_hand(ctx: Ctx, equity_ids: list[str], clearing_ids: list[str]) -> Decima
 HAND_KINDS = ("purchase_receipt", "stock_goods_received", "supplier_bill")
 
 
-def _hand_documents(ctx: Ctx, account_id: str, clearing_ids: list[str]) -> Decimal:
-    """Debit less credit on one account from deliveries and bills entered by hand, with their undos: the postings
-    of those kinds that the move does not hold, which have no line on the clearing account."""
+def _hand_documents(ctx: Ctx, account_ids: list[str], clearing_ids: list[str]) -> dict[str, Decimal]:
+    """Debit less credit on each of the accounts from deliveries and bills entered by hand, with their undos: the
+    postings of those kinds that the move does not hold, which have no line on the clearing account. One read for
+    all the accounts; an account with none is not in the answer."""
+    if not account_ids:
+        return {}
     p, le = m.posting, m.ledger_entry
     kinds = list(HAND_KINDS) + [k + REVERSAL for k in HAND_KINDS]
     where = [p.c.company_id == ctx.company_id, le.c.company_id == ctx.company_id,
-             p.c.voucher_type.in_(kinds), le.c.account_id == account_id]
+             p.c.voucher_type.in_(kinds), le.c.account_id.in_(account_ids)]
     if clearing_ids:
         where.append(p.c.id.notin_(_with_clearing(ctx, clearing_ids)))
-    rows = ctx.conn.execute(select(le.c.functional_debit, le.c.functional_credit).join(
-        p, le.c.posting_id == p.c.id).where(*where)).all()
-    return sum((r.functional_debit - r.functional_credit for r in rows), ZERO)
+    held: dict[str, Decimal] = {}
+    for r in ctx.conn.execute(select(le.c.account_id, le.c.functional_debit, le.c.functional_credit).join(
+            p, le.c.posting_id == p.c.id).where(*where)).all():
+        held[r.account_id] = held.get(r.account_id, ZERO) + r.functional_debit - r.functional_credit
+    return held
 
 
 def _role_balance(ctx: Ctx, role: str, net: dict[str, Decimal]) -> Decimal:
@@ -257,7 +271,43 @@ def _ahead(proof: Proof, clearing_id: str, equity_id: str) -> Ahead:
             staying.append(f"account:{proof_row.number}")
             diffs[proof_row.number] = books - proof_row.source
     explained = -proof.clearing == proof.open_invoices + proof.stock_books - proof.open_bills
-    return Ahead(staying, diffs, explained)
+    hand = _hand_accounts(proof, staying, diffs)
+    return Ahead(staying, diffs, explained, hand,
+                 _not_by_hand(proof, staying, diffs, hand, books_debit, books_credit, new_equity))
+
+
+def _hand_accounts(proof: Proof, staying: list[str], diffs: dict[str, Decimal]) -> dict[str, Decimal]:
+    """The accounts that stay different after the sign-off by exactly what deliveries and bills entered by hand
+    hold on them (the amount without a sign)."""
+    by_hand = dict(proof.by_hand)
+    found: dict[str, Decimal] = {}
+    for failure in staying:
+        number = failure.partition(":")[2]
+        if (failure.startswith("account:") and number != proof.equity_number and number in by_hand
+                and abs(diffs[number]) == abs(by_hand[number])):
+            found[number] = abs(by_hand[number])
+    return found
+
+
+def _not_by_hand(proof: Proof, staying: list[str], diffs: dict[str, Decimal], hand: dict[str, Decimal],
+                 books_debit: Decimal, books_credit: Decimal, new_equity: Decimal) -> list[str]:
+    """What stays after the sign-off and is not a hand entry: the account rows that are not, the stock when its
+    difference is only the stock accounts that are, and the totals when they are equal without the hand entries."""
+    kinds = {r.number: r.kind for r in proof.rows}
+    hand_stock = sum((diffs[n] for n in hand if kinds.get(n) == "stock"), ZERO)
+    rest: list[str] = []
+    for failure in staying:
+        number = failure.partition(":")[2]
+        if failure.startswith("account:") and number in hand:
+            continue
+        if failure == "stock" and hand_stock != 0 and proof.stock_books - proof.stock_source == hand_stock:
+            continue
+        if failure == "totals" and hand:
+            without = [r.source + diffs[r.number] if r.number in hand else r.source for r in proof.rows]
+            if sides(without) == (books_debit, books_credit):
+                continue
+        rest.append(failure)
+    return rest
 
 
 def _text(value) -> Decimal:
@@ -307,7 +357,7 @@ def compute_proof(ctx: Ctx) -> Proof:
                 stock += signed
             books = net.get(account["id"], ZERO)
             rows.append(ProofRow(account["id"], account["number"], account["name"],
-                                 signed, books, books - signed))
+                                 signed, books, books - signed, account["account_type"]))
         stock_source = stock
         if equity_rows:
             equity = ledger.account_by_type(ctx, "opening_balance")
@@ -315,7 +365,7 @@ def compute_proof(ctx: Ctx) -> Proof:
             if own is None:
                 books = net.get(equity["id"], ZERO)
                 rows.append(ProofRow(equity["id"], equity["number"], equity["name"],
-                                     folded, books, books - folded))
+                                     folded, books, books - folded, "opening_balance"))
             else:
                 own.source += folded
                 own.diff = own.books - own.source
@@ -359,12 +409,22 @@ def compute_proof(ctx: Ctx) -> Proof:
     if source is not None and (source_net_debit != books_debit or source_net_credit != books_credit):
         failures.append("totals")
     by_hand: list[tuple[str, Decimal]] = []
+    hand_part: dict[str, Decimal] = {}
+    signed = signed_off(ctx) is not None
+    looked_at = [r.account_id for r in rows if r.diff != 0 or not (signed or r.number == equity_account["number"])]
+    hand_held = _hand_documents(ctx, looked_at, clearing_ids)
     for proof_row in rows:
         if proof_row.diff != 0:
             failures.append(f"account:{proof_row.number}")
-            held = _hand_documents(ctx, proof_row.account_id, clearing_ids)
-            if held != 0 and held == -proof_row.diff:
-                by_hand.append((proof_row.number, held))
+        if proof_row.diff == 0 and (signed or proof_row.number == equity_account["number"]):
+            continue
+        held = hand_held.get(proof_row.account_id, ZERO)
+        # Before the sign-off every account of the file is looked at, also one that ties; a difference is named
+        # only when the hand entries are all of it.
+        if held != 0 and (proof_row.diff == 0 or held == -proof_row.diff):
+            by_hand.append((proof_row.number, held))
+        elif held != 0 and proof_row.number != equity_account["number"]:
+            hand_part[proof_row.number] = held
     proof = Proof(
         start=start, batches=len(batches),
         source_debit=_text(source["debit"]) if source is not None else None,
@@ -374,13 +434,15 @@ def compute_proof(ctx: Ctx) -> Proof:
         clearing_name=clearing_account["name"], open_invoices=open_invoices,
         receivables=receivables, open_bills=open_bills, payables=payables,
         stock_source=stock_source, stock_books=stock_books, rows=rows,
-        matches=not failures, failures=failures,
+        matches=source is not None and not failures, failures=failures,
         source_net_debit=source_net_debit, source_net_credit=source_net_credit,
         equity_by_hand=equity_by_hand, equity_number=equity_account["number"],
         equity_name=equity_account["name"], undone_invoices=undone_invoices,
-        undone_bills=undone_bills, net=net, by_hand=by_hand)
-    if clearing != 0 and equity_account.get("id") is not None and signed_off(ctx) is None:
+        undone_bills=undone_bills, net=net, by_hand=by_hand, hand_part=hand_part, signed=signed)
+    if clearing != 0 and equity_account.get("id") is not None and not signed:
         proof.ahead = _ahead(proof, clearing_account["id"], equity_account["id"])
+        # The sign-off clears 1910, so what stays after it decides, and only with a list to compare.
+        proof.matches = source is not None and not proof.ahead.staying
     return proof
 
 
@@ -400,6 +462,31 @@ def _failing_sentence(proof: Proof, failure: str) -> str:
     return f"{number} {name} differs from the source."
 
 
+NOT_IN_YET = ("The list of all balances from the old books is not in yet, so the move cannot be compared as "
+              "a whole. import_movein_balances brings it in.")
+NOT_COMPARED = "No list of all balances was compared."
+
+
+def _made_of(sh: Shown, proof: Proof) -> str | None:
+    """What 1910 is made of: only the parts that are not zero. None when no part is (1910 is then zero)."""
+    text = "That is"
+    shown = False
+    if proof.open_invoices != 0:
+        text += f" open invoices of {sh.amount(proof.open_invoices, 'open_invoices')}"
+        shown = True
+    if proof.stock_books != 0:
+        text += f"{' plus' if shown else ''} stock of {sh.amount(proof.stock_books, 'stock_books')}"
+        shown = True
+    if proof.open_bills != 0:
+        text += f"{' less' if shown else ''} open bills of {sh.amount(proof.open_bills, 'open_bills')}"
+        shown = True
+    return text + "." if shown else None
+
+
+def _and_list(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def _ahead_parts(sh: Shown, proof: Proof, parts: list[str]) -> None:
     """The verdict before the sign-off. 1910 always holds a balance until then, so only the failures that the
     sign-off leaves are named first; the clearing is said in its own sentence. The figures of these sentences
@@ -409,27 +496,39 @@ def _ahead_parts(sh: Shown, proof: Proof, parts: list[str]) -> None:
     if not ahead.staying:
         shown_clearing = sh.amount(abs(proof.clearing), "clearing", proof.clearing_number)
         side = " debit" if proof.clearing > 0 else ""
-        parts.append(f"Everything matches. {clearing} holds {shown_clearing}{side}, and the sign-off clears it.")
+        lead = "Everything matches. " if proof.matches else ""
+        parts.append(f"{lead}{clearing} holds {shown_clearing}{side}, and the sign-off clears it.")
         if ahead.explained:
-            shown_invoices = sh.amount(proof.open_invoices, "open_invoices")
-            shown_stock = sh.amount(proof.stock_books, "stock_books")
-            shown_bills = sh.amount(proof.open_bills, "open_bills")
-            parts.append(f"That is open invoices of {shown_invoices} plus stock of {shown_stock} "
-                         f"less open bills of {shown_bills}.")
+            made_of = _made_of(sh, proof)
+            if made_of is not None:
+                parts.append(made_of)
         return
-    by_hand = dict(proof.by_hand)
-    for failure in ahead.staying:
-        number = failure.partition(":")[2]
-        if (failure.startswith("account:") and number != proof.equity_number and number in by_hand
-                and abs(ahead.diffs[number]) == abs(by_hand[number])):
-            name = next(r.name for r in proof.rows if r.number == number)
-            shown_hand = sh.amount(abs(ahead.diffs[number]), "by_hand", number)
-            parts.append(f"{number} {name} differs from the source by {shown_hand}: "
-                         "that is what you entered by hand.")
-        else:
-            parts.append(_failing_sentence(proof, failure))
+    if not ahead.rest:
+        named = [f"{sh.amount(amount, 'by_hand', number)} on {number} "
+                 f"{next(r.name for r in proof.rows if r.number == number)}"
+                 for number, amount in ahead.hand.items()]
+        parts.append(f"The move ties, except what you entered by hand: {_and_list(named)}. "
+                     "Import nothing more for them.")
+    else:
+        for failure in ahead.staying:
+            number = failure.partition(":")[2]
+            if failure.startswith("account:") and number in ahead.hand:
+                name = next(r.name for r in proof.rows if r.number == number)
+                shown_hand = sh.amount(ahead.hand[number], "by_hand", number)
+                parts.append(f"{number} {name} differs from the source by {shown_hand}: "
+                             "that is what you entered by hand.")
+            else:
+                parts.append(_failing_sentence(proof, failure))
     shown_clearing = sh.amount(abs(proof.clearing), "clearing", proof.clearing_number)
     parts.append(f"The sign-off clears {clearing}, {shown_clearing} now.")
+
+
+def _ready(proof: Proof) -> bool:
+    """Whether the sign-off has nothing to wait for: the list was compared, and what stays after the sign-off is
+    only what was entered by hand. After the sign-off: nothing fails."""
+    if proof.ahead is not None:
+        return proof.source_debit is not None and not proof.ahead.rest
+    return proof.matches or (proof.signed and not proof.failures)
 
 
 def render_proof(proof: Proof, currency: str) -> Result:
@@ -437,13 +536,26 @@ def render_proof(proof: Proof, currency: str) -> Result:
     sh = Shown(currency)
     figures: list[str] = []
     parts: list[str] = []
-    if proof.matches:
-        zero = format(quantize(ZERO, currency), "f")
+    listed = proof.source_debit is not None
+    zero = format(quantize(ZERO, currency), "f")
+    if proof.ahead is not None:
+        if not listed:
+            parts.append(NOT_IN_YET)
+        _ahead_parts(sh, proof, parts)
+    elif not listed and not proof.signed:
+        parts.append(NOT_IN_YET)
+        parts.extend(_failing_sentence(proof, failure) for failure in proof.failures)
+    elif not listed:
+        if proof.failures:
+            parts.extend(_failing_sentence(proof, failure) for failure in proof.failures)
+        else:
+            parts.append("The open items equal the receivable and the payable, the stock equals the stock "
+                         f"rows, and {proof.clearing_number} {proof.clearing_name} is at {zero}.")
+        parts.append(NOT_COMPARED)
+    elif proof.matches:
         parts.append("The balance of each account equals the source's, the open items equal the "
                      "receivable and the payable, the stock equals the stock rows, and "
                      f"{proof.clearing_number} {proof.clearing_name} is at {zero}.")
-    elif proof.ahead is not None:
-        _ahead_parts(sh, proof, parts)
     else:
         parts.extend(_failing_sentence(proof, failure) for failure in proof.failures)
     if proof.source_debit is not None and proof.source_credit is not None:
@@ -464,8 +576,7 @@ def render_proof(proof: Proof, currency: str) -> Result:
         shown_books_debit = sh.amount(proof.books_debit, "books_debit")
         shown_books_credit = sh.amount(proof.books_credit, "books_credit")
         figures += [shown_books_debit, shown_books_credit]
-        parts.append(f"The books total {shown_books_debit} debit and {shown_books_credit} credit, "
-                     "with no balances file to compare.")
+        parts.append(f"The books total {shown_books_debit} debit and {shown_books_credit} credit.")
     shown_clearing = sh.amount(proof.clearing, "clearing", proof.clearing_number)
     figures.append(shown_clearing)
     parts.append(f"{proof.clearing_number} {proof.clearing_name} is at {shown_clearing}.")
@@ -503,7 +614,14 @@ def render_proof(proof: Proof, currency: str) -> Result:
         shown_source = sh.amount(proof_row.source, "source", proof_row.number)
         shown_books = sh.amount(proof_row.books, "books", proof_row.number)
         figures += [shown_source, shown_books]
-        parts.append(f"{proof_row.number} {proof_row.name}: source {shown_source}, books {shown_books}.")
+        held = dict(proof.by_hand).get(proof_row.number) or proof.hand_part.get(proof_row.number)
+        if held is not None and proof_row.diff != 0 and not proof.signed:
+            shown_held = sh.amount(abs(held), "by_hand", proof_row.number)
+            figures.append(shown_held)
+            parts.append(f"{proof_row.number} {proof_row.name}: source {shown_source}, books {shown_books}, "
+                         f"and {shown_held} that you entered by hand.")
+        else:
+            parts.append(f"{proof_row.number} {proof_row.name}: source {shown_source}, books {shown_books}.")
     if proof.equity_by_hand != 0:
         side = "credit" if proof.equity_by_hand > 0 else "debit"
         shown_hand = sh.amount(abs(proof.equity_by_hand), "equity_by_hand")
@@ -533,7 +651,7 @@ def render_proof(proof: Proof, currency: str) -> Result:
             "equity_by_hand": text(proof.equity_by_hand),
             "undone_invoices": text(proof.undone_invoices), "undone_bills": text(proof.undone_bills),
             "matches": proof.matches,
-            "ready": proof.matches or (proof.ahead is not None and not proof.ahead.staying),
+            "ready": _ready(proof),
             "accounts": [{"account": r.number, "source": text(r.source), "books": text(r.books),
                           "diff": text(r.diff)} for r in proof.rows]}
     if proof.by_hand:

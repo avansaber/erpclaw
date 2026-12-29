@@ -113,6 +113,9 @@ def _warnings(ctx: Ctx, sh: Shown, plan: Plan, proof: Proof):
     """Each warning in turn; the caller warns at once, so its figures attach to it."""
     books_debit, books_credit, new_equity = after_sign_off(proof, plan.clearing_account["id"],
                                                            plan.equity_account["id"])
+    if proof.source_debit is None:
+        yield ("No list of all balances came in from the old books. After the sign-off these books take no file "
+               "any more, so bring that list in first if you have one.")
     if proof.open_invoices - proof.undone_invoices != proof.receivables:
         shown_open = sh.amount(proof.open_invoices - proof.undone_invoices)
         shown_held = sh.amount(proof.receivables)
@@ -136,13 +139,19 @@ def _warnings(ctx: Ctx, sh: Shown, plan: Plan, proof: Proof):
         shown_books_credit = sh.amount(books_credit)
         yield (f"After the sign-off, the source totals of {shown_debit} and {shown_credit} will "
                f"still differ from the books totals of {shown_books_debit} and {shown_books_credit}.")
+    by_hand = dict(proof.by_hand)
     for proof_row in proof.rows:
         books = new_equity if proof_row.account_id == plan.equity_account["id"] else proof_row.books
         if books != proof_row.source:
             shown_source = sh.amount(proof_row.source)
             shown_books = sh.amount(books)
+            held = by_hand.get(proof_row.number)
+            because = ""
+            if (held is not None and proof_row.account_id != plan.equity_account["id"]
+                    and abs(books - proof_row.source) == abs(held)):
+                because = f", because you entered {sh.amount(abs(held))} by hand"
             yield (f"After the sign-off, {proof_row.number} {proof_row.name} will still differ "
-                   f"from the source: source {shown_source}, books {shown_books}.")
+                   f"from the source: source {shown_source}, books {shown_books}{because}.")
 
 
 def _earlier_plan(ctx: Ctx, inp: MoveinSignOff) -> tuple[earlier.Plan | None, earlier.Answer | None, list,

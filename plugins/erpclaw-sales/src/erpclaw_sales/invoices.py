@@ -28,6 +28,7 @@ from erpclaw_core.metrics import Metric, MetricResult, MetricRow
 from erpclaw_core.money import upper_code, fmt, fmt_qty, fmt_rate, quantize, to_decimal
 from erpclaw_core.periods import Period
 from erpclaw_core.plugins import call_service
+from erpclaw_core.previews import show_card_rows
 from erpclaw_core.textkey import text_key
 
 from . import attachments as at
@@ -37,6 +38,7 @@ from . import price_lists
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
+from . import unit_doubts as ud
 from . import unit_words as uw
 from .document_reads import ISSUED_ON
 
@@ -130,7 +132,8 @@ def _card_net_discount_ccy(sh: Shown, net: Decimal, percent: Decimal | None, mon
 
 class InvoiceItem(Input):
     item: str = Field(description="Item name exactly as the owner said it.", max_length=200)
-    quantity: Number = Field(description="How many, exactly as the owner said.")
+    quantity: Number = Field(description=uw.QUANTITY_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=ss.not_named, description=uw.UNIT_FIELD)
     taxes: list[str] | None = Field(
         default=None, max_length=5,
         description=("The taxes on this line, each exactly as the owner said it, e.g. VAT. "
@@ -191,8 +194,8 @@ class OfferedInvoice(Input):
     class Line(StockLineFields, InvoiceItem):
         rate: str | None = Field(
             default=None, max_length=32,
-            description="Only when the owner said a price: that unit price, as decimal text, "
-                        "e.g. 120.00. Else leave it out; the item's own price is used.")
+            description="Only when the owner said a price: that price for one of the line's unit, as decimal "
+                        "text, e.g. 120.00. Else leave it out; the item's own price is used.")
         warehouse: str | None = Field(
             default=None, max_length=140,
             description="The warehouse a stock item ships from, in the owner's words.")
@@ -248,7 +251,7 @@ class OfferedInvoice(Input):
 class StockInvoiceItem(StockLineFields, InvoiceItem):
     rate: Number | None = Field(
         default=None,
-        description="Only when the owner said a price: that unit price, as decimal text, "
+        description="Only when the owner said a price: that price for one of the line's unit, as decimal text, "
                     "e.g. 120.00. Else leave it out; the item's own price is used.")
 
     @field_validator("rate")
@@ -426,17 +429,19 @@ def _resolve_currency_rate(ctx: Ctx, inp: CreateInvoice, day: dt.date) -> tuple[
     return inv_ccy, Decimal(found["rate"]), found["rate"], dt.date.fromisoformat(found["rate_date"]), False
 
 
-def refuse_excessive_rate(ctx: Ctx, stated: Decimal, list_rate: Decimal) -> None:
+def refuse_excessive_rate(ctx: Ctx, stated: Decimal, list_rate: Decimal, item: dict | None = None) -> None:
     """A said rate far above the rate the customer would pay (its list's, else the item's) is refused, as is one
-    above the ceiling: a slipped decimal point is never posted."""
+    above the ceiling: a slipped decimal point is never posted. With the `item` of a line that named no unit, a rate
+    that fits the price of one of its cases says so, so that the unit can be sent."""
     shown = Shown(ctx.currency)
     if stated > STATED_RATE_CEILING:
         raise Refusal(RATE_TEXT["ceiling"].format(stated=shown.unit_price(stated),
                                                    ceiling=shown.unit_price(STATED_RATE_CEILING),
                                                    list_rate=shown.unit_price(list_rate)), "rate_excessive")
     if stated > list_rate * STATED_RATE_MAX_LIST_FACTOR:
+        words = ud.case_price_words(ctx, item, stated, list_rate) if item is not None else ""
         raise Refusal(RATE_TEXT["en"].format(stated=shown.unit_price(stated),
-                                             list_rate=shown.unit_price(list_rate)), "rate_excessive")
+                                             list_rate=shown.unit_price(list_rate)) + words, "rate_excessive")
 
 
 def _check_day(ctx: Ctx, day: dt.date) -> None:
@@ -496,7 +501,18 @@ def _check_delivery_day(ctx: Ctx, day: dt.date, order: dict, cover: ss.OrderInvo
                       field="date", first_day=last.isoformat())
 
 
-def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
+def _in_stock_units(ctx: Ctx, inp: CreateInvoice) -> tuple[CreateInvoice, list]:
+    """The invoice as every later step reads it: each line said in a unit put into the item's stock unit (its count
+    and its price), once, here; and beside it what each line said, for the card only (None for a line with no
+    unit). An invoice for an order has no lines of its own."""
+    if not inp.items or not any(li.unit for li in inp.items):
+        return inp, [None] * len(inp.items)
+    currency = inp.currency.strip().upper() if isinstance(inp.currency, str) and inp.currency.strip() else ctx.currency
+    lines, said = uw.in_stock_units(ctx, inp.items, currency)
+    return inp.model_copy(update={"items": lines}), said
+
+
+def _resolve_invoice(ctx: Ctx, inp: CreateInvoice, said: list | None = None) -> InvoicePlan:
     """Everything the invoice will write, worked out from the books: the card shows it, the read set names its rows
     and the commit writes it again under its locks (so a change refuses or supersedes the card)."""
     day = inp.date or ctx.today
@@ -572,9 +588,11 @@ def _resolve_invoice(ctx: Ctx, inp: CreateInvoice) -> InvoicePlan:
                 raise Refusal(f"Name the rate for {item['name']} in {inv_ccy}.", "rate_missing",
                               field=f"items.{k}.rate")
     if home:
-        for (item, _), li in zip(lines, inp.items):
+        for k, ((item, _), li) in enumerate(zip(lines, inp.items)):
             if li.rate is not None:
-                refuse_excessive_rate(ctx, li.rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0])
+                named = said is not None and said[k] is not None  # a line said in a unit gets no case words
+                refuse_excessive_rate(ctx, li.rate, price_lists.list_rate(ctx, cust["id"], item["id"])[0],
+                                      None if named else item)
     # said rate, else the customer's list, else the item's rate: the one rule of `price_lines` (foreign money has
     # no list: every line names its rate, as checked above)
     priced, net = s.price_lines(ctx, lines, [li.rate for li in inp.items], inv_ccy,
@@ -644,7 +662,7 @@ def _stock_lines(sh: Shown, plan: ss.StockPlan) -> None:
         sh.line("From", f"{i.source.name} ({fmt_qty(i.source.held)} on hand)")
         cost = f"Cost of goods sold {_money(sh, i.cost)}"
         sh.line("Cost", f"{cost} ({i.note})" if i.note else cost)
-        ss.show_card_rows(sh, i.card_rows)
+        show_card_rows(sh, i.card_rows)
 
 
 def _invoice_email_state(ctx: Ctx) -> tuple[bool, outbox.SenderSnapshot | None]:
@@ -660,7 +678,10 @@ def _invoice_email_state(ctx: Ctx) -> tuple[bool, outbox.SenderSnapshot | None]:
 
 
 def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
-    plan = _resolve_invoice(ctx, inp)
+    inp, said = _in_stock_units(ctx, inp)
+    plan = _resolve_invoice(ctx, inp, said)
+    if plan.order:
+        said = [None] * len(plan.priced)
     cust, priced, total = plan.customer, plan.priced, plan.total
     inv_ccy, home = plan.currency, plan.currency == ctx.currency
     sh = Shown(ctx.currency)
@@ -681,7 +702,7 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         else:
             sh.line("Rate", f"1 {inv_ccy} = {plan.rate_spelling} {ctx.currency} (stored {display_day(plan.rate_date)})")
     by_line = {i.key: i for i in plan.stock.issued}
-    book_units = uw.books_units(ctx, [p.item for p in priced])
+    book_units = uw.books_units(ctx, [p.item for p in priced], said)
     for k, p in enumerate(priced):
         if home:
             value = f"{fmt_qty(p.quantity)} x {p.item['name']} @ {sh.unit_price(p.rate)} = {sh.amount(p.amount)}"
@@ -698,7 +719,8 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         tag = plan.tags[k]
         if tag:
             value += f"; tags {dimensions.card_tags({name: row['name'] for name, row in tag.items()})}"
-        value = uw.with_unit_words(ctx, sh, value, p.item, p.quantity, book_units)
+        value = uw.with_unit_words(ctx, sh, value, p.item, p.quantity, book_units, said[k], p.rate, inv_ccy,
+                                   p.amount)
         sh.line("Item", value)
         if home and not plan.order and inp.items[k].rate is not None:
             list_rate = price_lists.list_rate(ctx, cust["id"], p.item["id"])[0]
@@ -712,17 +734,18 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
             sh.line("From", f"{plan.named[k]['name']}, when the draft is submitted")
         if not plan.order:
             if inp.items[k].rate is None:
-                rate = fmt_rate(p.rate, ctx.currency).replace(",", "")
-                sh.filled(f"items.{k}.rate", rate, "list_price",
-                          f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price "
-                          f"is {rate}.")
+                _filled_rate(sh, k, p, said[k], ctx.currency)
                 price_lists.card_list_filled(sh, k, p.price_list, cust["name"])
-            if ss.is_stock(p.item) and not inp.items[k].warehouse:
-                wh = (by_line[k].source.name if k in by_line
-                      else plan.named[k]["name"] if plan.named[k] else None)
-                if wh is not None:
-                    sh.filled(f"items.{k}.warehouse", wh, "only_one",
-                              f"{wh}: you did not name a warehouse, and it is the only one.")
+            if ss.is_stock(p.item) and not inp.items[k].warehouse and k in by_line:
+                # the warehouse stock chose, with the reason it gave
+                chosen = by_line[k].source
+                sh.filled(f"items.{k}.warehouse", chosen.name, chosen.why or "only_one",
+                          ss.chosen_words(chosen, inp.items[k].serial))
+    # a line with no unit whose count or price looks like cases: a warning for each case line, and the card asks
+    doubts = ud.Doubts() if plan.order else ud.find(
+        ctx, cust["id"], [ud.Line(p.item, p.quantity, li.rate, said[k])
+                          for k, (p, li) in enumerate(zip(priced, inp.items))], inv_ccy)
+    ud.show(sh, doubts)
     if home and not plan.order:
         # a line the list prices takes the rate of today: say so when that rate was set after the date the person gave
         price_lists.card_price_changes(sh, ctx, cust["id"], [p for p, li in zip(priced, inp.items)
@@ -873,10 +896,28 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         ctx, sh.card(), [(None, tag) for tag in plan.tags], party=cust, last="sales_invoice", quiet=job)
     return Preview(card, token, needs=ApprovalNeeds(amount=books_total),
                    policy_class="mails" if inp.email else ss.card_class(
-                       plan.unbilled_orders, plan.order_tax_warning, plan.tax.notes and plan.tax.notes.ask))
+                       plan.unbilled_orders, plan.order_tax_warning, plan.tax.notes and plan.tax.notes.ask,
+                       doubts.ask))
+
+
+def _filled_rate(sh: Shown, k: int, p, said, currency: str) -> None:
+    """The filled-in price of a line the person gave no price for, in the unit of the line, as the field `rate` reads
+    it: for a line said in a unit, the list price of one of that unit (none when it has no exact form)."""
+    price = p.rate if said is None else said.unit_price(p.rate)
+    if price is None:
+        return
+    rate = fmt_rate(price, currency).replace(",", "")
+    if said is None:
+        sh.filled(f"items.{k}.rate", rate, "list_price",
+                  f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price is {rate}.")
+    else:
+        sh.filled(f"items.{k}.rate", rate, "list_price",
+                  f"{rate}: you did not send items.{k}.rate, and the {p.price_list or 'list'} price of one "
+                  f"{said.unit} is {rate}.")
 
 
 def commit_invoice(ctx: Ctx, inp: CreateInvoice, key: str) -> Result:
+    inp, _ = _in_stock_units(ctx, inp)
     plan = _resolve_invoice(ctx, inp)
     cust = plan.customer
     approved = ctx.extra["sales_invoice_email"] if inp.email else (False, None)
@@ -955,6 +996,7 @@ def _period(ctx: Ctx, d) -> tuple[str, str]:
 
 
 def read_set_invoice(ctx: Ctx, inp: CreateInvoice) -> list[tuple[str, str]]:
+    inp, _ = _in_stock_units(ctx, inp)
     plan = _resolve_invoice(ctx, inp)
     order = [("sales_order", plan.order["id"])] if plan.order else []
     order += [("sales_order", found.order_id) for found in plan.unbilled_orders]
@@ -1315,7 +1357,7 @@ def preview_cancel(ctx: Ctx, inp: CancelInvoice) -> Preview:
                     f"value {sh.amount(to_decimal(mv['value']))} {ctx.currency}; afterward "
                     f"{fmt_qty(to_decimal(mv['qty_after']))} {item['unit']}, "
                     f"value {sh.amount(to_decimal(mv['value_after']))} {ctx.currency}")
-        ss.show_card_rows(sh, plan.stock.get("card_rows"))
+        show_card_rows(sh, plan.stock.get("card_rows"))
         if plan.stock["delivery_backed"]:
             sh.book("The stock left through the delivery and stays there; this card reverses only the invoice's books.")
         for number in _completed_orders(ctx, inv["id"]):

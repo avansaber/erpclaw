@@ -150,6 +150,7 @@ class PaymentPlan:
     exchange: dict | None = None
     books: str = ""
     skipped: tuple[Item, ...] = ()
+    held_apart: tuple[Item, ...] = ()
 
     def posting_lines(self) -> list[ledger.Line]:
         if self.rate is None:
@@ -654,10 +655,25 @@ class _Names:
         return [item for item in items if item.id in chosen]
 
 
+def _held_apart(ctx: Ctx, named: list[Item], eligible: list[Item], held_ids,
+                sent_explicit: bool) -> list[Item]:
+    """With no currency sent and no bill named, the bills on hold that the currency check leaves out: those in a
+    currency that no bill that can be paid is in. Nothing is left out when every bill is on hold, so that the
+    refusals of a hold stay."""
+    if sent_explicit or named:
+        return []
+    free = {(item.currency or ctx.currency) for item in eligible if item.id not in held_ids}
+    if not free:
+        return []
+    return [item for item in eligible if item.id in held_ids and (item.currency or ctx.currency) not in free]
+
+
 def _check_currency(ctx: Ctx, named: list[Item], eligible: list[Item], payment_currency: str,
-                    sent_explicit: bool) -> None:
-    """Refuses a payment whose currency cannot pay the bills it would pay."""
-    distinct = sorted({(item.currency or ctx.currency) for item in named or eligible})
+                    sent_explicit: bool, held_ids=frozenset()) -> None:
+    """Refuses a payment whose currency cannot pay the bills it would pay. With no currency sent and no bill
+    named, a bill on hold in a currency of its own is no reason to refuse: only the bills that can be paid count."""
+    apart = {item.id for item in _held_apart(ctx, named, eligible, held_ids, sent_explicit)}
+    distinct = sorted({(item.currency or ctx.currency) for item in named or eligible if item.id not in apart})
     if not sent_explicit:
         if len(distinct) > 1:
             raise Refusal("Pay bills in one currency at a time.", "currency_mixed")
@@ -801,7 +817,7 @@ def bills_to_pay(ctx: Ctx, supplier_id: str, paid_on: date, currency: object = N
     others = sorted({item.currency or ctx.currency for item in free} - {payment_currency})
     try:  # the check a payment runs, on the same bills: a bill on hold in another currency counts too
         _check_currency(ctx, named, [item for item in items if item.posting_date <= paid_on], payment_currency,
-                        bool(sent))
+                        bool(sent), held)
         name_currency = bool(others)
     except Refusal:
         name_currency = True
@@ -1043,7 +1059,8 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
     if not eligible:
         raise Refusal(f"{supplier['name']}'s deliveries are all dated after {paid_on.isoformat()}, the payment's "
                       "date, so this payment can't settle them.", "owed_after_payment")
-    _check_currency(ctx, named, eligible, payment_currency, sent_explicit)
+    _check_currency(ctx, named, eligible, payment_currency, sent_explicit, held_ids)
+    apart = _held_apart(ctx, named, eligible, held_ids, sent_explicit)
     items_in = [item for item in items if (item.currency or ctx.currency) == payment_currency]
     eligible_in = [item for item in eligible if (item.currency or ctx.currency) == payment_currency]
     total = _sum(ctx, (item.outstanding for item in items_in), payment_currency)
@@ -1178,7 +1195,7 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
                        tuple(allocations), tuple(sorted(dependencies)), mode, external, codes,
                        payment_currency, rate, rate_spelling, rate_date, custom,
                        functional_amount, functional_owed_after, exchange, ctx.currency,
-                       skipped=tuple(held_in))
+                       skipped=tuple(held_in), held_apart=tuple(apart))
     _check_one_card(ctx, plan, names, stop, blocked)
     ledger.check_post(ctx, paid_on, PAYMENT, None, plan.posting_lines())
     return plan
@@ -1255,6 +1272,10 @@ def _preview_plan(ctx: Ctx, plan: PaymentPlan) -> Preview:
         foreign_owed = fmt(plan.owed_after, plan.currency)
         functional_owed = sh.amount(plan.functional_owed_after or Decimal(0))
         sh.line("Total still owed", f"{foreign_owed} {plan.currency} = {functional_owed} {ctx.currency}")
+    for code in sorted({item.currency or ctx.currency for item in plan.held_apart}):
+        apart = _bills_of(item for item in plan.held_apart if (item.currency or ctx.currency) == code)
+        sh.line(f"On hold, in {code}", f"{len(apart)} bills" if len(apart) > SKIPPED_LISTED
+                else ", ".join(item.label for item in apart.values()))
     sh.line("Accounting destination", "ERPClaw general ledger" if plan.mode == "native" else
             f"{plan.external}: ERPClaw sub-ledger, with the journal staged for this system")
     for line in plan.posting_lines():

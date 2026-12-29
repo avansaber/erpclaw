@@ -11,6 +11,12 @@ from pathlib import Path
 
 import pytest
 
+# Tests start the books server by its program name. When the suite runs through the environment's own python
+# (not a shell that has its scripts folder on PATH), that name is not found: look beside the interpreter too.
+_SCRIPTS = str(Path(sys.executable).parent)
+if shutil.which("erpclaw-books-server") is None and (Path(_SCRIPTS) / "erpclaw-books-server").exists():
+    os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), _SCRIPTS])
+
 # One environment variable picks the books the tests run on.
 # ERPCLAW_SQLITE_TEST_URL set means a file books run: books are local files
 # and no PostgreSQL is used at all. Unset means a PostgreSQL run.

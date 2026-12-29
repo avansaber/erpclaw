@@ -464,6 +464,8 @@ TEXT = {"en": {
     "service_item_not_stock": "{name} is a service item; nothing goes into stock.",
     "tag_not_master": "{tag} is a tag ({kind}), not {article} {what}: list_tagged_lines shows its lines.",
     "tags_not_master": "{tags} are tags, not {plural}: list_tagged_lines shows their lines.",
+    "tag_near_master": "A tag has a name like this: {tag} ({kind}). list_tagged_lines shows its lines.",
+    "tags_near_master": "Two tags have names like this: {tags}. list_tagged_lines shows their lines.",
     "untagged_row": "None. These books tag lines with {kinds}.",
     "untagged_after": "It has no {missing}.",
     "untagged_last": "The last {document} for {party} had {tags}. This one has no {missing}.",

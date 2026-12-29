@@ -223,7 +223,7 @@ def test_no_amount_with_bills_in_two_currencies_names_both_and_each_choice_its_c
         assert card["kind"] == "card", card
 
 
-def test_no_amount_with_a_bill_on_hold_in_another_currency_each_choice_names_its_currency(euro):
+def test_no_amount_with_a_bill_on_hold_in_another_currency_no_choice_needs_a_currency(euro):
     eng, owner, number = euro
     _play(eng, owner, "hold_bill", {"bill": number})
     first = _bill(eng, owner, "400.00", "2026-11-03")
@@ -233,10 +233,10 @@ def test_no_amount_with_a_bill_on_hold_in_another_currency_each_choice_names_its
     assert (refused["kind"], refused["code"], refused["field"]) == ("refusal", "amount_missing", "amount"), refused
     assert refused["text"] == (f"How much was paid to {SUPPLIER}? 2 bills are open, 1,050.00 USD in all. "
                                f"The oldest is {first} with 400.00.")
+    # the bill on hold in EUR does not make the check of the payment refuse, so no choice names a currency
     assert refused["choices"] == [
-        {"label": f"The oldest: {first}, 400.00 USD",
-         "fields": {"amount": "400.00", "bills": [first], "currency": "USD"}},
-        {"label": "All of it: 1,050.00 USD", "fields": {"amount": "1050.00", "currency": "USD"}}]
+        {"label": f"The oldest: {first}, 400.00 USD", "fields": {"amount": "400.00", "bills": [first]}},
+        {"label": "All of it: 1,050.00 USD", "fields": {"amount": "1050.00"}}]
     # each choice the question offers makes a card, alone and over the request's fields, and is approved
     for choice in refused["choices"]:
         card = door.act(eng, "pay_supplier", {**fields, **choice["fields"]}, owner)

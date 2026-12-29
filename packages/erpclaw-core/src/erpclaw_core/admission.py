@@ -85,7 +85,7 @@ _RELEASE_VERSIONS = {
     "erpclaw-manufacturing": "0.0.2",
     "erpclaw-move-in": "0.0.1",
     "erpclaw-payments": "0.0.1",
-    "erpclaw-payroll-import": "0.0.1",
+    "erpclaw-payroll-import": "0.0.3",
     "erpclaw-plugin-kit": "0.0.1",
     "erpclaw-pos": "0.0.2",
     "erpclaw-projects": "0.0.2",

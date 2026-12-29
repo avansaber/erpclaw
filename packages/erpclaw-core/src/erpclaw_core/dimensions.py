@@ -150,28 +150,51 @@ def any_kind(ctx: Ctx) -> bool:
         m.dimension_type.c.company_id == ctx.company_id).limit(1)).first() is not None
 
 
+def _live_tags(ctx: Ctx) -> list[tuple[str, str]]:
+    """Every live tag value of the company as (value, kind)."""
+    dv, dt = m.dimension_value, m.dimension_type
+    rows = ctx.conn.execute(select(dv.c.name, dt.c.name).join(dt, (dt.c.id == dv.c.type_id) & (
+        dt.c.company_id == ctx.company_id)).where(dv.c.company_id == ctx.company_id, dv.c.frozen.is_(False))).all()
+    return [(value, kind) for value, kind in rows]
+
+
 def named_tags(ctx: Ctx, said: str) -> list[tuple[str, str]]:
     """The live tag values whose names hold every sent word, by the strict match of a landing: (value, kind), A to Z."""
     from .masters import _holds
 
-    dv, dt = m.dimension_value, m.dimension_type
-    rows = ctx.conn.execute(select(dv.c.name, dt.c.name).join(dt, (dt.c.id == dv.c.type_id) & (
-        dt.c.company_id == ctx.company_id)).where(dv.c.company_id == ctx.company_id, dv.c.frozen.is_(False))).all()
-    return sorted((value, kind) for value, kind in rows if _holds(said, value, False))
+    return sorted((value, kind) for value, kind in _live_tags(ctx) if _holds(said, value, False))
 
 
-def not_a_master(ctx: Ctx, said: str, what: str) -> str | None:
+def near_tags(ctx: Ctx, said: str, *, as_filter: bool = False) -> list[tuple[str, str]]:
+    """The live tag values whose names come near what was said, by the rule that customer names use; for the filter
+    of a list also a value that holds the filter text: (value, kind), A to Z."""
+    from .masters import _alike, filter_matches
+
+    return sorted((value, kind) for value, kind in _live_tags(ctx)
+                  if _alike(said, value, True) or (as_filter and filter_matches(said, name=value)))
+
+
+def not_a_master(ctx: Ctx, said: str, what: str, *, as_filter: bool = False) -> str | None:
     """The sentence for a customer, supplier or item name that the books do not hold, when one or two live tag
-    values hold the name: they are tags, and the list by tag shows their lines. None otherwise."""
+    values hold the name: they are tags, and the list by tag shows their lines. When no tag holds the words, one or
+    two tags with a near name are named the same way. None otherwise."""
     from .core_contracts import say
 
     hits = named_tags(ctx, said)
-    if len(hits) == 1:
-        [(value, kind)] = hits
-        return say("tag_not_master", tag=value, kind=kind, article="an" if what == "item" else "a", what=what)
-    if len(hits) == 2:
-        return say("tags_not_master", tags=" and ".join(f"{value} ({kind})" for value, kind in hits),
-                   plural=f"{what}s")
+    if hits:
+        if len(hits) == 1:
+            [(value, kind)] = hits
+            return say("tag_not_master", tag=value, kind=kind, article="an" if what == "item" else "a", what=what)
+        if len(hits) == 2:
+            return say("tags_not_master", tags=" and ".join(f"{value} ({kind})" for value, kind in hits),
+                       plural=f"{what}s")
+        return None
+    near = near_tags(ctx, said, as_filter=as_filter)
+    if len(near) == 1:
+        [(value, kind)] = near
+        return say("tag_near_master", tag=value, kind=kind)
+    if len(near) == 2:
+        return say("tags_near_master", tags=" and ".join(f"{value} ({kind})" for value, kind in near))
     return None
 
 

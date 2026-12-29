@@ -1,5 +1,5 @@
 """One counter receipt for the invoice, stock issue and tendered money."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 import json
 from decimal import Decimal, ROUND_HALF_UP
@@ -13,22 +13,39 @@ from erpclaw_core import ledger
 from erpclaw_core.common import Refusal, audit, new_id, now
 from erpclaw_core.contracts import ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract, state_token
 from erpclaw_core.masters import find_customer, find_item
-from erpclaw_core.money import quantize
+from erpclaw_core.money import fmt_rate, quantize
 from erpclaw_core.numbering import next_number
 from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 from erpclaw_core.previews import answer_tax_words, plain_rows, require_bank_or_clearing, show_card_rows, show_tax_words
+from erpclaw_core.units import books_units, line_in_stock_units, with_unit_words
 
 from .. import tables as t
 from .session import account, by_number, difference_legs, show_legs
 from .till import check_account, find_till, money, nonnegative, open_session, query, refuse_blank_tax
 
 
+def not_named(value: object) -> bool:
+    """A field the line did not set: no text, or an empty one. A line leaves such a field out of its dump, so a call
+    that names no unit stores the same input as before."""
+    return not value
+
+
+# The words of the unit field of a line, and of the count and the price beside it. They never ask the model to work a
+# count or a price out: the engine does that from the unit.
+UNIT_FIELD = ("The unit that the quantity and the price are in, as the owner said it, e.g. case. "
+              "Leave it out only when the owner named no unit.")
+QUANTITY_FIELD = "How many, exactly as the owner said, in the unit of the line."
+RATE_FIELD = ("Only when the owner said a price: that price for one of the line's unit, as decimal text, e.g. 120.00. "
+              "Else leave it out; the customer's price list or the item's own price is used.")
+
+
 class Line(Input):
     item: str | None = None
     scanned_code: str | None = None
-    quantity: str
-    rate: str | None = None
+    quantity: str = Field(description=QUANTITY_FIELD)
+    unit: str | None = Field(default=None, max_length=20, exclude_if=not_named, description=UNIT_FIELD)
+    rate: str | None = Field(default=None, description=RATE_FIELD)
     taxes: list[str] | None = Field(default=None, max_length=5)
 
     @model_validator(mode="after")
@@ -108,13 +125,28 @@ def resolve_line(ctx, number, line, till, customer_id):
               "no_tax": line.taxes == []}
     if item["kind"] == "stock":
         fields["warehouse_id"] = till["warehouse_id"]
+    # A line said in a unit is put into the item's stock unit once, here: its count and its price for one stock unit.
+    # Everything after reads these (stock, tax, posting, the stored sale); what was said is kept for the card only.
+    said = line_in_stock_units(ctx, item, Decimal(quantity), line.unit, None if rate is None else Decimal(rate),
+                               ctx.currency, path=f"lines.{number - 1}")
+    if said is not None:
+        quantity = format(said.quantity, "f")
+        fields["quantity"] = quantity
+        if rate is not None:
+            rate = fmt_rate(said.rate, ctx.currency).replace(",", "")  # as a card writes a price: 2 to 4 places
+            fields["rate"] = rate
     price = rate if rate is not None else shown_price(ctx, customer_id, item)
     amount = quantize(Decimal(quantity) * Decimal(price), ctx.currency)
     if not amount:
         raise Refusal(f"Line {number}: {quantity} at {price} comes to nothing; raise the quantity or the rate.",
                       "bad_rate", field=f"lines.{number}.rate")
+    asked = {"item_id": item["id"], "quantity": quantity, "rate": rate}
+    if said is not None:
+        asked.update(unit=said.unit, said_quantity=format(said.said_quantity, "f"),
+                     said_rate=None if said.said_rate is None else format(said.said_rate, "f"))
     return fields, {"item_id": item["id"], "item": item["name"], "unit": item["unit"], "quantity": quantity,
-                    "rate": price, "taxes": line.taxes or [], "amount": money(ctx, amount)}
+                    "rate": price, "taxes": line.taxes or [], "amount": money(ctx, amount)}, {
+        "said": said, "item": item, "amount": amount, "asked": asked}
 
 
 @dataclass
@@ -128,6 +160,7 @@ class SalePlan:
     payments: list
     rounding_legs: list
     reads: list
+    extras: list = field(default_factory=list)  # for each line: what it said, its item, its amount, its doubt input
 
 
 def plan(ctx, inp, lock=False):
@@ -136,8 +169,8 @@ def plan(ctx, inp, lock=False):
     if not session:
         raise Refusal(f"Till {till['name']} has no open session; open one first.", "pos_no_session")
     customer_id = find_customer(ctx, inp.customer)["id"] if inp.customer else till["customer_id"]
-    fields, lines = zip(*(resolve_line(ctx, number, line, till, customer_id)
-                           for number, line in enumerate(inp.lines, 1)))
+    fields, lines, extras = zip(*(resolve_line(ctx, number, line, till, customer_id)
+                                  for number, line in enumerate(inp.lines, 1)))
     invoice_input = {"customer_id": customer_id, "lines": list(fields), "posting_date": ctx.today.isoformat(),
                      "place": "till", "place_taxes": json.loads(till["default_taxes"]),
                      "discount_amount": discount_figure("discount_amount", inp.discount_amount),
@@ -183,7 +216,7 @@ def plan(ctx, inp, lock=False):
         check_account(rounding_account, account(ctx, other))
         ledger.check_post(ctx, ctx.today, "pos_rounding", None, legs)
         reads.extend(("account", line.account_id) for line in legs)
-    return SalePlan(till, session, invoice_input, invoice, list(lines), figures, payments, legs, reads)
+    return SalePlan(till, session, invoice_input, invoice, list(lines), figures, payments, legs, reads, list(extras))
 
 
 def preview_sale(ctx, inp):
@@ -194,9 +227,17 @@ def preview_sale(ctx, inp):
     shown.title("Record a counter sale")
     shown.line("Till", p.till["name"])
     shown.line("Session", p.session["number"])
-    for line in p.lines:
-        shown.line("Item", f"{line['item']} · {shown.quantity(line['quantity'])} {line['unit']} "
-                           f"at {shown.unit_price(line['rate'])} = {shown.amount(line['amount'])} {ctx.currency}")
+    units = books_units(ctx, [e["item"] for e in p.extras], [e["said"] for e in p.extras])
+    for line, extra in zip(p.lines, p.extras, strict=True):
+        value = (f"{line['item']} · {shown.quantity(line['quantity'])} {line['unit']} "
+                 f"at {shown.unit_price(line['rate'])} = {shown.amount(line['amount'])} {ctx.currency}")
+        if extra["said"] is not None and extra["said"].unit != line["unit"]:
+            # a line said in a unit ends with the count and the price as said; the stock unit says nothing more
+            value = with_unit_words(ctx, shown, value, extra["item"], line["quantity"], units, extra["said"],
+                                    Decimal(line["rate"]), None, extra["amount"])
+        shown.line("Item", value)
+    doubts = unit_doubts(ctx, p)
+    show_doubts(shown, doubts)
     show_card_rows(shown, p.invoice["card_rows"])
     show_tax_words(shown, p.invoice["ask"], p.invoice["tell"])
     for key in ("card_amount", "cash_due", "rounding", "cash_tendered", "change"):
@@ -210,7 +251,28 @@ def preview_sale(ctx, inp):
     return Preview(shown.card(), state_token(p.session["id"], p.lines, p.invoice_input, p.figures,
                                              p.invoice["ask"], p.invoice["tell"]),
                    needs=ApprovalNeeds(amount=Decimal(p.figures["total"])),
-                   policy_class="ask" if p.invoice["ask"] else None)
+                   policy_class="ask" if p.invoice["ask"] or doubts else None)
+
+
+def unit_doubts(ctx, p):
+    """The warnings of the lines that name no unit and look like cases, asked of the sales app, which holds the sales
+    they are read from; None when there are none. What it reads is no part of the card's read set: another sale after
+    the card never makes it stale."""
+    got = call_service(ctx, "pos", "sales.unit_doubts", {"customer_id": p.invoice_input["customer_id"],
+                                                         "lines": [e["asked"] for e in p.extras],
+                                                         "currency": ctx.currency})
+    return got if got["ask"] else None
+
+
+def show_doubts(shown, got):
+    """The row that names the lines in doubt, then one warning for each sentence, each with its figures."""
+    if got is None:
+        return
+    shown.line("Units", got["row"])
+    for sentence in got["sentences"]:
+        for figure in sentence["figures"]:
+            (shown.unit_price if figure["kind"] == "unit_price" else shown.quantity)(figure["value"])
+        shown.warning(sentence["text"])
 
 
 def save_sale(ctx, inp, key):

@@ -343,9 +343,15 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
         sh.book(f"{plan.bank['name']} ({plan.bank['number']} {plan.bank['name']}) +{sh.amount(plan.amount)}")
         sh.book(f"{plan.receivable['name']} ({name}) -{sh.amount(plan.amount)}")
     if plan.unallocated > 0:
+        in_ccy = f" in {pay_ccy}" if plan.other_open else ""
+        none_open = bool(plan.other_open) and not plan.allocations and not plan.opening_allocations \
+            and not inp.invoice
         where = (f"more than {name} owes on {plan.allocations[0][0]['number']}" if inp.invoice and plan.allocations
-                 else f"more than {name} owes on open invoices and opening balances" if plan.opening_allocations
-                 else f"more than {name} owes on open invoices" if plan.allocations
+                 else f"more than {name} owes on open invoices and opening balances{in_ccy}"
+                 if plan.opening_allocations
+                 else f"more than {name} owes on open invoices{in_ccy}" if plan.allocations
+                 else f"not applied to any invoice: {name} has none open in {pay_ccy} on that date. "
+                      f"{_open_elsewhere(plan.other_open, ctx.currency)}" if none_open
                  else f"not applied to any invoice ({name} has none open on that date)")
         if foreign:
             assert plan.functional_amount is not None and plan.rate_spelling is not None
@@ -353,6 +359,9 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
             sh.warning(f"{fmt(plan.amount, pay_ccy)} {pay_ccy} = {sh.amount(plan.functional_amount)} {ctx.currency} "
                        f"is {where}; {fmt(plan.unallocated, pay_ccy)} {pay_ccy} = {sh.amount(func_left)} "
                        f"{ctx.currency} stays as credit in {name}'s favour.")
+        elif none_open:
+            sh.warning(f"{_money(sh, plan.amount)} is {where} {_money(sh, plan.unallocated)} stays as credit in "
+                       f"{name}'s favour.")
         else:
             sh.warning(f"{_money(sh, plan.amount)} is {where}; {_money(sh, plan.unallocated)} stays as credit in "
                        f"{name}'s favour.")
@@ -386,10 +395,33 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
     sh.title("Record a customer payment")
     token = state_token(plan.customer["id"], plan.received, plan.bank["id"], plan.amount,
                    *[(i["id"], i["status"], i["outstanding"]) for i, _ in plan.allocations + plan.opening_allocations],
-                   *[d["id"] for d in plan.duplicates], *link_words)
+                   *[d["id"] for d in plan.duplicates], *link_words,
+                   *[(i["id"], i["status"], i["outstanding"]) for i in plan.other_open])
     # the approval amount: what the bank receives, in the books currency
     received = plan.functional_amount if foreign else plan.amount
-    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=received))
+    # money that no invoice takes, while invoices in another currency are open, is asked about: the person may
+    # have meant one of them, and a card inside the owner's limit would post it at once
+    asks = plan.unallocated > 0 and bool(plan.other_open) and not plan.allocations \
+        and not plan.opening_allocations and not inp.invoice
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=received), policy_class="ask" if asks else None)
+
+
+def _open_elsewhere(invoices: list[dict], books: str) -> str:
+    """Which open invoices are in other currencies, by currency: the numbers up to three, else how many."""
+    out = []
+    for code in s.currencies_of(invoices, books):
+        numbers = [i["number"] for i in invoices if (i["currency"] or books) == code]
+        if len(numbers) == 1:
+            out.append(f"{numbers[0]} is open in {code}; name it to pay it.")
+        elif len(numbers) <= 3:
+            out.append(f"{_and_words(numbers)} are open in {code}; name one to pay it.")
+        else:
+            out.append(f"{len(numbers)} invoices are open in {code}; name one to pay it.")
+    return " ".join(out)
+
+
+def _and_words(names: list[str]) -> str:
+    return f"{', '.join(names[:-1])} and {names[-1]}" if len(names) > 1 else names[0]
 
 
 def read_set_payment(ctx: Ctx, inp) -> list[tuple[str, str]]:
@@ -404,6 +436,7 @@ def read_set_payment(ctx: Ctx, inp) -> list[tuple[str, str]]:
         ("company", ctx.company_id), ("party", plan.customer["id"]), _period(ctx, plan.received),
         ("account", plan.bank["id"]), ("account", plan.receivable["id"]),
         *[("sales_invoice", inv["id"]) for inv, _ in plan.allocations],
+        *[("sales_invoice", inv["id"]) for inv in plan.other_open],
         *plan.opening_read_set, *rate_rows]
     if inp.account is None and "Detail" in plan.bank:
         rows.append(("bank_account_detail", plan.bank["Detail"]))

@@ -1,0 +1,89 @@
+diff --git a/packages/core/src/session/runner/model.ts b/packages/core/src/session/runner/model.ts
+index 0673eda..d84e030 100644
+--- a/packages/core/src/session/runner/model.ts
++++ b/packages/core/src/session/runner/model.ts
+@@ -7,6 +7,7 @@ import { Provider } from "@opencode/schema/provider"
+ import { Context, Effect, Layer, Schema } from "effect"
+ import type { SessionRequestKind } from "@opencode/plugin/effect/session"
+ import { Agent } from "../../agent.js"
++import { Model as Models } from "../../model.js"
+ import { ModelResolver } from "../../model-resolver.js"
+ import { PluginHooks } from "../../plugin/hooks.js"
+ import { SessionSchema } from "../schema.js"
+@@ -32,7 +33,17 @@ export class ModelUnavailableError extends Schema.TaggedError<ModelUnavailableEr
+     return `Model unavailable: ${this.providerID}/${this.modelID}`
+   }
+ }
+-export type Error = ModelNotSelectedError | ModelUnavailableError | ModelResolver.Error
++// ERPClaw: a model name that neither the build's own table nor the settings hold, under a provider that the build
++// knows. The line names the model as the settings name it and says where to add it; nothing is sent.
++export class ModelUnknownError extends Schema.TaggedError<ModelUnknownError>()(
++  "SessionRunnerModel.ModelUnknownError",
++  { providerID: Provider.ID, modelID: Model.ID },
++) {
++  override get message() {
++    return `This build does not know the model ${this.providerID}/${this.modelID}. If the name is right, add it to your settings: see step 7 of the README.`
++  }
++}
++export type Error = ModelNotSelectedError | ModelUnavailableError | ModelUnknownError | ModelResolver.Error
+ export type Resolved = ModelResolver.Resolved
+ 
+ export interface Interface {
+@@ -77,6 +88,19 @@ const layer = Layer.effect(
+     const resolver = yield* ModelResolver.Service
+     const agents = yield* Agent.Service
+     const hooks = yield* PluginHooks.Service
++    const catalog = yield* Models.Service
++    // ERPClaw: the error for a named model that is not available. A provider that the build knows (it has models)
++    // without this model name, enabled or not, means the build does not know the name: that error says so. Every
++    // other case (no key, a provider that is off or unknown) stays unavailable, as before.
++    const unavailable = (ref: Model.Ref) =>
++      catalog.all().pipe(
++        Effect.flatMap((models): Effect.Effect<never, ModelUnknownError | ModelUnavailableError> =>
++          models.some((model) => model.providerID === ref.providerID) &&
++          !models.some((model) => model.providerID === ref.providerID && model.id === ref.id)
++            ? Effect.fail(new ModelUnknownError({ providerID: ref.providerID, modelID: ref.id }))
++            : Effect.fail(new ModelUnavailableError({ providerID: ref.providerID, modelID: ref.id })),
++        ),
++      )
+     // Location plugins populate and filter the catalog asynchronously during layer startup.
+     const select = Effect.fn("SessionRunnerModel.select")(function* (
+       session: SessionSchema.Info,
+@@ -89,7 +113,7 @@ const layer = Layer.effect(
+       if (session.model) {
+         const info = yield* find(session.model)
+         if (info) return { info, variant: session.model.variant }
+-        return yield* new ModelUnavailableError({ providerID: session.model.providerID, modelID: session.model.id })
++        return yield* unavailable(session.model)
+       }
+       // ERPClaw: no fallback. A turn runs only on the session's model (the person's picker choice) or the agent's
+       // model from the settings. An unknown agent model is unavailable, never another model.
+@@ -97,7 +121,7 @@ const layer = Layer.effect(
+       if (agent) {
+         const preferred = yield* find(agent)
+         if (preferred) return { info: preferred, variant: agent.variant }
+-        return yield* new ModelUnavailableError({ providerID: agent.providerID, modelID: agent.id })
++        return yield* unavailable(agent)
+       }
+       return yield* new ModelNotSelectedError({ sessionID: session.id })
+     })
+@@ -129,5 +153,5 @@ const layer = Layer.effect(
+ export const node = makeLocationNode({
+   service: Service,
+   layer,
+-  deps: [ModelResolver.node, Agent.node, PluginHooks.node],
++  deps: [ModelResolver.node, Agent.node, PluginHooks.node, Models.node],
+ })
+diff --git a/packages/core/src/session/to-session-error.ts b/packages/core/src/session/to-session-error.ts
+index 1e07430..17f75a6 100644
+--- a/packages/core/src/session/to-session-error.ts
++++ b/packages/core/src/session/to-session-error.ts
+@@ -95,6 +95,8 @@ export function toSessionError(cause: unknown): SessionError.Error {
+   if (cause instanceof ModelResolver.UnsupportedCompactionError)
+     return { type: "provider.unsupported-operation", message: cause.message }
+   if (cause instanceof AgentNotFoundError) return { type: "unknown", message: cause.message }
++  // ERPClaw: a model name that the build does not know: its own line, with the name and where to add it.
++  if (cause instanceof SessionRunnerModel.ModelUnknownError) return { type: "erpclaw.unknown-model", message: cause.message }
+   // ERPClaw: the settings-named model cannot be used. One plain line names it; no fallback, no request, and the
+   // provider's own text (when a request was sent and failed) stays in the server's log only.
+   if (cause instanceof SessionRunnerModel.ModelNotSelectedError)

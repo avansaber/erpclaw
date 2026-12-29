@@ -93,8 +93,7 @@ def test_one_line_bill_posts_expense_and_payable(books):
     assert posted["data"] == {"number": "BILL-2026-00001", "total": "250.00"}
     assert posted["text"] == ("Recorded bill BILL-2026-00001 for City Power: 250.00 USD, "
                               "due 10 Dec 2026.")
-    assert {(a["what"], a["value"]) for a in posted["amounts"]} == {
-        ("total", "250.00"), ("outstanding", "250.00")}
+    assert {(a["what"], a["value"]) for a in posted["amounts"]} == {("total", "250.00")}
     assert len(posted["ledger"]) == 1
     entry = posted["ledger"][0]
     assert entry["voucher_type"] == "supplier_bill" and entry["date"] == BILL_DATE
@@ -147,8 +146,7 @@ def test_draft_saves_bill_only(books):
     assert posted["kind"] == "posted", posted
     assert posted["data"] == {"number": "BILL-2026-00001", "total": "89.50"}
     assert posted["text"].startswith("Saved draft bill BILL-2026-00001 for City Power: 89.50 USD, ")
-    assert {(a["what"], a["value"]) for a in posted["amounts"]} == {
-        ("total", "89.50"), ("outstanding", "0.00")}
+    assert {(a["what"], a["value"]) for a in posted["amounts"]} == {("total", "89.50")}
     assert posted["ledger"] == []
     bill = _bill(eng, "BILL-2026-00001")
     assert bill["status"] == "draft"

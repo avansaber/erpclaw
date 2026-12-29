@@ -133,7 +133,11 @@ def test_proof_answer_without_balances_leaves_nulls_out(open_names):
     whats = [entry.what for entry in result.amounts]
     assert whats == ["books_debit", "books_credit", "clearing", "open_invoices", "receivables",
                      "open_bills", "payables", "stock_books"]
-    assert "with no balances file to compare" in result.text
+    assert result.text.startswith(
+        "The list of all balances from the old books is not in yet, so the move cannot be compared as a whole. "
+        "import_movein_balances brings it in. 1910 Temporary Opening is not at zero. "
+        "The books total 2,450.50 debit and 2,450.50 credit. ")
+    assert "with no balances file to compare" not in result.text
     contracts.check_answer(verify.CONTRACT, result)
 
 

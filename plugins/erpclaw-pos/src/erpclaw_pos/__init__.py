@@ -15,7 +15,7 @@ MANIFEST = Manifest(
     owned_tables=[table.name for table in TABLES], contracts={c.name: c.effect for c in CONTRACTS}, calls=[],
     slots={}, voucher_types=["pos_rounding", "pos_session_close"], capabilities=Capabilities(network=[], files=[]),
     metrics=[], uses=["sales.preview_make_invoice", "sales.make_invoice", "sales.preview_customer_payment",
-                      "sales.make_customer_payment", "sales.list_prices", "stock.resolve_barcode?",
+                      "sales.make_customer_payment", "sales.list_prices", "sales.unit_doubts", "stock.resolve_barcode?",
                       "stock.list_warehouses?", "stock.issue?", "sales.preview_make_credit_note", "sales.make_credit_note", "stock.return_in?",
                       "tax.compute?", "tax.items_without_tax?", "*.voucher_numbers?"],
     services=[ServiceDecl(name=s.name, effect=s.effect) for s in SERVICES],

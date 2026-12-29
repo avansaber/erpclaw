@@ -36,3 +36,8 @@ READ = Contract("planted_answer", "core", "read", "A made-up read.", Order, run=
 WRITE = WriteContract("planted_card", "core", "write", "A made-up write.", Order, preview=planted_preview,
                       commit=lambda ctx, inp, key: Result("Nothing."), read_set=lambda ctx, inp: [],
                       moves_money=False)
+
+# A write whose card is right and whose outcome stands out of the order of its text.
+WRITE_OUT = WriteContract("planted_outcome_card", "core", "write", "A made-up write with a wrong outcome.", Order,
+                          preview=planted_preview, commit=planted_outcome, read_set=lambda ctx, inp: [],
+                          amounts=("due", "paid"), moves_money=False)
