@@ -936,6 +936,8 @@ _POSTGRES_ONLY_FILES = {
     "tests/test_restore_sessions.py": "created databases",
     "tests/admission/test_admission_command.py": "outside apps",
     "tests/admission/test_approved_folders.py": "outside apps",
+    "tests/admission/test_demo_books_command.py": "outside apps",
+    "tests/admission/test_demo_books_only.py": "outside apps",
     "tests/admission/test_older_versions.py": "outside apps",
     "tests/admission/test_outside_admitted.py": "outside apps",
     "tests/admission/test_unsigned_marked.py": "outside apps",

@@ -53,6 +53,12 @@ def _staged_entry_point(folder: Path) -> tuple[str, str]:
     return next(iter(entries[GROUP].items()))
 
 
+def _unsigned(record: dict) -> bool:
+    """Whether the record is of an app that is not signed: it says so and names no manifest digest. Every
+    other record must name the digest, and an empty or missing one refuses."""
+    return record.get("signed") is False and "manifest_digest" not in record
+
+
 def _load_candidate(folder: Path, record: dict) -> Plugin:
     """The staged candidate, loaded as an entry point of the app group is loaded."""
     if files_digest(folder) != record["files_digest"]:
@@ -90,7 +96,7 @@ def _load_candidate(folder: Path, record: dict) -> Plugin:
     if not same_version:
         raise PluginRefused(f"app {plugin.name}: manifest is version {plugin.version}, but the signing record "
                             f"names version {record['version']}")
-    if plugin.manifest.digest() != record["manifest_digest"]:
+    if not _unsigned(record) and plugin.manifest.digest() != record["manifest_digest"]:
         raise PluginRefused(f"app {plugin.name}: its manifest does not match the digest the signing record names")
     if plugin.manifest.publisher == PUBLISHER:
         raise PluginRefused(f"app {plugin.name}: publisher {PUBLISHER!r} is ours; only our bundled apps carry "
@@ -162,8 +168,11 @@ def main() -> int:
     reply = None
     saved = _quiet_stdout()
     try:
-        card = _card(load_candidate_set(request))
+        plugin = load_candidate_set(request)
+        card = _card(plugin)
         card["version"] = version  # the signed record's spelling of the same version
+        if _unsigned(request["record"]):  # no signing record names it, so the approval takes the one found here
+            card["manifest_digest"] = plugin.manifest.digest()
         reply = {"ok": True, "card": card}
     except PluginRefused as e:
         reply = {"ok": False, "refusal": str(e)}

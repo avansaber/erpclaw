@@ -2,6 +2,19 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.16.0 (2026-12-30)
+
+### Changed
+
+- The test or demo mark alone no longer lets an app that is not signed run. The books must be made as demo books.
+- The books server takes no connector keys when its demo books hold an app that is not signed.
+- The books server and the ERPClaw commands do not run an app that is not signed when another database on the same PostgreSQL server holds books that are not demo books, or that ERPClaw cannot look into. A database whose name ends in `_test`, and a database that takes no connections or that the login has no CONNECT right on, are passed over. The test kit does not look at the other databases.
+
+### Added
+
+- The card that switches on such an app says "not signed, not reviewed by AvanSaber".
+- A developer can try an app of their own in the chat, in demo books. `erpclaw-demo-books create` makes demo books in an empty PostgreSQL database, and `erpclaw-demo-books add WHEEL` adds the app there, switched off. The app is not signed and not reviewed. Books are demo books only from the moment they are made, and ERPClaw has no command that makes demo books from real books. When the set-up card names the company of demo books, the name starts with "DEMO: ".
+
 ## 3.15.4 (2026-12-29)
 
 ### Changed

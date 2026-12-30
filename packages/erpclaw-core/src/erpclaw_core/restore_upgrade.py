@@ -49,7 +49,7 @@ from .backup import (FORMAT, SQLITE_RESTORE_MESSAGE, VERSION_TABLE, BackupRefuse
                      _backup_approvals, _decode, _digest, _dump, _integrity, _PostgresStage, _matches_restored_consent, _q,
                      _refuse_left_out, _require_identity, _require_mark, _rows, _sha, _versions, currency_rows_differ_by_book,
                      drop_trial_role, trial_role)
-from .db import metadata
+from .db import demo_from_birth, metadata
 from .backup_reflect import Reflected, Revisions, chains, classify, dump, key_order, reflect, restore_order
 from .migrate import applied_revisions, upgrade, upgrade_plugin
 from .restore_rows import check_account_roles, restore_account_roles, restore_currency_rows
@@ -353,7 +353,7 @@ def _refresh_install_records(conn: Connection, *, trial: bool = False) -> None:
     from .plugins import REGISTRY, _usable_approval
 
     approvals = admission.read_approvals(conn)
-    marked = admission.books_marked(conn)
+    marked = demo_from_birth(conn)
     for name, ver, mdig, adig in conn.execute(select(
             m.plugin_install.c.name, m.plugin_install.c.version, m.plugin_install.c.manifest_digest,
             m.plugin_install.c.artifact_digest)).all():
@@ -385,7 +385,7 @@ def _missing_branches(conn: Connection, *, candidate: str | None = None) -> list
     rows = {r["name"]: dict(r) for r in conn.execute(select(m.plugin_install)).mappings()}
     # The restored books' own approvals, read on the staged connection: an
     # approval from the live books never stands for these.
-    _remember_approvals(admission.read_approvals(conn), admission.books_marked(conn))
+    _remember_approvals(admission.read_approvals(conn), demo_from_birth(conn))
     missing = _missing_plugins(rows)
     if candidate is None:
         return missing
@@ -408,7 +408,7 @@ def _install_missing(conn: Connection, missing: list[str], *, trial: bool = Fals
     from .plugins import REGISTRY, _usable_approval, record_disabled
 
     approvals = admission.read_approvals(conn)
-    marked = admission.books_marked(conn)
+    marked = demo_from_birth(conn)
     for name in missing:  # in migration order: branch, then its record, switched off
         p = REGISTRY.plugins[name]
         if p.manifest.publisher != PUBLISHER and not trial:
@@ -509,7 +509,7 @@ def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> Upgrad
     revisions, which SQLite books never run.
     """
     from . import admission
-    from .db import DEMO_MARK, EVAL_MARK
+    from .db import DEMO_MARK, demo_identity
 
     if isinstance(target, NewSqliteFile):
         raise BackupRefused(SQLITE_RESTORE_MESSAGE)
@@ -518,16 +518,19 @@ def restore(path: Path, target: "NewPostgresDatabase | NewSqliteFile") -> Upgrad
 
     path = Path(path)
     manifest, files = read(path)
-    # The pre-import check reads the backup's own approval rows and marks, so
-    # an approval from the live books never stands for the restored ones. In a
+    # The pre-import check reads the backup's own approval rows, marks and
+    # identity, so an approval from the live books never stands for the
+    # restored ones, and only a backup of demo books counts as demo books. In a
     # process that already loaded its registry that first load returns at
     # once, so the recorded apps are matched against the same rows again before
     # anything is staged; an app this process did not load refuses at accept().
     backup_approvals = _backup_approvals(files)
     backup_marks = {row.get("mark") for row in _rows(files.get("erpclaw_books", []))}
-    backup_marked = DEMO_MARK in backup_marks or EVAL_MARK in backup_marks
+    backup_ids = [row.get("books_id") for row in _rows(files.get("books_identity", []))]
+    backup_marked = DEMO_MARK in backup_marks and len(backup_ids) == 1 and demo_identity(backup_ids[0])
     backup_versions = {row["name"]: row["version"] for row in _rows(files.get("plugin_install", []))}
-    admission.set_books_approvals(backup_approvals, backup_marked, backup_versions)
+    admission.set_books_approvals(backup_approvals, backup_marked, backup_versions,
+                                  server=(target.server_url, target.name))
     try:
         load_plugins()
     finally:

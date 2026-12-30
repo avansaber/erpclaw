@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.15.4 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.16.0 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -88,9 +88,13 @@ What ERPClaw promises:
 
 ERPClaw works with models that opencode supports with tool calling. With your books, a model that opencode reaches through an add-on called an AI SDK package does not work (step 7), and a `muse` model works only at its own address, `api.meta.ai`. How well ERPClaw reads your words depends on the model.
 
+## New in 3.16
+
+ERPClaw 3.16, which this guide installs, lets a developer try an app of their own in the chat, in demo books. `erpclaw-demo-books create` makes demo books in an empty PostgreSQL database, and `erpclaw-demo-books add WHEEL` adds the app there, switched off. The app is not signed and not reviewed, and the card that switches it on says so. The test or demo mark alone no longer lets an app that is not signed run. It runs only in books made as demo books, and not while another database on the same PostgreSQL server holds books that are not demo books; the [changelog](CHANGELOG.md) names the databases that are passed over.
+
 ## New in 3.15
 
-ERPClaw 3.15, which this guide installs, adds these since 3.14.8. The newest release, 3.15.4, lets an older conversation go on after a restart of the chat server, gives a delivery and a sales return with no unit the warning about cases when the count could be whole cases, and shows the chat server's answer in the conversation when the chat page does not know the model of your settings. 3.15.3 lets a sale line name the unit of its count and price, warns when a line looks like cases, says "Everything matches" about a move only when the list of all balances was compared, and no longer stops a chat because the sealed text of a model's reasoning looks like a key. The full list is in the [changelog](CHANGELOG.md).
+ERPClaw 3.15 added these since 3.14.8. Its last release, 3.15.4, lets an older conversation go on after a restart of the chat server, gives a delivery and a sales return with no unit the warning about cases when the count could be whole cases, and shows the chat server's answer in the conversation when the chat page does not know the model of your settings. 3.15.3 lets a sale line name the unit of its count and price, warns when a line looks like cases, says "Everything matches" about a move only when the list of all balances was compared, and no longer stops a chat because the sealed text of a model's reasoning looks like a key. The full list is in the [changelog](CHANGELOG.md).
 
 - **The tax of an item.** An item holds its tax for sales and, outside US books, for purchases, and your books can have a normal tax. An invoice, the invoice of an order or a quote, a service visit bill and a time bill take the item's tax, else the normal tax; a counter sale takes the item's tax, else the till's tax. A card that adds no tax where one is due asks for your Yes, also within a posting limit.
 - **An invoice date.** An invoice takes a date and a due date, also a past day in an open month.
@@ -173,7 +177,7 @@ ERPClaw 3.14 added these since 3.6.2. The full list is in the [changelog](CHANGE
 
 **Also.**
 
-- **Apps made outside ERPClaw.** A card can add one after checks, but this release lists no signing key, so no outside app can be added. An added app is not held in a sandbox.
+- **Apps made outside ERPClaw.** A card can add one after checks, but this release lists no signing key, so no outside app can be added to real books. A developer can try an app of their own in demo books, with `erpclaw-demo-books`. The app is not signed and not reviewed there. An added app is not held in a sandbox: its code can read all that your computer user can read.
 - **Bins.** Give an item a default bin for its receipts. Cancels, reversals and returns to a supplier use the bins the goods used (stock that went in or moved before 3.7 carries no bin). A pick list leaves quarantine bins out.
 - **Currencies and the US chart.** Currency names now follow ISO 4217, and no amount changes. A new company in the United States gets four more accounts: Owner's Capital, Owner's Draws, Interest Expense and Income Tax Expense.
 - **Fixed:** a purchase receipt with several serial numbers on one line saves; a cash account can pay a supplier and goods paid on the spot; approving an exchange rate you named no longer asks twice; and in the full-screen chat beside an editor, a photo or a PDF the editor names gets the chat's words, and your typed text still goes.
@@ -187,8 +191,8 @@ If you try to send a message from the chat composer and the app recognizes a key
 - **A computer with Ubuntu 24.04, or a Mac with Apple silicon.** To check a Mac: open the Apple menu, then About This Mac. The Chip line must name Apple M1 or a later chip. This version has no chat program for Intel Macs, and this guide does not cover Windows. (The chat program builds for the targets `linux-x64`, `darwin-arm64` and `windows-x64`.)
 - **On a Mac, [Homebrew](https://brew.sh)**, the usual tool that installs other tools. Its page shows the one command that installs it. Its set-up also installs Apple's command line tools, which include git.
 - **PostgreSQL 15 or newer**, the database that keeps your books. Step 2 installs it. Our tests run on PostgreSQL 18.
-- **[uv](https://docs.astral.sh/uv/)**, which installs the Python parts of ERPClaw, and Python 3.12 for them. Install it with this command, then open a new terminal window: `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - **git**, **curl**, **unzip** and **[Bun](https://bun.sh) 1.4.4**, to get the code and to build the chat program. On Ubuntu: `sudo apt install git curl unzip`. A Mac already has curl and unzip. Step 6 installs Bun.
+- **[uv](https://docs.astral.sh/uv/)**, which installs the Python parts of ERPClaw, and Python 3.12 for them. Install it with this command, then open a new terminal window: `curl -LsSf https://astral.sh/uv/install.sh | sh`
 - **A model with tool calling.** Step 7 gives the model and key names for the hosted choices, including Claude through Anthropic, Gemma through Ollama Cloud and Qwen through OpenRouter. For local Ollama, skip the model key step.
 
 ## 1. Get the code
@@ -209,11 +213,11 @@ The books use two roles. The **owner** role owns the database and makes its tabl
 
 Each `createuser` asks for the new role's password twice, so the password is never in your shell history or the list of running programs. Choose two different passwords, and keep them in your password manager.
 
-On Ubuntu. The first `sudo` asks for your own computer password:
+On Ubuntu. The first `sudo` asks for your own computer password. The `sudo service postgresql start` line is needed only if PostgreSQL is not running yet, for example in a container or WSL:
 
 ```
 sudo apt install postgresql
-sudo service postgresql start          # only if it is not running yet (for example in a container or WSL)
+sudo service postgresql start
 sudo -u postgres createuser --login --pwprompt erpclaw_owner
 sudo -u postgres createuser --login --pwprompt erpclaw_rt
 sudo -u postgres createdb -O erpclaw_owner -T template0 erpclaw
@@ -228,6 +232,8 @@ createuser --login --pwprompt erpclaw_owner
 createuser --login --pwprompt erpclaw_rt
 createdb -O erpclaw_owner -T template0 erpclaw
 ```
+
+If your terminal does not find `createuser`, run this line, then the `createuser` and `createdb` lines again: `export PATH="$(brew --prefix postgresql@18)/bin:$PATH"`
 
 Do not grant the runtime role anything yourself. ERPClaw sets its rights in the next step, and the books server refuses to start if the runtime role can do more than it should (a superuser, a role that owns the database, or one that can create objects in it).
 
@@ -359,7 +365,7 @@ cd erpclaw
 ERPCLAW_DATABASE_URL="$(sed -n 's/^ERPCLAW_DATABASE_URL=//p' ~/.erpclaw-db)" ERPCLAW_HOME="$HOME/erpclaw-books" uv run erpclaw-books-server
 ```
 
-It listens on `http://127.0.0.1:8001`, only on your own machine. The approval page is at the same address. `uv run erpclaw-books-server --check` prints its settings (without any secret) and exits.
+It listens on `http://127.0.0.1:8001`, only on your own machine. The approval page is at `http://127.0.0.1:8001/waiting`. `uv run erpclaw-books-server --check` prints its settings (without any secret) and exits.
 
 ## 6. Build the chat program
 
@@ -455,12 +461,12 @@ Open `~/erpclaw-work/opencode.json` in a text editor (`nano ~/erpclaw-work/openc
 
 **In short:** this starts the chat, in window 3. Leave the window open: the chat runs while it is open. To stop it, press Ctrl and C in this window.
 
-The chat runs as a small web server on your own computer. `read -rs` takes each secret without showing it and without putting it in your shell history. Paste the books token from step 4, press Enter, then paste your model key if your route uses one and press Enter. Finally, type a chat password you choose and press Enter. Use the key name from step 7 in both places on the model key line.
+The chat runs as a small web server on your own computer. `read -rs` takes each secret without showing it and without putting it in your shell history. Paste the books token from step 4, press Enter, then paste your model key if your route uses one and press Enter. Finally, type a chat password you choose and press Enter. On the model key line, use the key name from step 7 in both places. For local Ollama, leave this line out.
 
 ```
 cd "$HOME/erpclaw-work"
 read -rs ERPCLAW_BOOKS_TOKEN && export ERPCLAW_BOOKS_TOKEN
-read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY     # use your route's key name, or skip for local Ollama
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
 read -rs OPENCODE_PASSWORD && export OPENCODE_PASSWORD
 export OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1
 export ERPCLAW_BOOKS_URL=http://127.0.0.1:8001
@@ -477,7 +483,7 @@ Then open `http://127.0.0.1:8201` in your browser. The page asks for a password,
 
 **In short:** your first questions, on the chat page in your browser. Each change to the books comes as a card, and you click Yes, go ahead on it.
 
-1. Click "+" (New session) first. Then, in the page's input box, ask: *Set up my company: Example Trading LLC, in US dollars, the year starts on 1 January.* Press Enter.
+1. Click "+" (New session) first. Then, in the page's input box, ask: *Set up my company: Example Trading LLC, in the United States, in US dollars, the year starts on 1 January.* Press Enter.
 2. The chat shows a books sign-in card. A code works once, within 10 minutes. If the code from step 4 is older, make a new one in the terminal of step 4 (window 1):
 
    ```

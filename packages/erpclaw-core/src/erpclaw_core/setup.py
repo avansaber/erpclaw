@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import calendar
 import json
-import uuid
 from datetime import date
 
 from sqlalchemy import inspect, select, text
@@ -12,7 +11,7 @@ from sqlalchemy.engine import Connection, Engine
 from . import dialect, models as m
 from .administration import ensure_owner
 from .common import Refusal, new_id, now, validate_time_zone
-from .db import OWNER_MARK, SETUP_LOCK_KEY, books_identity, create_all, owner
+from .db import SETUP_LOCK_KEY, create_all, write_birth
 from .manifest import PUBLISHER
 from .migrate import upgrade, upgrade_plugin
 from .periods import fiscal_year_bounds
@@ -61,13 +60,13 @@ ALREADY = "These books already exist."
 
 def create_company(engine: Engine, name: str, currency: str = "USD", fy_start_month: int = 1,
                    years: range = range(2025, 2028), date_order: str | None = None,
-                   time_zone: str = "UTC") -> str:
+                   time_zone: str = "UTC", *, demo: bool = False) -> str:
     """A new company. `date_order` is how the owner writes figure dates ("MDY" or "DMY"), unset by default: it is
-    the owner's choice and never follows from the currency."""
+    the owner's choice and never follows from the currency. With `demo`, new books are made as demo books."""
     if date_order is not None and date_order not in m.DATE_ORDERS:
         raise ValueError(f"date order {date_order!r} is not one of {', '.join(m.DATE_ORDERS)}")
     time_zone = validate_time_zone(time_zone)
-    create_all(engine)
+    create_all(engine, demo=demo)
     load_plugins()
     with engine.begin() as conn:
         if dialect.is_sqlite(conn) and conn.execute(select(m.company.c.id).limit(1)).first():
@@ -86,19 +85,20 @@ def create_company(engine: Engine, name: str, currency: str = "USD", fy_start_mo
     return cid
 
 
-def create_own_books(engine: Engine, runtime_role: str | None = None) -> str:
+def create_own_books(engine: Engine, runtime_role: str | None = None, *, demo: bool = False) -> str:
     """The trusted bootstrap of the owner's own books, in one transaction: the schema and the first-party plugins, as
     `create_company` installs them, and one pending company with the 6 group accounts, its chain head and the owner's
     grants. It makes no business choice: no name, currency, fiscal year, date order, party or item; those are the
     owner's, on the setup card. The approved set-up lays one chart of leaves on the groups. Refused, changing nothing,
     when the books already hold a company; books that hold the schema and no company (made by an earlier step that
-    stopped) are finished. With `runtime_role`, its grants are applied in the same transaction."""
+    stopped) are finished. With `runtime_role`, its grants are applied in the same transaction. With `demo`, new
+    books are made as demo books."""
     load_plugins()
     with engine.begin() as conn:
         dialect.advisory_lock(conn, SETUP_LOCK_KEY)  # one bootstrap at a time; the file lock itself on SQLite
         if inspect(conn).has_table(m.company.name) and conn.execute(select(m.company.c.id).limit(1)).first():
             raise Refusal(ALREADY, "books_exist")
-        _schema(conn)
+        _schema(conn, demo=demo)
         cid = new_id()
         conn.execute(m.company.insert().values(id=cid, name=None, functional_currency=None,
                                                fiscal_year_start_month=None, date_order=None, status="pending",
@@ -113,14 +113,11 @@ def create_own_books(engine: Engine, runtime_role: str | None = None) -> str:
     return cid
 
 
-def _schema(conn: Connection) -> None:
+def _schema(conn: Connection, *, demo: bool = False) -> None:
     """What `db.create_all` makes, on the caller's transaction: core's tables by migration, the engine's ownership
-    mark and the books' identity, each only if absent."""
+    mark and the books' identity, each only if absent; with `demo`, the identity of demo books and the demo mark."""
     upgrade(conn)
-    if not conn.execute(select(owner.c.mark)).first():
-        conn.execute(owner.insert().values(mark=OWNER_MARK))
-    if not conn.execute(select(books_identity.c.books_id)).first():  # written once, at the books' first init
-        conn.execute(books_identity.insert().values(id=1, books_id=str(uuid.uuid4())))
+    write_birth(conn, demo=demo)
 
 
 def _chart(conn: Connection, cid: str) -> None:

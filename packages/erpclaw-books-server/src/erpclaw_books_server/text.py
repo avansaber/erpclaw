@@ -36,6 +36,8 @@ TAGS = ("Books can tag income and cost lines with a job, a grant, a house or ano
 ONE_PERSON = "This is the one-file edition: it has one person only, the owner, and a second person cannot be added."
 SET_UP = "Books of {company}. Currency: {currency}. Books date: {today}. " + TOOLS
 NOT_SET_UP = "The company is not set up yet. The only tool is set_up_company."
+#: Said at the end on books made as demo books, and nowhere else.
+DEMO_BOOKS = "These are demo books for trying an app, not the books of a business."
 
 
 def _role_words(engine, person: dict | None, marked: bool) -> str:
@@ -64,6 +66,12 @@ def _has_tags(engine) -> bool:
         return False
 
 
+def _demo_books(engine) -> bool:
+    """Whether these books were made as demo books (not whether they carry the plain mark)."""
+    with db.read_only(engine) as conn:
+        return db.demo_from_birth(conn)
+
+
 def build(engine, loader: bool = False, person: dict | None = None) -> str:
     """The handshake text for these books, as they are now.
 
@@ -74,7 +82,7 @@ def build(engine, loader: bool = False, person: dict | None = None) -> str:
     """
     info = door.books(engine)
     if not info["set_up"]:
-        return NOT_SET_UP
+        return NOT_SET_UP + (" " + DEMO_BOOKS if _demo_books(engine) else "")
     marked = door.books_marked(engine)
     extra = " " + _role_words(engine, person, marked)
     if _has_tags(engine):
@@ -83,6 +91,8 @@ def build(engine, loader: bool = False, person: dict | None = None) -> str:
         extra += " " + ONE_PERSON
     if loader:
         extra += " " + LOADER
+    if _demo_books(engine):
+        extra += " " + DEMO_BOOKS
     if not marked:
         return TOOLS + extra
     return SET_UP.format(company=info["company"], currency=info["currency"],

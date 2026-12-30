@@ -1,9 +1,10 @@
-"""An unsigned outside app runs only on marked books in the direct download.
+"""An unsigned outside app runs only in demo books in the direct download.
 
 Check 1 with only the signature step skipped admits the candidate as data;
-the approved-folder load then checks the books' mark and the build again.
-Once unsigned code has run in a process, that process refuses every
-unmarked set of books it is asked to open.
+the approved-folder load then checks that the books were made as demo books,
+and the build, again. A test or demo mark alone does not do. Once unsigned
+code has run in a process, that process refuses every set of books it is
+asked to open that was not made as demo books.
 """
 
 from __future__ import annotations
@@ -14,20 +15,29 @@ import pytest
 from sqlalchemy import select
 
 from approved import _cleanup_modules, assert_left_out, engine_url, loading, plant_approval, plant_folder
-from erpclaw_core import door, models as m, plugins
+from erpclaw_core import demo_books, door, models as m, plugins
 from erpclaw_core.app_signature import signature_id
-from erpclaw_core.db import DEMO_MARK, EVAL_MARK, make_engine, owner
+from erpclaw_core.db import DEMO_MARK, EVAL_MARK, demo_from_birth, make_engine, owner
 from erpclaw_core.plugins import BooksRefused, PluginRefused
 from erpclaw_core.setup import create_own_books
 
 from wheels import NAME, build_wheel
 
-PINNED = "This ERPClaw ran an app that is not signed, so it opens only books with the test or demo mark."
+PINNED = "This ERPClaw ran an app that is not signed, so it opens only demo books."
+LEFT_OUT = "it is not signed, so it runs only in demo books."
 
 
 def _own_books(other_database):
     fresh = make_engine(other_database)
     create_own_books(fresh)
+    return fresh
+
+
+def _demo_books(other_database):
+    fresh = make_engine(other_database)
+    create_own_books(fresh, demo=True)
+    with fresh.connect() as conn:
+        assert demo_from_birth(conn)
     return fresh
 
 
@@ -59,43 +69,51 @@ def test_an_unsigned_app_is_refused_on_real_books(engine, tmp_path, monkeypatch,
 
 
 def test_an_unsigned_app_runs_on_marked_books(engine, tmp_path, monkeypatch, other_database):
-    """Each mark admits the unsigned path with every other check live; the
-    process flag records that unsigned code ran."""
+    """Books that were not made as demo books keep an unsigned app out with either mark added
+    later and its approval row; books made as demo books admit it with every other check live,
+    and the process flag records that unsigned code ran."""
     root, _folder, fields, _p, _s, _sig = plant_folder(tmp_path, monkeypatch, unsigned=True)
     plant_approval(engine, fields)
-    assert DEMO_MARK in {r[0] for r in engine.connect().execute(select(owner.c.mark)).all()}
-    with loading(monkeypatch, root, engine_url(engine)) as registry:
-        assert NAME in registry.plugins
-        assert plugins.unsigned_loaded() is True
-        assert plugins.signed_maker(NAME) is None
+    with engine.connect() as conn:
+        assert DEMO_MARK in set(conn.execute(select(owner.c.mark)).scalars())
+        assert not demo_from_birth(conn)
+    assert_left_out(monkeypatch, root, engine_url(engine), LEFT_OUT)
+    assert plugins.unsigned_loaded() is False
 
-    fresh = _own_books(other_database)
+    with engine.begin() as conn:  # the other mark in place of the demo mark
+        conn.execute(owner.delete().where(owner.c.mark == DEMO_MARK))
+        conn.execute(owner.insert().values(mark=EVAL_MARK))
+    assert_left_out(monkeypatch, root, engine_url(engine), LEFT_OUT)
+    assert plugins.unsigned_loaded() is False
+
+    fresh = _demo_books(other_database)
     try:
-        with fresh.begin() as conn:
-            conn.execute(owner.insert().values(mark=EVAL_MARK))
         plant_approval(fresh, fields)
         with loading(monkeypatch, root, engine_url(fresh)) as registry:
             assert NAME in registry.plugins
             assert plugins.unsigned_loaded() is True
+            assert plugins.signed_maker(NAME) is None
     finally:
         fresh.dispose()
 
 
 def test_the_same_process_then_refuses_real_books(engine, tmp_path, monkeypatch, other_database):
-    """After unsigned code ran on marked books, the same process refuses
-    unmarked books at the door and at the books check, with the pinned words."""
+    """After unsigned code ran in demo books, the same process refuses books
+    that were not made as demo books, a demo mark on them too, at the door and
+    at the books check, with the pinned words."""
     root, _folder, fields, _p, _s, _sig = plant_folder(tmp_path, monkeypatch, unsigned=True)
-    plant_approval(engine, fields)
-    fresh = _own_books(other_database)
+    fresh = _demo_books(other_database)
     try:
-        with loading(monkeypatch, root, engine_url(engine)) as registry:
+        plant_approval(fresh, fields)
+        with loading(monkeypatch, root, engine_url(fresh)) as registry:
             assert NAME in registry.plugins
             assert plugins.unsigned_loaded() is True
+            door._check_start(fresh)
             with pytest.raises(door.StartRefused) as start:
-                door._check_start(fresh)
+                door._check_start(engine)
             assert start.value.code == "unsigned_on_real_books"
             assert str(start.value) == PINNED
-            with fresh.connect() as conn:
+            with engine.connect() as conn:
                 with pytest.raises(BooksRefused) as books:
                     plugins.check_books(conn)
             assert str(books.value) == PINNED
@@ -128,14 +146,14 @@ def test_unsigned_code_that_then_fails_the_recheck_still_taints_the_process(
 
     root, _folder, fields, _p, _s, _sig = plant_folder(
         tmp_path, monkeypatch, unsigned=True, manifest_digest="0" * 64)
-    plant_approval(engine, fields)
-    fresh = _own_books(other_database)
+    fresh = _demo_books(other_database)
+    plant_approval(fresh, fields)
     bundled_eps = [ep for ep in real_entry_points(group=plugins.GROUP)
                    if ep.dist is not None and ep.dist.name
                    and canonicalize_name(ep.dist.name) in build_record().bundled]
     try:
         monkeypatch.setenv("ERPCLAW_APPROVED_APPS", str(root.resolve()))
-        monkeypatch.setenv("ERPCLAW_DATABASE_URL", engine_url(engine))
+        monkeypatch.setenv("ERPCLAW_DATABASE_URL", engine_url(fresh))
         monkeypatch.setattr(plugins, "REGISTRY", plugins.Registry())
         monkeypatch.setattr(plugins, "_loaded", False)
         monkeypatch.setattr(plugins, "entry_points", lambda group: list(bundled_eps))
@@ -146,15 +164,16 @@ def test_unsigned_code_that_then_fails_the_recheck_still_taints_the_process(
         monkeypatch.setattr(plugins, "_revoked_apps", {}, raising=False)
         monkeypatch.setattr(plugins, "_process_approvals", (), raising=False)
         monkeypatch.setattr(plugins, "_process_marked", False, raising=False)
+        monkeypatch.setattr(demo_books, "refuse_beside_real_books", lambda addresses: None)
         with pytest.raises(PluginRefused, match=NAME):
             plugins.load_plugins()
         assert NAME in sys.modules  # the unsigned code ran before the refusal
         assert plugins.unsigned_loaded() is True
         with pytest.raises(door.StartRefused) as start:
-            door._check_start(fresh)
+            door._check_start(engine)
         assert start.value.code == "unsigned_on_real_books"
         assert str(start.value) == PINNED
-        with fresh.connect() as conn:
+        with engine.connect() as conn:
             with pytest.raises(BooksRefused) as books:
                 plugins.check_books(conn)
         assert str(books.value) == PINNED

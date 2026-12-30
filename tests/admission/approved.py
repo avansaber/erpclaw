@@ -20,7 +20,7 @@ from pathlib import Path
 from packaging.utils import canonicalize_name
 from sqlalchemy.engine import make_url
 
-from erpclaw_core import app_signature, models as m, plugins
+from erpclaw_core import app_signature, demo_books, models as m, plugins
 from erpclaw_core.app_signature import signature_id
 from erpclaw_core.manifest import BuildRecord, build_record
 
@@ -43,10 +43,12 @@ def _cleanup_modules(folder: Path | None) -> None:
 
 
 @contextmanager
-def loading(monkeypatch, root: Path, url: str, *, store: bool = False):
+def loading(monkeypatch, root: Path, url: str, *, store: bool = False, neighbours: bool = False):
     """One fresh first load: the registry filled from the bundled entry points
     plus the approved folders this books address approves. Yields the registry;
-    the candidate's modules and every patch leave with the block."""
+    the candidate's modules and every patch leave with the block. The look at
+    the other databases of the server is off unless `neighbours` asks for it:
+    the test server may hold books of the person who runs the tests."""
     bundled = build_record().bundled
     bundled_eps = [ep for ep in real_entry_points(group=plugins.GROUP)
                    if ep.dist is not None and ep.dist.name
@@ -67,6 +69,8 @@ def loading(monkeypatch, root: Path, url: str, *, store: bool = False):
         mp.setattr(plugins, "_revoked_apps", {}, raising=False)
         mp.setattr(plugins, "_process_approvals", (), raising=False)
         mp.setattr(plugins, "_process_marked", False, raising=False)
+        if not neighbours:
+            mp.setattr(demo_books, "refuse_beside_real_books", lambda addresses: None)
         if store:
             record = build_record()
             mp.setattr("erpclaw_core.manifest._build_record",

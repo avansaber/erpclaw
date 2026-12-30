@@ -54,7 +54,7 @@ def _drop_everything(engine) -> None:
 
 
 def make_company(engine, name: str) -> None:
-    """A made-up company on a kit run's empty database, with the app under test switched on.
+    """A made-up company on a kit run's empty database, made as demo books, with the app under test switched on.
 
     New books record an app of another publisher switched off. A kit run stands for books whose owner
     switched it on, so that its cards can be played. A country pack stays off until its own setup.
@@ -63,7 +63,7 @@ def make_company(engine, name: str) -> None:
     from erpclaw_core.plugins import REGISTRY, enable_plugin
     from erpclaw_core.setup import create_company
 
-    create_company(engine, name)
+    create_company(engine, name, demo=True)
     with engine.begin() as conn:
         off = {n for n, status in conn.exec_driver_sql("SELECT name, status FROM plugin_install").all()
                if status == "disabled"}

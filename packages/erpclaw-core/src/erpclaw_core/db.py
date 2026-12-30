@@ -265,6 +265,52 @@ books_identity = Table(IDENTITY_TABLE, metadata,
                        info={"owner": "core", "runtime": READ})
 
 
+# Demo books are told by their identity, which never changes: a random version-4 UUID whose version digit, the
+# first character of its third group (index 14 of the text, xxxxxxxx-xxxx-Vxxx-xxxx-xxxxxxxxxxxx), is 8 in
+# place of 4. Every other way of writing an identity gives 4, so books that were not made as demo books never
+# carry it, and nobody can give it to them later.
+DEMO_ID_INDEX = 14
+DEMO_ID_DIGIT = "8"
+
+
+def new_books_id(*, demo: bool = False) -> str:
+    """A new identity for books: a random version-4 UUID, or for demo books the same with its version digit 8.
+    The one place an identity of demo books is made."""
+    books_id = str(uuid.uuid4())
+    if demo:
+        books_id = books_id[:DEMO_ID_INDEX] + DEMO_ID_DIGIT + books_id[DEMO_ID_INDEX + 1:]
+    return books_id
+
+
+def demo_identity(books_id) -> bool:
+    """Whether an identity was made for demo books."""
+    return isinstance(books_id, str) and len(books_id) == 36 and books_id[DEMO_ID_INDEX] == DEMO_ID_DIGIT
+
+
+def write_birth(conn, *, demo: bool = False) -> None:
+    """At the books' first init, on the caller's transaction: the engine's ownership mark, when the books carry
+    no mark, and the identity, when they have none. Demo books get the identity of demo books and the demo mark
+    with it, in the same transaction; books that already have an identity are left as they are."""
+    if not conn.execute(select(owner.c.mark)).first():
+        conn.execute(owner.insert().values(mark=OWNER_MARK))
+    if conn.execute(select(books_identity.c.books_id)).first():  # written once, at the books' first init
+        return
+    conn.execute(books_identity.insert().values(id=1, books_id=new_books_id(demo=demo)))
+    if demo and not conn.execute(select(owner.c.mark).where(owner.c.mark == DEMO_MARK)).first():
+        conn.execute(owner.insert().values(mark=DEMO_MARK))
+
+
+def demo_from_birth(conn) -> bool:
+    """Whether these books were made as demo books: they carry the demo mark and an identity made for demo
+    books. A mark added later does not make books demo books. No table, no row or another mark: False."""
+    found = inspect(conn)
+    if not found.has_table(OWNER_TABLE) or not found.has_table(IDENTITY_TABLE):
+        return False
+    if not conn.execute(select(owner.c.mark).where(owner.c.mark == DEMO_MARK)).first():
+        return False
+    return demo_identity(conn.execute(select(books_identity.c.books_id).where(books_identity.c.id == 1)).scalar())
+
+
 class ForeignBooks(RuntimeError):
     """The database holds tables but no ownership mark from this engine."""
 
@@ -348,7 +394,9 @@ def safe_url(url: str) -> str:
     return f"{u.drivername}://{u.host or ''}{':' + str(u.port) if u.port else ''}/{u.database or ''}"
 
 
-def create_all(engine: Engine) -> None:
+def create_all(engine: Engine, *, demo: bool = False) -> None:
+    """The books' schema, the ownership mark and the identity, each only if absent; with `demo`, new books are
+    made as demo books."""
     # import for side effects: every module registers its tables on `metadata`
     from . import models  # noqa: F401
     from .plugins import load_plugins
@@ -359,10 +407,7 @@ def create_all(engine: Engine) -> None:
     with engine.begin() as conn:
         dialect.advisory_lock(conn, SETUP_LOCK_KEY)  # one at a time; the file lock itself on SQLite
         upgrade(conn)  # core's tables; by migration on PostgreSQL, by the builder on SQLite
-        if not conn.execute(select(owner.c.mark)).first():
-            conn.execute(owner.insert().values(mark=OWNER_MARK))
-        if not conn.execute(select(books_identity.c.books_id)).first():  # written once, at the books' first init
-            conn.execute(books_identity.insert().values(id=1, books_id=str(uuid.uuid4())))
+        write_birth(conn, demo=demo)
 
 
 def books_id(conn) -> str:

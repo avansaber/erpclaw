@@ -102,6 +102,7 @@ def _preflight(conn: Connection) -> dict:
     write.
     """
     from . import admission, migrate
+    from .db import demo_from_birth
     from .manifest import PUBLISHER
     from .plugins import (REGISTRY, BooksRefused, _branch_ids, _install_columns, _remember_approvals,
                           _usable_approval, left_out_words, missing_app_message)
@@ -114,7 +115,7 @@ def _preflight(conn: Connection) -> dict:
     # These books' own approvals: remembered for the missing-plugin rule, and
     # matched below before any changed outside app is re-recorded.
     approvals = admission.read_approvals(conn)
-    marked = admission.books_marked(conn)
+    marked = demo_from_birth(conn)
     _remember_approvals(approvals, marked)
     for name in sorted(rows):
         p = REGISTRY.plugins.get(name)
@@ -258,7 +259,7 @@ def update(engine: Engine, runtime_role: str) -> dict:
             if (r["version"], r["manifest_digest"], r["artifact_digest"], r["after_core_revision"]) != now:
                 if p.manifest.publisher != PUBLISHER:
                     if plugins._usable_approval(
-                            p, admission.read_approvals(conn), admission.books_marked(conn)) is None:
+                            p, admission.read_approvals(conn), db_mod.demo_from_birth(conn)) is None:
                         raise plugins.BooksRefused(
                             f"The app {name} files changed, and these books hold no approval for the exact "
                             "files. Nothing was changed.")
