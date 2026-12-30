@@ -497,13 +497,53 @@ Then open `http://127.0.0.1:8201` in your browser. The page asks for a password,
 
 ## Back up and update
 
-**A backup** is a dump of the database, as the owner (the password comes from `~/.pgpass`). Make one at least once a week, and before each update:
+**A backup of PostgreSQL books is two things, and you need both.** The dump holds the rows of your books: the ledger, the customers, the invoices and the rest. It does **not** hold the stored files, for example a logo, an invoice or an order that was mailed (its PDF is kept), a receipt photo, a file attached to a document, a feedback file. They live in the `files` folder inside the folder the books server uses as its home. That is `~/erpclaw-books/files` when you start the books server as step 5 says. The dump holds only a record of each file. Books that hold a stored file do not start without their `files` folder: the server stops with "The files of these books are not in files/db-...". Books that hold no stored file need the dump alone.
+
+Make both at least once a week, and before each update. Make the dump first, then copy the folder, so that the copy has every file the dump names. A file is never changed once it is stored, so the copy can hold more than the dump, never less. The password for `pg_dump` comes from `~/.pgpass`. On a Mac, if your terminal does not find `pg_dump`, run the `export PATH=...` line of step 2 first. These lines are the same on Ubuntu and on a Mac:
 
 ```
-pg_dump -Fc -h localhost -U erpclaw_owner -d erpclaw -f "$HOME/erpclaw-backup-$(date +%Y-%m-%d).dump"
+BACKUP="$HOME/erpclaw-backup-$(date +%Y-%m-%d-%H%M%S)"
+mkdir -p "$BACKUP"
+pg_dump -Fc -h localhost -U erpclaw_owner -d erpclaw -f "$BACKUP/erpclaw.dump"
+cp -Rp "$HOME/erpclaw-books/files" "$BACKUP/files"
 ```
 
-To restore it, make a new empty database owned by `erpclaw_owner` (as in step 2, with another name) and run `pg_restore -h localhost -U erpclaw_owner -d <that database> <the dump>`. Keep your backups somewhere other than this machine, for example on a USB drive.
+If `cp` says "No such file or directory", your books hold no stored file yet, and the dump alone is the backup. Each run makes a new folder `erpclaw-backup-...`, with the day and the time in its name. Keep it whole, somewhere other than this machine, for example on a USB drive.
+
+**Put the books back under the same database name.** In this release, books that hold a stored file start only under the database name they had when their first file was stored (`erpclaw` in step 2). If you restore the dump into a database with another name, the server stops with "The files of these books are not in files/db-...", and copying the `files` folder there does not help: the server still says the files are not there; and if you rename the `db-...` folder inside it to match, it says "The books were renamed from ... to ...; rename the files folder to match, or rename the database back", and still does not start. There is no way yet to start them under another name, so do not restore such books under another name. The same name works on a new computer, and on this computer after you remove the old database. Put them back in this order. `BACKUP` is the backup folder of the lines above: in a new window, or on a new computer, set it first to where your backup is, for example `BACKUP="$HOME/erpclaw-backup-2026-12-30-091500"`.
+
+1. You need an empty database `erpclaw`, owned by `erpclaw_owner`, with the two roles. On a new computer, do steps 1 and 2 (the code, PostgreSQL, the two roles and the empty database, and the two files `~/.pgpass` and `~/.erpclaw-db`), and **skip step 3**: the dump holds the tables. On a computer that still has the database `erpclaw`, stop the books server, then remove the database and make a new empty one. **This removes the books that are in it now**, so do it only when you mean it:
+
+   ```
+   dropdb -h localhost -U erpclaw_owner erpclaw
+   ```
+
+   Then, on Ubuntu:
+
+   ```
+   sudo -u postgres createdb -O erpclaw_owner -T template0 erpclaw
+   ```
+
+   On macOS (Homebrew):
+
+   ```
+   createdb -O erpclaw_owner -T template0 erpclaw
+   ```
+
+2. Fill the empty database from the dump. Use the same PostgreSQL version as the one that made the dump, or a newer one. It prints nothing when it works:
+
+   ```
+   pg_restore -h localhost -U erpclaw_owner -d erpclaw "$BACKUP/erpclaw.dump"
+   ```
+
+3. Put the `files` folder back. If a `files` folder is already in `~/erpclaw-books`, move it away first (`mv ~/erpclaw-books/files ~/erpclaw-books/files-old`), because `cp` would otherwise put the copy inside it:
+
+   ```
+   mkdir -p "$HOME/erpclaw-books"
+   cp -Rp "$BACKUP/files" "$HOME/erpclaw-books/files"
+   ```
+
+4. Start the books server (step 5). Your invoices, and the stored files with them, are there. If you no longer have your books token, open a new window, run `cd erpclaw` and `set -a; . ~/.erpclaw-db; set +a`, then the command of step 4: it makes a new one.
 
 **An update** of ERPClaw, in the `erpclaw` folder (`cd erpclaw`):
 
