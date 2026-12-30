@@ -1,6 +1,7 @@
 """Stock seed/role words and truthful setup cards; no database or bootstrap."""
 from datetime import date
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
@@ -149,7 +150,9 @@ def preview(count, company="company-a", status="pending"):
                           conn=SetupRead(company, count, status), extra={})
     inp = core_contracts.SetUpCompany(name="Owner's Books", currency="USD", fiscal_year_start_month=1,
                                      date_order="MDY", time_zone="UTC")
-    return core_contracts.preview_set_up(ctx, inp), ctx
+    # These books were not made as demo books; the double holds no tables that could be inspected.
+    with mock.patch("erpclaw_core.db.demo_from_birth", return_value=False):
+        return core_contracts.preview_set_up(ctx, inp), ctx
 
 
 @pytest.mark.parametrize("company", ["old-pending", "fresh-pending", "owner-custom"])

@@ -81,8 +81,13 @@ def books_marked(engine) -> bool:
         return _marked(conn)
 
 
+def _demo_from_birth(engine) -> bool:
+    with db.read_only(engine) as conn:
+        return db.demo_from_birth(conn)
+
+
 def _check_start(engine) -> None:
-    if plugins.unsigned_loaded() and not books_marked(engine):
+    if plugins.unsigned_loaded() and not _demo_from_birth(engine):
         raise StartRefused(plugins.UNSIGNED_WORDS, code="unsigned_on_real_books")
     if os.environ.get("ERPCLAW_TODAY") and not books_marked(engine):
         raise StartRefused()

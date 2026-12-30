@@ -23,6 +23,8 @@ from . import admission, connector_keys, dialect
 from . import models as m
 from .common import Ctx, Refusal, audit, company_ctx, now
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract, state_token
+from .db import demo_from_birth
+from .manifest import PUBLISHER
 from .plugins import REGISTRY, _dependents, disable_plugin, enable_plugin, signed_maker
 
 OPEN_WORK_LOCK_CLASS = 0x4F50454E
@@ -186,6 +188,8 @@ def preview_switch_on(ctx: Ctx, inp: SwitchOnPlugin) -> Preview:
     maker = signed_maker(name)
     if maker is not None:
         sh.line("From", f"{maker} {p.version}, reviewed by AvanSaber")
+    elif p.manifest.publisher != PUBLISHER and demo_from_birth(ctx.conn):
+        sh.line("From", f"{p.manifest.publisher} {p.version}, not signed, not reviewed by AvanSaber")
     else:
         sh.line("From", f"{p.manifest.publisher} {p.version}")
     sh.line("Your books", "Nothing that is already there changes.")

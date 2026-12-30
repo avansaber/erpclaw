@@ -200,7 +200,7 @@ _loaded = False
 # Outside apps this process let in from approved folders: whether unsigned code ran, each verified
 # statement's maker, signature id and signing key, each revoked app skipped at load, and the approvals
 # and mark of the books the first load read (a new approval takes effect at the next start).
-UNSIGNED_WORDS = "This ERPClaw ran an app that is not signed, so it opens only books with the test or demo mark."
+UNSIGNED_WORDS = "This ERPClaw ran an app that is not signed, so it opens only demo books."
 _unsigned_loaded = False
 _makers: dict[str, str] = {}
 _verified_signatures: dict[str, str] = {}
@@ -1091,7 +1091,8 @@ def _verified_approved_folders(record: BuildRecord, bundled_names: frozenset[str
                                approvals: tuple, marked: bool, *, strict: bool = False) -> list[tuple]:
     """Each approved folder a load of these approvals imports, as (folder, approval, what its check
     proved). Data only: nothing is imported here. A folder that fails its check is left out and what
-    failed is kept; with `strict` it refuses instead."""
+    failed is kept; with `strict` it refuses instead. When one of them is not signed, the other
+    databases of the books' server are looked at first, and books there that are not demo books refuse."""
     from . import admission
 
     if not root.is_dir():
@@ -1152,6 +1153,13 @@ def _verified_approved_folders(record: BuildRecord, bundled_names: frozenset[str
         if pick is not None:
             _, version_dir, approval, verified = pick
             found.append((version_dir, approval, verified))
+    if any(not approval.signature_id for _folder, approval, _verified in found):
+        from . import demo_books
+
+        try:
+            demo_books.refuse_beside_real_books(admission.books_servers())
+        except demo_books.NeighbourRefused as exc:
+            raise PluginRefused(str(exc)) from None
     return found
 
 
@@ -1392,10 +1400,10 @@ def check_left_out(engine: Engine) -> None:
 
 def check_books(conn: Connection) -> None:
     """check_installed on an open connection; lifecycle changes run it first."""
-    from . import admission
+    from .db import demo_from_birth
     from .migrate import applied_revisions
 
-    if _unsigned_loaded and not admission.books_marked(conn):
+    if _unsigned_loaded and not demo_from_birth(conn):
         raise BooksRefused(UNSIGNED_WORDS)
     rows = _install_rows(conn)
     _refuse_left_out(conn, rows)

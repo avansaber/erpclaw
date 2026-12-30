@@ -160,11 +160,13 @@ class InspectedWheel:
 
 @dataclass(frozen=True)
 class AdmissionRecord:
+    """What the wheel check proved of a staged app. An app that is not signed has no statement and an empty
+    signature id; it is checked only for demo books."""
     distribution: str
     name: str
     version: str
     files_digest: str
-    statement: SigningStatement
+    statement: SigningStatement | None
     signature_id: str
 
 
@@ -643,8 +645,12 @@ def candidate_request(staging: Path, record: AdmissionRecord) -> dict:
     """What a child process needs to load a staged candidate beside the bundled and approved apps, as data.
 
     The folder must still match the signing record. `beside` names every approval the candidate is checked
-    against; `approved` names the folders the child imports."""
+    against; `approved` names the folders the child imports. A signed record names its manifest digest, which
+    the child must find. A record that is not signed names no digest: the child gives the digest it found
+    back with the card data."""
     if not isinstance(record, AdmissionRecord):
+        raise AdmissionRefused("The manifest check needs the signing record from the wheel check.")
+    if record.statement is None and record.signature_id:
         raise AdmissionRefused("The manifest check needs the signing record from the wheel check.")
     if files_digest(staging) != record.files_digest:
         raise AdmissionRefused("The staged app does not match the signing record.")
@@ -653,10 +659,15 @@ def candidate_request(staging: Path, record: AdmissionRecord) -> dict:
     if _publisher_claim(packages) == PUBLISHER:
         raise AdmissionRefused(f"app {record.name}: it claims our publisher {PUBLISHER!r}.")
     others, folders = _approved_beside(record)
+    if record.statement is None:
+        named = {"distribution": record.distribution, "name": record.name, "version": record.version,
+                 "files_digest": record.files_digest, "signed": False}
+    else:
+        named = {"distribution": record.distribution, "name": record.name, "version": record.version,
+                 "manifest_digest": record.statement.manifest_digest, "files_digest": record.files_digest}
     return {
         "staging": str(staging),
-        "record": {"distribution": record.distribution, "name": record.name, "version": record.version,
-                   "manifest_digest": record.statement.manifest_digest, "files_digest": record.files_digest},
+        "record": named,
         "approved": [{"folder": str(folder), "distribution": verified.distribution, "name": verified.name,
                       "version": verified.version, "manifest_digest": approval.manifest_digest,
                       "files_digest": verified.files_digest, "target": verified.target,
@@ -677,7 +688,8 @@ def check_manifest(staging: Path, record: AdmissionRecord, *, timeout: float = 6
     It writes no bytecode, so the staged folder stays as it was signed. A loader refusal raises with
     the loader's words; a child that reaches the time limit is killed and reaped, and the refusal
     names the limit. On success the plain card dict is returned and this process's registry and
-    imports are untouched.
+    imports are untouched. For a record that is not signed the card also holds `manifest_digest`, the
+    digest of the manifest the child loaded.
     """
     checked = candidate_request(staging, record)
     request = json.dumps(checked).encode()
@@ -710,6 +722,9 @@ def check_manifest(staging: Path, record: AdmissionRecord, *, timeout: float = 6
         raise AdmissionRefused(refusal)
     card = reply.get("card")
     if not isinstance(card, dict):
+        raise AdmissionRefused("The app check child exited without a valid reply.")
+    if record.statement is None and not (isinstance(card.get("manifest_digest"), str)
+                                         and _SHA256.fullmatch(card["manifest_digest"])):
         raise AdmissionRefused("The app check child exited without a valid reply.")
     card.pop("beside", None)  # what the candidate was checked beside is this process's to say
     if checked["beside"]:
@@ -830,18 +845,6 @@ def read_approvals(conn) -> tuple[Approval, ...]:
     return tuple(approval_from_row(dict(row)) for row in rows)
 
 
-def books_marked(conn) -> bool:
-    """Whether these books carry the test or demo mark."""
-    from sqlalchemy import inspect, select
-
-    from .db import DEMO_MARK, EVAL_MARK, owner
-
-    if not inspect(conn).has_table(owner.name):
-        return False
-    marks = set(conn.execute(select(owner.c.mark)).scalars())
-    return DEMO_MARK in marks or EVAL_MARK in marks
-
-
 def approval_matches(approval: Approval, *, distribution: str, name: str, version: str,
                      manifest_digest: str, files_digest_value: str) -> bool:
     """Whether one approval binds exactly these files of this app version."""
@@ -886,7 +889,7 @@ def approval_usable(approval: Approval, *, marked: bool, verified_signature_id: 
     (which proved its statement and that its key was not revoked then) and
     neither revocation list refuses it now; an approval row alone, naming a
     signature nobody verified, stands for nothing. An unsigned approval
-    stands only when load verified no signature and the books are marked."""
+    stands only when load verified no signature and the books were made as demo books (`marked`)."""
     if approval.signature_id:
         if verified_signature_id is None or approval.signature_id != verified_signature_id:
             return False
@@ -914,21 +917,40 @@ _books_override: tuple[tuple[Approval, ...], bool] | None = None
 _books_override_versions: dict[str, str] = {}
 
 
-def set_books_approvals(approvals: tuple[Approval, ...], marked: bool, versions: Mapping[str, str]) -> None:
+_books_override_server: tuple[str, str] | None = None
+
+
+def set_books_approvals(approvals: tuple[Approval, ...], marked: bool, versions: Mapping[str, str], *,
+                        server: tuple[str, str]) -> None:
     """Stand in for the process books' approvals and recorded versions: the restore's pre-import
-    check reads the backup's own rows, never the live books'."""
-    global _books_override, _books_override_versions
+    check reads the backup's own rows, never the live books'. `server` is the address of the server
+    the restored books go to and their database name there: the server whose other databases are
+    looked at before an unsigned app of the backup runs."""
+    global _books_override, _books_override_versions, _books_override_server
     _books_override = (approvals, marked)
     _books_override_versions = dict(versions)
+    _books_override_server = server
 
 
 def clear_books_approvals() -> None:
-    global _books_override
+    global _books_override, _books_override_server
     _books_override = None
+    _books_override_server = None
+
+
+def books_servers() -> list[tuple[str, str | None]]:
+    """The addresses whose servers are looked at before an unsigned app runs, each with its own database
+    name (None: the one the address opens; empty: none): while a restore stands in for the books, the
+    server of its target; else each books address of this process."""
+    from .demo_books import process_addresses
+
+    if _books_override is not None:
+        return [_books_override_server] if _books_override_server is not None else []
+    return process_addresses()
 
 
 def process_books_approvals() -> tuple[tuple[Approval, ...], bool]:
-    """This process's approvals and mark, read once at the first load with a
+    """This process's approvals and whether its books were made as demo books, read once at the first load with a
     plain read-only query against the books this process will open (the
     `ERPCLAW_DATABASE_URL` address). No address, no table or an unreadable
     books gives no approvals and no mark: no outside app loads."""
@@ -943,17 +965,18 @@ def process_books_approvals() -> tuple[tuple[Approval, ...], bool]:
 
 
 def _read_process_books() -> tuple[tuple[Approval, ...], bool]:
-    """The approvals and mark of the books `ERPCLAW_DATABASE_URL` names; raises when they cannot be read."""
+    """The approvals of the books `ERPCLAW_DATABASE_URL` names, and whether they were made as demo books; raises
+    when they cannot be read."""
     from sqlalchemy import create_engine, event
 
-    from .db import _postgres_begin, database_url, read_only
+    from .db import _postgres_begin, database_url, demo_from_birth, read_only
 
     url = os.environ.get("ERPCLAW_DATABASE_URL") or database_url()
     engine = create_engine(url, future=True, hide_parameters=True)
     try:
         event.listen(engine, "begin", _postgres_begin)
         with read_only(engine) as conn:
-            return read_approvals(conn), books_marked(conn)
+            return read_approvals(conn), demo_from_birth(conn)
     finally:
         engine.dispose()
 
@@ -1164,7 +1187,8 @@ def verify_approved(folder: Path, approval: Approval, *, marked: bool,
     revocations; the dependencies in its metadata must fit this engine; a
     bundled distribution, a bundled app name or our own publisher claimed
     from the folder refuses here, before the folder joins the import path.
-    An unsigned approval (empty signature id) runs only on marked books."""
+    An unsigned approval (empty signature id) runs only in demo books (`marked`: the books were made as demo
+    books)."""
     try:
         digest = files_digest(folder, exclude=_STATEMENT_FILES)
     except AdmissionRefused as exc:
@@ -1224,7 +1248,7 @@ def verify_approved(folder: Path, approval: Approval, *, marked: bool,
         if statement_path.exists() or signature_path.exists():
             raise _named(approval, "its approval is unsigned but its folder carries a signing statement.")
         if not marked:
-            raise _named(approval, "it is not signed, so it runs only on books with the test or demo mark.")
+            raise _named(approval, "it is not signed, so it runs only in demo books.")
     else:
         if not statement_path.is_file() or not signature_path.is_file():
             raise _named(approval, "its signing statement is missing from its folder.")

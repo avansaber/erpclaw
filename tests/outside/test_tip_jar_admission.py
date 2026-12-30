@@ -50,7 +50,7 @@ NAME = "tip_jar"
 VERSION = PROJECT["version"]
 MANIFEST_DIGEST = "bbe39bf1af650e462cec88629cb6af012b33c4fe7739e4d7954fcf91cd67693b"
 SIGNED_AT = "2026-12-14T00:00:00Z"
-PINNED = "This ERPClaw ran an app that is not signed, so it opens only books with the test or demo mark."
+PINNED = "This ERPClaw ran an app that is not signed, so it opens only demo books."
 _WHEELS = count()
 
 
@@ -383,26 +383,27 @@ def test_tampered_tip_jar_is_refused_before_import(tmp_path, monkeypatch):
 
 
 def test_unsigned_tip_jar_can_run_only_on_marked_books(engine, tmp_path, monkeypatch, other_database):
-    """The unsigned wheel check is data only; the load leaves it out on unmarked books
-    in this direct-download build and accepts marked ones, after which the
-    same process refuses unmarked books."""
+    """The unsigned wheel check is data only; the load leaves it out on books that were not
+    made as demo books, a demo mark on them too, in this direct-download build and accepts
+    books made as demo books, after which the same process refuses the others."""
     assert build_record().store_build is False
     root, _folder, fields, _p, _s, _sig, wheel = _plant(tmp_path, monkeypatch, unsigned=True)
     checked = admission.check_unsigned_wheel(wheel)
     assert (checked.name, checked.distribution) == (NAME, DISTRIBUTION)
-    fresh = _own_books(other_database)
+    fresh = make_engine(other_database)
+    create_own_books(fresh, demo=True)
     try:
-        plant_approval(fresh, fields)
-        with loading(monkeypatch, root, engine_url(fresh)) as registry:
+        plant_approval(engine, fields)
+        with loading(monkeypatch, root, engine_url(engine)) as registry:
             assert NAME not in registry.plugins and "sales" in registry.plugins
             assert plugins.unsigned_loaded() is False
         assert NAME not in sys.modules
-        plant_approval(engine, fields)
-        with loading(monkeypatch, root, engine_url(engine)) as registry:
+        plant_approval(fresh, fields)
+        with loading(monkeypatch, root, engine_url(fresh)) as registry:
             assert NAME in registry.plugins
             assert plugins.unsigned_loaded() is True
             with pytest.raises(door.StartRefused) as started:
-                door._check_start(fresh)
+                door._check_start(engine)
             assert started.value.code == "unsigned_on_real_books"
             assert str(started.value) == PINNED
     finally:

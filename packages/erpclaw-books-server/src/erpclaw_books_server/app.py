@@ -313,6 +313,38 @@ def build_app(engine, *, settings: Settings | None = None,
                     engine=engine, due_state=due_state)
 
 
+UNSIGNED_KEYS_WORDS = ("These demo books hold an app that is not signed, so this server takes no connector keys. "
+                       "Start it without --connector-keys-fd.")
+
+
+def _holds_unsigned_app() -> bool:
+    """Whether the books this process opens were made as demo books and hold an approval with no signature:
+    rows only, read before any app's code is imported. The Store build asks nothing of the books here: its
+    loader refuses every outside app before an import."""
+    from erpclaw_core.manifest import build_record
+
+    try:
+        if build_record().store_build:
+            return False
+    except Exception:  # noqa: BLE001 (an unreadable build record refuses at the load; the books are asked)
+        pass
+    approvals, demo = admission.process_books_approvals()
+    return demo and any(not approval.signature_id for approval in approvals)
+
+
+def demo_start_line(engine) -> str | None:
+    """The one line of a real start on books made as demo books: DEMO BOOKS, with the title and version of each
+    app that is not signed. None on any other books."""
+    with db.read_only(engine) as conn:
+        if not db.demo_from_birth(conn):
+            return None
+    unsigned = [f"{REGISTRY.plugins[name].title or name} {REGISTRY.plugins[name].version}"
+                for name in REGISTRY.order if plugins.verified_signature(name) == ""]
+    if not unsigned:
+        return "DEMO BOOKS."
+    return f"DEMO BOOKS. Unsigned app{'s' if len(unsigned) > 1 else ''}: {', '.join(unsigned)}."
+
+
 def prepare(*, for_start: bool = False, connector_keys_fd: int | None = None) -> BuiltApp:
     """Run the start checks in order, then build the server.
 
@@ -322,16 +354,22 @@ def prepare(*, for_start: bool = False, connector_keys_fd: int | None = None) ->
 
     For a real start with ``connector_keys_fd``, read the one connector-keys
     document from the descriptor right after the plugins load, close it, and
-    keep the keys in memory only. A check takes no connector keys.
+    keep the keys in memory only. A check takes no connector keys. Demo books that hold an app that is not
+    signed take no connector keys: that is told from the books' rows before the load, which runs the app's
+    code, and the descriptor is then never read.
     """
     if connector_keys_fd is not None and not for_start:
         raise StartupRefused("A check takes no connector keys.")
     resolved = settings_mod.load()
+    if connector_keys_fd is not None and _holds_unsigned_app():
+        raise StartupRefused(UNSIGNED_KEYS_WORDS)
     try:
         plugins.load_plugins()
     except Exception as exc:
         raise StartupRefused(one_line(exc)) from None
     if connector_keys_fd is not None:
+        if plugins.unsigned_loaded():  # an approval written after the look above
+            raise StartupRefused(UNSIGNED_KEYS_WORDS)
         try:
             connector_keys.install(connector_keys.read_keys_from_fd(connector_keys_fd))
         except connector_keys.KeysUnreadable as exc:
@@ -483,6 +521,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Open page: {built.settings.public_url}/waiting")
             print(f"Open token file: {settings_mod.open_token_file(built.settings.port)}")
+    demo_line = demo_start_line(built.engine)
+    if demo_line is not None:
+        print(demo_line)
     uvicorn.run(built.app, host=built.settings.host, port=built.settings.port, workers=1,
                 **stop_options(built.engine))
     return 0

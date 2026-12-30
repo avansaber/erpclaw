@@ -173,7 +173,18 @@ def _setup_plan(ctx: Ctx, inp: SetUpCompany) -> tuple[str, str, int, str, str, d
     first = fiscal_year_of(books_start, month)
     last = fiscal_year_of(today, month) + 1
     years = list(range(first, last + 1))
-    return inp.name, code, month, order, zone, books_start, years, country
+    return _demo_name(ctx, inp.name), code, month, order, zone, books_start, years, country
+
+
+DEMO_PREFIX = "DEMO: "
+
+
+def _demo_name(ctx: Ctx, name: str) -> str:
+    """The company name the books will hold. Books made as demo books put DEMO: before it, always: the owner's own
+    words are not looked at. Other books keep the name as it was sent."""
+    from .db import demo_from_birth
+
+    return DEMO_PREFIX + name if demo_from_birth(ctx.conn) else name
 
 
 def _year_text(start_month: int) -> str:
