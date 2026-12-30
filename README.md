@@ -177,7 +177,7 @@ ERPClaw 3.14 added these since 3.6.2. The full list is in the [changelog](CHANGE
 
 **Also.**
 
-- **Apps made outside ERPClaw.** A card can add one after checks, but this release lists no signing key, so no outside app can be added to real books. A developer can try an app of their own in demo books, with `erpclaw-demo-books`. The app is not signed and not reviewed there. An added app is not held in a sandbox: its code can read all that your computer user can read.
+- **Apps made outside ERPClaw.** A card can add one after checks, but this release lists no signing key, so no outside app can be added to real books. A developer can try an app of their own in demo books, with `erpclaw-demo-books`. The app is not signed and not reviewed there. An added app is not held in a sandbox: its code can read all that your computer user can read. To write one, read [Build an app](docs/developers/build-an-app.md).
 - **Bins.** Give an item a default bin for its receipts. Cancels, reversals and returns to a supplier use the bins the goods used (stock that went in or moved before 3.7 carries no bin). A pick list leaves quarantine bins out.
 - **Currencies and the US chart.** Currency names now follow ISO 4217, and no amount changes. A new company in the United States gets four more accounts: Owner's Capital, Owner's Draws, Interest Expense and Income Tax Expense.
 - **Fixed:** a purchase receipt with several serial numbers on one line saves; a cash account can pay a supplier and goods paid on the spot; approving an exchange rate you named no longer asks twice; and in the full-screen chat beside an editor, a photo or a PDF the editor names gets the chat's words, and your typed text still goes.

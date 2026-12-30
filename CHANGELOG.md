@@ -2,6 +2,12 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## Next release
+
+### Added
+
+- A guide for developers: how to build an app and try it in demo books.
+
 ## 3.16.0 (2026-12-30)
 
 ### Changed
