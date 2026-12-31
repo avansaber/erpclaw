@@ -1,5 +1,5 @@
 """Build monthly schedules and approve each dated voucher or its mirror."""
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from pydantic import Field
@@ -14,8 +14,8 @@ from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 from erpclaw_core.previews import show_budget_rows
 
-from ..schedule import (HAS_AMOUNT, disposed_refusal, history, history_text, label, lines_of,
-                        monthly_schedule)
+from ..schedule import (HAS_AMOUNT, disposed_refusal, history, history_text, label, line_label, lines_of,
+                        monthly_schedule, scheduled_day)
 from ..tables import asset, category, schedule_line as line
 from .asset import AssetNumber, find_asset, reversed_source
 from .category import APP, by_id, check_account, write
@@ -33,7 +33,8 @@ class Post(Selection):
 
 class Reverse(AssetNumber):
     month: str = Field(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$", description="Month of the posted line, YYYY-MM.")
-    reversal_date: date | None = Field(default=None, description="Date of the reversal. Defaults to today.")
+    reversal_date: date | None = Field(default=None, description=(
+        "Date of the reversal. Defaults to the day of the posted line when its period is open, else today."))
 
 
 def selected(ctx, number):
@@ -176,9 +177,13 @@ def preview_post(ctx, inp):
     for number in skipped:
         sh.line("Skipped", f"{number} was disposed of.")
     total = Decimal(0)
+    lines = {}
     for number, month, entries in batch:
         total += entries[0].debit
-        sh.line(label(number, month["date"]), f"{sh.amount(entries[0].debit)} {ctx.currency}")
+        rows = lines.setdefault(month["asset_id"], lines_of(ctx, month["asset_id"]))
+        stands = scheduled_day(rows, month)
+        moved = "" if stands == month["date"] else f", due on {month['date']}"
+        sh.line(label(number, stands), f"{sh.amount(entries[0].debit)} {ctx.currency}{moved}")
         for entry in entries:
             account = by_id(ctx, m.account, entry.account_id)
             side = "debit" if entry.debit else "credit"
@@ -222,47 +227,104 @@ def commit_post(ctx, inp, key):
                   amounts=sh.amounts)
 
 
+def period_status(ctx, day):
+    """open, locked or closed; None when the books have no period for that day."""
+    try:
+        return ledger.find_period(ctx, day)["status"]
+    except Refusal:
+        return None
+
+
+def shut_words(day, status):
+    if status is None:
+        return f"there is no accounting period for {day}"
+    return f"the period containing {day} is {status}"
+
+
 def reversal_plan(ctx, inp):
+    """The line to reverse, the day of the reversal and the day its replacement is due. With no date sent the
+    reversal takes the day of the line while its period is open, so both stay in its year; else today. When the
+    line's period is not open, or the reversal falls in another fiscal year than the line, the replacement takes the
+    day of the reversal, so that the reversal and the replacement fall in one year."""
     row = find_asset(ctx, inp.asset, registered=True)
     months = lines_of(ctx, row["id"])
-    month = next((r for r in months if r["status"] == "posted" and r["date"].isoformat()[:7] == inp.month), None)
+    month = next((r for r in months if r["status"] == "posted"
+                  and scheduled_day(months, r).isoformat()[:7] == inp.month), None)
     if month is None:
         raise Refusal(f"That line of asset {row['number']} is not posted.", "fa_line_not_posted")
-    when = inp.reversal_date or ctx.today
+    status = period_status(ctx, month["date"])
+    own = status == "open"
+    when = inp.reversal_date or (month["date"] if own else ctx.today)
     entries = ledger.check_reverse(ctx, month["posting_id"], when)
     period = ledger.open_period(ctx, when)
+    other_year = own and period["fiscal_year_id"] != ledger.find_period(ctx, month["date"])["fiscal_year_id"]
+    due = month["date"] if own and not other_year else when
+    if due != month["date"]:
+        held = {r["date"]: r for r in months if r["status"] in ("planned", "posted")}
+        if due in held:
+            words = (f"{row['number']} already has a depreciation line due on {due} "
+                     f"({line_label(row['number'], months, held[due])}). Give another reversal date")
+            day = due - timedelta(days=1)
+            while day >= month["date"] and day > due - timedelta(days=62):
+                if day not in held and period_status(ctx, day) == "open":
+                    words += f", such as {day}"
+                    break
+                day -= timedelta(days=1)
+            raise Refusal(words + ".", "fa_line_day_taken", field="reversal_date")
     reads = [(asset.name, row["id"]), (line.name, month["id"]), ("posting", month["posting_id"]),
              ("posting_chain_head", ctx.company_id), ("fiscal_period", period["id"]), *tag_reads(ctx, row)]
     reads.extend(("account", entry.account_id) for entry in entries)
-    return row, month, when, entries, reads
+    return dict(row=row, month=month, months=months, when=when, due=due, status=status, other_year=other_year,
+                entries=entries,
+                reads=reads)
 
 
 def preview_reverse(ctx, inp):
-    row, month, when, entries, _ = reversal_plan(ctx, inp)
+    plan = reversal_plan(ctx, inp)
+    row, month, when, due = plan["row"], plan["month"], plan["when"], plan["due"]
     sh = Shown(ctx.currency)
     sh.title("Reverse depreciation")
-    sh.line("Asset", label(row["number"], month["date"]))
+    sh.line("Asset", line_label(row["number"], plan["months"], month))
     sh.line("Reversal date", when.isoformat())
+    if inp.reversal_date is None:
+        iso = when.isoformat()
+        if plan["status"] == "open":
+            sh.filled("reversal_date", iso, "line_day",
+                      f"{iso}: you did not send reversal_date, so the reversal takes the day of the line it takes back.")
+        else:
+            sh.filled("reversal_date", iso, "today", f"{iso}: you did not send reversal_date, and "
+                      f"{shut_words(month['date'], plan['status'])}, so today is used.")
     sh.line("Amount", f"{sh.amount(month['amount'])} {ctx.currency}")
-    for entry in entries:
+    for entry in plan["entries"]:
         account = by_id(ctx, m.account, entry.account_id)
         side = "debit" if entry.debit else "credit"
         sh.book(f"{account['number']} {account['name']}: {side} {sh.amount(month['amount'])}")
-    sh.line("Schedule", f"A replacement line will be due on {month['date']}.")
-    return Preview(sh.card(), state_token(month["id"], when), needs=ApprovalNeeds(amount=Decimal(month["amount"])))
+    if due == month["date"]:
+        sh.line("Schedule", f"A replacement line will be due on {due}.")
+    else:
+        why = (f"the reversal date {when} is in another fiscal year than {month['date']}" if plan["other_year"]
+               else shut_words(month["date"], plan["status"]))
+        sh.line("Schedule", f"{why[0].upper()}{why[1:]}, so the replacement line will be due on {due}, the day of "
+                "the reversal: both fall in the same year.")
+    return Preview(sh.card(), state_token(month["id"], when, due),
+                   needs=ApprovalNeeds(amount=Decimal(month["amount"])))
 
 
 def commit_reverse(ctx, inp, key):
-    row, month, when, _, _ = reversal_plan(ctx, inp)
+    plan = reversal_plan(ctx, inp)
+    row, month, when, due = plan["row"], plan["month"], plan["when"], plan["due"]
     reversal = ledger.reverse(ctx, month["posting_id"], when)
     ctx.conn.execute(line.update().where(line.c.company_id == ctx.company_id, line.c.id == month["id"])
                      .values(status="reversed", reversal_posting_id=reversal.posting_id))
     ctx.conn.execute(line.insert().values(id=new_id(), company_id=ctx.company_id, asset_id=row["id"],
-                     line_no=month["line_no"], date=month["date"], amount=month["amount"], status="planned",
+                     line_no=month["line_no"], date=due, amount=month["amount"], status="planned",
                      replaces_id=month["id"]))
     sh = Shown(ctx.currency)
-    return Result(f"Reversed {label(row['number'], month['date'])} for {sh.amount(month['amount'], 'amount')} "
-                  f"{ctx.currency}.", {"asset": row["number"], "amount": month["amount"]}, amounts=sh.amounts)
+    text = (f"Reversed {line_label(row['number'], plan['months'], month)} for {sh.amount(month['amount'], 'amount')} "
+            f"{ctx.currency}.")
+    if due != month["date"]:
+        text += f" The replacement line is due on {due}."
+    return Result(text, {"asset": row["number"], "amount": month["amount"]}, amounts=sh.amounts)
 
 
 def list_depreciation(ctx, inp):
@@ -290,7 +352,7 @@ CONTRACTS = [
         find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="post_depreciation"),
         moves_money=True, policy_class="routine", amounts=("total",)),
     WriteContract("reverse_depreciation", APP, "write", "Reverse one posted month and plan its replacement.", Reverse,
-        preview=preview_reverse, commit=commit_reverse, read_set=lambda ctx, inp: reversal_plan(ctx, inp)[-1],
+        preview=preview_reverse, commit=commit_reverse, read_set=lambda ctx, inp: reversal_plan(ctx, inp)["reads"],
         find_by_operation_key=lambda ctx, key: committed_result(ctx, key, contract="reverse_depreciation"),
         moves_money=True, policy_class="ask", amounts=("amount",)),
     Contract("list_depreciation", APP, "read", "Show an asset's monthly depreciation or all asset book values.",

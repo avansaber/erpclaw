@@ -256,11 +256,11 @@ def preview_expense(ctx: Ctx, inp: RecordExpenseInput) -> Preview:
     if receipt is not None:
         numbers = _same_receipt(ctx, receipt["sha256"])
         if numbers:
-            sh.warning(f"The same receipt photo is already kept with {', '.join(numbers)}.")
+            sh.warning(f"The same receipt photo is already kept with {sh.listed(numbers)}.")
     elif not plan.read:
         unkept = _unkept_photos(ctx)
         if unkept:
-            sh.warning(f"You sent a photo that this card does not keep: {', '.join(unkept)}.")
+            sh.warning(f"You sent a photo that this card does not keep: {sh.listed(unkept)}.")
     parts: list = [plan.amount, plan.expense["id"], plan.paid_from["id"], plan.spent_on, plan.note or ""]
     parts += ["read" if plan.read else "said"]
     if receipt is not None:

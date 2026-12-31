@@ -232,7 +232,11 @@ def test_an_invoice_by_item_in_another_currency_warns_too(books):
     _deliver(eng, owner, number)
     fields = {"customer": ACME, "currency": "EUR", "rate": "1.10",
               "items": [{"item": "Steel Beam", "quantity": 1, "rate": "45.00"}]}
-    assert _warnings(_card(eng, owner, "create_invoice", fields)) == [_warning(number, "4 Steel Beam")]
+    assert _warnings(_card(eng, owner, "create_invoice", fields)) == [
+        _warning(number, "4 Steel Beam"),
+        "This invoice is in EUR and has goods. ERPClaw cannot yet give a credit note, a discount or a write-off "
+        "for an invoice in a foreign currency. You can cancel it only until the stock of one of its items moves "
+        "again. Check the lines before you click Yes, go ahead."]
 
 
 # ---------------------------------------------------------------- billing the order

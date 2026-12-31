@@ -13,6 +13,12 @@ from erpclaw_stock import service as stock
 from value_entries_books import (DAY, add_value, check_ok, ctx_of, make_books, receive,
                                  sell)
 
+
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on LATER: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", LATER.isoformat())
+
 LATER = date(2026, 11, 16)
 
 

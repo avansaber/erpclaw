@@ -428,13 +428,6 @@ def test_the_engine_refuses_to_start_when_the_marker_names_other_books(engine):
         files.check_root(engine)
 
 
-def test_the_engine_refuses_to_start_when_the_books_were_renamed_outside_restore(engine):
-    _put(engine)
-    _rewrite_marker(engine, database="old_books")
-    with pytest.raises(FilesRefused, match="renamed from old_books to"):
-        files.check_root(engine)
-
-
 @pytest.mark.parametrize("change", [{"format": 2}, {"extra": "x"}, {"books_id": 7}])
 def test_the_engine_refuses_a_marker_that_is_not_the_shape_it_writes(engine, change):
     _put(engine)

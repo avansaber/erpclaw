@@ -9,6 +9,12 @@ from erpclaw_core.db import create_all
 from erpclaw_core.setup import create_company
 
 
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on b.DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", b.DAY.isoformat())
+
+
 @pytest.fixture
 def books(engine, monkeypatch):
     engine = file_books(engine)

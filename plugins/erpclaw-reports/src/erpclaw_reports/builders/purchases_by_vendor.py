@@ -1,6 +1,8 @@
 """Spend per supplier in a period, ranked highest first, submitted bills only.
 
-An opening bill (brought in from earlier books) is no spend of the period: its posting has a line on the account of
+A bill counts on its own day. The cancel of a bill and a supplier credit count with a minus, each on its own day,
+so a period that holds a bill and its cancel counts neither, and a cancel in a later period lowers that period
+and leaves the bill's period as it was. An opening bill (brought in from earlier books) is no spend of the period: its posting has a line on the account of
 role `opening_clearing`, which a recorded bill never posts to, and it is left out."""
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ TITLE = "Purchases by vendor"
 ZERO = Decimal("0")
 
 SUPPLIER_BILL = "supplier_bill"
+# The kinds of posting that move spend: a bill adds, the cancel of a bill and a supplier credit take off.
+SPEND_TYPES = (SUPPLIER_BILL, SUPPLIER_BILL + ":reversal", "supplier_credit")
 OPENING_ROLE = "opening_clearing"
 
 
@@ -42,8 +46,8 @@ def build(ctx: Ctx, inp) -> Result:
                .where(opening_line.c.company_id == ctx.company_id,
                       opening_account.c.company_id == ctx.company_id,
                       opening_account.c.account_type == OPENING_ROLE))
-    bills = (select(le.c.party_id.label("supplier_id"), le.c.functional_credit.label("total"),
-                    m.party.c.name)
+    bills = (select(le.c.party_id.label("supplier_id"), le.c.functional_credit.label("credit"),
+                    le.c.functional_debit.label("debit"), m.party.c.name)
              .join(p, p.c.id == le.c.posting_id)
              .join(m.account, m.account.c.id == le.c.account_id)
              .join(m.party, m.party.c.id == le.c.party_id)
@@ -52,7 +56,7 @@ def build(ctx: Ctx, inp) -> Result:
                     m.account.c.company_id == ctx.company_id,
                     m.party.c.company_id == ctx.company_id,
                     m.account.c.account_type == "payable",
-                    p.c.voucher_type == SUPPLIER_BILL,
+                    p.c.voucher_type.in_(SPEND_TYPES),
                     p.c.id.not_in(opening),
                     p.c.posting_date >= period.start,
                     p.c.posting_date <= period.end))
@@ -63,7 +67,8 @@ def build(ctx: Ctx, inp) -> Result:
     billed: dict[str, Decimal] = {}
     for row in ctx.conn.execute(bills).all():
         names[row.supplier_id] = row.name
-        billed[row.supplier_id] = billed.get(row.supplier_id, ZERO) + row.total
+        billed[row.supplier_id] = (billed.get(row.supplier_id, ZERO)
+                                   + Decimal(row.credit or 0) - Decimal(row.debit or 0))
 
     ranked = sorted(
         ((names[sid], billed[sid]) for sid in names if billed.get(sid, ZERO) != 0),

@@ -93,11 +93,12 @@ def test_patch_comes_right_after_patch_17_and_the_readme_names_it():
 
 def test_only_patch_11_and_patch_18_touch_the_read_card():
     """The fix is a new patch on top: no other patch changes the card's files,
-    except the figures-once patch, which draws the same figures once."""
+    except the figures-once patch, which draws the same figures once, and the
+    one-theme patch, which changes the card's colours only."""
     touching = sorted(p.name for p in PATCHES.glob("*.patch")
                       if {RESULTS_TS, RESULTS_VIEW} & set(_patch_files(p)))
     assert touching == ["11-erpclaw-books-results.patch", PATCH.name,
-                        "32-erpclaw-books-figures-once.patch"], touching
+                        "32-erpclaw-books-figures-once.patch", "49-erpclaw-one-theme.patch"], touching
 
 
 @pytest.fixture(scope="module")

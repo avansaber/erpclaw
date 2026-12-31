@@ -71,6 +71,19 @@ def label(number, day):
     return f"{number} {day:%b %Y}"
 
 
+def scheduled_day(rows, row):
+    """The month end that a line stands for, from all the lines of its asset. A line that replaces a reversed one
+    stands for the same month, also when it is due on the day of that reversal because that month was not open."""
+    by_id = {r["id"]: r for r in rows}
+    while row["replaces_id"] in by_id:
+        row = by_id[row["replaces_id"]]
+    return row["date"]
+
+
+def line_label(number, rows, row):
+    return label(number, scheduled_day(rows, row))
+
+
 def active_disposal(ctx, asset_id):
     return ctx.conn.execute(select(disposal).where(disposal.c.company_id == ctx.company_id,
         disposal.c.asset_id == asset_id, disposal.c.status == "active")).mappings().first()
@@ -85,11 +98,12 @@ def disposed_refusal(ctx, row):
 def history(ctx, asset):
     book = Decimal(asset["cost"])
     rows = []
-    for row in lines_of(ctx, asset["id"]):
+    lines = lines_of(ctx, asset["id"])
+    for row in lines:
         data = {key: row[key] for key in ("id", "line_no", "amount", "status", "posting_id",
                                            "reversal_posting_id", "replaces_id", "frozen")}
         data.update(date=row["date"].isoformat(),
-                    label=label(asset["number"], row["date"]) if row["posting_id"] else None)
+                    label=line_label(asset["number"], lines, row) if row["posting_id"] else None)
         if row["status"] == "posted":
             book -= Decimal(row["amount"])
             data["book_value"] = canonical(book, ctx.currency)

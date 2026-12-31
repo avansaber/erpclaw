@@ -199,22 +199,63 @@ def read_marker(root: Path) -> dict | None:
     return doc
 
 
+def _other_names(books: str, database: str) -> list[str]:
+    """The names of other databases whose roots, under the files folder, hold the files of these books: a folder
+    that a person copied from a backup keeps the name of the database it was made for."""
+    base = files_dir()
+    names = []
+    for folder in sorted(base.glob("db-*")) if base.is_dir() else []:
+        try:
+            doc = read_marker(folder)
+        except FilesRefused:
+            continue
+        if doc and doc["books_id"] == books and doc["database"] != database:
+            names.append(folder.name)
+    return names
+
+
+def _is_live_folder_of(root: Path, database: str) -> bool:
+    """Whether `root` is, or is a link to, the folder that the database named in its marker uses: its files are not
+    a copy that this database may take over, they belong to that database as they stand."""
+    if root.is_symlink():
+        return True
+    return root.resolve() == (files_dir() / root_name(database)).resolve()
+
+
 def _marker_problem(root: Path, books: str, database: str, *, redact: bool = False) -> str | None:
-    """What is wrong with the root for the operator; names can be redacted for diagnostics."""
+    """What is wrong with the root for the operator; names can be redacted for diagnostics. A root that holds the
+    files of these books under an older database name (the folder of a restore under another name, copied to the
+    name of the new database) is taken over: its marker gets the new name, and nothing is wrong."""
     folder = "<key>" if redact else f"files/{root.name}"
     if not root.is_dir():
-        return (f"The files of these books are not in {folder}; restore them, or point the engine at the books "
-                "they belong to.")
+        found = _other_names(books, database)
+        if found and not redact:
+            return (f"The files of these books are not in {folder}, the folder for the database named {database}. "
+                    f"They are in files/{found[0]}. Copy that folder to {folder} (keep the copy of your backup "
+                    "where it is), then start the books again.")
+        return (f"The files of these books are not in {folder}"
+                + ("" if redact else f", the folder for the database named {database}")
+                + "; copy the db- folder from the files folder of your backup there, or point the engine at the books they "
+                "belong to.")
     doc = read_marker(root)
     if doc is None:
         return (f"The files of these books are not in {folder} (its marker is missing); restore them, or point the "
                 "engine at the books they belong to.")
     if doc["books_id"] != books:
-        return f"The files in {folder} belong to other books."
+        return (f"The files in {folder} belong to other books. Put the files folder of the backup of these books "
+                "there instead.")
+    if doc["database"] != database and _is_live_folder_of(root, doc["database"]):
+        return (f"The folder {folder} is also the files folder of the database named "
+                f"{'<key>' if redact else doc['database']}, so the two would share it. Each database needs its own "
+                "copy of the folder: make a copy, not a link, and put it at the name of this database.")
     if doc["database"] != database:
-        previous, current = ("<key>", "<key>") if redact else (doc["database"], database)
-        return (f"The books were renamed from {previous} to {current}; rename the files folder to match, "
-                "or rename the database back.")
+        try:
+            _write_durably(root / ROOT_MARKER, _marker(books, database))
+        except OSError as exc:
+            log.warning("files_marker_not_written: %s", type(exc).__name__)
+            return (f"The files in {folder} are these books' files, but their marker could not be changed to the "
+                    "name of this database; make the folder writable, then start the books again.")
+        log.info("files_root_taken_over: the marker of a root now names this database")
     return None
 
 

@@ -971,7 +971,7 @@ Know this before you start:
 - Books are demo books only when they are made as demo books. ERPClaw has no command that makes demo books from real books, or real books from demo books.
 - Never put real business data in them.
 - The name of the company in demo books starts with `DEMO: `. So the page header and each card that asks for your approval show that the books are demo books.
-- ERPClaw looks for real books on the same database server only. It does not see a second server or books in one file. It passes over a database whose name ends in `_test`, and a database that the login may not open.
+- ERPClaw looks for real books on the database server of each books address in the settings: the books, the migration and the owner address. It does not see books in one file. It passes over a database whose name ends in `_test`, and a database that the login may not open.
 - Demo books ask for no consent before they use a hosted model. What stands in them goes to its provider.
 - With an app that is not signed, the books server takes no keys of other services.
 - Demo books need PostgreSQL. They do not work with one SQLite file, and not in the Store build.
@@ -1207,9 +1207,11 @@ In a new window, first run the `export PATH` line of step 1, and the first two l
 | `could not start server`, and `Address already in use` in `~/erpclaw-demo/pg.log` | Another program uses port 5433. Use another port in all lines, in `~/.pgpass` and in `~/erpclaw-demo/env`. Change `port` in `~/erpclaw-demo/pg/postgresql.conf` too. |
 | On a Mac: `postmaster became multithreaded during startup` | Run `export LC_ALL=en_US.UTF-8`, then start the database server again. |
 | `The database ... on this database server holds books that are not demo books, or ERPClaw cannot look into it.` | The demo books are on a server that also holds other books, or a database that ERPClaw cannot read. Use the server of step 1. |
+| `The database ... on the database server that ERPCLAW_MIGRATION_URL points to holds books that are not demo books, or ERPClaw cannot look into it.` (or `ERPCLAW_OWNER_DATABASE_URL`) | That setting in this window still names the server of other books. Run `unset ERPCLAW_OWNER_DATABASE_URL` (or open a new window), then the first two lines of step 2. |
 | `ERPClaw v3 needs PostgreSQL`, or `ERPCLAW_APPROVED_APPS names no folder for the app.` | The settings of the trial are not loaded in this window. Run the first two lines of step 2. |
 | `These books were not made as demo books.` | The demo books are not made yet. Run step 2, with its line `erpclaw-demo-books create`. |
-| In the chat: `The books are not reachable yet; try again in a moment.` | The demo books server does not run, or the chat has the token of older demo books. Start both again, with the new token. |
+| In the chat: `The books are not reachable yet; try again in a moment.` | The demo books server does not run. Start it again (step 5). |
+| In the chat: `The books do not accept the token of this chat. ...` | The chat has the token of older demo books. Run the first line of step 5 again for a new token, and start the chat again with it (step 6). |
 | A page shows `{"error":"sign_in_needed"}` | You are not signed in under this name. Open the page with `localhost`, not `127.0.0.1`, and sign in from the chat. |
 | `This database is not empty.` | The demo books are there already. Go on with step 3. For empty books, start again, as above. |
 | `The migration file ... already ran in these books and is not the same any more.` | Put the change into a new migration, or start again. |

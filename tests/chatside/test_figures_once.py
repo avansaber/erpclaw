@@ -73,8 +73,9 @@ def test_the_readme_names_it_after_patch_26():
 def test_only_patches_11_18_and_32_touch_the_read_card():
     touching = sorted(p.name for p in PATCHES.glob("*.patch")
                       if {RESULTS_TS, RESULTS_VIEW} & set(_patch_files(p)))
+    # The one-theme patch changes the card's colours only.
     assert touching == ["11-erpclaw-books-results.patch", "18-erpclaw-books-list-rows.patch",
-                        PATCH.name], touching
+                        PATCH.name, "49-erpclaw-one-theme.patch"], touching
 
 
 @pytest.fixture(scope="module")

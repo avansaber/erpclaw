@@ -88,6 +88,11 @@ class Plan:
     def total(self) -> Decimal:
         return sum((abs(g.difference) for g in self.groups), ZERO)
 
+    @property
+    def net(self) -> Decimal:
+        """The net gain (above zero) or loss (below zero) of the run: what it credits the unrealised account."""
+        return sum((g.difference for g in self.groups), ZERO)
+
 
 def _periods(ctx: Ctx) -> list[dict]:
     fp = m.fiscal_period
@@ -189,10 +194,26 @@ def balances(ctx: Ctx, as_of: dt.date) -> dict[tuple[str, str, str], tuple[Decim
     return groups
 
 
+# The core's rule for an exchange rate that a person names (the card asks, counts at the stored rate of that day
+# too, and warns when the two are far apart) reads the rates a preview took under the first key of the context; the
+# core marks the preview it makes again at the stored rates with the second.
+NAMED_RATES, AT_STORED_RATES = "named_rates", "named_rates_stored"
+
+
+def _take_named_rate(ctx: Ctx, code: str, as_of: dt.date, named: str) -> str:
+    """A closing rate the person named, noted for the core's rule; in the preview the core makes again at the
+    stored rates, the rate stored for that day (none stored refuses there, as a revaluation with no rate does)."""
+    rate = named
+    if ctx.extra.get(AT_STORED_RATES):
+        rate = lookup_rate_fn(ctx, LookupRateIn(currency=code, date=as_of))["rate"]
+    ctx.extra.setdefault(NAMED_RATES, []).append({"currency": code, "rate": rate})
+    return rate
+
+
 def _closing_rate(ctx: Ctx, inp: RevalueOpenBalances, code: str, as_of: dt.date) -> tuple[str, str | None]:
     sent = [r for r in inp.rates if r.currency == code]
     if sent:
-        return _normalize_rate(sent[-1].rate), None
+        return _take_named_rate(ctx, code, as_of, _normalize_rate(sent[-1].rate)), None
     try:
         found = lookup_rate_fn(ctx, LookupRateIn(currency=code, date=as_of))
     except Refusal as exc:
@@ -343,12 +364,22 @@ def commit(ctx: Ctx, inp: RevalueOpenBalances, key: str) -> Result:
     audit(ctx, NAME, RUN_TYPE, posted.posting_id,
           detail={"number": number, "as_of": p.as_of.isoformat(), "groups": len(p.groups)})
     sh = Shown(ctx.currency)
-    shown = f"{sh.amount(p.total, 'total', number)} {ctx.currency}"
+    # gains and losses are not one kind: the answer says what they come to together
+    if p.net > 0:
+        shown = f"{sh.amount(p.net, 'net_gain', number)} {ctx.currency}"
+        result = f"a net gain of {shown}"
+    elif p.net < 0:
+        shown = f"{sh.amount(-p.net, 'net_loss', number)} {ctx.currency}"
+        result = f"a net loss of {shown}"
+    else:
+        shown = f"{sh.amount(p.net, 'net_gain', number)} {ctx.currency}"
+        result = f"gains and losses that come to {shown}"
     count = f"{len(p.groups)} balance" if len(p.groups) == 1 else f"{len(p.groups)} balances"
-    text = (f"Revalued {count} as of {display_day(p.as_of)} ({number}), {shown} in all, reversed on "
+    text = (f"Revalued {count} as of {display_day(p.as_of)} ({number}), {result}, reversed on "
             f"{display_day(p.reversal_date)}. The books are locked through {display_day(p.as_of)}.")
     return Result(text, {"number": number, "as_of": p.as_of.isoformat(),
-                         "reversal_date": p.reversal_date.isoformat(), "total": format(p.total, "f")},
+                         "reversal_date": p.reversal_date.isoformat(), "total": format(p.total, "f"),
+                         "net_gain": format(p.net, "f")},
                   [shown], sh.amounts)
 
 
@@ -362,4 +393,4 @@ CONTRACT = WriteContract(
     "post the difference to unrealized exchange gain or loss, reverse it the next day, and lock the books "
     "through that day.",
     RevalueOpenBalances, preview=preview, commit=commit, read_set=read_set, find_by_operation_key=find_by_key,
-    moves_money=True, policy_class="ask", amounts=("total",))
+    moves_money=True, policy_class="ask", amounts=("total", "net_gain", "net_loss"))

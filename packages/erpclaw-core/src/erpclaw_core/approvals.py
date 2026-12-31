@@ -35,7 +35,7 @@ rest.
 """
 from __future__ import annotations
 
-from . import approval_needs, approval_scope, credentials, policy, repeat_note
+from . import approval_needs, approval_scope, credentials, named_rate, policy, repeat_note
 
 import hashlib
 import hmac
@@ -55,8 +55,8 @@ from sqlalchemy.engine import Connection, Engine
 from . import dialect, dimensions, ledger, models as m, plugin_switch
 from . import principals as pr
 from .common import CellRefusal, Ctx, Refusal, audit, company_ctx, new_id, now
-from .contracts import (POLICY_CLASSES, Contract, Result, amount_dicts, check_amount_names, check_card_amounts,
-                        no_date_sentence, planned_capability, planned_reply)
+from .contracts import (POLICY_CLASSES, POLICY_ROUTINE, Contract, Result, amount_dicts, check_amount_names,
+                        check_card_amounts, no_date_sentence, planned_capability, planned_reply)
 from .db import metadata, read_only
 from .ledger import _for_share, _for_update
 from .plugin_text import say
@@ -130,6 +130,8 @@ class Outcome:
     digest: str | None = None
     data: dict = field(default_factory=dict)
     amounts: list[dict] = field(default_factory=list)  # a committed result's amounts, as they cross
+    # the numbers of the postings this commit made, set only by the commit itself; None when the outcome is read back
+    posted_seqs: tuple[int, ...] | None = None
 
 
 def _aware(dt: datetime) -> datetime:
@@ -302,6 +304,7 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     change that posted for them in the last 30 minutes is noted as a warning, inside the digest. When the preview
     states what its approver needs, the card keeps it under `needs`, inside the digest."""
     ctx.extra.pop(READ_AS, None)  # a note of an earlier lookup is never this card's
+    ctx.extra.pop(named_rate.KEY, None)  # nor a rate an earlier preview took
     preview = contract.preview(ctx, inp)
     notes = ctx.extra.pop(READ_AS, [])
     card = preview.card.as_dict()
@@ -324,6 +327,11 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     if date_source is not None:  # at the end: no money index moves, and the line carries none
         card["date_source"] = date_source
         card["lines"].append(_date_source_line(date_source, no_date_sentence(contract)))
+    needs = getattr(preview, "needs", None)
+    stated = None if approval_needs.is_empty(needs) else approval_needs.to_card(needs, ctx.currency)
+    # a rate the person named: the card asks, warns when it is far from the stored rate, and its amount for a rule
+    # is the higher of the two. Before the repeat note, which the approval adds back last.
+    stated, rate_class = named_rate.apply(ctx, contract, inp, card, stated)
     if principal_id is not None:
         try:
             note = repeat_note.repeat_warning(ctx, principal_id=principal_id,
@@ -338,9 +346,7 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
     if not takes_no_date(ctx, inp):
         card["business_date"] = ctx.today.isoformat()
         card["time_zone"] = ctx.extra.get("time_zone")
-    needs = getattr(preview, "needs", None)
-    if not approval_needs.is_empty(needs):
-        stated = approval_needs.to_card(needs, ctx.currency)
+    if stated is not None:
         preparer_id = ctx.extra.get("preparer_id")
         if preparer_id is not None and stated is not None and "amount" in stated and "approvers" not in stated:
             filled = approval_needs.ask_slot(ctx, contract.name, stated["amount"], ctx.currency, preparer_id)
@@ -350,9 +356,11 @@ def _preview(ctx, contract: Contract, inp, date_source: dict | None = None, *,
         if stated is not None:
             card[approval_needs.CARD_KEY] = stated
     own_class = getattr(preview, "policy_class", None)
+    if own_class is not None and own_class not in POLICY_CLASSES:
+        raise RuntimeError(f"the preview of {contract.name} names policy class {own_class!r}")
+    if rate_class is not None and own_class in (None, POLICY_ROUTINE):
+        own_class = rate_class
     if own_class is not None:  # beside `needs`, inside the digest: a field made this card ask
-        if own_class not in POLICY_CLASSES:
-            raise RuntimeError(f"the preview of {contract.name} names policy class {own_class!r}")
         card["policy_class"] = own_class
     # the validity line last: a card that waits for another person names its waiting life. At approval the stored
     # card's own mark decides (`card_parked`), so the recomputed card says what the shown card said.
@@ -440,19 +448,27 @@ def _end(conn: Connection, approval_id: str, status: str, decision: str, unclaim
 
 
 def end_waiting_consent_cards(conn: Connection, company_id: str, route: dict, text: str, *,
-                              same_digest: bool = False) -> None:
+                              same_digest: bool = False, older: bool = False) -> None:
     """End the waiting grants for this connection while a withdrawal, or a Yes on another grant, holds the consent
     lock. A withdrawal ends every grant of the connection, whatever its words: a Yes on one must not make the
-    consent live again. A Yes (`same_digest`) ends only the grants of its own route digest, the ones its consent
-    covers: they are not needed any more."""
+    consent live again. A Yes (`same_digest`) ends the grants of its own route digest, the ones its consent
+    covers: they are not needed any more. With `older` it also ends the grants of the connection whose words are
+    older than its own, with the words of an older card: they can never be approved."""
+    from .hosted_consent import older_words_refusal, words_older
+
     a = m.approval
-    keys = ("profile_name", "provider", "model_id", "endpoint_host") + (("route_digest",) if same_digest else ())
+    keys = ("profile_name", "provider", "model_id", "endpoint_host")
     rows = conn.execute(select(a.c.id, a.c.args_json).where(
         a.c.company_id == company_id, a.c.contract == "consent_hosted_model", a.c.status == "pending"))
     for approval_id, args_json in rows:
         args = json.loads(args_json)
-        if all(args.get(key) == route[key] for key in keys):
+        if not all(args.get(key) == route[key] for key in keys):
+            continue
+        if not same_digest or args.get("route_digest") == route["route_digest"]:
             _end(conn, approval_id, "superseded", _decision("superseded", text))
+        elif older and words_older(args.get("wording_version"), route["wording_version"]):
+            refusal = older_words_refusal()
+            _end(conn, approval_id, "superseded", _decision("superseded", refusal.message, refusal))
 
 
 def _card_rights(action: str, usual: str) -> tuple[str, ...]:
@@ -918,10 +934,12 @@ def _ended(approval_id: str, r: Refusal) -> Outcome:
                    data=_screened_refusal_data(refusal_data(r)))
 
 
-def _end_before_claim(engine: Engine, a, r: Refusal, seen: dict, ownership_check) -> Outcome:
-    """End a pending card refused before its claim (its operation switched off as planned): a conditional update;
-    if it loses, the card was claimed meanwhile, and its current outcome is returned."""
-    ended = _ended(a["id"], r)
+def _end_before_claim(engine: Engine, a, r: Refusal, seen: dict, ownership_check, as_is: bool = False) -> Outcome:
+    """End a pending card refused before its claim (its operation switched off as planned, or, `as_is`, with the
+    refusal's own words: a consent card of older words): a conditional update; if it loses, the card was claimed
+    meanwhile, and its current outcome is returned."""
+    ended = Outcome("superseded", r.message, a["id"], data=_screened_refusal_data(refusal_data(r))) if as_is \
+        else _ended(a["id"], r)
     with engine.begin() as conn:
         done = _end(conn, a["id"], "superseded", _decision("superseded", ended.text, r))
     if done:
@@ -994,6 +1012,11 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
     status = _touch(engine, a)
     if status != "pending":
         return Outcome(status, _gone(status, a, f"That card is {status} and cannot be approved."), approval_id)
+    if a["contract"] == "consent_hosted_model":
+        from .hosted_consent import older_words_refusal, words_are_current
+
+        if not words_are_current(json.loads(a["args_json"])):  # never the live consent, and it ends here
+            return _end_before_claim(engine, a, older_words_refusal(), seen, ownership_check, as_is=True)
     contract = REGISTRY.contracts[a["contract"]]
     try:
         _write_contract(contract)  # a card made before its operation was switched off does not commit
@@ -1187,7 +1210,7 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
 
                 commit_consent(conn, approval_id, a["company_id"], args["route_digest"])
                 end_waiting_consent_cards(conn, a["company_id"], args, CONSENT_TEXT["given_elsewhere"],
-                                          same_digest=True)
+                                          same_digest=True, older=True)
             elif contract.name == "withdraw_hosted_consent" and outcome == "committed":
                 from .consent_withdrawal import finish_withdrawal
 
@@ -1226,7 +1249,7 @@ def approve(engine: Engine, approval_id: str, digest_sent: str | None, principal
                        data={k: stored[k] for k in ("code", "options", "data", "capability") if k in stored})
     getattr(engine, "_erpclaw_decision_emit", lambda *args: None)(a["conversation_id"], approval_id, "consumed")
     return Outcome("committed", result.text, approval_id, operation_key=key, figures=result.figures, data=result.data,
-                   amounts=stored["amounts"])
+                   amounts=stored["amounts"], posted_seqs=tuple(ctx.extra.get("posted_seqs", ())))
 
 
 def _now_outcome(engine: Engine, approval_id: str, seen: dict, ownership_check, business_date=None) -> Outcome:

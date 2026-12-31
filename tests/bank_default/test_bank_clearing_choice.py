@@ -62,5 +62,5 @@ def test_the_clearing_choice_posts_there_and_a_refund_still_asks_among_the_bank_
         "1175": "150.00"}
     # 60.00 of the payment is credit the customer holds: its refund asks among the bank accounts only
     refused = _ask(engine, owner, "refund_customer", {"customer": CUSTOMER, "amount": "60.00"})
-    assert refused["text"] == "Which account did the money go into: 1100 Bank, 1110 Checking?"
+    assert refused["text"] == "Which account did the money come from: 1100 Bank, 1110 Checking?"
     assert [c["label"] for c in refused["choices"]] == ["1100 Bank", "1110 Checking"]

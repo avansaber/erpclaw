@@ -255,7 +255,7 @@ def test_unknown_bank_account_matches_the_payment_text(books, monkeypatch):
     assert refused["text"] == payment["text"]
 
 
-def test_several_unnamed_bank_accounts_match_the_payment_question(books, monkeypatch):
+def test_several_unnamed_bank_accounts_ask_where_the_refund_came_from(books, monkeypatch):
     eng, owner = books
     _invoice_180_paid_270(eng, owner, monkeypatch)
     _add_bank(eng, "1110", "Savings")
@@ -266,7 +266,9 @@ def test_several_unnamed_bank_accounts_match_the_payment_question(books, monkeyp
     payment = _refuse(eng, owner, "record_payment",
                       {"customer": "Bright Dental", "amount": "10.00"})
     assert payment["code"] == "account_ambiguous"
-    assert refused["text"] == payment["text"]
+    assert refused["text"] == "Which account did the money come from: 1100 Bank, 1110 Savings?"
+    assert payment["text"] == "Which account did the money go into: 1100 Bank, 1110 Savings?"
+    assert refused["choices"] == payment["choices"]
     # a named bank account is used
     card, posted = _play(eng, owner, "refund_customer",
                          {"customer": "Bright Dental", "amount": "10.00", "account": "Savings"},

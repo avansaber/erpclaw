@@ -131,7 +131,8 @@ def test_bill_over_band_waits_for_named_approver(engine):
                      {"document": "record_bill", "from_amount": "1000", "approver": "Lisa"})
     assert set_card["title"] == "Set an approval rule"
     assert _rows(set_card) == [["Document", "record_bill"], ["From", "1,000.00 USD"],
-                                             ["Approver", "Lisa"], ["Applies to", "Everyone"]]
+                                             ["Approver", "Lisa"], ["Applies to", "Everyone"],
+                                         ["Holds for", "supplier bills, also from drafts and the move-in"]]
     assert set_card["books"] == [{"text": "Nothing is posted.", "amount": None}]
     _posted(engine, owner, set_card)
 
@@ -343,7 +344,8 @@ def test_remove_and_list_rules(engine):
                  {"document": "record_bill", "from_amount": "1000", "applies_to": "Sam"})
     assert card["title"] == "Remove an approval rule"
     assert _rows(card) == [["Document", "record_bill"], ["From", "1,000.00 USD"],
-                                         ["Approver", "Priya"], ["Applies to", "Sam"]]
+                                         ["Approver", "Priya"], ["Applies to", "Sam"],
+                                         ["Holds for", "supplier bills, also from drafts and the move-in"]]
     done = _posted(engine, owner, card)
     assert done["text"] == "Removed the approval rule: record_bill from 1,000.00 USD: Priya, for Sam."
     left = _rules(engine, sam, document="record_bill")

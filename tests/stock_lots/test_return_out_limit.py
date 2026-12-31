@@ -20,6 +20,12 @@ from erpclaw_stock import tables as t
 from lot_support import DAY, check_ok, ctx_of, make_books, receive_lot, sell, setup_schema
 
 
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
+
+
 def _books(engine, method):
     setup_schema(engine)
     books = make_books(engine, method=method)

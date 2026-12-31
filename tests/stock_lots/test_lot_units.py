@@ -14,6 +14,12 @@ from erpclaw_stock import service as stock
 from lot_support import DAY, check_ok, make_books, receive_lot, setup_schema
 
 
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
+
+
 def _add_units(engine, books):
     with engine.begin() as conn:
         conn.execute(text(

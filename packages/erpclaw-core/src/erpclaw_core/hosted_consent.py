@@ -35,6 +35,7 @@ TEXT = {
     "given_elsewhere": ("This model was approved on another card, so this card is not needed any more. "
                         "Nothing was saved with it."),
     "private": "If you decline, the assistant cannot use this model with your books.",
+    "older_words": "The words of this consent changed. Ask again, and a new card comes.",
     "unknown_retention": ("These books do not know how long the provider keeps what is sent. "
                           "Look in the provider's own terms."),
 }
@@ -134,6 +135,30 @@ PARAGRAPH = ("To answer you, {model} from {provider} reads the parts of your boo
 #: the key check reads every row. Version 11 says in plain words that the books do not know how long the provider
 #: keeps what is sent, and points to the provider's own terms.
 WORDING_VERSION = "11"
+
+
+def words_are_current(args: dict) -> bool:
+    """Whether a consent card carries the words of now. A card of other words never becomes the live consent: its
+    route digest names words that no request carries, and its Yes would withdraw the consent of the words now."""
+    return args.get("wording_version") == WORDING_VERSION
+
+
+def older_words_refusal():
+    """The end of a consent card whose words are not the words of now, at its Yes or at a Yes on a newer card. Its
+    code is not `superseded`, so the card shows these words and not the line of a card that a newer one replaced."""
+    from .common import Refusal
+
+    return Refusal(TEXT["older_words"], "consent_unavailable")
+
+
+def words_older(version: object, than: object) -> bool:
+    """Whether a card's wording version is older than another one: a lower number, or not a number at all."""
+    if version == than:
+        return False
+    try:
+        return int(str(version)) < int(str(than))
+    except ValueError:
+        return True
 
 #: Display names for the consent paragraph, keyed by the ids the route
 #: carries (rule 6: never the owner's words). Providers map to their company

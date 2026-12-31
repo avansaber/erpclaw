@@ -56,6 +56,44 @@ FORWARDED_HEADERS = frozenset({b"forwarded", b"x-forwarded-for",
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
+def _is_event_stream(headers) -> bool:
+    return any(name.lower() == b"content-type" and value.split(b";")[0].strip().lower() == b"text/event-stream"
+               for name, value in headers or ())
+
+
+def ends_event_streams(app):
+    """The ASGI program `app`, whose event streams end with their last empty part also when the server stops.
+
+    An open event stream of the tool server (a chat page that stays open) ends when the server stops: its library
+    then returns without that last part, and the web server would print an error for each such stream. Here the
+    stream gets its end before the server goes on to stop. Only while the server stops: the stop of the web server
+    sets the flag of the stream library (`AppStatus.should_exit`) that ends the streams. An event stream left open
+    with no stop, any other response that is left open, and any error that the program raises, stay as they are,
+    so a real error is still printed."""
+    from sse_starlette.sse import AppStatus
+
+    async def wrapped(scope, receive, send):
+        if scope["type"] != "http":
+            await app(scope, receive, send)
+            return
+        stream = {"event_stream": False, "open": False}
+
+        async def watched(message):
+            if message["type"] == "http.response.start":
+                stream["event_stream"] = _is_event_stream(message.get("headers"))
+                stream["open"] = True
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                stream["open"] = False
+            await send(message)
+
+        await app(scope, receive, watched)
+        if stream["event_stream"] and stream["open"] and AppStatus.should_exit:
+            stream["open"] = False
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    return wrapped
+
+
 def host_is_loopback(value: str) -> bool:
     """Whether one Host header value names a loopback address (127.0.0.1,
     ::1 or localhost), with any port or none.
@@ -306,7 +344,7 @@ def build_app(engine, *, settings: Settings | None = None,
                             *page.documents_routes(engine, resolved),
                             *policy.policy_routes(engine, resolved),
                             Route("/health", health, methods=["GET"]),
-                            Mount("/", app=mcp_transport)],
+                            Mount("/", app=ends_event_streams(mcp_transport))],
                     middleware=[Middleware(LoopbackHostOnly)] if resolved.open_page else [],
                     lifespan=lifespan)
     return BuiltApp(app=app, mcp_server=mcp_server, store=store, settings=resolved,

@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.16.0 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.16.1 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -92,6 +92,8 @@ ERPClaw works with models that opencode supports with tool calling. With your bo
 
 ERPClaw 3.16, which this guide installs, lets a developer try an app of their own in the chat, in demo books. `erpclaw-demo-books create` makes demo books in an empty PostgreSQL database, and `erpclaw-demo-books add WHEEL` adds the app there, switched off. The app is not signed and not reviewed, and the card that switches it on says so. The test or demo mark alone no longer lets an app that is not signed run. It runs only in books made as demo books, and not while another database on the same PostgreSQL server holds books that are not demo books; the [changelog](CHANGELOG.md) names the databases that are passed over.
 
+Its patch 3.16.1 is a release of repairs. A stock movement can no longer be dated after today. The backup part of this guide now says that the dump holds no stored files and how to copy them, and books restored under another database name start once their files folder is copied. An approval rule holds every way that ERPClaw's own apps make its kind of document, and an entry at an exchange rate that you name always asks for a Yes. It also repairs the dark theme of the chat page, the Purchases by vendor report and a refund whose payment was undone. The full list is in the [changelog](CHANGELOG.md).
+
 ## New in 3.15
 
 ERPClaw 3.15 added these since 3.14.8. Its last release, 3.15.4, lets an older conversation go on after a restart of the chat server, gives a delivery and a sales return with no unit the warning about cases when the count could be whole cases, and shows the chat server's answer in the conversation when the chat page does not know the model of your settings. 3.15.3 lets a sale line name the unit of its count and price, warns when a line looks like cases, says "Everything matches" about a move only when the list of all balances was compared, and no longer stops a chat because the sealed text of a model's reasoning looks like a key. The full list is in the [changelog](CHANGELOG.md).
@@ -122,12 +124,13 @@ ERPClaw 3.15 added these since 3.14.8. Its last release, 3.15.4, lets an older c
 - A deposit can be given back, and a credit note can take back a line with no item, such as postage.
 - A shop refund of an order with shipping posts.
 - A name with a few letters wrong no longer posts to another customer, supplier or item without a word.
-- The cash basis no longer refuses books that hold a pay run, and an entry that paid a pay run can be undone.
+- The cash basis counts wages when they are paid, in books that hold a pay run, and an entry that paid a pay run can be undone. It still refuses where it cannot tell what a payment on a wage account paid: it names the entry, its day and the open part. Say on the link card what the entry paid, then ask for the report again.
 - Money paid on old invoices and old bills no longer stays out of the cash report when your earlier books were on the cash basis.
 - An old invoice from the move that you cancel no longer keeps its old number, so the right one can have it.
 
 **Limits that stay**, each with its way out.
 
+- An invoice in a foreign currency cannot be given a credit note, a discount or a write-off yet. If it has goods, it also cannot be cancelled once that item's stock in that warehouse has moved again, until each later movement is undone. The card that makes such an invoice says so before your Yes: check its lines then, and cancel it at once if it is wrong.
 - A bill that took over what was owed on a delivery cannot be cancelled or credited later. Compare it with the supplier's paper before your Yes.
 - The sale of an asset takes no tax. When tax is due on it, make an invoice for the sale with its tax, and name the income line of that invoice as the money of the sale.
 - A freight in the cost of a product that a build made cannot be undone until that product is taken apart, or its completion is cancelled. When the product was sold or left the stock another way, the freight stays.
@@ -137,6 +140,7 @@ ERPClaw 3.15 added these since 3.14.8. Its last release, 3.15.4, lets an older c
 - The parts of a product that is taken apart come back without their lot. Name the lot by hand.
 - The books keep the price of one stock unit with 4 places. A case price that would change the amount is refused, and a case that is cheaper than its pieces cannot be kept as a price. Give the price of one piece.
 - A move that you signed off without the list of all balances can no longer be compared as a whole, because the books take no such list after the sign-off. Bring that list in first.
+- A kit built on a day after today, in books from before 3.16.1, blocks its kit and its parts until that day, and it cannot be undone before that day. Stock dated after today is refused since 3.16.1.
 
 ## New in 3.14
 
@@ -157,13 +161,13 @@ ERPClaw 3.14 added these since 3.6.2. The full list is in the [changelog](CHANGE
 - **Payroll import:** bring a payroll provider's totals into the books. It runs no payroll. Link each bank payment to the pay run it pays, and see what is still open. A payment can also say that it paid wages of the opening balance, wages booked by hand, or more than was owed. The cash basis counts wages when they are paid: the cost of a run or of wages booked by hand by the share that is paid, on the day of the payment, and an undone payment comes off on the day of its undo. If you paid more than the pay run owes, say it on the card. The report names the rest as "Wages paid, more than owed", and it is no cost. Old wages count on their own cost account when your earlier books were on the cash basis; else the report names them. While a part of a payment on a wage account has no answer, the cash basis is refused and names the entry, its day, the open part and the account.
 - **CRM, Quality and Maintenance:** leads and opportunities; inspections and complaints; customers' equipment and service visits.
 - **Manufacturing:** bills of materials, kits, work orders, work centers and operations, planning what to make and buy, and logging actual time.
-- **Approval rules:** amount ranges for a kind of change, such as a bill, for everyone or for one person. Each range starts at its rule's amount and ends just before the next rule's amount in the same set, if there is one. The card uses the preparer's own rules first and checks the rules for everyone if it reaches none of the preparer's rules. Name someone with the right to approve the change. The books refuse approval from anyone without that right.
+- **Approval rules:** amount ranges for a kind of change, such as a bill, for everyone or for one person. A rule for one kind of change holds every way that ERPClaw's own apps make it: a rule for invoices also holds an invoice from a quote, an order, project time, a service visit, a repeating invoice, the online shop, the till or a draft, and its card says so. Journal entries are their own kind: to hold them too, set a rule for journal entries. Each range starts at its rule's amount and ends just before the next rule's amount in the same set, if there is one. The card uses the preparer's own rules first and checks the rules for everyone if it reaches none of the preparer's rules. Name someone with the right to approve the change. The books refuse approval from anyone without that right.
 
 **Who does what.**
 
 - **Who did what.** Ask for the audit trail: what happened in your books, newest first, with the time, the person, the action and the document. Ask for the people of your books and their roles. Only a person with the administer_users right can read these: the owner, as books are made (no role below owner holds it).
 - **People.** A card can change a person's role (read only, bookkeeper or manager) or remove a person. A removed person is signed out and loses every right; nothing of theirs is deleted. Only a person with the administer_users right approves these cards: the owner, as books are made.
-- **A posting limit.** You, the owner, can set a posting limit by a card. Then routine entries, such as an invoice, a bill, a payment received or a journal entry, whose amount is at or below the limit post at once with no card, also when a bookkeeper asks for them. An entry that an approval rule sends to another person for approval still asks. So does an invoice whose card warns that goods would leave your stock a second time, and, in books with a sales tax, an order's invoice that names no tax for a customer who is not tax exempt. So does a bill for a purchase order line that has tax, when you say nothing about the tax on that bill line. A rule whose only approver is you does not stop your own entries: within the limit they post with no card. The answer says so, and the audit trail marks them. With the Budgets app switched on, spending that goes over a budget set to warn also asks, and spending that goes over a budget set to stop is refused. Taking back delivered goods not yet invoiced, stock write-offs, taking a kit apart and a journal entry that credits the bank are routine too. Money going out through a payment, such as paying a supplier or refunding a customer, credit notes, also for goods a customer returns, mail, a return to a supplier, cancels, reversals, removals and changes with no amount on their card, such as a new customer or an item's price, always ask. With no limit, which is how books start, every change asks.
+- **A posting limit.** You, the owner, can set a posting limit by a card. Then routine entries, such as an invoice, a bill, a payment received or a journal entry, whose amount is at or below the limit post at once with no card, also when a bookkeeper asks for them. An entry that an approval rule sends to another person for approval still asks. So does an entry at an exchange rate that you name: for an approval rule it counts at the higher of the named rate and the rate stored for that day, and its card warns when the two are more than 5% apart. So does an invoice whose card warns that goods would leave your stock a second time, and, in books with a sales tax, an order's invoice that names no tax for a customer who is not tax exempt. So does a bill for a purchase order line that has tax, when you say nothing about the tax on that bill line. A rule whose only approver is you does not stop your own entries: within the limit they post with no card. The answer says so, and the audit trail marks them. With the Budgets app switched on, spending that goes over a budget set to warn also asks, and spending that goes over a budget set to stop is refused. Taking back delivered goods not yet invoiced, stock write-offs, taking a kit apart and a journal entry that credits the bank are routine too. Money going out through a payment, such as paying a supplier or refunding a customer, credit notes, also for goods a customer returns, mail, a return to a supplier, cancels, reversals, removals and changes with no amount on their card, such as a new customer or an item's price, always ask. With no limit, which is how books start, every change asks.
 - **Several cards at once.** On the waiting page, select several cards and approve them together. Each one is checked and saved on its own, and shows its own result.
 
 **Models, consent and keys.**
@@ -502,48 +506,62 @@ Then open `http://127.0.0.1:8201` in your browser. The page asks for a password,
 Make both at least once a week, and before each update. Make the dump first, then copy the folder, so that the copy has every file the dump names. A file is never changed once it is stored, so the copy can hold more than the dump, never less. The password for `pg_dump` comes from `~/.pgpass`. On a Mac, if your terminal does not find `pg_dump`, run the `export PATH=...` line of step 2 first. These lines are the same on Ubuntu and on a Mac:
 
 ```
+hex() { printf '%s' "$1" | od -v -An -tx1 | tr -d ' \n'; }
 BACKUP="$HOME/erpclaw-backup-$(date +%Y-%m-%d-%H%M%S)"
-mkdir -p "$BACKUP"
+mkdir -p "$BACKUP/files"
 pg_dump -Fc -h localhost -U erpclaw_owner -d erpclaw -f "$BACKUP/erpclaw.dump"
-cp -Rp "$HOME/erpclaw-books/files" "$BACKUP/files"
+pg_restore -l "$BACKUP/erpclaw.dump" | grep -c "TABLE DATA"
+cp -Rp "$HOME/erpclaw-books/files/db-$(hex erpclaw)" "$BACKUP/files/"
 ```
 
-If `cp` says "No such file or directory", your books hold no stored file yet, and the dump alone is the backup. Each run makes a new folder `erpclaw-backup-...`, with the day and the time in its name. Keep it whole, somewhere other than this machine, for example on a USB drive.
+The `pg_restore -l` line lists the dump without restoring it, and counts the tables whose rows it holds. A good dump gives a number in the hundreds. If it gives an error such as "could not read from input file" or "input file is too short", or the number 0, the dump is not good: do not keep this backup, find out why `pg_dump` failed (often a wrong password in `~/.pgpass`), and run the lines again.
 
-**Put the books back under the same database name.** In this release, books that hold a stored file start only under the database name they had when their first file was stored (`erpclaw` in step 2). If you restore the dump into a database with another name, the server stops with "The files of these books are not in files/db-...", and copying the `files` folder there does not help: the server still says the files are not there; and if you rename the `db-...` folder inside it to match, it says "The books were renamed from ... to ...; rename the files folder to match, or rename the database back", and still does not start. There is no way yet to start them under another name, so do not restore such books under another name. The same name works on a new computer, and on this computer after you remove the old database. Put them back in this order. `BACKUP` is the backup folder of the lines above: in a new window, or on a new computer, set it first to where your backup is, for example `BACKUP="$HOME/erpclaw-backup-2026-12-30-091500"`.
+The `files` folder of the home keeps one folder for each database, named `db-` and the name of the database in hex (`hex` above makes it). The backup copies only the folder of the database that it dumps, because a restore beside the books, or books in a file (SQLite), leave other folders there. If `cp` says "No such file or directory", your books hold no stored file yet, and the dump alone is the backup. Each run makes a new folder `erpclaw-backup-...`, with the day and the time in its name. Keep it whole, somewhere other than this machine, for example on a USB drive.
 
-1. You need an empty database `erpclaw`, owned by `erpclaw_owner`, with the two roles. On a new computer, do steps 1 and 2 (the code, PostgreSQL, the two roles and the empty database, and the two files `~/.pgpass` and `~/.erpclaw-db`), and **skip step 3**: the dump holds the tables. On a computer that still has the database `erpclaw`, stop the books server, then remove the database and make a new empty one. **This removes the books that are in it now**, so do it only when you mean it:
+**Put the books back.** The dump goes into an empty database, and the `db-` folder of the backup goes into the `files` folder of the home, under the name that is made from the database you restore into. The database may have a new name, for example when you restore beside the books that you have now. Put them back in this order. `BACKUP` is the backup folder of the lines above: in a new window, or on a new computer, set it first to where your backup is, for example `BACKUP="$HOME/erpclaw-backup-2026-12-30-181500"`. `NAME` is the name of the database that you restore into; use `erpclaw` to put the books back as they were. Set `hex` again in a new window (the first line of the backup lines).
+
+1. You need an empty database named `NAME`, owned by `erpclaw_owner`, with the two roles. On a new computer, do steps 1 and 2 (the code, PostgreSQL, the two roles and the empty database, and the two files `~/.pgpass` and `~/.erpclaw-db`), and **skip step 3**: the dump holds the tables. To use another name, change `erpclaw` to it in the `createdb` line of step 2. On a computer that still has the database that you restore into, stop the books server, then remove that database and make a new empty one. **This removes the books that are in it now**, so do it only when you mean it:
 
    ```
-   dropdb -h localhost -U erpclaw_owner erpclaw
+   NAME=erpclaw
+   dropdb -h localhost -U erpclaw_owner "$NAME"
    ```
 
    Then, on Ubuntu:
 
    ```
-   sudo -u postgres createdb -O erpclaw_owner -T template0 erpclaw
+   sudo -u postgres createdb -O erpclaw_owner -T template0 "$NAME"
    ```
 
    On macOS (Homebrew):
 
    ```
-   createdb -O erpclaw_owner -T template0 erpclaw
+   createdb -O erpclaw_owner -T template0 "$NAME"
    ```
 
 2. Fill the empty database from the dump. Use the same PostgreSQL version as the one that made the dump, or a newer one. It prints nothing when it works:
 
    ```
-   pg_restore -h localhost -U erpclaw_owner -d erpclaw "$BACKUP/erpclaw.dump"
+   pg_restore -h localhost -U erpclaw_owner -d "$NAME" "$BACKUP/erpclaw.dump"
    ```
 
-3. Put the `files` folder back. If a `files` folder is already in `~/erpclaw-books`, move it away first (`mv ~/erpclaw-books/files ~/erpclaw-books/files-old`), because `cp` would otherwise put the copy inside it:
+3. Put the folder of the backup back. The backup holds the folder of the database that it dumped (`erpclaw` unless you dumped another), and the copy gets the folder name of the database you restored into. If a folder of that name is already in `~/erpclaw-books/files`, move it away first (`mv`), because `cp` would otherwise put the copy inside it. Give each database its own copy: never link one folder to two databases, because the books refuse that. The books write the new name into the folder's marker file when they first start; your backup is not changed:
 
    ```
-   mkdir -p "$HOME/erpclaw-books"
-   cp -Rp "$BACKUP/files" "$HOME/erpclaw-books/files"
+   mkdir -p "$HOME/erpclaw-books/files"
+   DUMPED=erpclaw
+   cp -Rp "$BACKUP/files/db-$(hex "$DUMPED")" "$HOME/erpclaw-books/files/db-$(hex "$NAME")"
    ```
 
-4. Start the books server (step 5). Your invoices, and the stored files with them, are there. If you no longer have your books token, open a new window, run `cd erpclaw` and `set -a; . ~/.erpclaw-db; set +a`, then the command of step 4: it makes a new one.
+4. If `NAME` is not `erpclaw`, change `erpclaw` to `NAME` in the last part of both addresses in `~/.erpclaw-db`. Then start the books server (step 5). Your invoices, and the stored files with them, are there. If a start stops with "The files of these books are not in files/db-...", the message names the folder that is missing. When a copy of the folder is already in the `files` folder under another name, it also names that folder and says to copy it to the missing name; otherwise it says to copy the `db-` folder from the files folder of your backup.
+
+5. **Look at who is in the books before anyone uses them.** The dump holds the people and their rights, the posting limit, the hosted model consents and the sign-ins and tokens as they were on the day of the backup, and the restore brings back exactly that. A person whom you removed after that day is back, with the rights they had. A posting limit that you changed is the old one. A consent that you withdrew counts again. A token of that day works again until you make a new one, and a sign-in of that day until it ends. So, as the owner, first in a terminal and then in the chat:
+   - Make new books tokens first: until you do, every old token works, and on a new computer the chat cannot be opened without one. Open a new window, run `cd erpclaw` and `set -a; . ~/.erpclaw-db; set +a`, then the command of step 4: it prints a new token and a new code, and the old token stops working. For another person who still has a token, run the same command with `--name` and that person's name and `--token-only`. For a person who was already removed on the day of the backup it says "The person ... is disabled" and makes none. Remove the others again (next point) before you make their tokens. Give the chat program the new token (step 8).
+   - Ask *Show the people of my books.* Look for anyone whom you had removed, or whose role you had changed, since the backup. For each, ask *Remove Lena.* (with the person's name) or *Change Lena to viewer.*, and click Yes, go ahead on the card. A removed person is signed out and loses every right.
+   - Ask *Show the posting limit.* If it is not the one you set last, ask *Set the posting limit to 100.00 dollars.* (your own figure) and click Yes, go ahead.
+   - If you had withdrawn a hosted model consent since the backup, withdraw it again (see "Withdraw a consent" in "Models, consent and keys").
+
+Files folders of books that are not yours are never taken over: a folder whose marker holds the identity of other books is refused, and so is a folder that another database still uses, for example one that is linked to it.
 
 **An update** of ERPClaw, in the `erpclaw` folder (`cd erpclaw`):
 
@@ -606,6 +624,7 @@ Copy the folder, not only `books.db`: after a stop that was cut short, the newes
 ## Keep it safe
 
 - Never put your books token or your model key in a file in your work folder, in a log or in the chat.
+- The password of the runtime user (`erpclaw_rt`) is as dangerous in the wrong hands as the owner's. Whoever has it can change the books straight in the database, and do much of what the owner can: raise the posting limit, open a locked month, switch a removed person on again, give rights other than those to manage people, apps and keys, write postings, and make a sign-in of the owner. Keep it like the owner's password: only in `~/.pgpass` (which only you can read), never in a file in your work folder, a log or the chat.
 - ERPClaw never updates itself. A new version comes only from a new build.
 - With the settings in this guide, the browser plugin stays off, so the chat program cannot click Yes on a card for you. Keep other opencode settings out of your work folder too: an `opencode.json` in a subfolder, an `opencode.json` inside a `.opencode` folder, or the `OPENCODE_CONFIG_CONTENT` variable could switch it back on.
 - The chat program keeps its own settings in its own folder `erpclaw-chat` (for example `~/.config/erpclaw-chat`), never in opencode's.

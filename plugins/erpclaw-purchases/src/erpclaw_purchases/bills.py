@@ -67,6 +67,45 @@ def _normalize_sent_rate(raw: object) -> str:
     return spelling
 
 
+
+# The core's rule for an exchange rate that a person names (the card asks, counts at the stored rate of that day
+# too, and warns when the two are far apart) reads the rates a preview took under the first key of the context; the
+# core marks the preview it makes again at the stored rates with the second.
+NAMED_RATES, AT_STORED_RATES = "named_rates", "named_rates_stored"
+
+
+def stored_rate(ctx: Ctx, currency: str, day) -> str | None:
+    """The rate stored for the currency on that day, or None."""
+    try:
+        found = call_service(ctx, "purchases", "currency.lookup_rate", {"currency": currency, "date": day.isoformat()})
+    except Refusal as exc:
+        if exc.code == "no_rate":
+            return None
+        raise
+    return found["rate"]
+
+
+def take_named_rate(ctx: Ctx, currency: str, day, named: str) -> str:
+    """The rate an entry takes when a person named one: the named rate, noted for the core's rule; in the preview
+    the core makes again at the stored rates, the stored rate of that day."""
+    rate = named
+    if ctx.extra.get(AT_STORED_RATES):
+        rate = stored_rate(ctx, currency, day)
+        if rate is None:
+            raise Refusal(f"No rate for {currency} is stored for that day.", "no_rate")
+    ctx.extra.setdefault(NAMED_RATES, []).append({"currency": currency, "rate": rate})
+    return rate
+
+
+def keep_draft_rate(ctx: Ctx, currency: str, day, rate: str) -> str:
+    """The rate a draft's submit takes: the draft's own. A draft rate that is not the rate stored for its day was
+    named, so it is taken as a named rate."""
+    stored = stored_rate(ctx, currency, day)
+    if stored is not None and Decimal(stored) == Decimal(rate):
+        return rate
+    return take_named_rate(ctx, currency, day, rate)
+
+
 def _convert(ctx: Ctx, foreign: Decimal, bill_currency: str, rate_spelling: str) -> Decimal:
     out = call_service(ctx, "purchases", "currency.convert", {
         "amount": {"value": format(foreign, "f"), "currency": bill_currency},
@@ -642,8 +681,8 @@ def _request(ctx: Ctx, inp: RecordBillInput) -> BillRequest:
             raise Refusal(f"The bill is in {ctx.currency}, so its rate is 1.",
                           "same_currency_rate", field="rate")
     elif normalized is not None:
-        rate_spelling = normalized
-        rate = Decimal(normalized)
+        rate_spelling = take_named_rate(ctx, bill_currency, bill_date, normalized)
+        rate = Decimal(rate_spelling)
         custom = True
     else:
         try:
@@ -1132,10 +1171,13 @@ def preview_bill(ctx: Ctx, request: BillRequest) -> Preview:
     if request.receipt is None:
         open_receipts = _open_receipts(ctx, plan.supplier["id"])
         if open_receipts:
-            names = ", ".join(f"{r['source_number']} ({sh.amount(to_decimal(r['outstanding']))} {r['currency']})"
-                              for r in open_receipts)
-            sh.warning(f"{plan.supplier['name']} has goods received still owed: {names}. Name one in "
-                       "goods_received to take over its payable instead of opening a second one.")
+            # three warnings, so that each stays inside the bound of a warning whatever the supplier's name, the
+            # amounts and the count are: the supplier, the five named (then the count), and the advice
+            sh.warning(f"{plan.supplier['name']} has goods received still owed.")
+            sh.warning("Still owed on " + sh.listed(
+                open_receipts, lambda r: f"{r['source_number']} "
+                                         f"({sh.amount(to_decimal(r['outstanding']))} {r['currency']})") + ".")
+            sh.warning("Name one in goods_received to take over its payable instead of opening a second one.")
     if request.submit:
         if request.receipt is not None:
             if plan.by_tax:

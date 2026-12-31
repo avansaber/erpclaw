@@ -164,6 +164,7 @@ def test_a_partial_credit_after_a_cost_change_returns_at_the_issue_cost(engine, 
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-04-03")
     _, paid = b.run("record_payment", customer="Wayne Industries", amount="100.00", invoice=inv["number"])
     assert paid.status == "committed", paid.text  # payments are switched on in the tests (every_feature)
+    monkeypatch.setenv("ERPCLAW_TODAY", "2026-04-06")
     b.receive("Circuit Board", "Main Warehouse", "20", "18.30", date(2026, 4, 6))
     monkeypatch.setenv("ERPCLAW_TODAY", "2026-04-08")
     _, out = b.run("create_credit_note", invoice=inv["number"], items=[{"item": "Circuit Board", "quantity": 5}])

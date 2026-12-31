@@ -13,6 +13,12 @@ from erpclaw_core.common import Refusal, company_ctx, new_id
 from lot_support import DAY, make_books, receive_lot, setup_schema
 
 
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
+
+
 def test_find_lot_returns_trimmed_casefolded(engine):
     from erpclaw_stock import lots as lotmod
 

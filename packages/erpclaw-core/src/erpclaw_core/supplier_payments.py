@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 
 from sqlalchemy import select
 
-from . import integration, ledger, models as m, number_lookup, payables
+from . import integration, ledger, models as m, named_rate, number_lookup, payables
 from .common import Ctx, Refusal, audit, new_id, now
 from .contracts import Amount, ApprovalNeeds, Preview, Result, Shown, card_has_room
 from .dates import display_day
@@ -975,8 +975,8 @@ def plan_payment(ctx: Ctx, request: PaySupplier) -> PaymentPlan:
             raise Refusal(f"The payment is in {ctx.currency}, so its rate is 1.",
                           "same_currency_rate", field="rate")
     elif normalized is not None:
-        rate_spelling = normalized
-        rate = Decimal(normalized)
+        rate_spelling = named_rate.taken(ctx, "core", payment_currency, paid_on, normalized)
+        rate = Decimal(rate_spelling)
         custom = True
     else:
         try:
@@ -1358,12 +1358,21 @@ def _approved_plan(ctx: Ctx, request: PaySupplier, operation_key: str) -> Paymen
 
     card, contract = _payment_approval(ctx, operation_key)
     plan = plan_payment(ctx, request)
+    rates = named_rate.noted(ctx)  # a rate named on the payment, for the card's rule
+
+    def render(context, unused):
+        """The card from this plan, with its named rate noted; at the stored rates, from a plan at them."""
+        if named_rate.at_stored_now(context):
+            return _preview_plan(context, plan_payment(context, request))
+        named_rate.note_again(context, rates)
+        return _preview_plan(context, plan)
+
     try:
         stored_card = json.loads(card["card_json"])
         stored_rows = json.loads(card["read_set_json"])
         stored_args = json.loads(card["args_json"])
         # Reuse Core's real card envelope, including company/footer/date source.
-        renderer = replace(contract, preview=lambda context, unused: _preview_plan(context, plan))
+        renderer = replace(contract, preview=render)
         actual_card = approvals._preview(ctx, renderer, request, stored_card.get("date_source"))
         # The shown repeat note is carried over, as approval does, so the
         # byte-for-byte recheck compares the preview with its note.

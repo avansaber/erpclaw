@@ -226,7 +226,8 @@ class ReverseGoodsReceivedInput(Input):
     delivery: str = Field(min_length=1, max_length=40,
                           description="The stored GR number as the owner said it, or its trailing digits.")
     date: dt.date | None = Field(
-        default=None, description="The reversal date from the owner's words; defaults to today.")
+        default=None, description="The reversal date from the owner's words; defaults to today, or to the "
+                                  "delivery's own day when that is after today.")
 
 
 def _request(ctx: Ctx, inp: ReverseGoodsReceivedInput) -> ReverseGoodsReceived:
@@ -236,8 +237,8 @@ def _request(ctx: Ctx, inp: ReverseGoodsReceivedInput) -> ReverseGoodsReceived:
         t.goods_received.c.voucher_id == voucher["id"])).first()
     if header is None:
         raise Refusal("There is no such delivery in these books.", "goods_received_inconsistent")
-    when = inp.date or ctx.today
-    if when > ctx.today:
+    when = s.undo_day(ctx, inp.date, voucher["posting_date"])
+    if when > ctx.today and when != voucher["posting_date"]:
         raise Refusal("A reversal can't be dated in the future.", "future_date")
     if when < voucher["posting_date"]:
         raise Refusal("A reversal cannot be dated before its delivery.", "reversal_before_original")
@@ -265,6 +266,10 @@ def preview(ctx: Ctx, inp: ReverseGoodsReceivedInput) -> Preview:
     voucher, _ = _document(ctx, request)
     previewed.card.lines.append(("Original entries",
         f"The original entries stay; reversing entries are added on {request.reversal_date.isoformat()}."))
+    if inp.date is None and request.reversal_date > ctx.today:
+        iso = request.reversal_date.isoformat()
+        previewed.card.filled_in.append({"field": "date", "value": iso, "why": "original_day",
+                                         "text": s.undo_day_words(iso, voucher["number"])})
     original_period = ledger.find_period(ctx, voucher["posting_date"])
     reversal_period = ledger.find_period(ctx, request.reversal_date)
     if original_period["id"] != reversal_period["id"]:

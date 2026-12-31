@@ -212,7 +212,7 @@ def test_a_named_clearing_account_takes_a_customer_payment(books):
     assert [str(d) for d in debits] == ["315.00"]
 
 
-def test_a_clearing_account_is_never_the_default_nor_a_choice(books):
+def test_a_clearing_account_is_never_the_default_and_never_offered_for_a_name_not_found(books):
     eng, owner = books
     _clearing(eng, owner)
     _invoice(eng, owner, "315.00")

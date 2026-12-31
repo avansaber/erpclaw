@@ -51,9 +51,11 @@ def test_add_person_card_writes_nothing_but_its_approval(engine):
 
 
 @pytest.mark.postgres_only("roles and grants")
-def test_owner_approves_all_four_roles_with_exact_rights_and_no_ledger(engine):
-    display = {"viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager", "owner": "Owner"}
+def test_owner_approves_the_three_card_roles_with_exact_rights_and_no_ledger(engine):
+    display = {"viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager"}
     for role, expect in ROLES.items():
+        if role == "owner":
+            continue  # the owner role is refused before a card (test_add_person_owner_refused.py)
         name = f"Role_{role}"
         own = owner(engine)
         before = snapshot(engine)

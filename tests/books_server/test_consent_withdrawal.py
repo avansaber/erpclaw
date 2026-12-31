@@ -501,7 +501,7 @@ def test_without_view_only_a_person_who_may_withdraw_reads_only_the_withdrawal_c
         owner = door.person(runtime)
         server = Server(runtime, owner)
         withdrawal = door.act(runtime, TOOL, dict(PICK), owner)
-        other = door.act(runtime, "add_person", {"name": "Nia", "role": "owner"}, owner)
+        other = door.act(runtime, "add_person", {"name": "Nia", "role": "manager"}, owner)
         assert withdrawal["kind"] == "card" and other["kind"] == "card", (withdrawal, other)
         tokens = [server.store.add(card_result=result, preparer=owner, conversation_id=f"view-{number}",
                                    valid_for=600).page_token

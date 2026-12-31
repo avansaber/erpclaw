@@ -580,6 +580,7 @@ def _post(ctx: Ctx, posting_date: date, voucher_type: str, voucher_id: str, line
                 "lines": [{"account": codes[ln.account_id], "debit": format(ln.debit, "f"),
                            "credit": format(ln.credit, "f"), "currency": ctx.currency} for ln in clean]}
         stage_outbound_posting(ctx, external, pid, operation_key or f"{voucher_type}:{voucher_id}", body)
+    ctx.extra.setdefault("posted_seqs", []).append(seq)  # what an approved commit tells of its own postings
     return PostingResult(pid, seq, digest)
 
 

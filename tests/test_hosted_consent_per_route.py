@@ -1,7 +1,7 @@
 """One live hosted-model consent per company and route."""
 from sqlalchemy import select
 
-from erpclaw_core import approvals, models as m
+from erpclaw_core import approvals, hosted_consent, models as m
 from erpclaw_core.hosted_consent import consent_matches_route, live_consent, route_fields, route_for_request
 from erpclaw_core.plugins import REGISTRY
 
@@ -91,10 +91,12 @@ def test_same_route_again_withdraws_the_old_row_and_keeps_the_other_route(engine
     assert consent_matches_route(by_model[haiku["model_id"]], haiku)
 
 
-def test_version_2_approval_of_the_same_route_withdraws_version_1(engine):
+def test_version_2_approval_of_the_same_route_withdraws_version_1(engine, monkeypatch):
     """Mutation: index or withdraw by the digest, so the version-1 row stays live beside version 2."""
     v1 = route_fields("hosted", "anthropic", "claude-sonnet-4-5", ADDRESS, wording_version="1")
-    approve_fields(engine, v1)
+    with monkeypatch.context() as patch:  # given while version 1 was the words of the books
+        patch.setattr(hosted_consent, "WORDING_VERSION", "1")
+        approve_fields(engine, v1)
     rows = live_rows(engine)
     assert len(rows) == 1 and rows[0]["wording_version"] == "1"
     v2 = approve_route(engine, *SONNET)

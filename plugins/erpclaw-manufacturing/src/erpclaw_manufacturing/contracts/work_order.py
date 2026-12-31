@@ -112,6 +112,8 @@ TEXT = {"en": {
     "cancelled_none": "Cancelled work order {number}; nothing was completed, so nothing posts.",
     "cancelled_done": "Cancelled work order {number}: {count} {word} reversed at {value} {currency}, dated {day}.",
     "today": "{iso}: you did not send date, so today is used.",
+    "completion_day": "{iso}: you did not send date. A completion of {number} is dated after today, so its undo "
+                      "takes the same day.",
 }}
 NO_DATE = {"release": "releasing a work order posts nothing.", "close": "closing a work order posts nothing.",
            "cancel": "cancelling a work order with nothing completed posts nothing."}
@@ -715,7 +717,8 @@ def commit_close(ctx: Ctx, inp: CloseWorkOrder, key: str) -> Result:
 class CancelWorkOrder(Input):
     order: str = Field(min_length=1, max_length=40, description="The work order, by its number (WO-...).")
     date: dt.date | None = Field(default=None, description="The date the completions are reversed on; leave out "
-                                                           "for today.")
+                                                           "for today, or for the day of a completion that is "
+                                                           "after today.")
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """A cancel with nothing completed reverses nothing, so it takes no date."""
@@ -751,7 +754,9 @@ def plan_cancel(ctx: Ctx, inp: CancelWorkOrder) -> CancelPlan:
     if order.row["status"] == "cancelled":
         raise Refusal(say("already_cancelled", number=order.number), "already_cancelled", number=order.number)
     done = progress(ctx, order.row["id"])
-    when = inp.date or ctx.today
+    # a completion dated after today is undone on its own day: stock dates no movement after today but that one
+    latest = max((c["posting_date"] for c in done.completions), default=ctx.today)
+    when = inp.date or max(latest, ctx.today)
     rows = set(order.read_set) | {("mfg_work_order_operation", op.id) for op in frozen(ctx, order.row["id"])}
     completions = list(reversed(done.completions))
     bin_rows = None
@@ -792,7 +797,11 @@ def preview_cancel(ctx: Ctx, inp: CancelWorkOrder) -> Preview:
             _book(ctx, sh, posting)
         else:
             sh.book(say("no_posting_book"))
-        _date_filled(sh, inp, plan.date)
+        if inp.date is None and plan.date > ctx.today:
+            iso = plan.date.isoformat()
+            sh.filled("date", iso, "original_day", say("completion_day", iso=iso, number=order.number))
+        else:
+            _date_filled(sh, inp, plan.date)
     card = sh.card()
     return Preview(card, _token(card, plan.read_set), needs=ApprovalNeeds(amount=quantize(plan.value, ctx.currency)))
 

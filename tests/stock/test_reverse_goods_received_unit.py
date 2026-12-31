@@ -109,6 +109,9 @@ class Recording:
             row = self.head
         elif table == "stock_ledger_entry":
             if "reverses_entry_id_1" in q: return Rows([("reverse",)] if self.stock_reversed else [])
+            if "posting_date_1" in q:  # the pair's movements after a day: the receipt, on its own day
+                return Rows([SimpleNamespace(id="entry", posting_date=ORIGINAL, reverses_entry_id=None)]
+                            if q["posting_date_1"] < ORIGINAL else [])
             if "seq_1" in q:  # the movements after the receipt: one of another document when the head moved on
                 later = q["seq_1"] < self.head["last_seq"]
                 return Rows([dict(id="later", direction="out", voucher_type="stock_write_off", voucher_id="other",

@@ -368,8 +368,11 @@ def _rate_keys(engine, card) -> set:
 
 
 def test_a_superseded_card_still_supersedes(engine):
-    """A foreign invoice card binds the stored rate row it priced from: moving that row between
-    the preview and the approval supersedes the card, and a custom rate binds no rate row."""
+    """A foreign invoice card binds the stored rate row it priced from, whether it took that rate or
+    carries a rate of its own: moving the row between the preview and the approval supersedes both.
+    The custom card binds no rate row itself; it is superseded because its warning names the stored
+    rate, which moved. Saying Yes to the card made again for the same request commits at the custom
+    rate with the total the first card showed."""
     b = _books(engine)
     with b.engine.connect() as conn:
         today = b.ctx(conn).today
@@ -397,4 +400,17 @@ def test_a_superseded_card_still_supersedes(engine):
             currency_rate.c.id == row_id).values(rate=Decimal("1.50")))
     moved = approvals.approve(b.engine, card.approval_id, card.digest)
     assert moved.status == "superseded", moved
-    assert approvals.approve(b.engine, custom.approval_id, custom.digest).status == "committed"
+    ended = approvals.approve(b.engine, custom.approval_id, custom.digest)
+    assert ended.status == "superseded", ended
+    assert ended.approval_id != custom.approval_id
+    assert _rate_keys(b.engine, ended) == set()
+    total = [line for line in custom.card["lines"] if line[0] == "Total"]
+    assert total == [["Total", "40.00 EUR = 44.00 USD"]]
+    assert [line for line in ended.card["lines"] if line[0] == "Total"] == total
+    assert ["Rate", "1 EUR = 1.1 USD (custom)"] in ended.card["lines"]
+    committed = approvals.approve(b.engine, ended.approval_id, ended.digest)
+    assert committed.status == "committed", committed
+    with b.engine.connect() as conn:
+        model = get_invoice_model(b.ctx(conn), committed.data["number"])
+    assert model["currency"] == "EUR" and format(model["total"], "f") == "40.00"
+    assert {"44.00"} <= {a["value"] for a in committed.amounts}

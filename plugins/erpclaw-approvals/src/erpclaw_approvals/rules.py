@@ -1,7 +1,8 @@
 """Approval rules: who approves a money card from which amount.
 
 A rule names a write by its contract name (one whose card states an approval amount), a from amount in the books'
-currency, the person who approves, and the person it applies to, or everyone. Two cards set and remove a rule; only
+currency, the person who approves, and the person it applies to, or everyone. It holds for every write of the same
+kind of document (`kinds`): its card says which, in words. Two cards set and remove a rule; only
 a person who may administer users approves them. One read lists the rules for anyone who may view the books. The
 rules post nothing.
 """
@@ -22,6 +23,7 @@ from erpclaw_core.common import Ctx, Refusal, audit, new_id, now
 from erpclaw_core.contracts import Amount, ApprovalNeeds, Contract, Input, Preview, Result, Shown, WriteContract
 from erpclaw_core.money import MINOR_UNITS
 
+from . import kinds
 from .tables import approval_rule
 
 SET = "set_approval_rule"
@@ -33,6 +35,8 @@ EVERYONE = "Everyone"
 _EXACT = re.compile(r"(0|[1-9][0-9]*)(\.[0-9]+)?")
 # who approves the rule cards: the persons who may administer users (the owner in the presets)
 NEEDS = ApprovalNeeds(rights=("administer_users",))
+JOURNALS_LINE = "Journal entries are their own kind. To hold them too, set a rule for journal entries."
+JOURNALS_APART = (kinds.EXPENSES, kinds.SUPPLIER_PAYMENTS, kinds.TRANSFERS)  # a journal can move money as these do
 
 
 def declared_documents() -> set[str]:
@@ -127,12 +131,14 @@ def _applies_to(ctx: Ctx, said: str | None) -> dict | None:
         raise
 
 
-def _rules(ctx: Ctx, document: str | None = None) -> list[dict]:
-    """The company's rules, each with its persons' names, for one document when named."""
+def _rules(ctx: Ctx, document: str | None = None, documents: set[str] | None = None) -> list[dict]:
+    """The company's rules, each with its persons' names, for one document or for these documents when named."""
     r = approval_rule
     q = select(r).where(r.c.company_id == ctx.company_id)
     if document is not None:
         q = q.where(r.c.document == document)
+    if documents is not None:
+        q = q.where(r.c.document.in_(sorted(documents)))
     rows = [dict(x) for x in ctx.conn.execute(q).mappings()]
     ids = {x["approver_id"] for x in rows} | {x["applies_to_id"] for x in rows if x["applies_to_id"]}
     names = dict(ctx.conn.execute(select(m.principal.c.id, m.principal.c.name).where(
@@ -163,12 +169,17 @@ def _plan_set(ctx: Ctx, inp: SetApprovalRule) -> RulePlan:
     if applies_to is not None and applies_to["id"] == approver["id"]:
         raise Refusal(f"{approver['name']} cannot approve the cards of a rule that applies to {approver['name']}.",
                       "approver_same", field="approver")
-    rules = _rules(ctx, document)
+    rules = _rules(ctx, documents=kinds.siblings(document))  # the rules for the same kind of document
     target = applies_to["id"] if applies_to is not None else ""
-    if any(x["from_amount"] == text and x["applies_to_id"] == target for x in rules):
+    same = [x for x in rules if x["from_amount"] == text and x["applies_to_id"] == target]
+    if same:
         whom = applies_to["name"] if applies_to is not None else "everyone"
-        raise Refusal(f"A rule for {document} from {Shown(ctx.currency).amount(value)} {ctx.currency} for {whom} "
-                      "already exists; remove it first to change it.", "rule_exists", field="from_amount")
+        shown = f"{Shown(ctx.currency).amount(value)} {ctx.currency}"
+        if any(x["document"] == document for x in same):
+            raise Refusal(f"A rule for {document} from {shown} for {whom} already exists; remove it first to change "
+                          "it.", "rule_exists", field="from_amount")
+        raise Refusal(f"A rule for {kinds.label(document)} from {shown} for {whom} already exists, named "
+                      f"{same[0]['document']}; remove it first to change it.", "rule_exists", field="from_amount")
     bound = sorted({("company", ctx.company_id), *((approval_rule.name, x["id"]) for x in rules)})
     return RulePlan(document, value, text, approver, applies_to, None, tuple(bound))
 
@@ -201,6 +212,9 @@ def _card(ctx: Ctx, plan: RulePlan, title: str) -> Preview:
     sh.line("From", f"{sh.amount(plan.from_amount)} {ctx.currency}")
     sh.line("Approver", plan.approver["name"])
     sh.line("Applies to", _person_name(plan.applies_to))
+    sh.line("Holds for", kinds.words(plan.document))
+    if kinds.own_kind(plan.document) in JOURNALS_APART:
+        sh.warning(JOURNALS_LINE)
     sh.book(BOOK_LINE)
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set, "approver": plan.approver["id"],
@@ -289,8 +303,9 @@ def list_rules(ctx: Ctx, inp: ListApprovalRules) -> Result:
 
 SET_APPROVAL_RULE = WriteContract(
     SET, "approvals", "write",
-    "Set an approval rule: cards of one write at or above an amount wait for a named approver (or a higher rule's "
-    "approver, or the owner); for everyone or for one person's cards.",
+    "Set an approval rule: cards of one write, and of every write that makes the same kind of document (a rule for "
+    "create_invoice also holds an invoice from a quote), at or above an amount wait for a named approver (or a "
+    "higher rule's approver, or the owner); for everyone or for one person's cards.",
     SetApprovalRule, preview=preview_set, commit=commit_set, read_set=read_set_set,
     find_by_operation_key=_by_key(SET), amounts=("from_amount",), moves_money=False, policy_class="ask",
     no_date_reason={"en": "setting an approval rule posts nothing; it names who approves later cards."})

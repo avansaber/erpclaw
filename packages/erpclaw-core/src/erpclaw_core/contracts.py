@@ -110,6 +110,9 @@ CARD_LINES_MAX, CARD_LABEL_MAX, CARD_VALUE_MAX = 100, 120, 500
 CARD_BOOKS_MAX, CARD_BOOK_MAX = 50, 300
 CARD_WARNINGS_MAX, CARD_WARNING_MAX = 50, 300
 CARD_FOOTER_MAX = 500
+# A card line or warning that lists records of the books names this many, then "and N more": the list grows with the
+# books, and a card has bounds.
+CARD_LIST_SHOWN = 5
 CARD_BYTES_MAX = 65_536
 # Bytes kept free for what the engine adds to a preview's card: the company and date lines, the footer and a note.
 CARD_SPARE_BYTES = 4096
@@ -215,6 +218,16 @@ class Shown:
     def book(self, text: str) -> None:
         self._attach("books", len(self._books))
         self._books.append(text)
+
+    def listed(self, items, text: Callable[[Any], str] | None = None, shown: int = CARD_LIST_SHOWN) -> str:
+        """The first `shown` of a list of records as one sentence part, then "and N more": "a, b, c, d, e and 12
+        more". `text` makes the words of one record, and is called for the records named only, so the figures a
+        record's words record are the figures the card names."""
+        items = list(items)
+        said = [(text or str)(item) for item in items[:shown]]
+        if len(items) > shown:
+            return f"{', '.join(said)} and {len(items) - shown} more"
+        return ", ".join(said)
 
     def warning(self, text: str) -> None:
         self._attach("warnings", len(self._warnings))

@@ -8,7 +8,13 @@ import pytest
 
 from erpclaw_core.common import Refusal
 
-from lot_support import check_ok, make_books, receive_lot, sell, setup_schema
+from lot_support import DAY, check_ok, make_books, receive_lot, sell, setup_schema
+
+
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
 
 
 def test_expired_lot_refuses_without_tick(engine):

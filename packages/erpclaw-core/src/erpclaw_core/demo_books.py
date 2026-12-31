@@ -28,6 +28,11 @@ OWNER_ONLY = True  # the runtime-policy scanner skips this module (tests/test_ru
 NEIGHBOUR_WORDS = ("The database {name} on this database server holds books that are not demo books, or ERPClaw "
                    "cannot look into it. An app that is not signed does not run on the same server. Put the demo "
                    "books on a database server of their own.")
+# The same refusal when the books are found on another database server, that a second address of this process points
+# to: the words name the setting that holds that address (never its value), as the first may be alone on its own.
+SECOND_ADDRESS_WORDS = ("The database {name} on the database server that {settings} {points} to holds books that "
+                        "are not demo books, or ERPClaw cannot look into it. An app that is not signed does not run "
+                        "while {settings} {points} there. Load the settings of the demo books again.")
 PICKS_WORDS = ("The books address picks its database with service, dbname or database. Name the database in the "
                "address itself.")
 UNSEEN_WORDS = ("ERPClaw cannot see the other databases on this database server, so an app that is not signed "
@@ -72,11 +77,38 @@ def refuse_beside_real_books(addresses: Iterable[tuple[str, str | None]]) -> Non
     addresses = list(addresses)
     if not addresses:
         raise NeighbourRefused(UNSEEN_WORDS)
+    first = _server_of(addresses[0][0])
     for url, own in addresses:
-        _check_server(url, own)
+        _check_server(url, own, _settings_of(url) if _server_of(url) != first else [])
 
 
-def _check_server(url: str, own: str | None) -> None:
+def _server_of(url: str) -> tuple | None:
+    """The database server an address points to: its host and port (5432 when it names none), or None when the
+    address cannot be read."""
+    from sqlalchemy.engine import make_url
+
+    try:
+        address = make_url(url)
+    except Exception:  # noqa: BLE001 (an address that cannot be read refuses in the look itself)
+        return None
+    return (address.host or address.query.get("host"), address.port or 5432)
+
+
+def _settings_of(url: str) -> list[str]:
+    """The names of the settings of this process that hold this address, in their fixed order."""
+    return [name for name in ADDRESS_NAMES if os.environ.get(name) == url]
+
+
+def _neighbour_words(name: str, settings: list[str]) -> str:
+    if not settings:
+        return NEIGHBOUR_WORDS.format(name=name)
+    return SECOND_ADDRESS_WORDS.format(name=name, settings=" and ".join(settings),
+                                       points="points" if len(settings) == 1 else "point")
+
+
+def _check_server(url: str, own: str | None, settings: list[str]) -> None:
+    """Refuse when a database beside `own` on the server of `url` holds books that are not demo books. `settings`
+    name the settings that hold an address of another server than the first address, for the words; else empty."""
     from sqlalchemy.engine import make_url
 
     from .db import require_postgresql
@@ -99,7 +131,7 @@ def _check_server(url: str, own: str | None) -> None:
         except Exception:  # noqa: BLE001 (the database cannot be read: it cannot tell, so it refuses)
             demo = False
         if not demo:
-            raise NeighbourRefused(NEIGHBOUR_WORDS.format(name=name))
+            raise NeighbourRefused(_neighbour_words(name, settings))
 
 
 def _reading(address):

@@ -21,7 +21,7 @@ import pytest
 from mcp import Client
 from sqlalchemy import select
 
-from erpclaw_core import approvals, door
+from erpclaw_core import approvals, door, hosted_consent
 from erpclaw_core import models as m
 from erpclaw_core.hosted_consent import TEXT, consent_matches_route, live_consent, route_fields, route_for_request
 from erpclaw_core.plugins import REGISTRY
@@ -74,11 +74,14 @@ def real_books(engine, monkeypatch):
     return engine
 
 
-def _give_version_10_consent(engine) -> dict:
-    """A consent for the Anthropic route as the books held it under the words before."""
+def _give_version_10_consent(engine, monkeypatch) -> dict:
+    """A consent for the Anthropic route as the books held it under the words before: given while those words were
+    the words of the books (a card of older words is refused at its Yes)."""
     old = route_fields("hosted", "anthropic", "claude-sonnet-5-5", ADDRESS, wording_version="10")
-    card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(old))
-    assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
+    with monkeypatch.context() as patch:
+        patch.setattr(hosted_consent, "WORDING_VERSION", "10")
+        card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(old))
+        assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
     return old
 
 
@@ -92,8 +95,8 @@ def _books(card) -> list[str]:
     return [entry["text"] for entry in card.card["books"]]
 
 
-def test_version_11_asks_again_and_the_card_says_nothing_goes_before_the_yes(real_books):
-    old = _give_version_10_consent(real_books)
+def test_version_11_asks_again_and_the_card_says_nothing_goes_before_the_yes(real_books, monkeypatch):
+    old = _give_version_10_consent(real_books, monkeypatch)
     route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
     assert route["wording_version"] == "11"
     with real_books.connect() as conn:

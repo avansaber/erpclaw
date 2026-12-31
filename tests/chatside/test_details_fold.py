@@ -95,7 +95,8 @@ def _added(patch: Path) -> str:
 def test_items_6_and_8_are_in_patch_18_and_no_other_patch():
     """Patch 18 holds both items with its own four files; no other patch
     draws the fold or the loader's answer, and the read card's files stay
-    with patches 11 and 18 (test_list_rows's pin)."""
+    with patches 11 and 18 (test_list_rows's pin), the figures-once patch and
+    the one-theme patch, which changes the card's colours only."""
     assert sorted(_patch_files(PATCH)) == sorted([RESULTS_TS, RESULTS_VIEW, LIST_TEST, LIST_PRELOAD])
     added = _added(PATCH)
     for mark in ("detailsMore: boolean", "detailsMore: detailsHoldMore(",
@@ -111,7 +112,8 @@ def test_items_6_and_8_are_in_patch_18_and_no_other_patch():
         assert BUN_SUITE_NAME not in other.read_text(encoding="utf-8"), other.name
     touching = sorted(p.name for p in PATCHES.glob("*.patch")
                       if {RESULTS_TS, RESULTS_VIEW} & set(_patch_files(p)))
-    assert touching == [PATCH_11, PATCH.name, "32-erpclaw-books-figures-once.patch"], touching
+    assert touching == [PATCH_11, PATCH.name, "32-erpclaw-books-figures-once.patch",
+                        "49-erpclaw-one-theme.patch"], touching
     assert BUN_SUITE.is_file(), BUN_SUITE
 
 

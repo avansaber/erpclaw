@@ -24,14 +24,13 @@ from sqlalchemy.engine import Connection
 
 from . import models as m
 from . import principals as pr
-from .administration import ROLE_DISPLAY, ROLES, _ROLE_MAY, _cancel_codes, end_sessions
+from .administration import OWNER_ROLE, ROLE_DISPLAY, ROLES, _ROLE_MAY, _cancel_codes, end_sessions
 from .common import Ctx, Refusal, audit
 from .contracts import Contract, Input, Preview, Result, Shown, WriteContract
 from .ledger import _for_update
 
 AUDIT_PAGE_SIZE = 25
 CARD_ROLES = ("viewer", "bookkeeper", "manager")
-OWNER_ROLE = "The owner role cannot be given by card. The role is viewer, bookkeeper or manager."
 PERSON_DOCUMENT = "principal"  # the document type of the audit rows about persons
 
 

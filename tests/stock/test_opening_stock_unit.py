@@ -207,7 +207,8 @@ def test_ever_moved_pair_refused_even_with_no_stock_left(world, monkeypatch, his
     if history == "entry": world.conn.moved = ("old-entry",)
     else: monkeypatch.setattr(s, "head", lambda *a, **kw: {"qty": D(0), "value": D(0)})
     with pytest.raises(Refusal) as exc: o.plan_opening(world.ctx, inputs())
-    assert exc.value.code == "opening_stock_moved" and "record a count" in exc.value.message
+    assert exc.value.code == "opening_stock_moved" and "count" not in exc.value.message
+    assert "Once each of them is undone" in exc.value.message
     assert world.conn.events == []
 
 
@@ -315,7 +316,9 @@ def test_books_start_period_refusal_is_actionable(monkeypatch, code, expected):
     monkeypatch.setattr(ledger, "open_period", refuse)
     with pytest.raises(Refusal) as exc: o._books_start(ctx)
     assert exc.value.code == expected
-    if code == "period_closed": assert "record a count instead" in exc.value.message
+    if code == "period_closed":
+        assert exc.value.message == ("Opening stock is dated 1 Jan 2026, when these books start, and that period is "
+                                     "closed. Ask your accountant how to bring in the opening value.")
 
 
 def test_replay_is_scoped_to_contract_company_and_exact_key():

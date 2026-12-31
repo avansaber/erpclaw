@@ -45,4 +45,4 @@ MANIFEST = Manifest(
 )
 
 PLUGIN = Plugin(manifest=MANIFEST, kind="connector", slots={"deliver_message": deliver_message})
-PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Email to a folder", "Writing each invoice email as a file on this computer. Nothing is sent.", ""
+PLUGIN.title, PLUGIN.adds, PLUGIN.sends = "Email to a folder", "Writing each email as a file on this computer: invoices, quotes, payment reminders, repeating invoices and purchase orders. Nothing is sent.", ""

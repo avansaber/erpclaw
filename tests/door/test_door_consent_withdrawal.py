@@ -15,7 +15,7 @@ from sqlalchemy import delete, select
 
 from erpclaw_core import approvals, db, door
 from erpclaw_core import models as m
-from erpclaw_core.administration import add_principal
+from erpclaw_core.administration import ROLES, add_principal
 from erpclaw_core.db import DEMO_MARK, EVAL_MARK
 from erpclaw_core.hosted_consent import TEXT, card_words, consent_matches_route, live_consent, route_for_request
 from erpclaw_core.plugins import REGISTRY
@@ -102,13 +102,12 @@ def test_a_person_without_the_right_is_not_offered_the_withdrawal_and_is_refused
 
 @pytest.mark.postgres_only("more than one person in one books file")
 def test_a_second_owner_may_withdraw(real_books):
-    """A second person added with the owner role on an add_person card is offered the withdrawal, may approve their
+    """A second person made an owner by the books' own login is offered the withdrawal, may approve their
     own card, and the audit row names them."""
     route = _give_consent(real_books)
     owner = door.person(real_books)
-    added = door.act(real_books, "add_person", {"name": "Dana", "role": "owner"}, owner)
-    assert added["kind"] == "card", added
-    assert door.approve(real_books, added["card_id"], added["digest"], owner)["kind"] == "posted"
+    with real_books.begin() as conn:  # no card gives the owner role: the books' own login writes the second owner
+        add_principal(conn, "Dana", ROLES["owner"], [_company(real_books)])
     dana = door.person(real_books, "Dana")
     assert TOOL in _offered(real_books, dana)
 

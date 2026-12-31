@@ -47,6 +47,8 @@ VOUCHER = "stock_landed_cost"
 REVERSAL = VOUCHER + ":reversal"
 MOVED = "stock_landed_cost_moved"
 KIT_BUILD = "mfg_kit_build"  # a kit build has no undo: it is taken apart
+# The visits the card names one by one; the rest are counted, as a card has bounds and the visits grow with the books.
+VISITS_NAMED = 5
 VISIT = "maint_visit_issue"  # a visit has no way on once its freight was undone, so the card warns
 NOTHING_POSTS = "Nothing posts: the landed cost put nothing into stock."
 ZERO = Decimal(0)
@@ -55,7 +57,8 @@ ZERO = Decimal(0)
 class ReverseLandedCost(Input):
     landed_cost: str = Field(min_length=1, max_length=30, description=(
         "The landed cost's number, e.g. LC-2026-00001."))
-    date: dt.date | None = Field(default=None, description="The reversal date; left out, today.")
+    date: dt.date | None = Field(default=None, description=(
+        "The reversal date; left out, today, or the landed cost's own day when that is after today."))
 
 
 @dataclass
@@ -278,7 +281,7 @@ def plan_reversal(ctx: Ctx, inp: ReverseLandedCost) -> ReversalPlan:
     if ctx.conn.execute(select(t.landed_cost_reversal.c.id).where(
             t.landed_cost_reversal.c.landed_cost_id == landed["id"])).first() is not None:
         raise Refusal(f"{number} has already been reversed.", "already_reversed", landed_cost=number)
-    when = inp.date or ctx.today
+    when = s.undo_day(ctx, inp.date, landed["posting_date"])
     posting = ctx.conn.execute(select(m.posting.c.id).where(
         m.posting.c.company_id == ctx.company_id, m.posting.c.voucher_type == VOUCHER,
         m.posting.c.voucher_id == landed["id"], m.posting.c.reverses_posting_id.is_(None))).scalar()
@@ -317,7 +320,7 @@ def plan_reversal(ctx: Ctx, inp: ReverseLandedCost) -> ReversalPlan:
         stock_row = s.stock_item(ctx, value["item_id"])
         methods[value["item_id"]] = stock_row["method"]
         heads = s.stock_heads(ctx, value["item_id"], value["warehouse_id"])
-        s.check_date(ctx, when, heads[0] if heads else None)
+        s.check_date(ctx, when, heads[0] if heads else None, undoes=value["posting_date"])
         if heads:
             read.add(("stock_head", heads[0]["id"]))
         read.add(("stock_ledger_entry", value["id"]))
@@ -430,8 +433,11 @@ def preview_reversal(ctx: Ctx, inp: ReverseLandedCost) -> Preview:
     sh.line("Bill", plan.landed["bill_number"])
     if plan.full:
         sh.line("Back to freight", _parts_said(ctx, sh, plan)[0])
-        for visit in plan.visits:
+        for visit in plan.visits[:VISITS_NAMED]:
             sh.warning(f"After this, {visit} can no longer be cancelled: it used parts with this freight.")
+        if len(plan.visits) > VISITS_NAMED:
+            sh.warning(f"After this, {len(plan.visits) - VISITS_NAMED} more visits can no longer be cancelled: "
+                       "they used parts with this freight.")
     else:
         for line in plan.lines:
             stored, from_stock = sh.quantity(fmt_qty(line.stored_qty)), sh.amount(line.on_hand_share)
@@ -454,7 +460,10 @@ def preview_reversal(ctx: Ctx, inp: ReverseLandedCost) -> Preview:
             sh.book(f"{account['number']} {account['name']}{mapped}: {side} {sh.amount(value)} {ctx.currency}")
     if inp.date is None:
         iso = plan.when.isoformat()
-        sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
+        if plan.when > ctx.today:
+            sh.filled("date", iso, "original_day", s.undo_day_words(iso, plan.landed["number"]))
+        else:
+            sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()

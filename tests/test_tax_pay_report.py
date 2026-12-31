@@ -175,6 +175,36 @@ def test_refusals_write_nothing(engine):
     refused({"tax": "OH-ST-6", "amount": "10.00", "account": "NOPE"}, "tax_account_unknown")
 
 
+def _second_bank(engine):
+    with engine.begin() as conn:
+        ctx = company_ctx(conn)
+        parent = next(r["id"] for r in conn.execute(select(m.account).where(
+            m.account.c.company_id == ctx.company_id, m.account.c.number == "1000")).mappings())
+        conn.execute(m.account.insert().values(
+            id="acct-1110", company_id=ctx.company_id, number="1110", name="Savings", root_type="asset",
+            account_type="bank", is_group=False, parent_id=parent))
+
+
+def test_several_unnamed_bank_accounts_ask_where_the_tax_payment_came_from(engine):
+    add_ohst6(engine)
+    _second_bank(engine)
+    with pytest.raises(Refusal) as e:
+        approvals.propose(engine, REGISTRY.contracts["record_tax_payment"], {"tax": "OH-ST-6", "amount": "10.00"})
+    assert e.value.code == "tax_account_unknown"
+    assert e.value.message.startswith("Which account did the money come from: 1100 ")
+    assert "go into" not in e.value.message
+
+
+def test_several_unnamed_bank_accounts_ask_where_the_tax_refund_goes_into(engine):
+    add_ohst6(engine)
+    _second_bank(engine)
+    with pytest.raises(Refusal) as e:
+        approvals.propose(engine, REGISTRY.contracts["record_tax_refund"], {"tax": "OH-ST-6", "amount": "10.00"})
+    assert e.value.code == "tax_account_unknown"
+    assert e.value.message.startswith("Which account did the money go into: 1100 ")
+    assert "come from" not in e.value.message
+
+
 def test_empty_period_answers_zeros(engine):
     add_ohst6(engine)
     r = owed(engine, {"kind": "from_to", "start": "2026-01-01", "end": "2026-01-31"})

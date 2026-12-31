@@ -1753,6 +1753,45 @@ def payment_amount(ctx: Ctx, value, currency: str | None = None) -> Decimal:
 _RATE_SHAPE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$")
 
 
+
+# The core's rule for an exchange rate that a person names (the card asks, counts at the stored rate of that day
+# too, and warns when the two are far apart) reads the rates a preview took under the first key of the context; the
+# core marks the preview it makes again at the stored rates with the second.
+NAMED_RATES, AT_STORED_RATES = "named_rates", "named_rates_stored"
+
+
+def stored_rate(ctx: Ctx, currency: str, day) -> str | None:
+    """The rate stored for the currency on that day, or None."""
+    try:
+        found = call_service(ctx, "sales", "currency.lookup_rate", {"currency": currency, "date": day.isoformat()})
+    except Refusal as exc:
+        if exc.code == "no_rate":
+            return None
+        raise
+    return found["rate"]
+
+
+def take_named_rate(ctx: Ctx, currency: str, day, named: str) -> str:
+    """The rate an entry takes when a person named one: the named rate, noted for the core's rule; in the preview
+    the core makes again at the stored rates, the stored rate of that day."""
+    rate = named
+    if ctx.extra.get(AT_STORED_RATES):
+        rate = stored_rate(ctx, currency, day)
+        if rate is None:
+            raise Refusal(f"No rate for {currency} is stored for that day.", "no_rate")
+    ctx.extra.setdefault(NAMED_RATES, []).append({"currency": currency, "rate": rate})
+    return rate
+
+
+def keep_draft_rate(ctx: Ctx, currency: str, day, rate: str) -> str:
+    """The rate a draft's submit takes: the draft's own. A draft rate that is not the rate stored for its day was
+    named, so it is taken as a named rate."""
+    stored = stored_rate(ctx, currency, day)
+    if stored is not None and Decimal(stored) == Decimal(rate):
+        return rate
+    return take_named_rate(ctx, currency, day, rate)
+
+
 def _normalize_sent_rate(raw: object) -> str:
     """A sent rate in its stored spelling: Decimal-normalized (no trailing zeros, which the ledger refuses),
     positive, at most 8 places, and a whole part of at most `MAX_INTEGER_DIGITS` digits (rate_too_large)."""
@@ -1774,12 +1813,14 @@ def _normalize_sent_rate(raw: object) -> str:
     return spelling
 
 
-def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False, clearing: bool = False) -> dict:
+def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False, clearing: bool = False,
+                 money_out: bool = False) -> dict:
     """The account the money went into: a named account first, whatever the number of bank accounts; otherwise the
     default when one is marked (only when the caller opts in with `use_default`), else the one bank account;
     several and none named is a question; none at all is refused. With `clearing`, a clearing account is taken
     too when it is named, and when the question comes anyway it is one of the choices, after the bank accounts, by
-    number (not a group, not frozen); it is never the default, and with one bank account there is no question."""
+    number (not a group, not frozen); it is never the default, and with one bank account there is no question.
+    With `money_out` the money left the account, and the question says so (it asks where the money came from)."""
     rows = [dict(r) for r in ctx.conn.execute(select(m.account).where(
         m.account.c.company_id == ctx.company_id)).mappings()]
     eligible = sorted((a for a in rows if a["account_type"] == "bank" and not a["is_group"] and not a["frozen"]),
@@ -1820,7 +1861,8 @@ def bank_account(ctx: Ctx, said: str | None, *, use_default: bool = False, clear
             eligible += sorted((a for a in rows if a["account_type"] == "provider_clearing" and not a["is_group"]
                                 and not a["frozen"]), key=lambda a: a["number"])
             label = [f"{a['number']} {a['name']}" for a in eligible]
-        raise Refusal(f"Which account did the money go into: {', '.join(label)}?", "account_ambiguous", options=label,
+        way = "come from" if money_out else "go into"
+        raise Refusal(f"Which account did the money {way}: {', '.join(label)}?", "account_ambiguous", options=label,
                       field="account",
                       choices=[{"label": lb, "ref": {"account": a["number"]}} for lb, a in zip(label, eligible)])
     return eligible[0]
@@ -1890,8 +1932,8 @@ def plan_payment(ctx: Ctx, customer: dict, amount, received: date, *, invoice: d
             raise Refusal(f"The payment is in {ctx.currency}, so its rate is 1.",
                           "same_currency_rate", field="rate")
     elif normalized is not None:
-        rate_spelling = normalized
-        pay_rate = Decimal(normalized)
+        rate_spelling = take_named_rate(ctx, pay_ccy, received, normalized)
+        pay_rate = Decimal(rate_spelling)
         custom = True
     else:
         try:

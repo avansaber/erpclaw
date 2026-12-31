@@ -94,8 +94,6 @@ def test_a_delivery_with_a_pick_from_the_bin_lowers_the_bin_as_before(engine):
 
 
 def test_the_issue_service_refuses_the_same_way_once_the_head_is_locked(engine):
-    from datetime import date
-
     import pytest
 
     from erpclaw_core.common import Refusal
@@ -105,7 +103,7 @@ def test_the_issue_service_refuses_the_same_way_once_the_head_is_locked(engine):
     with b.engine.begin() as conn:
         ctx = b.ctx(conn)
         with pytest.raises(Refusal) as caught:
-            service.issue(ctx, "sales_delivery", "none", date(2026, 11, 20),
+            service.issue(ctx, "sales_delivery", "none", ctx.today,  # no stock movement is dated after today
                           [{"item": b.ids["Widget"], "warehouse": b.ids["Main Warehouse"], "qty": "30"}],
                           trusted=service.Trusted("the issue service's own check"))
         conn.rollback()

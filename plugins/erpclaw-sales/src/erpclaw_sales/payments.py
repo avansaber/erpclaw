@@ -32,6 +32,7 @@ from erpclaw_core.textkey import text_key
 from . import attachments as at
 from . import discounts as d
 from . import pay_links as pl
+from . import refunds as rf
 from . import service as s
 from . import stock_sales as ss
 from . import tables as t
@@ -246,9 +247,23 @@ def preview_payment(ctx: Ctx, inp: RecordPayment) -> Preview:
         choices=[{"label": way, "ref": {"amount": format(quantize(step, ctx.currency), "f"), "oldest_first": True}}])
 
 
+def _stays(sh: Shown, name: str, left: Decimal, covers: Decimal, parts: list) -> str:
+    """Where the money that no invoice takes goes: first to what the customer owes for refunds whose payments were
+    undone, then as credit."""
+    if not covers:
+        return f"{_money(sh, left)} stays as credit in {name}'s favour."
+    owed = f"{_money(sh, covers)} covers {rf.owed_words(name, parts)}"  # the figures in the order of the words
+    if left == covers:
+        return f"{owed}."
+    return f"{owed}, and {_money(sh, left - covers)} stays as credit in {name}'s favour."
+
+
 def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Preview:
     name, sh = plan.customer["name"], Shown(ctx.currency)
     foreign = plan.rate is not None
+    # money ahead in books money covers first what the customer owes for refunds whose payments were undone
+    covers, owed_parts = (rf.covered(ctx, plan.customer["id"], plan.unallocated)
+                          if not foreign and plan.unallocated > 0 else (Decimal(0), []))
     pay_ccy = plan.currency or ctx.currency
     sh.line("Customer", customer_label(ctx, plan.customer))
     if foreign:
@@ -297,7 +312,10 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
             sh.line("Credit left",
                     f"{fmt(plan.unallocated, pay_ccy)} {pay_ccy} = {sh.amount(func_left)} {ctx.currency}")
         else:
-            sh.line("Credit left", _money(sh, plan.unallocated))
+            if covers:
+                sh.line("Covers", f"{_money(sh, covers)}: {rf.owed_words(name, owed_parts)}")
+            if plan.unallocated > covers:
+                sh.line("Credit left", _money(sh, plan.unallocated - covers))
     if inp.invoice and not inp.customer:
         cust_name = plan.customer["name"]
         inv_number = plan.allocations[0][0]["number"] if plan.allocations else inp.invoice.strip()
@@ -360,11 +378,10 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
                        f"is {where}; {fmt(plan.unallocated, pay_ccy)} {pay_ccy} = {sh.amount(func_left)} "
                        f"{ctx.currency} stays as credit in {name}'s favour.")
         elif none_open:
-            sh.warning(f"{_money(sh, plan.amount)} is {where} {_money(sh, plan.unallocated)} stays as credit in "
-                       f"{name}'s favour.")
+            sh.warning(f"{_money(sh, plan.amount)} is {where} {_stays(sh, name, plan.unallocated, covers, owed_parts)}")
         else:
-            sh.warning(f"{_money(sh, plan.amount)} is {where}; {_money(sh, plan.unallocated)} stays as credit in "
-                       f"{name}'s favour.")
+            sh.warning(f"{_money(sh, plan.amount)} is {where}; "
+                       f"{_stays(sh, name, plan.unallocated, covers, owed_parts)}")
     _small_part(ctx, sh, plan)
     left_out = len(plan.skipped) + len(plan.skipped_opening)
     if left_out > LEFT_OUT_LISTED:
@@ -396,7 +413,8 @@ def _payment_preview(ctx: Ctx, inp: RecordPayment, plan: s.PaymentPlan) -> Previ
     token = state_token(plan.customer["id"], plan.received, plan.bank["id"], plan.amount,
                    *[(i["id"], i["status"], i["outstanding"]) for i, _ in plan.allocations + plan.opening_allocations],
                    *[d["id"] for d in plan.duplicates], *link_words,
-                   *[(i["id"], i["status"], i["outstanding"]) for i in plan.other_open])
+                   *[(i["id"], i["status"], i["outstanding"]) for i in plan.other_open],
+                   *([covers, *[(p.refund, p.payment, p.amount) for p in owed_parts]] if covers else []))
     # the approval amount: what the bank receives, in the books currency
     received = plan.functional_amount if foreign else plan.amount
     # money that no invoice takes, while invoices in another currency are open, is asked about: the person may
@@ -499,8 +517,10 @@ def _status_then(ctx: Ctx, a, payment_id: str) -> str:
     return _STATUS_THEN[s.new_status(to_decimal(a.total), owed, kept, given + written != 0, None, credits != 0)]
 
 
-def _payment_text(ctx: Ctx, pay: dict) -> Result:
-    """The result of a payment, rendered from its stored rows: the commit and the read-back say the same."""
+def _payment_text(ctx: Ctx, pay: dict, covers: Decimal = Decimal(0), owed_parts: list | None = None) -> Result:
+    """The result of a payment, rendered from its stored rows. `covers` is the money ahead that covered what the
+    customer owed for refunds whose payments were undone (`owed_parts`), as the commit worked it out: a retry gets
+    the commit's stored answer, and `payment_by_key` says the rest."""
     pay_ccy = pay.get("currency") or ctx.currency
     if pay_ccy == ctx.currency:
         allocs = ctx.conn.execute(select(t.allocation.c.amount, t.allocation.c.invoice_id, t.invoice.c.number,
@@ -544,6 +564,11 @@ def _payment_text(ctx: Ctx, pay: dict) -> Result:
                 figures.append(value)
             text += " Applied to " + "; ".join(parts) + "."
         left = to_decimal(pay["unallocated"])
+        if covers:
+            shown = _money(sh, covers, "covered", pay["number"])
+            text += f" {shown} of it covers {rf.owed_words(name, owed_parts or [])}."
+            figures.append(shown)
+            left -= covers
         if left > 0:
             credit = _money(sh, left, "credit", pay["number"])
             text += f" {credit} stays as credit in {name}'s favour."
@@ -603,7 +628,12 @@ def commit_payment(ctx: Ctx, inp: RecordPayment, key: str) -> Result:
     r = s.record_payment(ctx, plan, key)
     pl.switch_off(ctx, [inv["number"] for inv, _ in plan.allocations], "paid another way")
     pay = ctx.conn.execute(select(t.payment).where(t.payment.c.id == r["id"])).mappings().one()
-    return _payment_text(ctx, dict(pay))
+    covers, owed_parts = Decimal(0), []
+    if (pay["currency"] or ctx.currency) == ctx.currency and pay["rate"] is None \
+            and to_decimal(pay["unallocated"]) > 0:
+        covers, owed_parts = rf.covered(ctx, pay["customer_id"], to_decimal(pay["unallocated"]),
+                                        leave_out=pay["id"])
+    return _payment_text(ctx, dict(pay), covers, owed_parts)
 
 
 def payment_by_key(ctx: Ctx, key: str) -> Result | None:
@@ -761,7 +791,7 @@ RECORD_PAYMENT = WriteContract(
     "record_payment", "sales", "write",
     "Record money received from a customer.",
     RecordPayment, preview=preview_payment, commit=commit_payment, find_by_operation_key=payment_by_key,
-    read_set=read_set_payment, amounts=("amount", "applied", "credit"),
+    read_set=read_set_payment, amounts=("amount", "applied", "credit", "covered"),
     moves_money=True, policy_class="routine")
 
 REVERSE_PAYMENT = WriteContract(
