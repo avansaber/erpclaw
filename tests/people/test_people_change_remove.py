@@ -34,6 +34,12 @@ def person(engine, name: str = "owner") -> dict:
         return dict(conn.execute(select(m.principal).where(m.principal.c.name == name)).mappings().one())
 
 
+def give_owner_role(engine, name: str) -> None:
+    """A second person with every right: no card gives it, so the test writes it as the books' own login."""
+    with engine.begin() as conn:
+        admin.add_principal(conn, name, admin.ROLES["owner"], [company_ctx(conn).company_id])
+
+
 def card(engine, action: str, fields: dict, who: str = "owner") -> dict:
     from erpclaw_core import door
 
@@ -213,7 +219,7 @@ def test_owner_and_self_refusals(engine):
     approver may not be the person, and a person removed meanwhile is refused."""
     first = first_company(engine)
     done(engine, "add_person", {"name": "Priya", "role": "manager"})
-    done(engine, "add_person", {"name": "Co", "role": "owner"})
+    give_owner_role(engine, "Co")
     before = snapshot(engine)
 
     for action, fields, who, code, words in (

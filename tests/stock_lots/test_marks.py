@@ -12,6 +12,12 @@ from erpclaw_core.common import Refusal, company_ctx
 from lot_support import DAY, make_books, receive_lot, setup_schema
 
 
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
+
+
 def test_lot_on_untracked_item_refuses(engine):
     setup_schema(engine)
     books = make_books(engine)

@@ -143,6 +143,75 @@ def possible_repeats(ctx: Ctx, payments: list[dict], amount: Decimal) -> list[Re
     return list(found.values())
 
 
+@dataclass(frozen=True)
+class OwedBack:
+    """A part of a standing refund that took the money ahead of a payment undone since: that money went back to
+    the customer and never came in, so the customer owes it."""
+    refund: str   # the refund's number
+    payment: str  # the number of the payment that was undone
+    amount: Decimal
+
+
+def owed_back(ctx: Ctx, customer_id: str) -> list[OwedBack]:
+    """Each part of a standing refund of the customer that took the money ahead of a payment undone since, oldest
+    refund first. A part that stands on an invoice is left out: that invoice owes the money again."""
+    a, r, p = t.refund_allocation, t.refund, t.payment
+    rows = ctx.conn.execute(select(r.c.number, p.c.number.label("payment"), a.c.amount).select_from(a.join(
+        r, (r.c.company_id == a.c.company_id) & (r.c.id == a.c.refund_id)).join(
+        p, (p.c.company_id == a.c.company_id) & (p.c.id == a.c.payment_id))).where(
+        a.c.company_id == ctx.company_id, r.c.customer_id == customer_id, r.c.status == "submitted",
+        standing(ctx, r.c.id), a.c.invoice_id.is_(None), p.c.status == "cancelled").order_by(
+        r.c.posting_date, r.c.number, p.c.number)).all()
+    return [OwedBack(row.number, row.payment, to_decimal(row.amount)) for row in rows]
+
+
+def not_covered(owed: list[OwedBack], credit: Decimal) -> list[OwedBack]:
+    """What of `owed` the customer's credit does not cover: the credit covers the oldest refund first."""
+    out = []
+    for part in owed:
+        take = min(credit, part.amount)
+        credit -= take
+        if part.amount > take:
+            out.append(replace(part, amount=part.amount - take))
+    return out
+
+
+def books_credit(ctx: Ctx, customer_id: str, leave_out: str | None = None) -> Decimal:
+    """The customer's money ahead on payments that stand, in books money only (a foreign one is not refunded),
+    without the payment `leave_out`."""
+    q = select(t.payment.c.id, t.payment.c.currency, t.payment.c.rate, t.payment.c.unallocated).where(
+        t.payment.c.company_id == ctx.company_id, t.payment.c.customer_id == customer_id,
+        t.payment.c.status == "submitted")
+    return sum((to_decimal(row.unallocated) for row in ctx.conn.execute(q)
+                if row.id != leave_out and (row.currency or ctx.currency) == ctx.currency and row.rate is None),
+               Decimal("0"))
+
+
+def covered(ctx: Ctx, customer_id: str, money: Decimal, leave_out: str | None = None
+            ) -> tuple[Decimal, list[OwedBack]]:
+    """What `money` ahead of a payment covers first: the parts owed back that the customer's other credit (without
+    the payment `leave_out`) does not cover, oldest first. The money covered, and the parts it touches."""
+    take, parts = Decimal("0"), []
+    for part in not_covered(owed_back(ctx, customer_id), books_credit(ctx, customer_id, leave_out)):
+        if take >= money:
+            break
+        parts.append(part)
+        take += min(part.amount, money - take)
+    return take, parts
+
+
+def owed_words(name: str, parts: list[OwedBack]) -> str:
+    """What the customer owes for these parts, in words: "what the customer owes for refund ..., whose payment
+    ... was undone", with the customer's name."""
+    refunds = list(dict.fromkeys(part.refund for part in parts))
+    payments = list(dict.fromkeys(part.payment for part in parts))
+    which = f"refund {refunds[0]}" if len(refunds) == 1 else \
+        "refunds " + ", ".join(refunds[:-1]) + f" and {refunds[-1]}"
+    whose = f"payment {payments[0]} was undone" if len(payments) == 1 else \
+        "payments " + ", ".join(payments[:-1]) + f" and {payments[-1]} were undone"
+    return f"what {name} owes for {which}, whose {whose}"
+
+
 def repeat_words(repeat: Repeat) -> str:
     """The "Possible repeat" line of a card that records a refund by hand."""
     return (f"Refund {repeat.number} of {repeat.when:%d %b %Y} already refunds the same amount of "
@@ -176,7 +245,7 @@ def money_back_plan(ctx: Ctx, inv: dict, money: Decimal, account: str | None, wh
     stand on it, the newest first, each at most what it paid there. The payments themselves stay as they are."""
     customer = dict(ctx.conn.execute(select(m.party).where(
         m.party.c.company_id == ctx.company_id, m.party.c.id == inv["customer_id"])).mappings().one())
-    bank = s.bank_account(ctx, account)
+    bank = s.bank_account(ctx, account, money_out=True)
     receivable = ledger.account_by_number(ctx, RECEIVABLE)
     ids = list(dict.fromkeys(a["payment_id"] for a in s.live_allocations(ctx, inv["id"])))
     pays = sorted((dict(r) for r in ctx.conn.execute(select(t.payment).where(
@@ -215,7 +284,7 @@ def plan_refund(ctx: Ctx, said: str, amount, account: str | None, method: str | 
     money = _refund_amount(ctx, amount)
     if when > ctx.today:
         raise Refusal("A refund can't be dated in the future.", "future_date")
-    bank = s.bank_account(ctx, account)
+    bank = s.bank_account(ctx, account, money_out=True)
     receivable = ledger.account_by_number(ctx, RECEIVABLE)
     payments = [dict(r) for r in ctx.conn.execute(select(t.payment).where(
         t.payment.c.company_id == ctx.company_id, t.payment.c.customer_id == customer["id"],
@@ -226,18 +295,30 @@ def plan_refund(ctx: Ctx, said: str, amount, account: str | None, method: str | 
     foreign_has_credit = any(
         to_decimal(p["unallocated"]) > 0 for p in payments if _is_foreign(p))
     credited = [(p, to_decimal(p["unallocated"])) for p in payments if not _is_foreign(p)]
-    refundable = sum((u for _, u in credited), Decimal("0"))
+    credit = sum((u for _, u in credited), Decimal("0"))
+    # The credit covers first what the customer owes for refunds whose payments were undone, oldest credit first.
+    owed = owed_back(ctx, customer["id"])
+    held = min(credit, sum((part.amount for part in owed), Decimal("0")))
+    refundable = credit - held
     if money > refundable:
-        if refundable == 0 and foreign_has_credit:
+        if refundable == 0 and foreign_has_credit and held == 0:
             raise Refusal("A refund of credit in a foreign currency is not in ERPClaw yet.",
                           "foreign_refund_unsupported")
-        raise Refusal(f"The refund of {fmt(money, ctx.currency)} {ctx.currency} is more than the refundable "
-                      f"credit {fmt(refundable, ctx.currency)} {ctx.currency} for {customer['name']}.",
-                      "refund_exceeds_credit", field="amount")
-    left, allocations = money, []
+        words = (f"The refund of {fmt(money, ctx.currency)} {ctx.currency} is more than the refundable "
+                 f"credit {fmt(refundable, ctx.currency)} {ctx.currency} for {customer['name']}.")
+        if held:
+            words += (f" {fmt(held, ctx.currency)} {ctx.currency} of the credit covers "
+                      f"{owed_words(customer['name'], owed)}.")
+        elif owed:
+            words += f" New credit goes first to {owed_words(customer['name'], owed)}."
+        raise Refusal(words, "refund_exceeds_credit", field="amount")
+    left, allocations, skip = money, [], held
     for pay, avail in credited:
         if left <= 0:
             break
+        kept = min(skip, avail)
+        skip -= kept
+        avail -= kept
         if avail <= 0:
             continue
         take = min(left, avail)

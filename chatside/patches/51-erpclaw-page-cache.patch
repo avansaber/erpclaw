@@ -1,0 +1,158 @@
+diff --git a/packages/app/public/erpclaw-worker-take-over.js b/packages/app/public/erpclaw-worker-take-over.js
+new file mode 100644
+index 0000000..100d17e
+--- /dev/null
++++ b/packages/app/public/erpclaw-worker-take-over.js
+@@ -0,0 +1,19 @@
++// ERPClaw: the page worker of a new build takes over at once. When it replaces the worker of an older build, it takes
++// each open page of the chat and opens it again, so the page shows the new build: the older worker kept its start
++// page in its cache and answered an open with it, and an open page of the older build would ask for files that the
++// chat server no longer has. The first worker of a browser reloads nothing: its page is already of this build.
++let replacesAnOlderWorker = false
++
++self.addEventListener("install", () => {
++  replacesAnOlderWorker = self.registration.active !== null
++})
++
++self.addEventListener("activate", (event) => {
++  if (!replacesAnOlderWorker) return
++  const claimed = self.clients.claim()
++  event.waitUntil(claimed)
++  // Not part of the activation: a page opened again asks this worker, which answers only once it is active.
++  claimed
++    .then(() => self.clients.matchAll({ type: "window" }))
++    .then((pages) => pages.forEach((page) => page.navigate(page.url).catch(() => undefined)))
++})
+diff --git a/packages/app/vite.pwa.ts b/packages/app/vite.pwa.ts
+index 20661ce..4e7e87b 100644
+--- a/packages/app/vite.pwa.ts
++++ b/packages/app/vite.pwa.ts
+@@ -23,15 +23,17 @@ export function serviceWorker(directory: string) {
+       // Workbox runs after Sentry's upload and cleanup, so do not publish an unuploaded map.
+       sourcemap: false,
+       globDirectory: directory,
+-      clientsClaim: false,
+-      // Keep each open tab on its complete build until all old clients close.
+-      skipWaiting: false,
++      // ERPClaw: a new build's worker takes over at once, and `erpclaw-worker-take-over.js` opens each page of an
++      // older build again, so no tab stays on a build whose files the chat server no longer has.
++      clientsClaim: true,
++      skipWaiting: true,
++      importScripts: ["erpclaw-worker-take-over.js"],
+       inlineWorkboxRuntime: true,
+-      navigateFallback: "/index.html",
+-      // Pairing links must reach the server so it can set the session cookie.
+-      navigateFallbackDenylist: [/^\/(?:api|auth)(?:\/|$)/, /^\/(?:_assets|assets)(?:\/|$)/],
+-      // Include lazy chunks and non-JS dependencies, not just the startup bundle.
+-      globPatterns: ["**/*"],
++      // ERPClaw: the start page is never answered from this cache: no navigation fallback (null, since the plugin
++      // otherwise adds one to index.html), so each open asks the chat server for the page. Only the files with a
++      // fingerprint in their name (the build's `_assets/`, lazy chunks and non-JS dependencies included) are kept.
++      navigateFallback: null,
++      globPatterns: ["_assets/**/*"],
+       globIgnores: ["**/*.map", "_headers", "_redirects"],
+       maximumFileSizeToCacheInBytes: Number.MAX_SAFE_INTEGER,
+       manifestTransforms: [
+diff --git a/packages/cli/src/services/web-ui.ts b/packages/cli/src/services/web-ui.ts
+index 18b59fc..66663e9 100644
+--- a/packages/cli/src/services/web-ui.ts
++++ b/packages/cli/src/services/web-ui.ts
+@@ -49,7 +49,10 @@ function serveUI(
+   if (request.method !== "GET" && request.method !== "HEAD")
+     return Effect.succeed(HttpServerResponse.empty({ status: 405 }))
+   const html = name === "index.html"
+-  const revalidate = html || name === "sw.js" || name === "registerSW.js"
++  // ERPClaw: only the build's files under `_assets/` carry a fingerprint in their name, so only they may stay in the
++  // browser's cache. Every other file (the start page, the worker, the theme script, the manifest, the icons, the
++  // fonts without a fingerprint) is asked for again each time.
++  const revalidate = !name.startsWith("_assets/")
+   const headers = {
+     "content-type": FSUtil.mimeType(name),
+     "cache-control": revalidate ? "no-cache" : "public, max-age=31536000, immutable",
+diff --git a/packages/cli/test/erpclaw-page-cache.test.ts b/packages/cli/test/erpclaw-page-cache.test.ts
+new file mode 100644
+index 0000000..2318975
+--- /dev/null
++++ b/packages/cli/test/erpclaw-page-cache.test.ts
+@@ -0,0 +1,81 @@
++import { NodeFileSystem, NodeHttpServer } from "@effect/platform-node"
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import { HttpServer, HttpServerError, HttpServerRequest } from "effect/http"
++import { createServer } from "node:http"
++import { WebUi } from "../src/services/web-ui"
++
++// ERPClaw: each open of the page asks the chat server for the start page. Only the files with a fingerprint in
++// their name (the build's `_assets/`) may stay in the browser's cache; every other file is asked for again each time.
++const ASSETS = {
++  "index.html": "<html><body>page</body></html>",
++  "_assets/app-Bx3k9QaZ.js": "console.log('page')",
++  "_assets/Inter-Dk2mP0aZ.woff2": new Uint8Array([0, 1, 2]),
++  "oc-theme-preload.js": "preload",
++  "sw.js": "worker",
++  "erpclaw-worker-take-over.js": "take over",
++  "site.webmanifest": "{}",
++  "erpclaw-icon-96.png": new Uint8Array([137, 80, 78, 71]),
++  "icons/dev/web-app-manifest-192x192.png": new Uint8Array([137, 80, 78, 71]),
++  "assets/Inter.ttf": new Uint8Array([0, 1]),
++}
++
++async function headers(paths: string[]) {
++  return Effect.runPromise(
++    Effect.scoped(
++      Effect.gen(function* () {
++        const transform = yield* WebUi.handler({ assets: ASSETS })
++        const http = yield* NodeHttpServer.make(createServer, { host: "127.0.0.1", port: 0 })
++        yield* http.serve(
++          transform(
++            Effect.gen(function* () {
++              const request = yield* HttpServerRequest.HttpServerRequest
++              return yield* Effect.fail(
++                new HttpServerError.HttpServerError({ reason: new HttpServerError.RouteNotFound({ request }) }),
++              )
++            }),
++          ),
++        )
++        const origin = HttpServer.formatAddress(http.address)
++        const out: Record<string, string | null> = {}
++        for (const pathname of paths) {
++          const response = yield* Effect.promise(() => fetch(`${origin}${pathname}`))
++          expect(response.status).toBe(200)
++          out[pathname] = response.headers.get("cache-control")
++        }
++        return out
++      }),
++    ).pipe(Effect.provide(NodeFileSystem.layer)),
++  )
++}
++
++describe("the page after an update", () => {
++  test("the start page and every file without a fingerprint are asked for again; fingerprinted files stay", async () => {
++    const got = await headers([
++      "/",
++      "/server/abc/session/def",
++      "/oc-theme-preload.js",
++      "/sw.js",
++      "/erpclaw-worker-take-over.js",
++      "/site.webmanifest",
++      "/erpclaw-icon-96.png",
++      "/icons/dev/web-app-manifest-192x192.png",
++      "/assets/Inter.ttf",
++      "/_assets/app-Bx3k9QaZ.js",
++      "/_assets/Inter-Dk2mP0aZ.woff2",
++    ])
++    expect(got).toEqual({
++      "/": "no-cache",
++      "/server/abc/session/def": "no-cache",
++      "/oc-theme-preload.js": "no-cache",
++      "/sw.js": "no-cache",
++      "/erpclaw-worker-take-over.js": "no-cache",
++      "/site.webmanifest": "no-cache",
++      "/erpclaw-icon-96.png": "no-cache",
++      "/icons/dev/web-app-manifest-192x192.png": "no-cache",
++      "/assets/Inter.ttf": "no-cache",
++      "/_assets/app-Bx3k9QaZ.js": "public, max-age=31536000, immutable",
++      "/_assets/Inter-Dk2mP0aZ.woff2": "public, max-age=31536000, immutable",
++    })
++  })
++})

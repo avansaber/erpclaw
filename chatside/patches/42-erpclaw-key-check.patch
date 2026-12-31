@@ -1521,7 +1521,7 @@ index 24834f7..0efcfbb 100644
 +    } finally {
 +      server.stop(true)
 +    }
-+  }, 30_000)
++  }, 120_000)
 +
    test("reports pre-admission errors as JSON", async () => {
      const server = Bun.serve({

@@ -15,13 +15,9 @@ from erpclaw_core.plugins import REGISTRY
 from erpclaw_sales import service as s
 from erpclaw_sales import tables as t
 
-pytestmark = pytest.mark.usefixtures("postgresql_only")
-
-
-@pytest.fixture
-def postgresql_only(engine):
-    if engine.dialect.name != "postgresql":
-        pytest.skip("the books run on PostgreSQL only")
+# File books keep the table checks of these rows and not the database's own guards on a status or an amount that its
+# other rows do not justify; the cases below that need those guards run on PostgreSQL only.
+GUARDS = pytest.mark.postgres_only("the database's own guard on an invoice or payment change is not in file books")
 
 
 def count(engine, table):
@@ -240,10 +236,13 @@ def _raw(engine, sql, **params):
 
 
 @pytest.mark.parametrize(("sql", "words"), [
-    ("UPDATE sales_invoice SET outstanding = '100.00', status = 'partly_paid' WHERE id = :id", "outstanding must be"),
+    pytest.param("UPDATE sales_invoice SET outstanding = '100.00', status = 'partly_paid' WHERE id = :id",
+                 "outstanding must be", marks=GUARDS),
     ("UPDATE sales_invoice SET status = 'paid' WHERE id = :id", "ck_sales_invoice_paid_owes_nothing"),
-    ("UPDATE sales_invoice SET status = 'draft', outstanding = '0.00' WHERE id = :id", "never to a draft"),
-    ("UPDATE sales_invoice SET status = 'cancelled', outstanding = '0.00' WHERE id = :id", "posting reversed"),
+    pytest.param("UPDATE sales_invoice SET status = 'draft', outstanding = '0.00' WHERE id = :id",
+                 "never to a draft", marks=GUARDS),
+    pytest.param("UPDATE sales_invoice SET status = 'cancelled', outstanding = '0.00' WHERE id = :id",
+                 "posting reversed", marks=GUARDS),
 ])
 def test_the_database_refuses_an_invoice_change_its_rows_do_not_justify(engine, sql, words):
     inv = invoice(engine)
@@ -252,6 +251,7 @@ def test_the_database_refuses_an_invoice_change_its_rows_do_not_justify(engine, 
     assert words in str(e.value)
 
 
+@GUARDS
 def test_the_database_refuses_a_payment_marked_reversed_without_its_reversal(engine):
     invoice(engine)
     p = pay(engine, "100")

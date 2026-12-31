@@ -56,8 +56,8 @@ def _match_tax(ctx: Ctx, said: str) -> tuple[dict, list[dict]]:
     return matched, versions
 
 
-def _bank(ctx: Ctx, said: str | None) -> dict:
-    """The account the money left: a named account first, whatever the number
+def _bank(ctx: Ctx, said: str | None, kind: str) -> dict:
+    """The account the money left (a payment) or went into (a refund): a named account first, whatever the number
     of bank accounts; otherwise the one bank account. The sales bank-account
     rule, copied (a plugin never imports another plugin's package): every one
     of its refusals is ``tax_account_unknown`` with the same text."""
@@ -86,7 +86,8 @@ def _bank(ctx: Ctx, said: str | None) -> dict:
     if not eligible:
         raise Refusal(f"{ctx.company_name} has no bank account to record it in.", "tax_account_unknown")
     if len(eligible) > 1:
-        raise Refusal(f"Which account did the money go into: {', '.join(label)}?", "tax_account_unknown",
+        way = "come from" if kind == "payment" else "go into"
+        raise Refusal(f"Which account did the money {way}: {', '.join(label)}?", "tax_account_unknown",
                       options=label, field="account",
                       choices=[{"label": lb, "ref": {"account": a["number"]}} for lb, a in zip(label, eligible)])
     return eligible[0]
@@ -152,7 +153,7 @@ def _plan_record(ctx: Ctx, kind: str, said_tax: str, value, when: date,
     if when > ctx.today:
         word = "payment" if kind == "payment" else "refund"
         raise Refusal(f"A tax {word} can't be dated in the future.", "future_date")
-    bank = _bank(ctx, said_account)
+    bank = _bank(ctx, said_account, kind)
     liability = _liability(ctx, matched["liability_account_id"])
     owed_before = _owed_now(ctx, matched["name"])
     owed_after = owed_before - amount if kind == "payment" else owed_before + amount

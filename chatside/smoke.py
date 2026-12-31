@@ -61,6 +61,7 @@ import argparse
 import base64
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -349,22 +350,61 @@ class _Drain(threading.Thread):
             return "".join(self._chunks)
 
 
-def _is_foreign(path: str) -> bool:
-    """True when the binary cannot run on this Linux machine."""
+# The processor names of a program's header, as this machine names them (platform.machine()).
+_ELF_MACHINES = {0x3E: "x86_64", 0xB7: "arm64"}
+_MACHO_CPUS = {0x01000007: "x86_64", 0x0100000C: "arm64"}
+_PE_MACHINES = {0x8664: "x86_64", 0xAA64: "arm64"}
+_MACHINE_NAMES = {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}
+
+
+def _program_kind(path: str) -> tuple[str, frozenset] | None:
+    """The system and the processors a program is built for, from its header; None for a file that is no program
+    of a known kind (a script, say)."""
     try:
         with open(path, "rb") as handle:
-            magic = handle.read(4)
+            head = handle.read(4096)
     except OSError:
+        return None
+
+    def number(at: int, size: int, order: str) -> int | None:
+        part = head[at:at + size]
+        return int.from_bytes(part, order) if len(part) == size else None
+
+    def names(found, table) -> frozenset:
+        return frozenset(table.get(one, "other") for one in found if one is not None)
+
+    if head[:4] == b"\x7fELF":
+        order = "big" if head[5:6] == b"\x02" else "little"
+        return "linux", names([number(18, 2, order)], _ELF_MACHINES)
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"):  # Mach-O, little-endian
+        return "darwin", names([number(4, 4, "little")], _MACHO_CPUS)
+    if head[:4] in (b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):  # Mach-O, big-endian
+        return "darwin", names([number(4, 4, "big")], _MACHO_CPUS)
+    if head[:4] == b"\xca\xfe\xba\xbe":  # Mach-O universal: a list of programs, one per processor
+        count = min(number(4, 4, "big") or 0, 16)
+        return "darwin", names([number(8 + 20 * one, 4, "big") for one in range(count)], _MACHO_CPUS)
+    if head[:2] == b"MZ":  # Windows
+        at = number(0x3C, 4, "little")
+        machine = number(at + 4, 2, "little") if at is not None and head[at:at + 4] == b"PE\x00\x00" else None
+        return "windows", names([machine], _PE_MACHINES)
+    return None
+
+
+def _this_machine() -> tuple[str, str]:
+    """The system and the processor of this machine, named as _program_kind names them."""
+    machine = platform.machine().lower()
+    return platform.system().lower(), _MACHINE_NAMES.get(machine, machine)
+
+
+def _is_foreign(path: str) -> bool:
+    """True when the binary is built for another system or another processor than this machine's, so it cannot
+    run here; a file that is no program of a known kind runs, and a header too short to name its processor is
+    compared by its system only."""
+    kind = _program_kind(path)
+    if kind is None:
         return False
-    if magic[:2] == b"MZ":  # Windows
-        return True
-    return magic in (
-        b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit, little-endian
-        b"\xca\xfe\xba\xbe",  # Mach-O universal
-        b"\xfe\xed\xfa\xcf",  # Mach-O 64-bit, big-endian
-        b"\xfe\xed\xfa\xce",  # Mach-O 32-bit, big-endian
-        b"\xce\xfa\xed\xfe",  # Mach-O 32-bit, little-endian
-    )
+    system, processor = _this_machine()
+    return kind[0] != system or (bool(kind[1]) and processor not in kind[1])
 
 
 def _user_agent(path: str) -> str:

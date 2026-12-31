@@ -25,7 +25,7 @@ import pytest
 from mcp import Client
 from sqlalchemy import select
 
-from erpclaw_core import administration, approvals, consent_withdrawal, door
+from erpclaw_core import administration, approvals, consent_withdrawal, door, hosted_consent
 from erpclaw_core import models as m
 from erpclaw_core.hosted_consent import TEXT, live_consent, route_fields, route_for_request
 from erpclaw_core.plugins import REGISTRY
@@ -234,18 +234,21 @@ def test_a_no_on_one_conversations_card_leaves_the_other_waiting(real_books):
     asyncio.run(scenario())
 
 
-def _give_older_words_consent(engine) -> None:
-    """A consent for the same model and address under the words before: it does not cover the route of today."""
+def _give_older_words_consent(engine, monkeypatch) -> None:
+    """A consent for the same model and address under the words before: it does not cover the route of today. It
+    was given while those words were the words of the books (a card of older words is refused at its Yes)."""
     route = route_for_request("anthropic", "claude-sonnet-5-5", endpoint=ADDRESS)
     older = route_fields(route["profile_name"], route["provider"], route["model_id"], route["endpoint_host"],
                          route_version=route["route_version"], retention_version=route["retention_version"],
                          wording_version=str(int(route["wording_version"]) - 1))
     assert older["route_digest"] != route["route_digest"]
-    card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(older))
-    assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
+    with monkeypatch.context() as patch:
+        patch.setattr(hosted_consent, "WORDING_VERSION", older["wording_version"])
+        card = approvals.propose(engine, REGISTRY.contracts["consent_hosted_model"], dict(older))
+        assert approvals.approve(engine, card.approval_id, card.digest).status == "committed"
 
 
-def test_a_card_ended_by_a_withdrawal_ends_its_waiting_call(real_books):
+def test_a_card_ended_by_a_withdrawal_ends_its_waiting_call(real_books, monkeypatch):
     async def scenario():
         owner = door.person(real_books)
         built = build_open(real_books, owner, open_page=False)
@@ -259,7 +262,7 @@ def test_a_card_ended_by_a_withdrawal_ends_its_waiting_call(real_books):
             assert card is not None and card.action == "consent_hosted_model"
 
             # a Yes under the older words covers another route: this card and its call still wait
-            _give_older_words_consent(real_books)
+            _give_older_words_consent(real_books, monkeypatch)
             assert _live_rows(real_books) == 1
             assert _approval_row(real_books, card.card_id)["status"] == "pending"
             await asyncio.sleep(0.2)

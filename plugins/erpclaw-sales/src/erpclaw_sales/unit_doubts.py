@@ -12,8 +12,11 @@ unit is in doubt when one of these is true:
 4. A credit note: the invoice line was whole cases, and the count that comes back is not.
 5. A delivery of an order or a return of a delivery: the order line (for a return, what the delivery brought of the
    item) was whole cases, and the count read as cases either is all that is left to go out (or to come back), or is
-   less than that and the count is not whole cases. This looks at that line only, never at the sales. A delivery of
-   the rest, a return of everything and a delivery against a pick name no count, so they never get the warning.
+   less than that and the count is not whole cases. A delivery reads this twice, for the order line it falls on, and
+   for all the open lines of the item together (what they ordered and have left); either one is a doubt, so an order
+   of several lines of one item is never read more loosely than its first line. This looks at those lines only,
+   never at the sales. A delivery of the rest, a return of everything and a delivery against a pick name no count,
+   so they never get the warning.
 
 A line said in a unit is checked only the other way round of point 3: its price fits one stock unit, and as the
 price of one of its unit it does not. When one line is in doubt, each line of the card that has a case and no unit
@@ -56,13 +59,15 @@ class Line:
     """One line of a sale as the warning reads it: the item, the count in stock units, the price said for one stock
     unit (None when no price was said), what the line said when it named a unit, for a credit note the count of its
     invoice line (for a delivery the count of its order line, for a return what the delivery brought), and for a
-    delivery or a return what was left to go out or to come back before this line (`room`)."""
+    delivery or a return what was left to go out or to come back before this line (`room`). A delivery also names, in
+    `together`, what all the open order lines of the item ordered and had left before this line."""
     item: dict
     quantity: Decimal
     rate: Decimal | None = None
     said: LineUnits | None = None
     basis: Decimal | None = None
     room: Decimal | None = None
+    together: tuple[Decimal, Decimal] | None = None
 
 
 @dataclass
@@ -191,10 +196,13 @@ def find(ctx: Ctx, customer_id: str | None, lines: list[Line], currency: str, *,
                 continue
             _, per, selling = cases[k]
             if ln.room is not None:  # a delivery or a return: against its order or delivery line, never the sales
-                taken, room = Fraction(ln.quantity) * per, Fraction(ln.room)
-                if ln.basis is not None and _whole(ln.basis, per) and (
-                        taken == room or (taken < room and not _whole(ln.quantity, per))):
-                    doubted.append(k)
+                taken = Fraction(ln.quantity) * per
+                # the line itself, and (a delivery) all the open lines of the item together: either one is a doubt
+                for basis, room in ((ln.basis, ln.room), ln.together or (None, None)):
+                    if basis is not None and _whole(basis, per) and (
+                            taken == Fraction(room) or (taken < Fraction(room) and not _whole(ln.quantity, per))):
+                        doubted.append(k)
+                        break
                 continue
             if credit:
                 if ln.basis is not None and _whole(ln.basis, per) and not _whole(ln.quantity, per):

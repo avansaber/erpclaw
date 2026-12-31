@@ -1,0 +1,241 @@
+diff --git a/packages/app/src/session/erpclaw-books-panel.tsx b/packages/app/src/session/erpclaw-books-panel.tsx
+index 2162e4f..f3e7f53 100644
+--- a/packages/app/src/session/erpclaw-books-panel.tsx
++++ b/packages/app/src/session/erpclaw-books-panel.tsx
+@@ -38,6 +38,8 @@ export function ErpclawBooksPanel(props: { sessionID: string | undefined; messag
+   createEffect(() => erpclawBooksPanel.keep(props.sessionID, panel()))
+   const folded = () => erpclawBooksPanel.folded()
+ 
++  // The panel stands on the theme's ground, so its own lines take the theme's text colours; each document keeps
++  // its own light ground with its text, and each pill sets both.
+   return (
+     <section
+       data-component="erpclaw-books-panel"
+@@ -86,7 +88,7 @@ export function ErpclawBooksPanel(props: { sessionID: string | undefined; messag
+                   "writing-mode": "vertical-rl",
+                   "font-size": "13px",
+                   "font-weight": 600,
+-                  color: "#1a1814",
++                  color: "var(--v2-text-text-base)",
+                 }}
+               >
+                 {BOOKS_PANEL_TITLE}
+@@ -96,7 +98,7 @@ export function ErpclawBooksPanel(props: { sessionID: string | undefined; messag
+         >
+           <div style={{ display: "flex", "flex-direction": "column", gap: "10px", padding: "12px 12px 14px", overflow: "auto" }}>
+             <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
+-              <h2 data-slot="erpclaw-books-panel-title" style={{ "font-size": "15px", "font-weight": 700, color: "#1a1814", margin: 0 }}>
++              <h2 data-slot="erpclaw-books-panel-title" style={{ "font-size": "15px", "font-weight": 700, color: "var(--v2-text-text-base)", margin: 0 }}>
+                 {BOOKS_PANEL_TITLE}
+               </h2>
+               <IconButton
+@@ -125,7 +127,7 @@ export function ErpclawBooksPanel(props: { sessionID: string | undefined; messag
+               {panel().changed ? BOOKS_PANEL_CHANGED : BOOKS_PANEL_UNCHANGED}
+             </p>
+             <Show when={panel().documents.length > 0}>
+-              <p style={{ margin: "4px 0 0", "font-size": "12px", "font-weight": 600, color: "#6b675c" }}>{BOOKS_PANEL_DOCUMENTS}</p>
++              <p style={{ margin: "4px 0 0", "font-size": "12px", "font-weight": 600, color: "var(--v2-text-text-muted)" }}>{BOOKS_PANEL_DOCUMENTS}</p>
+               <ul
+                 data-slot="erpclaw-books-panel-documents"
+                 style={{ margin: 0, padding: 0, "list-style": "none", display: "flex", "flex-direction": "column", gap: "8px" }}
+@@ -143,6 +145,8 @@ export function ErpclawBooksPanel(props: { sessionID: string | undefined; messag
+                         "flex-direction": "column",
+                         gap: "4px",
+                         background: "#ffffff",
++                        color: "#1a1814",
++                        "color-scheme": "light",
+                       }}
+                     >
+                       <span data-slot="erpclaw-books-panel-type" style={{ "font-size": "12px", color: "#6b675c", "overflow-wrap": "anywhere" }}>
+diff --git a/packages/app/src/session/requests/books-card-panel.tsx b/packages/app/src/session/requests/books-card-panel.tsx
+index d649080..63e7f9e 100644
+--- a/packages/app/src/session/requests/books-card-panel.tsx
++++ b/packages/app/src/session/requests/books-card-panel.tsx
+@@ -87,8 +87,12 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+     <div
+       data-component="erpclaw-books-card"
+       data-state={typeof store.card()?.state === "string" ? (store.card()?.state as string) : ""}
++      // ERPClaw: the card has a light look in either theme: its ground, its text and its colour scheme are set here
++      // together, so no part of it takes a colour from the page's theme.
+       style={{
+         background: "#ffffff",
++        color: "#1a1814",
++        "color-scheme": "light",
+         border: `1px solid ${frame().border}`,
+         "border-radius": "14px",
+         "box-shadow": `0 0 0 3px ${frame().glow}`,
+@@ -137,7 +141,7 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+               data-slot="books-card-head"
+               style={{ display: "flex", "align-items": "flex-start", gap: "8px" }}
+             >
+-              <span aria-hidden="true" style={{ color: "#d97706", "font-size": "16px" }}>
++              <span aria-hidden="true" style={{ color: "#b45309", "font-size": "16px" }}>
+                 ⚠
+               </span>
+               <div style={{ flex: "1", "min-inline-size": "0" }}>
+@@ -207,7 +211,7 @@ export function BooksCardView(props: { store: BooksCardStore }) {
+                 <For each={booksWarnings(shown())}>
+                   {(warning) => (
+                     <li style={{ "font-size": "13px", color: "#1a1814" }}>
+-                      <span aria-hidden="true" style={{ color: "#d97706", "margin-right": "6px" }}>
++                      <span aria-hidden="true" style={{ color: "#b45309", "margin-right": "6px" }}>
+                         !
+                       </span>
+                       {warning}
+diff --git a/packages/app/src/session/requests/books-inbox-route.tsx b/packages/app/src/session/requests/books-inbox-route.tsx
+index b30eab2..48f0ef8 100644
+--- a/packages/app/src/session/requests/books-inbox-route.tsx
++++ b/packages/app/src/session/requests/books-inbox-route.tsx
+@@ -53,12 +53,15 @@ function InboxCard(props: { token: string; fetchBooks?: BooksFetch; signIn?: Boo
+ 
+ // One decided card: a line with its title, state and time, as the books
+ // server's waiting page shows it. Settled cards need no store.
++//
++// ERPClaw: the page's own lines stand on the theme's ground, so they take the
++// theme's text colours; each card keeps its own ground and text.
+ function DoneLine(props: { entry: BooksInboxEntry }) {
+   const title = () => textOf(props.entry.title) || textOf(props.entry.action)
+   const pill = () => booksPill(props.entry.state).text
+   const when = () => textOf(props.entry.prepared_at)
+   return (
+-    <li data-slot="books-inbox-done-line" style={{ "font-size": "13px", color: "#1a1814" }}>
++    <li data-slot="books-inbox-done-line" style={{ "font-size": "13px", color: "var(--v2-text-text-base)" }}>
+       {title()} — {pill()} ({when()})
+     </li>
+   )
+@@ -96,23 +99,23 @@ export function BooksInboxRoute(props: { fetchBooks?: BooksFetch; signIn?: Books
+       }}
+     >
+       <div style={{ margin: "0 auto", "max-width": "46em", display: "flex", "flex-direction": "column", gap: "12px" }}>
+-        <h1 data-slot="books-inbox-waiting-title" style={{ "font-size": "20px", color: "#1a1814", margin: "0" }}>
++        <h1 data-slot="books-inbox-waiting-title" style={{ "font-size": "20px", color: "var(--v2-text-text-base)", margin: "0" }}>
+           Waiting for your OK
+         </h1>
+         <Show when={inbox.loading()}>
+-          <p data-slot="books-inbox-loading" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++          <p data-slot="books-inbox-loading" style={{ "font-size": "13px", color: "var(--v2-text-text-muted)", margin: "0" }}>
+             Loading the inbox…
+           </p>
+         </Show>
+         <Show when={inbox.error()}>
+           {(line) => (
+-            <p data-slot="books-inbox-error" role="alert" style={{ "font-size": "13px", color: "#b91c1c", margin: "0" }}>
++            <p data-slot="books-inbox-error" role="alert" style={{ "font-size": "13px", color: "var(--v2-state-fg-danger)", margin: "0" }}>
+               {line()}
+             </p>
+           )}
+         </Show>
+         <Show when={!inbox.loading() && !inbox.error() && waitingTokens().length === 0}>
+-          <p data-slot="books-inbox-empty" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++          <p data-slot="books-inbox-empty" style={{ "font-size": "13px", color: "var(--v2-text-text-muted)", margin: "0" }}>
+             {BOOKS_INBOX_EMPTY_LINE}
+           </p>
+         </Show>
+@@ -126,13 +129,13 @@ export function BooksInboxRoute(props: { fetchBooks?: BooksFetch; signIn?: Books
+             />
+           )}
+         </Key>
+-        <h2 data-slot="books-inbox-done-title" style={{ "font-size": "16px", color: "#1a1814", margin: "12px 0 0" }}>
++        <h2 data-slot="books-inbox-done-title" style={{ "font-size": "16px", color: "var(--v2-text-text-base)", margin: "12px 0 0" }}>
+           Done today
+         </h2>
+         <Show
+           when={inbox.lists().done.length > 0}
+           fallback={
+-            <p data-slot="books-inbox-done-empty" style={{ "font-size": "13px", color: "#6b675c", margin: "0" }}>
++            <p data-slot="books-inbox-done-empty" style={{ "font-size": "13px", color: "var(--v2-text-text-muted)", margin: "0" }}>
+               Nothing decided yet.
+             </p>
+           }
+diff --git a/packages/app/src/session/requests/books-sign-in.ts b/packages/app/src/session/requests/books-sign-in.ts
+index 71f88e9..dc8224b 100644
+--- a/packages/app/src/session/requests/books-sign-in.ts
++++ b/packages/app/src/session/requests/books-sign-in.ts
+@@ -128,7 +128,7 @@ async function signOut(fetchBooks: BooksFetch): Promise<void> {
+     if (watchers.size > 0) return
+     status = document.createElement("aside")
+     status.setAttribute("aria-label", "Books session")
+-    Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
++    Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", colorScheme: "light", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
+     status.textContent = BOOKS_SIGN_OUT_LINE
+     document.body.append(status)
+   }
+@@ -141,7 +141,7 @@ function signedIn(name: string, fetchBooks: BooksFetch) {
+   if (watchers.size > 0) return
+   status = document.createElement("aside")
+   status.setAttribute("aria-label", "Books session")
+-  Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
++  Object.assign(status.style, { position: "fixed", right: "1rem", bottom: "1rem", zIndex: "9998", background: "white", color: "#252525", colorScheme: "light", padding: "0.75rem", border: "1px solid #ddd", borderRadius: "14px" })
+   const label = document.createElement("span")
+   label.textContent = `Signed in to books as ${name} `
+   const button = document.createElement("button")
+@@ -169,7 +169,7 @@ function show(fetchBooks: BooksFetch, leadLine?: string): Promise<boolean> {
+     form.setAttribute("role", "dialog")
+     form.setAttribute("aria-modal", "true")
+     form.setAttribute("aria-label", "Sign in to books")
+-    Object.assign(form.style, { display: "grid", gap: "0.75rem", width: "min(90vw, 400px)", padding: "1.5rem", background: "white", color: "#252525", border: "1px solid #d8b875", borderRadius: "14px", boxShadow: "0 4px 20px #0002" })
++    Object.assign(form.style, { display: "grid", gap: "0.75rem", width: "min(90vw, 400px)", padding: "1.5rem", background: "white", color: "#252525", colorScheme: "light", border: "1px solid #d8b875", borderRadius: "14px", boxShadow: "0 4px 20px #0002" })
+     const title = document.createElement("h2")
+     title.textContent = "Sign in to books"
+     const lead = document.createElement("p")
+diff --git a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+index 3508e22..8d244f4 100644
+--- a/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
++++ b/packages/session-ui/src/tools/erpclaw-books-results-view.tsx
+@@ -16,10 +16,14 @@ import {
+ } from "./erpclaw-books-results"
+ 
+ // The card's look: a white surface with round corners, an
+-// amber frame while it waits, dark green once it is done.
++// amber frame while it waits, dark green once it is done. The look is light
++// in either theme: the ground, the text and the colour scheme are set
++// together, so no part of the card takes a colour from the page's theme.
+ function frame(border: string, glow: string): JSX.CSSProperties {
+   return {
+     background: "#ffffff",
++    color: "#1a1814",
++    "color-scheme": "light",
+     border: `1px solid ${border}`,
+     "border-radius": "14px",
+     "box-shadow": `0 0 0 3px ${glow}`,
+@@ -58,9 +62,10 @@ const textStyle: JSX.CSSProperties = {
+   margin: "6px 0 0",
+ }
+ 
++// A line on the page's own ground, outside a card: the theme's muted text.
+ const mutedStyle: JSX.CSSProperties = {
+   "font-size": "12px",
+-  color: "#6b675c",
++  color: "var(--v2-text-text-muted)",
+ }
+ 
+ function pill(background: string, color: string): JSX.CSSProperties {
+@@ -173,14 +178,18 @@ function ListRows(props: { table: BooksTable }) {
+   )
+ }
+ 
++// The fold stands inside a card, or alone on the page's ground (a loader's answer): its summary takes the colour of
++// the scheme where it stands (light inside a card), and its body sets its text with its ground.
+ function DetailsFold(props: { details: string }) {
+   return (
+     <details data-slot="books-details" style={{ margin: "10px 0 0", "font-size": "12px" }}>
+-      <summary style={{ color: "#3a5a4e", cursor: "pointer" }}>Details</summary>
++      <summary style={{ color: "light-dark(#3a5a4e, #9fd3bd)", cursor: "pointer" }}>Details</summary>
+       <pre
+         data-slot="books-details-body"
+         style={{
+           background: "#f6f4ef",
++          color: "#1a1814",
++          "color-scheme": "light",
+           border: "1px solid #e3ded2",
+           "border-radius": "8px",
+           padding: "8px 10px",
+@@ -384,7 +393,7 @@ export function BooksResultsTool(props: ToolProps) {
+           <pre
+             data-component="erpclaw-books-result"
+             data-kind="raw"
+-            style={{ ...textStyle, background: "#f6f4ef", padding: "8px 10px", "border-radius": "8px" }}
++            style={{ ...textStyle, background: "#f6f4ef", "color-scheme": "light", padding: "8px 10px", "border-radius": "8px" }}
+           >
+             {found().text}
+           </pre>

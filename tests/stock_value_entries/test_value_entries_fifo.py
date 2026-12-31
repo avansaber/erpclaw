@@ -5,12 +5,20 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from sqlalchemy import select
 
 from erpclaw_stock import tables as t
 
-from value_entries_books import (add_value, check_ok, groups_of, head_of, make_books,
+from value_entries_books import (DAY, add_value, check_ok, groups_of, head_of, make_books,
                                  receive, receive_internal, sell)
+
+
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
 
 D = Decimal
 

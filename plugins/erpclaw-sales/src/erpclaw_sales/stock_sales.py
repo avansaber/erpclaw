@@ -713,6 +713,8 @@ class DeliveryPlan:
     stock: StockPlan  # its issues keyed by the part's place in `lines`: one order line may ship from two warehouses
     pick: PickedDelivery | None = None
     left: list[Decimal] = field(default_factory=list)  # for each line asked, what its order line had left before it
+    # for each line asked, what all the open order lines of the item ordered and had left before it, together
+    together: list[tuple[Decimal, Decimal]] = field(default_factory=list)
 
 
 def _open_for_delivery(ctx: Ctx, order: dict, when: date) -> OrderState:
@@ -733,6 +735,7 @@ def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | 
     left = {ln["id"]: to_decimal(ln["quantity"]) - state.delivered[ln["id"]] for ln in state.lines}
     picked: list[tuple[dict, dict, Decimal, str | None, dict]] = []
     before: list[Decimal] = []
+    together: list[tuple[Decimal, Decimal]] = []
     if asked is None:
         picked = [(ln, items[ln["item_id"]], left[ln["id"]], None, {}) for ln in state.lines if left[ln["id"]] > 0]
     else:
@@ -745,6 +748,10 @@ def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | 
             if qty > left[ln["id"]]:
                 raise Refusal(f"{order['number']} has {fmt_qty(left[ln['id']])} of {item['name']} left to deliver, "
                               f"less than {fmt_qty(qty)}.", "over_delivery")
+            # the line the delivery falls on is read as it is, and all the open lines of the item together too
+            open_lines = [x for x in on if left[x["id"]] > 0] or [ln]
+            together.append((sum((to_decimal(x["quantity"]) for x in open_lines), ZERO),
+                             sum((left[x["id"]] for x in open_lines), ZERO)))
             before.append(left[ln["id"]])
             left[ln["id"]] -= qty
             picked.append((ln, item, qty, said, fields))
@@ -755,7 +762,7 @@ def plan_delivery(ctx: Ctx, order: dict, asked: list[tuple[dict, Decimal, str | 
                                       serial=fields.get("serial")), ZERO, **fields)
               for n, (ln, it, q, said, fields) in enumerate(picked) if is_stock(it)]
     return DeliveryPlan(order, when, [(ln, it, q) for ln, it, q, _, _ in picked],
-                        preview_issue(ctx, "sales_delivery", when, wanted), left=before)
+                        preview_issue(ctx, "sales_delivery", when, wanted), left=before, together=together)
 
 
 def warehouse_service(ctx: Ctx, service: str, **inp) -> dict:

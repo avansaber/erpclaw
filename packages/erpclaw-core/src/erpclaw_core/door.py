@@ -534,11 +534,14 @@ def _lookup(engine, card_id: str):
         return row, head[0] if head else 0
 
 
-def _ledger(engine, company_id: str, last_seq: int) -> list[dict]:
+def _ledger(engine, company_id: str, seqs) -> list[dict]:
+    """The postings with these numbers: the ones one approval made, never those of another person's Yes."""
     post, entry, account, party = m.posting, m.ledger_entry, m.account, m.party
+    if not seqs:
+        return []
     with db.read_only(engine) as conn:
         postings = conn.execute(select(post).where(
-            post.c.company_id == company_id, post.c.seq > last_seq
+            post.c.company_id == company_id, post.c.seq.in_(list(seqs))
         ).order_by(post.c.seq)).mappings().all()
         out = []
         for posting in postings:
@@ -628,6 +631,19 @@ def _single_person_refusal(engine, action, principal) -> dict | None:
     return None
 
 
+def _approver_name(engine, card_id: str, asked_by: str) -> str:
+    """The name of the person who approved the card, read from the card: a second Yes on a card that is approved
+    already gets the answer of the first, so the person who asks now is not the one who approved."""
+    with db.read_only(engine) as conn:
+        approver = conn.execute(select(m.approval.c.approved_by).where(m.approval.c.id == card_id)).scalar_one_or_none()
+        if approver is None:
+            return asked_by
+        try:
+            return principals.by_id(conn, approver)["name"]
+        except Refusal:
+            return asked_by
+
+
 def _approve_card(engine, card_id: str, digest: str, principal, open_mode: bool = False,
                   policy_post: bool = False) -> dict:
     """The one approval of the door, for a Yes and for a policy post alike."""
@@ -636,7 +652,7 @@ def _approve_card(engine, card_id: str, digest: str, principal, open_mode: bool 
         return _refusal(found[0]["contract"] if found else None, "no_person", _no_person_text())
     if found is None:
         return _refusal(None, "no_card", "That approval card does not exist.")
-    row, last_seq = found
+    row = found[0]
     action = row["contract"]
     refused = _single_person_refusal(engine, action, principal)
     if refused is not None:
@@ -657,9 +673,10 @@ def _approve_card(engine, card_id: str, digest: str, principal, open_mode: bool 
             except Refusal:
                 prepared_by = row["principal_id"]
         return {"kind": "posted", "card_id": card_id, "action": action,
-                "prepared_by": prepared_by, "approved_by": actor, "text": outcome.text,
+                "prepared_by": prepared_by, "approved_by": _approver_name(engine, card_id, actor),
+                "text": outcome.text,
                 "data": outcome.data, "amounts": outcome.amounts,
-                "ledger": [] if action == WITHDRAW_CONSENT else _ledger(engine, row["company_id"], last_seq)}
+                "ledger": [] if action == WITHDRAW_CONSENT else _ledger(engine, row["company_id"], outcome.posted_seqs)}
     if outcome.status == "superseded" and outcome.card is not None:
         with db.read_only(engine) as conn:
             fresh = dict(conn.execute(

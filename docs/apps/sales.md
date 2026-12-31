@@ -45,7 +45,7 @@ A repeating invoice that exists keeps the rates it stored, and an invoice made f
 A new price list rate does not change them. To change a repeating invoice, change its items. The card that puts a customer on a price list names the repeating invoices that keep their price, each with its rate.
 An order or a quote line made before 3.15.0 does not know whether its rate came from a price list. Its invoice reads the rate as the item's own price when it is that price, and the answer says so. Name the tax on the invoice when that is not what you meant.
 You can change a sales order only before anything is delivered.
-A refund you record yourself comes from money the customer paid that is not used yet.
+A refund you record yourself comes from money the customer paid that is not used yet. When a payment is undone after part of it was refunded, the customer owes that part: their money ahead in the books currency, held or next to come, covers it first, and the answer of a payment you record says so.
 Money given back on an invoice (a card refund, a return at the till, a credit note with its money) stands on that invoice: it owes that money again, and the payment, its bank line and a closed bank statement stay as they are.
 A refund takes the payment's money that is not used yet first, then the invoice. When a payment paid two invoices and a part could come off either, the card asks which one.
 A refund is dated on the day of its payment or later.

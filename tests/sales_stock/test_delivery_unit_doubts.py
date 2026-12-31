@@ -125,6 +125,39 @@ def test_the_second_line_of_one_item_counts_with_what_the_first_one_left(books):
     assert _delivered_count(eng, out["data"]["number"]) == first + 2
 
 
+def test_an_order_of_two_lines_of_one_item_reads_all_the_open_lines_not_the_first(books):
+    eng, owner = books
+    _stocked(eng, owner)
+    two = _post(eng, owner, "create_sales_order", {"customer": ACME, "items": [
+        {"item": CHUTNEY, "quantity": str(FACTOR)}, {"item": CHUTNEY, "quantity": str(FACTOR)}]})["data"]["number"]
+    _limit(eng, owner)
+    # two read as cases are 2 cases, all that the two lines have left: it warns (the first line alone has 1 case)
+    card = _delivery(eng, owner, two, (2, {}))
+    assert card["kind"] == "card", card
+    assert _warnings(card) == [_count_words(2)]
+    assert _units_row(card) == [ONE]
+    # after the first line is delivered whole, the second is the only open line, and the same count is more than
+    # is left: quiet, as on an order of one line
+    _within(eng, owner, "deliver_order", {"order": two, "items": _lines((1, {"unit": CASE}))})
+    out = _within(eng, owner, "deliver_order", {"order": two, "items": _lines((2, {}))})
+    assert _delivered_count(eng, out["data"]["number"]) == 2
+
+
+def test_a_whole_case_line_beside_a_loose_line_of_one_item_warns_as_its_first_line_alone_does(books):
+    eng, owner = books
+    _stocked(eng, owner)
+    mixed = _post(eng, owner, "create_sales_order", {"customer": ACME, "items": [
+        {"item": CHUTNEY, "quantity": str(2 * FACTOR)}, {"item": CHUTNEY, "quantity": "5"}]})["data"]["number"]
+    _limit(eng, owner)
+    # all the open lines together are not whole cases, but the first line is: 2 read as cases are all of it, and
+    # 1 read as a case is less than it and not whole cases
+    for count in (2, 1):
+        card = _delivery(eng, owner, mixed, (count, {}))
+        assert card["kind"] == "card", card
+        assert _warnings(card) == [_count_words(count)]
+        assert _units_row(card) == [ONE]
+
+
 # ---------------------------------------------------------------- a return of a delivery
 
 def test_a_return_of_a_few_pieces_of_a_delivery_of_whole_cases_warns_and_a_whole_case_and_everything_stay_quiet(

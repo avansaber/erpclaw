@@ -263,8 +263,11 @@ def test_taxed_bill_without_receipt_warns_and_opens_a_second_payable(engine):
         "lines": [{"account": "Electricity", "amount": "920.00", "taxes": ["INPUT10"]}],
         "date": BILL_DATE}, owner)
     assert card["kind"] == "card", card
-    assert len(card["warnings"]) == 1
-    assert gr_number in card["warnings"][0] and "920.00" in card["warnings"][0]
+    supplier_line, owed_line, advice = card["warnings"]
+    assert SUPPLIER in supplier_line and "still owed" in supplier_line
+    assert owed_line.startswith("Still owed on")
+    assert gr_number in owed_line and "920.00" in owed_line
+    assert "goods_received" in advice and "instead of opening a second one" in advice
     posted = door.approve(engine, card["card_id"], card["digest"], owner)
     assert posted["kind"] == "posted", posted
     rows = _open_payables(engine, cid)

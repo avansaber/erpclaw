@@ -11,9 +11,10 @@ from pydantic import BeforeValidator, Field
 from sqlalchemy import select
 
 from erpclaw_core import models as m
+from erpclaw_core import principals
 from erpclaw_core.common import Ctx, Refusal, audit, new_id
 from erpclaw_core.plugins import call_service, is_enabled
-from erpclaw_core.contracts import (Amount, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract, state_token,
+from erpclaw_core.contracts import (Amount, ApprovalNeeds, Input, Preview, Result, Service, ServiceModel, Shown, WriteContract, state_token,
                                     Money as ServiceMoney)
 from erpclaw_core.dates import display_day
 from erpclaw_core.money import MAX_INTEGER_DIGITS, quantize, upper_code
@@ -62,27 +63,33 @@ def _normalize_rate(raw: object) -> str:
     return spelling
 
 
-def _reference(ctx: Ctx, base: str) -> tuple[str, str, str] | None:
-    """The Frankfurter reference as (raw, suggested, as_of), or None; cached per transaction. The exchange rates
-    plugin's service fetches it; callers ask only while that plugin is on."""
+def _reference(ctx: Ctx, base: str, day: dt.date | None = None) -> tuple[str, str, str] | None:
+    """The Frankfurter reference as (raw, suggested, as_of), or None; cached per transaction and per day asked. With
+    a day, the rate published for that day (a day with none gives the last one before it), never a later one; with
+    none, the latest published. The exchange rates plugin's service fetches it; callers ask only while that plugin
+    is on."""
     quote = ctx.currency
     cache_key = "currency_reference"
     cached = ctx.extra.get(cache_key)
     if not isinstance(cached, dict):
         cached = {}
         ctx.extra[cache_key] = cached
-    map_key = f"{base}-{quote}"
+    map_key = f"{base}-{quote}-{day.isoformat() if day else 'latest'}"
     if map_key in cached:
         return cached[map_key]
+    asked = {"base": base, "quote": quote}
+    if day is not None:
+        asked["date"] = day.isoformat()
     try:
-        found = call_service(ctx, "currency", "exchange_rates.reference_rate", {"base": base, "quote": quote})
+        found = call_service(ctx, "currency", "exchange_rates.reference_rate", asked)
         value = Decimal(found["rate"])
         as_of = found["date"]
         display_day(as_of)
+        later = day is not None and dt.date.fromisoformat(str(as_of)) > day
     except (Refusal, InvalidOperation, ValueError, KeyError, TypeError):
         cached[map_key] = None
         return None
-    if not value.is_finite():
+    if not value.is_finite() or later:
         cached[map_key] = None
         return None
     result = (format(value, "f"), format(value.normalize(), "f"), as_of)
@@ -106,19 +113,17 @@ def _resolve(ctx: Ctx, inp: SetExchangeRate) -> tuple[str, str, dt.date]:
                 "Ask the owner for the rate, or switch on the exchange rates app for its reference rate.",
                 "no_reference_rate", field="rate",
                 next_action="switch_on_plugin", next_fields={"plugin": "exchange_rates"})
-        ref = _reference(ctx, code)
+        if inp.date is not None and inp.date > ctx.today:
+            raise Refusal("That date is in the future.", "future_date", field="date")
+        ref = _reference(ctx, code, inp.date)
+        none = (f"No rate was sent and Frankfurter published no reference rate for {code}"
+                f"{'' if inp.date is None else ' on ' + display_day(inp.date)}. Ask the owner for the rate.")
         if ref is None:
-            raise Refusal(
-                f"No rate was sent and Frankfurter published no reference rate for {code}. "
-                "Ask the owner for the rate.",
-                "no_reference_rate", field="rate")
+            raise Refusal(none, "no_reference_rate", field="rate")
         try:
             spelling = _normalize_rate(ref[1])
         except Refusal:
-            raise Refusal(
-                f"No rate was sent and Frankfurter published no reference rate for {code}. "
-                "Ask the owner for the rate.",
-                "no_reference_rate", field="rate") from None
+            raise Refusal(none, "no_reference_rate", field="rate") from None
     else:
         spelling = _normalize_rate(inp.rate)
     day = inp.date or ctx.today
@@ -148,7 +153,7 @@ def _shown_reference(ctx: Ctx) -> str | None:
     return None
 
 
-def _reference_line(ctx: Ctx, base: str) -> str:
+def _reference_line(ctx: Ctx, base: str, day: dt.date | None = None) -> str:
     """The Frankfurter reference for display only; any failure is the fallback line, never a refusal.
 
     The line is advice, not part of what posts: at the approval's recheck it is the line the card showed, never
@@ -159,13 +164,78 @@ def _reference_line(ctx: Ctx, base: str) -> str:
         return shown
     if not is_enabled(ctx.conn, "exchange_rates"):
         return "No reference rate is fetched while the exchange rates app is off."
-    ref = _reference(ctx, base)
+    ref = _reference(ctx, base, day)
     if ref is None:
         return "No reference rate today."
     raw, suggested, as_of = ref
     quote = ctx.currency
     shown = display_day(as_of)
     return f"Reference: 1 {base} = {raw} {quote} on {shown} (Frankfurter). Suggested rate: {suggested}."
+
+
+OWNER_NEEDS = ApprovalNeeds(rights=("administer_users",))  # only the owner holds this right
+NEAR = Decimal("0.05")  # a typed rate further than this share from its base waits for the owner
+_REFERENCE_SHAPE = re.compile(
+    r"^Reference: 1 [A-Z]{3} = (?P<rate>[0-9]+(\.[0-9]+)?) [A-Z]{3} on (?P<day>[0-9]{1,2} [A-Za-z]+ [0-9]{4}) "
+    r"\(Frankfurter\)\.")
+_MONTH = {display_day(dt.date(2000, month, 1)).split()[1]: month for month in range(1, 13)}
+
+
+def _reference_base(line: str, day: dt.date) -> tuple[Decimal, dt.date] | None:
+    """The reference rate the card's Reference line names, with its day, when it is the reference of the card's
+    day: the latest published on or before it. Read from the line itself, so at the Yes it is the line the card
+    showed, never a new fetch."""
+    found = _REFERENCE_SHAPE.match(line)
+    if found is None:
+        return None
+    number, month, year = found["day"].split()
+    if month not in _MONTH:
+        return None
+    try:
+        as_of = dt.date(int(year), _MONTH[month], int(number))
+        rate = Decimal(found["rate"])
+    except (ValueError, InvalidOperation):
+        return None
+    if as_of > day or rate <= 0:
+        return None
+    return rate, as_of
+
+
+def _stored_base(ctx: Ctx, code: str, day: dt.date) -> tuple[Decimal, dt.date] | None:
+    """The last rate stored for the currency on the day or before it (the rate of the same day when the card
+    replaces it), or None."""
+    row = ctx.conn.execute(select(t.currency_rate.c.rate, t.currency_rate.c.rate_date).where(
+        t.currency_rate.c.company_id == ctx.company_id, t.currency_rate.c.currency == code,
+        t.currency_rate.c.rate_date <= day).order_by(t.currency_rate.c.rate_date.desc()).limit(1)).first()
+    if row is None:
+        return None
+    rate_date = row.rate_date if isinstance(row.rate_date, dt.date) else dt.date.fromisoformat(str(row.rate_date))
+    return Decimal(row.rate), rate_date
+
+
+def _percent(part: Decimal) -> str:
+    return format((part * 100).quantize(Decimal("0.1")).normalize(), "f")
+
+
+def _far_from_base(ctx: Ctx, code: str, spelling: str, day: dt.date, reference: str) -> str | None:
+    """Why a typed rate waits for the owner, in one line, or None when it does not: it is more than 5% away from
+    its base, or it has none. The base is the reference rate of that day, else the last stored rate."""
+    typed, quote = Decimal(spelling), ctx.currency
+    base = _reference_base(reference, day)
+    words = "the reference rate of {day}"
+    if base is None:
+        base = _stored_base(ctx, code, day)
+        words = "the rate stored from {day}"
+    if base is None:
+        return (f"No rate is stored for {code} on or before {display_day(day)} and there is no reference rate to "
+                "compare with, so this card waits for the owner.")
+    rate, since = base
+    difference = abs(typed - rate) / rate
+    if difference <= NEAR:
+        return None
+    side = "above" if typed > rate else "below"
+    return (f"The rate is {_percent(difference)}% {side} {words.format(day=display_day(since))}, 1 {code} = "
+            f"{format(rate.normalize(), 'f')} {quote}, so this card waits for the owner.")
 
 
 def preview_set_rate(ctx: Ctx, inp: SetExchangeRate) -> Preview:
@@ -175,9 +245,16 @@ def preview_set_rate(ctx: Ctx, inp: SetExchangeRate) -> Preview:
     sh.line("Currency", code)
     sh.line("Rate", f"1 {code} = {spelling} {ctx.currency}")
     sh.line("From date", display_day(day))
-    sh.line(_REFERENCE_LABEL, _reference_line(ctx, code))
+    # with no rate sent, the rate and its reference are those of the day asked
+    asked = inp.date if inp.rate is None else None
+    reference = _reference_line(ctx, code, asked)
+    sh.line(_REFERENCE_LABEL, reference)
+    # a typed rate: its base is that reference when it is of the card's day (on or before it), else the stored rate
+    why = None if inp.rate is None else _far_from_base(ctx, code, spelling, day, reference)
+    if why is not None and ctx.extra.get("preparer_id") != principals.owner(ctx.conn)["id"]:
+        sh.warning(why)  # the owner's own card needs no word: the owner approves it
     if inp.rate is None:
-        ref = _reference(ctx, code)
+        ref = _reference(ctx, code, asked)
         as_of = ref[2] if ref is not None else day.isoformat()
         try:
             shown = display_day(as_of)
@@ -190,7 +267,8 @@ def preview_set_rate(ctx: Ctx, inp: SetExchangeRate) -> Preview:
         sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     sh.book("Nothing is posted. New documents use this rate.")
     sh.title("Set an exchange rate")
-    return Preview(sh.card(), state_token(code, spelling, day.isoformat(), ctx.currency, row["rate"] if row else ""))
+    return Preview(sh.card(), state_token(code, spelling, day.isoformat(), ctx.currency, row["rate"] if row else ""),
+                   needs=None if why is None else OWNER_NEEDS)
 
 
 def read_set_rate(ctx: Ctx, inp: SetExchangeRate) -> list[tuple[str, str]]:

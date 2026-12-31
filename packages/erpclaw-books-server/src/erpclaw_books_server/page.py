@@ -277,7 +277,8 @@ async def _sent_pick(request: Request) -> dict:
 
 async def _end_superseded_consents(engine, store: CardStore, result: dict, validity) -> None:
     """After a posted consent or withdrawal, the waiting consent cards that the books ended with it end here too:
-    a Yes ends the other cards of its own route, a withdrawal ends every card of its connection."""
+    a Yes ends the other cards of its own route and the cards of older words of its connection, a withdrawal ends
+    every card of its connection. Each shows the words and the code the books ended it with."""
     if result.get("kind") != "posted" or result.get("action") not in (consent_withdrawal.NAME,
                                                                        consent_withdrawal.CONSENT):
         return
@@ -290,16 +291,18 @@ async def _end_superseded_consents(engine, store: CardStore, result: dict, valid
     def superseded():
         a = m.approval
         with db.read_only(engine) as conn:
-            return {aid: json.loads(decision)["text"] for aid, decision in conn.execute(
+            return {aid: json.loads(decision) for aid, decision in conn.execute(
                 select(a.c.id, a.c.decision_json).where(a.c.id.in_(waiting), a.c.status == "superseded"))}
 
     ended = await anyio.to_thread.run_sync(superseded)
     with cards._LOCK:
         for card in store._cards.values():
             if card.state == WAITS and card.card_id in ended:
-                cards.apply_door_answer(card, {"kind": "refusal", "action": card.action, "code": "superseded",
-                                               "field": None, "text": ended[card.card_id], "choices": [],
-                                               "next_action": None}, note=None, valid_for=validity, now=utcnow())
+                decision = ended[card.card_id]
+                cards.apply_door_answer(card, {"kind": "refusal", "action": card.action,
+                                               "code": decision.get("code") or "superseded", "field": None,
+                                               "text": decision["text"], "choices": [], "next_action": None},
+                                        note=None, valid_for=validity, now=utcnow())
 
 
 def _is_version_number(sent) -> bool:

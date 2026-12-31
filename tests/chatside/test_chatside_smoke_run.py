@@ -220,9 +220,15 @@ def test_foreign_binary_with_the_wrong_channel_fails(tmp_path):
     assert "channel" in r.stdout
 
 
-def test_is_foreign_magics():
+def test_is_foreign_magics(monkeypatch):
     assert smoke_mod._is_foreign.__doc__
     import tempfile
+
+    # The cases are those of a Linux machine on x86_64, wherever the test runs.
+    sys.path.insert(0, str(REPO / "tests" / "chatside"))
+    from test_smoke_machine import _on
+
+    _on(monkeypatch, "linux-x64")
 
     with tempfile.TemporaryDirectory() as tmp:
         cases = {

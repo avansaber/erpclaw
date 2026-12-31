@@ -23,6 +23,12 @@ from erpclaw_stock.service import Trusted
 from lot_support import DAY, check_ok, ctx_of, make_books, receive_lot, sell, setup_schema
 
 
+@pytest.fixture(autouse=True)
+def today_is_the_books_day(monkeypatch):
+    """These books move stock on DAY: that is their today, as no stock movement is dated after today."""
+    monkeypatch.setenv("ERPCLAW_TODAY", DAY.isoformat())
+
+
 def _entries(books) -> int:
     with books["engine"].connect() as conn:
         return conn.execute(select(func.count()).select_from(t.entry).where(

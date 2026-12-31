@@ -4,13 +4,14 @@
 
 This app puts a pay link on an open invoice.
 Your customer pays by card through your own account.
-You check for card payments and post them in one card.
+Each day the books server runs, it checks for card payments and keeps what it finds apart. You can ask for a check at any time.
+You post what they found in one card.
 
 ## A typical day
 
 You make a pay link for an open invoice.
 You send the link to the customer.
-Later you check for payments and post what arrived.
+Later the daily check, or your own, has found what arrived. You post it.
 
 ## What you ask the chat
 

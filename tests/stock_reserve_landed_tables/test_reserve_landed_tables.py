@@ -110,7 +110,7 @@ def test_reservation_keys_and_purpose(books):
         refused(conn, t.reservation.insert().values(
             **reserve_row(books, "RSV-2026-00007", qty="0")), "ck_stock_reservation_qty_positive")
         refused(conn, t.reservation.insert().values(
-            **reserve_row(books, "RSV-2026-00008", qty="40.00001")), "ck_stock_reservation_qty_canonical")
+            **reserve_row(books, "RSV-2026-00008", qty="40.0010")), "ck_stock_reservation_qty_canonical")
 
 
 def test_reservation_keeps_an_unknown_order_number_as_text(books):

@@ -31,7 +31,10 @@ This computer reaches the reference service.
 
 The rate is a reference only.
 It is not from your books.
-It is never posted to your books.
+This app never stores it and never posts it.
+The Currency app can store it as a rate after your Yes.
+It does so when you set a rate and give no figure.
+Then new documents use that rate.
 Only two currency codes and a date go out.
 Nothing from your books goes out.
 

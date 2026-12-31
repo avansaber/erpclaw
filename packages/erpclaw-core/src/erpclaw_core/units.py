@@ -173,8 +173,9 @@ def stock_quantity(ctx: Ctx, item: dict, quantity: Decimal, unit: str) -> Conver
 
 def _said_unit(units: list[dict], stock: dict, item: dict, said: str, field: str) -> dict:
     """The unit row a person said for an item: its full name, then the units of the item itself, then all units.
-    An unknown unit, or one of another category, asks with the units of the stock unit's category as choices, on
-    `field`."""
+    An unknown unit asks with the units of this item alone (stock, buying, selling) as choices, on `field`, and
+    names its stock unit, so that one answer is enough; a unit of another category asks with the same choices.
+    The units of other items never stand among them."""
     try:
         found = _full_name_match(units, said)
         if found is None:
@@ -184,15 +185,35 @@ def _said_unit(units: list[dict], stock: dict, item: dict, said: str, field: str
     except Refusal as refusal:
         if refusal.code != "unit_unknown":
             raise
-        names = _category_names(units, stock["category"])
-        raise Refusal(refusal.message, refusal.code, options=names, field=field,
-                      choices=_choices(names)) from None
+        names = _item_unit_names(units, stock, item)
+        raise Refusal(f"{refusal.message} {_item_units_words(units, stock, item)}", refusal.code, options=names,
+                      field=field, choices=_choices(names)) from None
     if found["category"] != stock["category"]:
-        names = _category_names(units, stock["category"])
+        names = _item_unit_names(units, stock, item)
         raise Refusal(f"{_cap(found['name'])} is a {found['category']} unit. "
                       f"{_cap(stock['name'])} is the stock unit: both must share a category.",
                       "unit_wrong_category", options=names, field=field, choices=_choices(names))
     return found
+
+
+def _item_unit_names(units: list[dict], stock: dict, item: dict) -> list[str]:
+    """The names of the units of this item that a quantity of it can be given in: its stock unit, then its buying
+    and its selling unit when they share the stock unit's category."""
+    return [r["name"] for r in _own_rows(units, stock, item) if r["category"] == stock["category"]]
+
+
+def _item_units_words(units: list[dict], stock: dict, item: dict) -> str:
+    """The units of this item in one sentence, its stock unit named as such and each other unit with how many
+    stock units it holds: "The units of Flour are kg (its stock unit) and sack (25 kg)."."""
+    shown = [f"{stock['name']} (its stock unit)"]
+    for row in _own_rows(units, stock, item)[1:]:
+        if row["category"] == stock["category"]:
+            per = _quantize_half_up(Fraction(row["factor"]) / Fraction(stock["factor"]), 6)
+            shown.append(f"{row['name']} ({_show_factor(per)} {stock['name']})")
+    whose = item.get("name") or "the item"
+    if len(shown) == 1:
+        return f"The only unit of {whose} is {shown[0]}."
+    return f"The units of {whose} are {', '.join(shown[:-1])} and {shown[-1]}."
 
 
 def _own_rows(units: list[dict], stock: dict, item: dict) -> list[dict]:

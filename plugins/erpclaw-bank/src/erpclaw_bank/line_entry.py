@@ -474,7 +474,7 @@ def preview_post_line_entry(ctx: Ctx, inp: PostLineEntry) -> Preview:
             sh.line(row["label"], row["value"])
         repeats = out.get("possible_repeats") or []
         if repeats:
-            sh.warning(f"Possible repeat payments: {', '.join(repeats)}.")
+            sh.warning(f"Possible repeat payments: {sh.listed(repeats)}.")
     for number, name, side, amount in _book_lines(out["lines"]):
         sh.book(f"{number} {name}: {side} {sh.amount(amount)} {ctx.currency}")
     sh.title("Post a bank line entry")

@@ -272,7 +272,7 @@ def preview_delivery(ctx: Ctx, inp: DeliverOrder) -> Preview:
     doubts = ud.Doubts()
     if inp.items and plan.pick is None:  # an empty list is the rest too
         doubts = ud.find(ctx, plan.order["customer_id"],
-                         [ud.Line(item, qty, None, said[k], to_decimal(oline["quantity"]), plan.left[k])
+                         [ud.Line(item, qty, None, said[k], to_decimal(oline["quantity"]), plan.left[k], plan.together[k])
                           for k, (oline, item, qty) in enumerate(plan.lines)], ctx.currency)
         ud.show(sh, doubts)
     sh.line("Date", f"{plan.when:%d %b %Y}")

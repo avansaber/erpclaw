@@ -1,0 +1,202 @@
+diff --git a/packages/core/src/session/runner/erpclaw-books-ready.ts b/packages/core/src/session/runner/erpclaw-books-ready.ts
+index aebd46a..84284d3 100644
+--- a/packages/core/src/session/runner/erpclaw-books-ready.ts
++++ b/packages/core/src/session/runner/erpclaw-books-ready.ts
+@@ -17,6 +17,9 @@ export * as ErpclawBooksReady from "./erpclaw-books-ready.js"
+ // - "failed": every server that is not connected ended its attempt, also the one more, without
+ //   connecting (nothing listens at its address, or it refused the connection); the turn ends
+ //   as a late one does, with BOOKS_NOT_READY_TEXT and no model call.
++// - "refused": as "failed", and a server answered 401: the books do not accept the token of this
++//   chat (an old one, after new books, or an empty one). The turn ends with BOOKS_TOKEN_REFUSED_TEXT
++//   and no model call. The line names no token, and nothing here reads one.
+ //
+ // A server that is already connected adds no wait.
+ 
+@@ -32,7 +35,25 @@ export const BOOKS_NOT_READY_TEXT = "The books are not reachable yet; try again
+ /** The session error type of that line: not a model provider's error, so it shows as it is. */
+ export const BOOKS_NOT_READY_TYPE = "erpclaw.books-not-ready"
+ 
+-export type Outcome = "ready" | "late" | "failed"
++/** The one plain line when the books answer 401 to this chat: they do not accept its token. */
++export const BOOKS_TOKEN_REFUSED_TEXT =
++  "The books do not accept the token of this chat. Make a new token with the command of step 4 of the README, and start the chat again with it."
++
++/** The session error type of that line: not a model provider's error, so it shows as it is. */
++export const BOOKS_TOKEN_REFUSED_TYPE = "erpclaw.books-token-refused"
++
++export type Outcome = "ready" | "late" | "failed" | "refused"
++
++/**
++ * Whether an error of the books connection is the books' 401. The chat's MCP client writes the HTTP status of a
++ * failed request into its error as `HTTP <status>` (mcp/client.ts, describe), since the status is lost once the error
++ * is flattened to a message; that is the one thing read here.
++ */
++export const tokenRefused = (error: string) => /\bHTTP 401\b/.test(error)
++
++type Server = Effect.Success<ReturnType<Servers["servers"]>>[number]
++
++const refusedToken = (server: Server) => server.status.status === "failed" && tokenRefused(server.status.error)
+ 
+ // How often the wait reads the servers' status.
+ const POLL_MS = 100
+@@ -67,7 +88,8 @@ export const wait = Effect.fnUntraced(function* (mcp: Servers, wait: number = BO
+       yield* mcp.connect(again.name).pipe(Effect.timeoutOption(deadline - now), Effect.ignore)
+       continue
+     }
+-    if (servers.every((server) => server.status.status !== "pending")) return "failed" satisfies Outcome
++    if (servers.every((server) => server.status.status !== "pending"))
++      return servers.some(refusedToken) ? ("refused" satisfies Outcome) : ("failed" satisfies Outcome)
+     if (now >= deadline) return "late" satisfies Outcome
+     yield* Effect.sleep(Math.min(POLL_MS, deadline - now))
+   }
+diff --git a/packages/core/src/session/runner/erpclaw-consent-check.ts b/packages/core/src/session/runner/erpclaw-consent-check.ts
+index 9c93f92..41326f3 100644
+--- a/packages/core/src/session/runner/erpclaw-consent-check.ts
++++ b/packages/core/src/session/runner/erpclaw-consent-check.ts
+@@ -32,7 +32,7 @@ export * as ErpclawConsentCheck from "./erpclaw-consent-check.js"
+ // A new conversation's title is a model request too (llm.ts): it waits for the check of the turn's first step and is
+ // made only after a live answer.
+ 
+-import { Effect, Exit } from "effect"
++import { Cause, Effect, Exit } from "effect"
+ import type { Mcp } from "../../mcp/index.js"
+ import { ErpclawBooksReady } from "./erpclaw-books-ready.js"
+ 
+@@ -81,6 +81,7 @@ export type Answer =
+   | { readonly kind: "address_fixed" }
+   | { readonly kind: "not_approved" }
+   | { readonly kind: "no_answer" }
++  | { readonly kind: "token_refused" }
+ 
+ /** The plain line a turn ends with, as a session error. */
+ export type Stop = { readonly type: string; readonly message: string }
+@@ -150,6 +151,11 @@ export const stopFor = (answer: Answer, run: boolean = showsNoForm()): Stop | un
+       return { type: CONSENT_TYPE, message: NOT_APPROVED_TEXT }
+     case "no_answer":
+       return { type: ErpclawBooksReady.BOOKS_NOT_READY_TYPE, message: ErpclawBooksReady.BOOKS_NOT_READY_TEXT }
++    case "token_refused":
++      return {
++        type: ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TYPE,
++        message: ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TEXT,
++      }
+   }
+ }
+ 
+@@ -170,7 +176,13 @@ export const check = (books: Books, sessionID: string, model: Route) =>
+         ...(route === undefined ? {} : { route }),
+       }),
+     )
+-    return Exit.isSuccess(exit) ? reading(exit.value) : ({ kind: "no_answer" } satisfies Answer)
++    if (Exit.isSuccess(exit)) return reading(exit.value)
++    // A call the books answered 401 (a conversation that had answers before the books were made again): the books
++    // do not accept the token of this chat. Any other failure is no answer.
++    const error = Cause.squash(exit.cause)
++    return error instanceof Error && ErpclawBooksReady.tokenRefused(error.message)
++      ? ({ kind: "token_refused" } satisfies Answer)
++      : ({ kind: "no_answer" } satisfies Answer)
+   })
+ 
+ // The MCP service of the runner (llm.ts sets it once, when the runner is made): the check uses the connection the
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index 75db845..6136c62 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -215,6 +215,8 @@ const layer = Layer.effect(
+                   // ERPClaw: books that cannot be reached at all (nothing listens at their address, or the
+                   // connection is refused) end the turn the same way: the model never sees a turn without the books tools.
+                   if (books === "failed") return yield* booksNotReady()
++                  // ERPClaw: the books answered 401: they do not accept the token of this chat.
++                  if (books === "refused") return yield* booksTokenRefused()
+                   if (promoted > 0 && !selected.session.parentID && SessionTitle.isUntitled(selected.session))
+                     // ERPClaw: the title is a model request too: it waits for the consent check of the turn's first
+                     // step, and is made only after a live answer.
+@@ -269,6 +271,15 @@ const layer = Layer.effect(
+         },
+       })
+ 
++    // ERPClaw: the end of a first turn whose books refused the token of this chat: the one plain line.
++    const booksTokenRefused = () =>
++      new StepFailedError({
++        error: {
++          type: ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TYPE,
++          message: ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TEXT,
++        },
++      })
++
+     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {
+       // Plugins can reload mid-turn; each step and retry must read the settled agents, models and skills.
+       yield* plugins.awaitActivation
+diff --git a/packages/core/test/erpclaw-books-token.test.ts b/packages/core/test/erpclaw-books-token.test.ts
+new file mode 100644
+index 0000000..5ffb648
+--- /dev/null
++++ b/packages/core/test/erpclaw-books-token.test.ts
+@@ -0,0 +1,68 @@
++// ERPClaw: books that answer 401 do not accept the token of this chat. The first turn's wait and the consent check
++// each end the turn with that one line; books that do not answer keep the line they had.
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import type { Mcp } from "../src/mcp/index"
++import { ErpclawBooksReady } from "../src/session/runner/erpclaw-books-ready"
++import { ErpclawConsentCheck } from "../src/session/runner/erpclaw-consent-check"
++
++// What the chat's MCP client writes for each failed connect (mcp/client.ts, describe).
++const REFUSED = 'Error POSTing to endpoint: {"error": "invalid_token", "error_description": "Authentication required"} (HTTP 401)'
++const NOT_LISTENING = "Unable to connect. Is the computer able to access the url? (ConnectionRefused)"
++const SERVER_ERROR = "Error POSTing to endpoint: Internal Server Error (HTTP 500)"
++
++function servers(initial: Record<string, Mcp.Status>): Pick<Mcp.Interface, "servers" | "connect"> {
++  return {
++    servers: () => Effect.succeed(Object.entries(initial).map(([name, status]) => ({ name, status }))),
++    connect: () => Effect.void,
++  }
++}
++
++const wait = (initial: Record<string, Mcp.Status>) => Effect.runPromise(ErpclawBooksReady.wait(servers(initial), 2_000))
++
++const check = (callTool: () => Effect.Effect<never, unknown>) =>
++  Effect.runPromise(
++    ErpclawConsentCheck.beforeRequest("ses_token", { providerID: "mock", id: "mock-small" }, { callTool } as never),
++  )
++
++const refusedLine = {
++  type: ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TYPE,
++  message: ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TEXT,
++}
++const notReadyLine = {
++  type: ErpclawBooksReady.BOOKS_NOT_READY_TYPE,
++  message: ErpclawBooksReady.BOOKS_NOT_READY_TEXT,
++}
++
++describe("the books do not accept the token of this chat", () => {
++  test("the line is fixed, names no token, and is not a model provider's error", () => {
++    expect(ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TEXT).toBe(
++      "The books do not accept the token of this chat. Make a new token with the command of step 4 of the README, and start the chat again with it.",
++    )
++    expect(ErpclawBooksReady.BOOKS_TOKEN_REFUSED_TYPE.startsWith("provider.")).toBe(false)
++    expect(ErpclawBooksReady.tokenRefused(REFUSED)).toBe(true)
++    for (const other of [NOT_LISTENING, SERVER_ERROR, "Error (HTTP 4010)", "Error (HTTP 403)", ""])
++      expect(ErpclawBooksReady.tokenRefused(other)).toBe(false)
++  })
++
++  test("the first turn's wait: a 401 is refused, books that do not answer stay failed", async () => {
++    expect(await wait({ books: { status: "failed", error: REFUSED } })).toBe("refused")
++    expect(await wait({ books: { status: "failed", error: NOT_LISTENING } })).toBe("failed")
++    expect(await wait({ books: { status: "failed", error: SERVER_ERROR } })).toBe("failed")
++    expect(
++      await wait({ books: { status: "failed", error: REFUSED }, other: { status: "failed", error: NOT_LISTENING } }),
++    ).toBe("refused")
++    expect(await wait({ books: { status: "connected" } })).toBe("ready")
++  })
++
++  test("the consent check: a call the books answered 401 ends with the line, any other failure as before", async () => {
++    const failed = (message: string) => () => Effect.fail(new Error(`MCP tool "check_consent" on server "books" failed: ${message}`))
++    expect(await check(failed(REFUSED))).toEqual(refusedLine)
++    expect(await check(failed(NOT_LISTENING))).toEqual(notReadyLine)
++    expect(await check(failed(SERVER_ERROR))).toEqual(notReadyLine)
++    expect(await check(() => Effect.fail(`MCP server "books" is not connected: ${REFUSED}.`))).toEqual(notReadyLine)
++    expect(
++      await check(() => Effect.fail(new Error(`MCP server "books" is not connected: ${REFUSED}. Reconnect it from /mcps.`))),
++    ).toEqual(refusedLine)
++  })
++})

@@ -68,8 +68,8 @@ def test_add_person_takes_no_date_and_posts_nothing():
 
 @pytest.mark.postgres_only("roles and grants")
 def test_card_shape_for_each_role(engine):
-    display = {"viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager", "owner": "Owner"}
-    for role in ("viewer", "bookkeeper", "manager", "owner"):
+    display = {"viewer": "Read only", "bookkeeper": "Bookkeeper", "manager": "Manager"}
+    for role in ("viewer", "bookkeeper", "manager"):
         card = propose(engine, f"Shape_{role}", role)
         assert card.status == "card"
         assert card.card["title"] == "Add a person"
@@ -89,8 +89,6 @@ def test_may_and_may_not_come_from_the_role(engine):
         "bookkeeper": ("Prepare cards, and look things up", "Approve, undo, add people, change settings"),
         "manager": ("Prepare and approve cards, undo, close periods, export, and look things up",
                     "Add people, change settings"),
-        "owner": ("Everything: prepare and approve cards, undo, add people, change settings",
-                  "Nothing is blocked"),
     }
     for role, (may, may_not) in expect.items():
         card = propose(engine, f"May_{role}", role)

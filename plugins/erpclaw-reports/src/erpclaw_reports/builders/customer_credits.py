@@ -2,9 +2,11 @@
 
 The figures are the credit rows of the sales open-invoices read on the date:
 a row below zero in books money is credit the customer holds, shown here as
-a positive figure. A row above zero is money owed back, not credit, and
-stays out. Every total adds books money only; a foreign payment also names
-its credit in its own currency.
+a positive figure. A row above zero is money owed back, not credit: the part
+of a refund whose payment was undone since. It stays out, and the customer's
+credit in books money covers it first, the oldest payment first, so that
+credit is shown less what it covers. Every total adds books money only; a
+foreign payment also names its credit in its own currency.
 """
 from __future__ import annotations
 
@@ -87,11 +89,23 @@ def build(ctx: Ctx, inp) -> Result:
         }
         return Result(SALES_OFF_TEXT, data)
 
+    rows_in = sorted(out.get("credits", []), key=lambda r: (r["posting_date"], r["payment"]))
+    owed: dict[str, Decimal] = {}
+    for row in rows_in:
+        functional = Decimal(row["functional_outstanding"])
+        if functional > 0 and row["currency"] == ctx.currency:
+            owed[row["customer_id"]] = owed.get(row["customer_id"], ZERO) + functional
     items: list[dict] = []
-    for row in out.get("credits", []):
+    for row in rows_in:
         functional = Decimal(row["functional_outstanding"])
         if functional >= 0:
             continue
+        if row["currency"] == ctx.currency and owed.get(row["customer_id"], ZERO) > 0:
+            covers = min(owed[row["customer_id"]], -functional)
+            owed[row["customer_id"]] -= covers
+            functional += covers
+            if functional == 0:
+                continue
         items.append(
             {
                 "customer": row["customer"],

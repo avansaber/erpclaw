@@ -477,7 +477,7 @@ def card_rows(ctx: Ctx, sh: Shown, plan: Plan) -> None:
                 sh.line(f"Sales tax inside {item.name}", sh.amount(tax))
         else:
             sh.line("Sales tax inside the old invoices and bills", "none")
-        sh.line("Left out, goods or machines", ", ".join(x.name for x in plan.left_out) or "none")
+        sh.line("Left out, goods or machines", sh.listed(plan.left_out, lambda x: x.name) or "none")
         sh.warning(ONE_ACCOUNT_WORDS)
         stock = stock_at_start(ctx)
         if stock > 0 and bills and not plan.left_out:

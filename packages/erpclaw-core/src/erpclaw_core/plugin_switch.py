@@ -287,11 +287,12 @@ def _replaced_record(ctx: Ctx, candidate: admission.StagedCandidate, title: str)
 
 
 def _your_books(record: dict | None, version: str) -> str:
-    """What approving does to these books: a new app is added switched off; a new version of an app they record
-    replaces the old one and keeps that record's on or off."""
+    """What approving does to these books: a new app is added switched off by the owner update (the start of the
+    server alone records no app); a new version of an app they record replaces the old one and keeps that record's
+    on or off."""
     if record is None:
-        return ("Nothing changes now. When ERPClaw starts again, the app is added switched off; its own switch-on "
-                "card turns it on.")
+        return ("Nothing changes now. When the owner runs erpclaw-books-update, the app is added switched off; its "
+                "own switch-on card turns it on.")
     stays = ("The app is on now and stays on, with no new switch-on card." if record["status"] == "installed"
              else "The app is off now and stays off; its own switch-on card turns it on.")
     return (f"Nothing changes now. When ERPClaw starts again and the owner update runs, version {version} "
@@ -397,7 +398,7 @@ def commit_add_app(ctx: Ctx, inp: AddApp, key: str) -> Result:
         approver=person["name"] if person is not None else ctx.actor,
         approved_at=now(), card_key=key))
     status = "on" if record is not None and record["status"] == "installed" else "off"
-    after = ("When ERPClaw starts again, the app is added switched off." if record is None else
+    after = ("When the owner runs erpclaw-books-update, the app is added switched off." if record is None else
              f"When ERPClaw starts again and the owner update runs, it replaces version {record['version']} and "
              f"stays {status}.")
     return Result(f"{title} is recorded for these books. {after}",
@@ -415,9 +416,9 @@ ADD_APP = WriteContract(
     "Add a checked outside app for these books. Calling this only prepares a card for the owner; nothing is "
     "added until the owner approves it, and declining changes nothing. The card shows what the app adds, where "
     "it connects, its key names, what is sent, who made it and who reviewed it. Approval records the exact "
-    "checked package for these books. A new app is added switched off when ERPClaw starts again; list_plugins "
-    "then lists it, and switch_on_plugin switches it on. A new version of an app these books record replaces the "
-    "old one after the owner update and stays on or off as recorded; an older version is refused.",
+    "checked package for these books. A new app is added switched off when the owner runs erpclaw-books-update; "
+    "list_plugins then lists it, and switch_on_plugin switches it on. A new version of an app these books record "
+    "replaces the old one after the owner update and stays on or off as recorded; an older version is refused.",
     AddApp, preview=preview_add_app, commit=commit_add_app,
     find_by_operation_key=find_switch_on, read_set=read_set_add_app,
     plain="add apps", planned_name="adding an app", moves_money=False,

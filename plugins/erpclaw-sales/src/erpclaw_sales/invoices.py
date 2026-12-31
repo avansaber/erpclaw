@@ -418,7 +418,8 @@ def _resolve_currency_rate(ctx: Ctx, inp: CreateInvoice, day: dt.date) -> tuple[
                           field="rate")
         return inv_ccy, None, None, None, False
     if normalized is not None:
-        return inv_ccy, Decimal(normalized), normalized, None, True
+        taken = s.take_named_rate(ctx, inv_ccy, day, normalized)
+        return inv_ccy, Decimal(taken), taken, None, True
     try:
         found = call_service(ctx, "sales", "currency.lookup_rate",
                              {"currency": inv_ccy, "date": day.isoformat()})
@@ -635,7 +636,7 @@ def _open_job_line(sh: Shown, ctx: Ctx, cust: dict, tags: list) -> bool:
     left = [j for j in jobs if j["tag_value_id"] not in used]
     if not left or len(left) < len(jobs):
         return False
-    names = ", ".join(f"{j['number']} {j['name']}" for j in left)
+    names = sh.listed(left, lambda j: f"{j['number']} {j['name']}")
     kind = "job" if len(left) == 1 else "jobs"
     sh.line("Job", f"{cust['name']} has the open {kind} {names}; no line of this invoice is tagged with "
                    f"{'it' if len(left) == 1 else 'them'}.")
@@ -675,6 +676,12 @@ def _invoice_email_state(ctx: Ctx) -> tuple[bool, outbox.SenderSnapshot | None]:
             raise
         sender = None
     return available, sender
+
+
+FOREIGN_GOODS_WARNING = (
+    "This invoice is in {currency} and has goods. ERPClaw cannot yet give a credit note, a discount or a write-off "
+    "for an invoice in a foreign currency. You can cancel it only until the stock of one of its items moves "
+    "again. Check the lines before you click Yes, go ahead.")
 
 
 def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
@@ -769,6 +776,8 @@ def preview_invoice(ctx: Ctx, inp: CreateInvoice) -> Preview:
         sh.warning(f"Date {plan.day.day} {plan.day:%b %Y}, due {plan.due.day} {plan.due:%b %Y}.")
     if plan.due < ctx.today:
         sh.warning("The due date is already past.")
+    if not home and not plan.order and any(ss.is_stock(p.item) for p in priced):
+        sh.warning(FOREIGN_GOODS_WARNING.format(currency=inv_ccy))
     if inp.no_tax and not s.has_tax_rows(plan.tax):
         sh.line("Tax", TAX_IGNORED_NOTICE)
     elif s.has_tax_rows(plan.tax):
@@ -1226,7 +1235,12 @@ def preview_submit(ctx: Ctx, inp: SubmitInvoice) -> Preview:
                    *kept, *[(i.key, i.source.warehouse, i.cost) for i in stock.issued],
                    *[w["text"] for w in (*notes.ask, *notes.tell)] if notes is not None else [],
                    *[f"{name}={row['id']}" for tag in tags for name, row in sorted(tag.items())])
-    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=_books_total(ctx, inv)),
+    books_total = _books_total(ctx, inv)
+    if not home and spelling is not None:  # a draft's named rate: the amount for a rule at the stored rate too
+        kept = s.keep_draft_rate(ctx, inv_ccy, inv["posting_date"], spelling)
+        if kept != spelling:
+            books_total = _books_money(ctx, to_decimal(inv["total"]), inv_ccy, kept)
+    return Preview(sh.card(), token, needs=ApprovalNeeds(amount=books_total),
                    policy_class=ss.card_class(unbilled, notes and notes.ask))
 
 

@@ -4,8 +4,9 @@ their implementation and the setup functions a company's stock starts from.
 
 Every movement checks, in order, stopping at the first and writing nothing: the item is a stock item of the company
 and the warehouse the company's; the quantity is an exact decimal, positive, of at most four places; the date is in an
-open period and not before the pair's last movement; an issue never takes more than is on hand; a return comes back
-against its issue, at most what is left to return; the method is one of the two; each account named has its role.
+open period, not after today and not before the pair's last movement (`check_date`); an issue never takes more than is
+on hand; a return comes back against its issue, at most what is left to return; the method is one of the two; each
+account named has its role.
 The stock plugin never posts for another plugin's document: it returns the lines, and the document's owner posts them
 in its single posting, which the pre-commit comparison checks before the commit ends.
 """
@@ -329,11 +330,65 @@ def _group_lot_map(ctx: Ctx, item_id: str, warehouse_id: str) -> dict[str, str |
 
 # ---------------------------------------------------------------- the rules
 
-def check_date(ctx: Ctx, posting_date: date, h: dict | None) -> None:
+FUTURE_DATE = "A stock movement can't be dated in the future."
+
+
+def check_date(ctx: Ctx, posting_date: date, h: dict | None, *, undoes: date | None = None,
+               each_undone: bool = False) -> None:
+    """The one date rule of every stock movement, on the card and again at the commit. No movement is dated after
+    today; one exception, `undoes`: the undo of an entry dated after today takes that entry's own day, so that the
+    two stand on one day and no day shows one without the other. The day is in an open period, and not before the
+    pair's last movement that stands (`_standing_after`; `each_undone`: an incoming movement of a pair whose every
+    entry is undone, opening stock again, which no undone pair blocks)."""
+    if posting_date > ctx.today and posting_date != undoes:
+        raise Refusal(FUTURE_DATE, "future_date", field="date", date=posting_date.isoformat(),
+                      today=ctx.today.isoformat())
     ledger.open_period(ctx, posting_date)
     if h is not None and posting_date < h["last_date"]:
-        raise Refusal(f"Stock of that item last moved in that warehouse on {h['last_date'].isoformat()}; a movement "
-                      f"cannot be dated before it.", "backdated", last_movement=h["last_date"].isoformat())
+        last = _standing_after(ctx, h, posting_date, each_undone=each_undone)
+        if last is not None:
+            raise Refusal(f"Stock of that item last moved in that warehouse on {last.isoformat()}; a movement "
+                          f"cannot be dated before it.", "backdated", last_movement=last.isoformat())
+
+
+def _standing_after(ctx: Ctx, h: dict, posting_date: date, *, each_undone: bool = False) -> date | None:
+    """The last day after `posting_date` on which a movement of the pair still stands, or None. An entry with its
+    undo stands for nothing, and blocks no earlier day, when the two are of the same day (every day shows both or
+    neither), or when the entry brought goods in (the days between show more stock, never less), or when the
+    movement asked for brings goods in to a pair whose every entry is undone (`each_undone`: it adds to each day,
+    and nothing of the pair stands to be valued again). Any other entry stands. Books whose entries do not show the head's last day keep that day."""
+    if not h.get("item_id") or not h.get("warehouse_id"):
+        return h["last_date"]
+    e = t.entry
+    rows = ctx.conn.execute(select(e.c.id, e.c.posting_date, e.c.reverses_entry_id).where(
+        e.c.company_id == ctx.company_id, e.c.item_id == h["item_id"], e.c.warehouse_id == h["warehouse_id"],
+        e.c.posting_date > posting_date)).all()
+    if not rows:
+        return h["last_date"]
+    undone = {r.reverses_entry_id: r for r in rows if r.reverses_entry_id is not None}
+    originals = {r.id: (r.posting_date, r.direction) for r in ctx.conn.execute(
+        select(e.c.id, e.c.posting_date, e.c.direction).where(e.c.company_id == ctx.company_id,
+                                                              e.c.id.in_(list(undone))))} if undone else {}
+    gone: set[str] = set()
+    for original_id, mirror in undone.items():
+        day, direction = originals.get(original_id, (None, None))
+        if each_undone or day == mirror.posting_date or direction == "in":
+            gone |= {original_id, mirror.id}
+    standing = [r.posting_date for r in rows if r.id not in gone]
+    return max(standing) if standing else None
+
+
+def undo_day(ctx: Ctx, said: date | None, original: date) -> date:
+    """The day of an undo: the day said; else today, or the original's own day when that is after today (see
+    `check_date`)."""
+    if said is not None:
+        return said
+    return original if original > ctx.today else ctx.today
+
+
+def undo_day_words(iso: str, number: str) -> str:
+    """The card's words for an undo that takes the day of an original dated after today."""
+    return f"{iso}: you did not send date. {number} is dated after today, so its undo takes the same day."
 
 
 def _short(ctx: Ctx, item_id: str, warehouse_id: str, qty: Decimal, have: Decimal) -> Refusal:
@@ -427,7 +482,7 @@ class Pair:
 
 
 def _pair(ctx: Ctx, pairs: dict, item_id: str, warehouse_id: str, posting_date: date, *, lock: bool,
-          dated: bool = True) -> Pair:
+          dated: bool = True, undoes: date | None = None, each_undone: bool = False) -> Pair:
     key = (item_id, warehouse_id)
     if key not in pairs:
         item, wh = stock_item(ctx, item_id), warehouse(ctx, warehouse_id)  # validate the item, its kind and the warehouse
@@ -440,7 +495,7 @@ def _pair(ctx: Ctx, pairs: dict, item_id: str, warehouse_id: str, posting_date: 
                           lambda: item_id in freighted_items(ctx))
     p = pairs[key]
     if dated:
-        check_date(ctx, posting_date, p.head)  # validate the period and the pair's movement date
+        check_date(ctx, posting_date, p.head, undoes=undoes, each_undone=each_undone)  # validate the period and the pair's movement date
     return p
 
 
@@ -1979,13 +2034,14 @@ def _receipt_move(ctx: Ctx, item_id: str, warehouse_id: str, qty_value: object, 
                   posting_date: date, *, lock: bool, lot_id: str | None = None,
                   unit: str | None = None, unit_qty: object | None = None,
                   value: Decimal | None = None, pairs: dict | None = None,
-                  serial_id: str | None = None, serial_number: str | None = None) -> Move:
+                  serial_id: str | None = None, serial_number: str | None = None, each_undone: bool = False) -> Move:
     """One receipt move at a rate or at a given value, with a lot and a unit; with a serial, one unit of it (a
     serial received again goes through `serials.receipt_numbers` first; a serial moved between warehouses keeps
-    the id its issue gave)."""
+    the id its issue gave). `each_undone`: see `check_date`."""
     qty, use_value, uq = _receipt_amount(ctx, item_id, qty_value, rate_value, unit=unit, unit_qty=unit_qty,
                                          value=value)
-    p = _pair(ctx, {} if pairs is None else pairs, item_id, warehouse_id, posting_date, lock=lock)
+    p = _pair(ctx, {} if pairs is None else pairs, item_id, warehouse_id, posting_date, lock=lock,
+              each_undone=each_undone)
     _worth_something(ctx, use_value)
     if serial_number is not None:
         serials.quantity_one(serial_number, qty)
@@ -2041,10 +2097,13 @@ def receive(ctx: Ctx, voucher_id: str, item_id: str, warehouse_id: str, qty: obj
 # ---------------------------------------------------------------- reversal
 
 def _voucher_entries(ctx: Ctx, voucher_type: str, voucher_id: str) -> list[dict]:
+    """The voucher's own entries (not the mirrors), by line number, then item, warehouse and sequence: the database
+    returns rows in no fixed order, and the pairs of a reversal are planned in the order of these."""
     e = t.entry
     rows = ctx.conn.execute(select(e).where(e.c.company_id == ctx.company_id, e.c.voucher_type == voucher_type,
                                             e.c.voucher_id == voucher_id, e.c.reverses_entry_id.is_(None))).mappings()
-    return [dict(r) for r in rows]
+    return sorted((dict(r) for r in rows),
+                  key=lambda r: (r["line_no"], r["item_id"], r["warehouse_id"], r["seq"]))
 
 
 def _undone_freights(ctx: Ctx, ids: set[str]) -> set[str]:
@@ -2213,7 +2272,8 @@ def _reverse_moves(ctx: Ctx, voucher_type: str, voucher_id: str, reversal_date: 
                           if outgoing else "Stock has moved since this document, so it cannot be reversed.",
                           "not_latest", item=item_id, warehouse=wh_id,
                           **({"points_to": POINTS_TO_CREDIT_NOTE} if outgoing else {}))
-        check_date(ctx, reversal_date, p.head)  # an open period, not before the pair's last movement
+        check_date(ctx, reversal_date, p.head, undoes=rows[0]["posting_date"] if len(
+            {r["posting_date"] for r in rows}) == 1 else None)  # an open period, not before the pair's last movement
         for r in sorted(rows, key=lambda r: r["seq"], reverse=True):  # descending sequence per pair
             keep_lot = _entry_lot_id(ctx, r["id"])
             keep_unit, keep_uqty = _entry_unit(ctx, r["id"])
@@ -2662,7 +2722,7 @@ def take_back_value(ctx: Ctx, voucher_type: str, voucher_id: str, posting_date: 
     pairs: dict = {}
     moves = []
     for n, r in enumerate(live, 1):
-        p = _pair(ctx, pairs, r["item_id"], r["warehouse_id"], posting_date, lock=True)
+        p = _pair(ctx, pairs, r["item_id"], r["warehouse_id"], posting_date, lock=True, undoes=r["posting_date"])
         mv = Move(p, "adj", ZERO, r["value"], n, against=r["against_entry_id"], reverses=r["id"], original=r)
         _apply(p, mv)
         moves.append(mv)

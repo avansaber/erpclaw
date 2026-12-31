@@ -490,8 +490,12 @@ def preview_submit(ctx: Ctx, inp: SubmitBillInput) -> Preview:
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set},
                                       sort_keys=True).encode()).hexdigest()
-    # the approval amount: the bill's total in the books currency
+    # the approval amount: the bill's total in the books currency; a draft's named rate counts at the stored rate too
     total = plan.total if home else (plan.functional_total or Decimal(0))
+    if not home and plan.rate_spelling is not None:
+        kept = bills.keep_draft_rate(ctx, plan.bill_currency, bill["bill_date"], plan.rate_spelling)
+        if kept != plan.rate_spelling:
+            total = bills._convert(ctx, plan.total, plan.bill_currency, kept)
     return Preview(card, token, needs=ApprovalNeeds(amount=total), policy_class="ask" if budget["asks"] else None)
 
 

@@ -117,7 +117,7 @@ def test_across_categories_is_refused(weighed):
             stock_quantity(company_ctx(conn), {"unit": "Pound"}, Decimal("3"), "Millimeter")
     assert caught.value.code == "unit_wrong_category"
     assert str(caught.value) == "Millimeter is a length unit. Pound is the stock unit: both must share a category."
-    assert caught.value.options == ["Carat", "Gram", "Kilogram", "Ounce", "Pound", "Ton"]
+    assert caught.value.options == ["Pound"]  # the units of the item only
 
 
 def test_tons_and_carats_in_exact_decimals(weighed):
@@ -128,13 +128,13 @@ def test_tons_and_carats_in_exact_decimals(weighed):
     assert out == Converted(Decimal("0.2000"), "Gram", Decimal("0.200000"))
 
 
-def test_unknown_unit_asks_with_stock_category_choices(weighed):
+def test_unknown_unit_asks_with_the_units_of_the_item(weighed):
     with weighed.connect() as conn:
         with pytest.raises(Refusal) as caught:
             stock_quantity(company_ctx(conn), {"unit": "Gram"}, Decimal("1"), "crate")
     assert caught.value.code == "unit_unknown"
-    assert str(caught.value) == "I can't find a unit called 'crate'."
-    assert caught.value.options == ["Carat", "Gram", "Kilogram", "Ounce", "Pound", "Ton"]
+    assert str(caught.value) == "I can't find a unit called 'crate'. The only unit of the item is Gram (its stock unit)."
+    assert caught.value.options == ["Gram"]
     assert caught.value.data["field"] == "unit"
 
 

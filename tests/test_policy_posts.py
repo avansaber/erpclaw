@@ -179,15 +179,17 @@ def test_a_bookkeeper_posts_within_the_limit_and_keeps_the_news(engine):
 
 
 def test_a_foreign_invoice_compares_its_books_total(engine):
-    """Test 8: at 1.08, 400.00 EUR is 432.00 in the books and posts; 500.00 EUR is 540.00 and asks, though its
-    invoice total is at the limit."""
+    """Test 8: at the stored rate 1.08, 400.00 EUR is 432.00 in the books and posts; 500.00 EUR is 540.00 and asks,
+    though its invoice total is at the limit. (A rate named on the entry always asks.)"""
     owner = door.person(engine)
     card = asks(engine, owner, "add_customer", {"name": "Berlin Dental"})
     assert door.approve(engine, card["card_id"], card["digest"], owner)["kind"] == "posted"
+    card = asks(engine, owner, "set_exchange_rate", {"currency": "EUR", "rate": "1.08", "date": "2026-10-01"})
+    assert door.approve(engine, card["card_id"], card["digest"], owner)["kind"] == "posted"
     set_limit(engine, owner, "500.00")
-    out = posts(engine, owner, "create_invoice", invoice("400.00", "Berlin Dental", currency="EUR", rate="1.08"))
+    out = posts(engine, owner, "create_invoice", invoice("400.00", "Berlin Dental", currency="EUR"))
     assert json.loads(card_row(engine, out["card_id"])["card_json"])["needs"] == {"amount": "432.00"}
-    card = asks(engine, owner, "create_invoice", invoice("500.00", "Berlin Dental", currency="EUR", rate="1.08"))
+    card = asks(engine, owner, "create_invoice", invoice("500.00", "Berlin Dental", currency="EUR"))
     assert json.loads(card_row(engine, card["card_id"])["card_json"])["needs"] == {"amount": "540.00"}
 
 

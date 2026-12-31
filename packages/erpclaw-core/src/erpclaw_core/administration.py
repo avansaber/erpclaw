@@ -294,6 +294,7 @@ ROLE_SENTENCE = {
     "owner": "An owner may do everything, and nothing is blocked.",
 }
 ROLE_WORDS = " ".join(ROLE_SENTENCE.values())
+OWNER_ROLE = "The owner role cannot be given by card. The role is viewer, bookkeeper or manager."
 
 
 class AddPerson(Input):
@@ -306,6 +307,15 @@ class AddPerson(Input):
     @classmethod
     def _trim(cls, v):
         return v.strip() if isinstance(v, str) else v
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _not_owner(cls, v):
+        # A card may grant only the rights below administer_users (the database refuses the rest), so the owner
+        # role is refused here in its own words rather than half way through an approval.
+        if v == "owner":
+            raise Refusal(OWNER_ROLE, "invalid_field", field="role")
+        return v
 
     def takes_no_date(self, ctx: Ctx) -> bool:
         """Adding a person posts nothing, so it takes no date."""

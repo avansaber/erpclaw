@@ -114,14 +114,8 @@ def test_manager_approves_invoices_but_never_add_person(engine):
 def test_owner_role_may_approve_add_person(engine):
     from erpclaw_core import door
 
-    owner = door.person(engine)
-    card = door.act(engine, "add_person", {"name": "Co", "role": "owner"}, owner)
-    assert card["kind"] == "card"
-    assert rows_of(card)["Role"] == "Owner"
-    posted = door.approve(engine, card["card_id"], card["digest"], owner)
-    assert posted["kind"] == "posted"
-    assert posted["text"] == "Added Co as a owner."
-    assert posted["data"] == {"name": "Co", "role": "owner"}
+    with engine.begin() as conn:  # no card gives the owner role: the books' own login writes the second owner
+        admin.add_principal(conn, "Co", admin.ROLES["owner"], [company_ctx(conn).company_id])
     assert grants_of(engine, "Co") == sorted(m.PERMISSIONS)
     co = door.person(engine, "Co")
     lee = door.act(engine, "add_person", {"name": "Lee", "role": "viewer"}, co)

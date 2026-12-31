@@ -174,7 +174,7 @@ def test_the_card_shows_what_check_2_found(engine, tmp_path, monkeypatch):
         ["What is sent", "Sends a thank-you note."],
         ["Made by", MAKER],
         ["Reviewed by", f"AvanSaber ({signature_id(staged['signature'])})"],
-        ["Your books", "Nothing changes now. When ERPClaw starts again, the app is added "
+        ["Your books", "Nothing changes now. When the owner runs erpclaw-books-update, the app is added "
                        "switched off; its own switch-on card turns it on."],
     ]
 

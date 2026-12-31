@@ -17,7 +17,7 @@ from erpclaw_core.outcomes import committed_result
 from erpclaw_core.plugins import call_service
 from erpclaw_core.previews import show_budget_rows
 
-from ..schedule import active_disposal, disposed_refusal, label, lines_of
+from ..schedule import active_disposal, disposed_refusal, label, line_label, lines_of, scheduled_day
 from ..services import counting_account, counts_line, counts_posting, line_chain, standing_disposals
 from ..tables import asset, category, disposal, disposal_line as dline, schedule_line as line
 from .asset import AssetNumber, find_asset, reversed_source
@@ -91,7 +91,7 @@ def _check_cost(ctx, row, source, rows):
     The reversal cannot itself be reversed: the asset comes off the line, and a cost recorded again is a new asset."""
     if not reversed_source(ctx, source):
         return
-    posted = ", ".join(label(row["number"], r["date"]) for r in rows if r["status"] == "posted")
+    posted = ", ".join(line_label(row["number"], rows, r) for r in rows if r["status"] == "posted")
     first = (f"Reverse its posted depreciation first ({posted}), then remove the asset." if posted
              else "Remove the asset.")
     raise Refusal(f"{row['number']} cannot be disposed of: its cost document {row['source_document']} is reversed, "
@@ -102,7 +102,7 @@ def _check_cost(ctx, row, source, rows):
 def _depreciation_through(ctx, row, rows, when):
     after = [r for r in rows if r["status"] == "posted" and r["date"] > when]
     if after:
-        names = ", ".join(label(row["number"], r["date"]) for r in after)
+        names = ", ".join(line_label(row["number"], rows, r) for r in after)
         raise Refusal(f"{row['number']} has depreciation posted after {when}: {names}. Reverse them first.",
                       "asset_disposal_backdated")
     plan = []
@@ -120,6 +120,17 @@ def _depreciation_through(ctx, row, rows, when):
             if amount > 0:
                 plan.append(dict(action="part", line=month, date=when, amount=amount))
         break
+    # a whole month moved to the day of its reversal, because its own month was not open, is due in full: a disposal
+    # before that day would cut it, and a part month on that day cannot share the day with it. The refusal names the
+    # last such line, so that the day it gives works.
+    moved = [month for month in rows if month["status"] in ("planned", "posted") and not month["frozen"]
+             and month["date"] >= when and scheduled_day(rows, month) != month["date"]]
+    if any(m["date"] > when for m in moved) or (moved and any(p["action"] == "part" for p in plan)):
+        last = max(moved, key=lambda m: m["date"])
+        state = "due" if last["status"] == "planned" else "posted"
+        raise Refusal(f"{row['number']} has the depreciation of {label(row['number'], scheduled_day(rows, last))} "
+                      f"{state} on {last['date']}. Give a disposal date after {last['date']}.",
+                      "asset_disposal_before_depreciation", field="disposal_date")
     return plan
 
 
@@ -260,7 +271,8 @@ def _cost_taken(ctx, row, lead, took, options):
     """The refusal of a cost that another standing disposal already took off. Removing this asset always leaves the
     books right; reversing the other disposal is offered when the books allow it."""
     others = " and ".join(gone["asset_number"] for gone in took)
-    posted = ", ".join(label(row["number"], r["date"]) for r in lines_of(ctx, row["id"]) if r["status"] == "posted")
+    rows = lines_of(ctx, row["id"])
+    posted = ", ".join(line_label(row["number"], rows, r) for r in rows if r["status"] == "posted")
     words = (f"Reverse the posted depreciation of {row['number']} ({posted}), then remove it." if posted
              else f"Remove {row['number']}.")
     reversal = _reversal_way(ctx, took)
@@ -738,8 +750,9 @@ def preview_reverse_disposal(ctx, inp):
                    f"date: a new disposal must be dated on or after it. To date a new disposal earlier than that, "
                    f"give {gone['disposal_date']} as the reversal date.")
     sh.line("Amount", f"{sh.amount(plan['total'])} {ctx.currency}")
+    rows = lines_of(ctx, row["id"])
     for depr_line, depr_entries, _is_part in plan["depr_lines"]:
-        sh.line("Depreciation", f"{label(row['number'], depr_line['date'])} will reverse too.")
+        sh.line("Depreciation", f"{line_label(row['number'], rows, depr_line)} will reverse too.")
         _book_lines(sh, ctx, depr_entries)
     _book_lines(sh, ctx, plan["entries"])
     return Preview(sh.card(), state_token(gone["id"], plan["when"].isoformat()),

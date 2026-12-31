@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import signal
 import threading
 import time
 
@@ -324,14 +325,19 @@ def test_an_interrupt_drops_the_copy(engine, tmp_path, pg_new, monkeypatch):
             release.wait(30)
 
     monkeypatch.setattr(ru, "_HOOK", hook)
-    with candidate(tmp_path, GOOD, monkeypatch) as p:
-        target = pg_new()
-        try:
-            with pytest.raises(KeyboardInterrupt):
-                run_trial(tmp_path, target, p)
-            nothing_published(target)
-        finally:
-            release.set()
+    # a process that ignores Ctrl-C would not raise: the test sets Python's own handler, and puts the old one back
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with candidate(tmp_path, GOOD, monkeypatch) as p:
+            target = pg_new()
+            try:
+                with pytest.raises(KeyboardInterrupt):
+                    run_trial(tmp_path, target, p)
+                nothing_published(target)
+            finally:
+                release.set()
+    finally:
+        signal.signal(signal.SIGINT, before)
 
 
 def test_a_progress_error_drops_the_copy(engine, tmp_path, pg_new, monkeypatch):

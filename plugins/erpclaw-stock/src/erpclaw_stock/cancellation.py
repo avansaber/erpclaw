@@ -32,8 +32,8 @@ ZERO = Decimal(0)
 class CancelStockMovement(Input):
     document: str = Field(min_length=1, max_length=40)
     date: dt.date | None = Field(
-        default=None, description="The reversal date from the owner's words; left out, today. "
-                                  "Never taken from the original.")
+        default=None, description="The reversal date from the owner's words; left out, today, or the "
+                                  "document's own day when that is after today.")
 
 
 @dataclass
@@ -67,7 +67,7 @@ def plan_cancellation(ctx: Ctx, inp: CancelStockMovement, *, lock: bool = False)
     if kind not in KINDS:
         raise Refusal("Only an opening stock, stock count, stock write-off or stock move is cancelled here.",
                       "stock_cancel_kind")
-    when = inp.date or ctx.today
+    when = s.undo_day(ctx, inp.date, voucher["posting_date"])
     if when < voucher["posting_date"]:
         raise Refusal("A reversal cannot be dated before the document it reverses.", "reversal_before_original")
     period = ledger.open_period(ctx, when)
@@ -195,7 +195,10 @@ def preview_cancellation(ctx: Ctx, inp: CancelStockMovement) -> Preview:
     sh.line("Original document", "Kept unchanged; linked reversal entries record this cancellation.")
     if inp.date is None:
         iso = plan.date.isoformat()
-        sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
+        if plan.date > ctx.today:
+            sh.filled("date", iso, "original_day", s.undo_day_words(iso, plan.voucher["number"]))
+        else:
+            sh.filled("date", iso, "today", f"{iso}: you did not send date, so today is used.")
     card = sh.card()
     token = hashlib.sha256(json.dumps({"card": card.as_dict(), "rows": plan.read_set}, sort_keys=True).encode()).hexdigest()
     # the approval amount: the stock value the reversing entries post

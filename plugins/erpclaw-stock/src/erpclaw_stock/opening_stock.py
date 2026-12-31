@@ -110,7 +110,7 @@ def _books_start(ctx: Ctx) -> tuple[dt.date, dict, dict]:
         if exc.code != "period_closed":
             raise
         raise Refusal(f"Opening stock is dated {when.day} {when:%b %Y}, when these books start, "
-                      "and that period is closed; record a count instead.", "opening_period_closed") from None
+                      "and that period is closed. Ask your accountant how to bring in the opening value.", "opening_period_closed") from None
     return when, dict(year), dict(period)
 
 
@@ -120,15 +120,34 @@ def _warehouse(ctx: Ctx, said: str) -> dict:
     return masters.match_noted(ctx, s.warehouses(ctx), said, "warehouse")
 
 
-def _never_moved(ctx: Ctx, item: dict, wh: dict, *, lock: bool) -> None:
+def _never_moved(ctx: Ctx, item: dict, wh: dict, *, lock: bool) -> bool:
+    """The pair never moved (False), or each of its movements is undone and nothing is left (True): then the
+    opening balance is the first figure that stands there, and no undone pair blocks its day. One movement that
+    stands refuses."""
     head = s.head(ctx, item["id"], wh["id"], lock=lock)
     moved = ctx.conn.execute(select(t.entry.c.id).where(
         t.entry.c.company_id == ctx.company_id, t.entry.c.item_id == item["id"],
         t.entry.c.warehouse_id == wh["id"]
     ).limit(1)).first()
-    if head is not None or moved is not None:
-        raise Refusal(f"{item['name']} already has stock movements in {wh['name']}, so it can't "
-                      "take an opening balance there; record a count instead.", "opening_stock_moved")
+    if head is None and moved is None:
+        return False
+    if moved is not None and head is not None and head["qty"] == 0 and head["value"] == 0 \
+            and _each_undone(ctx, item, wh):
+        return True
+    raise Refusal(f"{item['name']} already has stock movements in {wh['name']}, so it can't take an opening "
+                  "balance there. Once each of them is undone, the opening balance can be recorded.",
+                  "opening_stock_moved")
+
+
+def _each_undone(ctx: Ctx, item: dict, wh: dict) -> bool:
+    """Whether each stock entry of the pair is an undo or has one."""
+    e, undo = t.entry, t.entry.alias("undo")
+    standing = ctx.conn.execute(select(e.c.id).where(
+        e.c.company_id == ctx.company_id, e.c.item_id == item["id"], e.c.warehouse_id == wh["id"],
+        e.c.reverses_entry_id.is_(None),
+        ~select(undo.c.id).where(undo.c.reverses_entry_id == e.c.id).exists()
+    ).limit(1)).first()
+    return standing is None
 
 
 def _lot_refusal(item: dict) -> Refusal:
@@ -158,8 +177,9 @@ def plan_opening(ctx: Ctx, inp: RecordOpeningStock, *, lock: bool = False) -> Op
         if pair in pairs:
             raise Refusal(f"{item['name']} in {wh['name']} appears twice in that opening stock; give one figure for it.", "duplicate_stock_pair")
         pairs.add(pair)
-        _never_moved(ctx, item, wh, lock=lock)
-        mv = s._receipt_move(ctx, item["id"], wh["id"], line.quantity, line.rate, when, lock=lock)
+        undone = _never_moved(ctx, item, wh, lock=lock)
+        mv = s._receipt_move(ctx, item["id"], wh["id"], line.quantity, line.rate, when, lock=lock,
+                             each_undone=undone)
         mv.line_no = n
         # The existing movement path checks role/company; this lookup also gives
         # the card its stored account name. ledger.check_post checks frozen/group.
@@ -339,8 +359,8 @@ def plan_file_opening(ctx: Ctx, inp: OpeningFileInput, *, lock: bool = False) ->
                 raise Refusal(f"{item['name']} in {wh['name']} appears twice in that opening stock; "
                               "give one figure for it.", "duplicate_stock_pair")
             pairs.add(pair)
-            _never_moved(ctx, item, wh, lock=lock)
-            mv = s._receipt_move(ctx, item["id"], wh["id"], qty, rate, when, lock=lock)
+            undone = _never_moved(ctx, item, wh, lock=lock)
+            mv = s._receipt_move(ctx, item["id"], wh["id"], qty, rate, when, lock=lock, each_undone=undone)
             mv.line_no = n
             account = s._inventory_account_row(ctx, mv.pair.account, wh["name"])
         except Refusal as exc:

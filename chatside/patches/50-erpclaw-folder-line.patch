@@ -1,0 +1,153 @@
+diff --git a/packages/app/src/new-session/erpclaw-folder-line.test.ts b/packages/app/src/new-session/erpclaw-folder-line.test.ts
+new file mode 100644
+index 0000000..12d8e62
+--- /dev/null
++++ b/packages/app/src/new-session/erpclaw-folder-line.test.ts
+@@ -0,0 +1,48 @@
++import { describe, expect, test } from "bun:test"
++import { erpclawFolderLine, erpclawOtherFolder } from "./erpclaw-folder-line"
++
++// A stand-in of the chat server's location read: it answers its own folder, and refuses every other one.
++function server(own: string) {
++  const asked: (string | undefined)[] = []
++  const read = async (directory?: string) => {
++    asked.push(directory)
++    if (directory === undefined || directory === own) return { directory: own }
++    throw new Error("not_allowed")
++  }
++  return { asked, read }
++}
++
++describe("the line when the chat runs in another folder", () => {
++  test("another folder that the server refuses gets the line with both folders", async () => {
++    const chat = server("/home/ana/repo/work")
++    expect(await erpclawOtherFolder("/home/ana/repo", chat.read)).toBe(
++      erpclawFolderLine("/home/ana/repo", "/home/ana/repo/work"),
++    )
++    expect(chat.asked).toEqual([undefined, "/home/ana/repo"])
++    expect(erpclawFolderLine("/a", "/b")).toBe(
++      "This page asks for the folder /a, but this chat runs in /b and answers only for that folder, so nothing can " +
++        "be sent. Stop the chat (Ctrl and C where erpclaw serve runs) and start it again in the work folder of the " +
++        "guide (step 8), a folder of its own.",
++    )
++  })
++
++  test("the chat's own folder, also with a trailing slash, gets no line and no second read", async () => {
++    const chat = server("/home/ana/erpclaw-work")
++    expect(await erpclawOtherFolder("/home/ana/erpclaw-work", chat.read)).toBeUndefined()
++    expect(await erpclawOtherFolder("/home/ana/erpclaw-work/", chat.read)).toBeUndefined()
++    expect(chat.asked).toEqual([undefined, undefined])
++  })
++
++  test("another folder that the server admits gets no line", async () => {
++    const read = async (directory?: string) => ({ directory: directory ?? "/srv/real" })
++    expect(await erpclawOtherFolder("/srv/link", read)).toBeUndefined()
++  })
++
++  test("no line when the server's own folder cannot be read", async () => {
++    const read = async () => {
++      throw new Error("offline")
++    }
++    expect(await erpclawOtherFolder("/home/ana/repo", read)).toBeUndefined()
++    expect(await erpclawOtherFolder("", read)).toBeUndefined()
++  })
++})
+diff --git a/packages/app/src/new-session/erpclaw-folder-line.tsx b/packages/app/src/new-session/erpclaw-folder-line.tsx
+new file mode 100644
+index 0000000..0e04a48
+--- /dev/null
++++ b/packages/app/src/new-session/erpclaw-folder-line.tsx
+@@ -0,0 +1,72 @@
++// ERPClaw: one plain line when the chat runs in another folder than the one this page asks for.
++//
++// The chat server answers only for the folder it runs in: its allow list refuses every request that names another
++// folder, and that check stays as it is. The page opens a new conversation in the folder of the server's project:
++// for a chat started inside a git repository that is the repository's root, and a project that an earlier chat
++// left in the shared list may be another folder still. Then every request of the conversation was refused, its send
++// turned for ever, and only the server's output said why. Now the conversation shows what is wrong and what to do.
++//
++// The line shows only when both hold: the server's own folder (its location read with no folder) is not the
++// folder of this conversation, and the server refuses the location read of this conversation's folder. A folder
++// that the server admits never shows it.
++import { createResource, Show } from "solid-js"
++import { useServerSDK } from "@/runtime/server/client"
++import { useWorkspaceLocation } from "@/workspaces/location"
++
++export function erpclawFolderLine(page: string, own: string): string {
++  return (
++    `This page asks for the folder ${page}, but this chat runs in ${own} and answers only for that folder, so ` +
++    "nothing can be sent. Stop the chat (Ctrl and C where erpclaw serve runs) and start it again in the work " +
++    "folder of the guide (step 8), a folder of its own."
++  )
++}
++
++function sameFolder(a: string, b: string): boolean {
++  const trim = (folder: string) => (folder.length > 1 ? folder.replace(/[\\/]+$/, "") : folder)
++  return trim(a) === trim(b)
++}
++
++/** The line's words, when the chat runs in another folder than `page` and refuses `page`; else undefined. */
++export async function erpclawOtherFolder(
++  page: string,
++  read: (directory?: string) => Promise<{ directory?: string } | undefined>,
++): Promise<string | undefined> {
++  if (!page) return undefined
++  const own = await read().then(
++    (answer) => answer?.directory,
++    () => undefined,
++  )
++  if (!own || sameFolder(page, own)) return undefined
++  const admitted = await read(page).then(
++    () => true,
++    () => false,
++  )
++  return admitted ? undefined : erpclawFolderLine(page, own)
++}
++
++export function ErpclawFolderLine() {
++  const sdk = useServerSDK()
++  const location = useWorkspaceLocation()
++  const [line] = createResource(
++    () => location().ref.directory,
++    (page) =>
++      erpclawOtherFolder(page, (directory) =>
++        directory === undefined ? sdk.api.location.get() : sdk.api.location.get({ location: { directory } }),
++      ),
++  )
++
++  return (
++    <Show when={line()}>
++      {(words) => (
++        <p
++          data-component="erpclaw-folder-line"
++          role="alert"
++          class="mt-4 text-center text-[13px] leading-5"
++          style={{ color: "var(--v2-state-fg-danger)" }}
++        >
++          {words()}
++        </p>
++      )}
++    </Show>
++  )
++}
+diff --git a/packages/app/src/new-session/view.tsx b/packages/app/src/new-session/view.tsx
+index d3b9b08..608b022 100644
+--- a/packages/app/src/new-session/view.tsx
++++ b/packages/app/src/new-session/view.tsx
+@@ -36,6 +36,7 @@ import {
+ } from "./workspace/checkout-machine"
+ import { BaseBranchPicker } from "./workspace/selector"
+ import { ErpclawWelcome } from "./erpclaw-welcome"
++import { ErpclawFolderLine } from "./erpclaw-folder-line"
+ 
+ const ERPCLAW_ONE_FOLDER = true
+ 
+@@ -84,6 +85,8 @@ export function NewSessionView(props: {
+             {/* ERPClaw: ERPClaw's name, the company and the first-run welcome in place of opencode's
+                 animated logo (and its pin board and brick game). */}
+             <ErpclawWelcome />
++            {/* ERPClaw: the one line when the chat runs in another folder than this conversation's. */}
++            <ErpclawFolderLine />
+             <div class="mt-8 flex flex-col gap-3">
+               <div data-slot="new-session-composer" class="flex flex-col gap-1">
+                 <div class="relative z-10">
