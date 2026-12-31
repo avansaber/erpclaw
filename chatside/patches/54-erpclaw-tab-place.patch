@@ -1,0 +1,93 @@
+diff --git a/packages/app/public/erpclaw-worker-take-over.js b/packages/app/public/erpclaw-worker-take-over.js
+index 100d17e..f4a86a0 100644
+--- a/packages/app/public/erpclaw-worker-take-over.js
++++ b/packages/app/public/erpclaw-worker-take-over.js
+@@ -2,7 +2,19 @@
+ // each open page of the chat and opens it again, so the page shows the new build: the older worker kept its start
+ // page in its cache and answered an open with it, and an open page of the older build would ask for files that the
+ // chat server no longer has. The first worker of a browser reloads nothing: its page is already of this build.
++//
++// Each page opens again at the address it shows now. The address the worker knows of a page is the one the page was
++// first loaded at, and the app moves inside a page (into a conversation) without loading it again. So the worker waits
++// for the page's next request of its own (the page asks the chat server every few seconds) and takes the page's
++// address from it (the referrer, the page's address as it is now). So a page opens again at its own address when it
++// next asks the chat server for something; a page that asks nothing stays as it is until then. Typed text stays.
++const REOPEN_CACHE = "erpclaw-take-over"
++const REOPEN_KEY = "/erpclaw-take-over/pages"
++
+ let replacesAnOlderWorker = false
++// The pages of an older build still to open again: page id to the address it was first loaded at. Kept in the
++// worker's own cache too, since the browser may stop an idle worker and start it again for the page's next request.
++let waiting
+ 
+ self.addEventListener("install", () => {
+   replacesAnOlderWorker = self.registration.active !== null
+@@ -12,8 +24,66 @@ self.addEventListener("activate", (event) => {
+   if (!replacesAnOlderWorker) return
+   const claimed = self.clients.claim()
+   event.waitUntil(claimed)
+-  // Not part of the activation: a page opened again asks this worker, which answers only once it is active.
++  // Not part of the activation: a page's requests reach this worker only once it is active.
+   claimed
+     .then(() => self.clients.matchAll({ type: "window" }))
+-    .then((pages) => pages.forEach((page) => page.navigate(page.url).catch(() => undefined)))
++    .then((pages) => {
++      waiting = new Map(pages.map((page) => [page.id, page.url]))
++      return keep()
++    })
++    .catch(() => undefined)
++})
++
++self.addEventListener("fetch", (event) => {
++  const id = event.clientId
++  // Only a request of the page's own script carries the page's address; a file that a script or a style sheet asks
++  // for carries the address of that file.
++  if (!id || event.request.destination !== "") return
++  const referrer = event.request.referrer
++  event.waitUntil(
++    pagesWaiting()
++      .then((pages) => {
++        if (!pages.has(id)) return
++        const here = sameOrigin(referrer) ? referrer : pages.get(id)
++        return openAgain(id, here)
++      })
++      .catch(() => undefined),
++  )
+ })
++
++function sameOrigin(address) {
++  try {
++    return !!address && new URL(address).origin === self.location.origin
++  } catch {
++    return false
++  }
++}
++
++async function pagesWaiting() {
++  if (waiting) return waiting
++  const kept = await caches
++    .open(REOPEN_CACHE)
++    .then((cache) => cache.match(REOPEN_KEY))
++    .then((answer) => (answer ? answer.json() : []))
++    .catch(() => [])
++  waiting ??= new Map(kept)
++  return waiting
++}
++
++function keep() {
++  return caches
++    .open(REOPEN_CACHE)
++    .then((cache) =>
++      waiting.size === 0
++        ? cache.delete(REOPEN_KEY)
++        : cache.put(REOPEN_KEY, new Response(JSON.stringify([...waiting]), { headers: { "content-type": "application/json" } })),
++    )
++    .catch(() => undefined)
++}
++
++async function openAgain(id, address) {
++  if (!waiting?.delete(id)) return
++  await keep()
++  const page = await self.clients.get(id)
++  if (page) await page.navigate(address).catch(() => undefined)
++}
