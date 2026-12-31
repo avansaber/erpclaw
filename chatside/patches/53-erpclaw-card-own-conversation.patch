@@ -1,0 +1,629 @@
+diff --git a/packages/app/src/session/composer/region.tsx b/packages/app/src/session/composer/region.tsx
+index 32686e2..2eb1f67 100644
+--- a/packages/app/src/session/composer/region.tsx
++++ b/packages/app/src/session/composer/region.tsx
+@@ -52,6 +52,7 @@ import { createSessionRequestModel } from "../requests/model"
+ import type { Region } from "@/runtime/plugin/panels"
+ import { SessionLocationMissing } from "./location-missing"
+ import { SessionPluginPills } from "./plugin-pills"
++import { CARD_ELSEWHERE_LINE } from "@/session/requests/erpclaw-card-owner"
+ import { createTimelineActions, type TimelineActionsView, type TimelinePendingActions } from "./timeline-actions"
+ import type { MountedSession, SessionScreen } from "@opencode/plugin/gui"
+ 
+@@ -604,6 +605,15 @@ export function ActiveSessionComposerRegion(props: {
+             <SessionPluginPills session={props.view()} screen={props.screen} alignment={alignment} />
+           </SessionComposerLane>
+           <SessionQueuePanel queue={props.model.queue} hidden={props.model.region.state.blocked()} />
++          <Show when={props.model.region.state.cardElsewhere()}>
++            <p
++              data-component="erpclaw-card-elsewhere"
++              role="status"
++              class="px-1 pb-2 text-[13px] leading-5 text-v2-text-text-base"
++            >
++              {CARD_ELSEWHERE_LINE}
++            </p>
++          </Show>
+           <SessionGoLimitTray
+             sessionID={props.session.identity.params.id}
+             selection={() => props.model.composer.model.selection}
+diff --git a/packages/app/src/session/requests/erpclaw-card-owner.test.ts b/packages/app/src/session/requests/erpclaw-card-owner.test.ts
+new file mode 100644
+index 0000000..a6b40cd
+--- /dev/null
++++ b/packages/app/src/session/requests/erpclaw-card-owner.test.ts
+@@ -0,0 +1,69 @@
++// ERPClaw: a conversation shows only its own books cards, and says where a card of no known conversation is.
++import { describe, expect, test } from "bun:test"
++import { readFileSync } from "node:fs"
++import { join } from "node:path"
++import {
++  CARD_CANDIDATES_KEY,
++  CARD_ELSEWHERE_LINE,
++  CARD_OWNER_KEY,
++  cardElsewhere,
++  cardOwner,
++  ownCard,
++} from "./erpclaw-card-owner"
++
++const card = (id: string, extra: Record<string, unknown>) => ({
++  id,
++  metadata: { kind: "mcp-elicitation", server: "books", elicitationID: id, ...extra },
++})
++
++describe("ERPClaw card owner", () => {
++  test("the page and the full-screen chat read the keys that the chat server writes, with one line", () => {
++    const core = readFileSync(join(import.meta.dir, "../../../../core/src/mcp/erpclaw-form-owner.ts"), "utf8")
++    expect(core).toContain(`export const OWNER_KEY = "${CARD_OWNER_KEY}"`)
++    expect(core).toContain(`export const CANDIDATES_KEY = "${CARD_CANDIDATES_KEY}"`)
++    const tui = readFileSync(join(import.meta.dir, "../../../../tui/src/routes/session/erpclaw-card-owner.ts"), "utf8")
++    expect(tui).toContain(`export const CARD_OWNER_KEY = "${CARD_OWNER_KEY}"`)
++    expect(tui).toContain(`export const CARD_CANDIDATES_KEY = "${CARD_CANDIDATES_KEY}"`)
++    // The line is written out the same way in both files.
++    const app = readFileSync(join(import.meta.dir, "erpclaw-card-owner.ts"), "utf8")
++    const line = app.slice(app.indexOf("export const CARD_ELSEWHERE_LINE ="), app.indexOf('there only."') + 12)
++    expect(line).toContain("A card for your OK")
++    expect(tui).toContain(line)
++    expect(CARD_ELSEWHERE_LINE).toContain('"Waiting for your OK"')
++  })
++
++  test("each conversation shows its own card, the older one first, and no card of another conversation", () => {
++    const forms = [
++      card("a1", { [CARD_OWNER_KEY]: "ses_a" }),
++      card("b1", { [CARD_OWNER_KEY]: "ses_b" }),
++      card("a2", { [CARD_OWNER_KEY]: "ses_a" }),
++    ]
++    expect(ownCard(forms, ["ses_a"])?.id).toBe("a1")
++    expect(ownCard(forms, ["ses_b"])?.id).toBe("b1")
++    expect(ownCard(forms, ["ses_c"])).toBeUndefined()
++    expect(ownCard(forms, ["ses_c", "ses_b"])?.id).toBe("b1")
++    expect(cardOwner(forms[1])).toBe("ses_b")
++  })
++
++  test("a card of no known conversation shows in none, and each conversation it may belong to says where it is", () => {
++    const unknown = card("u1", { [CARD_CANDIDATES_KEY]: ["ses_a", "ses_b"] })
++    const forms = [unknown]
++    expect(ownCard(forms, ["ses_a"])).toBeUndefined()
++    expect(cardOwner(unknown)).toBeUndefined()
++    expect(cardElsewhere(forms, ["ses_a"])).toBe(true)
++    expect(cardElsewhere(forms, ["ses_b"])).toBe(true)
++    expect(cardElsewhere(forms, ["ses_c"])).toBe(false)
++    // A conversation that shows a card of its own needs no line.
++    const both = [unknown, card("a1", { [CARD_OWNER_KEY]: "ses_a" })]
++    expect(cardElsewhere(both, ["ses_a"])).toBe(false)
++    expect(cardElsewhere(both, ["ses_b"])).toBe(true)
++  })
++
++  test("a form with neither key shows in no conversation; forms of other kinds are not cards", () => {
++    const bare = card("x", {})
++    expect(ownCard([bare], ["ses_a"])).toBeUndefined()
++    expect(cardElsewhere([bare], ["ses_a"])).toBe(false)
++    const question = { id: "q", metadata: { kind: "question", [CARD_OWNER_KEY]: "ses_a" } }
++    expect(ownCard([question], ["ses_a"])).toBeUndefined()
++  })
++})
+diff --git a/packages/app/src/session/requests/erpclaw-card-owner.ts b/packages/app/src/session/requests/erpclaw-card-owner.ts
+new file mode 100644
+index 0000000..7395c18
+--- /dev/null
++++ b/packages/app/src/session/requests/erpclaw-card-owner.ts
+@@ -0,0 +1,48 @@
++// ERPClaw: a conversation shows only its own books cards.
++//
++// The forms of the books server are listed under one shared session, for every conversation. The chat server puts on
++// each form the conversation whose call made it (`erpclawSessionID`), or, when it cannot tell, the conversations it
++// may belong to (`erpclawSessionIDs`), as packages/core/src/mcp/erpclaw-form-owner.ts writes them. A conversation
++// shows the oldest form of its own; a form of no known conversation shows on the page "Waiting for your OK" only (it
++// lists every card of the books), and each conversation it may belong to says so in one line.
++import type { FormInfo } from "@opencode/client/promise"
++
++/** The metadata key of the conversation whose call made the form. */
++export const CARD_OWNER_KEY = "erpclawSessionID"
++
++/** The metadata key of the conversations the form may belong to, when the chat cannot tell which one. */
++export const CARD_CANDIDATES_KEY = "erpclawSessionIDs"
++
++/** The one line of a conversation whose card is on the page "Waiting for your OK" only. */
++export const CARD_ELSEWHERE_LINE =
++  'A card for your OK is on the page "Waiting for your OK". This chat cannot tell which conversation it belongs to, ' +
++  "so it shows it there only."
++
++type FormLike = Pick<FormInfo, "metadata">
++
++const isElicitation = (form: FormLike) => form.metadata?.kind === "mcp-elicitation"
++
++/** The conversation whose call made the form, or undefined when it is not known. */
++export function cardOwner(form: FormLike): string | undefined {
++  const owner = form.metadata?.[CARD_OWNER_KEY]
++  return typeof owner === "string" && owner.length > 0 ? owner : undefined
++}
++
++/** The oldest form of the shared list that a call of one of `sessionIDs` made (the conversation and its children). */
++export function ownCard<T extends FormLike>(forms: ReadonlyArray<T> | undefined, sessionIDs: ReadonlyArray<string>) {
++  return forms?.find((form) => {
++    if (!isElicitation(form)) return false
++    const owner = cardOwner(form)
++    return owner !== undefined && sessionIDs.includes(owner)
++  })
++}
++
++/** Whether a form of no known conversation may belong to one of `sessionIDs`, while none of them has a card. */
++export function cardElsewhere(forms: ReadonlyArray<FormLike> | undefined, sessionIDs: ReadonlyArray<string>) {
++  if (ownCard(forms, sessionIDs)) return false
++  return (forms ?? []).some((form) => {
++    if (!isElicitation(form) || cardOwner(form) !== undefined) return false
++    const candidates = form.metadata?.[CARD_CANDIDATES_KEY]
++    return Array.isArray(candidates) && candidates.some((one) => typeof one === "string" && sessionIDs.includes(one))
++  })
++}
+diff --git a/packages/app/src/session/requests/model.ts b/packages/app/src/session/requests/model.ts
+index 36ae85d..bdad007 100644
+--- a/packages/app/src/session/requests/model.ts
++++ b/packages/app/src/session/requests/model.ts
+@@ -9,6 +9,7 @@ import { projectSettingsKey, useSettings } from "@/settings/model"
+ import { useWorkspaceLocation } from "@/workspaces/location"
+ import { sessionPermissionRequest, sessionFormRequest, sessionTreeIDs } from "@/session/requests/session-request-tree"
+ import { createWebSearchRequest } from "./websearch"
++import { cardElsewhere as erpclawCardElsewhere, ownCard } from "./erpclaw-card-owner"
+ import { createSessionBackground } from "@/session/requests/background"
+ import { createSteerBackground } from "@/session/requests/steer-background"
+ import { useData, useServer } from "@/runtime/server/current"
+@@ -116,7 +117,17 @@ export function createSessionRequestModel() {
+ 
+     if (!ref) return
+ 
+-    return data.session.form.list("global", ref)?.find((item) => item.metadata?.kind === "mcp-elicitation")
++    // ERPClaw: only a form that a call of this conversation made (erpclaw-card-owner.ts).
++    return ownCard(data.session.form.list("global", ref), sessionTreeIDs(data.session.list(), params.id))
++  })
++
++  // ERPClaw: a books card of no known conversation that may be this one's: the conversation says where it is.
++  const cardElsewhere = createMemo(() => {
++    const ref = location()
++
++    if (!ref || !params.id) return false
++
++    return erpclawCardElsewhere(data.session.form.list("global", ref), sessionTreeIDs(data.session.list(), params.id))
+   })
+ 
+   const permissionRequest = createMemo((): PermissionRequest | undefined => {
+@@ -252,6 +263,7 @@ export function createSessionRequestModel() {
+     blocked,
+     questionRequest,
+     elicitationRequest,
++    cardElsewhere,
+     websearch,
+     permissionRequest,
+     permissionResponding,
+diff --git a/packages/core/src/mcp/erpclaw-form-owner.ts b/packages/core/src/mcp/erpclaw-form-owner.ts
+new file mode 100644
+index 0000000..50fdcc1
+--- /dev/null
++++ b/packages/core/src/mcp/erpclaw-form-owner.ts
+@@ -0,0 +1,97 @@
++export * as ErpclawFormOwner from "./erpclaw-form-owner.js"
++
++// ERPClaw: the conversation of a books card.
++//
++// The books server asks for a card's form on the connection's own stream, not inside the tool call that made the
++// card, so the form itself does not say which conversation asked. Every MCP form was kept under one shared session,
++// and the chat page showed the first of them in each conversation: with two conversations that each wait for a card,
++// both showed the older card, and a Yes in the second conversation said yes to the request of the first.
++//
++// The chat knows which tool calls it has open, and for which conversation (the session id it sends with each call).
++// A server asks for a form only while one of its calls is open, and a call holds at most one open form at a time. So
++// the form belongs to the open call of that server that holds no form yet. When every such call is of one
++// conversation, the form carries that conversation (OWNER_KEY). When they are of more than one conversation (a
++// books call of another conversation is open at that moment, such as a read), the chat cannot tell: the form
++// carries the conversations it may belong to (CANDIDATES_KEY) and no owner, and the page shows it on the page
++// "Waiting for your OK" only, with one line in those conversations. The form stays under the shared session as
++// before, so every reader of that list sees it as today.
++
++/** The form's metadata key for the conversation whose call made it. */
++export const OWNER_KEY = "erpclawSessionID"
++
++/** The form's metadata key for the conversations it may belong to, when the chat cannot tell which one. */
++export const CANDIDATES_KEY = "erpclawSessionIDs"
++
++export interface Held {
++  /** Ends the call: it can no longer own a form. */
++  readonly close: () => void
++}
++
++export interface Claim {
++  /** What the form carries: the owner, or the conversations it may belong to. */
++  readonly metadata: Readonly<Record<string, string | ReadonlyArray<string>>>
++  /** The form settled: its call may own the next form. */
++  readonly release: () => void
++}
++
++export interface Tracker {
++  /** One call of `server` starts, for the conversation `sessionID` (none for a call outside a conversation). */
++  readonly open: (server: string, sessionID: string | undefined) => Held
++  /** `server` asks for a form: whose is it. */
++  readonly claim: (server: string) => Claim
++}
++
++type Call = { readonly sessionID: string | undefined; forms: number }
++
++export const make = (): Tracker => {
++  // The open calls of each server, the oldest first.
++  const calls = new Map<string, Call[]>()
++
++  const open = (server: string, sessionID: string | undefined): Held => {
++    const call: Call = { sessionID, forms: 0 }
++    const list = calls.get(server) ?? []
++    list.push(call)
++    calls.set(server, list)
++    let closed = false
++    return {
++      close: () => {
++        if (closed) return
++        closed = true
++        const rest = (calls.get(server) ?? []).filter((one) => one !== call)
++        if (rest.length === 0) calls.delete(server)
++        else calls.set(server, rest)
++      },
++    }
++  }
++
++  const claim = (server: string): Claim => {
++    const list = calls.get(server) ?? []
++    const free = list.filter((call) => call.forms === 0)
++    // A call whose form has not settled yet cannot ask for a second one; when no call is free, they all may.
++    const pool = free.length > 0 ? free : list
++    // Two timings are left in which a form can get the wrong owner. Both need a few milliseconds, and neither could
++    // be made to happen by hand. First: the chat stops a call (Stop, or its time runs out) while that call's form
++    // request is already on its way; the stopped call no longer counts, so the form may go to the one free call of
++    // another conversation. The books stop that card when its call is stopped, so a Yes on it is refused. Second: a
++    // form is counted on the oldest free call of its conversation, which is not always the call that asked for it.
++    // When that form settles only after another call of the same conversation has asked for its own form, the
++    // second form may go to the one free call of another conversation.
++    const first = pool[0]
++    if (first?.sessionID !== undefined && pool.every((call) => call.sessionID === first.sessionID)) {
++      first.forms += 1
++      let released = false
++      return {
++        metadata: { [OWNER_KEY]: first.sessionID },
++        release: () => {
++          if (released) return
++          released = true
++          first.forms -= 1
++        },
++      }
++    }
++    const candidates = [...new Set(pool.flatMap((call) => (call.sessionID === undefined ? [] : [call.sessionID])))]
++    return { metadata: { [CANDIDATES_KEY]: candidates }, release: () => {} }
++  }
++
++  return { open, claim }
++}
+diff --git a/packages/core/src/mcp/index.ts b/packages/core/src/mcp/index.ts
+index ff0a652..e5eca36 100644
+--- a/packages/core/src/mcp/index.ts
++++ b/packages/core/src/mcp/index.ts
+@@ -46,6 +46,7 @@ import { canonicalJson } from "../util/canonical-json.js"
+ import { McpConnection } from "./connection.js"
+ import { McpPool } from "./pool.js"
+ import type { ErpclawToolListRefresh } from "./erpclaw-tool-list-refresh.js"
++import { ErpclawFormOwner } from "./erpclaw-form-owner.js"
+ 
+ export const ServerName = Schema.String.pipe(Schema.brand("MCP.ServerName"))
+ export type ServerName = typeof ServerName.Type
+@@ -486,6 +487,10 @@ export const layer = (options?: Options) =>
+         )
+       })
+ 
++      // ERPClaw: the open calls of each server and their conversation, so that a form carries the conversation of
++      // the call that made it (erpclaw-form-owner.ts). The claim settles with its form.
++      const formOwners = ErpclawFormOwner.make()
++
+       const elicitation: McpClient.ElicitationHandler = {
+         create: (input: {
+           readonly server: string
+@@ -500,6 +505,7 @@ export const layer = (options?: Options) =>
+               const elicitationID = input.params.elicitationId
+               const key = elicitationID === undefined ? undefined : input.server + "\u0000" + elicitationID
+               if (key) urlElicitations.set(key, formID)
++              const owner = formOwners.claim(input.server)
+               return yield* forms
+                 .ask({
+                   id: formID,
+@@ -510,12 +516,14 @@ export const layer = (options?: Options) =>
+                     server: input.server,
+                     ...(elicitationID === undefined ? {} : { elicitationID }),
+                     message: input.params.message,
++                    ...owner.metadata,
+                   },
+                   fields: [{ key: URL_ELICITATION_FIELD_KEY, type: "external", url: input.params.url }],
+                 })
+                 .pipe(
+                   Effect.raceFirst(waitForAbort(input.signal)),
+                   Effect.ensuring(Effect.sync(() => key && urlElicitations.delete(key))),
++                  Effect.ensuring(Effect.sync(owner.release)),
+                   Effect.map(
+                     (state): McpClient.ElicitationResult => ({
+                       action: state.status === "answered" ? "accept" : "cancel",
+@@ -528,15 +536,17 @@ export const layer = (options?: Options) =>
+               toElicitationField(key, property, params.requestedSchema.required?.includes(key) === true),
+             )
+             if (!field) return { action: "accept" as const, content: {} }
++            const owner = formOwners.claim(input.server)
+             return yield* forms
+               .ask({
+                 sessionID: GLOBAL_ELICITATION_SESSION_ID,
+                 title: `${input.server} is requesting input`,
+-                metadata: { kind: "mcp-elicitation", server: input.server, message: params.message },
++                metadata: { kind: "mcp-elicitation", server: input.server, message: params.message, ...owner.metadata },
+                 fields: [field, ...fields],
+               })
+               .pipe(
+                 Effect.raceFirst(waitForAbort(input.signal)),
++                Effect.ensuring(Effect.sync(owner.release)),
+                 Effect.map((state): McpClient.ElicitationResult => {
+                   if (state.status !== "answered") return { action: "cancel" }
+                   return {
+@@ -999,7 +1009,14 @@ export const layer = (options?: Options) =>
+         }),
+         callTool: Effect.fn("MCP.callTool")(function* (input) {
+           const server = ServerName.make(input.server)
++          // ERPClaw: the call is open, for its conversation, until it ends (a form it makes carries that conversation).
+           const call = (connection: McpClient.Connection) =>
++            Effect.acquireUseRelease(
++              Effect.sync(() => formOwners.open(server, input.sessionID)),
++              () => sent(connection),
++              (held) => Effect.sync(held.close),
++            )
++          const sent = (connection: McpClient.Connection) =>
+             Effect.flatMap(Effect.all([LocalOllama, StepModel]), ([local, step]) => {
+               // ERPClaw: inside a step the route is the step's model, the one its address belongs to; a call outside a
+               // step keeps the caller's route and carries no address.
+diff --git a/packages/core/test/erpclaw-form-owner.test.ts b/packages/core/test/erpclaw-form-owner.test.ts
+new file mode 100644
+index 0000000..c6e7661
+--- /dev/null
++++ b/packages/core/test/erpclaw-form-owner.test.ts
+@@ -0,0 +1,76 @@
++// ERPClaw: the conversation that a books form carries, from the open calls of the chat.
++import { describe, expect, test } from "bun:test"
++import { ErpclawFormOwner } from "../src/mcp/erpclaw-form-owner"
++
++const OWNER = ErpclawFormOwner.OWNER_KEY
++const CANDIDATES = ErpclawFormOwner.CANDIDATES_KEY
++
++describe("ERPClaw form owner", () => {
++  test("the keys are the ones the page and the full-screen chat read", () => {
++    expect(OWNER).toBe("erpclawSessionID")
++    expect(CANDIDATES).toBe("erpclawSessionIDs")
++  })
++
++  test("a form during one open call carries that call's conversation", () => {
++    const owners = ErpclawFormOwner.make()
++    owners.open("books", "ses_a")
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_a" })
++  })
++
++  test("a second conversation's form goes to it while the first still waits on its own card", () => {
++    const owners = ErpclawFormOwner.make()
++    owners.open("books", "ses_a")
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_a" })
++    owners.open("books", "ses_b")
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_b" })
++  })
++
++  test("the first conversation's next form after its card settled is its own again", () => {
++    const owners = ErpclawFormOwner.make()
++    owners.open("books", "ses_a")
++    const first = owners.claim("books")
++    owners.open("books", "ses_b")
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_b" })
++    first.release()
++    first.release()
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_a" })
++  })
++
++  test("two calls of two conversations with no card yet: no owner, both may be it", () => {
++    const owners = ErpclawFormOwner.make()
++    owners.open("books", "ses_a")
++    owners.open("books", "ses_b")
++    const claim = owners.claim("books")
++    expect(claim.metadata[OWNER]).toBeUndefined()
++    expect(claim.metadata).toEqual({ [CANDIDATES]: ["ses_a", "ses_b"] })
++  })
++
++  test("two calls of one conversation: that conversation", () => {
++    const owners = ErpclawFormOwner.make()
++    owners.open("books", "ses_a")
++    owners.open("books", "ses_a")
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_a" })
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_a" })
++  })
++
++  test("a call with no conversation makes the form one of no known conversation", () => {
++    const owners = ErpclawFormOwner.make()
++    owners.open("books", undefined)
++    owners.open("books", "ses_a")
++    expect(owners.claim("books").metadata).toEqual({ [CANDIDATES]: ["ses_a"] })
++    const alone = ErpclawFormOwner.make()
++    alone.open("books", undefined)
++    expect(alone.claim("books").metadata).toEqual({ [CANDIDATES]: [] })
++  })
++
++  test("an ended call owns no form, and the calls of another server do not count", () => {
++    const owners = ErpclawFormOwner.make()
++    const a = owners.open("books", "ses_a")
++    owners.open("other", "ses_c")
++    a.close()
++    a.close()
++    expect(owners.claim("books").metadata).toEqual({ [CANDIDATES]: [] })
++    owners.open("books", "ses_b")
++    expect(owners.claim("books").metadata).toEqual({ [OWNER]: "ses_b" })
++  })
++})
+diff --git a/packages/tui/src/mini/stream-v2.transport.ts b/packages/tui/src/mini/stream-v2.transport.ts
+index 4d2f84e..db6cd28 100644
+--- a/packages/tui/src/mini/stream-v2.transport.ts
++++ b/packages/tui/src/mini/stream-v2.transport.ts
+@@ -35,6 +35,7 @@ import type {
+   RunPromptPart,
+   StreamCommit,
+ } from "./types"
++import { ownForms } from "../routes/session/erpclaw-card-owner"
+ 
+ type Trace = {
+   write(type: string, data?: unknown): void
+@@ -645,7 +646,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
+     const descendant = subagents.snapshot()
+     const next = pickBlockerView({
+       permission: state.permissions[0] ?? descendant.permissions[0],
+-      form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
++      // ERPClaw: of the shared forms, only one that a call of this conversation made (erpclaw-card-owner.ts).
++      form: state.forms[0] ?? descendant.forms[0] ?? ownForms(state.globalForms, [input.sessionID])[0],
+     })
+     if (next.type === "prompt" && state.view.type === "prompt") return
+     if (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id) return
+diff --git a/packages/tui/src/routes/session/erpclaw-card-owner.ts b/packages/tui/src/routes/session/erpclaw-card-owner.ts
+new file mode 100644
+index 0000000..732cf34
+--- /dev/null
++++ b/packages/tui/src/routes/session/erpclaw-card-owner.ts
+@@ -0,0 +1,41 @@
++// ERPClaw: a conversation of the full-screen chat shows only its own books cards, as the chat page does
++// (packages/app/src/session/requests/erpclaw-card-owner.ts, the same keys and the same line). The chat server puts on
++// each form of the shared list the conversation whose call made it, or, when it cannot tell, the conversations it may
++// belong to (packages/core/src/mcp/erpclaw-form-owner.ts). A form of no known conversation shows on the start screen
++// and on the books' page "Waiting for your OK", and each conversation it may belong to says so in one line.
++import type { FormInfo } from "@opencode/client/promise"
++
++export const CARD_OWNER_KEY = "erpclawSessionID"
++export const CARD_CANDIDATES_KEY = "erpclawSessionIDs"
++
++export const CARD_ELSEWHERE_LINE =
++  'A card for your OK is on the page "Waiting for your OK". This chat cannot tell which conversation it belongs to, ' +
++  "so it shows it there only."
++
++type FormLike = Pick<FormInfo, "metadata">
++
++const isElicitation = (form: FormLike) => form.metadata?.kind === "mcp-elicitation"
++
++const ownerOf = (form: FormLike) => {
++  const owner = form.metadata?.[CARD_OWNER_KEY]
++  return typeof owner === "string" && owner.length > 0 ? owner : undefined
++}
++
++/** The forms of the shared list that this conversation (`sessionIDs`: it and its children) shows. */
++export function ownForms<T extends FormLike>(forms: ReadonlyArray<T>, sessionIDs: ReadonlyArray<string>): T[] {
++  return forms.filter((form) => {
++    if (!isElicitation(form)) return true
++    const owner = ownerOf(form)
++    return owner !== undefined && sessionIDs.includes(owner)
++  })
++}
++
++/** Whether a form of no known conversation may belong to one of `sessionIDs`, while none of them has a card. */
++export function cardElsewhere(forms: ReadonlyArray<FormLike>, sessionIDs: ReadonlyArray<string>): boolean {
++  if (ownForms(forms, sessionIDs).some(isElicitation)) return false
++  return forms.some((form) => {
++    if (!isElicitation(form) || ownerOf(form) !== undefined) return false
++    const candidates = form.metadata?.[CARD_CANDIDATES_KEY]
++    return Array.isArray(candidates) && candidates.some((one) => typeof one === "string" && sessionIDs.includes(one))
++  })
++}
+diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
+index 8f04fb0..b8b3657 100644
+--- a/packages/tui/src/routes/session/index.tsx
++++ b/packages/tui/src/routes/session/index.tsx
+@@ -24,6 +24,7 @@ import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
+ import { Spinner, SPINNER_FRAMES } from "../../component/spinner"
+ import { PatchDiff } from "../../component/patch-diff"
+ import { useTheme, useThemes } from "../../context/theme"
++import * as ErpclawCardOwner from "./erpclaw-card-owner"
+ import {
+   BoxRenderable,
+   ScrollBoxRenderable,
+@@ -214,13 +215,18 @@ export function Session(props: {
+     )
+   })
+   const promptedPermissions = createMemo(() => (local.permission.mode === "autoaccept" ? [] : permissions()))
++  // ERPClaw: of the shared list, only the forms of this conversation (erpclaw-card-owner.ts).
++  const shared = createMemo(() => data.session.form.list("global", location()) ?? [])
+   const forms = createMemo(() => {
+-    const global = data.session.form.list("global", location()) ?? []
++    const global = ErpclawCardOwner.ownForms(shared(), [route.sessionID, ...descendantSessionIDs()])
+     if (session()?.parentID) return global
+     return [route.sessionID, ...descendantSessionIDs()]
+       .flatMap((sessionID) => data.session.form.list(sessionID) ?? [])
+       .concat(global)
+   })
++  const cardElsewhere = createMemo(() =>
++    ErpclawCardOwner.cardElsewhere(shared(), [route.sessionID, ...descendantSessionIDs()]),
++  )
+   const pendingUsers = createMemo(() =>
+     data.session.pending.list(route.sessionID).flatMap((item) => (item.type === "user" ? [item] : [])),
+   )
+@@ -1600,6 +1606,11 @@ export function Session(props: {
+                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
+               </Show>
+               <Slot path="session.composer.top" input={{ sessionID: route.sessionID }} />
++              <Show when={cardElsewhere()}>
++                <box paddingLeft={2} paddingRight={2} paddingBottom={1}>
++                  <text fg={theme.text.base}>{ErpclawCardOwner.CARD_ELSEWHERE_LINE}</text>
++                </box>
++              </Show>
+               <Composer
+                 sessionID={route.sessionID}
+                 open={composer.open || (!!session()?.parentID && forms().length === 0)}
+diff --git a/packages/tui/test/erpclaw-card-owner.test.ts b/packages/tui/test/erpclaw-card-owner.test.ts
+new file mode 100644
+index 0000000..9bd431c
+--- /dev/null
++++ b/packages/tui/test/erpclaw-card-owner.test.ts
+@@ -0,0 +1,49 @@
++// ERPClaw: the full-screen chat and mini show only the books cards of their own conversation, and say where a card of
++// no known conversation is.
++import { describe, expect, test } from "bun:test"
++import {
++  CARD_CANDIDATES_KEY,
++  CARD_ELSEWHERE_LINE,
++  CARD_OWNER_KEY,
++  cardElsewhere,
++  ownForms,
++} from "../src/routes/session/erpclaw-card-owner"
++
++const card = (id: string, extra: Record<string, unknown>) => ({
++  id,
++  metadata: { kind: "mcp-elicitation", server: "books", elicitationID: id, ...extra },
++})
++
++describe("ERPClaw card owner in the terminal", () => {
++  test("each conversation keeps its own cards, the older one first, and no card of another conversation", () => {
++    const forms = [
++      card("a1", { [CARD_OWNER_KEY]: "ses_a" }),
++      card("b1", { [CARD_OWNER_KEY]: "ses_b" }),
++      card("a2", { [CARD_OWNER_KEY]: "ses_a" }),
++    ]
++    expect(ownForms(forms, ["ses_a"]).map((form) => form.id)).toEqual(["a1", "a2"])
++    expect(ownForms(forms, ["ses_b"]).map((form) => form.id)).toEqual(["b1"])
++    expect(ownForms(forms, ["ses_c"])).toEqual([])
++    expect(ownForms(forms, ["ses_c", "ses_b"]).map((form) => form.id)).toEqual(["b1"])
++  })
++
++  test("a card of no known conversation shows in none; each conversation it may belong to says where it is", () => {
++    const unknown = card("u1", { [CARD_CANDIDATES_KEY]: ["ses_a", "ses_b"] })
++    expect(ownForms([unknown], ["ses_a"])).toEqual([])
++    expect(cardElsewhere([unknown], ["ses_a"])).toBe(true)
++    expect(cardElsewhere([unknown], ["ses_b"])).toBe(true)
++    expect(cardElsewhere([unknown], ["ses_c"])).toBe(false)
++    const both = [unknown, card("a1", { [CARD_OWNER_KEY]: "ses_a" })]
++    expect(cardElsewhere(both, ["ses_a"])).toBe(false)
++    expect(cardElsewhere(both, ["ses_b"])).toBe(true)
++    expect(CARD_ELSEWHERE_LINE).toContain('"Waiting for your OK"')
++  })
++
++  test("a form with neither key shows in no conversation; forms of other kinds stay as they are", () => {
++    expect(ownForms([card("x", {})], ["ses_a"])).toEqual([])
++    expect(cardElsewhere([card("x", {})], ["ses_a"])).toBe(false)
++    const question = { id: "q", metadata: { kind: "question" } }
++    const plain = { id: "p", metadata: undefined }
++    expect(ownForms([question, plain], ["ses_a"]).map((form) => form.id)).toEqual(["q", "p"])
++  })
++})

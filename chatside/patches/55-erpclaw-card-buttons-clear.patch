@@ -1,0 +1,76 @@
+diff --git a/packages/app/src/composer/erpclaw-receipt-photo.ts b/packages/app/src/composer/erpclaw-receipt-photo.ts
+index 62d2ac1..59f900b 100644
+--- a/packages/app/src/composer/erpclaw-receipt-photo.ts
++++ b/packages/app/src/composer/erpclaw-receipt-photo.ts
+@@ -324,7 +324,8 @@ function drawQuestion(route: ErpclawPhotoRoute): Promise<ErpclawPhotoAnswer> {
+   })
+ }
+ 
+-// A line for the person over the composer: the HEIC words, an upload's refusal, the kept line.
++// A line for the person at the top of the window, below the title bar (a books card and its buttons stand at the
++// bottom, above the composer): the HEIC words, an upload's refusal, the kept line.
+ const NOTICE_MS = 12000
+ 
+ export function erpclawPhotoNotice(line: string): void {
+@@ -333,7 +334,7 @@ export function erpclawPhotoNotice(line: string): void {
+   notice.setAttribute("data-component", "erpclaw-photo-notice")
+   notice.setAttribute("role", "status")
+   notice.style.cssText =
+-    "position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:1000;max-width:520px;background:#ffffff;border:1px solid #d6d3cb;border-radius:10px;padding:8px 12px;font-size:13px;color:#1a1814;box-shadow:0 2px 8px rgba(26,24,20,0.12);display:flex;gap:10px;align-items:flex-start"
++    "position:fixed;left:50%;top:56px;transform:translateX(-50%);z-index:1000;max-width:min(520px,calc(100vw - 32px));background:#ffffff;border:1px solid #d6d3cb;border-radius:10px;padding:8px 12px;font-size:13px;color:#1a1814;box-shadow:0 2px 8px rgba(26,24,20,0.12);display:flex;gap:10px;align-items:flex-start"
+   const text = document.createElement("span")
+   text.textContent = line
+   const close = document.createElement("button")
+diff --git a/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx b/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx
+index dfe80bf..1ef37c4 100644
+--- a/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx
++++ b/packages/app/src/shell/titlebar/erpclaw-books-chip.tsx
+@@ -1,4 +1,4 @@
+-import { For, Match, Show, Switch, createSignal, onCleanup, onMount } from "solid-js"
++import { For, Match, Show, Switch, createEffect, createSignal, onCleanup, onMount } from "solid-js"
+ import { Portal } from "solid-js/web"
+ import { Button } from "@opencode/ui/button"
+ import { Card, CardActions, CardDescription, CardTitle } from "@opencode/ui/card"
+@@ -42,6 +42,14 @@ export function ErpclawBrand() {
+   )
+ }
+ 
++/**
++ * A card's buttons on the page "Waiting for your OK": while one is there, the help card stays away. That page is a
++ * list of cards from the top of the window, where the help card stands. In a conversation the card stands at the
++ * bottom, above the composer, and its buttons are far below the help card.
++ */
++export const ERPCLAW_WAITING_CARD_BUTTONS =
++  '[data-component="erpclaw-books-inbox"] [data-component="erpclaw-books-card"] [data-slot="books-card-yes"]'
++
+ // ERPClaw: the books session in the header, in place of the
+ // sign-in card's corner box: "Signed in to books as <name>" with Sign out,
+ // from GET /books/api/me when the page starts and from the sign-in card
+@@ -50,6 +58,18 @@ export function ErpclawBrand() {
+ export function ErpclawBooksChip() {
+   const [session, setSession] = createSignal<BooksSession>({ state: "none" })
+   const [busy, setBusy] = createSignal(false)
++  // The help card stays away while the page "Waiting for your OK" shows a card with its buttons, so it never lies over
++  // them; it shows again when no card there waits.
++  const [cardWaits, setCardWaits] = createSignal(false)
++
++  createEffect(() => {
++    if (!erpclawHelpCardOpen() || typeof MutationObserver === "undefined") return
++    const look = () => setCardWaits(document.querySelector(ERPCLAW_WAITING_CARD_BUTTONS) !== null)
++    look()
++    const observer = new MutationObserver(look)
++    observer.observe(document.body, { childList: true, subtree: true })
++    onCleanup(() => observer.disconnect())
++  })
+ 
+   onMount(() => {
+     onCleanup(watchBooksSession(setSession))
+@@ -108,7 +128,7 @@ export function ErpclawBooksChip() {
+           </div>
+         </Match>
+       </Switch>
+-      <Show when={erpclawHelpCardOpen()}>
++      <Show when={erpclawHelpCardOpen() && !cardWaits()}>
+         <Portal>
+           {/* On its own surface at the right, below a session's header row (its token and cost counter stays clear). */}
+           <div

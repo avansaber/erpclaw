@@ -33,7 +33,7 @@ On a Mac with Apple silicon, you can use the ERPClaw app instead of this guide. 
 
 ## Is this guide for you?
 
-This guide installs ERPClaw 3.16.1 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
+This guide installs ERPClaw 3.16.2 on your own computer from its source code. Your books are kept on your computer, in your own database. What you ask, and the parts of your books that the AI reads to answer you, go to the AI provider that you choose. When you use them, pay links, bank feeds, exchange rates, email and the online shop also send to their own services: the payment provider, the feed provider, the rate service, the mail server you set up and your shop.
 
 - **You do not need to be a programmer.** You copy each command from this guide into a terminal and press Enter. Each step starts with a short line that tells what the step does.
 - **Plan about one hour** for the first install. For most of that time, the computer downloads and builds.
@@ -93,6 +93,8 @@ ERPClaw works with models that opencode supports with tool calling. With your bo
 ERPClaw 3.16, which this guide installs, lets a developer try an app of their own in the chat, in demo books. `erpclaw-demo-books create` makes demo books in an empty PostgreSQL database, and `erpclaw-demo-books add WHEEL` adds the app there, switched off. The app is not signed and not reviewed, and the card that switches it on says so. The test or demo mark alone no longer lets an app that is not signed run. It runs only in books made as demo books, and not while another database on the same PostgreSQL server holds books that are not demo books; the [changelog](CHANGELOG.md) names the databases that are passed over.
 
 Its patch 3.16.1 is a release of repairs. A stock movement can no longer be dated after today. The backup part of this guide now says that the dump holds no stored files and how to copy them, and books restored under another database name start once their files folder is copied. An approval rule holds every way that ERPClaw's own apps make its kind of document, and an entry at an exchange rate that you name always asks for a Yes. It also repairs the dark theme of the chat page, the Purchases by vendor report and a refund whose payment was undone. The full list is in the [changelog](CHANGELOG.md).
+
+Its patch 3.16.2 shows a card for your OK in the conversation whose request made it and in no other, so Yes, No and "Change something" there answer that card only. It also brings an open tab of the chat page back at its own conversation after an update, and keeps the photo notes and the help card off the buttons of a card.
 
 ## New in 3.15
 
@@ -578,7 +580,7 @@ The books and the chat program belong together. An update that changes both, suc
 
 4. If `chatside/` changed (`git pull` lists the changed files; if in doubt, build it), build the chat program again and put it on your PATH (step 6), before you start anything.
 5. Start the books server again (step 5).
-6. Start the chat again (`erpclaw serve`, step 8).
+6. Start the chat again (`erpclaw serve`, step 8), and load the chat page again once: a tab that stayed open shows the older page until then.
 
 On SQLite books there is no `pg_dump` step. The update command makes its own dated backup beside the file before it rebuilds, and keeps the old file beside the new one (see "Or: one file for the books (SQLite)"). To copy the books by hand, stop the books server first, then copy the whole folder:
 

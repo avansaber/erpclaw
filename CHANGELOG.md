@@ -2,6 +2,15 @@
 
 What changed in ERPClaw for the people who keep their books with it, newest release first.
 
+## 3.16.2 (2026-12-31)
+
+### Fixed
+
+- With two conversations that each wait for a card, each conversation now shows its own card, and Yes, No or "Change something" there answers that card only; the other conversation goes on waiting with its own card. Before, both showed the older card, and a Yes in the second conversation said yes to the request of the first. This holds after a restart of the chat server too, and in the full-screen chat. When the chat cannot tell which conversation a card belongs to (a card that comes while a books call of another conversation is open that holds no card yet, such as a read, or a second change that waits behind the first), the card shows in neither conversation: it waits on the page "Waiting for your OK", and those conversations say so in one line. This goes on for later cards until the cards that wait there are answered. The page "Waiting for your OK" and its count are as before.
+- After an update of the chat, open or load the chat page once. Each other tab that stayed open then comes back by itself at the conversation it showed; before, it came back at the start page. Until then such a tab keeps the older page, and the older fault above with it. Typed text that was not sent stays.
+- The note after "Keep it on this computer" ("The photo stays on this computer. ...") and the other photo notes now show at the top of the window. Before, they lay over No, "Change something" and Yes of the card for up to 12 seconds.
+- The help card "How ERPClaw works" no longer lies over "Yes, go ahead" on the page "Waiting for your OK": it stays away while a card there waits for an answer, and shows again when none waits. In a conversation it shows as before.
+
 ## 3.16.1 (2026-12-31)
 
 ### Added

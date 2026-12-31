@@ -301,9 +301,10 @@ main()
 
 
 def _older_build(tmp_path: Path, request) -> str:
-    """The chat program built from every patch but this one: its page worker answers an open from its cache."""
+    """The chat program built from every patch before this one: its page worker answers an open from its cache. A
+    later patch may change a file that this one adds, so the build stops before it."""
     bun = _resolve_bun()
-    patches = [one for one in sorted(PATCHES.glob("*.patch"), key=lambda p: p.name) if one != PATCH]
+    patches = [one for one in sorted(PATCHES.glob("*.patch"), key=lambda p: p.name) if one.name < PATCH.name]
     tree = make_tree(tmp_path / "older-src", PIN, patches)
     request.addfinalizer(lambda: remove_tree(tree))
     env = bun_environment({"PATH": str(Path(bun).parent) + ":/usr/bin:/bin"})
